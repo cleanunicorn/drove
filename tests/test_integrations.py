@@ -29,7 +29,7 @@ from drove.integrations import (
     load_json_file,
     write_configs,
 )
-from tests.test_gguf import _kv_string, _kv_uint32, write_gguf
+from tests.gguf_helpers import kv_string, kv_uint32, write_gguf
 
 TOOL_THINK_TEMPLATE = "{% if tools %}{{ tools }}{% endif %}<think>"
 
@@ -46,11 +46,11 @@ def _isolated_agent_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 def _model(models_dir: Path, name: str, *, ctx: int | None = 32768, template: str = "") -> Path:
     model_dir = models_dir / name
     model_dir.mkdir(parents=True)
-    entries = [_kv_string("general.architecture", "qwen3")]
+    entries = [kv_string("general.architecture", "qwen3")]
     if ctx is not None:
-        entries.append(_kv_uint32("qwen3.context_length", ctx))
+        entries.append(kv_uint32("qwen3.context_length", ctx))
     if template:
-        entries.append(_kv_string("tokenizer.chat_template", template))
+        entries.append(kv_string("tokenizer.chat_template", template))
     return write_gguf(model_dir / f"{name}.gguf", entries)
 
 

@@ -19,7 +19,7 @@ import pytest
 
 from drove.backend import BACKEND_ASR, BACKEND_LLAMA, BACKEND_TTS
 from drove.config import Config
-from drove.server_manager import ServerManager, _estimate_model_memory, _ModelInstance
+from drove.server_manager import ServerManager, _ModelInstance, estimate_model_memory
 
 
 def make_config(tmp_path: Path) -> Config:
@@ -464,7 +464,7 @@ async def test_memory_budget_prefers_idle_over_busy_lru(tmp_path: Path) -> None:
 def test_estimate_model_memory_single_file(tmp_path: Path) -> None:
     model = tmp_path / "model.gguf"
     model.write_bytes(b"x" * 123)
-    assert _estimate_model_memory(model) == 123
+    assert estimate_model_memory(model) == 123
 
 
 def test_estimate_model_memory_sharded_gguf(tmp_path: Path) -> None:
@@ -474,7 +474,7 @@ def test_estimate_model_memory_sharded_gguf(tmp_path: Path) -> None:
     (tmp_path / "other-00001-of-00001.gguf").write_bytes(b"x" * 999)
     (tmp_path / "readme.txt").write_bytes(b"x" * 999)
 
-    assert _estimate_model_memory(tmp_path / "big-00001-of-00002.gguf") == 150
+    assert estimate_model_memory(tmp_path / "big-00001-of-00002.gguf") == 150
 
 
 def test_estimate_model_memory_onnx_dir(tmp_path: Path) -> None:
@@ -483,11 +483,11 @@ def test_estimate_model_memory_onnx_dir(tmp_path: Path) -> None:
     (tmp_path / "decoder_joint-model.onnx").write_bytes(b"x" * 30)
     (tmp_path / "vocab.txt").write_bytes(b"x" * 999)
 
-    assert _estimate_model_memory(tmp_path / "encoder-model.onnx") == 100
+    assert estimate_model_memory(tmp_path / "encoder-model.onnx") == 100
 
 
 def test_estimate_model_memory_missing_file(tmp_path: Path) -> None:
-    assert _estimate_model_memory(tmp_path / "gone.gguf") == 0
+    assert estimate_model_memory(tmp_path / "gone.gguf") == 0
 
 
 async def test_idle_watcher_detects_config_change(tmp_path: Path) -> None:

@@ -66,12 +66,14 @@ def parse_tokens(value: str) -> int:
 
 
 def attention_layers(meta: ModelMetadata) -> int | None:
-    """Blocks that keep a KV cache, or None when the header does not say.
+    """Blocks that keep a KV cache of their own, or None when the header does not say.
 
     Hybrid models (``full_attention_interval``) attend in one block of every N
     and carry ``nextn_predict_layers`` trailing blocks llama-server does not
     load: qwen35 declares 65 blocks, interval 4 and one prediction block, and
-    llama-server allocates a 16-layer KV cache for it.
+    llama-server allocates a 16-layer KV cache for it. ``shared_kv_layers``
+    blocks reuse another block's cache: gemma4 declares 42 blocks, 18 of them
+    shared, and llama-server allocates 24 layers.
     """
     if not meta.block_count:
         return None
@@ -79,13 +81,48 @@ def attention_layers(meta: ModelMetadata) -> int | None:
     if meta.full_attention_interval and meta.full_attention_interval > 1:
         blocks -= meta.nextn_predict_layers or 0
         blocks = -(-blocks // meta.full_attention_interval)
+    blocks -= meta.shared_kv_layers or 0
     return blocks if blocks > 0 else None
 
 
-def kv_elements_per_token(meta: ModelMetadata) -> int | None:
-    """K plus V elements one token occupies across all layers, or None if unknown."""
+def _windowed(meta: ModelMetadata, layers: int) -> tuple[bool, ...] | None:
+    """Per layer, whether it attends over the sliding window only; None if unknown."""
+    if not meta.sliding_window:
+        return (False,) * layers
+    pattern = meta.sliding_window_pattern
+    if pattern is None or len(pattern) < layers:
+        return None
+    return pattern[:layers]
+
+
+def is_upper_bound(meta: ModelMetadata) -> bool:
+    """Whether the KV size counts windowed layers as full ones for want of a layout.
+
+    True for a sliding-window model that does not list its windowed layers
+    (``sliding_window_pattern``).
+    """
     layers = attention_layers(meta)
-    if layers is None or not meta.head_count_kv:
+    return layers is not None and _windowed(meta, layers) is None
+
+
+def kv_elements_per_token(meta: ModelMetadata) -> int | None:
+    """K plus V elements one token occupies across all layers, or None if unknown.
+
+    Windowed layers are counted over the whole context, not the window: drove
+    starts sliding-window models with ``--swa-full`` so their prompt cache can
+    be restored, and llama-server then allocates every layer at full length
+    (without it, a windowed layer holds only the window). They have their own,
+    usually narrower, head width, and a model may give each layer its own
+    number of KV heads.
+    """
+    layers = attention_layers(meta)
+    if layers is None:
+        return None
+    if meta.head_count_kv:
+        heads: tuple[int, ...] = (meta.head_count_kv,) * layers
+    elif meta.head_count_kv_layers and len(meta.head_count_kv_layers) >= layers:
+        heads = meta.head_count_kv_layers[:layers]
+    else:
         return None
     # Like llama.cpp: a head is embedding_length / head_count wide unless the
     # file overrides the key or value length.
@@ -98,7 +135,10 @@ def kv_elements_per_token(meta: ModelMetadata) -> int | None:
     value = meta.value_length or head_dim
     if not key or not value:
         return None
-    return layers * meta.head_count_kv * (key + value)
+    full = key + value
+    narrow = (meta.key_length_swa or key) + (meta.value_length_swa or value)
+    windowed = _windowed(meta, layers) or (False,) * layers
+    return sum(h * (narrow if w else full) for h, w in zip(heads, windowed, strict=True))
 
 
 def kv_cache_bytes(meta: ModelMetadata, ctx: int, kv_type: str = "f16") -> int | None:
@@ -198,6 +238,11 @@ def plan_model(
         kv = kv_cache_bytes(meta, ctx, kv_type) or 0
         if weights_bytes + kv + RUNTIME_RESERVE_BYTES <= usable:
             break
+    if is_upper_bound(meta):
+        notes.append(
+            "This sliding-window model does not list which layers are windowed, so "
+            "every layer is counted at full width: the KV cache size is an upper bound."
+        )
     if kv_type != KV_TYPES[0]:
         notes.append(
             "The KV cache is quantized to q8_0 to fit: about half the cache memory, "

@@ -13,7 +13,7 @@ from drove.config import Config
 from drove.downloader import resolve_download
 from drove.model_config import ModelConfig, load_model_config, save_model_config
 from drove.model_store import ModelStore
-from drove.server_manager import ServerManager, _estimate_model_memory
+from drove.server_manager import ServerManager, estimate_model_memory
 from drove.workers.tts_runtime import engines
 from drove.workers.tts_runtime.worker import CathyEngine, create_tts_app
 
@@ -159,7 +159,7 @@ def test_registration_command_and_resource_reservation(tmp_path):
     )
     assert result.exit_code == 0, result.output
     primary = ModelStore(tmp_path).resolve("kitten")
-    assert _estimate_model_memory(primary) == 6144 * 1024**2
+    assert estimate_model_memory(primary) == 6144 * 1024**2
     cfg = ModelConfig(
         backend="tts",
         tts_engine="kitten",

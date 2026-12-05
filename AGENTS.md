@@ -455,7 +455,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_proxy.py`, `test_server_manager.py` (lifecycle, eviction races,
   health checks), `test_config.py`, `test_model_config.py`,
   `test_model_store.py`, `test_backend.py`, `test_asr_worker.py`,
-  `test_downloader.py`, `test_gguf.py`, `test_tuning.py`, `test_prompt_cache.py`,
+  `test_downloader.py`, `test_gguf.py` (builders shared from `gguf_helpers.py`),
+  `test_tuning.py`, `test_prompt_cache.py`,
   `test_observe.py`, `test_observe_web.py`, `test_proxy_observe.py`,
   `test_cli_models.py`, and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed

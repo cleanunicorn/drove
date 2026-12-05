@@ -34,8 +34,11 @@ _FIXED_WIDTHS = {
     11: 8,  # int64
     12: 8,  # float64
 }
+_TYPE_BOOL = 7
 _TYPE_STRING = 8
 _TYPE_ARRAY = 9
+#: struct codes of the integer value types.
+_INT_FORMATS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 10: "Q", 11: "q"}
 
 #: Key suffix every sliding-window architecture sets (gemma3.attention.sliding_window,
 #: phi3.attention.sliding_window, …).
@@ -45,18 +48,24 @@ _SLIDING_WINDOW_SUFFIX = ".attention.sliding_window"
 _CONTEXT_LENGTH_SUFFIX = ".context_length"
 
 #: Integer keys, by suffix after the architecture name, that size the KV cache.
-#: ``head_count_kv`` is a per-layer array in a few architectures; an array is
-#: skipped, which leaves the field unknown rather than guessed.
 _SHAPE_SUFFIXES = {
     ".block_count": "block_count",
     ".embedding_length": "embedding_length",
     ".attention.head_count": "head_count",
-    ".attention.head_count_kv": "head_count_kv",
     ".attention.key_length": "key_length",
     ".attention.value_length": "value_length",
     ".full_attention_interval": "full_attention_interval",
     ".nextn_predict_layers": "nextn_predict_layers",
+    ".attention.sliding_window": "sliding_window",
+    ".attention.shared_kv_layers": "shared_kv_layers",
+    ".attention.key_length_swa": "key_length_swa",
+    ".attention.value_length_swa": "value_length_swa",
 }
+
+#: Per-layer flags: true where a layer attends over the sliding window only.
+_SLIDING_PATTERN_SUFFIX = ".attention.sliding_window_pattern"
+#: A scalar in most architectures, one count per layer in a few (gemma4 12B).
+_HEAD_COUNT_KV_SUFFIX = ".attention.head_count_kv"
 
 #: String keys read by ``read_model_metadata``.
 _METADATA_STRING_KEYS = frozenset(
@@ -101,13 +110,28 @@ class _Cursor:
 
     def read_int(self, value_type: int) -> int | None:
         """Read an integer value, or None if this type is not an integer."""
-        formats = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
-        fmt = formats.get(value_type)
+        fmt = _INT_FORMATS.get(value_type)
         if fmt is None:
             self.skip_value(value_type)
             return None
         off = self._take(_FIXED_WIDTHS[value_type])
-        return int(struct.unpack_from(fmt, self._buf, off)[0])
+        return int(struct.unpack_from("<" + fmt, self._buf, off)[0])
+
+    def read_int_array(self, value_type: int) -> tuple[int, ...] | None:
+        """Read an array of integers or bools, or None (value skipped) for anything else."""
+        if value_type != _TYPE_ARRAY:
+            self.skip_value(value_type)
+            return None
+        start = self._off
+        item_type = self.u32()
+        count = self.u64()
+        fmt = _INT_FORMATS.get(item_type, "?" if item_type == _TYPE_BOOL else None)
+        if fmt is None:
+            self._off = start
+            self.skip_value(value_type)
+            return None
+        off = self._take(_FIXED_WIDTHS[item_type] * count)
+        return tuple(int(v) for v in struct.unpack_from(f"<{count}{fmt}", self._buf, off))
 
     def skip_value(self, value_type: int) -> None:
         width = _FIXED_WIDTHS.get(value_type)
@@ -191,13 +215,22 @@ class ModelMetadata:
     block_count: int | None = None
     embedding_length: int | None = None
     head_count: int | None = None
+    #: The same count for every layer, or (``head_count_kv_layers``) one per layer.
     head_count_kv: int | None = None
+    head_count_kv_layers: tuple[int, ...] | None = None
     key_length: int | None = None
     value_length: int | None = None
     #: Hybrid models attend in only one of every N blocks (qwen35).
     full_attention_interval: int | None = None
     #: Trailing prediction blocks llama-server loads no attention cache for.
     nextn_predict_layers: int | None = None
+    #: Sliding-window models: the window, the blocks that reuse another block's
+    #: cache, the narrower head of windowed layers, and which layers are windowed.
+    sliding_window: int | None = None
+    shared_kv_layers: int | None = None
+    key_length_swa: int | None = None
+    value_length_swa: int | None = None
+    sliding_window_pattern: tuple[bool, ...] | None = None
 
 
 def read_model_metadata(model_path: Path) -> ModelMetadata | None:
@@ -222,6 +255,8 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
     strings: dict[str, str] = {}
     context_lengths: dict[str, int] = {}
     shapes: dict[tuple[str, str], int] = {}
+    patterns: dict[str, tuple[bool, ...]] = {}
+    kv_heads: dict[str, tuple[int, ...]] = {}
     for _ in range(kv_count):
         key = cur.string()
         value_type = cur.u32()
@@ -231,6 +266,20 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
             value = cur.read_int(value_type)
             if value:
                 context_lengths[key.removesuffix(_CONTEXT_LENGTH_SUFFIX)] = value
+        elif key.endswith(_SLIDING_PATTERN_SUFFIX):
+            flags = cur.read_int_array(value_type)
+            if flags is not None:
+                patterns[key.removesuffix(_SLIDING_PATTERN_SUFFIX)] = tuple(map(bool, flags))
+        elif key.endswith(_HEAD_COUNT_KV_SUFFIX):
+            prefix = key.removesuffix(_HEAD_COUNT_KV_SUFFIX)
+            if value_type == _TYPE_ARRAY:
+                counts = cur.read_int_array(value_type)
+                if counts is not None:
+                    kv_heads[prefix] = counts
+            else:
+                count = cur.read_int(value_type)
+                if count is not None:
+                    shapes[prefix, "head_count_kv"] = count
         elif suffix := next((s for s in _SHAPE_SUFFIXES if key.endswith(s)), None):
             value = cur.read_int(value_type)
             if value is not None:
@@ -260,4 +309,10 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
         value_length=own.get("value_length"),
         full_attention_interval=own.get("full_attention_interval"),
         nextn_predict_layers=own.get("nextn_predict_layers"),
+        sliding_window=own.get("sliding_window"),
+        shared_kv_layers=own.get("shared_kv_layers"),
+        key_length_swa=own.get("key_length_swa"),
+        value_length_swa=own.get("value_length_swa"),
+        sliding_window_pattern=patterns.get(arch) if arch else None,
+        head_count_kv_layers=kv_heads.get(arch) if arch else None,
     )

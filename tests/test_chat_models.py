@@ -15,7 +15,7 @@ from drove.chat_models import (
     parse_models,
 )
 from drove.config import Config
-from tests.test_gguf import _kv_string, _kv_uint32, write_gguf
+from tests.gguf_helpers import kv_string, kv_uint32, write_gguf
 
 
 @pytest.mark.parametrize("extension", ["safetensors", "bin", "pt"])
@@ -112,11 +112,11 @@ def test_context_length_round_trips_from_the_catalog(tmp_path: Path) -> None:
     config = Config(models_dir=tmp_path)
     write_gguf(
         tmp_path / "trained.gguf",
-        [_kv_string("general.architecture", "qwen3"), _kv_uint32("qwen3.context_length", 32768)],
+        [kv_string("general.architecture", "qwen3"), kv_uint32("qwen3.context_length", 32768)],
     )
-    write_gguf(tmp_path / "sized.gguf", [_kv_string("general.architecture", "qwen3")])
+    write_gguf(tmp_path / "sized.gguf", [kv_string("general.architecture", "qwen3")])
     (tmp_path / "sized.toml").write_text("ctx_size = 8192\n")
-    write_gguf(tmp_path / "unknown.gguf", [_kv_string("general.architecture", "qwen3")])
+    write_gguf(tmp_path / "unknown.gguf", [kv_string("general.architecture", "qwen3")])
 
     catalog = model_catalog(config, set())
 

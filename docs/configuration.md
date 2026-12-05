@@ -351,7 +351,9 @@ drove models tune qwen --ctx 256k --apply          # save the settings to the mo
 - **Memory.** The weights and the KV cache must fit in the memory the GPU may
   use. The KV cache grows with the context and is sized from the model file:
   attention layers × KV heads × (key + value length) × context, at 2 bytes per
-  element for `f16`. The plan keeps `f16` when it fits and uses `q8_0` — about
+  element for `f16`. Sliding-window models are sized as drove starts them, with
+  the full cache their [prompt cache](#prompt-cache) needs; with `prompt_cache`
+  off they use less. The plan keeps `f16` when it fits and uses `q8_0` — about
   half the size, at some cost in speed and fidelity — only when it does not. It
   never suggests smaller weights; when nothing fits it names the largest
   context that would and saves nothing.

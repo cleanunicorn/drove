@@ -383,7 +383,7 @@ def tune_model(
     from drove.config import parse_size
     from drove.gguf import read_model_metadata
     from drove.integrations import overriding_args, request_context
-    from drove.server_manager import _estimate_model_memory
+    from drove.server_manager import estimate_model_memory
     from drove.tuning import GIB, RUNTIME_RESERVE_BYTES, TuneError, parse_tokens, plan_model
 
     primary = _find_model(_models_dir(ctx), name)
@@ -396,7 +396,7 @@ def tune_model(
         raise typer.Exit(1)
     # The model's own shards, as the eviction budget counts them (a directory
     # may hold other quantizations), plus a vision projector beside them.
-    weights = _estimate_model_memory(primary)
+    weights = estimate_model_memory(primary)
     if primary.parent != _models_dir(ctx):
         weights += sum(
             f.stat().st_size

@@ -68,7 +68,7 @@ def _prompt_cache_slug(model_name: str) -> str:
     return f"{safe}-{digest}"
 
 
-def _estimate_model_memory(model_path: Path, model_cfg: ModelConfig | None = None) -> int:
+def estimate_model_memory(model_path: Path, model_cfg: ModelConfig | None = None) -> int:
     """Estimate the memory needed to serve a model, in bytes.
 
     Uses on-disk file size as a proxy for resident weight memory: all shards
@@ -453,7 +453,7 @@ class ServerManager:
         # Validate the config (and backend choice) first too, so a broken
         # sidecar cannot evict healthy models for a start that must fail.
         model_path, model_cfg, _ = self._prepare_start(model_name)
-        incoming_bytes = _estimate_model_memory(model_path, model_cfg)
+        incoming_bytes = estimate_model_memory(model_path, model_cfg)
         await self._evict_if_needed(incoming_bytes, model_name=model_name)
         # Eviction may have released the lock to drain a busy model, and a
         # concurrent request for this model may have started it meanwhile.
@@ -687,7 +687,7 @@ class ServerManager:
 
         config_mtimes = self._get_config_mtimes(model_path)
         inst = _ModelInstance(model_name, process, port, model_path, config_mtimes, backend)
-        inst.est_memory_bytes = _estimate_model_memory(model_path, model_cfg)
+        inst.est_memory_bytes = estimate_model_memory(model_path, model_cfg)
         inst.start_stderr_reader()
         self._instances[model_name] = inst
         settled = self._starting[model_name] = asyncio.Event()

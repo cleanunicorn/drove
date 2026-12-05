@@ -23,7 +23,7 @@ from drove.model_config import (
     set_model_config_key,
 )
 from drove.model_store import ModelStore
-from drove.server_manager import ServerManager, _estimate_model_memory, _ModelInstance
+from drove.server_manager import ServerManager, _ModelInstance, estimate_model_memory
 
 
 def register(tmp_path: Path, name: str = "kokoro", **kwargs: str) -> Path:
@@ -102,9 +102,9 @@ def test_tts_config_is_never_sent_to_llama() -> None:
 
 def test_tts_memory_accounts_for_cached_weights(tmp_path: Path) -> None:
     primary = register(tmp_path)
-    assert _estimate_model_memory(primary) == 3072 * 1024**2
+    assert estimate_model_memory(primary) == 3072 * 1024**2
     set_model_config_key(primary, "tts_memory_mb", "5120")
-    assert _estimate_model_memory(primary) == 5120 * 1024**2
+    assert estimate_model_memory(primary) == 5120 * 1024**2
 
 
 @pytest.mark.parametrize("engine", ["kokoro", "qwen", "chatterbox", "fish", "kitten"])
@@ -198,7 +198,7 @@ def test_tts_global_settings_and_sidecar_precedence(tmp_path: Path) -> None:
         assert cmd[cmd.index("--language") + 1] == "English"
         assert cmd[cmd.index("--max-chunk-chars") + 1] == "300"
         assert (
-            _estimate_model_memory(primary, manager._effective_model_config(primary))
+            estimate_model_memory(primary, manager._effective_model_config(primary))
             == 512 * 1024**2
         )
         set_model_config_key(primary, "tts_device", "cuda")
@@ -206,7 +206,7 @@ def test_tts_global_settings_and_sidecar_precedence(tmp_path: Path) -> None:
         cmd = manager._build_tts_command("kokoro", primary, load_model_config(primary), 9000)
         assert cmd[cmd.index("--device") + 1] == "cuda"
         assert (
-            _estimate_model_memory(primary, manager._effective_model_config(primary))
+            estimate_model_memory(primary, manager._effective_model_config(primary))
             == 1024 * 1024**2
         )
 

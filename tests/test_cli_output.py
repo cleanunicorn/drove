@@ -624,6 +624,12 @@ def test_config_set_nested_key_keeps_siblings_and_ignores_env(
 def test_init_writes_true_defaults_not_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool, env: dict[str, str]
 ) -> None:
+    from drove.hardware import HardwareProfile
+
+    monkeypatch.setattr(
+        "drove.cli.main.detect_hardware",
+        lambda: HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * 1024**3),
+    )
     custom = tmp_path / "config.toml"
     if force:
         custom.write_text("listen_port = 7000\nidle_timeout_seconds = 5\n")

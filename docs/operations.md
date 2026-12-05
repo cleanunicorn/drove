@@ -37,15 +37,34 @@ drove config max_memory 24GB
 ```
 
 By default, one model stays loaded at a time, the idle timeout is 1,800 seconds,
-and the memory budget is unlimited. Both count and memory limits can evict
-models; `0` disables the corresponding limit. The memory budget is an estimate
-based on weights (or a per-engine TTS reservation), so allow for KV cache and
-runtime overhead. A single oversized model can still start. See
+and the memory budget is unlimited (`idle_timeout_seconds = 0` keeps loaded
+models warm indefinitely until evicted). On Apple Silicon (`auto_tune = true`),
+`drove init` and server startup automatically lift the single-model limit and
+size `max_memory` within the active Metal wired-memory ceiling so chat, draft,
+speech-to-text, and text-to-speech models stay resident together.
+
+Inspect hardware capabilities, Metal wired-memory limits, and recommended
+high-memory settings at any time:
+
+```bash
+drove doctor
+drove tune                    # preview recommended config for this Mac
+drove tune --keep-loaded --kv-quant --apply
+```
+
+On a 128 GB Mac Studio, macOS caps Metal wired memory at ~75% (96 GiB) by
+default; `drove doctor` prints the `sudo sysctl iogpu.wired_limit_mb=...`
+command to unlock ~90% (~115 GiB) when serving massive models or 256k contexts.
+Both count and memory limits can evict models; `0` disables the corresponding
+limit. The memory budget is an estimate based on weights (plus any speculative
+draft model, or a per-engine TTS reservation), so allow for KV cache and runtime
+overhead. A single oversized model can still start. See
 [Model eviction](./configuration.md#model-eviction) for the exact behavior.
 
-## Install a systemd user service
+## Install a background user service
 
-On Linux with systemd, run these targets from a repository checkout:
+On Linux (`systemd`) and macOS (`launchd`), run these targets from a repository
+checkout:
 
 ```bash
 make service-install
@@ -53,10 +72,10 @@ make service-status
 make service-logs
 ```
 
-`service-install` runs `make install`, writes
-`~/.config/systemd/user/drove.service`, and enables and starts it. Set your
-persistent config before installing the service. The generated service uses
-the standard config path unless you configure its environment separately.
+`service-install` runs `make install`, then writes and starts
+`~/.config/systemd/user/drove.service` on Linux or
+`~/Library/LaunchAgents/dev.drove.server.plist` on macOS. Set your persistent
+config before installing the service.
 
 | Task | Target |
 | --- | --- |
@@ -65,9 +84,9 @@ the standard config path unless you configure its environment separately.
 | Follow logs | `make service-logs` |
 | Stop, disable, and remove the unit | `make service-uninstall` |
 
-To run at boot without an active login, enable lingering with
-`loginctl enable-linger "$USER"`. These service targets are Linux-specific;
-on macOS, run the foreground command or use your own service manager.
+On Linux, enable boot-without-login lingering with
+`loginctl enable-linger "$USER"`. On macOS, the `launchd` user agent starts at
+login and logs to `~/Library/Logs/drove/server.log`.
 
 ## Watch server status
 

@@ -11,6 +11,7 @@ from typing import Annotated, NoReturn
 import typer
 
 from drove.cli.completions import completions_app
+from drove.cli.doctor import doctor, tune
 from drove.cli.integrate import integrate
 from drove.cli.models import _complete_model_name, models_app
 from drove.cli.output import console, error, fields, heading, info, success, unknown, warning
@@ -23,6 +24,7 @@ from drove.config import (
     set_config_value,
     write_default_config,
 )
+from drove.hardware import detect_hardware
 
 app = typer.Typer(
     name="drove",
@@ -34,6 +36,8 @@ app.add_typer(completions_app, name="completions")
 app.add_typer(server_app, name="server")
 app.add_typer(server_app, name="serve", hidden=True)
 app.command("integrate")(integrate)
+app.command("doctor")(doctor)
+app.command("tune")(tune)
 
 
 def _version_callback(value: bool) -> None:
@@ -471,10 +475,18 @@ def init_config(
     force: Annotated[
         bool, typer.Option("--force", "-f", help="Overwrite existing config.")
     ] = False,
+    auto_tune: Annotated[
+        bool,
+        typer.Option(
+            "--auto-tune/--no-auto-tune",
+            help="Detect Apple Silicon & unified RAM and write tuned defaults automatically.",
+        ),
+    ] = True,
 ) -> None:
     """Create the config file at its default location with all default values.
 
     Writes to ~/.config/drove/config.toml (or the path from --config / DROVE_CONFIG).
+    On Apple Silicon, unified-memory residency and Metal defaults are applied automatically.
     """
     cfg_path: Path = ctx.obj["config_path"]
 
@@ -484,8 +496,12 @@ def init_config(
         )
         raise typer.Exit(1)
 
+    hw = detect_hardware() if auto_tune else None
     try:
-        conf = write_default_config(cfg_path)
+        conf = write_default_config(cfg_path, hardware=hw)
+        if not auto_tune:
+            set_config_value("auto_tune", False, cfg_path)
+            conf = conf.model_copy(update={"auto_tune": False})
     except OSError as exc:
         error(
             f"Could not write configuration: {exc}",
@@ -493,15 +509,20 @@ def init_config(
         )
         raise typer.Exit(1) from exc
     out = console()
-    fields(
-        out,
-        [
-            ("Config", cfg_path),
-            ("Models", conf.models_dir),
-            ("Listen", f"{conf.listen_host}:{conf.listen_port}"),
-            ("Idle timeout", f"{conf.idle_timeout_seconds} seconds"),
-        ],
-    )
+    summary_rows: list[tuple[str, object]] = [
+        ("Config", cfg_path),
+        ("Models", conf.models_dir),
+        ("Listen", f"{conf.listen_host}:{conf.listen_port}"),
+        ("Idle timeout", f"{conf.idle_timeout_seconds} seconds"),
+    ]
+    if hw is not None and hw.is_apple_silicon:
+        summary_rows.append(
+            (
+                "Apple Silicon",
+                f"{hw.chip_brand or 'arm64'} · max_memory={conf.max_memory} · flash_attn=on",
+            )
+        )
+    fields(out, summary_rows)
     success(
         f"Config written to {cfg_path}.", next_step="Review drove config, then start drove server."
     )

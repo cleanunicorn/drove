@@ -64,9 +64,10 @@ not the example budget in the next section.
 | `llama_server_host` | `127.0.0.1` | Backend bind address |
 | `startup_timeout_seconds` | `300` | Wait for backend health |
 | `speech_timeout_seconds` | `600` | Read timeout for speech synthesis |
-| `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown |
+| `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown (`0` = never unload on idle) |
 | `max_loaded_models` | `1` | Concurrent model count (`0` = unlimited) |
 | `max_memory` | `"0"` | Estimated combined model memory budget (`"0"` = unlimited) |
+| `auto_tune` | `true` | Auto-apply Apple Silicon unified-memory & Metal defaults when unset |
 | `observe` | `false` | Save request/response logs |
 | `observe_dir` | `~/.local/share/drove/observe` | Request log storage |
 | `observe_max_age_days` | `30` | Delete observe records older than this many days (`0` = keep forever) |
@@ -79,6 +80,15 @@ not the example budget in the next section.
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
 | `llama_server.n_gpu_layers` | `-1` | Default GPU layer offload |
 | `llama_server.threads` | unset | Default backend thread count |
+| `llama_server.flash_attn` | unset | Default Flash Attention mode (`on`, `off`, `auto`) |
+| `llama_server.cache_reuse` | unset | Default min chunk size reused via KV shifting |
+| `llama_server.cache_ram` | unset | Default RAM prompt cache size in MiB |
+| `llama_server.cache_type_k` | unset | Default K-cache quantization (e.g. `q8_0`) |
+| `llama_server.cache_type_v` | unset | Default V-cache quantization (e.g. `q8_0`) |
+| `llama_server.batch_size` | unset | Default logical prefill batch size |
+| `llama_server.ubatch_size` | unset | Default physical micro-batch size |
+| `llama_server.no_warmup` | unset | Skip startup warmup pass when `true` |
+| `llama_server.mlock` | unset | Lock model weights in RAM when `true` |
 
 ### Saved shell command grants
 
@@ -310,13 +320,18 @@ Only keys declared in `ModelConfig` are accepted; unknown keys are silently igno
 
 Supported keys:
 
-- Context and memory: `ctx_size`, `n_gpu_layers`, `main_gpu`, `tensor_split`, `load_mode`
+- Context and memory: `ctx_size`, `n_gpu_layers`, `main_gpu`, `tensor_split`, `load_mode`, `mlock`, `no_warmup`
 - Batching: `batch_size`, `ubatch_size`, `n_parallel` (→ `--parallel`)
 - Sampling defaults: `temp`, `top_p`, `top_k`
 - Performance: `threads`, `threads_batch`, `flash_attn`
+- Speculative decoding: `model_draft` (a local drove model name or file inside `models_dir`),
+  `n_gpu_layers_draft` (→ `--gpu-layers-draft`, defaults to `n_gpu_layers` when set),
+  `ctx_size_draft`, `draft_max`, `draft_min`, `draft_p_min`, `spec_type`
+  (`none`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache`),
+  `spec_ngram_size_n`, `spec_ngram_size_m`
 - Prompt cache: `cache_prompt`, `cache_reuse`, `cache_ram`, `ctx_checkpoints`,
   `context_shift`, `swa_full`
-- KV quantization: `cache_type_k`, `cache_type_v`
+- KV quantization: `cache_type_k`, `cache_type_v`, `mlx_kv_bits` (MLX backend)
 - Rope scaling: `rope_freq_base`, `rope_freq_scale`
 - Multimodal: `mmproj`
 - Escape hatch: `extra_args`
@@ -349,9 +364,10 @@ From the CLI the value is split shell-style:
 drove models config mymodel extra_args "--lora /models/adapter.gguf"
 ```
 
-Drove-specific keys (never passed to llama-server): `backend` (`llama`, `asr`, or
-`tts`), `asr_model`, `asr_quantization` — see [Speech-to-text](./speech-to-text.md) —
-and the text-to-speech keys below.
+Drove-specific keys (never passed to llama-server): `backend` (`llama`, `mlx`, `asr`, or
+`tts`), `mlx_kv_bits`, `asr_model`, `asr_quantization`, `asr_device` (`auto`, `cpu`,
+`coreml`, `cuda`) — see [Speech-to-text](./speech-to-text.md) — and the text-to-speech
+keys below.
 
 ### Text-to-speech keys
 
@@ -362,7 +378,7 @@ by hand or with `drove models config <name> <key> <value>` to change them.
 |--|--|
 | `tts_engine` | `kokoro`, `qwen`, `chatterbox`, `fish`, or `kitten`. |
 | `tts_voice` | Default voice: a preset (`af_heart`, `Ryan`, …), an alias (`male`, `female`, `british-male`, `british-female`), a Kokoro blend (`af_heart:2,af_bella:1`), or an absolute reference WAV path. Defaults to `female`. |
-| `tts_device` | `auto` (CUDA if available, else CPU), `cpu`, `cuda`, or `mps`. Defaults to `auto`. |
+| `tts_device` | `auto` (`cuda` if available, else `mps` on Apple Silicon, else `cpu`), `cpu`, `cuda`, or `mps`. Defaults to `auto`. |
 | `tts_model_dir` | Directory with downloaded weights, relative to the sidecar or absolute. Unset means the Hugging Face cache. |
 | `tts_language` | Qwen3-TTS language, e.g. `English`. |
 | `tts_max_chunk_chars` | Maximum characters synthesized per chunk (at least 150). |

@@ -109,6 +109,10 @@ _MODEL_EXTS = {".gguf"}
 _TTS_WEIGHT_EXTS = {".safetensors", ".bin", ".pt", ".pth"}
 _TTS_SUPPORT_EXTS = {".json", ".txt", ".model", ".tiktoken", ".yaml", ".yml", ".jinja"}
 
+# Apple Silicon MLX weights and tokenizer/config support files.
+_MLX_WEIGHT_EXTS = {".safetensors"}
+_MLX_SUPPORT_EXTS = {".json", ".txt", ".model", ".tiktoken", ".yaml", ".yml", ".jinja"}
+
 # ONNX weights (".data" covers external-data files like model.onnx.data).
 _ONNX_EXTS = {".onnx", ".onnx_data", ".data"}
 
@@ -292,8 +296,10 @@ class DownloadPlan:
         extra_files: dict[str, int] | None = None,
         onnx_files: dict[str, int] | None = None,
         tts_engine: str | None = None,
+        mlx_model: bool = False,
     ) -> None:
         self.tts_engine = tts_engine
+        self.mlx_model = mlx_model
         self.repo_id = repo_id
         self.files = files  # preserves insertion order
         self.local_name = local_name
@@ -317,6 +323,11 @@ class DownloadPlan:
     def is_tts(self) -> bool:
         """True when the plan preserves a speech engine's repository layout."""
         return self.tts_engine is not None
+
+    @property
+    def is_mlx(self) -> bool:
+        """True when the plan downloads an Apple Silicon MLX repository."""
+        return self.mlx_model
 
     @property
     def total_bytes(self) -> int:
@@ -358,16 +369,22 @@ class DownloadPlan:
         targets = [dest / ".cache", dest / MANIFEST_NAME]
         for repo_file in self._all_remote_files():
             targets += [self._local_path(repo_file, models_dir), dest / repo_file]
-        if self.is_tts or self.file_names:
-            entry = "model.tts" if self.is_tts else Path(first_shard(self.file_names)).name
+        if self.is_tts or self.is_mlx or self.file_names:
+            entry = (
+                "model.tts"
+                if self.is_tts
+                else "model.mlx"
+                if self.is_mlx
+                else Path(first_shard(self.file_names)).name
+            )
             targets += [dest / entry, (dest / entry).with_suffix(".toml")]
         seen: set[Path] = set()
         for target in targets:
             _check_tree(models_dir, target, seen)
 
     def _local_path(self, repo_file: str, models_dir: Path) -> Path:
-        """Return the local path, preserving TTS repository directories."""
-        if self.is_tts:
+        """Return the local path, preserving TTS and MLX repository directories."""
+        if self.is_tts or self.is_mlx:
             _validate_relative_path(repo_file)
             return self.destination(models_dir) / repo_file
         return self.destination(models_dir) / Path(repo_file).name
@@ -502,7 +519,12 @@ class DownloadPlan:
             # Flatten any repo subdirectory structure
             downloaded_path = Path(downloaded)
             flat_path = dest / downloaded_path.name
-            if not self.is_tts and downloaded_path != flat_path and downloaded_path.exists():
+            if (
+                not self.is_tts
+                and not self.is_mlx
+                and downloaded_path != flat_path
+                and downloaded_path.exists()
+            ):
                 downloaded_path.rename(flat_path)
             finished += sizes[repo_file]
             if event_cb:
@@ -543,14 +565,53 @@ class DownloadPlan:
             primary.touch()
             write_state(dest, "complete", expected)
             return primary
+        if self.is_mlx:
+            if event_cb:
+                event_cb(
+                    DownloadEvent(
+                        "model.mlx",
+                        total_count,
+                        total_count,
+                        "configuring",
+                        finished,
+                        self.total_bytes,
+                    )
+                )
+            from drove.model_config import load_model_config, save_model_config
+
+            primary = dest / "model.mlx"
+            cfg = load_model_config(primary)
+            save_model_config(primary, cfg.model_copy(update={"backend": "mlx"}))
+            primary.touch()
+            write_state(dest, "complete", expected)
+            return primary
         write_state(dest, "complete", expected)
         return dest / Path(first_shard(self.file_names)).name
+
+
+def is_mlx_repo(
+    repo_id: str,
+    *,
+    tags: list[str] | None = None,
+    library_name: str | None = None,
+) -> bool:
+    """True when HuggingFace metadata identifies an Apple Silicon MLX repository."""
+    lower = repo_id.strip().lower()
+    if lower.startswith("mlx-community/"):
+        return True
+    if library_name and library_name.lower() == "mlx":
+        return True
+    if tags and "mlx" in {t.lower() for t in tags}:
+        return True
+    return False
 
 
 def resolve_download(
     model_ref: str,
     name_override: str | None = None,
     tts_engine: str | None = None,
+    *,
+    backend: str | None = None,
 ) -> DownloadPlan:
     """Resolve a model reference to a DownloadPlan without downloading.
 
@@ -558,19 +619,32 @@ def resolve_download(
     Raises ValueError if no matching files are found.
     """
     repo_id, quant = parse_model_ref(model_ref)
+    if backend is not None and backend not in {"llama", "mlx", "asr", "tts"}:
+        raise ValueError(f"Unknown backend '{backend}'. Valid backends: asr, llama, mlx, tts")
     engine = tts_engine or infer_tts_engine(repo_id)
     if engine:
         if quant:
             raise ValueError("TTS repositories do not support quantization tags.")
         return _resolve_tts_download(repo_id, engine, name_override)
+    if backend == "mlx" or repo_id.strip().lower().startswith("mlx-community/"):
+        if quant:
+            raise ValueError(
+                "MLX repositories publish one quantization per repo (e.g. "
+                "mlx-community/Qwen3-32B-4bit); omit :QUANT."
+            )
+        return _resolve_mlx_download(repo_id, name_override)
     files, mmproj_files, extra_files = _fetch_files_with_sizes(repo_id)
 
     if not files:
+        if backend is None:
+            mlx_plan = _try_resolve_tagged_mlx(repo_id, name_override, quant)
+            if mlx_plan is not None:
+                return mlx_plan
         raise ValueError(
-            f"No GGUF or ONNX model files found in repo '{repo_id}'. drove serves GGUF "
-            "(text and vision) and ONNX (speech-to-text) weights and does not convert "
-            "other formats such as safetensors; download a GGUF build of this model "
-            "instead (often published as a separate '-GGUF' repository)."
+            f"No GGUF, MLX, or ONNX model files found in repo '{repo_id}'. drove serves GGUF "
+            "(text and vision), MLX (Apple Silicon), and ONNX (speech-to-text) weights and "
+            "does not convert raw PyTorch checkpoints; download a '-GGUF' or 'mlx-community' "
+            "build of this model instead."
         )
 
     onnx_files: dict[str, int] = {}
@@ -696,4 +770,51 @@ def _resolve_tts_download(repo_id: str, engine: str, name: str | None) -> Downlo
         local_name=local_name,
         sharded=False,
         tts_engine=engine,
+    )
+
+
+def _try_resolve_tagged_mlx(
+    repo_id: str, name_override: str | None, quant: str | None
+) -> DownloadPlan | None:
+    """Fallback check: inspect HF tags/library_name when a repo has no GGUF/ONNX files."""
+    info = HfApi().model_info(repo_id, files_metadata=True)
+    tags = list(getattr(info, "tags", None) or [])
+    library_name = getattr(info, "library_name", None)
+    if not is_mlx_repo(repo_id, tags=tags, library_name=library_name):
+        return None
+    if quant:
+        raise ValueError(
+            "MLX repositories publish one quantization per repo (e.g. "
+            "mlx-community/Qwen3-32B-4bit); omit :QUANT."
+        )
+    return _build_mlx_plan(repo_id, info, name_override)
+
+
+def _resolve_mlx_download(repo_id: str, name: str | None) -> DownloadPlan:
+    info = HfApi().model_info(repo_id, files_metadata=True)
+    return _build_mlx_plan(repo_id, info, name)
+
+
+def _build_mlx_plan(repo_id: str, info: object, name: str | None) -> DownloadPlan:
+    local_name = validate_model_name(name if name is not None else repo_id)
+    weights: dict[str, int] = {}
+    support: dict[str, int] = {}
+    siblings = getattr(info, "siblings", None) or []
+    for file in siblings:
+        path = file.rfilename
+        _validate_relative_path(path)
+        suffix = PurePosixPath(path).suffix.lower()
+        if suffix in _MLX_WEIGHT_EXTS:
+            weights[path] = file.size or 0
+        elif suffix in _MLX_SUPPORT_EXTS:
+            support[path] = file.size or 0
+    if not weights:
+        raise ValueError(f"No MLX .safetensors weights found in repo '{repo_id}'.")
+    return DownloadPlan(
+        repo_id=repo_id,
+        files=weights,
+        extra_files=support,
+        local_name=local_name,
+        sharded=is_sharded(list(weights.keys())),
+        mlx_model=True,
     )

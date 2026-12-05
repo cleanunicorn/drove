@@ -203,11 +203,16 @@ def _synthesize(engine: Any, text: str, synth: Any) -> Any:
         group = pending.pop(0)
         try:
             yield from synth(group)
-        except torch.cuda.OutOfMemoryError:
-            if engine.chunk_limit <= CHUNK_FLOOR:
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            is_cuda_oom = isinstance(exc, torch.cuda.OutOfMemoryError)
+            is_mps_oom = "MPS backend out of memory" in str(exc)
+            if not (is_cuda_oom or is_mps_oom) or engine.chunk_limit <= CHUNK_FLOOR:
                 raise
             engine.chunk_limit = max(CHUNK_FLOOR, engine.chunk_limit // 2)
-            torch.cuda.empty_cache()
+            if is_cuda_oom:
+                torch.cuda.empty_cache()
+            elif hasattr(torch, "mps"):
+                torch.mps.empty_cache()
             print(
                 f"\nnote: GPU out of memory; continuing with smaller chunks "
                 f"(--max-chunk-chars {engine.chunk_limit})",
@@ -340,7 +345,7 @@ class KokoroEngine:
 
     def paragraph(self, text: str) -> Any:
         for _, _, audio in self.pipeline(text, voice=self.voice, speed=self.speed):
-            yield audio.numpy()
+            yield audio.detach().cpu().numpy() if hasattr(audio, "cpu") else audio.numpy()
 
 
 class QwenEngine:

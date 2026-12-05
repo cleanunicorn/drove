@@ -20,14 +20,16 @@ from __future__ import annotations
 
 import argparse
 import array
+import inspect
 import io
 import logging
 import shutil
 import subprocess
 import tempfile
 import wave
+from importlib import import_module
 from pathlib import Path
-from typing import Annotated, Protocol
+from typing import Annotated, Any, Protocol
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
@@ -49,10 +51,40 @@ class AsrEngine(Protocol):
     def recognize(self, wav_path: str) -> str: ...
 
 
+def select_onnx_providers(device: str, available: list[str] | None = None) -> list[str]:
+    """Choose ONNX Runtime execution providers for *device* with CPU fallback."""
+    if device == "cpu":
+        return ["CPUExecutionProvider"]
+    if available is None:
+        try:
+            ort = import_module("onnxruntime")
+            available = list(ort.get_available_providers())
+        except Exception:
+            available = ["CPUExecutionProvider"]
+    avail_set = set(available)
+    if device == "cuda" and "CUDAExecutionProvider" in avail_set:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    if device == "coreml" and "CoreMLExecutionProvider" in avail_set:
+        return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    if device == "auto":
+        if "CUDAExecutionProvider" in avail_set:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if "CoreMLExecutionProvider" in avail_set:
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
 class OnnxAsrEngine:
     """Recognition engine backed by onnx-asr (imported lazily)."""
 
-    def __init__(self, model_type: str, model_dir: Path, quantization: str | None = None) -> None:
+    def __init__(
+        self,
+        model_type: str,
+        model_dir: Path,
+        quantization: str | None = None,
+        *,
+        device: str = "auto",
+    ) -> None:
         try:
             import onnx_asr
         except ModuleNotFoundError as e:
@@ -60,8 +92,33 @@ class OnnxAsrEngine:
                 "The 'onnx-asr' package is required for speech-to-text models. "
                 "Install drove with the asr extra: pip install 'drove[asr]'"
             ) from e
-        logger.info("Loading ASR model %s from %s", model_type, model_dir)
-        self._model = onnx_asr.load_model(model_type, str(model_dir), quantization=quantization)
+        providers = select_onnx_providers(device)
+        logger.info("Loading ASR model %s from %s (providers=%s)", model_type, model_dir, providers)
+        load_kwargs: dict[str, Any] = {"quantization": quantization}
+        try:
+            sig = inspect.signature(onnx_asr.load_model)
+            accepts_providers = "providers" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except TypeError, ValueError:
+            accepts_providers = False
+
+        if accepts_providers and providers != ["CPUExecutionProvider"]:
+            try:
+                self._model = onnx_asr.load_model(
+                    model_type, str(model_dir), providers=providers, **load_kwargs
+                )
+                logger.info("ASR model loaded with %s", providers[0])
+                return
+            except Exception as exc:
+                logger.warning(
+                    "Falling back to CPUExecutionProvider after %s failed: %s",
+                    providers[0],
+                    exc,
+                )
+        if accepts_providers:
+            load_kwargs["providers"] = ["CPUExecutionProvider"]
+        self._model = onnx_asr.load_model(model_type, str(model_dir), **load_kwargs)
         logger.info("ASR model loaded")
 
     def recognize(self, wav_path: str) -> str:
@@ -259,6 +316,12 @@ def main(argv: list[str] | None = None) -> None:
         "--model-type", required=True, help="onnx-asr model type, e.g. nemo-parakeet-tdt-0.6b-v3."
     )
     parser.add_argument("--quantization", default=None, help="Optional quantization, e.g. int8.")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        choices=("auto", "cpu", "coreml", "cuda"),
+        help="Execution provider preference (auto, cpu, coreml, cuda).",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args(argv)
@@ -267,7 +330,12 @@ def main(argv: list[str] | None = None) -> None:
 
     # Load the model before binding the port: drove polls /health until the
     # socket answers, so a late bind acts as the readiness barrier.
-    engine = OnnxAsrEngine(args.model_type, args.model_dir, args.quantization)
+    if args.device == "auto":
+        engine = OnnxAsrEngine(args.model_type, args.model_dir, args.quantization)
+    else:
+        engine = OnnxAsrEngine(
+            args.model_type, args.model_dir, args.quantization, device=args.device
+        )
     app = create_asr_app(engine, model_name=args.model_type)
 
     import uvicorn

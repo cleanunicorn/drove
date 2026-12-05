@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import tomli_w
 from pydantic import Field, ValidationError, field_validator
@@ -18,6 +18,9 @@ from pydantic_settings import (
     SettingsError,
     TomlConfigSettingsSource,
 )
+
+if TYPE_CHECKING:
+    from drove.hardware import HardwareProfile
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "drove" / "config.toml"
 LEGACY_CONFIG_PATH = Path.home() / ".config" / "vllama" / "config.toml"
@@ -69,6 +72,24 @@ class LlamaServerDefaults(BaseSettings):
 
     n_gpu_layers: int = -1
     threads: int | None = None
+    flash_attn: str | None = None
+    cache_reuse: int | None = None
+    cache_ram: int | None = None
+    cache_type_k: str | None = None
+    cache_type_v: str | None = None
+    batch_size: int | None = None
+    ubatch_size: int | None = None
+    no_warmup: bool | None = None
+    mlock: bool | None = None
+
+    @field_validator("flash_attn", mode="before")
+    @classmethod
+    def _coerce_flash_attn(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            return "on" if v else "off"
+        return str(v)
 
 
 ChatHint = Literal["send", "newline", "commands", "details", "stop"]
@@ -104,9 +125,13 @@ class Config(BaseSettings):
     llama_server_bin: str = "llama-server"
     startup_timeout_seconds: int = 300  # max wait for llama-server to become healthy
     speech_timeout_seconds: int = Field(default=600, gt=0)  # read timeout for buffered speech
-    idle_timeout_seconds: int = 1800  # 30 minutes
+    idle_timeout_seconds: int = Field(default=1800, ge=0)  # 30 minutes; 0 = never unload on idle
     max_loaded_models: int = 1
     max_memory: str = "0"  # combined memory budget for loaded models, e.g. "24GB"; "0" = unlimited
+    # Automatically apply Apple Silicon unified-memory defaults (Metal Flash
+    # Attention, KV reuse, P-core thread count, multi-model memory budget) when
+    # running on macOS arm64 unless explicitly overridden in config or env.
+    auto_tune: bool = True
     # Persist each model's prompt (KV) cache to disk across idle shutdowns, so a
     # woken model does not have to re-process a prompt it already saw. On by
     # default; the TTL is what keeps the cache directory from growing forever.
@@ -301,10 +326,16 @@ def save_tui_completed_hints(hints: list[ChatHint], path: Path | None = None) ->
     set_config_value("tui_completed_hints", sorted(hints), path)
 
 
-def write_default_config(path: Path | None = None) -> Config:
+def write_default_config(
+    path: Path | None = None,
+    *,
+    hardware: HardwareProfile | None = None,
+) -> Config:
     """Overwrite the config file with every setting at its built-in default.
 
-    Env overrides are ignored: this is what ``drove init`` writes. Returns the defaults.
+    When *hardware* is an Apple Silicon profile, hardware-tuned values for
+    unified-memory residency and Metal execution are layered onto the defaults.
+    Env overrides are ignored: this is what ``drove init`` writes.
     """
     defaults = _FileConfig()
     data: dict[str, Any] = {
@@ -322,6 +353,7 @@ def write_default_config(path: Path | None = None) -> Config:
         "idle_timeout_seconds": defaults.idle_timeout_seconds,
         "max_loaded_models": defaults.max_loaded_models,
         "max_memory": defaults.max_memory,
+        "auto_tune": defaults.auto_tune,
         "prompt_cache": defaults.prompt_cache,
         "prompt_cache_dir": str(defaults.prompt_cache_dir),
         "prompt_cache_ttl_seconds": defaults.prompt_cache_ttl_seconds,
@@ -333,8 +365,16 @@ def write_default_config(path: Path | None = None) -> Config:
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },
     }
-    _write_config_file(data, resolve_config_path(path))
-    return defaults
+    if hardware is not None:
+        overrides = hardware.recommended_config_overrides()
+        llama_overrides = overrides.pop("llama_server", None)
+        data.update(overrides)
+        if isinstance(llama_overrides, dict):
+            data["llama_server"].update(llama_overrides)
+    config_path = resolve_config_path(path)
+    validated = _validate_file_data(data, config_path)
+    _write_config_file(data, config_path)
+    return validated
 
 
 def _write_config_file(data: dict[str, Any], config_path: Path) -> None:

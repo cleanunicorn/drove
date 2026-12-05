@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Apple Silicon unified-memory auto-tuning (`auto_tune = true` on `drove init` and
+  server startup): macOS arm64 hosts automatically lift the single-model eviction cap,
+  size `max_memory` within the Metal wired-memory ceiling, pin CPU threads to performance
+  cores, and enable Metal Flash Attention, KV block shifting (`cache_reuse`), and a larger
+  in-RAM prompt cache (`cache_ram`).
+- Added a native Apple Silicon MLX backend (`backend = "mlx"` and `.mlx` model markers)
+  with `mlx-community/*` Hugging Face downloads, OpenAI streaming chat and completions,
+  in-memory prefix KV-cache reuse across turns, disk prompt-cache persistence across idle
+  shutdowns, speculative decoding, and agent catalog integration.
+- Added speculative decoding settings to per-model configuration: local draft models
+  resolved from the model store (`model_draft`, `n_gpu_layers_draft`, `ctx_size_draft`,
+  `draft_max`, `draft_min`, `draft_p_min`) and model-free n-gram lookup decoding
+  (`spec_type`, `spec_ngram_size_n`, `spec_ngram_size_m`), counting draft weights against
+  `max_memory`.
+- Added `drove doctor` and `drove tune` (`--memory`, `--wired-limit-mb`, `--perf-cores`,
+  `--keep-loaded`, `--kv-quant`, `--apply`) to inspect hardware acceleration, surface
+  macOS `iogpu.wired_limit_mb` guidance for high-RAM Mac Studio setups, and write tuned
+  `config.toml` profiles.
+- Added macOS `launchd` user-agent support (`~/Library/LaunchAgents/dev.drove.server.plist`)
+  to `make service-install` and its companion `service-*` targets.
+
+### Changed
+
+- Selected Apple Silicon Metal (`mps`) automatically when `tts_device` is `auto` (with
+  MPS out-of-memory chunk recovery and CPU op fallback), and preferred ONNX Runtime's
+  `CoreMLExecutionProvider` for speech-to-text on macOS arm64 (`asr_device`).
+- Treated `idle_timeout_seconds = 0` as keeping loaded models warm indefinitely until
+  evicted by count or memory limits.
+- Capped quantization picker RAM guidance on Apple Silicon at the active Metal
+  wired-memory budget so oversized variants are flagged accurately.
+
 ## v0.16.1 (2026-11-27)
 
 ### Changed

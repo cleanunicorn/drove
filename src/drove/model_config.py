@@ -26,6 +26,8 @@ _DROVE_ONLY_FIELDS = frozenset(
         "backend",
         "asr_model",
         "asr_quantization",
+        "asr_device",
+        "mlx_kv_bits",
         "tts_engine",
         "tts_voice",
         "tts_device",
@@ -43,7 +45,19 @@ _DROVE_ONLY_FIELDS = frozenset(
 _NEGATABLE_FIELDS = frozenset({"cache_prompt", "context_shift"})
 
 #: Keys whose llama-server flag is not the snake_case → --kebab-case default.
-_FLAG_OVERRIDES = {"n_parallel": "--parallel"}
+_FLAG_OVERRIDES = {
+    "n_parallel": "--parallel",
+    "n_gpu_layers_draft": "--gpu-layers-draft",
+}
+
+SpecType = Literal[
+    "none",
+    "ngram-simple",
+    "ngram-map-k",
+    "ngram-map-k4v",
+    "ngram-mod",
+    "ngram-cache",
+]
 
 
 class ModelConfig(BaseModel):
@@ -108,6 +122,19 @@ class ModelConfig(BaseModel):
 
     # Model loading (auto, none, mmap, mlock, mmap+mlock, dio)
     load_mode: str | None = None
+    mlock: bool | None = None
+    no_warmup: bool | None = None
+
+    # Speculative decoding (draft model or model-free n-gram / prompt lookup)
+    model_draft: str | None = None
+    n_gpu_layers_draft: int | None = None  # → --gpu-layers-draft
+    ctx_size_draft: int | None = Field(default=None, ge=0)
+    draft_max: int | None = Field(default=None, ge=1)
+    draft_min: int | None = Field(default=None, ge=0)
+    draft_p_min: float | None = Field(default=None, ge=0.0, le=1.0)
+    spec_type: SpecType | None = None
+    spec_ngram_size_n: int | None = Field(default=None, ge=1)
+    spec_ngram_size_m: int | None = Field(default=None, ge=1)
 
     # Multimodal
     mmproj: str | None = None
@@ -117,9 +144,11 @@ class ModelConfig(BaseModel):
     extra_args: list[str] | None = None
 
     # Drove-specific settings (never passed to llama-server)
-    backend: str | None = None  # "llama" (default), "asr", or "tts"
+    backend: str | None = None  # "llama" (default), "mlx", "asr", or "tts"
     asr_model: str | None = None  # onnx-asr model type, e.g. "nemo-parakeet-tdt-0.6b-v3"
     asr_quantization: str | None = None  # e.g. "int8"
+    asr_device: Literal["auto", "cpu", "coreml", "cuda"] | None = None
+    mlx_kv_bits: int | None = Field(default=None, ge=2, le=8)
 
     tts_engine: Literal["kokoro", "qwen", "chatterbox", "fish", "kitten"] | None = None
     tts_voice: str | None = None
@@ -195,7 +224,14 @@ def _coerce_config_value(key: str, value: str) -> Any:
         raise ValueError(f"Unknown config key '{key}'. Valid keys: {valid}")
 
     _validate_drove_key(key, value)
-    if key.startswith("tts_"):
+    if key.startswith(("tts_", "spec_")) or key in {
+        "asr_device",
+        "mlx_kv_bits",
+        "ctx_size_draft",
+        "draft_max",
+        "draft_min",
+        "draft_p_min",
+    }:
         validated = ModelConfig.model_validate({key: value})
         return getattr(validated, key)
 

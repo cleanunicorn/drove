@@ -17,11 +17,17 @@ tag, repositories with several variants show a picker. Partial downloads
 resume; rerun the same command after an interrupted transfer. Sharded weights
 are kept together, and multimodal projectors are detected automatically.
 
-drove downloads GGUF weights for text and vision models and ONNX weights for
-speech-to-text; text-to-speech repositories keep their engine's own files. It
-never converts weights: a repository that only holds safetensors, `.bin` or
-`.pt` files is refused before anything is downloaded. Look for a GGUF build of
-the model instead, often published as a separate `-GGUF` repository.
+drove downloads GGUF weights for `llama-server` (text and vision), native MLX
+safetensors on Apple Silicon (`mlx-community/*` or `--backend mlx`), and ONNX
+weights for speech-to-text; text-to-speech repositories keep their engine's own
+files. It never converts raw PyTorch checkpoints: a non-MLX repository that only
+holds safetensors, `.bin` or `.pt` files is refused before anything is
+downloaded. Look for a `-GGUF` or `mlx-community` build of the model instead.
+
+```bash
+# Native Apple Silicon MLX model
+drove models download mlx-community/Qwen3-32B-4bit --name qwen-mlx
+```
 
 An interrupted download is not listed, offered to agents or served until it
 finishes. Each download records its expected files in a hidden
@@ -116,6 +122,22 @@ inherit it:
 drove models config --global ctx_size 16384
 drove models config qwen --unset ctx_size
 drove models config qwen
+```
+
+### Speculative decoding
+
+On high-memory machines (such as a 128 GB Mac Studio), pair a large target model
+with a small draft model from the same family—or enable model-free n-gram prompt
+lookup—to multiply generation throughput:
+
+```bash
+# Draft-model speculative decoding (works with both llama-server and MLX)
+drove models download unsloth/Qwen3-0.6B-GGUF:Q4_K_M --name qwen-draft
+drove models config qwen model_draft qwen-draft
+drove models config qwen draft_max 16
+
+# Model-free n-gram lookup (ideal for code edits and agent loops)
+drove models config qwen spec_type ngram-simple
 ```
 
 Effective values are resolved in this order, highest priority first:

@@ -154,6 +154,18 @@ def _slot_context(cfg: ModelConfig, per_slot: int, training_ctx: int | None) -> 
     return max(per_slot, 1)
 
 
+def request_context(
+    config: Config, primary: Path, settings: dict[str, Any], total: int, training_ctx: int | None
+) -> int:
+    """The context one request gets once *settings* join the model's effective config.
+
+    Smaller than *total* when ``n_parallel`` (in the sidecar, ``_global.toml`` or
+    ``extra_args``) divides the context between slots.
+    """
+    cfg = _effective_model_config(config, primary).model_copy(update=settings)
+    return _slot_context(cfg, total, training_ctx)
+
+
 def _output_budget(context_window: int) -> int:
     """A quarter of the context within [MIN, MAX], but never more than half of it."""
     budget = max(MIN_OUTPUT_TOKENS, min(context_window // 4, MAX_OUTPUT_TOKENS))

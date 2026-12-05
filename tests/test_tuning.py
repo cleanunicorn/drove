@@ -99,13 +99,13 @@ def test_full_context_plan_on_128_gb() -> None:
     assert plan.fits
     assert plan.kv_type == "f16"
     assert plan.kv_bytes == 16 * GIB
-    # Two full-context conversations: llama-server's 8 GiB default holds none.
+    # Two full-context conversations with checkpoint headroom: llama-server's
+    # 8 GiB default holds none.
     assert plan.settings == {
         "ctx_size": 262144,
         "cache_type_k": "f16",
         "cache_type_v": "f16",
-        "cache_reuse": 256,
-        "cache_ram": 32 * 1024,
+        "cache_ram": 48 * 1024,
     }
     assert plan.cached_conversations == 2
     assert plan.notes == ()
@@ -181,13 +181,13 @@ def test_tune_prints_the_plan_without_saving(tmp_path: Path, monkeypatch) -> Non
     primary = _qwen_gguf(tmp_path)
 
     result = CliRunner().invoke(
-        app, ["models", "tune", "qwen", "--ctx", "256k", "--memory", "128GB"]
+        app, ["models", "tune", "qwen", "--ctx", "256k", "--memory", "128GiB"]
     )
 
     assert result.exit_code == 0, result.output
     assert "262,144 tokens" in result.output
     assert "24.0 GiB (f16)" in result.output
-    assert "drove models tune qwen --ctx 256k --memory 128GB --apply" in result.output
+    assert "drove models tune qwen --ctx 256k --memory 128GiB --apply" in result.output
     assert not primary.with_suffix(".toml").exists()
 
 
@@ -199,17 +199,17 @@ def test_tune_apply_saves_settings_and_keeps_other_keys(tmp_path: Path, monkeypa
     )
 
     result = CliRunner().invoke(
-        app, ["models", "tune", "qwen", "--ctx", "256k", "--memory", "128GB", "--apply"]
+        app, ["models", "tune", "qwen", "--ctx", "256k", "--memory", "128GiB", "--apply"]
     )
 
     assert result.exit_code == 0, result.output
     cfg = load_model_config(primary)
-    assert (cfg.ctx_size, cfg.cache_reuse, cfg.cache_ram) == (262144, 256, 48 * 1024)
+    assert (cfg.ctx_size, cfg.cache_reuse, cfg.cache_ram) == (262144, None, 72 * 1024)
     assert (cfg.cache_type_k, cfg.cache_type_v, cfg.temp) == ("f16", "f16", 0.7)
     assert 'repo_id = "o/r"' in primary.with_suffix(".toml").read_text()
     output = " ".join(result.output.split())
     assert "idle_timeout_seconds 0" in output
-    assert "each request gets 65,536 tokens" in output  # the n_parallel warning
+    assert "one request gets 65,536 of 262,144 tokens" in output  # n_parallel = 4
 
 
 def test_tune_refuses_to_save_a_plan_that_does_not_fit(tmp_path: Path, monkeypatch) -> None:
@@ -232,3 +232,14 @@ def test_tune_rejects_models_it_cannot_size(tmp_path: Path, monkeypatch) -> None
 
     assert result.exit_code == 1
     assert "attention layers" in result.output
+
+
+def test_tune_warns_when_global_settings_divide_the_context(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_MODELS_DIR", str(tmp_path))
+    _qwen_gguf(tmp_path)
+    (tmp_path / "_global.toml").write_text('extra_args = ["--parallel", "2"]\n')
+
+    result = CliRunner().invoke(app, ["models", "tune", "qwen", "--memory", "128GiB"])
+
+    assert result.exit_code == 0, result.output
+    assert "one request gets 131,072 of 262,144 tokens" in " ".join(result.output.split())

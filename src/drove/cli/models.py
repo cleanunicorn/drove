@@ -344,7 +344,7 @@ def tune_model(
         str | None,
         typer.Option(
             "--memory",
-            help="Memory of the machine that will serve the model, e.g. 128GB. "
+            help="Memory of the machine that will serve the model, e.g. 128GiB. "
             "Default: this machine's.",
         ),
     ] = None,
@@ -370,7 +370,7 @@ def tune_model(
 
         drove models tune qwen --ctx 256k                  # plan for this machine
 
-        drove models tune qwen --ctx 256k --memory 128GB   # plan for another one
+        drove models tune qwen --ctx 256k --memory 128GiB  # plan for another one
 
         drove models tune qwen --ctx 256k --apply          # save the settings
     """
@@ -378,6 +378,7 @@ def tune_model(
 
     from drove.config import parse_size
     from drove.gguf import read_model_metadata
+    from drove.integrations import request_context
     from drove.tuning import GIB, RUNTIME_RESERVE_BYTES, TuneError, parse_tokens, plan_model
 
     primary = _find_model(_models_dir(ctx), name)
@@ -428,7 +429,7 @@ def tune_model(
             (
                 "RAM prompt cache",
                 f"{gib(plan.cache_ram_mib * 1024**2)} · holds "
-                f"{plan.cached_conversations:.1f} full-context conversations",
+                f"{plan.cached_conversations:.1f} parked full-context conversations",
             ),
         ],
     )
@@ -437,6 +438,16 @@ def tune_model(
     section(out, "Settings")
     fields(out, plan.settings.items())
     hint(out, "Sizes are estimates from the model file; llama-server logs the real ones.")
+
+    per_request = request_context(
+        ctx.obj["config"], primary, plan.settings, plan.ctx, meta.context_length
+    )
+    if per_request < plan.ctx:
+        warning(
+            f"The model's slot settings divide the context: one request gets "
+            f"{per_request:,} of {plan.ctx:,} tokens.",
+            next_step=f"Review n_parallel and extra_args: drove models config {name}",
+        )
 
     if not plan.fits:
         error("The plan does not fit in memory; nothing was saved.")
@@ -450,10 +461,8 @@ def tune_model(
             ),
         )
         return
-    cfg = load_model_config(primary)
-    existing = cfg.n_parallel
     try:
-        save_model_config(primary, cfg.model_copy(update=plan.settings))
+        save_model_config(primary, load_model_config(primary).model_copy(update=plan.settings))
     except OSError as exc:
         error(f"Could not write model configuration: {exc}")
         raise typer.Exit(1) from exc
@@ -461,12 +470,6 @@ def tune_model(
         f"Saved {len(plan.settings)} settings for '{name}'.",
         next_step="Keep it loaded: drove config idle_timeout_seconds 0",
     )
-    if existing and existing > 1:
-        warning(
-            f"n_parallel = {existing} divides the context between slots: "
-            f"each request gets {plan.ctx // existing:,} tokens.",
-            next_step=f"Give one request all of it: drove models config {name} --unset n_parallel",
-        )
 
 
 def _tune_args(context: str | None, memory: str | None, usable: float) -> list[str]:

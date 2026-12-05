@@ -336,13 +336,15 @@ cache_ram = 16384    # MiB of prompt cache to keep in RAM (-1 = no limit, 0 = of
 
 ### Large contexts
 
-At a large context the prompt, not the reply, is what takes time: evaluating a
-200,000-token prompt takes minutes, and reusing its cached state takes about a
-second. Two things undo that reuse, and `drove models tune` plans around both:
+At a large context the prompt, not the reply, is what takes time. Measured with
+a 27B model on one GPU, a 28,000-token prompt took 48 seconds to evaluate and
+3.7 seconds to resume from its cached state; evaluation grows with the prompt,
+so the gap widens toward 256k tokens. Two things undo that reuse, and
+`drove models tune` plans around both:
 
 ```bash
 drove models tune qwen --ctx 256k                  # plan for this machine
-drove models tune qwen --ctx 256k --memory 128GB   # plan for a machine you do not have yet
+drove models tune qwen --ctx 256k --memory 128GiB  # plan for a machine you do not have yet
 drove models tune qwen --ctx 256k --apply          # save the settings to the model
 ```
 
@@ -358,9 +360,13 @@ drove models tune qwen --ctx 256k --apply          # save the settings to the mo
   `cache_ram` MiB, 8192 by default. A state larger than the limit is dropped,
   and the first conversation is evaluated from the start when it resumes. A
   full 256k-token state is commonly 16 GiB or more, so the plan raises
-  `cache_ram` to hold two full-context conversations when memory allows.
+  `cache_ram` to hold two full-context conversations when memory allows, with
+  half as much again for the context checkpoints stored beside each one.
 
-The plan also sets `cache_reuse` (above). `--usable` is the share of memory the
+Neither helps one uninterrupted conversation, which llama-server already keeps
+in its slot, and neither changes tokens per second. `cache_reuse` (above) is
+left to you: llama-server turns it off for architectures that cannot shift
+their cache, and says so in its log. `--usable` is the share of memory the
 GPU may use: `0.75`, the default, is what macOS allows on Apple Silicon unless
 `iogpu.wired_limit_mb` is raised. On a machine with a separate graphics card,
 pass the card's memory as `--memory` and `--usable 1`. All sizes are estimates;
@@ -373,7 +379,11 @@ drove config idle_timeout_seconds 0
 ```
 
 The model still gives way to another one under the
-[eviction limits](#model-eviction). Avoid `n_parallel` above 1 at a large
+[eviction limits](#model-eviction); raise `max_loaded_models` if you use more
+than one. A stopped model's cache goes through the [disk prompt cache](#prompt-cache),
+whose `prompt_cache_ttl_seconds` (one hour) and `prompt_cache_timeout_seconds`
+(60 seconds per save or restore) were chosen for smaller caches — raise both
+if a 256k cache has to survive a stop. Avoid `n_parallel` above 1 at a large
 context: it divides the context between slots.
 
 ### Raw llama-server arguments

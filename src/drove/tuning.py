@@ -35,8 +35,11 @@ SYSTEM_RESERVE_BYTES = 8 * GIB
 LLAMA_DEFAULT_CACHE_RAM_MIB = 8192
 #: Idle conversations the RAM prompt cache is sized to hold at full context.
 CACHED_CONVERSATIONS = 2
-#: ``--cache-reuse`` chunk size: reuse cached blocks when the prompt shifted.
-CACHE_REUSE_TOKENS = 256
+#: A parked conversation is its KV cache plus context checkpoints and, for
+#: hybrid models, recurrent state. Measured on qwen35: a 27,853-token state was
+#: 1,891 MiB against 1,741 MiB of KV cache, plus 150 MiB per checkpoint (up to
+#: 32 of them, at least 8,192 tokens apart) — 1.31× the KV cache at 256k tokens.
+STATE_OVERHEAD = 1.5
 
 #: Bytes per cached element, as llama-server allocates them. Measured against
 #: llama-server's ``llama_kv_cache: size = …`` log line: f16 is 2 bytes, and
@@ -135,9 +138,14 @@ class TunePlan:
         return self.needed_bytes <= self.usable_bytes
 
     @property
+    def state_bytes(self) -> int:
+        """Allowance for one parked full-context conversation."""
+        return int(self.kv_bytes * STATE_OVERHEAD)
+
+    @property
     def cached_conversations(self) -> float:
         """Full-context conversations the RAM prompt cache can hold."""
-        return self.cache_ram_mib * MIB / self.kv_bytes if self.kv_bytes else 0.0
+        return self.cache_ram_mib * MIB / self.state_bytes if self.state_bytes else 0.0
 
 
 def max_context(meta: ModelMetadata, weights_bytes: int, usable_bytes: int, kv_type: str) -> int:
@@ -213,19 +221,19 @@ def plan_model(
     # The RAM prompt cache holds states of conversations that are not in a
     # slot. It shares system memory with everything else.
     spare = memory_bytes - needed - SYSTEM_RESERVE_BYTES
-    cache_ram = max(0, min(CACHED_CONVERSATIONS * kv, spare)) // MIB
+    state = int(kv * STATE_OVERHEAD)
+    cache_ram = max(0, min(CACHED_CONVERSATIONS * state, spare)) // MIB
     settings: dict[str, int | str] = {
         "ctx_size": ctx,
         "cache_type_k": kv_type,
         "cache_type_v": kv_type,
-        "cache_reuse": CACHE_REUSE_TOKENS,
     }
     if cache_ram > LLAMA_DEFAULT_CACHE_RAM_MIB:
         settings["cache_ram"] = cache_ram
     else:
         # llama-server's default is at least as large; never shrink it.
         cache_ram = LLAMA_DEFAULT_CACHE_RAM_MIB
-    if cache_ram * MIB < kv:
+    if cache_ram * MIB < state:
         notes.append(
             "The RAM prompt cache cannot hold one full-context conversation, so "
             "switching between two long conversations re-processes the prompt."

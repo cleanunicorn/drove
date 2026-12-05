@@ -194,7 +194,6 @@ def plan_model(
         ctx = training
 
     usable = int(memory_bytes * usable_fraction)
-    kv_type = KV_TYPES[0]
     for kv_type in KV_TYPES:
         kv = kv_cache_bytes(meta, ctx, kv_type) or 0
         if weights_bytes + kv + RUNTIME_RESERVE_BYTES <= usable:

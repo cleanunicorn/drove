@@ -166,6 +166,16 @@ def request_context(
     return _slot_context(cfg, total, training_ctx)
 
 
+def overriding_args(config: Config, primary: Path, flags: tuple[str, ...]) -> list[str]:
+    """The *flags* present in the model's effective ``extra_args``.
+
+    ``extra_args`` go last on the command line, so each of these replaces the
+    config key that sets the same llama-server option.
+    """
+    args = _effective_model_config(config, primary).extra_args or []
+    return [flag for flag in flags if any(a == flag or a.startswith(flag + "=") for a in args)]
+
+
 def _output_budget(context_window: int) -> int:
     """A quarter of the context within [MIN, MAX], but never more than half of it."""
     budget = max(MIN_OUTPUT_TOKENS, min(context_window // 4, MAX_OUTPUT_TOKENS))

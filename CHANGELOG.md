@@ -9,6 +9,9 @@
   (`--memory 128GiB` plans for a machine you do not have yet), and sizes llama-server's RAM
   prompt cache so returning to a long conversation does not evaluate its prompt from
   the start again. `--apply` saves the settings.
+
+### Changed
+
 - `idle_timeout_seconds = 0` keeps models loaded until they are evicted or the server
   stops, instead of stopping them at the next idle check.
 

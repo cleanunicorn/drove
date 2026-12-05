@@ -243,3 +243,29 @@ def test_tune_warns_when_global_settings_divide_the_context(tmp_path: Path, monk
 
     assert result.exit_code == 0, result.output
     assert "one request gets 131,072 of 262,144 tokens" in " ".join(result.output.split())
+
+
+def test_tune_counts_only_the_models_own_weights_and_projector(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    monkeypatch.setenv("DROVE_MODELS_DIR", str(tmp_path))
+    primary = _qwen_gguf(tmp_path)
+    os.truncate(primary, 2 * 1024**3)  # sparse: no data is written
+    for name in ("mmproj-BF16.gguf", "zother-Q8_0.gguf"):  # the second: another quant
+        (primary.parent / name).touch()
+        os.truncate(primary.parent / name, 1024**3)
+
+    result = CliRunner().invoke(app, ["models", "tune", "qwen", "--memory", "128GiB"])
+
+    assert result.exit_code == 0, result.output
+    assert "Weights 3.0 GiB" in " ".join(result.output.split())
+
+
+def test_tune_warns_when_extra_args_replace_a_planned_setting(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_MODELS_DIR", str(tmp_path))
+    primary = _qwen_gguf(tmp_path)
+    primary.with_suffix(".toml").write_text('extra_args = ["-c", "8192", "--cache-ram=0"]\n')
+
+    result = CliRunner().invoke(app, ["models", "tune", "qwen", "--memory", "128GiB"])
+
+    assert "extra_args sets -c, --cache-ram" in " ".join(result.output.split())

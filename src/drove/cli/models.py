@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+import sys
 from dataclasses import dataclass
 from os.path import abspath
 from pathlib import Path
@@ -48,6 +49,7 @@ from drove.model_config import (
     set_model_config_key,
 )
 from drove.model_store import IncompleteModelError, ModelStore, validate_model_name
+from drove.tuning import DEFAULT_USABLE_FRACTION
 
 models_app = typer.Typer(help="Manage models.", no_args_is_help=True)
 
@@ -352,10 +354,10 @@ def tune_model(
         float,
         typer.Option(
             "--usable",
-            help="Share of that memory the GPU may use. 0.75 is the macOS default "
-            "on Apple Silicon.",
+            help="Share of that memory the GPU may use. The default is what macOS "
+            "allows on Apple Silicon.",
         ),
-    ] = 0.75,
+    ] = DEFAULT_USABLE_FRACTION,
     apply: Annotated[
         bool, typer.Option("--apply", help="Save the settings to the model's config.")
     ] = False,
@@ -374,11 +376,14 @@ def tune_model(
 
         drove models tune qwen --ctx 256k --apply          # save the settings
     """
+    import platform
+
     import psutil
 
     from drove.config import parse_size
     from drove.gguf import read_model_metadata
-    from drove.integrations import request_context
+    from drove.integrations import overriding_args, request_context
+    from drove.server_manager import _estimate_model_memory
     from drove.tuning import GIB, RUNTIME_RESERVE_BYTES, TuneError, parse_tokens, plan_model
 
     primary = _find_model(_models_dir(ctx), name)
@@ -389,11 +394,15 @@ def tune_model(
     if meta is None:
         error(f"Could not read the GGUF header of {primary.name}.")
         raise typer.Exit(1)
-    if primary.parent == _models_dir(ctx):
-        weights = primary.stat().st_size
-    else:
-        # Every shard, and a vision projector if there is one: all of it is loaded.
-        weights = sum(f.stat().st_size for f in primary.parent.rglob("*.gguf") if f.is_file())
+    # The model's own shards, as the eviction budget counts them (a directory
+    # may hold other quantizations), plus a vision projector beside them.
+    weights = _estimate_model_memory(primary)
+    if primary.parent != _models_dir(ctx):
+        weights += sum(
+            f.stat().st_size
+            for f in primary.parent.glob("*.gguf")
+            if "mmproj" in f.name.lower() and f != primary
+        )
     try:
         memory_bytes = parse_size(memory) if memory else int(psutil.virtual_memory().total)
         if memory_bytes <= 0:
@@ -438,6 +447,24 @@ def tune_model(
     section(out, "Settings")
     fields(out, plan.settings.items())
     hint(out, "Sizes are estimates from the model file; llama-server logs the real ones.")
+    if memory is None and not (sys.platform == "darwin" and platform.machine() == "arm64"):
+        hint(
+            out,
+            "Planned as if the GPU shares this machine's memory. For a separate "
+            "graphics card, pass its memory: --memory <size> --usable 1",
+        )
+    overridden = overriding_args(
+        ctx.obj["config"],
+        primary,
+        ("-c", "--ctx-size", "-ctk", "--cache-type-k", "-ctv", "--cache-type-v")
+        + ("-cram", "--cache-ram"),
+    )
+    if overridden:
+        warning(
+            f"extra_args sets {', '.join(overridden)}, which replaces the matching setting above.",
+            next_step="Remove it from extra_args: "
+            + shlex.join(["drove", "models", "config", name]),
+        )
 
     per_request = request_context(
         ctx.obj["config"], primary, plan.settings, plan.ctx, meta.context_length
@@ -446,7 +473,8 @@ def tune_model(
         warning(
             f"The model's slot settings divide the context: one request gets "
             f"{per_request:,} of {plan.ctx:,} tokens.",
-            next_step=f"Review n_parallel and extra_args: drove models config {name}",
+            next_step="Review n_parallel and extra_args: "
+            + shlex.join(["drove", "models", "config", name]),
         )
 
     if not plan.fits:
@@ -479,7 +507,7 @@ def _tune_args(context: str | None, memory: str | None, usable: float) -> list[s
         args += ["--ctx", context]
     if memory:
         args += ["--memory", memory]
-    if usable != 0.75:
+    if usable != DEFAULT_USABLE_FRACTION:
         args += ["--usable", str(usable)]
     return args
 

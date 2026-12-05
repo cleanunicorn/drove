@@ -164,3 +164,40 @@ def test_metadata_is_none_for_a_non_gguf_file(tmp_path: Path) -> None:
     bogus = tmp_path / "m.gguf"
     bogus.write_bytes(b"not a gguf file at all")
     assert read_model_metadata(bogus) is None
+
+
+def test_reads_the_kv_cache_shape_of_the_models_own_architecture(tmp_path: Path) -> None:
+    model = write_gguf(
+        tmp_path / "m.gguf",
+        [
+            _kv_string("general.architecture", "qwen35"),
+            _kv_uint32("qwen35.block_count", 65),
+            _kv_uint32("qwen35.embedding_length", 5120),
+            _kv_uint32("qwen35.attention.head_count", 24),
+            _kv_uint32("qwen35.attention.head_count_kv", 4),
+            _kv_uint32("qwen35.attention.key_length", 256),
+            _kv_uint32("qwen35.attention.value_length", 256),
+            _kv_uint32("qwen35.full_attention_interval", 4),
+            _kv_uint32("qwen35.nextn_predict_layers", 1),
+            _kv_uint32("clip.vision.block_count", 27),
+        ],
+    )
+    meta = read_model_metadata(model)
+    assert meta is not None
+    assert (meta.block_count, meta.embedding_length, meta.head_count) == (65, 5120, 24)
+    assert (meta.head_count_kv, meta.key_length, meta.value_length) == (4, 256, 256)
+    assert (meta.full_attention_interval, meta.nextn_predict_layers) == (4, 1)
+
+
+def test_per_layer_head_counts_are_unknown_not_guessed(tmp_path: Path) -> None:
+    model = write_gguf(
+        tmp_path / "m.gguf",
+        [
+            _kv_string("general.architecture", "a"),
+            _kv_uint32_array("a.attention.head_count_kv", [4, 8]),
+            _kv_uint32("a.block_count", 2),
+        ],
+    )
+    meta = read_model_metadata(model)
+    assert meta is not None
+    assert (meta.head_count_kv, meta.block_count) == (None, 2)

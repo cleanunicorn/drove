@@ -1874,3 +1874,17 @@ async def test_drain_cancelled_while_relocking_keeps_lock_ownership(tmp_path: Pa
         await asyncio.gather(request, return_exceptions=True)
         if manager._lock.locked():
             manager._lock.release()
+
+
+def test_idle_timeout_of_zero_keeps_a_model_loaded(tmp_path: Path) -> None:
+    config = Config(models_dir=tmp_path / "models", listen_port=8080, idle_timeout_seconds=0)
+    config.models_dir.mkdir()
+    manager = ServerManager(config)
+    path = make_model(config, "model-a")
+    inst = make_fake_instance("model-a", path, manager._get_config_mtimes(path))
+    inst.last_request_time = time.monotonic() - 86400
+
+    assert manager._idle_stop_reason(inst) is None
+
+    manager._config = config.model_copy(update={"idle_timeout_seconds": 60})
+    assert manager._idle_stop_reason(inst) == "idle"

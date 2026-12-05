@@ -139,6 +139,15 @@ For a llama-server flag drove does not expose, use `extra_args`:
 drove models config qwen extra_args "--no-webui"
 ```
 
+To run a model at a large context, let drove work out whether it fits and what
+keeps a returning conversation from being evaluated again:
+
+```bash
+drove models tune qwen --ctx 256k --apply
+```
+
+See [Large contexts](./configuration.md#large-contexts) for what it sets and why.
+
 See [Configuration](./configuration.md#per-model-config) for the supported keys
 and [resource limits](./configuration.md#model-eviction) for memory budgeting.
 

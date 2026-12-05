@@ -64,7 +64,7 @@ not the example budget in the next section.
 | `llama_server_host` | `127.0.0.1` | Backend bind address |
 | `startup_timeout_seconds` | `300` | Wait for backend health |
 | `speech_timeout_seconds` | `600` | Read timeout for speech synthesis |
-| `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown |
+| `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown (`0` = keep models loaded) |
 | `max_loaded_models` | `1` | Concurrent model count (`0` = unlimited) |
 | `max_memory` | `"0"` | Estimated combined model memory budget (`"0"` = unlimited) |
 | `observe` | `false` | Save request/response logs |
@@ -333,6 +333,48 @@ rewrite earlier turns.
 cache_reuse = 256    # min chunk size to reuse via KV shifting; 0 (default) = off
 cache_ram = 16384    # MiB of prompt cache to keep in RAM (-1 = no limit, 0 = off)
 ```
+
+### Large contexts
+
+At a large context the prompt, not the reply, is what takes time: evaluating a
+200,000-token prompt takes minutes, and reusing its cached state takes about a
+second. Two things undo that reuse, and `drove models tune` plans around both:
+
+```bash
+drove models tune qwen --ctx 256k                  # plan for this machine
+drove models tune qwen --ctx 256k --memory 128GB   # plan for a machine you do not have yet
+drove models tune qwen --ctx 256k --apply          # save the settings to the model
+```
+
+- **Memory.** The weights and the KV cache must fit in the memory the GPU may
+  use. The KV cache grows with the context and is sized from the model file:
+  attention layers × KV heads × (key + value length) × context, at 2 bytes per
+  element for `f16`. The plan keeps `f16` when it fits and uses `q8_0` — about
+  half the size, at some cost in speed and fidelity — only when it does not. It
+  never suggests smaller weights; when nothing fits it names the largest
+  context that would and saves nothing.
+- **The RAM prompt cache.** When a second conversation needs the model,
+  llama-server parks the first one's prompt state in RAM — but only up to
+  `cache_ram` MiB, 8192 by default. A state larger than the limit is dropped,
+  and the first conversation is evaluated from the start when it resumes. A
+  full 256k-token state is commonly 16 GiB or more, so the plan raises
+  `cache_ram` to hold two full-context conversations when memory allows.
+
+The plan also sets `cache_reuse` (above). `--usable` is the share of memory the
+GPU may use: `0.75`, the default, is what macOS allows on Apple Silicon unless
+`iogpu.wired_limit_mb` is raised. On a machine with a separate graphics card,
+pass the card's memory as `--memory` and `--usable 1`. All sizes are estimates;
+llama-server logs the real ones at startup.
+
+Then keep the model loaded, so its cache is never written out and read back:
+
+```bash
+drove config idle_timeout_seconds 0
+```
+
+The model still gives way to another one under the
+[eviction limits](#model-eviction). Avoid `n_parallel` above 1 at a large
+context: it divides the context between slots.
 
 ### Raw llama-server arguments
 

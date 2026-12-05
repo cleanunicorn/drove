@@ -329,6 +329,158 @@ def model_info(
     hint(out, "See effective settings and sources: drove models config <name>")
 
 
+@models_app.command("tune")
+def tune_model(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Model name.", autocompletion=_complete_model_name)],
+    context: Annotated[
+        str | None,
+        typer.Option(
+            "--ctx",
+            help="Context to plan for, in tokens (262144 or 256k). Default: the training context.",
+        ),
+    ] = None,
+    memory: Annotated[
+        str | None,
+        typer.Option(
+            "--memory",
+            help="Memory of the machine that will serve the model, e.g. 128GB. "
+            "Default: this machine's.",
+        ),
+    ] = None,
+    usable: Annotated[
+        float,
+        typer.Option(
+            "--usable",
+            help="Share of that memory the GPU may use. 0.75 is the macOS default "
+            "on Apple Silicon.",
+        ),
+    ] = 0.75,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Save the settings to the model's config.")
+    ] = False,
+) -> None:
+    """Plan a large context for a model: does it fit, and what keeps it fast.
+
+    Sizes the KV cache from the model file and checks it against the memory
+    the GPU may use, then sizes llama-server's RAM prompt cache so a
+    conversation you return to is not evaluated from the start again.
+
+    Examples:
+
+        drove models tune qwen --ctx 256k                  # plan for this machine
+
+        drove models tune qwen --ctx 256k --memory 128GB   # plan for another one
+
+        drove models tune qwen --ctx 256k --apply          # save the settings
+    """
+    import psutil
+
+    from drove.config import parse_size
+    from drove.gguf import read_model_metadata
+    from drove.tuning import GIB, RUNTIME_RESERVE_BYTES, TuneError, parse_tokens, plan_model
+
+    primary = _find_model(_models_dir(ctx), name)
+    if primary.suffix.lower() != ".gguf":
+        error("Only GGUF models served by llama-server can be tuned.")
+        raise typer.Exit(1)
+    meta = read_model_metadata(primary)
+    if meta is None:
+        error(f"Could not read the GGUF header of {primary.name}.")
+        raise typer.Exit(1)
+    if primary.parent == _models_dir(ctx):
+        weights = primary.stat().st_size
+    else:
+        # Every shard, and a vision projector if there is one: all of it is loaded.
+        weights = sum(f.stat().st_size for f in primary.parent.rglob("*.gguf") if f.is_file())
+    try:
+        memory_bytes = parse_size(memory) if memory else int(psutil.virtual_memory().total)
+        if memory_bytes <= 0:
+            raise ValueError("The memory size must be greater than zero.")
+        plan = plan_model(
+            meta,
+            weights_bytes=weights,
+            memory_bytes=memory_bytes,
+            ctx=parse_tokens(context) if context else None,
+            usable_fraction=usable,
+        )
+    except (TuneError, ValueError) as exc:
+        error(str(exc))
+        raise typer.Exit(1) from exc
+
+    def gib(n: int) -> str:
+        return f"{n / GIB:.1f} GiB"
+
+    out = console()
+    heading(out, "Tuning plan", name)
+    fields(
+        out,
+        [
+            ("Context", f"{plan.ctx:,} tokens"),
+            ("Weights", gib(plan.weights_bytes)),
+            ("KV cache", f"{gib(plan.kv_bytes)} ({plan.kv_type})"),
+            ("Runtime reserve", gib(RUNTIME_RESERVE_BYTES)),
+            (
+                "GPU memory",
+                f"{gib(plan.needed_bytes)} needed of {gib(plan.usable_bytes)} usable "
+                f"({usable:.0%} of {gib(plan.memory_bytes)})",
+            ),
+            (
+                "RAM prompt cache",
+                f"{gib(plan.cache_ram_mib * 1024**2)} · holds "
+                f"{plan.cached_conversations:.1f} full-context conversations",
+            ),
+        ],
+    )
+    for note in plan.notes:
+        warning(note)
+    section(out, "Settings")
+    fields(out, plan.settings.items())
+    hint(out, "Sizes are estimates from the model file; llama-server logs the real ones.")
+
+    if not plan.fits:
+        error("The plan does not fit in memory; nothing was saved.")
+        raise typer.Exit(1)
+    if not apply:
+        hint(
+            out,
+            "Save them: "
+            + shlex.join(
+                ["drove", "models", "tune", name, *_tune_args(context, memory, usable), "--apply"]
+            ),
+        )
+        return
+    cfg = load_model_config(primary)
+    existing = cfg.n_parallel
+    try:
+        save_model_config(primary, cfg.model_copy(update=plan.settings))
+    except OSError as exc:
+        error(f"Could not write model configuration: {exc}")
+        raise typer.Exit(1) from exc
+    success(
+        f"Saved {len(plan.settings)} settings for '{name}'.",
+        next_step="Keep it loaded: drove config idle_timeout_seconds 0",
+    )
+    if existing and existing > 1:
+        warning(
+            f"n_parallel = {existing} divides the context between slots: "
+            f"each request gets {plan.ctx // existing:,} tokens.",
+            next_step=f"Give one request all of it: drove models config {name} --unset n_parallel",
+        )
+
+
+def _tune_args(context: str | None, memory: str | None, usable: float) -> list[str]:
+    """The options that reproduce a tuning plan, for the copyable --apply command."""
+    args: list[str] = []
+    if context:
+        args += ["--ctx", context]
+    if memory:
+        args += ["--memory", memory]
+    if usable != 0.75:
+        args += ["--usable", str(usable)]
+    return args
+
+
 @dataclass(frozen=True)
 class _DeletionPreview:
     root: Path

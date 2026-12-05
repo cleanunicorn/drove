@@ -339,7 +339,10 @@ src/drove/
   integrations.py      Registers models with pi, opencode, and Kilo Code; merges
                        a drove provider into each agent's JSON config, inferring
                        capabilities from model config and GGUF metadata
-  gguf.py              Minimal GGUF header reader (sliding-window detection)
+  gguf.py              Minimal GGUF header reader (sliding-window detection,
+                       KV-cache shape)
+  tuning.py            Large-context planner behind `drove models tune`: KV cache
+                       size, memory fit, RAM prompt-cache size; reads no machine state
   observe.py           Request/response record storage
   observe_tui.py       Textual TUI browser for observe logs
   observe_web.py (+ observe_web_static/)   Small web UI for observe logs
@@ -351,7 +354,7 @@ src/drove/
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
   cli/                 Typer CLI: main.py (config, chat, observe, init),
-                       models.py (list, download, add-tts, delete, info, config),
+                       models.py (list, download, add-tts, delete, info, config, tune),
                        server.py (serve — default, status), integrate.py
                        (agent registration), completions.py, tui_logging.py
                        (logging rerouted while a Textual app runs), output.py
@@ -452,7 +455,7 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_proxy.py`, `test_server_manager.py` (lifecycle, eviction races,
   health checks), `test_config.py`, `test_model_config.py`,
   `test_model_store.py`, `test_backend.py`, `test_asr_worker.py`,
-  `test_downloader.py`, `test_gguf.py`, `test_prompt_cache.py`,
+  `test_downloader.py`, `test_gguf.py`, `test_tuning.py`, `test_prompt_cache.py`,
   `test_observe.py`, `test_observe_web.py`, `test_proxy_observe.py`,
   `test_cli_models.py`, and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed

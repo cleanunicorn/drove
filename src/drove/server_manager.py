@@ -1174,7 +1174,9 @@ class ServerManager:
             inst.needs_restart = True
         if inst.needs_restart:
             return "config"
-        if inst.idle_seconds >= self._config.idle_timeout_seconds:
+        timeout = self._config.idle_timeout_seconds
+        # 0 keeps a model loaded until it is evicted or the server stops.
+        if timeout > 0 and inst.idle_seconds >= timeout:
             return "idle"
         return None
 

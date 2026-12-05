@@ -36,6 +36,7 @@ drove config max_loaded_models 2
 drove config max_memory 24GB
 ```
 
+An idle timeout of `0` keeps models loaded until they are evicted or the server stops.
 By default, one model stays loaded at a time, the idle timeout is 1,800 seconds,
 and the memory budget is unlimited. Both count and memory limits can evict
 models; `0` disables the corresponding limit. The memory budget is an estimate

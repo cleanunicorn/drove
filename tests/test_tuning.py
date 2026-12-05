@@ -1,0 +1,234 @@
+"""Tests for the large-context planner behind ``drove models tune``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from drove.cli.main import app
+from drove.gguf import ModelMetadata
+from drove.model_config import load_model_config
+from drove.tuning import (
+    GIB,
+    MIB,
+    TuneError,
+    attention_layers,
+    kv_cache_bytes,
+    parse_tokens,
+    plan_model,
+)
+from tests.test_gguf import _kv_string, _kv_uint32, write_gguf
+
+# Header values of two real models, with the KV cache sizes llama-server
+# (build 12825) logged for them: "llama_kv_cache: size = … MiB".
+QWEN35 = ModelMetadata(
+    architecture="qwen35",
+    context_length=262144,
+    block_count=65,
+    embedding_length=5120,
+    head_count=24,
+    head_count_kv=4,
+    key_length=256,
+    value_length=256,
+    full_attention_interval=4,
+    nextn_predict_layers=1,
+)
+QWEN3MOE = ModelMetadata(
+    architecture="qwen3moe",
+    context_length=262144,
+    block_count=48,
+    embedding_length=2048,
+    head_count=32,
+    head_count_kv=4,
+    key_length=128,
+    value_length=128,
+)
+
+
+@pytest.mark.parametrize(
+    ("meta", "ctx", "kv_type", "logged_mib"),
+    [
+        (QWEN35, 8192, "f16", 512),
+        (QWEN35, 32768, "f16", 2048),
+        (QWEN35, 32768, "q8_0", 1088),
+        (QWEN3MOE, 8192, "f16", 768),
+        (QWEN3MOE, 32768, "q8_0", 1632),
+    ],
+)
+def test_kv_cache_size_matches_what_llama_server_allocates(
+    meta: ModelMetadata, ctx: int, kv_type: str, logged_mib: int
+) -> None:
+    assert kv_cache_bytes(meta, ctx, kv_type) == logged_mib * MIB
+
+
+def test_hybrid_model_caches_only_its_attention_blocks() -> None:
+    assert attention_layers(QWEN35) == 16
+    assert attention_layers(QWEN3MOE) == 48
+
+
+def test_head_width_falls_back_to_embedding_over_heads() -> None:
+    meta = ModelMetadata(block_count=2, embedding_length=64, head_count=8, head_count_kv=2)
+    # 2 layers × 2 KV heads × (8 + 8) elements × 2 bytes × 10 tokens
+    assert kv_cache_bytes(meta, 10) == 2 * 2 * 16 * 2 * 10
+
+
+def test_unknown_shape_is_not_guessed() -> None:
+    assert kv_cache_bytes(ModelMetadata(block_count=48), 8192) is None
+    with pytest.raises(TuneError, match="attention layers"):
+        plan_model(ModelMetadata(context_length=8192), weights_bytes=1, memory_bytes=GIB)
+
+
+@pytest.mark.parametrize(
+    ("text", "tokens"), [("262144", 262144), ("256k", 262144), ("1M", 1048576), ("8_192", 8192)]
+)
+def test_parse_tokens(text: str, tokens: int) -> None:
+    assert parse_tokens(text) == tokens
+
+
+@pytest.mark.parametrize("text", ["", "big", "0", "-4k", "256kb"])
+def test_parse_tokens_rejects_invalid_sizes(text: str) -> None:
+    with pytest.raises(ValueError):
+        parse_tokens(text)
+
+
+def test_full_context_plan_on_128_gb() -> None:
+    plan = plan_model(QWEN35, weights_bytes=16 * GIB, memory_bytes=128 * 1000**3, ctx=262144)
+
+    assert plan.fits
+    assert plan.kv_type == "f16"
+    assert plan.kv_bytes == 16 * GIB
+    # Two full-context conversations: llama-server's 8 GiB default holds none.
+    assert plan.settings == {
+        "ctx_size": 262144,
+        "cache_type_k": "f16",
+        "cache_type_v": "f16",
+        "cache_reuse": 256,
+        "cache_ram": 32 * 1024,
+    }
+    assert plan.cached_conversations == 2
+    assert plan.notes == ()
+
+
+def test_context_defaults_to_and_is_capped_at_the_training_context() -> None:
+    default = plan_model(QWEN35, weights_bytes=16 * GIB, memory_bytes=128 * GIB)
+    capped = plan_model(QWEN35, weights_bytes=16 * GIB, memory_bytes=128 * GIB, ctx=1_000_000)
+
+    assert default.ctx == capped.ctx == 262144
+    assert default.notes == ()
+    assert "trained for 262,144" in capped.notes[0]
+
+
+def test_kv_cache_is_quantized_only_when_f16_does_not_fit() -> None:
+    # 48 GiB usable: 16 weights + 24 KV (f16) + 2 reserve fits; 20 weights does not.
+    fits = plan_model(QWEN3MOE, weights_bytes=16 * GIB, memory_bytes=64 * GIB)
+    tight = plan_model(QWEN3MOE, weights_bytes=24 * GIB, memory_bytes=64 * GIB)
+
+    assert (fits.kv_type, fits.fits) == ("f16", True)
+    assert (tight.kv_type, tight.fits) == ("q8_0", True)
+    assert tight.settings["cache_type_k"] == tight.settings["cache_type_v"] == "q8_0"
+    assert "weights are left as they are" in tight.notes[0]
+
+
+def test_misfit_names_the_largest_context_and_never_smaller_weights() -> None:
+    plan = plan_model(QWEN3MOE, weights_bytes=18 * GIB, memory_bytes=32 * GIB)
+
+    assert not plan.fits
+    text = " ".join(plan.notes)
+    # 24 GiB usable − 18 weights − 2 reserve = 4 GiB of q8_0 cache
+    assert "largest context that fits is about 82,241 tokens" in text
+    assert "quant" not in text.replace("quantized to q8_0", "")
+
+
+def test_small_machine_keeps_llama_servers_prompt_cache_default() -> None:
+    plan = plan_model(QWEN35, weights_bytes=16 * GIB, memory_bytes=48 * GIB)
+
+    assert plan.fits
+    assert "cache_ram" not in plan.settings
+    assert plan.cache_ram_mib == 8192
+    assert "re-processes the prompt" in plan.notes[-1]
+
+
+def test_usable_fraction_must_be_a_share() -> None:
+    with pytest.raises(TuneError, match="fraction"):
+        plan_model(QWEN35, weights_bytes=GIB, memory_bytes=64 * GIB, usable_fraction=1.5)
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+
+
+def _qwen_gguf(models_dir: Path, name: str = "qwen", ctx: int = 262144) -> Path:
+    directory = models_dir / name
+    directory.mkdir(parents=True)
+    return write_gguf(
+        directory / f"{name}.gguf",
+        [
+            _kv_string("general.architecture", "qwen3moe"),
+            _kv_uint32("qwen3moe.context_length", ctx),
+            _kv_uint32("qwen3moe.block_count", 48),
+            _kv_uint32("qwen3moe.attention.head_count_kv", 4),
+            _kv_uint32("qwen3moe.attention.key_length", 128),
+            _kv_uint32("qwen3moe.attention.value_length", 128),
+            # A vision tower's blocks must not size the text model's cache.
+            _kv_uint32("clip.vision.block_count", 27),
+        ],
+    )
+
+
+def test_tune_prints_the_plan_without_saving(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_MODELS_DIR", str(tmp_path))
+    primary = _qwen_gguf(tmp_path)
+
+    result = CliRunner().invoke(
+        app, ["models", "tune", "qwen", "--ctx", "256k", "--memory", "128GB"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "262,144 tokens" in result.output
+    assert "24.0 GiB (f16)" in result.output
+    assert "drove models tune qwen --ctx 256k --memory 128GB --apply" in result.output
+    assert not primary.with_suffix(".toml").exists()
+
+
+def test_tune_apply_saves_settings_and_keeps_other_keys(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_MODELS_DIR", str(tmp_path))
+    primary = _qwen_gguf(tmp_path)
+    primary.with_suffix(".toml").write_text(
+        'temp = 0.7\nn_parallel = 4\n[download]\nrepo_id = "o/r"\nfiles = ["qwen.gguf"]\n'
+    )
+
+    result = CliRunner().invoke(
+        app, ["models", "tune", "qwen", "--ctx", "256k", "--memory", "128GB", "--apply"]
+    )
+
+    assert result.exit_code == 0, result.output
+    cfg = load_model_config(primary)
+    assert (cfg.ctx_size, cfg.cache_reuse, cfg.cache_ram) == (262144, 256, 48 * 1024)
+    assert (cfg.cache_type_k, cfg.cache_type_v, cfg.temp) == ("f16", "f16", 0.7)
+    assert 'repo_id = "o/r"' in primary.with_suffix(".toml").read_text()
+    output = " ".join(result.output.split())
+    assert "idle_timeout_seconds 0" in output
+    assert "each request gets 65,536 tokens" in output  # the n_parallel warning
+
+
+def test_tune_refuses_to_save_a_plan_that_does_not_fit(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_MODELS_DIR", str(tmp_path))
+    primary = _qwen_gguf(tmp_path)
+
+    result = CliRunner().invoke(app, ["models", "tune", "qwen", "--memory", "8GB", "--apply"])
+
+    assert result.exit_code == 1
+    assert "does not fit" in result.output
+    assert not primary.with_suffix(".toml").exists()
+
+
+def test_tune_rejects_models_it_cannot_size(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_MODELS_DIR", str(tmp_path))
+    (tmp_path / "plain").mkdir()
+    write_gguf(tmp_path / "plain" / "plain.gguf", [_kv_string("general.architecture", "x")])
+
+    result = CliRunner().invoke(app, ["models", "tune", "plain", "--ctx", "8k"])
+
+    assert result.exit_code == 1
+    assert "attention layers" in result.output

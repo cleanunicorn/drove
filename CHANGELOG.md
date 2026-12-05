@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- `drove models tune <name>` plans a large context for a model: it sizes the KV cache
+  from the model file, checks that weights and cache fit the memory the GPU may use
+  (`--memory` plans for a machine you do not have yet), and sizes llama-server's RAM
+  prompt cache so returning to a long conversation does not evaluate its prompt from
+  the start again. `--apply` saves the settings.
+- `idle_timeout_seconds = 0` keeps models loaded until they are evicted or the server
+  stops, instead of stopping them at the next idle check.
+
 ## v0.16.1 (2026-11-27)
 
 ### Changed

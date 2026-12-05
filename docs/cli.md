@@ -22,6 +22,7 @@ the command; subcommand options follow it.
 | `drove models add-tts NAME` | Register a TTS engine | `--engine`, `--voice`, `--device` |
 | `drove models info NAME` | Inspect a model | `-V, --verbose` |
 | `drove models config [NAME] [KEY] [VALUE]` | Show or edit model parameters | `-g, --global`, `--unset KEY`, `--all` |
+| `drove models tune NAME` | Plan memory and prompt-cache settings for a large context | `--ctx`, `--memory`, `--usable`, `--apply` |
 | `drove models delete NAME` | Remove local model files and config | `-y, --yes` |
 | `drove integrate AGENT [MODEL…]` | Configure pi, opencode, or Kilo Code | `-d, --default`, `-n, --dry-run`, `--remove` |
 | `drove observe` | Browse request logs in a TUI | `-m, --model` |
@@ -342,6 +343,7 @@ drove models download <repo>
 drove models delete <name>
 drove models info <name>
 drove models config <name>
+drove models tune <name> --ctx 256k
 ```
 
 The `CAPABILITY` column in `drove models list` shows model capabilities:

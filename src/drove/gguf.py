@@ -44,6 +44,20 @@ _SLIDING_WINDOW_SUFFIX = ".attention.sliding_window"
 #: Key suffix for the training context length (llama.context_length, qwen3.context_length, …).
 _CONTEXT_LENGTH_SUFFIX = ".context_length"
 
+#: Integer keys, by suffix after the architecture name, that size the KV cache.
+#: ``head_count_kv`` is a per-layer array in a few architectures; an array is
+#: skipped, which leaves the field unknown rather than guessed.
+_SHAPE_SUFFIXES = {
+    ".block_count": "block_count",
+    ".embedding_length": "embedding_length",
+    ".attention.head_count": "head_count",
+    ".attention.head_count_kv": "head_count_kv",
+    ".attention.key_length": "key_length",
+    ".attention.value_length": "value_length",
+    ".full_attention_interval": "full_attention_interval",
+    ".nextn_predict_layers": "nextn_predict_layers",
+}
+
 #: String keys read by ``read_model_metadata``.
 _METADATA_STRING_KEYS = frozenset(
     {"general.architecture", "general.name", "tokenizer.chat_template"}
@@ -173,6 +187,17 @@ class ModelMetadata:
     name: str | None = None
     context_length: int | None = None
     chat_template: str | None = None
+    # Shape fields that size the KV cache; None when the file does not say.
+    block_count: int | None = None
+    embedding_length: int | None = None
+    head_count: int | None = None
+    head_count_kv: int | None = None
+    key_length: int | None = None
+    value_length: int | None = None
+    #: Hybrid models attend in only one of every N blocks (qwen35).
+    full_attention_interval: int | None = None
+    #: Trailing prediction blocks llama-server loads no attention cache for.
+    nextn_predict_layers: int | None = None
 
 
 def read_model_metadata(model_path: Path) -> ModelMetadata | None:
@@ -196,6 +221,7 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
 
     strings: dict[str, str] = {}
     context_lengths: dict[str, int] = {}
+    shapes: dict[tuple[str, str], int] = {}
     for _ in range(kv_count):
         key = cur.string()
         value_type = cur.u32()
@@ -205,6 +231,10 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
             value = cur.read_int(value_type)
             if value:
                 context_lengths[key.removesuffix(_CONTEXT_LENGTH_SUFFIX)] = value
+        elif suffix := next((s for s in _SHAPE_SUFFIXES if key.endswith(s)), None):
+            value = cur.read_int(value_type)
+            if value is not None:
+                shapes[key.removesuffix(suffix), _SHAPE_SUFFIXES[suffix]] = value
         else:
             cur.skip_value(value_type)
 
@@ -214,9 +244,20 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
     ctx = context_lengths.get(arch) if arch else None
     if ctx is None and len(context_lengths) == 1:
         ctx = next(iter(context_lengths.values()))
+    # Only the model's own architecture counts: a vision tower's keys
+    # (clip.vision.block_count) must not size the text model's cache.
+    own = {field: value for (prefix, field), value in shapes.items() if prefix == arch}
     return ModelMetadata(
         architecture=arch,
         name=strings.get("general.name"),
         context_length=ctx,
         chat_template=strings.get("tokenizer.chat_template"),
+        block_count=own.get("block_count"),
+        embedding_length=own.get("embedding_length"),
+        head_count=own.get("head_count"),
+        head_count_kv=own.get("head_count_kv"),
+        key_length=own.get("key_length"),
+        value_length=own.get("value_length"),
+        full_attention_interval=own.get("full_attention_interval"),
+        nextn_predict_layers=own.get("nextn_predict_layers"),
     )

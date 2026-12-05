@@ -62,7 +62,7 @@ def _server_default(
             ("Listen", f"{config.listen_host}:{config.listen_port}"),
             ("Endpoint", f"{_base_url(ctx, host, port)}/v1"),
             ("Models", config.models_dir),
-            ("Idle timeout", _fmt_duration(config.idle_timeout_seconds)),
+            ("Idle timeout", _fmt_idle_timeout(config.idle_timeout_seconds)),
             ("Config", f"{cfg_path} (watching for changes)" if cfg_path.exists() else "defaults"),
         ],
     )
@@ -233,6 +233,8 @@ def _print_status(base: str, *, watch: bool = False, verbose: bool = False) -> N
             unload = (
                 "—"
                 if active or timeout is None
+                else "never"
+                if timeout <= 0
                 else "due"
                 if idle >= timeout
                 else "~" + _fmt_duration(timeout - idle)
@@ -249,7 +251,13 @@ def _print_status(base: str, *, watch: bool = False, verbose: bool = False) -> N
                         Text(_fmt_duration(loaded) if loaded is not None else "—"),
                         Text(
                             f"{_fmt_duration(idle)} / "
-                            + (_fmt_duration(timeout) if timeout is not None else "—")
+                            + (
+                                "—"
+                                if timeout is None
+                                else _fmt_duration(timeout)
+                                if timeout > 0
+                                else "never"
+                            )
                         ),
                     ]
                 )
@@ -330,6 +338,11 @@ def _fmt_bytes(b: int) -> str:
     if b >= 1_048_576:
         return f"{b / 1_048_576:.1f} MB"
     return f"{b / 1024:.0f} KB"
+
+
+def _fmt_idle_timeout(seconds: float) -> str:
+    """Format the idle timeout, where 0 means models are never stopped for idling."""
+    return _fmt_duration(seconds) if seconds > 0 else "never (models stay loaded)"
 
 
 def _fmt_duration(seconds: float) -> str:

@@ -104,6 +104,7 @@ class Config(BaseSettings):
     llama_server_bin: str = "llama-server"
     startup_timeout_seconds: int = 300  # max wait for llama-server to become healthy
     speech_timeout_seconds: int = Field(default=600, gt=0)  # read timeout for buffered speech
+    # Idle time before a model is stopped; 0 = keep it loaded.
     idle_timeout_seconds: int = 1800  # 30 minutes
     max_loaded_models: int = 1
     max_memory: str = "0"  # combined memory budget for loaded models, e.g. "24GB"; "0" = unlimited

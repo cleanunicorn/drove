@@ -8,7 +8,7 @@ from os.path import abspath
 from pathlib import Path
 from shlex import quote
 from stat import S_ISDIR, S_ISLNK
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 from rich.text import Text
@@ -629,6 +629,10 @@ def download_model(
         str | None,
         typer.Option(help="TTS engine for a compatible repo (auto-detected for known models)."),
     ] = None,
+    backend: Annotated[
+        str | None,
+        typer.Option(help="Explicit backend override (e.g. 'mlx' for custom MLX repos)."),
+    ] = None,
     repair_config: Annotated[
         bool,
         typer.Option(
@@ -675,10 +679,12 @@ def download_model(
 
     info(f"Resolving {model_ref} ...")
     try:
-        if tts_engine is None:
-            plan = resolve_download(model_ref, name_override=name)
-        else:
-            plan = resolve_download(model_ref, name_override=name, tts_engine=tts_engine)
+        resolve_kwargs: dict[str, Any] = {"name_override": name}
+        if tts_engine is not None:
+            resolve_kwargs["tts_engine"] = tts_engine
+        if backend is not None:
+            resolve_kwargs["backend"] = backend
+        plan = resolve_download(model_ref, **resolve_kwargs)
     except (ValueError, OSError) as e:
         error(str(e))
         raise typer.Exit(1)
@@ -690,7 +696,7 @@ def download_model(
         raise typer.Exit(1)
 
     _, quant = parse_model_ref(model_ref)
-    if quant is None and yes and not plan.is_tts and not plan.is_asr:
+    if quant is None and yes and not plan.is_tts and not plan.is_mlx and not plan.is_asr:
         variants = available_quants(plan.files)
         if len(variants) > 1:
             # Never download every quantization unattended.
@@ -714,7 +720,13 @@ def download_model(
     # last transfer; run again so it is recorded complete (files are skipped).
     state = read_state(plan.destination(models_dir))
     pending = state is not None and not state.complete
-    if all_complete and not plan.is_tts and not repair_config and not pending:
+    if (
+        all_complete
+        and not plan.is_tts
+        and not (plan.is_mlx and not (plan.destination(models_dir) / "model.mlx").is_file())
+        and not repair_config
+        and not pending
+    ):
         _download_summary(plan, models_dir, existing=True)
         raise typer.Exit(0)
 
@@ -821,7 +833,7 @@ def _retry_needs_all_choice(plan: DownloadPlan) -> bool:
 
     if plan.is_asr:
         return plan.files == plan.onnx_files and len(available_onnx_quants(plan.onnx_files)) > 1
-    return not plan.is_tts and len(available_quants(plan.files)) > 1
+    return not plan.is_tts and not plan.is_mlx and len(available_quants(plan.files)) > 1
 
 
 def _finish_download(
@@ -860,7 +872,13 @@ def _download_summary(plan: DownloadPlan, models_dir: Path, *, existing: bool = 
     from drove.downloader import first_shard
 
     dest = plan.destination(models_dir)
-    primary = dest / ("model.tts" if plan.is_tts else Path(first_shard(plan.file_names)).name)
+    primary = dest / (
+        "model.tts"
+        if plan.is_tts
+        else "model.mlx"
+        if plan.is_mlx
+        else Path(first_shard(plan.file_names)).name
+    )
     cfg = load_model_config(primary)
     size = sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())
     out = console()

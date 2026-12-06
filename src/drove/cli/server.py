@@ -62,7 +62,12 @@ def _server_default(
             ("Listen", f"{config.listen_host}:{config.listen_port}"),
             ("Endpoint", f"{_base_url(ctx, host, port)}/v1"),
             ("Models", config.models_dir),
-            ("Idle timeout", _fmt_duration(config.idle_timeout_seconds)),
+            (
+                "Idle timeout",
+                _fmt_duration(config.idle_timeout_seconds)
+                if config.idle_timeout_seconds > 0
+                else "disabled (keep loaded)",
+            ),
             ("Config", f"{cfg_path} (watching for changes)" if cfg_path.exists() else "defaults"),
         ],
     )
@@ -232,7 +237,7 @@ def _print_status(base: str, *, watch: bool = False, verbose: bool = False) -> N
             timeout = model.get("idle_timeout_seconds")
             unload = (
                 "—"
-                if active or timeout is None
+                if active or timeout is None or timeout <= 0
                 else "due"
                 if idle >= timeout
                 else "~" + _fmt_duration(timeout - idle)
@@ -244,13 +249,17 @@ def _print_status(base: str, *, watch: bool = False, verbose: bool = False) -> N
             ]
             if verbose:
                 loaded = model.get("loaded_seconds")
+                limit_label = (
+                    "never"
+                    if timeout is not None and timeout <= 0
+                    else _fmt_duration(timeout)
+                    if timeout is not None
+                    else "—"
+                )
                 row.extend(
                     [
                         Text(_fmt_duration(loaded) if loaded is not None else "—"),
-                        Text(
-                            f"{_fmt_duration(idle)} / "
-                            + (_fmt_duration(timeout) if timeout is not None else "—")
-                        ),
+                        Text(f"{_fmt_duration(idle)} / {limit_label}"),
                     ]
                 )
             listing.add_row(*row)

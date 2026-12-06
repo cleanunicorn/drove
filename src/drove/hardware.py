@@ -1,0 +1,567 @@
+"""Host hardware inspection and Apple Silicon / Linux auto-tuning heuristics."""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+import psutil
+
+if TYPE_CHECKING:
+    from drove.config import Config
+
+_GIB = 1024**3
+_MIB = 1024**2
+_DRM_CARD_RE = re.compile(r"^card\d+$")
+# One device line of `llama-server --list-devices`, e.g.
+# "  CUDA0: NVIDIA GeForce RTX 3080 (9874 MiB, 928 MiB free)".
+_LIST_DEVICE_RE = re.compile(
+    r"^\s*(?P<kind>CUDA|ROCm|HIP)\d+:\s*(?P<name>.+?)\s*"
+    r"\((?P<total>\d+) MiB,\s*\d+ MiB free\)\s*$",
+    re.MULTILINE,
+)
+_NVML_MISMATCH = "NVIDIA driver/library version mismatch (nvidia-smi failed)"
+
+GpuBackend = Literal["metal", "cuda", "rocm"]
+
+
+def _sysctl_str(key: str) -> str | None:
+    """Read a macOS sysctl string key, returning None when absent or unavailable."""
+    sysctl = shutil.which("sysctl") or "/usr/sbin/sysctl"
+    try:
+        proc = subprocess.run(
+            [sysctl, "-n", key],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+    if proc.returncode != 0:
+        return None
+    value = proc.stdout.strip()
+    return value or None
+
+
+def _sysctl_int(key: str) -> int | None:
+    raw = _sysctl_str(key)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def parse_cpulist(spec: str) -> list[int]:
+    """Parse a Linux sysfs CPU list such as ``'0-3,8,10-11'`` into sorted CPU IDs."""
+    cpus: set[int] = set()
+    for part in spec.strip().split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, _, hi_s = token.partition("-")
+            lo, hi = int(lo_s), int(hi_s)
+            if hi >= lo >= 0:
+                cpus.update(range(lo, hi + 1))
+        else:
+            val = int(token)
+            if val >= 0:
+                cpus.add(val)
+    return sorted(cpus)
+
+
+def _physical_core_key(topo: Path) -> tuple[int, ...] | None:
+    """Identify the physical core a logical CPU belongs to (None = unknown).
+
+    The SMT sibling list names the core directly. ``core_id`` alone is not
+    unique: arm64 restarts it in every cluster (an RK3588 reports core_id 0-3
+    for both its A55 and A76 clusters, all in package 0), so the fallback key
+    includes ``cluster_id`` when the kernel exposes it.
+    """
+    for name in ("core_cpus_list", "thread_siblings_list"):
+        try:
+            siblings = parse_cpulist((topo / name).read_text())
+        except OSError, ValueError:
+            continue
+        if siblings:
+            return tuple(siblings)
+    try:
+        core = int((topo / "core_id").read_text())
+        package = int((topo / "physical_package_id").read_text())
+    except OSError, ValueError:
+        return None
+    try:
+        cluster = int((topo / "cluster_id").read_text())
+    except OSError, ValueError:
+        cluster = -1
+    if min(core, package) < 0:
+        return None
+    return (-1, package, cluster, core)  # The -1 keeps it apart from sibling lists.
+
+
+def _physical_core_cpus(cpus: list[int], sysfs_root: Path) -> tuple[int, ...]:
+    """Select one logical CPU per physical core when topology is available."""
+    cores: dict[tuple[int, ...], int] = {}
+    for cpu in cpus:
+        topo = sysfs_root / "devices" / "system" / "cpu" / f"cpu{cpu}" / "topology"
+        key = _physical_core_key(topo)
+        if key is None:
+            return ()
+        cores.setdefault(key, cpu)
+    return tuple(cores.values())
+
+
+def _detect_linux_cpu(
+    sysfs_root: Path = Path("/sys"),
+    proc_cpuinfo: Path = Path("/proc/cpuinfo"),
+) -> tuple[str | None, int | None, int | None, int | None, tuple[int, ...]]:
+    """Return CPU counts and the logical CPU IDs selected for inference."""
+    try:
+        allowed = set(os.sched_getaffinity(0))
+    except AttributeError, OSError:
+        allowed = set()
+    brand: str | None = None
+    try:
+        if proc_cpuinfo.is_file():
+            for line in proc_cpuinfo.read_text(errors="replace").splitlines():
+                key, sep, val = line.partition(":")
+                if sep and key.strip() in {"model name", "Model", "Hardware", "Processor"}:
+                    candidate = val.strip()
+                    if candidate:
+                        brand = candidate
+                        break
+    except OSError:
+        pass
+
+    try:
+        logical = psutil.cpu_count(logical=True)
+    except Exception:
+        logical = None
+
+    # Intel hybrid topology exposes separate CPU lists for P-cores and E-cores.
+    p_list_file = sysfs_root / "devices" / "cpu_core" / "cpus"
+    e_list_file = sysfs_root / "devices" / "cpu_atom" / "cpus"
+    perf_cpus: list[int] = []
+    eff: int | None = None
+    try:
+        if p_list_file.is_file():
+            perf_cpus = parse_cpulist(p_list_file.read_text())
+        if e_list_file.is_file():
+            e_cpus = parse_cpulist(e_list_file.read_text())
+            if e_cpus:
+                eff = len(_physical_core_cpus(e_cpus, sysfs_root) or e_cpus)
+    except OSError, ValueError:
+        pass
+
+    if allowed:
+        perf_cpus = [cpu for cpu in perf_cpus if cpu in allowed]
+    if perf_cpus:
+        preferred = _physical_core_cpus(perf_cpus, sysfs_root)
+        return brand, len(preferred or perf_cpus), eff, logical, preferred if allowed else ()
+
+    preferred = _physical_core_cpus(sorted(allowed), sysfs_root)
+    if preferred:
+        return brand, len(preferred), eff, logical, preferred
+
+    try:
+        physical = psutil.cpu_count(logical=False)
+    except Exception:
+        physical = None
+    return brand, physical, eff, logical, ()
+
+
+def _detect_nvidia_gpus() -> tuple[str | None, int, int, str | None]:
+    """Query ``nvidia-smi`` for CUDA GPUs, returning (name, vram_bytes, count, warning)."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi is None:
+        return None, 0, 0, None
+    try:
+        proc = subprocess.run(
+            [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None, 0, 0, None
+
+    if proc.returncode != 0:
+        combined = f"{proc.stdout}\n{proc.stderr}".strip()
+        if "Driver/library version mismatch" in combined:
+            return None, 0, 0, _NVML_MISMATCH
+        if "Failed to initialize NVML" in combined or "NVIDIA-SMI has failed" in combined:
+            first_line = combined.splitlines()[0].strip() if combined else "NVML error"
+            return None, 0, 0, f"nvidia-smi failed ({first_line})"
+        return None, 0, 0, None
+
+    names: list[str] = []
+    total_vram = 0
+    for line in proc.stdout.splitlines():
+        if not line.strip() or "," not in line:
+            continue
+        raw_name, _, raw_mib = line.rpartition(",")
+        name = raw_name.strip()
+        try:
+            mib = int(float(raw_mib.strip()))
+        except ValueError:
+            continue
+        if mib > 0:
+            names.append(name or "NVIDIA GPU")
+            total_vram += mib * _MIB
+
+    if not names:
+        return None, 0, 0, None
+    return _gpu_label(names), total_vram, len(names), None
+
+
+def _gpu_label(names: list[str]) -> str:
+    if len(names) == 1:
+        return names[0]
+    if len(set(names)) == 1:
+        return f"{len(names)}x {names[0]}"
+    return ", ".join(names)
+
+
+def _detect_llama_server_gpus(
+    llama_server_bin: str,
+) -> tuple[GpuBackend | None, str | None, int, int]:
+    """Ask llama-server which GPUs it will use: (backend, name, vram_bytes, count).
+
+    This sees exactly the devices llama-server offloads to, so it still works
+    when nvidia-smi does not (an NVML driver/library mismatch breaks nvidia-smi
+    while CUDA keeps working). CUDA devices win over ROCm/HIP ones.
+    """
+    exe = shutil.which(llama_server_bin)
+    if exe is None:
+        return None, None, 0, 0
+    try:
+        proc = subprocess.run(
+            [exe, "--list-devices"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None, None, 0, 0
+    found: dict[GpuBackend, tuple[list[str], int]] = {}
+    for match in _LIST_DEVICE_RE.finditer(f"{proc.stdout}\n{proc.stderr}"):
+        backend: GpuBackend = "cuda" if match["kind"] == "CUDA" else "rocm"
+        names, total = found.get(backend, ([], 0))
+        names.append(match["name"])
+        found[backend] = (names, total + int(match["total"]) * _MIB)
+    for backend in ("cuda", "rocm"):
+        if backend in found:
+            names, total = found[backend]
+            if total > 0:
+                return backend, _gpu_label(names), total, len(names)
+    return None, None, 0, 0
+
+
+def _detect_amd_rocm_gpus(drm_root: Path = Path("/sys/class/drm")) -> tuple[str | None, int, int]:
+    """Inspect Linux AMDGPU sysfs nodes for discrete/high-VRAM ROCm GPUs (>=2 GiB)."""
+    if not drm_root.is_dir():
+        return None, 0, 0
+    names: list[str] = []
+    total_vram = 0
+    try:
+        entries = sorted(drm_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None, 0, 0
+
+    for card in entries:
+        if not _DRM_CARD_RE.match(card.name):
+            continue
+        dev = card / "device"
+        try:
+            vendor = (dev / "vendor").read_text().strip().lower()
+            if vendor != "0x1002":
+                continue
+            vram = int((dev / "mem_info_vram_total").read_text().strip())
+        except OSError, ValueError:
+            continue
+        if vram < 2 * _GIB:
+            continue
+        try:
+            prod = (dev / "product_name").read_text().strip()
+        except OSError:
+            prod = ""
+        names.append(prod or "AMD Radeon / Instinct GPU")
+        total_vram += vram
+
+    if not names:
+        return None, 0, 0
+    label = (
+        names[0]
+        if len(names) == 1
+        else f"{len(names)}x {names[0]}"
+        if len(set(names)) == 1
+        else ", ".join(names)
+    )
+    return label, total_vram, len(names)
+
+
+@dataclass(frozen=True)
+class HardwareProfile:
+    """Detected host capabilities used for zero-config Apple Silicon and Linux tuning."""
+
+    os_name: str
+    arch: str
+    total_memory_bytes: int
+    chip_brand: str | None = None
+    perf_cores: int | None = None
+    eff_cores: int | None = None
+    logical_cpus: int | None = None
+    wired_limit_mb: int | None = None
+    gpu_backend: GpuBackend | None = None
+    gpu_name: str | None = None
+    gpu_vram_bytes: int = 0
+    gpu_count: int = 0
+    gpu_warning: str | None = None
+    preferred_cpus: tuple[int, ...] = ()
+
+    @property
+    def is_macos(self) -> bool:
+        return self.os_name == "Darwin"
+
+    @property
+    def is_linux(self) -> bool:
+        return self.os_name == "Linux"
+
+    @property
+    def is_apple_silicon(self) -> bool:
+        return self.os_name == "Darwin" and self.arch.lower() in {"arm64", "aarch64"}
+
+    @property
+    def is_tunable(self) -> bool:
+        return self.is_apple_silicon or self.is_linux
+
+    @property
+    def has_gpu(self) -> bool:
+        return self.is_apple_silicon or self.gpu_vram_bytes > 0
+
+    @property
+    def default_metal_wired_bytes(self) -> int:
+        """Default macOS Metal wired-memory ceiling (~75% on >=36 GiB Macs, else 2/3)."""
+        if not self.is_apple_silicon or self.total_memory_bytes <= 0:
+            return 0
+        if self.total_memory_bytes >= 36 * _GIB:
+            return (self.total_memory_bytes * 3) // 4
+        return (self.total_memory_bytes * 2) // 3
+
+    @property
+    def effective_gpu_budget_bytes(self) -> int:
+        """Usable GPU memory in bytes (Metal unified ceiling or discrete CUDA/ROCm VRAM)."""
+        if self.is_apple_silicon:
+            if self.wired_limit_mb is not None and self.wired_limit_mb > 0:
+                return min(self.wired_limit_mb * _MIB, self.total_memory_bytes)
+            return self.default_metal_wired_bytes
+        if self.gpu_vram_bytes > 0:
+            return self.gpu_vram_bytes
+        return 0
+
+    @property
+    def recommended_wired_limit_mb(self) -> int | None:
+        """Suggested iogpu.wired_limit_mb on high-RAM Apple Silicon (~90%, >=12 GiB OS reserve).
+
+        Returns None when not on >=64 GiB Apple Silicon or when the current wired
+        limit already unlocks at least ~88% of unified memory.
+        """
+        if not self.is_apple_silicon or self.total_memory_bytes < 64 * _GIB:
+            return None
+        target_bytes = min(
+            int(self.total_memory_bytes * 0.90),
+            self.total_memory_bytes - 12 * _GIB,
+        )
+        if self.effective_gpu_budget_bytes >= int(self.total_memory_bytes * 0.88):
+            return None
+        return target_bytes // _MIB
+
+    @property
+    def recommended_model_budget_bytes(self) -> int:
+        """Multi-model weight budget (~90% of >=16 GiB GPU memory, or ~80% of >=32 GiB CPU RAM).
+
+        The CPU-RAM budget needs a clean GPU probe: when it failed, the host keeps
+        the single-model cap rather than risk loading several models onto a GPU.
+        """
+        if not self.is_tunable:
+            return 0
+        if self.effective_gpu_budget_bytes >= 16 * _GIB:
+            gib = max(8, int(self.effective_gpu_budget_bytes * 0.90) // _GIB)
+            return gib * _GIB
+        if (
+            self.is_linux
+            and self.gpu_vram_bytes == 0
+            and self.gpu_warning is None
+            and self.total_memory_bytes >= 32 * _GIB
+        ):
+            # A failed GPU probe may hide a GPU llama-server still offloads to;
+            # sizing several models to host RAM would then overfill its VRAM.
+            gib = max(16, int(self.total_memory_bytes * 0.80) // _GIB)
+            return gib * _GIB
+        return 0
+
+    @property
+    def recommended_max_memory(self) -> str:
+        budget = self.recommended_model_budget_bytes
+        if budget <= 0:
+            return "0"
+        return f"{budget // _GIB}GiB"
+
+    @property
+    def recommended_cache_ram_mb(self) -> int | None:
+        """Suggested llama-server --cache-ram (MiB) in host CPU RAM for parked chats."""
+        if not self.is_tunable:
+            return None
+        if self.total_memory_bytes >= 96 * _GIB:
+            return 32768
+        if self.total_memory_bytes >= 48 * _GIB:
+            return 16384
+        if self.total_memory_bytes >= 24 * _GIB:
+            return 8192
+        return None
+
+    def recommended_llama_defaults(self) -> dict[str, Any]:
+        """Return tuned llama-server settings for this host, or {} when none apply."""
+        if not self.is_tunable:
+            return {}
+        defaults: dict[str, Any] = {
+            "n_gpu_layers": -1,
+            "flash_attn": "on",
+            "cache_reuse": 256,
+            "no_warmup": True,
+        }
+        if self.has_gpu:
+            defaults["batch_size"] = 2048
+            defaults["ubatch_size"] = 512
+        if self.perf_cores is not None and self.perf_cores > 0:
+            defaults["threads"] = self.perf_cores
+        cache_ram = self.recommended_cache_ram_mb
+        if cache_ram is not None:
+            defaults["cache_ram"] = cache_ram
+        return defaults
+
+    def recommended_config_overrides(self) -> dict[str, Any]:
+        """Return top-level + nested config overrides for drove init / drove tune."""
+        if not self.is_tunable:
+            return {}
+        overrides: dict[str, Any] = {
+            "auto_tune": True,
+            "llama_server": self.recommended_llama_defaults(),
+        }
+        if self.recommended_model_budget_bytes > 0:
+            overrides["max_loaded_models"] = 0
+            overrides["max_memory"] = self.recommended_max_memory
+        return overrides
+
+
+def effective_eviction_limits(config: Config, hardware: HardwareProfile) -> tuple[int, int, str]:
+    """Return the (max_loaded_models, max_memory_bytes, max_memory_label) the server enforces.
+
+    With ``auto_tune`` on a tunable host, when neither ``max_loaded_models`` nor
+    ``max_memory`` was set in the config file or environment, the single-model cap
+    is lifted and loaded weights are bounded by the hardware budget instead.
+    """
+    fields_set = config.model_fields_set
+    if (
+        config.auto_tune
+        and hardware.is_tunable
+        and "max_loaded_models" not in fields_set
+        and "max_memory" not in fields_set
+        and hardware.recommended_model_budget_bytes > 0
+    ):
+        return 0, hardware.recommended_model_budget_bytes, hardware.recommended_max_memory
+    return config.max_loaded_models, config.max_memory_bytes, config.max_memory
+
+
+def _detect_linux_gpus(
+    llama_server_bin: str,
+) -> tuple[GpuBackend | None, str | None, int, int, str | None]:
+    """Return (backend, name, vram_bytes, count, warning) for a Linux host's GPUs."""
+    nv_name, nv_vram, nv_count, nv_warn = _detect_nvidia_gpus()
+    if nv_count > 0:
+        return "cuda", nv_name, nv_vram, nv_count, None
+    fix = "reboot or reload the nvidia kernel modules"
+    amd_name, amd_vram, amd_count = _detect_amd_rocm_gpus()
+    if amd_count > 0:
+        return "rocm", amd_name, amd_vram, amd_count, f"{nv_warn}; {fix}." if nv_warn else None
+    ls_backend, ls_name, ls_vram, ls_count = _detect_llama_server_gpus(llama_server_bin)
+    if ls_count > 0:
+        warning = None
+        if nv_warn:
+            warning = (
+                f"{nv_warn}; GPU memory was read from `llama-server --list-devices` "
+                f"instead. To fix nvidia-smi, {fix}."
+            )
+        return ls_backend, ls_name, ls_vram, ls_count, warning
+    if nv_warn:
+        return (
+            None,
+            None,
+            0,
+            0,
+            f"{nv_warn} and llama-server reported no GPU; {fix}. Until then, auto-tuning "
+            "keeps one model loaded at a time.",
+        )
+    return None, None, 0, 0, None
+
+
+def detect_hardware(llama_server_bin: str = "llama-server") -> HardwareProfile:
+    """Inspect the current machine without raising on restricted environments.
+
+    On Linux, GPUs come from nvidia-smi, then AMD sysfs, then (when neither
+    finds one) ``llama-server --list-devices``.
+    """
+    os_name = platform.system()
+    arch = platform.machine()
+    try:
+        total_mem = int(psutil.virtual_memory().total)
+    except OSError, AttributeError, RuntimeError, NotImplementedError:
+        total_mem = 0
+
+    if os_name == "Darwin":
+        sysctl_mem = _sysctl_int("hw.memsize")
+        if sysctl_mem is not None and sysctl_mem > 0:
+            total_mem = sysctl_mem
+        is_arm = arch.lower() in {"arm64", "aarch64"}
+        return HardwareProfile(
+            os_name=os_name,
+            arch=arch,
+            total_memory_bytes=total_mem,
+            chip_brand=_sysctl_str("machdep.cpu.brand_string"),
+            perf_cores=_sysctl_int("hw.perflevel0.physicalcpu"),
+            eff_cores=_sysctl_int("hw.perflevel1.physicalcpu"),
+            wired_limit_mb=_sysctl_int("iogpu.wired_limit_mb"),
+            gpu_backend="metal" if is_arm else None,
+        )
+
+    if os_name == "Linux":
+        brand, perf, eff, logical, preferred = _detect_linux_cpu()
+        backend, name, vram, count, warning = _detect_linux_gpus(llama_server_bin)
+        return HardwareProfile(
+            os_name=os_name,
+            arch=arch,
+            total_memory_bytes=total_mem,
+            chip_brand=brand,
+            perf_cores=perf,
+            eff_cores=eff,
+            logical_cpus=logical,
+            preferred_cpus=preferred,
+            gpu_backend=backend,
+            gpu_name=name,
+            gpu_vram_bytes=vram,
+            gpu_count=count,
+            gpu_warning=warning,
+        )
+
+    return HardwareProfile(os_name=os_name, arch=arch, total_memory_bytes=total_mem)

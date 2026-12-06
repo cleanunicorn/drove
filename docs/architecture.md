@@ -11,7 +11,8 @@ The CLI and TUI use the same configuration and model store as the proxy.
 Client → FastAPI proxy (drove port)
            → ServerManager.ensure_running(model)
                → if not running: spawn backend subprocess
-                   (GGUF → llama-server, ONNX speech-to-text → python -m drove.workers.asr,
+                   (GGUF → llama-server, .mlx → python -m drove.workers.mlx_worker,
+                    ONNX speech-to-text → python -m drove.workers.asr,
                     .tts text-to-speech → uv run --python 3.12 … workers/tts_runtime/worker.py)
                → wait for backend /health
            → httpx reverse proxy → backend port
@@ -22,21 +23,25 @@ Client → FastAPI proxy (drove port)
 
 - [`proxy.py`](../src/drove/proxy.py) — OpenAI-compatible reverse proxy
 - [`server_manager.py`](../src/drove/server_manager.py) — lifecycle management for backend subprocesses
-- [`backend.py`](../src/drove/backend.py) — picks the backend for a model (llama-server, ASR worker, or TTS worker)
-- [`workers/asr.py`](../src/drove/workers/asr.py) — built-in ONNX speech-to-text worker
+- [`backend.py`](../src/drove/backend.py) — picks the backend for a model (llama-server, MLX worker, ASR worker, or TTS worker)
+- [`hardware.py`](../src/drove/hardware.py) — host RAM, CPU topology, Metal wired-memory and CUDA/ROCm VRAM detection (`nvidia-smi`, sysfs, then `llama-server --list-devices`), plus the Apple Silicon and Linux auto-tuning heuristics
+- [`launchd.py`](../src/drove/launchd.py) — the macOS launchd user-agent plist behind `make service-install`
+- [`workers/mlx_worker.py`](../src/drove/workers/mlx_worker.py) — Apple Silicon MLX text worker with prefix KV reuse, disk cache persistence, and draft-model speculative decoding
+- [`workers/asr.py`](../src/drove/workers/asr.py) — built-in ONNX speech-to-text worker (CoreML / CUDA / CPU)
 - [`workers/tts_runtime/`](../src/drove/workers/tts_runtime/) — text-to-speech worker (`worker.py`), the Kokoro, Qwen3-TTS,
   Chatterbox, Fish, and KittenTTS 2 engines (`engines.py`), and one requirements file per engine
 - [`config.py`](../src/drove/config.py) — global config loading + defaults
 - [`model_config.py`](../src/drove/model_config.py) — per-model config parsing
 - [`atomic_write.py`](../src/drove/atomic_write.py) — the one atomic file writer (exclusive temp file beside the target, then rename) behind chat sessions, download records and agent configs
-- [`cli/`](../src/drove/cli/) — Typer CLI
+- [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`)
 
 ## Process model
 
 - A model process is started lazily when the first request arrives.
 - The backend per model depends on its file type: `.gguf` models run `llama-server`,
-  `.onnx` speech-to-text models run the built-in ASR worker, and `.tts` registrations run
-  the text-to-speech worker. An explicit `backend` key in the sidecar overrides the file type.
+  `.mlx` models run the Apple Silicon MLX worker, `.onnx` speech-to-text models run the
+  built-in ASR worker, and `.tts` registrations run the text-to-speech worker. An explicit
+  `backend` key in the sidecar overrides the file type.
 - The TTS engines need PyTorch versions capped below drove's Python 3.14, so the TTS worker
   runs under `uv run --no-project --python 3.12 --with-requirements <engine>.txt`. uv builds
   and caches one environment per engine on first start; drove's own environment is untouched.
@@ -51,8 +56,10 @@ Client → FastAPI proxy (drove port)
 - Startup failures reach clients as fixed short messages (404 unknown model, 500 invalid
   config or unexpected error, 503 backend unavailable or unhealthy), and the model config and
   backend are validated before any idle restart or eviction.
-- Stopping sends SIGTERM, then SIGKILL after 10 s; the final wait is bounded too, so a process
-  whose descendants keep a pipe open cannot hold the manager lock.
+- Stopping sends SIGTERM, then SIGKILL after 10 s (120 s for an MLX worker, which writes its
+  whole KV cache to disk while shutting down); the final wait is bounded too, so a process
+  whose descendants keep a pipe open cannot hold the manager lock. A partial MLX cache file
+  left by a killed save is deleted the next time the cache directory is pruned.
 - The manager lock guards only the model registry and eviction decisions. A starting model is
   registered (it counts toward capacity) and marked as starting; the lock is released while it
   waits for health and restores its prompt cache. Meanwhile requests for already-loaded models

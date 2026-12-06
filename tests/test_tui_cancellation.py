@@ -12,6 +12,7 @@ from drove.sessions import load_session, new_session
 from drove.tui import (
     ChatApp,
     ChatInput,
+    InlineToolApproval,
     Message,
     QueuedMessage,
     SessionPicker,
@@ -270,7 +271,7 @@ async def test_dialog_escape_denies_without_stopping_turn(tmp_path, monkeypatch)
     async with app.run_test() as pilot:
         await submit(app, pilot, "tool")
         async with asyncio.timeout(2):
-            while not isinstance(app.screen, ToolConfirmationModal):
+            while not app.query(InlineToolApproval):
                 await pilot.pause()
         await pilot.press("escape")
         await wait_idle(app, pilot)
@@ -575,11 +576,11 @@ async def test_stopping_owned_modal_pairs_tool_history(tmp_path, monkeypatch):
     async with app.run_test() as pilot:
         await submit(app, pilot, "hello")
         async with asyncio.timeout(2):
-            while not isinstance(app.screen, ToolConfirmationModal):
+            while not app.query(InlineToolApproval):
                 await pilot.pause()
         app.action_stop_generation()
         await wait_idle(app, pilot)
-        assert not isinstance(app.screen, ToolConfirmationModal)
+        assert not app.query(InlineToolApproval)
         assert not executed
         assert app._history[1]["stopped"]
         assert app._history[2]["tool_call_id"] == "c1"
@@ -721,7 +722,7 @@ async def test_stopped_tool_batch_pairs_reused_ids_in_saved_and_next_history(
         await pilot.pause()
         await submit(app, pilot, "current")
         async with asyncio.timeout(2):
-            while not isinstance(app.screen, ToolConfirmationModal):
+            while not app.query(InlineToolApproval):
                 await pilot.pause()
         app.action_stop_generation()
         await wait_idle(app, pilot)

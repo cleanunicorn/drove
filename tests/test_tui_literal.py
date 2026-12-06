@@ -11,7 +11,7 @@ from textual.content import Content
 from textual.widgets import Button, Collapsible, Label, Markdown
 
 from drove.sessions import Session
-from drove.tui import CSS, ChatApp, Message, ToolConfirmationModal
+from drove.tui import CSS, ChatApp, InlineToolApproval, Message, ToolConfirmationModal
 
 
 class MessageApp(App[None]):
@@ -75,7 +75,7 @@ async def test_tool_result_and_preview_title_remain_literal(text: str) -> None:
         collapsible.collapsed = False
         await pilot.pause()
         assert_literal(collapsible.query_one(Label), f"Arguments: {text}\n\nResult:\n{text}")
-        assert collapsible._title.label.plain == f"⚙ {text} → {text}"
+        assert collapsible._title.label.plain == f"⚙ {text}  {text} → {text}"
         assert not collapsible._title.label.spans
 
 
@@ -89,9 +89,9 @@ async def test_confirmation_preserves_text_and_button_choices(button: str) -> No
         modal = ToolConfirmationModal(name, arguments)
         await app.push_screen(modal, results.append)
         await pilot.pause()
-        assert_literal(
-            modal.query_one(".message", Label), f"The model wants to execute the tool: {name}"
-        )
+        header = modal.query_one("#approval-header", Label)
+        assert header.render().plain.startswith(f"⚡ Approve {name}")
+        assert not header.render().spans
         assert_literal(modal.query_one("#tool-arguments", Label), arguments)
         choice = modal.query_one(f"#{button}", Button)
         assert modal.region.contains_region(choice.region)
@@ -227,9 +227,9 @@ async def test_approved_arguments_match_executed_string(
         worker = app._generation_worker
         assert worker is not None
         await pilot.pause()
-        modal = app.screen
-        assert isinstance(modal, ToolConfirmationModal)
-        assert_literal(modal.query_one("#tool-arguments", Label), arguments)
+        approval = app.query_one(InlineToolApproval)
+        assert app.screen is app.screen_stack[0]
+        assert_literal(approval.query_one("#tool-arguments", Label), arguments)
         assert executed == []
         assert await pilot.click("#allow-once")
         await worker.wait()

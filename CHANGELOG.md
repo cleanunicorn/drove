@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added unified diff previews for `write_file` tool calls inside the working directory,
+  cross-model conversation search and deletion in `/sessions`, and in-place
+  mid-conversation model switching in `/model` (with `Ctrl+N` to start a fresh
+  conversation instead).
+
+### Changed
+
+- Redesigned `drove chat` with a minimalist CLI-native layout showing the active
+  model in the header, per-reply model labels, richer tool target and result
+  summaries, inline tool approvals that keep the transcript visible, and a modular
+  `drove.tui` package.
+
 ## v0.18.0 (2026-12-06)
 
 ### Added

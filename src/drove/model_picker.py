@@ -14,49 +14,66 @@ from textual.widgets.option_list import Option
 from drove.chat_models import ChatModel
 
 
-def model_label(model: ChatModel) -> Text:
+def model_label(model: ChatModel, *, active: bool = False) -> Text:
     loaded = "loaded" if model.loaded else "not loaded"
     if model.loaded is None:
         loaded = "load state unknown"
     size = decimal(model.size_bytes) if model.size_bytes is not None else "size unknown"
     capabilities = ", ".join(model.capabilities) if model.capabilities else "capabilities unknown"
-    return Text(f"{model.id}\n  {loaded} · {size} · {capabilities}")
+    active_tag = " · ● active" if active else ""
+    ctx = f" · {model.context_length:,} ctx" if model.context_length else ""
+    return Text(f"{model.id}{active_tag}\n  {loaded} · {size} · {capabilities}{ctx}")
 
 
 class ModelPicker(ModalScreen[str | None]):
     DEFAULT_CSS = """
     ModelPicker { align: center middle; }
     ModelPicker #model-dialog {
-        width: 90%; max-width: 100; height: 90%;
+        width: 90%; max-width: 100; height: 80%; max-height: 88%;
         border: round $accent; background: $surface; padding: 0 1;
     }
-    ModelPicker #model-title { text-style: bold; }
-    ModelPicker #model-options { height: 1fr; border: none; }
-    ModelPicker #model-hint { color: $text-muted; }
+    ModelPicker #model-title { text-style: bold; color: $accent; }
+    ModelPicker #model-search {
+        border: none; border-bottom: solid $panel; background: $surface; padding: 0; height: 2;
+    }
+    ModelPicker #model-options { height: 1fr; border: none; background: $surface; }
+    ModelPicker #model-hint { color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
     """
     BINDINGS = [
         Binding("escape,ctrl+c", "cancel", "Cancel", priority=True),
         Binding("up", "previous", "Previous", priority=True),
         Binding("down", "next", "Next", priority=True),
         Binding("enter", "choose", "Choose", priority=True),
+        Binding("ctrl+n", "choose_new", "New chat", priority=True, show=False),
     ]
 
     def __init__(self, models: list[ChatModel], current: str | None = None) -> None:
         super().__init__()
         self._models = models
+        self._current = current
         self._visible: list[ChatModel] = []
         self._preferred = current or next((m.id for m in models if m.loaded), None)
         self._switching = current is not None
+        self.start_new: bool = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="model-dialog"):
             title = (
-                "Switch model — starts a new conversation" if self._switching else "Choose a model"
+                "Switch model — continues this conversation"
+                if self._switching
+                else "Choose a model"
             )
             yield Label(title, id="model-title")
-            yield Input(placeholder="Type to filter models", id="model-search")
+            yield Input(placeholder="Filter models…", id="model-search")
             yield OptionList(id="model-options")
-            yield Label("↑/↓ choose · Enter select · Esc/Ctrl+C cancel", id="model-hint")
+            yield Label(self._hint_text(has_matches=True), id="model-hint")
+
+    def _hint_text(self, *, has_matches: bool) -> str:
+        if not has_matches:
+            return "No matching models · Esc/Ctrl+C cancel"
+        if self._switching:
+            return "↑/↓ choose · Enter switch · Ctrl+N switch in new chat · Esc cancel"
+        return "↑/↓ choose · Enter select · Esc/Ctrl+C cancel"
 
     def on_mount(self) -> None:
         self._filter("")
@@ -73,15 +90,15 @@ class ModelPicker(ModalScreen[str | None]):
             selected = self._visible[highlighted].id
         self._visible = [m for m in self._models if query.casefold() in m.id.casefold()]
         options.clear_options()
-        options.add_options(Option(model_label(m)) for m in self._visible)
+        options.add_options(
+            Option(model_label(m, active=m.id == self._current)) for m in self._visible
+        )
         if self._visible:
             options.highlighted = next(
                 (i for i, model in enumerate(self._visible) if model.id == selected), 0
             )
         self.query_one("#model-hint", Label).update(
-            "↑/↓ choose · Enter select · Esc/Ctrl+C cancel"
-            if self._visible
-            else "No matching models · Esc/Ctrl+C cancel"
+            self._hint_text(has_matches=bool(self._visible))
         )
 
     def action_previous(self) -> None:
@@ -93,6 +110,16 @@ class ModelPicker(ModalScreen[str | None]):
     def action_choose(self) -> None:
         index = self.query_one(OptionList).highlighted
         if index is not None and 0 <= index < len(self._visible):
+            self.start_new = False
+            self.dismiss(self._visible[index].id)
+
+    def action_choose_new(self) -> None:
+        if not self._switching:
+            self.action_choose()
+            return
+        index = self.query_one(OptionList).highlighted
+        if index is not None and 0 <= index < len(self._visible):
+            self.start_new = True
             self.dismiss(self._visible[index].id)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:

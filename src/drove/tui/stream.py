@@ -1,0 +1,127 @@
+"""OpenAI-compatible SSE streaming client and error formatters for drove chat."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncGenerator
+from typing import Any
+
+import httpx
+
+from drove.tools import TOOL_DEFINITIONS
+
+# UI-only metadata recorded on saved assistant messages; never forwarded to the endpoint.
+_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model"})
+
+
+def _http_error(status: int, body: bytes) -> str:
+    """Extract known proxy/OpenAI messages without exposing a raw response envelope."""
+    try:
+        data = json.loads(body)
+    except ValueError, UnicodeDecodeError:
+        data = None
+    message = ""
+    if isinstance(data, dict):
+        error = data.get("error")
+        candidates = [
+            data.get("detail"),
+            error.get("message") if isinstance(error, dict) else error,
+            data.get("message"),
+        ]
+        message = next((value for value in candidates if isinstance(value, str) and value), "")
+    prefix = f"Request failed (HTTP {status})"
+    explanation = f": {message}" if message else "."
+    if status == 404:
+        advice = "Check the model with drove models list."
+    elif status in (401, 403):
+        advice = "Check the endpoint and API key configuration."
+    else:
+        advice = "Check drove server status and the server logs."
+    return f"{prefix}{explanation} {advice}"
+
+
+def _chat_error(error: Exception, base_url: str) -> str:
+    if isinstance(error, httpx.ConnectError):
+        return (
+            f"Cannot reach drove server at {base_url}. "
+            "Try drove server status; start it with drove serve if needed."
+        )
+    if isinstance(error, httpx.TimeoutException):
+        return "The server request timed out. Check drove server status and retry."
+    return str(error) or f"Chat request failed ({type(error).__name__}). Check drove server status."
+
+
+async def stream_chat_events(
+    *,
+    base_url: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    api_key: str | None = None,
+    client_factory: Any = None,
+) -> AsyncGenerator[dict[str, Any]]:
+    """Yield event dicts: ``{kind: "thinking" | "content" | "tool_call" | "usage", ...}``."""
+    payload = {
+        "model": model,
+        "messages": [
+            {k: v for k, v in msg.items() if k not in _LOCAL_MESSAGE_KEYS} for msg in messages
+        ],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "tools": TOOL_DEFINITIONS,
+    }
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    factory = client_factory or httpx.AsyncClient
+    async with factory(timeout=300.0) as client:
+        async with client.stream(
+            "POST",
+            f"{base_url}/v1/chat/completions",
+            json=payload,
+            headers=headers,
+        ) as resp:
+            if resp.status_code != 200:
+                body = await resp.aread()
+                raise RuntimeError(_http_error(resp.status_code, body))
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                    usage = obj.get("usage")
+                    if isinstance(usage, dict):
+                        yield {
+                            "kind": "usage",
+                            "usage": {
+                                key: value
+                                for key, value in usage.items()
+                                if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                                and type(value) is int
+                                and value >= 0
+                            },
+                        }
+                    if not obj.get("choices"):
+                        continue
+                    delta = obj["choices"][0]["delta"]
+
+                    reasoning = delta.get("reasoning_content", "")
+                    if reasoning:
+                        yield {"kind": "thinking", "chunk": reasoning}
+
+                    content = delta.get("content", "")
+                    if content:
+                        yield {"kind": "content", "chunk": content}
+
+                    for tc in delta.get("tool_calls", []):
+                        yield {
+                            "kind": "tool_call",
+                            "index": tc.get("index", 0),
+                            "id": tc.get("id", ""),
+                            "name": tc.get("function", {}).get("name", ""),
+                            "arguments": tc.get("function", {}).get("arguments", ""),
+                        }
+                except KeyError, json.JSONDecodeError:
+                    continue

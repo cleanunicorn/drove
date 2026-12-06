@@ -31,6 +31,7 @@ async def test_controls_fit_and_welcome_yields_to_conversation(tmp_path, size, t
         assert isinstance(app.focused, ChatInput)
         assert app.query_one("#conversation").has_class("empty")
         for selector in (
+            "#brand",
             "#chat-details",
             "#new-chat",
             "#welcome-help",
@@ -523,7 +524,7 @@ async def test_repeated_click_selection_copies(tmp_path, monkeypatch, times):
         await pilot.click(user.query_one(".message-body"), times=times)
         await pilot.pause()
         selected = app.screen.get_selected_text()
-        expected = "First question" if times == 2 else "\nYou\nFirst question"
+        expected = "First question" if times == 2 else "\n› You\nFirst question"
         assert selected == expected
         copied.assert_called_with(expected)
 
@@ -607,7 +608,7 @@ async def test_mouse_selection_across_messages_copies_exact_text(tmp_path, monke
         assert selected is not None
         # Textual includes blank container separators; their position may vary for
         # widgets sharing a row. Keep every separator exactly as explicitly copied.
-        assert [line for line in selected.splitlines() if line] == ["question", "You", "Second"]
+        assert [line for line in selected.splitlines() if line] == ["question", "› You", "Second"]
         copied.assert_called_once_with(selected)
 
 

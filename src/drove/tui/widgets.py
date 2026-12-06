@@ -1,0 +1,359 @@
+"""Transcript, message, tool-call, queued-prompt, and input widgets for drove chat."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from textual import events
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import ScrollableContainer, Vertical
+from textual.content import Content
+from textual.css.query import NoMatches
+from textual.widgets import Button, Collapsible, Label, Markdown, Static, TextArea
+from textual.widgets.markdown import MarkdownStream
+
+from drove.tui.modals import CodePicker
+from drove.tui.previews import (
+    TOOL_DENIED,
+    _markdown_parser,
+    _preview_arguments,
+    format_tool_body,
+    format_tool_target,
+    summarize_result,
+)
+
+
+def _monotonic() -> float:
+    import drove.tui as _tui
+
+    return float(_tui.time.monotonic())
+
+
+class ChatInput(TextArea):
+    """TextArea that sends Enter as submit and Shift+Enter as newline."""
+
+    BINDINGS = [
+        Binding("enter", "submit", "Send", priority=True, show=False),
+    ]
+
+    def action_submit(self) -> None:
+        self.post_message(self.Submitted(self))
+
+    class Submitted(TextArea.Changed):
+        pass
+
+    class NewlineInserted(TextArea.Changed):
+        pass
+
+    def _on_key(self, event: events.Key) -> None:  # type: ignore[override]
+        if event.key == "shift+enter":
+            self.insert("\n")
+            self.post_message(self.NewlineInserted(self))
+            event.prevent_default()
+            event.stop()
+
+
+class ToolCallEntry(Vertical):
+    """One tool call, shown while the model writes it and updated in place until it ends.
+
+    *preparing* entries are still receiving their arguments from the model.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        arguments: str,
+        result: str | None = None,
+        *,
+        preparing: bool = False,
+        diff: tuple[str, str] | None = None,
+    ) -> None:
+        super().__init__(classes="tool-call")
+        self.tool_name = name
+        self.arguments = arguments
+        self.result = result
+        self.diff = diff
+        self.started: float | None = None
+        self._shown_title: str | None = None
+        self._shown_body: str | None = None
+        if preparing:
+            self.state = "preparing"
+        elif result is None:
+            self.state = "pending"
+        else:
+            self.state = "denied" if result == TOOL_DENIED else "finished"
+        self.add_class(f"-{self.state}")
+
+    def compose(self) -> ComposeResult:
+        yield Collapsible(
+            Label(self._body_text(), markup=False),
+            # Collapsible forwards Content to its title renderer despite its str annotation.
+            title=Content(self._title_text()),  # type: ignore[arg-type]
+            collapsed=True,
+            classes="tool-call-section",
+        )
+        yield Label("", markup=False, classes="tool-output")
+
+    def elapsed(self) -> int:
+        return int(_monotonic() - self.started) if self.started is not None else 0
+
+    def _target(self) -> str:
+        if self.state == "preparing":
+            return _preview_arguments(self.arguments)
+        stat = self.diff[0] if self.diff is not None else None
+        return format_tool_target(self.tool_name, self.arguments, diff_stat=stat)
+
+    def _title_text(self) -> str:
+        name = self.tool_name
+        target = self._target()
+        spaced = f"  {target}" if target else ""
+        if self.state == "preparing":
+            return f"⋯ {name}{spaced} · preparing {len(self.arguments):,} chars"
+        if self.state == "pending":
+            return f"? {name}{spaced} · pending"
+        if self.state == "running":
+            return f"⟳ {name}{spaced} · running {self.elapsed()}s"
+        if self.state == "denied":
+            return f"⊘ {name} denied{spaced}"
+        if self.state == "stopped":
+            return f"⊘ {name} not run{spaced}"
+        stat = self.diff[0] if self.diff is not None else None
+        preview = summarize_result(name, self.result or "", diff_stat=stat)
+        mark = {"done": "✓ ", "failed": "✗ "}.get(self.state, "⚙ ")
+        failed = " failed" if self.state == "failed" else ""
+        return f"{mark}{name}{failed}{spaced} → {preview}"
+
+    def _body_text(self) -> str:
+        return format_tool_body(self.arguments, self.result, diff=self.diff)
+
+    def _set_state(self, state: str) -> None:
+        self.remove_class(f"-{self.state}")
+        self.state = state
+        self.add_class(f"-{state}")
+        self.refresh_title()
+
+    def set_diff(self, diff: tuple[str, str] | None) -> None:
+        self.diff = diff
+        self.refresh_title()
+        if self.is_mounted and not self.query_one(Collapsible).collapsed:
+            self._refresh_body()
+
+    def refresh_title(self) -> None:
+        if not self.is_mounted:
+            return
+        text = self._title_text()
+        if text == self._shown_title:
+            return
+        self._shown_title = text
+        self.query_one(Collapsible).title = Content(text)  # type: ignore[assignment]
+
+    def _refresh_body(self) -> None:
+        if not self.is_mounted:
+            return
+        text = self._body_text()
+        if text == self._shown_body:
+            return
+        self._shown_body = text
+        self.query_one(".tool-call-section Label", Label).update(text)
+
+    def follow_arguments(self) -> None:
+        """Redraw the title, and the arguments when expanded, as the model writes them."""
+        self.refresh_title()
+        if self.is_mounted and not self.query_one(Collapsible).collapsed:
+            self._refresh_body()
+
+    def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
+        self._refresh_body()
+
+    def ready(self) -> None:
+        """The model finished writing the call: it now waits for approval and its turn."""
+        self._refresh_body()
+        self._set_state("pending")
+
+    def start(self) -> None:
+        self.started = _monotonic()
+        self._set_state("running")
+
+    def show_output(self, text: str) -> None:
+        if not self.is_mounted:
+            return
+        self.query_one(".tool-output", Label).update(text)
+        self.add_class("-streaming")
+
+    def finish(self, result: str | None, state: str) -> None:
+        self.result = result
+        self.remove_class("-streaming")
+        self._refresh_body()
+        self._set_state(state)
+
+
+class Message(Static, can_focus=True):
+    # Reachable with Tab for Ctrl+Y / Ctrl+B, but a click keeps the composer focused.
+    FOCUS_ON_CLICK = False
+
+    BINDINGS = [
+        Binding("ctrl+y", "copy_message", "Copy message"),
+        Binding("ctrl+b", "copy_code", "Copy code block"),
+    ]
+
+    def __init__(
+        self,
+        role: str,
+        content: str = "",
+        *,
+        stopped: bool = False,
+        model: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._role = role
+        self._stopped = stopped
+        self._model = model
+        self._content = content
+        self._thinking = ""
+        self._has_thinking_widget = False
+        self._markdown_stream: MarkdownStream | None = None
+        self.add_class("message", role)
+
+    def _heading_text(self) -> str:
+        if self._role == "user":
+            heading = "› You"
+        elif self._role == "assistant":
+            label = self._model or "Assistant"
+            heading = f"● {label}"
+        elif self._role == "error":
+            heading = "! Error"
+        elif self._role == "system-note":
+            heading = "─ Note"
+        else:
+            heading = self._role
+        if self._stopped:
+            heading += " · Stopped"
+        return heading
+
+    def compose(self) -> ComposeResult:
+        yield Label(self._heading_text(), classes="message-header", markup=False)
+        if self._role == "assistant":
+            yield Markdown(
+                self._content,
+                parser_factory=_markdown_parser,
+                open_links=False,
+                classes="message-body",
+                id=f"body-{id(self)}",
+            )
+        else:
+            yield Label(self._content, markup=False, classes="message-body", id=f"body-{id(self)}")
+
+    def mark_stopped(self) -> None:
+        self._stopped = True
+        self.query_one(".message-header", Label).update(self._heading_text())
+
+    async def append_text(self, chunk: str) -> None:
+        self._content += chunk
+        if self._role == "assistant":
+            if self._markdown_stream is None:
+                body = self.query_one(f"#body-{id(self)}", Markdown)
+                self._markdown_stream = Markdown.get_stream(body)
+            await self._markdown_stream.write(chunk)
+        else:
+            self.query_one(f"#body-{id(self)}", Label).update(self._content)
+
+    async def finish_text(self) -> None:
+        """Flush the final fragment and release the buffered Markdown updater."""
+        stream, self._markdown_stream = self._markdown_stream, None
+        if stream is not None:
+            await stream.stop()
+
+    async def on_unmount(self) -> None:
+        await self.finish_text()
+
+    def action_copy_message(self) -> None:
+        self.app.copy_to_clipboard(self._content)
+        self.notify("Message sent to terminal clipboard.")
+
+    def action_copy_code(self) -> None:
+        blocks = [
+            (token.info, token.content)
+            for token in _markdown_parser().parse(self._content)
+            if token.type in {"fence", "code_block"}
+        ]
+        if not blocks:
+            self.notify("This message has no code blocks.")
+            return
+
+        def copy_selected(code: str | None) -> None:
+            if code is not None:
+                self.app.copy_to_clipboard(code)
+                self.notify("Code block sent to terminal clipboard.")
+            self.focus()
+
+        self.app.push_screen(CodePicker(blocks), copy_selected)
+
+    async def append_thinking(self, chunk: str) -> None:
+        self._thinking += chunk
+        if not self._has_thinking_widget:
+            self._has_thinking_widget = True
+            collapsible = Collapsible(
+                Label(self._thinking, id=f"thinking-{id(self)}", markup=False),
+                title="◌ thinking…",
+                collapsed=True,
+                classes="thinking-section",
+            )
+            try:
+                body = self.query_one(f"#body-{id(self)}")
+                await self.mount(collapsible, before=body)
+            except NoMatches:
+                await self.mount(collapsible)
+        else:
+            try:
+                self.query_one(f"#thinking-{id(self)}", Label).update(self._thinking)
+            except NoMatches:
+                pass
+
+    def finish_thinking(self) -> None:
+        """Update the collapsible title to show final state."""
+        if self._has_thinking_widget:
+            try:
+                collapsible = self.query_one(".thinking-section", Collapsible)
+                collapsible.title = f"◌ thought ({len(self._thinking):,} chars)"
+            except NoMatches:
+                pass
+
+    async def append_tool_call(
+        self,
+        name: str,
+        arguments: str,
+        result: str | None = None,
+        *,
+        preparing: bool = False,
+        diff: tuple[str, str] | None = None,
+    ) -> ToolCallEntry:
+        """Add a tool call section after the body: pending without a result, else finished."""
+        entry = ToolCallEntry(name, arguments, result, preparing=preparing, diff=diff)
+        await self.mount(entry)
+        return entry
+
+
+class Transcript(ScrollableContainer):
+    """The message list: Tab still focuses it for keyboard scrolling, a click does not."""
+
+    FOCUS_ON_CLICK = False
+
+
+class QueuedMessage(Static):
+    def __init__(self, prompt_id: int, text: str) -> None:
+        super().__init__(classes="message queued")
+        self.prompt_id = prompt_id
+        self.text = text
+
+    def compose(self) -> ComposeResult:
+        yield Label("› You · queued", classes="message-header")
+        yield Label(self.text, markup=False, classes="message-body")
+        yield Button("× cancel queued", id=f"cancel-queued-{self.prompt_id}")
+
+
+@dataclass
+class QueuedPrompt:
+    id: int
+    text: str
+    bubble: QueuedMessage

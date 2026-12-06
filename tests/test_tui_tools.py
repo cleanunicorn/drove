@@ -20,6 +20,7 @@ from drove.tui import (
     TOOL_OUTPUT_LINES,
     ChatApp,
     ChatInput,
+    InlineToolApproval,
     ToolCallEntry,
     ToolConfirmationModal,
     ToolOutputTail,
@@ -84,8 +85,8 @@ async def test_running_entry_names_tool_then_finishes_in_place(tmp_path, monkeyp
             assert entry.state == "running"
             assert entry.has_class("-running")
             running_title = title(entry)
-            assert running_title.startswith("⚙ read_file  ")
-            assert '{"path": "xxx' in running_title and "…" in running_title
+            assert running_title.startswith("⟳ read_file  ")
+            assert "xxxxx" in running_title and "…" in running_title
             assert "x" * 100 not in running_title
             assert running_title.endswith("· running 0s")
             assert activity(app) == "Running read_file… 0s"
@@ -100,7 +101,8 @@ async def test_running_entry_names_tool_then_finishes_in_place(tmp_path, monkeyp
             await until(pilot, lambda: not app.is_generating)
             assert app.query(ToolCallEntry).nodes == [entry]
             assert entry.state == "done"
-            assert title(entry) == "✓ read_file → the result"
+            assert title(entry).startswith("✓ read_file  ")
+            assert title(entry).endswith("→ the result")
             assert "Result:\nthe result" in str(
                 entry.query_one(Collapsible).query_one(Label).render()
             )
@@ -149,7 +151,8 @@ async def test_tool_that_raises_after_starting_is_failed_not_skipped(tmp_path, m
         await until(pilot, lambda: not app.is_generating)
         [entry] = app.query(ToolCallEntry)
         assert entry.state == "failed" and entry.has_class("-failed")
-        assert title(entry).startswith("✗ read_file failed → Error executing tool:")
+        assert title(entry).startswith("✗ read_file failed")
+        assert "→ Error executing tool:" in title(entry)
         body = str(entry.query_one(Collapsible).query_one(Label).render())
         assert "expected str, not NoneType" in body
         # The turn still ends in the existing error bubble with a paired tool history.
@@ -196,6 +199,7 @@ async def test_pending_approval_is_not_shown_as_running_and_stop_marks_not_run(
         await pilot.pause()
         [entry] = app.query(ToolCallEntry)
         assert entry.state == "pending"
+        assert title(entry).startswith("? shell_execute")
         assert title(entry).endswith("· pending")
         assert activity(app) == "Replying…"
         app.action_stop_generation()
@@ -413,16 +417,16 @@ def policy_app(
     return app, work, config
 
 
-def answering(app: ChatApp, monkeypatch, *choices: str) -> list[ToolConfirmationModal]:
-    """Answer each confirmation with the next of *choices*; return the modals shown."""
-    shown: list[ToolConfirmationModal] = []
+def answering(app: ChatApp, monkeypatch, *choices: str) -> list[InlineToolApproval]:
+    """Answer each inline confirmation with the next of *choices*; return the prompts shown."""
+    shown: list[InlineToolApproval] = []
     answers = iter(choices)
 
-    async def push_screen_wait(screen):
-        shown.append(screen)
+    async def ask_approval(approval: InlineToolApproval):
+        shown.append(approval)
         return next(answers)
 
-    monkeypatch.setattr(app, "push_screen_wait", push_screen_wait)
+    monkeypatch.setattr(app, "_ask_approval", ask_approval)
     return shown
 
 
@@ -782,7 +786,7 @@ async def test_stop_or_quit_settles_a_pending_mid_fetch_approval(tmp_path, monke
 
     async with app.run_test() as pilot:
         app._start_turn("go")
-        await until(pilot, lambda: isinstance(app.screen, ToolConfirmationModal))
+        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
         if how == "stop":
             app.action_stop_generation()
         else:
@@ -790,7 +794,7 @@ async def test_stop_or_quit_settles_a_pending_mid_fetch_approval(tmp_path, monke
         async with asyncio.timeout(5):
             while app.is_generating:
                 await pilot.pause(0.05)
-        assert not isinstance(app.screen, ToolConfirmationModal)
+        assert not app.query(InlineToolApproval)
 
     assert sent == []
     if how == "stop":
@@ -893,7 +897,7 @@ def fake_fetch(monkeypatch) -> None:
 
 
 def recording_screens(app: ChatApp, monkeypatch, *answers: str) -> list:
-    """Record every screen awaited; answer tool modals with *answers*, pickers with "other"."""
+    """Record every approval or screen awaited; answer prompts with *answers*."""
     from drove.model_picker import ModelPicker
 
     shown: list = []
@@ -905,7 +909,12 @@ def recording_screens(app: ChatApp, monkeypatch, *answers: str) -> list:
             return "other-model"
         return next(replies)
 
+    async def ask_approval(approval: InlineToolApproval):
+        shown.append(approval)
+        return next(replies)
+
     monkeypatch.setattr(app, "push_screen_wait", push_screen_wait)
+    monkeypatch.setattr(app, "_ask_approval", ask_approval)
     return shown
 
 
@@ -920,7 +929,8 @@ async def test_allow_all_from_confirmation_runs_other_tools_until_new_chat(tmp_p
 
     async with app.run_test() as pilot:
         app._start_turn("go")
-        await until(pilot, lambda: isinstance(app.screen, ToolConfirmationModal))
+        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
+        assert app.query_one("#messages").region.height > 0
         assert await pilot.click("#allow-all")
         await until(pilot, lambda: not app.is_generating)
 
@@ -935,7 +945,7 @@ async def test_allow_all_from_confirmation_runs_other_tools_until_new_chat(tmp_p
         await app._dispatch_command("/new")
         monkeypatch.setattr(app, "_stream_chat", calls_then_reply([], calls[:1]))
         app._start_turn("go")
-        await until(pilot, lambda: isinstance(app.screen, ToolConfirmationModal))
+        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
         await pilot.press("n")
         await until(pilot, lambda: not app.is_generating)
         assert app.query_one(ToolCallEntry).state == "denied"
@@ -977,8 +987,8 @@ async def test_without_the_flag_each_gated_call_still_asks(tmp_path, monkeypatch
         await until(pilot, lambda: len(requests) == 4)
         assert not app.query("#permissions-off")
 
-    assert all(isinstance(screen, ToolConfirmationModal) for screen in shown)
-    assert [screen._tool_name for screen in shown] == [
+    assert all(isinstance(prompt, InlineToolApproval) for prompt in shown)
+    assert [prompt._tool_name for prompt in shown] == [
         "write_file",
         "shell_execute",
         "fetch_url",
@@ -1018,7 +1028,9 @@ async def test_skip_permissions_outlasts_new_model_switch_and_session_load(tmp_p
         assert await all_allowed()
         assert app.query_one("#permissions-off", Label).display
 
-    assert not any(isinstance(screen, ToolConfirmationModal) for screen in shown)
+    assert not any(
+        isinstance(screen, (ToolConfirmationModal, InlineToolApproval)) for screen in shown
+    )
     assert app._session_allowed_tools == set()
     assert config.read_bytes() == before
 
@@ -1118,7 +1130,7 @@ async def test_call_shows_while_the_model_writes_it_then_runs_in_place(tmp_path,
         await until(pilot, lambda: title(entry).endswith("· preparing 9 chars"))
         assert entry.state == "preparing"
         assert entry.has_class("-preparing")
-        assert title(entry) == '⚙ read_file  {"path": · preparing 9 chars'
+        assert title(entry) == '⋯ read_file  {"path": · preparing 9 chars'
         assert activity(app) == "Preparing read_file…"
         assert ran == []
 
@@ -1131,7 +1143,7 @@ async def test_call_shows_while_the_model_writes_it_then_runs_in_place(tmp_path,
         await until(pilot, lambda: not app.is_generating)
         assert app.query(ToolCallEntry).nodes == [entry]
         assert entry.state == "done"
-        assert title(entry) == "✓ read_file → the result"
+        assert title(entry) == "✓ read_file  notes.txt → the result"
         assert body.render().plain == 'Arguments: {"path": "notes.txt"}\n\nResult:\nthe result'
         assert ran == ['{"path": "notes.txt"}']
         assert activity(app) == ""
@@ -1216,3 +1228,52 @@ async def test_stream_failure_while_the_model_writes_a_call_marks_it_not_run(tmp
         assert ran == []
         assert activity(app) == ""
         assert app.query(".message.error")
+
+
+async def test_write_file_inline_approval_and_entry_show_unified_diff_with_visible_transcript(
+    tmp_path, monkeypatch
+):
+    app, work, _ = policy_app(tmp_path, monkeypatch)
+    target = work / "hello.py"
+    target.write_text("def greet():\n    return 'old'\n")
+    call = json.dumps({"path": "hello.py", "content": "def greet():\n    return 'new'\n"})
+    requests: list = []
+
+    async def stream(messages):
+        requests.append([dict(m) for m in messages])
+        if len(requests) == 1:
+            yield {"kind": "content", "chunk": "Updating hello.py now."}
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "w1",
+                "name": "write_file",
+                "arguments": call,
+            }
+        else:
+            yield {"kind": "content", "chunk": "Updated."}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test(size=(90, 28)) as pilot:
+        app._start_turn("update greet")
+        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
+        approval = app.query_one(InlineToolApproval)
+        # Transcript remains visible on the main screen above the inline approval bar!
+        transcript = app.query_one("#messages")
+        assert app.screen is app.screen_stack[0]
+        assert transcript.region.height > 5
+        assert transcript.region.bottom <= approval.region.y
+        diff_label = approval.query_one("#tool-diff", Label).render().plain
+        assert "--- a/hello.py" in diff_label and "+++ b/hello.py" in diff_label
+        assert "-    return 'old'" in diff_label and "+    return 'new'" in diff_label
+        assert "+1 -1" in approval.query_one("#approval-header", Label).render().plain
+
+        await pilot.press("y")
+        await until(pilot, lambda: not app.is_generating)
+        assert not app.query(InlineToolApproval)
+        [entry] = app.query(ToolCallEntry)
+        assert entry.state == "done"
+        assert "hello.py (+1 -1)" in title(entry)
+        assert "saved (+1 -1)" in title(entry)
+        body = entry.query_one(Collapsible).query_one(Label).render().plain
+        assert "Diff (+1 -1):" in body and "+    return 'new'" in body

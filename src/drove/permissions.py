@@ -50,9 +50,10 @@ class PermissionsModal(ModalScreen[tuple[frozenset[Grant], bool] | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     PermissionsModal { align: center middle; }
-    #permissions-dialog { width: 90; max-width: 100%; height: 95%; border: solid $accent;
+    #permissions-dialog { width: 90; max-width: 100%; height: 92%; border: round $accent;
         background: $surface; padding: 0 1; }
     #permissions-dialog Label { height: auto; }
+    #permissions-title { text-style: bold; color: $accent; }
     #permission-rules { height: 8; min-height: 3; }
     #permission-fields { height: auto; }
     #permissions-dialog Horizontal { height: auto; }
@@ -99,7 +100,7 @@ class PermissionsModal(ModalScreen[tuple[frozenset[Grant], bool] | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="permissions-dialog"):
-            yield Label("Chat permissions — current conversation")
+            yield Label("Chat permissions — current conversation", id="permissions-title")
             with VerticalScroll():
                 yield Label(
                     "Apply changes only this conversation. New/clear/model/session load "

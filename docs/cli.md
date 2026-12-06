@@ -71,13 +71,19 @@ remain supported, including `drove chat MODEL --endpoint URL --api-key KEY`.
 When stdin or stdout is not a terminal, bypass the picker by passing `MODEL`
 or configuring `default_model`.
 
-Inside chat, type `/model` to choose another model without restarting the app.
-The current model is preselected. Switching saves the old conversation and starts
-a separate conversation for the selected model, preserving the system prompt.
-Cancel or select the same model to keep the current conversation. Switching is
-unavailable while replies or queued messages are pending. A failed catalog fetch
-or session save leaves the current model unchanged; saved conversations remain
-available through `/sessions` when using their model.
+Inside chat, the header always shows the active model; choose **model** or type
+`/model` to switch models without restarting the app. Selecting another model with
+**Enter** switches in-place and continues the current conversation, relocating its
+session file atomically; press **Ctrl+N** in the picker to save the current chat and
+start a fresh conversation on the selected model instead. Cancel or select the active
+model with Enter to leave the chat unchanged. Switching is unavailable while
+replies or queued messages are pending, and a failed catalog fetch or session save
+leaves the active model unchanged.
+
+Use `/sessions` to search and resume saved conversations across all models for the
+current endpoint (filter by message preview, model name, or date; press **Ctrl+X**
+to delete a saved conversation). Resuming a conversation from another model
+switches the active model automatically.
 
 `drove chat MODEL` uses that model. Without `MODEL`, it uses `default_model`
 from configuration, or opens the existing model picker when no default is set.
@@ -149,18 +155,19 @@ the active configuration and remembered across conversations and launches; with
 no configuration path, it is remembered for the current run. Once the relevant tips
 are complete, the guidance row disappears and the conversation gains that space.
 Use `/tips` to restart guidance, `/tips off` to hide all tips, and `/help` for the
-full command and shortcut reference. Narrow terminals keep **Info** and **+ New**
-visible; `/model` and `/sessions` remain available when their buttons are hidden.
+full command and shortcut reference. Narrow terminals keep **`info`** and **`+new`**
+visible alongside the header model label; `/model` and `/sessions` remain available
+when their **`model`** and **`sessions`** buttons are hidden.
 
 In `drove chat`, **Esc stops the current reply** and returns focus to the input.
 The partial text and thinking stay visible, are saved to the session, and show a
 **Stopped** marker when resumed. Esc while idle does not quit; use **Ctrl+C** or
 **Ctrl+Q** to quit. Esc closes slash-command suggestions when idle.
 
-Messages entered during generation appear as **Queued** bubbles. Tab to a queued
-message's **Cancel queued message** button to remove it before it is sent. Normal
+Messages entered during generation appear as **queued** items. Tab to a queued
+message's **× cancel queued** button to remove it before it is sent. Normal
 replies send the queue in order. Stopping a reply or encountering an error pauses
-queued messages; **Resume queued** sends them in order. New input joins a paused
+queued messages; **▸ resume queued** sends them in order. New input joins a paused
 queue without restarting it. Pending messages are not saved until sent.
 
 Each tool call appears in the reply as soon as the model names it, with its name
@@ -177,10 +184,15 @@ order the model wrote them. When the tool ends, the same entry shows its result 
 or **⊘ not run** after a stop. Resumed sessions show earlier calls without an
 outcome mark, except denials.
 
-Tool confirmation shortcuts are **y** (allow once), **n** or **Esc** (deny once),
-**s** (allow this scope for the session), **a** (save this scope), and **g** (allow
-all tools for this chat). Esc in this dialog denies the call rather than stopping
-the whole turn.
+Tool confirmations dock inline directly above the composer so the conversation
+transcript stays visible and scrollable while you decide. Shortcuts are **y**
+(allow once), **n** or **Esc** (deny once), **s** (allow this scope for the
+session), **a** (save this scope), and **g** (allow all tools for this chat).
+`write_file` approvals and completed entries include a unified diff preview
+against any existing regular UTF-8 file inside the working directory alongside
+the exact literal arguments; paths outside the working directory or traversing
+symlinks show only the proposed content without probing disk.
+Esc on an inline approval denies the call rather than stopping the whole turn.
 
 Use `/permissions` (also listed by `/help` and autocomplete) to inspect and stage
 permissions before a tool asks. Select a rule to edit it, or choose **New rule**;
@@ -231,8 +243,8 @@ What asks for approval by default (before editor overrides or Allow all):
   and execution; all remaining characters must match, including shell operators.
   Background calls follow the same rule; timeout and background settings do not
   change the command scope. A grant never covers another directory or a subdirectory.
-- `write_file` asks on every call. The dialog offers allow once, deny once or allow
-  all tools for this chat.
+- `write_file` asks on every call. The inline prompt offers allow once, deny once or
+  allow all tools for this chat.
 - `fetch_url` asks once per origin: scheme, host and port, so `https://example.com`
   does not cover `http://example.com` or `https://example.com:8443`. It fetches only
   `http`/`https` URLs, follows up to five redirects (a redirect to another origin asks

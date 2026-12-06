@@ -9,11 +9,17 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from textual.widgets import OptionList
+from textual.widgets import Input, Label, OptionList
 
 from drove.chat_models import CatalogError, ChatModel
 from drove.model_picker import ModelPicker
-from drove.sessions import latest_session, list_sessions, new_session, save_session
+from drove.sessions import (
+    latest_session,
+    list_all_sessions,
+    list_sessions,
+    new_session,
+    save_session,
+)
 from drove.tui import ChatApp, ChatInput, LegacySessionConfirmation, SessionPicker
 
 
@@ -46,11 +52,12 @@ async def open_picker(app: ChatApp, pilot):
     return worker
 
 
-async def test_switch_saves_old_session_resets_state_and_changes_next_payload(
+async def test_switch_continues_conversation_in_place_and_relocates_session(
     tmp_path: Path,
 ) -> None:
     app = chat(tmp_path)
-    old_session = app._session
+    save_session(tmp_path, app._session)
+    old_id = app._session.id
     app._session_allowed_tools.add("shell")
     app._last_speed = 20
     app._last_ttft = 1
@@ -64,13 +71,19 @@ async def test_switch_saves_old_session_resets_state_and_changes_next_payload(
             await worker.wait()
             assert app._model == "b"
             assert app._session.model == "b"
-            assert app._session.id != old_session.id
-            assert app._history == [{"role": "system", "content": "remember this prompt"}]
+            assert app._session.id == old_id
+            assert app._history == [
+                {"role": "system", "content": "remember this prompt"},
+                {"role": "user", "content": "old conversation"},
+            ]
             assert not app._session_allowed_tools
             assert app._last_speed is None and app._last_ttft is None
             assert "Model: b\n" in app._details_text()
+            assert app.query_one("#brand", Label).render().plain == "drove · b"
+            assert "Switched model to b" in app.query("Message.system-note").last()._content
             assert isinstance(app.focused, ChatInput)
-            assert list_sessions(tmp_path, "a")[0].messages == old_session.messages
+            assert list_sessions(tmp_path, "a") == []
+            assert [s.id for s in list_sessions(tmp_path, "b")] == [old_id]
             assert "/model" in app._COMMANDS
             seen = []
 
@@ -85,6 +98,23 @@ async def test_switch_saves_old_session_resets_state_and_changes_next_payload(
             assert seen[0]["model"] == "b"
             assert seen[0]["messages"] == app._history
     fetch.assert_awaited_once_with("https://example.test", "secret")
+
+
+async def test_switch_with_ctrl_n_saves_old_session_and_starts_new_conversation(
+    tmp_path: Path,
+) -> None:
+    app = chat(tmp_path)
+    old_session = app._session
+    with patch("drove.tui.fetch_models_async", return_value=[ChatModel("a"), ChatModel("b")]):
+        async with app.run_test() as pilot:
+            worker = await open_picker(app, pilot)
+            await pilot.press("down", "ctrl+n")
+            await worker.wait()
+            assert app._model == "b"
+            assert app._session.model == "b"
+            assert app._session.id != old_session.id
+            assert app._history == [{"role": "system", "content": "remember this prompt"}]
+            assert list_sessions(tmp_path, "a")[0].messages == old_session.messages
 
 
 @pytest.mark.parametrize("key", ["escape", "ctrl+c", "enter"])
@@ -191,10 +221,10 @@ async def test_rapid_switch_back_never_overwrites_previous_conversation(tmp_path
     ):
         async with app.run_test() as pilot:
             worker = await open_picker(app, pilot)
-            await pilot.press("down", "enter")
+            await pilot.press("down", "ctrl+n")
             await worker.wait()
             worker = await open_picker(app, pilot)
-            await pilot.press("up", "enter")
+            await pilot.press("up", "ctrl+n")
             await worker.wait()
             assert app._model == "a" and app._session.id != old.id
             assert app._session.id[:15] == old.id[:15]  # all within one second
@@ -203,10 +233,10 @@ async def test_rapid_switch_back_never_overwrites_previous_conversation(tmp_path
             # Two returns within the same timestamp stay ordered as well as
             # distinct, so --resume chooses the newest switched session.
             worker = await open_picker(app, pilot)
-            await pilot.press("down", "enter")
+            await pilot.press("down", "ctrl+n")
             await worker.wait()
             worker = await open_picker(app, pilot)
-            await pilot.press("up", "enter")
+            await pilot.press("up", "ctrl+n")
             await worker.wait()
             assert app._session.id > first_return_id
             await app._dispatch_command("/save")
@@ -399,3 +429,108 @@ async def test_resume_skips_session_replay_cannot_show(tmp_path: Path, broken: d
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app._session.id == saved.id
+
+
+async def test_cross_model_session_browser_searches_resumes_and_deletes(
+    tmp_path: Path,
+) -> None:
+    s_alpha = new_session("org/alpha:Q4_K_M", endpoint="https://example.test")
+    s_alpha.messages = [
+        {"role": "user", "content": "refactor database pool"},
+        {"role": "assistant", "content": "Here is the pool plan."},
+    ]
+    save_session(tmp_path, s_alpha)
+
+    s_beta = new_session("org/beta:Q8_0", endpoint="https://example.test")
+    s_beta.messages = [
+        {"role": "user", "content": "write release notes"},
+        {"role": "assistant", "content": "Draft release notes."},
+    ]
+    save_session(tmp_path, s_beta)
+
+    app = ChatApp("https://example.test", "org/alpha:Q4_K_M", tmp_path, None)
+    async with app.run_test(size=(100, 30)) as pilot:
+        worker = app.run_worker(app._dispatch_command("/sessions"))
+        await pilot.pause()
+        picker = app.screen
+        assert isinstance(picker, SessionPicker)
+        assert {s.model for s in picker._sessions} == {"org/alpha:Q4_K_M", "org/beta:Q8_0"}
+
+        # Filter down to the other model's session and delete alpha after testing search.
+        search = picker.query_one("#session-search", Input)
+        search.value = "alpha"
+        await pilot.pause()
+        assert [s.id for s in picker._visible] == [s_alpha.id]
+        await pilot.press("ctrl+x")
+        await pilot.pause()
+        assert list_sessions(tmp_path, "org/alpha:Q4_K_M") == []
+
+        search.value = "beta"
+        await pilot.pause()
+        assert [s.id for s in picker._visible] == [s_beta.id]
+        await pilot.press("enter")
+        await worker.wait()
+        await pilot.pause()
+
+        assert app._model == "org/beta:Q8_0"
+        assert app._session.id == s_beta.id
+        assert app.query_one("#brand", Label).render().plain == "drove · org/beta:Q8_0"
+        assert "● org/beta:Q8_0" in str(
+            app.query("Message.assistant").first().query_one(".message-header", Label).render()
+        )
+        assert [s.id for s in list_all_sessions(tmp_path, endpoint="https://example.test")] == [
+            s_beta.id
+        ]
+
+
+async def test_session_picker_allows_deleting_same_id_under_another_model_and_replays_switches(
+    tmp_path: Path,
+) -> None:
+    from drove.sessions import Session
+    from drove.tui import Message
+
+    shared_id = "20260101-120000-000000-12345678"
+    active = Session(
+        "m1",
+        shared_id,
+        [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1", "model": "m0"},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": "a2", "model": "m1"},
+        ],
+        endpoint="https://example.test",
+    )
+    other = Session(
+        "m2",
+        shared_id,
+        [{"role": "user", "content": "other model same id"}],
+        endpoint="https://example.test",
+    )
+    save_session(tmp_path, active)
+    save_session(tmp_path, other)
+
+    app = ChatApp("https://example.test", "m1", tmp_path, None, resume_session=active)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        notes = [m._content for m in app.query("Message.system-note")]
+        assert notes == ["Switched model to m1"]
+        headers = [
+            m.query_one(".message-header", Label).render().plain
+            for m in app.query(Message)
+            if m._role == "assistant"
+        ]
+        assert headers == ["● m0", "● m1"]
+
+        worker = app.run_worker(app._dispatch_command("/sessions"))
+        await pilot.pause()
+        picker = app.screen
+        assert isinstance(picker, SessionPicker)
+        picker.query_one("#session-search", Input).value = "m2"
+        await pilot.pause()
+        await pilot.press("ctrl+x")
+        await pilot.pause()
+        assert list_sessions(tmp_path, "m2") == []
+        assert len(list_sessions(tmp_path, "m1")) == 1
+        await pilot.press("escape")
+        await worker.wait()

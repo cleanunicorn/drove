@@ -4,8 +4,8 @@
 
 ### Added
 
-- Added Apple Silicon and Linux hardware auto-tuning (`auto_tune = true` on `drove init`
-  and server startup): detects Metal unified memory, NVIDIA CUDA (`nvidia-smi`), and AMD
+- Added opt-in Apple Silicon and Linux hardware auto-tuning (`drove init --auto-tune`,
+  `drove tune --apply`, or `auto_tune = true`): detects Metal unified memory, NVIDIA CUDA (`nvidia-smi`), and AMD
   ROCm sysfs VRAM budgets, lifts the single-model eviction cap when sufficient GPU/host
   memory is available, pins CPU threads to physical / hybrid performance cores (skipping
   SMT hyperthreads and E-cores), and enables Flash Attention, KV block shifting
@@ -13,7 +13,10 @@
 - Added a native Apple Silicon MLX backend (`backend = "mlx"` and `.mlx` model markers)
   with `mlx-community/*` Hugging Face downloads, OpenAI streaming chat and completions,
   in-memory prefix KV-cache reuse across turns, disk prompt-cache persistence across idle
-  shutdowns, speculative decoding, and agent catalog integration.
+  shutdowns, speculative decoding, and agent catalog integration. MLX models are
+  text-only (registered without tool calling or vision; image and audio content returns
+  400), `ctx_size` caps each request's prompt plus `max_tokens`, and `mlx_kv_bits` is
+  ignored when a draft model is configured.
 - Added speculative decoding settings to per-model configuration: local draft models
   resolved from the model store (`model_draft`, `n_gpu_layers_draft`, `ctx_size_draft`,
   `draft_max`, `draft_min`, `draft_p_min`) and model-free n-gram lookup decoding
@@ -32,7 +35,8 @@
   MPS out-of-memory chunk recovery and CPU op fallback), and preferred ONNX Runtime's
   `CoreMLExecutionProvider` for speech-to-text on macOS arm64 (`asr_device`).
 - Treated `idle_timeout_seconds = 0` as keeping loaded models warm indefinitely until
-  evicted by count or memory limits.
+  evicted by count or memory limits, and rejected negative `idle_timeout_seconds` values,
+  which previously unloaded models at the first idle check.
 - Capped quantization picker RAM guidance on Apple Silicon at the active Metal
   wired-memory budget so oversized variants are flagged accurately.
 

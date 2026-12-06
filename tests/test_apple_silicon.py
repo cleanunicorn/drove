@@ -274,7 +274,16 @@ def test_server_manager_auto_tunes_llama_args_on_mac_studio(tmp_path: Path) -> N
     model = models_dir / "qwen.gguf"
     model.write_bytes(b"x" * 1024)
 
-    config = _isolated_config(tmp_path, models_dir=models_dir, prompt_cache=False)
+    # Auto-tuning is opt-in: the default config adds no hardware flags.
+    default_mgr = ServerManager(
+        _isolated_config(tmp_path, models_dir=models_dir, prompt_cache=False),
+        hardware=mac_studio_128gb(),
+    )
+    default_args = default_mgr._build_args(model, ModelConfig(), 8081)
+    for flag in ("--flash-attn", "--cache-reuse", "--cache-ram", "--batch-size", "--no-warmup"):
+        assert flag not in default_args
+
+    config = _isolated_config(tmp_path, models_dir=models_dir, prompt_cache=False, auto_tune=True)
     manager = ServerManager(config, hardware=mac_studio_128gb())
     args = manager._build_args(model, ModelConfig(), 8081)
 
@@ -300,13 +309,20 @@ def test_server_manager_lifts_single_model_cap_on_mac_studio_unless_explicit(
     models_dir = tmp_path / "models"
     hw = mac_studio_128gb()
 
-    # Unset limits → multi-model residency bounded by 86 GiB Metal budget
-    auto_mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir), hardware=hw)
+    # Default (auto_tune off) keeps the single-model cap even on a Mac Studio
+    default_mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir), hardware=hw)
+    assert default_mgr._effective_eviction_limits() == (1, 0, "0")
+
+    # auto_tune with unset limits → multi-model residency bounded by 86 GiB Metal budget
+    auto_mgr = ServerManager(
+        _isolated_config(tmp_path, models_dir=models_dir, auto_tune=True), hardware=hw
+    )
     assert auto_mgr._effective_eviction_limits() == (0, 86 * GIB, "86GiB")
 
     # Explicit max_loaded_models in config wins over auto_tune
     explicit_mgr = ServerManager(
-        _isolated_config(tmp_path, models_dir=models_dir, max_loaded_models=2), hardware=hw
+        _isolated_config(tmp_path, models_dir=models_dir, max_loaded_models=2, auto_tune=True),
+        hardware=hw,
     )
     assert explicit_mgr._effective_eviction_limits() == (2, 0, "0")
 
@@ -449,7 +465,33 @@ def test_tts_synthesize_recovers_from_mps_oom(monkeypatch: pytest.MonkeyPatch) -
     chunks = list(tts_engines._synthesize(engine, long_text, synth))
     assert emptied == [True]
     assert engine.chunk_limit == 300
-    assert len(chunks) >= 2
+    # The failed 600-char group was re-split, not duplicated or dropped: every
+    # sentence comes out exactly once, in order, in chunks under the new limit.
+    assert calls[0] > 300
+    assert all(len(chunk) <= 300 for chunk in chunks)
+    assert " ".join(chunks).split() == long_text.split()
+
+
+def test_tts_synthesize_reraises_non_oom_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    emptied: list[bool] = []
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(OutOfMemoryError=MemoryError, empty_cache=lambda: None),
+        mps=SimpleNamespace(empty_cache=lambda: emptied.append(True)),
+    )
+    monkeypatch.setattr(
+        tts_engines,
+        "import_module",
+        lambda name: fake_torch if name == "torch" else None,
+    )
+    engine = SimpleNamespace(chunk_limit=600)
+
+    def synth(group: str) -> list[str]:
+        raise RuntimeError("Expected all tensors to be on the same device")
+
+    with pytest.raises(RuntimeError, match="same device"):
+        list(tts_engines._synthesize(engine, "One sentence. Another sentence.", synth))
+    assert engine.chunk_limit == 600
+    assert emptied == []
 
 
 def test_select_onnx_providers_prefers_coreml_on_macos() -> None:
@@ -507,7 +549,8 @@ def test_server_manager_passes_coreml_to_asr_on_apple_silicon(
     primary.write_bytes(b"onnx")
 
     manager = ServerManager(
-        _isolated_config(tmp_path, models_dir=tmp_path / "models"), hardware=mac_studio_128gb()
+        _isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
+        hardware=mac_studio_128gb(),
     )
     cmd = manager._build_asr_command("parakeet-tdt-0.6b-v3", primary, ModelConfig(), 9100)
     assert cmd[cmd.index("--device") + 1] == "coreml"
@@ -521,7 +564,8 @@ def test_server_manager_passes_coreml_to_asr_on_apple_silicon(
         gpu_count=1,
     )
     cuda_mgr = ServerManager(
-        _isolated_config(tmp_path, models_dir=tmp_path / "models"), hardware=linux_cuda_hw
+        _isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
+        hardware=linux_cuda_hw,
     )
     cuda_cmd = cuda_mgr._build_asr_command("parakeet-tdt-0.6b-v3", primary, ModelConfig(), 9101)
     assert cuda_cmd[cuda_cmd.index("--device") + 1] == "cuda"
@@ -536,11 +580,12 @@ def test_init_auto_tunes_on_mac_studio_128gb(
     monkeypatch.setattr("drove.cli.main.detect_hardware", mac_studio_128gb)
     cfg_path = tmp_path / "config.toml"
 
-    res = CliRunner().invoke(app, ["-c", str(cfg_path), "init"])
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "init", "--auto-tune"])
     assert res.exit_code == 0, res.output
     assert "Apple M4 Max" in res.stdout
 
     data = tomllib.loads(cfg_path.read_text())
+    assert data["auto_tune"] is True
     assert data["max_loaded_models"] == 0
     assert data["max_memory"] == "86GiB"
     assert data["llama_server"]["flash_attn"] == "on"
@@ -548,6 +593,19 @@ def test_init_auto_tunes_on_mac_studio_128gb(
     assert data["llama_server"]["cache_ram"] == 32768
     assert data["llama_server"]["threads"] == 12
     assert load_config(cfg_path).max_memory == "86GiB"
+
+
+def test_init_defaults_to_untuned_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("drove.cli.main.detect_hardware", mac_studio_128gb)
+    cfg_path = tmp_path / "config.toml"
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "init"])
+    assert res.exit_code == 0, res.output
+    data = tomllib.loads(cfg_path.read_text())
+    assert data["auto_tune"] is False
+    assert data["max_loaded_models"] == 1
+    assert data["max_memory"] == "0"
+    assert "flash_attn" not in data["llama_server"]
 
 
 def test_init_no_auto_tune_writes_baseline_defaults(
@@ -665,3 +723,67 @@ def test_launchd_plist_round_trips_valid_xml(tmp_path: Path) -> None:
     assert parsed["KeepAlive"] == {"SuccessfulExit": False}
     assert parsed["StandardOutPath"] == str(log_file)
     assert build_launchd_plist("/bin/drove", env_path="/bin").startswith(b"<?xml")
+
+
+def _linux_cpu_host() -> HardwareProfile:
+    return HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=60 * GIB,
+        perf_cores=12,
+        logical_cpus=24,
+    )
+
+
+def test_doctor_shows_effective_auto_tuned_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", _linux_cpu_host)
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("auto_tune = true\n")
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "doctor"])
+    assert res.exit_code == 0, res.output
+    # 80% of 60 GiB host RAM, as ServerManager enforces it — not the raw "1" / "0"
+    assert "0 (auto-tuned)" in res.stdout
+    assert "48GiB (auto-tuned)" in res.stdout
+
+
+def test_tune_memory_on_linux_host_keeps_linux_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", _linux_cpu_host)
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--memory", "64GiB", "--apply"])
+    assert res.exit_code == 0, res.output
+    assert "Metal" not in res.stdout
+    assert "iogpu" not in res.stdout
+    reloaded = load_config(cfg_path)
+    assert reloaded.max_memory == "51GiB"  # Linux CPU rule: 80% of 64 GiB
+    assert reloaded.auto_tune is True
+    assert reloaded.llama_server.threads == 12
+    assert reloaded.llama_server.batch_size is None  # GPU-only setting
+
+
+def test_tune_apply_failure_reports_keys_already_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove import config as config_module
+
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", _linux_cpu_host)
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    real_set = config_module.set_config_value
+
+    def flaky_set(key: str, value: object, path: Path | None = None) -> None:
+        if key == "max_memory":
+            raise OSError("disk full")
+        real_set(key, value, path)
+
+    monkeypatch.setattr("drove.cli.doctor.set_config_value", flaky_set)
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--apply"])
+    assert res.exit_code == 1
+    assert "max_memory" in res.output
+    assert "Already applied: auto_tune, max_loaded_models" in " ".join(res.output.split())

@@ -93,7 +93,6 @@ class OnnxAsrEngine:
                 "Install drove with the asr extra: pip install 'drove[asr]'"
             ) from e
         providers = select_onnx_providers(device)
-        logger.info("Loading ASR model %s from %s (providers=%s)", model_type, model_dir, providers)
         load_kwargs: dict[str, Any] = {"quantization": quantization}
         try:
             sig = inspect.signature(onnx_asr.load_model)
@@ -102,6 +101,10 @@ class OnnxAsrEngine:
             )
         except TypeError, ValueError:
             accepts_providers = False
+        if not accepts_providers:
+            # Older onnx-asr releases pick providers themselves (CPU by default).
+            providers = ["CPUExecutionProvider"]
+        logger.info("Loading ASR model %s from %s (providers=%s)", model_type, model_dir, providers)
 
         if accepts_providers and providers != ["CPUExecutionProvider"]:
             try:
@@ -330,12 +333,7 @@ def main(argv: list[str] | None = None) -> None:
 
     # Load the model before binding the port: drove polls /health until the
     # socket answers, so a late bind acts as the readiness barrier.
-    if args.device == "auto":
-        engine = OnnxAsrEngine(args.model_type, args.model_dir, args.quantization)
-    else:
-        engine = OnnxAsrEngine(
-            args.model_type, args.model_dir, args.quantization, device=args.device
-        )
+    engine = OnnxAsrEngine(args.model_type, args.model_dir, args.quantization, device=args.device)
     app = create_asr_app(engine, model_name=args.model_type)
 
     import uvicorn

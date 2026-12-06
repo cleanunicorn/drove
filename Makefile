@@ -88,7 +88,8 @@ typecheck:
 # ── Background user service (systemd on Linux, launchd on macOS) ───────────────
 
 service-install: install
-	@if [ "$$(uname -s)" = "Darwin" ]; then \
+	@set -e; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
 		"$(DROVE_TOOL_PYTHON)" -m drove.launchd --bin "$(DROVE_BIN)" --path "$(PATH)" --output "$(LAUNCHD_PLIST)" --log "$(LAUNCHD_LOG)"; \
 		launchctl bootout "gui/$$(id -u)/$(LAUNCHD_LABEL)" 2>/dev/null || true; \
 		pkill -f "[d]rove server?( |$$)" 2>/dev/null || true; \
@@ -108,7 +109,8 @@ service-install: install
 	fi
 
 service-uninstall:
-	@if [ "$$(uname -s)" = "Darwin" ]; then \
+	@set -e; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
 		launchctl bootout "gui/$$(id -u)/$(LAUNCHD_LABEL)" 2>/dev/null || true; \
 		rm -f "$(LAUNCHD_PLIST)"; \
 		echo "launchd user agent removed."; \
@@ -136,7 +138,9 @@ service-stop:
 	fi
 
 service-restart:
-	@if [ "$$(uname -s)" = "Darwin" ]; then \
+	@set -e; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
+		launchctl bootstrap "gui/$$(id -u)" "$(LAUNCHD_PLIST)" 2>/dev/null || true; \
 		launchctl kickstart -k "gui/$$(id -u)/$(LAUNCHD_LABEL)"; \
 	else \
 		systemctl --user restart drove.service; \

@@ -157,11 +157,13 @@ def test_main_wires_arguments_through(tmp_path: Path, monkeypatch: pytest.Monkey
 
     from drove.workers import asr as asr_module
 
-    engine_args: dict[str, tuple[str, Path, str | None]] = {}
+    engine_args: dict[str, tuple[str, Path, str | None, str]] = {}
 
     class FakeEngineCls:
-        def __init__(self, model_type: str, model_dir: Path, quantization: str | None) -> None:
-            engine_args["init"] = (model_type, model_dir, quantization)
+        def __init__(
+            self, model_type: str, model_dir: Path, quantization: str | None, *, device: str
+        ) -> None:
+            engine_args["init"] = (model_type, model_dir, quantization, device)
 
         def recognize(self, wav_path: str) -> str:
             return ""
@@ -183,7 +185,7 @@ def test_main_wires_arguments_through(tmp_path: Path, monkeypatch: pytest.Monkey
         ]
     )
 
-    assert engine_args["init"] == ("nemo-parakeet-tdt-0.6b-v3", tmp_path, "int8")
+    assert engine_args["init"] == ("nemo-parakeet-tdt-0.6b-v3", tmp_path, "int8", "auto")
     assert runs["port"] == 9123
     assert runs["host"] == "127.0.0.1"
     assert runs["access_log"] is False

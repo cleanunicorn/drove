@@ -33,7 +33,8 @@ Saving a value writes only that key into the file; every other key keeps its
 file value, and `DROVE_*` overrides and defaults are never written. A key set
 in the file while a `DROVE_*` variable overrides it takes effect once the
 variable is unset. `drove init` writes every setting at its built-in default,
-ignoring the environment; `drove init --force` resets an existing file.
+ignoring the environment; `drove init --force` resets an existing file, and
+`drove init --auto-tune` writes hardware-tuned values instead.
 
 An invalid value (in the file or a `DROVE_*` variable) stops commands with a
 message naming the file or variable and the key. `drove config <key> <value>`
@@ -67,7 +68,7 @@ not the example budget in the next section.
 | `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown (`0` = never unload on idle) |
 | `max_loaded_models` | `1` | Concurrent model count (`0` = unlimited) |
 | `max_memory` | `"0"` | Estimated combined model memory budget (`"0"` = unlimited) |
-| `auto_tune` | `true` | Auto-apply Apple Silicon & Linux GPU/CPU tuning defaults when unset |
+| `auto_tune` | `false` | Opt-in Apple Silicon & Linux GPU/CPU tuning defaults; set by `drove init --auto-tune` or `drove tune --apply` |
 | `observe` | `false` | Save request/response logs |
 | `observe_dir` | `~/.local/share/drove/observe` | Request log storage |
 | `observe_max_age_days` | `30` | Delete observe records older than this many days (`0` = keep forever) |
@@ -193,6 +194,9 @@ is evicted first; models with in-flight requests are drained before being
 stopped):
 
 - `max_loaded_models` — how many models may be loaded at once (`0` = unlimited, default `1`).
+  With `auto_tune = true` and neither limit set, the cap is lifted to `0` and
+  `max_memory` defaults to the detected GPU/RAM weight budget; `drove doctor`
+  shows the limits the server actually enforces.
 - `max_memory` — combined memory budget for all loaded models (`"0"` = unlimited, the default).
   Accepts decimal (`"24GB"`, `"512MB"`) and binary (`"16GiB"`) units, or a plain
   number of bytes.

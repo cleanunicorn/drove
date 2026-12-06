@@ -128,10 +128,13 @@ class Config(BaseSettings):
     idle_timeout_seconds: int = Field(default=1800, ge=0)  # 30 minutes; 0 = never unload on idle
     max_loaded_models: int = 1
     max_memory: str = "0"  # combined memory budget for loaded models, e.g. "24GB"; "0" = unlimited
-    # Automatically apply Apple Silicon unified-memory defaults (Metal Flash
-    # Attention, KV reuse, P-core thread count, multi-model memory budget) when
-    # running on macOS arm64 unless explicitly overridden in config or env.
-    auto_tune: bool = True
+    # Opt-in hardware auto-tuning on Apple Silicon and Linux: layer detected
+    # llama-server defaults (Flash Attention, KV reuse, host prompt cache,
+    # physical/P-core threads, GPU batch sizes) beneath [llama_server], and lift
+    # the single-model cap to a GPU/RAM weight budget when neither
+    # max_loaded_models nor max_memory is set. Off by default so upgrades keep
+    # their behaviour; `drove init --auto-tune` or `drove tune --apply` turn it on.
+    auto_tune: bool = False
     # Persist each model's prompt (KV) cache to disk across idle shutdowns, so a
     # woken model does not have to re-process a prompt it already saw. On by
     # default; the TTL is what keeps the cache directory from growing forever.

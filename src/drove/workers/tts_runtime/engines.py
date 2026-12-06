@@ -189,10 +189,11 @@ def _synthesize(engine: Any, text: str, synth: Any) -> Any:
 
     A character cap can't guarantee the GPU fits a chunk — that depends on the
     card, on what else is using it, and on how much audio the text turns into.
-    So on CUDA OOM, halve this engine's chunk limit and re-split everything
-    still unsynthesized — not just the chunk that failed, which would leave
-    the rest of the paragraph queued at the size that just OOMed and fail
-    again a chunk later. `synth` must finish before anything is yielded, or a
+    So on a CUDA or Apple MPS out-of-memory error, halve this engine's chunk
+    limit and re-split everything still unsynthesized — not just the chunk
+    that failed, which would leave the rest of the paragraph queued at the
+    size that just OOMed and fail again a chunk later. `synth` must finish
+    before anything is yielded, or a
     retry would duplicate audio that the caller already wrote. Recovery is
     best-effort: an OOM can leave the allocator fragmented, and past
     CHUNK_FLOOR the error propagates."""

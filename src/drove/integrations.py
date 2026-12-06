@@ -195,12 +195,9 @@ def _chat_template(cfg: ModelConfig, gguf_template: str | None) -> str | None:
     return inline[1] if "{%" in inline[1] or "{{" in inline[1] else ""
 
 
-def _read_mlx_metadata(model_dir: Path) -> tuple[int | None, str | None, bool]:
-    """Read context length, chat template, and vision flag from an MLX model directory."""
+def _read_mlx_metadata(model_dir: Path) -> tuple[int | None, str | None]:
+    """Read context length and chat template from an MLX model directory."""
     training_ctx: int | None = None
-    has_vision = (model_dir / "preprocessor_config.json").is_file() or (
-        model_dir / "processor_config.json"
-    ).is_file()
     cfg_file = model_dir / "config.json"
     if cfg_file.is_file():
         try:
@@ -208,8 +205,6 @@ def _read_mlx_metadata(model_dir: Path) -> tuple[int | None, str | None, bool]:
         except OSError, UnicodeDecodeError, ValueError:
             raw_cfg = None
         if isinstance(raw_cfg, dict):
-            if "vision_config" in raw_cfg:
-                has_vision = True
             for candidate in (
                 raw_cfg.get("max_position_embeddings"),
                 (raw_cfg.get("text_config") or {}).get("max_position_embeddings")
@@ -237,7 +232,7 @@ def _read_mlx_metadata(model_dir: Path) -> tuple[int | None, str | None, bool]:
             if isinstance(tok_cfg, dict) and isinstance(tok_cfg.get("chat_template"), str):
                 template = tok_cfg["chat_template"]
 
-    return training_ctx, template, has_vision
+    return training_ctx, template
 
 
 def describe_model(config: Config, name: str, primary: Path) -> ModelSpec | None:
@@ -248,20 +243,20 @@ def describe_model(config: Config, name: str, primary: Path) -> ModelSpec | None
         return None
 
     if backend == BACKEND_MLX:
-        training_ctx, mlx_template, mlx_vision = _read_mlx_metadata(primary.parent)
+        training_ctx, mlx_template = _read_mlx_metadata(primary.parent)
         total_ctx = cfg.ctx_size if cfg.ctx_size and cfg.ctx_size > 0 else training_ctx
         ctx = total_ctx or FALLBACK_CONTEXT
         known_ctx = total_ctx if total_ctx and total_ctx > 0 else None
-        template = mlx_template or ""
-        tool_call = not template or any(m in template for m in _TOOL_MARKERS)
-        reasoning = any(m in template for m in _REASONING_MARKERS)
+        reasoning = any(m in (mlx_template or "") for m in _REASONING_MARKERS)
+        # The MLX worker is text-only: it neither parses tool calls nor accepts
+        # image parts, whatever the template or processor files suggest.
         return ModelSpec(
             id=name,
             name=f"{name} (drove)",
             context_window=ctx,
             max_output=_output_budget(ctx),
-            vision=mlx_vision,
-            tool_call=tool_call,
+            vision=False,
+            tool_call=False,
             reasoning=reasoning,
             known_context_window=known_ctx,
         )

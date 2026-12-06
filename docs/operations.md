@@ -38,8 +38,10 @@ drove config max_memory 24GB
 
 By default, one model stays loaded at a time, the idle timeout is 1,800 seconds,
 and the memory budget is unlimited (`idle_timeout_seconds = 0` keeps loaded
-models warm indefinitely until evicted). With `auto_tune = true`, `drove init`
-and server startup automatically tune both Apple Silicon and Linux hosts:
+models warm indefinitely until evicted). Hardware auto-tuning is opt-in: run
+`drove init --auto-tune` on a new install, or `drove tune --apply` on an existing
+one, to write a tuned profile and set `auto_tune = true`. With it enabled, drove
+tunes Apple Silicon and Linux hosts:
 
 - **Apple Silicon:** lifts `max_loaded_models` to `0`, sizes `max_memory` within
   the Metal wired-memory ceiling, enables Metal Flash Attention, KV shifting
@@ -57,7 +59,7 @@ recommended settings at any time:
 drove doctor
 drove tune                    # preview recommended config for this Mac or Linux host
 drove tune --vram 24GiB       # plan for a Linux GPU workstation
-drove tune --memory 128GiB    # plan for a 128 GB Mac Studio
+drove tune --platform macos --memory 128GiB  # plan for a 128 GB Mac Studio
 drove tune --keep-loaded --kv-quant --apply
 ```
 

@@ -479,14 +479,18 @@ def init_config(
         bool,
         typer.Option(
             "--auto-tune/--no-auto-tune",
-            help="Detect Apple Silicon & unified RAM and write tuned defaults automatically.",
+            help=(
+                "Detect the host (Apple Silicon unified memory, Linux CUDA/ROCm GPU or CPU) "
+                "and write tuned defaults."
+            ),
         ),
-    ] = True,
+    ] = False,
 ) -> None:
     """Create the config file at its default location with all default values.
 
     Writes to ~/.config/drove/config.toml (or the path from --config / DROVE_CONFIG).
-    On Apple Silicon, unified-memory residency and Metal defaults are applied automatically.
+    With --auto-tune, hardware-tuned values for Apple Silicon or Linux hosts are written
+    explicitly and runtime auto-tuning is enabled.
     """
     cfg_path: Path = ctx.obj["config_path"]
 
@@ -499,9 +503,6 @@ def init_config(
     hw = detect_hardware() if auto_tune else None
     try:
         conf = write_default_config(cfg_path, hardware=hw)
-        if not auto_tune:
-            set_config_value("auto_tune", False, cfg_path)
-            conf = conf.model_copy(update={"auto_tune": False})
     except OSError as exc:
         error(
             f"Could not write configuration: {exc}",

@@ -11,7 +11,7 @@ The CLI and TUI use the same configuration and model store as the proxy.
 Client → FastAPI proxy (drove port)
            → ServerManager.ensure_running(model)
                → if not running: spawn backend subprocess
-                   (GGUF → llama-server, .mlx → python -m drove.workers.mlx,
+                   (GGUF → llama-server, .mlx → python -m drove.workers.mlx_worker,
                     ONNX speech-to-text → python -m drove.workers.asr,
                     .tts text-to-speech → uv run --python 3.12 … workers/tts_runtime/worker.py)
                → wait for backend /health
@@ -25,7 +25,7 @@ Client → FastAPI proxy (drove port)
 - [`server_manager.py`](../src/drove/server_manager.py) — lifecycle management for backend subprocesses
 - [`backend.py`](../src/drove/backend.py) — picks the backend for a model (llama-server, MLX worker, ASR worker, or TTS worker)
 - [`hardware.py`](../src/drove/hardware.py) — host RAM/core/Metal wired-memory detection and Apple Silicon tuning heuristics
-- [`workers/mlx.py`](../src/drove/workers/mlx.py) — Apple Silicon MLX text worker with prefix KV reuse, disk cache persistence, and speculative decoding
+- [`workers/mlx_worker.py`](../src/drove/workers/mlx_worker.py) — Apple Silicon MLX text worker with prefix KV reuse, disk cache persistence, and speculative decoding
 - [`workers/asr.py`](../src/drove/workers/asr.py) — built-in ONNX speech-to-text worker (CoreML / CUDA / CPU)
 - [`workers/tts_runtime/`](../src/drove/workers/tts_runtime/) — text-to-speech worker (`worker.py`), the Kokoro, Qwen3-TTS,
   Chatterbox, Fish, and KittenTTS 2 engines (`engines.py`), and one requirements file per engine

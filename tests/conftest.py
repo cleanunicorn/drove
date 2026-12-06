@@ -20,3 +20,24 @@ def _config_in_tmp(
     """No test reads the real config file: its saved tool approvals would leak into chat tests."""
     config = tmp_path_factory.mktemp("config") / "config.toml"
     monkeypatch.setenv("DROVE_CONFIG", str(config))
+
+
+@pytest.fixture(autouse=True)
+def _neutral_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests independent of the host: no nvidia-smi/sysctl probes, no auto-tuning.
+
+    Tests that exercise detection or tuning pass a HardwareProfile explicitly or
+    patch the call site they need.
+    """
+    from drove.hardware import HardwareProfile
+
+    def neutral() -> HardwareProfile:
+        return HardwareProfile(os_name="Unknown", arch="unknown", total_memory_bytes=0)
+
+    for target in (
+        "drove.hardware.detect_hardware",
+        "drove.server_manager.detect_hardware",
+        "drove.cli.main.detect_hardware",
+        "drove.cli.doctor.detect_hardware",
+    ):
+        monkeypatch.setattr(target, neutral)

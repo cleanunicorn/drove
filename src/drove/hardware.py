@@ -8,9 +8,12 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import psutil
+
+if TYPE_CHECKING:
+    from drove.config import Config
 
 _GIB = 1024**3
 _MIB = 1024**2
@@ -366,12 +369,32 @@ class HardwareProfile:
         if not self.is_tunable:
             return {}
         overrides: dict[str, Any] = {
+            "auto_tune": True,
             "llama_server": self.recommended_llama_defaults(),
         }
         if self.recommended_model_budget_bytes > 0:
             overrides["max_loaded_models"] = 0
             overrides["max_memory"] = self.recommended_max_memory
         return overrides
+
+
+def effective_eviction_limits(config: Config, hardware: HardwareProfile) -> tuple[int, int, str]:
+    """Return the (max_loaded_models, max_memory_bytes, max_memory_label) the server enforces.
+
+    With ``auto_tune`` on a tunable host, when neither ``max_loaded_models`` nor
+    ``max_memory`` was set in the config file or environment, the single-model cap
+    is lifted and loaded weights are bounded by the hardware budget instead.
+    """
+    fields_set = config.model_fields_set
+    if (
+        config.auto_tune
+        and hardware.is_tunable
+        and "max_loaded_models" not in fields_set
+        and "max_memory" not in fields_set
+        and hardware.recommended_model_budget_bytes > 0
+    ):
+        return 0, hardware.recommended_model_budget_bytes, hardware.recommended_max_memory
+    return config.max_loaded_models, config.max_memory_bytes, config.max_memory
 
 
 def detect_hardware() -> HardwareProfile:

@@ -130,17 +130,13 @@ def _detect_capabilities(primary: Path) -> list[str]:
         f.is_file() and f.suffix.lower() == ".gguf" and "mmproj" in f.name.lower()
         for f in model_dir.iterdir()
     )
-    has_mlx_vision = primary.suffix.lower() == ".mlx" and (
-        (model_dir / "preprocessor_config.json").is_file()
-        or (model_dir / "processor_config.json").is_file()
-    )
     has_mmproj_cfg = False
     if config_path_for_model(primary).exists():
         try:
             has_mmproj_cfg = load_model_config(primary).mmproj is not None
         except Exception:
             pass
-    if has_mmproj_file or has_mmproj_cfg or has_mlx_vision:
+    if has_mmproj_file or has_mmproj_cfg:
         caps.append("vision")
 
     # Speech-to-text: ONNX primary (built-in ASR worker) or explicit backend

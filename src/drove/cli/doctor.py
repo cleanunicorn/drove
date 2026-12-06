@@ -12,7 +12,12 @@ from rich.text import Text
 
 from drove.cli.output import console, error, fields, heading, hint, section, success, table, warning
 from drove.config import Config, ConfigError, parse_size, set_config_value
-from drove.hardware import GpuBackend, HardwareProfile, detect_hardware
+from drove.hardware import (
+    GpuBackend,
+    HardwareProfile,
+    detect_hardware,
+    effective_eviction_limits,
+)
 
 _GIB = 1024**3
 
@@ -41,6 +46,14 @@ def _flatten_recommendations(
     """Build (config_key, recommended_value, reason) rows for *hw*."""
     rows: list[tuple[str, Any, str]] = []
     overrides = hw.recommended_config_overrides()
+    if overrides.get("auto_tune"):
+        rows.append(
+            (
+                "auto_tune",
+                True,
+                "Re-derive llama-server defaults from detected hardware at each start",
+            )
+        )
     if "max_loaded_models" in overrides:
         rows.append(
             (
@@ -113,11 +126,25 @@ def _flatten_recommendations(
     return rows
 
 
-def _current_value(conf: Config, dotted_key: str) -> object:
+def _current_value(conf: Config, dotted_key: str, hw: HardwareProfile) -> object:
+    """Return the value the server actually uses for *dotted_key* on *hw*."""
     section_name, _, leaf = dotted_key.rpartition(".")
     if section_name == "llama_server":
         return getattr(conf.llama_server, leaf, None)
+    if leaf in {"max_loaded_models", "max_memory"}:
+        return _effective_limit_labels(conf, hw)[leaf]
     return getattr(conf, leaf, None)
+
+
+def _effective_limit_labels(conf: Config, hw: HardwareProfile) -> dict[str, str]:
+    """Label the eviction limits the server enforces, marking auto-tuned ones."""
+    max_models, _, max_memory_label = effective_eviction_limits(conf, hw)
+    tuned = (max_models, max_memory_label) != (conf.max_loaded_models, conf.max_memory)
+    suffix = " (auto-tuned)" if tuned else ""
+    return {
+        "max_loaded_models": f"{max_models}{suffix}",
+        "max_memory": f"{max_memory_label}{suffix}",
+    }
 
 
 def _cpu_cores_label(hw: HardwareProfile) -> str | None:
@@ -212,13 +239,14 @@ def doctor(ctx: typer.Context) -> None:
     fields(out, backend_rows)
 
     section(out, "Active configuration")
+    limits = _effective_limit_labels(conf, hw)
     fields(
         out,
         [
             ("Config file", f"{cfg_path} ({'exists' if cfg_path.exists() else 'defaults'})"),
             ("auto_tune", conf.auto_tune),
-            ("max_loaded_models", conf.max_loaded_models),
-            ("max_memory", conf.max_memory),
+            ("max_loaded_models", limits["max_loaded_models"]),
+            ("max_memory", limits["max_memory"]),
             (
                 "idle_timeout_seconds",
                 f"{conf.idle_timeout_seconds}s"
@@ -257,7 +285,10 @@ def tune(
         str | None,
         typer.Option(
             "--memory",
-            help="Target system/unified RAM size (e.g. '128GiB' or '64GiB').",
+            help=(
+                "Target system/unified RAM size (e.g. '128GiB'). Keeps the detected OS; "
+                "add --platform macos to plan an Apple Silicon profile from another host."
+            ),
         ),
     ] = None,
     vram: Annotated[
@@ -334,18 +365,23 @@ def tune(
     # Pick OS/arch profile:
     # - explicit --platform wins
     # - --vram implies Linux discrete GPU when --platform is auto
-    # - --memory / --wired-limit-mb without --vram plans an Apple Silicon profile
-    # - no overrides tunes the detected current machine (Apple Silicon or Linux)
+    # - --wired-limit-mb (a macOS-only knob) plans an Apple Silicon profile
+    # - otherwise keep the detected OS; --memory on a Linux host stays Linux, and
+    #   only a host drove cannot tune falls back to an Apple Silicon preview
+    linux_arch = detected.arch if detected.is_linux else "x86_64"
     if target_platform == "macos":
         os_name, arch = "Darwin", "arm64"
-    elif target_platform == "linux":
-        os_name, arch = "Linux", detected.arch if detected.is_linux else "x86_64"
-    elif vram is not None:
-        os_name, arch = "Linux", detected.arch if detected.is_linux else "x86_64"
-    elif memory is not None or wired_limit_mb is not None:
+    elif target_platform == "linux" or vram is not None:
+        os_name, arch = "Linux", linux_arch
+    elif wired_limit_mb is not None:
+        os_name, arch = "Darwin", "arm64"
+    elif memory is not None and not detected.is_tunable:
         os_name, arch = "Darwin", "arm64"
     else:
         os_name, arch = detected.os_name, detected.arch
+    if wired_limit_mb is not None and os_name != "Darwin":
+        warning("--wired-limit-mb only applies to macOS profiles; ignoring it.")
+        wired_limit_mb = None
 
     simulated = (
         os_name != detected.os_name
@@ -418,7 +454,7 @@ def tune(
     plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
     plan_table.columns[0].style = "cyan"
     for key, recommended, reason in rows:
-        current = _current_value(conf, key)
+        current = _current_value(conf, key, detected)
         cur_label = "unset" if current is None else str(current)
         plan_table.add_row(Text(key), Text(cur_label), Text(str(recommended)), Text(reason))
     out.print(plan_table)
@@ -437,11 +473,17 @@ def tune(
         hint(out, f"Write these settings to {cfg_path}: add --apply")
         return
 
+    applied: list[str] = []
     try:
         for key, recommended, _ in rows:
             set_config_value(key, recommended, cfg_path)
+            applied.append(key)
     except (ConfigError, ValueError, OSError) as exc:
-        error(f"Could not write tuned configuration: {exc}")
+        landed = ", ".join(applied) if applied else "none"
+        error(
+            f"Could not write tuned configuration at {key}: {exc}",
+            next_step=f"Already applied: {landed}. Fix the error and re-run drove tune --apply.",
+        )
         raise typer.Exit(1) from exc
 
     success(

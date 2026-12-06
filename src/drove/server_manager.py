@@ -32,7 +32,7 @@ from drove.backend import (
 )
 from drove.config import Config
 from drove.gguf import uses_sliding_window_attention
-from drove.hardware import HardwareProfile, detect_hardware
+from drove.hardware import HardwareProfile, detect_hardware, effective_eviction_limits
 from drove.model_config import (
     config_path_for_model,
     global_config_path,
@@ -536,30 +536,8 @@ class ServerManager:
         return model_path, model_cfg, backend
 
     def _effective_eviction_limits(self) -> tuple[int, int, str]:
-        """Return (max_loaded_models, max_memory_bytes, max_memory_label).
-
-        When ``auto_tune`` is enabled on Apple Silicon or Linux and neither
-        limit was explicitly set in config or environment, lift the single-model
-        cap and bound loaded weights by the GPU/RAM budget instead.
-        """
-        fields_set = self._config.model_fields_set
-        if (
-            self._config.auto_tune
-            and self._hardware.is_tunable
-            and "max_loaded_models" not in fields_set
-            and "max_memory" not in fields_set
-            and self._hardware.recommended_model_budget_bytes > 0
-        ):
-            return (
-                0,
-                self._hardware.recommended_model_budget_bytes,
-                self._hardware.recommended_max_memory,
-            )
-        return (
-            self._config.max_loaded_models,
-            self._config.max_memory_bytes,
-            self._config.max_memory,
-        )
+        """Return (max_loaded_models, max_memory_bytes, max_memory_label)."""
+        return effective_eviction_limits(self._config, self._hardware)
 
     def _claim_slot(self, model_name: str) -> _ModelInstance | None:
         """Increment active_requests for a model, synchronously.
@@ -1128,12 +1106,14 @@ class ServerManager:
             )
 
         if _mlx_lm_available():
-            return [sys.executable, "-m", "drove.workers.mlx", *worker_args], False
+            return [sys.executable, "-m", "drove.workers.mlx_worker", *worker_args], False
 
         if self._hardware.is_apple_silicon:
             uv = shutil.which("uv")
             if uv is not None:
-                worker_script = Path(__file__).parent / "workers" / "mlx.py"
+                # Run as a script: its directory becomes sys.path[0], so the file
+                # must not be named ``mlx.py`` or it would shadow the ``mlx`` package.
+                worker_script = Path(__file__).parent / "workers" / "mlx_worker.py"
                 return (
                     [
                         uv,

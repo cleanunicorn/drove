@@ -178,8 +178,9 @@ or **⊘ not run** after a stop. Resumed sessions show earlier calls without an
 outcome mark, except denials.
 
 Tool confirmation shortcuts are **y** (allow once), **n** or **Esc** (deny once),
-**s** (allow for this session), and **a** (allow always). Esc in this dialog denies
-the call rather than stopping the whole turn.
+**s** (allow this scope for the session), **a** (save this scope), and **g** (allow
+all tools for this chat). Esc in this dialog denies the call rather than stopping
+the whole turn.
 
 Use `/permissions` (also listed by `/help` and autocomplete) to inspect and stage
 permissions before a tool asks. Select a rule to edit it, or choose **New rule**;
@@ -199,17 +200,19 @@ these rules inactive. Local reads inside the working directory and background-ta
 status checks already need no approval.
 
 **Allow all** explicitly permits every chat tool without approval, including shell
-commands, writes, remote reads and private-address fetches and redirects. Its active
-state stays visible in the chat status bar. Turn it off and Apply to return to the
-rules in the editor. Argument validation, output caps, timeouts, DNS pinning and URL
-validation still apply. Changes affect subsequent tool calls; the editor cannot
-change an already running call.
+commands, writes, remote reads and private-address fetches and redirects. **Allow All
+Tools for This Chat (g)** in a confirmation also approves the pending call. Its
+active state stays visible in the chat status bar. To restore prompts, turn off
+**Allow all** in `/permissions` and select **Apply**. Argument validation, output
+caps, timeouts, DNS pinning and URL validation still apply. Changes in the editor
+affect subsequent tool calls.
 
-Editor changes, including Allow all and shell/write rules, last only for the current
-conversation. `/new`, `/clear`, switching model, or loading a saved conversation
-clears them. They are never saved to config or conversation files. Saved config
-rules appear as **saved defaults**; removing or changing one in this editor overrides
-it for this conversation only, and a new conversation restores the saved default.
+Allow all and other conversation settings, such as shell/write rules in the editor,
+last only for the current conversation. `/new`, `/clear`, switching model, or
+loading a saved conversation clears them. They are never saved to config or
+conversation files. Saved config rules appear as **saved defaults**; removing or
+changing one in this editor overrides it for this conversation only, and a new
+conversation restores the saved default.
 Later **Allow for session** or **Allow always** approvals (directory, origin or exact
 shell command) join the active rules; **Allow always** also updates the saved config.
 Write rules exist only in the editor; `write_file` approvals are never saved.
@@ -228,7 +231,8 @@ What asks for approval by default (before editor overrides or Allow all):
   and execution; all remaining characters must match, including shell operators.
   Background calls follow the same rule; timeout and background settings do not
   change the command scope. A grant never covers another directory or a subdirectory.
-- `write_file` asks on every call; the dialog offers only allow once or deny.
+- `write_file` asks on every call. The dialog offers allow once, deny once or allow
+  all tools for this chat.
 - `fetch_url` asks once per origin: scheme, host and port, so `https://example.com`
   does not cover `http://example.com` or `https://example.com:8443`. It fetches only
   `http`/`https` URLs, follows up to five redirects (a redirect to another origin asks

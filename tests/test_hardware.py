@@ -11,11 +11,13 @@ from drove.hardware import (
     HardwareProfile,
     _detect_amd_rocm_gpus,
     _detect_linux_cpu,
+    _detect_llama_server_gpus,
     _detect_nvidia_gpus,
     detect_hardware,
+    effective_eviction_limits,
     parse_cpulist,
 )
-from tests.hardware_helpers import GIB, mac_studio_128gb
+from tests.hardware_helpers import GIB, isolated_config, mac_studio_128gb
 
 # ── HardwareProfile heuristics ───────────────────────────────────────────────
 
@@ -287,3 +289,103 @@ def test_detect_hardware_reads_darwin_sysctl(monkeypatch: pytest.MonkeyPatch) ->
     assert hw.total_memory_bytes == 128 * GIB
     assert hw.perf_cores == 24
     assert hw.eff_cores == 8
+
+
+# ── llama-server --list-devices fallback ─────────────────────────────────────
+
+# Verbatim from a host whose nvidia-smi fails with an NVML driver/library mismatch.
+_RTX_3080_DEVICES = (
+    "Available devices:\n  CUDA0: NVIDIA GeForce RTX 3080 (9874 MiB, 928 MiB free)\n"
+)
+
+
+def _fake_list_devices(monkeypatch: pytest.MonkeyPatch, stdout: str) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> SimpleNamespace:
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("drove.hardware.shutil.which", lambda name: f"/opt/bin/{name}")
+    monkeypatch.setattr("drove.hardware.subprocess.run", run)
+    return calls
+
+
+def test_llama_server_list_devices_parses_gpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _fake_list_devices(monkeypatch, _RTX_3080_DEVICES)
+    assert _detect_llama_server_gpus("my-llama-server") == (
+        "cuda",
+        "NVIDIA GeForce RTX 3080",
+        9874 * 1024**2,
+        1,
+    )
+    assert calls == [["/opt/bin/my-llama-server", "--list-devices"]]
+
+    # CUDA wins over other backends; Vulkan devices are not counted.
+    _fake_list_devices(
+        monkeypatch,
+        "Available devices:\n"
+        "  Vulkan0: NVIDIA RTX A6000 (49140 MiB, 48000 MiB free)\n"
+        "  CUDA0: NVIDIA RTX A6000 (49140 MiB, 48000 MiB free)\n"
+        "  CUDA1: NVIDIA RTX A6000 (49140 MiB, 48000 MiB free)\n",
+    )
+    assert _detect_llama_server_gpus("llama-server") == (
+        "cuda",
+        "2x NVIDIA RTX A6000",
+        2 * 49140 * 1024**2,
+        2,
+    )
+
+    _fake_list_devices(monkeypatch, "Available devices:\n")
+    assert _detect_llama_server_gpus("llama-server") == (None, None, 0, 0)
+
+    monkeypatch.setattr("drove.hardware.shutil.which", lambda name: None)
+    assert _detect_llama_server_gpus("llama-server") == (None, None, 0, 0)
+
+
+def _linux_host_with_broken_nvml(monkeypatch: pytest.MonkeyPatch, devices: str) -> None:
+    monkeypatch.setattr("drove.hardware.platform.system", lambda: "Linux")
+    monkeypatch.setattr("drove.hardware.platform.machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        "drove.hardware.psutil.virtual_memory", lambda: SimpleNamespace(total=60 * GIB)
+    )
+    monkeypatch.setattr(
+        "drove.hardware._detect_linux_cpu", lambda: ("AMD Ryzen 9 3900X", 12, None, 24, ())
+    )
+    monkeypatch.setattr(
+        "drove.hardware._detect_nvidia_gpus",
+        lambda: (None, 0, 0, "NVIDIA driver/library version mismatch (nvidia-smi failed)"),
+    )
+    monkeypatch.setattr("drove.hardware._detect_amd_rocm_gpus", lambda: (None, 0, 0))
+    _fake_list_devices(monkeypatch, devices)
+
+
+def test_broken_nvml_falls_back_to_llama_server_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # nvidia-smi fails while CUDA works: drove must still see the 10 GB card, so
+    # auto-tuning does not size several models to host RAM and overfill VRAM.
+    _linux_host_with_broken_nvml(monkeypatch, _RTX_3080_DEVICES)
+    hw = detect_hardware()
+    assert hw.gpu_backend == "cuda"
+    assert hw.gpu_name == "NVIDIA GeForce RTX 3080"
+    assert hw.gpu_vram_bytes == 9874 * 1024**2
+    assert hw.gpu_warning is not None
+    assert "llama-server --list-devices" in hw.gpu_warning
+    assert "max_memory" not in hw.recommended_config_overrides()
+    config = isolated_config(tmp_path, auto_tune=True)
+    assert effective_eviction_limits(config, hw) == (1, 0, "0")
+
+
+def test_broken_nvml_without_any_gpu_keeps_one_model_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _linux_host_with_broken_nvml(monkeypatch, "Available devices:\n")
+    hw = detect_hardware()
+    assert hw.gpu_vram_bytes == 0
+    assert hw.gpu_warning is not None and "one model loaded at a time" in hw.gpu_warning
+    # A clean CPU-only host of the same size would get a 48 GiB multi-model budget.
+    assert hw.recommended_model_budget_bytes == 0
+    assert "max_loaded_models" not in hw.recommended_config_overrides()
+    config = isolated_config(tmp_path, auto_tune=True)
+    assert effective_eviction_limits(config, hw) == (1, 0, "0")

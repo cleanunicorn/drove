@@ -300,7 +300,9 @@ class ServerManager:
 
     def __init__(self, config: Config, *, hardware: HardwareProfile | None = None) -> None:
         self._config = config
-        self._hardware = hardware if hardware is not None else detect_hardware()
+        self._hardware = (
+            hardware if hardware is not None else detect_hardware(config.llama_server_bin)
+        )
         self._instances: dict[str, _ModelInstance] = {}
         self._idle_tasks: dict[str, asyncio.Task[None]] = {}
         # Guards registry changes and eviction decisions. Never held while a

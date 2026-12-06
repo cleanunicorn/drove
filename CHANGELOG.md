@@ -6,8 +6,10 @@
 
 - Added opt-in Apple Silicon and Linux hardware auto-tuning (`drove init --auto-tune`,
   `drove tune --apply`, or `auto_tune = true`): detects Metal unified memory, NVIDIA CUDA (`nvidia-smi`), and AMD
-  ROCm sysfs VRAM budgets, lifts the single-model eviction cap when sufficient GPU/host
-  memory is available, sizes the CPU thread pool using physical or performance cores
+  ROCm sysfs VRAM budgets (falling back to `llama-server --list-devices` when
+  `nvidia-smi` fails, so a working CUDA card is never mistaken for a CPU-only host),
+  lifts the single-model eviction cap when sufficient GPU/host
+  memory is available (never after a failed GPU probe that found no GPU), sizes the CPU thread pool using physical or performance cores
   (counting each core once, including on ARM chips whose CPU clusters reuse core IDs),
   binds llama-server threads to the selected physical CPUs on Linux where topology and
   affinity are available, and enables Flash Attention, KV block shifting

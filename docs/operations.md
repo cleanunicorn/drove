@@ -52,6 +52,11 @@ tunes Apple Silicon and Linux hosts:
   and sizes the CPU thread pool to physical cores. When Linux exposes CPU
   topology, drove also sets a llama-server affinity mask using one available
   logical CPU per physical core, preferring P-cores on Intel hybrid systems.
+  GPUs are found with `nvidia-smi`, then AMD sysfs, then
+  `llama-server --list-devices`, so a CUDA card is still sized correctly when
+  `nvidia-smi` fails (for example after a driver update, until a reboot). If
+  `nvidia-smi` fails and no GPU is found at all, auto-tuning keeps one model
+  loaded at a time instead of sizing the budget to host RAM.
 
 Inspect hardware capabilities, GPU/Metal memory limits, driver health, and
 recommended settings at any time:

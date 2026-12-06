@@ -163,7 +163,7 @@ def doctor(ctx: typer.Context) -> None:
     """Inspect hardware, GPU/Metal limits, and backend acceleration."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
-    hw = detect_hardware()
+    hw = detect_hardware(conf.llama_server_bin)
 
     out = console()
     heading(out, "Doctor", hw.chip_brand or f"{hw.os_name} {hw.arch}")
@@ -341,7 +341,7 @@ def tune(
     """Recommend or apply high-throughput Apple Silicon or Linux settings."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
-    detected = detect_hardware()
+    detected = detect_hardware(conf.llama_server_bin)
 
     target_bytes = detected.total_memory_bytes
     if memory is not None:

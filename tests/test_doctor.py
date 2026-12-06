@@ -16,7 +16,7 @@ from tests.hardware_helpers import GIB, mac_studio_128gb
 def test_doctor_displays_metal_budget_and_sysctl_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("drove.cli.doctor.detect_hardware", mac_studio_128gb)
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: mac_studio_128gb())
     cfg_path = tmp_path / "config.toml"
     write_default_config(cfg_path)
 
@@ -74,7 +74,7 @@ def test_linux_doctor_and_tune_with_vram_and_nvml_warning(
         logical_cpus=24,
         gpu_warning="NVIDIA driver/library version mismatch (NVML failed); reboot to restore CUDA.",
     )
-    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda: linux_nvml_broken)
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: linux_nvml_broken)
     cfg_path = tmp_path / "config.toml"
     write_default_config(cfg_path)
 
@@ -97,7 +97,7 @@ def test_linux_doctor_and_tune_with_vram_and_nvml_warning(
     assert reloaded.llama_server.flash_attn == "on"
 
 
-def _linux_cpu_host() -> HardwareProfile:
+def _linux_cpu_host(llama_server_bin: str = "llama-server") -> HardwareProfile:
     return HardwareProfile(
         os_name="Linux",
         arch="x86_64",

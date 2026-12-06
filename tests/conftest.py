@@ -31,7 +31,7 @@ def _neutral_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     from drove.hardware import HardwareProfile
 
-    def neutral() -> HardwareProfile:
+    def neutral(llama_server_bin: str = "llama-server") -> HardwareProfile:
         return HardwareProfile(os_name="Unknown", arch="unknown", total_memory_bytes=0)
 
     for target in (

@@ -19,6 +19,14 @@ if TYPE_CHECKING:
 _GIB = 1024**3
 _MIB = 1024**2
 _DRM_CARD_RE = re.compile(r"^card\d+$")
+# One device line of `llama-server --list-devices`, e.g.
+# "  CUDA0: NVIDIA GeForce RTX 3080 (9874 MiB, 928 MiB free)".
+_LIST_DEVICE_RE = re.compile(
+    r"^\s*(?P<kind>CUDA|ROCm|HIP)\d+:\s*(?P<name>.+?)\s*"
+    r"\((?P<total>\d+) MiB,\s*\d+ MiB free\)\s*$",
+    re.MULTILINE,
+)
+_NVML_MISMATCH = "NVIDIA driver/library version mismatch (nvidia-smi failed)"
 
 GpuBackend = Literal["metal", "cuda", "rocm"]
 
@@ -190,16 +198,10 @@ def _detect_nvidia_gpus() -> tuple[str | None, int, int, str | None]:
     if proc.returncode != 0:
         combined = f"{proc.stdout}\n{proc.stderr}".strip()
         if "Driver/library version mismatch" in combined:
-            return (
-                None,
-                0,
-                0,
-                "NVIDIA driver/library version mismatch (NVML failed); reboot or reload "
-                "nvidia kernel modules to restore CUDA acceleration.",
-            )
+            return None, 0, 0, _NVML_MISMATCH
         if "Failed to initialize NVML" in combined or "NVIDIA-SMI has failed" in combined:
             first_line = combined.splitlines()[0].strip() if combined else "NVML error"
-            return None, 0, 0, f"nvidia-smi could not initialize CUDA GPU ({first_line})."
+            return None, 0, 0, f"nvidia-smi failed ({first_line})"
         return None, 0, 0, None
 
     names: list[str] = []
@@ -219,14 +221,51 @@ def _detect_nvidia_gpus() -> tuple[str | None, int, int, str | None]:
 
     if not names:
         return None, 0, 0, None
-    label = (
-        names[0]
-        if len(names) == 1
-        else f"{len(names)}x {names[0]}"
-        if len(set(names)) == 1
-        else ", ".join(names)
-    )
-    return label, total_vram, len(names), None
+    return _gpu_label(names), total_vram, len(names), None
+
+
+def _gpu_label(names: list[str]) -> str:
+    if len(names) == 1:
+        return names[0]
+    if len(set(names)) == 1:
+        return f"{len(names)}x {names[0]}"
+    return ", ".join(names)
+
+
+def _detect_llama_server_gpus(
+    llama_server_bin: str,
+) -> tuple[GpuBackend | None, str | None, int, int]:
+    """Ask llama-server which GPUs it will use: (backend, name, vram_bytes, count).
+
+    This sees exactly the devices llama-server offloads to, so it still works
+    when nvidia-smi does not (an NVML driver/library mismatch breaks nvidia-smi
+    while CUDA keeps working). CUDA devices win over ROCm/HIP ones.
+    """
+    exe = shutil.which(llama_server_bin)
+    if exe is None:
+        return None, None, 0, 0
+    try:
+        proc = subprocess.run(
+            [exe, "--list-devices"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None, None, 0, 0
+    found: dict[GpuBackend, tuple[list[str], int]] = {}
+    for match in _LIST_DEVICE_RE.finditer(f"{proc.stdout}\n{proc.stderr}"):
+        backend: GpuBackend = "cuda" if match["kind"] == "CUDA" else "rocm"
+        names, total = found.get(backend, ([], 0))
+        names.append(match["name"])
+        found[backend] = (names, total + int(match["total"]) * _MIB)
+    for backend in ("cuda", "rocm"):
+        if backend in found:
+            names, total = found[backend]
+            if total > 0:
+                return backend, _gpu_label(names), total, len(names)
+    return None, None, 0, 0
 
 
 def _detect_amd_rocm_gpus(drm_root: Path = Path("/sys/class/drm")) -> tuple[str | None, int, int]:
@@ -350,13 +389,24 @@ class HardwareProfile:
 
     @property
     def recommended_model_budget_bytes(self) -> int:
-        """Multi-model weight budget (~90% of >=16 GiB GPU memory, or ~80% of >=32 GiB CPU RAM)."""
+        """Multi-model weight budget (~90% of >=16 GiB GPU memory, or ~80% of >=32 GiB CPU RAM).
+
+        The CPU-RAM budget needs a clean GPU probe: when it failed, the host keeps
+        the single-model cap rather than risk loading several models onto a GPU.
+        """
         if not self.is_tunable:
             return 0
         if self.effective_gpu_budget_bytes >= 16 * _GIB:
             gib = max(8, int(self.effective_gpu_budget_bytes * 0.90) // _GIB)
             return gib * _GIB
-        if self.is_linux and self.gpu_vram_bytes == 0 and self.total_memory_bytes >= 32 * _GIB:
+        if (
+            self.is_linux
+            and self.gpu_vram_bytes == 0
+            and self.gpu_warning is None
+            and self.total_memory_bytes >= 32 * _GIB
+        ):
+            # A failed GPU probe may hide a GPU llama-server still offloads to;
+            # sizing several models to host RAM would then overfill its VRAM.
             gib = max(16, int(self.total_memory_bytes * 0.80) // _GIB)
             return gib * _GIB
         return 0
@@ -434,8 +484,44 @@ def effective_eviction_limits(config: Config, hardware: HardwareProfile) -> tupl
     return config.max_loaded_models, config.max_memory_bytes, config.max_memory
 
 
-def detect_hardware() -> HardwareProfile:
-    """Inspect the current machine without raising on restricted environments."""
+def _detect_linux_gpus(
+    llama_server_bin: str,
+) -> tuple[GpuBackend | None, str | None, int, int, str | None]:
+    """Return (backend, name, vram_bytes, count, warning) for a Linux host's GPUs."""
+    nv_name, nv_vram, nv_count, nv_warn = _detect_nvidia_gpus()
+    if nv_count > 0:
+        return "cuda", nv_name, nv_vram, nv_count, None
+    fix = "reboot or reload the nvidia kernel modules"
+    amd_name, amd_vram, amd_count = _detect_amd_rocm_gpus()
+    if amd_count > 0:
+        return "rocm", amd_name, amd_vram, amd_count, f"{nv_warn}; {fix}." if nv_warn else None
+    ls_backend, ls_name, ls_vram, ls_count = _detect_llama_server_gpus(llama_server_bin)
+    if ls_count > 0:
+        warning = None
+        if nv_warn:
+            warning = (
+                f"{nv_warn}; GPU memory was read from `llama-server --list-devices` "
+                f"instead. To fix nvidia-smi, {fix}."
+            )
+        return ls_backend, ls_name, ls_vram, ls_count, warning
+    if nv_warn:
+        return (
+            None,
+            None,
+            0,
+            0,
+            f"{nv_warn} and llama-server reported no GPU; {fix}. Until then, auto-tuning "
+            "keeps one model loaded at a time.",
+        )
+    return None, None, 0, 0, None
+
+
+def detect_hardware(llama_server_bin: str = "llama-server") -> HardwareProfile:
+    """Inspect the current machine without raising on restricted environments.
+
+    On Linux, GPUs come from nvidia-smi, then AMD sysfs, then (when neither
+    finds one) ``llama-server --list-devices``.
+    """
     os_name = platform.system()
     arch = platform.machine()
     try:
@@ -461,39 +547,7 @@ def detect_hardware() -> HardwareProfile:
 
     if os_name == "Linux":
         brand, perf, eff, logical, preferred = _detect_linux_cpu()
-        nv_name, nv_vram, nv_count, nv_warn = _detect_nvidia_gpus()
-        if nv_count > 0:
-            return HardwareProfile(
-                os_name=os_name,
-                arch=arch,
-                total_memory_bytes=total_mem,
-                chip_brand=brand,
-                perf_cores=perf,
-                eff_cores=eff,
-                logical_cpus=logical,
-                preferred_cpus=preferred,
-                gpu_backend="cuda",
-                gpu_name=nv_name,
-                gpu_vram_bytes=nv_vram,
-                gpu_count=nv_count,
-            )
-        amd_name, amd_vram, amd_count = _detect_amd_rocm_gpus()
-        if amd_count > 0:
-            return HardwareProfile(
-                os_name=os_name,
-                arch=arch,
-                total_memory_bytes=total_mem,
-                chip_brand=brand,
-                perf_cores=perf,
-                eff_cores=eff,
-                logical_cpus=logical,
-                preferred_cpus=preferred,
-                gpu_backend="rocm",
-                gpu_name=amd_name,
-                gpu_vram_bytes=amd_vram,
-                gpu_count=amd_count,
-                gpu_warning=nv_warn,
-            )
+        backend, name, vram, count, warning = _detect_linux_gpus(llama_server_bin)
         return HardwareProfile(
             os_name=os_name,
             arch=arch,
@@ -503,7 +557,11 @@ def detect_hardware() -> HardwareProfile:
             eff_cores=eff,
             logical_cpus=logical,
             preferred_cpus=preferred,
-            gpu_warning=nv_warn,
+            gpu_backend=backend,
+            gpu_name=name,
+            gpu_vram_bytes=vram,
+            gpu_count=count,
+            gpu_warning=warning,
         )
 
     return HardwareProfile(os_name=os_name, arch=arch, total_memory_bytes=total_mem)

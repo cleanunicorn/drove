@@ -20,17 +20,21 @@ import httpx
 import psutil
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from drove.model_config import ModelConfig
 
 from drove.backend import (
     BACKEND_ASR,
     BACKEND_LLAMA,
+    BACKEND_MLX,
     BACKEND_TTS,
     detect_backend,
     infer_asr_model_type,
 )
 from drove.config import Config
 from drove.gguf import uses_sliding_window_attention
+from drove.hardware import HardwareProfile, detect_hardware, effective_eviction_limits
 from drove.model_config import (
     config_path_for_model,
     global_config_path,
@@ -38,12 +42,15 @@ from drove.model_config import (
     load_global_model_config,
     load_model_config,
 )
-from drove.model_store import ModelStore, validate_model_name
+from drove.model_store import ModelStore, is_within, validate_model_name
 
 logger = logging.getLogger(__name__)
 
 HEALTH_CHECK_INTERVAL = 0.5  # seconds between health poll attempts
 STOP_TIMEOUT_SECONDS = 10.0
+# An MLX worker writes its whole KV cache (tens of GB for a large model with a
+# long context) while it shuts down, so it gets far longer before SIGKILL.
+MLX_STOP_TIMEOUT_SECONDS = 120.0
 IDLE_CHECK_INTERVAL_SECONDS = 30.0  # how often each idle watcher re-evaluates its model
 
 
@@ -52,6 +59,10 @@ _STDERR_MAX_BYTES = 256 * 1024  # keep last 256 KB of stderr
 _GGUF_SHARD_RE = re.compile(r"^(.+)-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
 _PROMPT_CACHE_GLOB = "slot-*.bin"
+_MLX_CACHE_GLOB = "mlx-cache.*"
+# Temp files the MLX worker writes before renaming them into place
+# (MlxLmRuntime.close); one left behind means that save was killed.
+_MLX_CACHE_TMP_GLOB = ".mlx-cache.*.tmp.safetensors"
 _PROMPT_CACHE_FILE_RE = re.compile(r"^slot-(\d+)\.bin$")
 _PROMPT_CACHE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -68,16 +79,82 @@ def _prompt_cache_slug(model_name: str) -> str:
     return f"{safe}-{digest}"
 
 
-def _estimate_model_memory(model_path: Path, model_cfg: ModelConfig | None = None) -> int:
+def _resolve_draft_model(models_dir: Path, model_path: Path, draft_ref: str) -> Path:
+    """Resolve a draft model reference (store name or sibling/local path inside models_dir)."""
+    ref = draft_ref.strip()
+    if not ref:
+        raise ValueError("model_draft cannot be empty.")
+    store = ModelStore(models_dir)
+    try:
+        return store.resolve(ref)
+    except ValueError, FileNotFoundError:
+        pass
+    candidate = Path(ref).expanduser()
+    if not candidate.is_absolute():
+        candidate = model_path.parent / candidate
+    if not candidate.exists() or not is_within(models_dir, candidate):
+        raise ValueError(
+            f"Draft model '{draft_ref}' not found inside {models_dir}. "
+            "Pass a downloaded drove model name or a file inside the models directory."
+        )
+    return candidate
+
+
+def _check_draft_backend(backend: str, draft_path: Path, draft_ref: str) -> None:
+    """Reject a draft model the target's backend cannot load as its draft.
+
+    llama-server takes a GGUF file; the MLX worker takes an MLX model directory.
+    Checked before eviction, so a mismatched draft cannot evict anything.
+    """
+    if backend not in (BACKEND_LLAMA, BACKEND_MLX):
+        return
+    if draft_path.is_dir():
+        draft_backend = BACKEND_MLX
+    else:
+        draft_backend = detect_backend(draft_path, load_model_config(draft_path))
+    if draft_backend != backend:
+        expected = "a GGUF model" if backend == BACKEND_LLAMA else "an MLX model"
+        raise ValueError(
+            f"Draft model '{draft_ref}' uses the {draft_backend} backend, but a {backend} "
+            f"model needs {expected} as its draft."
+        )
+
+
+def _estimate_model_memory(
+    model_path: Path,
+    model_cfg: ModelConfig | None = None,
+    models_dir: Path | None = None,
+) -> int:
     """Estimate the memory needed to serve a model, in bytes.
 
     Uses on-disk file size as a proxy for resident weight memory: all shards
-    for sharded GGUF models, all .onnx files in the directory for ASR models,
-    or the single model file otherwise. KV cache and runtime overhead are not
-    counted, so budgets should leave headroom.
+    for sharded GGUF models, all .safetensors files for MLX models, all .onnx
+    files in the directory for ASR models, or the single model file otherwise.
+    When speculative decoding (`model_draft`) is configured, the draft model's
+    weights are included too. KV cache and runtime overhead are not counted, so
+    budgets should leave headroom.
     """
+    total = _estimate_primary_memory(model_path, model_cfg)
+    if model_cfg is not None and model_cfg.model_draft and models_dir is not None:
+        try:
+            draft_path = _resolve_draft_model(models_dir, model_path, model_cfg.model_draft)
+        except ValueError:
+            draft_path = None
+        if draft_path is not None:
+            total += _estimate_primary_memory(draft_path, None)
+    return total
+
+
+def _mlx_model_dir(model_path: Path) -> Path:
+    if model_path.suffix.lower() == ".mlx" and not model_path.is_dir():
+        return model_path.parent
+    return model_path
+
+
+def _estimate_primary_memory(model_path: Path, model_cfg: ModelConfig | None = None) -> int:
     try:
-        if model_path.suffix.lower() == ".tts":
+        suffix = model_path.suffix.lower()
+        if suffix == ".tts":
             cfg = model_cfg if model_cfg is not None else load_model_config(model_path)
             # Cached TTS weights live outside models_dir, so reserve an engine
             # budget instead of estimating memory from the registration marker.
@@ -89,7 +166,15 @@ def _estimate_model_memory(model_path: Path, model_cfg: ModelConfig | None = Non
                 "kitten": 6144,
             }
             return (cfg.tts_memory_mb or defaults[cfg.tts_engine or "kokoro"]) * 1024**2
-        if model_path.suffix.lower() == ".onnx":
+        if model_path.is_dir() or suffix == ".mlx":
+            model_dir = _mlx_model_dir(model_path)
+            return sum(
+                f.stat().st_size
+                for f in model_dir.rglob("*.safetensors")
+                if f.is_file()
+                and not any(p.startswith(".") for p in f.relative_to(model_dir).parts)
+            )
+        if suffix == ".onnx":
             return sum(f.stat().st_size for f in model_path.parent.glob("*.onnx") if f.is_file())
         shard = _GGUF_SHARD_RE.match(model_path.name)
         if shard:
@@ -127,12 +212,15 @@ class _ModelInstance:
         model_path: Path,
         config_mtimes: tuple[float, float],
         backend: str = BACKEND_LLAMA,
+        *,
+        process_group: bool = False,
     ) -> None:
         self.model_name = model_name
         self.process = process
         self.port = port
         self.model_path = model_path
         self.backend = backend
+        self.process_group = process_group or backend == BACKEND_TTS
         self.config_mtimes = config_mtimes  # (per-model mtime, global mtime) at startup
         self.needs_restart: bool = False
         self.est_memory_bytes: int = 0
@@ -183,8 +271,8 @@ class _ModelInstance:
             elapsed = time.time() - proc.create_time()
             rss = mem.rss
             cpu_seconds = cpu_times.user + cpu_times.system
-            if self.backend == BACKEND_TTS:
-                # uv is only the supervisor; model allocations and synthesis
+            if self.process_group:
+                # uv is only the supervisor; model allocations and inference
                 # CPU time belong to its Python worker and worker descendants.
                 for child in proc.children(recursive=True):
                     try:
@@ -210,8 +298,11 @@ class ServerManager:
     Models are started lazily on first request and stopped after idle timeout.
     """
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, hardware: HardwareProfile | None = None) -> None:
         self._config = config
+        self._hardware = (
+            hardware if hardware is not None else detect_hardware(config.llama_server_bin)
+        )
         self._instances: dict[str, _ModelInstance] = {}
         self._idle_tasks: dict[str, asyncio.Task[None]] = {}
         # Guards registry changes and eviction decisions. Never held while a
@@ -453,7 +544,7 @@ class ServerManager:
         # Validate the config (and backend choice) first too, so a broken
         # sidecar cannot evict healthy models for a start that must fail.
         model_path, model_cfg, _ = self._prepare_start(model_name)
-        incoming_bytes = _estimate_model_memory(model_path, model_cfg)
+        incoming_bytes = _estimate_model_memory(model_path, model_cfg, self._config.models_dir)
         await self._evict_if_needed(incoming_bytes, model_name=model_name)
         # Eviction may have released the lock to drain a busy model, and a
         # concurrent request for this model may have started it meanwhile.
@@ -477,7 +568,30 @@ class ServerManager:
         """
         model_path = self._resolve_model(model_name)
         model_cfg = self._effective_model_config(model_path)
-        return model_path, model_cfg, detect_backend(model_path, model_cfg)
+        backend = detect_backend(model_path, model_cfg)
+        if backend in (BACKEND_LLAMA, BACKEND_MLX):
+            ignored = model_cfg.validate_speculative(backend)
+            if ignored:
+                # Usually inherited from _global.toml, which also serves GGUF models;
+                # setting them on an MLX model directly is refused by the CLI.
+                logger.warning(
+                    "Model %s uses the MLX backend, which supports draft-model speculative "
+                    "decoding only (model_draft); ignoring %s",
+                    model_name,
+                    ", ".join(ignored),
+                )
+        if backend == BACKEND_LLAMA:
+            model_cfg.to_llama_args()  # Reject unsupported speculative options before eviction.
+        if model_cfg.model_draft:
+            draft_path = _resolve_draft_model(
+                self._config.models_dir, model_path, model_cfg.model_draft
+            )
+            _check_draft_backend(backend, draft_path, model_cfg.model_draft)
+        return model_path, model_cfg, backend
+
+    def _effective_eviction_limits(self) -> tuple[int, int, str]:
+        """Return (max_loaded_models, max_memory_bytes, max_memory_label)."""
+        return effective_eviction_limits(self._config, self._hardware)
 
     def _claim_slot(self, model_name: str) -> _ModelInstance | None:
         """Increment active_requests for a model, synchronously.
@@ -515,8 +629,7 @@ class ServerManager:
 
         Must be called while holding ``self._lock``.
         """
-        max_models = self._config.max_loaded_models
-        max_memory = self._config.max_memory_bytes
+        max_models, max_memory, max_memory_label = self._effective_eviction_limits()
         if max_models <= 0 and max_memory <= 0:
             return  # unlimited
 
@@ -525,7 +638,7 @@ class ServerManager:
                 "Model memory estimate (%d bytes) alone exceeds max_memory=%s; "
                 "starting it anyway after evicting all other models",
                 incoming_bytes,
-                self._config.max_memory,
+                max_memory_label,
             )
 
         # Loop: draining the busy fallback releases the lock, so the situation
@@ -561,7 +674,7 @@ class ServerManager:
                 reason = (
                     f"max_loaded_models={max_models}"
                     if over_count
-                    else f"max_memory={self._config.max_memory}"
+                    else f"max_memory={max_memory_label}"
                 )
                 logger.info("Evicting model=%s to make room (%s)", victim_name, reason)
                 await self._stop_instance(victim_name)
@@ -652,10 +765,16 @@ class ServerManager:
 
         port = _find_free_port()
         slot_save_path: Path | None = None
+        use_process_group = backend == BACKEND_TTS
         if backend == BACKEND_TTS:
             cmd = self._build_tts_command(model_name, model_path, model_cfg, port)
         elif backend == BACKEND_ASR:
             cmd = self._build_asr_command(model_name, model_path, model_cfg, port)
+        elif backend == BACKEND_MLX:
+            mlx_cache_dir = self._prepare_prompt_cache_dir(model_name)
+            cmd, use_process_group = self._build_mlx_command(
+                model_name, model_path, model_cfg, port, mlx_cache_dir
+            )
         else:
             binary = self._config.llama_server_bin
             if not shutil.which(binary):
@@ -680,14 +799,24 @@ class ServerManager:
                 # backend once it fills. stderr is drained for diagnostics.
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=backend == BACKEND_TTS,
+                start_new_session=use_process_group,
             )
         except OSError as e:
             raise BackendUnavailableError(f"Could not launch {cmd[0]!r}: {e}") from e
 
         config_mtimes = self._get_config_mtimes(model_path)
-        inst = _ModelInstance(model_name, process, port, model_path, config_mtimes, backend)
-        inst.est_memory_bytes = _estimate_model_memory(model_path, model_cfg)
+        inst = _ModelInstance(
+            model_name,
+            process,
+            port,
+            model_path,
+            config_mtimes,
+            backend,
+            process_group=use_process_group,
+        )
+        inst.est_memory_bytes = _estimate_model_memory(
+            model_path, model_cfg, self._config.models_dir
+        )
         inst.start_stderr_reader()
         self._instances[model_name] = inst
         settled = self._starting[model_name] = asyncio.Event()
@@ -752,7 +881,8 @@ class ServerManager:
             raise
 
     async def _terminate(self, inst: _ModelInstance, *, save_cache: bool = True) -> None:
-        if inst.backend == BACKEND_TTS:
+        stop_timeout = _stop_timeout(inst)
+        if inst.process_group:
             # uv supervises the Python worker. Signal its isolated process group,
             # including when the supervisor has already exited but a child remains.
             try:
@@ -760,9 +890,11 @@ class ServerManager:
             except ProcessLookupError:
                 pass
             try:
-                await asyncio.wait_for(inst.process.wait(), timeout=STOP_TIMEOUT_SECONDS)
+                await asyncio.wait_for(inst.process.wait(), timeout=stop_timeout)
             except TimeoutError:
-                logger.warning("TTS worker did not stop in time, killing its process group")
+                logger.warning(
+                    "%s worker did not stop in time, killing its process group", inst.backend
+                )
             finally:
                 # A supervisor can exit before its children, so reap stragglers
                 # even when waiting for the supervisor succeeded.
@@ -779,13 +911,14 @@ class ServerManager:
         if save_cache:
             await self._save_prompt_cache(inst)
 
-        logger.info("Stopping llama-server (model=%s, pid=%d)", inst.model_name, inst.process.pid)
+        label = _backend_label(inst.backend)
+        logger.info("Stopping %s (model=%s, pid=%d)", label, inst.model_name, inst.process.pid)
         try:
             inst.process.send_signal(signal.SIGTERM)
             try:
-                await asyncio.wait_for(inst.process.wait(), timeout=STOP_TIMEOUT_SECONDS)
+                await asyncio.wait_for(inst.process.wait(), timeout=stop_timeout)
             except TimeoutError:
-                logger.warning("llama-server did not stop in time, sending SIGKILL")
+                logger.warning("%s did not stop in time, sending SIGKILL", label)
                 inst.process.kill()
                 await _wait_reaped(inst)
         except ProcessLookupError:
@@ -826,11 +959,11 @@ class ServerManager:
     ) -> list[str]:
         from drove.model_config import ModelConfig  # local import to avoid circular
 
-        # Start with global defaults from config.toml [llama_server]
-        base_cfg = ModelConfig(
-            n_gpu_layers=self._config.llama_server.n_gpu_layers,
-            threads=self._config.llama_server.threads,
-        )
+        # Start with hardware auto-tuned defaults (Apple Silicon Metal + unified RAM),
+        # then layer config.toml [llama_server] → _global.toml → per-model sidecar.
+        hw_defaults = self._hardware.recommended_llama_defaults() if self._config.auto_tune else {}
+        llama_overrides = self._config.llama_server.model_dump(exclude_none=True)
+        base_cfg = ModelConfig(**{**hw_defaults, **llama_overrides})
         # Layer on global model config from _global.toml in models dir
         global_model_cfg = load_global_model_config(self._config.models_dir)
         merged = base_cfg.model_copy(update={k: v for k, v in global_model_cfg.to_dict().items()})
@@ -840,6 +973,20 @@ class ServerManager:
         # Resolve relative mmproj paths against the model directory
         if merged.mmproj and not Path(merged.mmproj).is_absolute():
             merged = merged.model_copy(update={"mmproj": str(model_path.parent / merged.mmproj)})
+
+        # Resolve draft model names/paths and offload draft layers to GPU by default
+        if merged.model_draft:
+            draft_path = _resolve_draft_model(
+                self._config.models_dir, model_path, merged.model_draft
+            )
+            draft_updates: dict[str, object] = {"model_draft": str(draft_path)}
+            if (
+                merged.n_gpu_layers_draft is None
+                and merged.n_gpu_layers is not None
+                and merged.n_gpu_layers != 0
+            ):
+                draft_updates["n_gpu_layers_draft"] = merged.n_gpu_layers
+            merged = merged.model_copy(update=draft_updates)
 
         args = [
             "--model",
@@ -861,6 +1008,25 @@ class ServerManager:
             # swa_full in the model config still wins.
             if uses_swa and merged.swa_full is None:
                 merged = merged.model_copy(update={"swa_full": True})
+        preferred = self._hardware.preferred_cpus
+        affinity_flags = (
+            "--cpu-mask",
+            "--cpu-range",
+            "--cpu-strict",
+            "-C",
+            "-Cr",
+        )
+        if (
+            self._config.auto_tune
+            and self._hardware.is_linux
+            and preferred
+            and merged.threads is not None
+            and 0 < merged.threads <= len(preferred)
+            and (merged.threads_batch is None or 0 < merged.threads_batch <= len(preferred))
+            and not any(arg.startswith(affinity_flags) for arg in merged.extra_args or [])
+        ):
+            mask = sum(1 << cpu for cpu in preferred)
+            args.extend(["--cpu-mask", hex(mask), "--cpu-strict", "1"])
         args.extend(merged.to_llama_args())
         return args
 
@@ -951,7 +1117,99 @@ class ServerManager:
         ]
         if model_cfg.asr_quantization:
             cmd.extend(["--quantization", model_cfg.asr_quantization])
+        device = model_cfg.asr_device
+        if device is None and self._config.auto_tune:
+            if self._hardware.is_apple_silicon:
+                device = "coreml"
+            elif self._hardware.gpu_backend == "cuda":
+                device = "cuda"
+        if device:
+            cmd.extend(["--device", device])
         return cmd
+
+    def _build_mlx_command(
+        self,
+        model_name: str,
+        model_path: Path,
+        model_cfg: ModelConfig,
+        port: int,
+        prompt_cache_dir: Path | None = None,
+    ) -> tuple[list[str], bool]:
+        """Build the command for the Apple Silicon MLX worker subprocess.
+
+        Returns ``(cmd, uses_process_group)``. Uses the active interpreter when
+        ``mlx_lm`` is installed there; on Apple Silicon falls back to a cached
+        ``uv run`` Python 3.12 environment so users need no manual venv setup.
+        """
+        merged = load_global_model_config(self._config.models_dir).model_copy(
+            update=model_cfg.to_dict()
+        )
+        model_dir = _mlx_model_dir(model_path)
+        worker_args = [
+            "--model-dir",
+            str(model_dir),
+            "--model-name",
+            model_name,
+            "--host",
+            self._config.llama_server_host,
+            "--port",
+            str(port),
+        ]
+        if merged.ctx_size is not None and merged.ctx_size > 0:
+            worker_args.extend(["--ctx-size", str(merged.ctx_size)])
+        if merged.temp is not None:
+            worker_args.extend(["--temp", str(merged.temp)])
+        if merged.top_p is not None:
+            worker_args.extend(["--top-p", str(merged.top_p)])
+        if merged.top_k is not None:
+            worker_args.extend(["--top-k", str(merged.top_k)])
+        if merged.mlx_kv_bits is not None:
+            worker_args.extend(["--kv-bits", str(merged.mlx_kv_bits)])
+        if merged.model_draft:
+            draft_primary = _resolve_draft_model(
+                self._config.models_dir, model_path, merged.model_draft
+            )
+            worker_args.extend(["--draft-model-dir", str(_mlx_model_dir(draft_primary))])
+            if merged.draft_max is not None:
+                worker_args.extend(["--num-draft-tokens", str(merged.draft_max)])
+        if prompt_cache_dir is not None and merged.cache_prompt is not False:
+            worker_args.extend(
+                ["--prompt-cache-file", str(prompt_cache_dir / "mlx-cache.safetensors")]
+            )
+
+        if _mlx_lm_available():
+            return [sys.executable, "-m", "drove.workers.mlx_worker", *worker_args], False
+
+        if self._hardware.is_apple_silicon:
+            uv = shutil.which("uv")
+            if uv is not None:
+                # Run as a script: its directory becomes sys.path[0], so the file
+                # must not be named ``mlx.py`` or it would shadow the ``mlx`` package.
+                worker_script = Path(__file__).parent / "workers" / "mlx_worker.py"
+                return (
+                    [
+                        uv,
+                        "run",
+                        "--no-project",
+                        "--python",
+                        "3.12",
+                        "--with",
+                        "mlx-lm>=0.22.0",
+                        "--with",
+                        "fastapi>=0.135.2",
+                        "--with",
+                        "uvicorn>=0.42.0",
+                        "python",
+                        str(worker_script),
+                        *worker_args,
+                    ],
+                    True,
+                )
+
+        raise BackendUnavailableError(
+            f"Model '{model_name}' uses the MLX backend, which requires Apple Silicon "
+            "(macOS arm64) and 'mlx-lm' (or 'uv' on PATH to provision it automatically)."
+        )
 
     def _infer_asr_model_type(self, model_name: str, model_path: Path) -> str:
         """Infer the onnx-asr model type from download metadata or the model name."""
@@ -1002,16 +1260,29 @@ class ServerManager:
         return cache_dir
 
     def _prune_expired(self, cache_dir: Path) -> None:
-        """Delete slot cache files older than the configured TTL (0 = never)."""
+        """Delete abandoned MLX temp files, then caches older than the TTL (0 = never).
+
+        A temp file older than the MLX stop timeout belongs to a save that was
+        killed (a live save finishes or is killed within that time), so it is
+        deleted whatever the TTL; these can be many GB each.
+        """
+        now = time.time()
+        self._unlink_older_than(
+            cache_dir.glob(_MLX_CACHE_TMP_GLOB), now - MLX_STOP_TIMEOUT_SECONDS, "abandoned"
+        )
         ttl = self._config.prompt_cache_ttl_seconds
         if ttl <= 0:
             return
-        cutoff = time.time() - ttl
-        for path in cache_dir.glob(_PROMPT_CACHE_GLOB):
+        candidates = [*cache_dir.glob(_PROMPT_CACHE_GLOB), *cache_dir.glob(_MLX_CACHE_GLOB)]
+        self._unlink_older_than(candidates, now - ttl, "expired")
+
+    @staticmethod
+    def _unlink_older_than(paths: Iterable[Path], cutoff: float, reason: str) -> None:
+        for path in paths:
             try:
                 if path.stat().st_mtime < cutoff:
                     path.unlink()
-                    logger.info("Discarded expired prompt cache %s", path)
+                    logger.info("Discarded %s prompt cache %s", reason, path)
             except OSError:
                 continue
 
@@ -1174,7 +1445,10 @@ class ServerManager:
             inst.needs_restart = True
         if inst.needs_restart:
             return "config"
-        if inst.idle_seconds >= self._config.idle_timeout_seconds:
+        if (
+            self._config.idle_timeout_seconds > 0
+            and inst.idle_seconds >= self._config.idle_timeout_seconds
+        ):
             return "idle"
         return None
 
@@ -1214,6 +1488,10 @@ def _onnx_asr_available() -> bool:
     return importlib.util.find_spec("onnx_asr") is not None
 
 
+def _mlx_lm_available() -> bool:
+    return importlib.util.find_spec("mlx_lm") is not None
+
+
 def _find_free_port() -> int:
     """Bind to port 0 to let the OS assign an available port."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -1222,9 +1500,19 @@ def _find_free_port() -> int:
         return port
 
 
+def _stop_timeout(inst: _ModelInstance) -> float:
+    """Grace period between SIGTERM and SIGKILL for a backend."""
+    return MLX_STOP_TIMEOUT_SECONDS if inst.backend == BACKEND_MLX else STOP_TIMEOUT_SECONDS
+
+
+def _backend_label(backend: str) -> str:
+    """Human-readable process name for log messages."""
+    return "llama-server" if backend == BACKEND_LLAMA else f"{backend} worker"
+
+
 def _kill_now(inst: _ModelInstance) -> None:
     try:
-        if inst.backend == BACKEND_TTS:
+        if inst.process_group:
             os.killpg(inst.process.pid, signal.SIGKILL)
         else:
             inst.process.kill()

@@ -125,7 +125,7 @@ def build_candidates(
     plan: DownloadPlan, name_override: str | None, models_dir: Path
 ) -> list[QuantCandidate]:
     """Preview equivalent plans; don't mutate the plan or touch the filesystem."""
-    if plan.is_tts:
+    if plan.is_tts or plan.is_mlx:
         return []
     variants = (
         available_onnx_quants(plan.onnx_files) if plan.is_asr else available_quants(plan.files)
@@ -165,10 +165,22 @@ def build_candidates(
 
 
 def available_memory() -> int | None:
+    from drove.hardware import detect_hardware
+
     try:
-        return max(0, int(psutil.virtual_memory().available))
+        avail = max(0, int(psutil.virtual_memory().available))
     except OSError, AttributeError, RuntimeError, NotImplementedError:
         return None
+    hw = detect_hardware()
+    if hw.is_apple_silicon and hw.effective_gpu_budget_bytes > 0:
+        # Respect macOS's Metal wired-memory ceiling so the picker never
+        # recommends a quantization that exceeds GPU-addressable unified RAM.
+        return (
+            min(avail, hw.effective_gpu_budget_bytes)
+            if avail > 0
+            else hw.effective_gpu_budget_bytes
+        )
+    return avail
 
 
 def recommended_tag(candidates: list[QuantCandidate], available: int | None) -> str:

@@ -16,8 +16,8 @@ from drove.model_config import load_download_info, resolve_model_alias
 # Suffixes that mark a directory as a model root rather than a namespace.  Raw
 # weights count so an unservable download is not mistaken for a namespace; only
 # _PRIMARY_EXTS can become a served primary.
-_MODEL_EXTS = frozenset({".gguf", ".onnx", ".safetensors", ".bin", ".pt", ".tts"})
-_PRIMARY_EXTS = (".tts", ".gguf", ".onnx")
+_MODEL_EXTS = frozenset({".gguf", ".onnx", ".safetensors", ".bin", ".pt", ".tts", ".mlx"})
+_PRIMARY_EXTS = (".tts", ".mlx", ".gguf", ".onnx")
 
 # Split GGUF shard name: <stem>-00001-of-00003.gguf
 _SPLIT_GGUF = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
@@ -234,21 +234,21 @@ class ModelStore:
     def _select_primary(self, directory: Path) -> Path | None:
         """Choose a model directory's primary: the first servable file by format priority.
 
-        Format priority is TTS, then GGUF, then ONNX.  Hidden paths (the Hub's
-        ``.cache`` and partial files) never count, only a top-level ``.tts``
-        marker registers a TTS model, and projector GGUFs (``mmproj``) are
-        never primary, whatever their name sorts like.  Among GGUFs, a download
-        sidecar whose first non-projector entry names the candidate wins;
-        otherwise the lexically first servable one (shard 1 of a sharded
-        model).  Returns None when nothing servable remains, which includes a
-        directory holding only projectors.
+        Format priority is TTS, then MLX, then GGUF, then ONNX.  Hidden paths
+        (the Hub's ``.cache`` and partial files) never count, only a top-level
+        ``.tts`` or ``.mlx`` marker registers a TTS/MLX model, and projector
+        GGUFs (``mmproj``) are never primary, whatever their name sorts like.
+        Among GGUFs, a download sidecar whose first non-projector entry names
+        the candidate wins; otherwise the lexically first servable one (shard 1
+        of a sharded model).  Returns None when nothing servable remains, which
+        includes a directory holding only projectors.
         """
         files = sorted(
             f
             for f in directory.rglob("*")
             if f.suffix.lower() in _PRIMARY_EXTS
             and not any(part.startswith(".") for part in f.relative_to(directory).parts)
-            and not (f.suffix.lower() == ".tts" and f.parent != directory)
+            and not (f.suffix.lower() in {".tts", ".mlx"} and f.parent != directory)
             and not (f.suffix.lower() == ".gguf" and MMPROJ_RE.search(f.name))
             and f.is_file()
         )
@@ -365,9 +365,9 @@ def _record_reason(root: Path, primary: Path) -> str | None:
             return f"{rel} is missing"
         if size and path.stat().st_size != size:
             return f"{rel} does not have its expected size"
-    # The record vouches only for files it downloaded; the TTS marker is
+    # The record vouches only for files it downloaded; the TTS/MLX marker is
     # generated after the weights, so it is the one entry never recorded.
-    is_marker = primary.suffix.lower() == ".tts" and primary.parent == root
+    is_marker = primary.suffix.lower() in {".tts", ".mlx"} and primary.parent == root
     if not is_marker and primary.relative_to(root).as_posix() not in state.files:
         return f"{primary.relative_to(root).as_posix()} is not part of its download record"
     return None

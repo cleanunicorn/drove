@@ -8,7 +8,7 @@
 ### Local models on demand.
 
 **drove wakes your models when a request comes in, and puts them back to sleep when they go idle.**
-One OpenAI-compatible endpoint in front of `llama.cpp` (text + vision), a built-in ONNX worker (speech-to-text), and local text-to-speech engines.
+One OpenAI-compatible endpoint in front of `llama.cpp` and Apple Silicon `MLX` (text + vision), a built-in ONNX worker (speech-to-text), and local text-to-speech engines.
 
 <br>
 
@@ -29,7 +29,7 @@ freeing resources.
 
 | Workload | Backend | Guide |
 | --- | --- | --- |
-| Text and vision | `llama-server` from llama.cpp | [Text and vision](./docs/text-and-vision.md) |
+| Text and vision | `llama-server` (GGUF) or `mlx-lm` on Apple Silicon | [Text and vision](./docs/text-and-vision.md) |
 | Speech-to-text | Built-in ONNX worker | [Transcribe audio](./docs/speech-to-text.md) |
 | Text-to-speech | Kokoro, Qwen3-TTS, Chatterbox, Fish, KittenTTS 2 | [Generate speech](./docs/text-to-speech.md) |
 

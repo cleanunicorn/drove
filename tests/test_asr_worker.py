@@ -8,12 +8,19 @@ import logging
 import subprocess
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from drove.workers.asr import TARGET_RATE, create_asr_app, normalize_audio
+from drove.workers.asr import (
+    TARGET_RATE,
+    OnnxAsrEngine,
+    create_asr_app,
+    normalize_audio,
+    select_onnx_providers,
+)
 
 
 class FakeEngine:
@@ -157,11 +164,13 @@ def test_main_wires_arguments_through(tmp_path: Path, monkeypatch: pytest.Monkey
 
     from drove.workers import asr as asr_module
 
-    engine_args: dict[str, tuple[str, Path, str | None]] = {}
+    engine_args: dict[str, tuple[str, Path, str | None, str]] = {}
 
     class FakeEngineCls:
-        def __init__(self, model_type: str, model_dir: Path, quantization: str | None) -> None:
-            engine_args["init"] = (model_type, model_dir, quantization)
+        def __init__(
+            self, model_type: str, model_dir: Path, quantization: str | None, *, device: str
+        ) -> None:
+            engine_args["init"] = (model_type, model_dir, quantization, device)
 
         def recognize(self, wav_path: str) -> str:
             return ""
@@ -183,7 +192,7 @@ def test_main_wires_arguments_through(tmp_path: Path, monkeypatch: pytest.Monkey
         ]
     )
 
-    assert engine_args["init"] == ("nemo-parakeet-tdt-0.6b-v3", tmp_path, "int8")
+    assert engine_args["init"] == ("nemo-parakeet-tdt-0.6b-v3", tmp_path, "int8", "auto")
     assert runs["port"] == 9123
     assert runs["host"] == "127.0.0.1"
     assert runs["access_log"] is False
@@ -292,3 +301,51 @@ def test_normalize_audio_ffmpeg_failure_raises_400(
     assert "Invalid data found" not in excinfo.value.detail
     assert "Failed to decode" in excinfo.value.detail
     assert "Invalid data found" in caplog.text
+
+
+# ── Execution providers (CoreML) ──────────────────────────────────────────────
+
+
+def test_select_onnx_providers_prefers_coreml_on_macos() -> None:
+    apple_avail = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    assert select_onnx_providers("auto", apple_avail) == [
+        "CoreMLExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert select_onnx_providers("coreml", apple_avail) == [
+        "CoreMLExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+    assert select_onnx_providers("cpu", apple_avail) == ["CPUExecutionProvider"]
+    assert select_onnx_providers("coreml", ["CPUExecutionProvider"]) == ["CPUExecutionProvider"]
+
+
+def test_onnx_asr_engine_falls_back_to_cpu_when_coreml_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_load_model(
+        model_type: str,
+        model_dir: str,
+        quantization: str | None = None,
+        providers: list[str] | None = None,
+    ) -> object:
+        calls.append(list(providers or []))
+        if providers and "CoreMLExecutionProvider" in providers:
+            raise RuntimeError("CoreML partition compile error")
+        return SimpleNamespace(recognize=lambda wav: "ok")
+
+    fake_onnx_asr = SimpleNamespace(load_model=fake_load_model)
+    monkeypatch.setitem(__import__("sys").modules, "onnx_asr", fake_onnx_asr)
+    monkeypatch.setattr(
+        "drove.workers.asr.select_onnx_providers",
+        lambda device: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    )
+
+    engine = OnnxAsrEngine("nemo-parakeet-tdt-0.6b-v3", tmp_path, "int8", device="coreml")
+    assert engine.recognize("x.wav") == "ok"
+    assert calls == [
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        ["CPUExecutionProvider"],
+    ]

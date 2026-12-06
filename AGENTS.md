@@ -317,11 +317,18 @@ src/drove/
   atomic_write.py      The one atomic file writer: exclusive temp file beside the
                        target, rename into place, cleanup on failure
   backend.py           Picks the backend per model: .gguf → llama-server,
-                       .onnx → built-in ASR worker, .tts → TTS worker
-                       (overridable via `backend`); known TTS repos → engine
+                       .mlx → MLX worker, .onnx → built-in ASR worker,
+                       .tts → TTS worker (overridable via `backend`);
+                       known TTS repos → engine
+  hardware.py          Host detection (RAM, CPU topology, Metal, CUDA/ROCm VRAM
+                       via nvidia-smi, sysfs, or llama-server --list-devices) and
+                       the opt-in auto-tuning heuristics and eviction budget
+  launchd.py           macOS launchd user-agent plist for `make service-install`
   server_manager.py    Subprocess lifecycle (asyncio.subprocess): lazy start,
                        /health wait, idle shutdown, LRU-first + memory-budget
                        eviction, prompt-cache save/restore across sleep-wake
+  workers/mlx_worker.py  Apple Silicon MLX text worker (mlx-lm): prefix KV reuse,
+                       disk prompt cache, draft-model speculative decoding
   workers/asr.py       Built-in ONNX speech-to-text worker (python -m
                        drove.workers.asr); onnx-asr comes with the optional
                        `drove[asr]` extra
@@ -334,8 +341,8 @@ src/drove/
                        multipart bodies, ensures the backend is running,
                        forwards via httpx, resets the idle timer, records
                        observe logs when enabled
-  downloader.py        HuggingFace downloads (GGUF + ONNX + TTS repos, quantization
-                       prompts)
+  downloader.py        HuggingFace downloads (GGUF + MLX + ONNX + TTS repos,
+                       quantization prompts)
   integrations.py      Registers models with pi, opencode, and Kilo Code; merges
                        a drove provider into each agent's JSON config, inferring
                        capabilities from model config and GGUF metadata
@@ -357,7 +364,8 @@ src/drove/
                        (logging rerouted while a Textual app runs), output.py
                        (shared CLI presentation), download_progress.py
                        (terminal and redirected progress), quant_picker.py
-                       (quantization previews and interactive picker)
+                       (quantization previews and interactive picker),
+                       doctor.py (doctor, tune)
 scripts/release.py      Handwritten release notes promotion and retryable publication
 scripts/check_release.py  Disposable two-release rehearsal (`make release-check`)
 tests/                 pytest module and feature suites — see tests/
@@ -454,7 +462,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_model_store.py`, `test_backend.py`, `test_asr_worker.py`,
   `test_downloader.py`, `test_gguf.py`, `test_prompt_cache.py`,
   `test_observe.py`, `test_observe_web.py`, `test_proxy_observe.py`,
-  `test_cli_models.py`, and the text-to-speech suites `test_tts_worker.py`,
+  `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
+  `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed
   notes promotion and retryable publication), plus `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).

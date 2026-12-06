@@ -2,13 +2,18 @@
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
+DROVE_TOOL_PYTHON := $(HOME)/.local/share/uv/tools/drove/bin/python
 SERVICE_DIR := $(HOME)/.config/systemd/user
 SERVICE_FILE := $(SERVICE_DIR)/drove.service
+LAUNCHD_LABEL := dev.drove.server
+LAUNCHD_PLIST := $(HOME)/Library/LaunchAgents/$(LAUNCHD_LABEL).plist
+LAUNCHD_LOG := $(HOME)/Library/Logs/drove/server.log
 
 DROVE_PYTHON ?= 3.14
-# Extras installed by default (speech-to-text). Set DROVE_EXTRAS= for a
-# minimal text-generation-only install.
-DROVE_EXTRAS ?= asr
+# Extras installed by default: speech-to-text + Apple Silicon MLX (the mlx
+# extra uses a darwin/arm64 environment marker, so Linux skips it automatically).
+# Set DROVE_EXTRAS= for a minimal text-generation-only install.
+DROVE_EXTRAS ?= asr,mlx
 
 # ── Install ────────────────────────────────────────────────────────────────────
 
@@ -80,41 +85,88 @@ fmt:
 typecheck:
 	uv run mypy src/
 
-# ── Systemd user service ───────────────────────────────────────────────────────
+# ── Background user service (systemd on Linux, launchd on macOS) ───────────────
 
+# On macOS, `launchctl bootout` can return before the job is unloaded, and an
+# immediate bootstrap then fails with error 5: wait up to 10 s for the unload,
+# then retry bootstrap a few times.
 service-install: install
-	mkdir -p $(SERVICE_DIR)
-	@printf '[Unit]\nDescription=drove llama.cpp server manager and proxy\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=%s server\nEnvironment=PATH=%s\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n' \
-		"$(DROVE_BIN)" "$(PATH)" > $(SERVICE_FILE)
-	systemctl --user daemon-reload
-	systemctl --user enable drove.service
-	# Match both aliases, including uv-run and server subcommands; avoid matching pkill itself.
-	-pkill -f "[d]rove server?( |$$)" 2>/dev/null || true
-	systemctl --user start drove.service
-	@echo "Service installed and started."
-	@echo "To start at boot without login: loginctl enable-linger $$USER"
+	@set -e; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
+		"$(DROVE_TOOL_PYTHON)" -m drove.launchd --bin "$(DROVE_BIN)" --path "$(PATH)" --output "$(LAUNCHD_PLIST)" --log "$(LAUNCHD_LOG)"; \
+		launchctl bootout "gui/$$(id -u)/$(LAUNCHD_LABEL)" 2>/dev/null || true; \
+		i=0; while [ $$i -lt 50 ] && launchctl print "gui/$$(id -u)/$(LAUNCHD_LABEL)" >/dev/null 2>&1; do \
+			sleep 0.2; i=$$((i + 1)); \
+		done; \
+		pkill -f "[d]rove server?( |$$)" 2>/dev/null || true; \
+		i=0; until launchctl bootstrap "gui/$$(id -u)" "$(LAUNCHD_PLIST)"; do \
+			i=$$((i + 1)); [ $$i -lt 5 ] || exit 1; sleep 1; \
+		done; \
+		launchctl kickstart -k "gui/$$(id -u)/$(LAUNCHD_LABEL)"; \
+		echo "launchd user agent installed and started ($(LAUNCHD_PLIST))."; \
+	else \
+		mkdir -p "$(SERVICE_DIR)"; \
+		printf '[Unit]\nDescription=drove llama.cpp server manager and proxy\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=%s server\nEnvironment=PATH=%s\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n' \
+			"$(DROVE_BIN)" "$(PATH)" > "$(SERVICE_FILE)"; \
+		systemctl --user daemon-reload; \
+		systemctl --user enable drove.service; \
+		pkill -f "[d]rove server?( |$$)" 2>/dev/null || true; \
+		systemctl --user start drove.service; \
+		echo "Service installed and started."; \
+		echo "To start at boot without login: loginctl enable-linger $$USER"; \
+	fi
 
 service-uninstall:
-	-systemctl --user stop drove.service
-	-systemctl --user disable drove.service
-	rm -f $(SERVICE_FILE)
-	systemctl --user daemon-reload
-	@echo "Service removed."
+	@set -e; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
+		launchctl bootout "gui/$$(id -u)/$(LAUNCHD_LABEL)" 2>/dev/null || true; \
+		rm -f "$(LAUNCHD_PLIST)"; \
+		echo "launchd user agent removed."; \
+	else \
+		systemctl --user stop drove.service 2>/dev/null || true; \
+		systemctl --user disable drove.service 2>/dev/null || true; \
+		rm -f "$(SERVICE_FILE)"; \
+		systemctl --user daemon-reload; \
+		echo "Service removed."; \
+	fi
 
 service-start:
-	systemctl --user start drove.service
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		launchctl bootstrap "gui/$$(id -u)" "$(LAUNCHD_PLIST)" 2>/dev/null || true; \
+		launchctl kickstart "gui/$$(id -u)/$(LAUNCHD_LABEL)"; \
+	else \
+		systemctl --user start drove.service; \
+	fi
 
 service-stop:
-	systemctl --user stop drove.service
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		launchctl bootout "gui/$$(id -u)/$(LAUNCHD_LABEL)"; \
+	else \
+		systemctl --user stop drove.service; \
+	fi
 
 service-restart:
-	systemctl --user restart drove.service
+	@set -e; \
+	if [ "$$(uname -s)" = "Darwin" ]; then \
+		launchctl bootstrap "gui/$$(id -u)" "$(LAUNCHD_PLIST)" 2>/dev/null || true; \
+		launchctl kickstart -k "gui/$$(id -u)/$(LAUNCHD_LABEL)"; \
+	else \
+		systemctl --user restart drove.service; \
+	fi
 
 service-status:
-	systemctl --user status drove.service
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		launchctl print "gui/$$(id -u)/$(LAUNCHD_LABEL)"; \
+	else \
+		systemctl --user status drove.service; \
+	fi
 
 service-logs:
-	journalctl --user -u drove.service -f
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		tail -n 100 -f "$(LAUNCHD_LOG)"; \
+	else \
+		journalctl --user -u drove.service -f; \
+	fi
 
 # Real-DOM observe browser checks; requires the betterwright CLI/browser.
 .PHONY: test-observe-web-states

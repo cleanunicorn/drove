@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from drove.atomic_write import stage_text
-from drove.backend import BACKEND_LLAMA, BACKEND_TTS, detect_backend
+from drove.backend import BACKEND_LLAMA, BACKEND_MLX, BACKEND_TTS, detect_backend
 from drove.config import Config
 from drove.gguf import read_model_metadata
 from drove.model_config import ModelConfig, load_global_model_config, load_model_config
@@ -195,11 +195,71 @@ def _chat_template(cfg: ModelConfig, gguf_template: str | None) -> str | None:
     return inline[1] if "{%" in inline[1] or "{{" in inline[1] else ""
 
 
+def _read_mlx_metadata(model_dir: Path) -> tuple[int | None, str | None]:
+    """Read context length and chat template from an MLX model directory."""
+    training_ctx: int | None = None
+    cfg_file = model_dir / "config.json"
+    if cfg_file.is_file():
+        try:
+            raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except OSError, UnicodeDecodeError, ValueError:
+            raw_cfg = None
+        if isinstance(raw_cfg, dict):
+            for candidate in (
+                raw_cfg.get("max_position_embeddings"),
+                (raw_cfg.get("text_config") or {}).get("max_position_embeddings")
+                if isinstance(raw_cfg.get("text_config"), dict)
+                else None,
+            ):
+                if type(candidate) is int and candidate > 0:
+                    training_ctx = candidate
+                    break
+
+    template: str | None = None
+    jinja_file = model_dir / "chat_template.jinja"
+    if jinja_file.is_file():
+        try:
+            template = jinja_file.read_text(encoding="utf-8")
+        except OSError, UnicodeDecodeError:
+            template = None
+    if template is None:
+        tok_cfg_file = model_dir / "tokenizer_config.json"
+        if tok_cfg_file.is_file():
+            try:
+                tok_cfg = json.loads(tok_cfg_file.read_text(encoding="utf-8"))
+            except OSError, UnicodeDecodeError, ValueError:
+                tok_cfg = None
+            if isinstance(tok_cfg, dict) and isinstance(tok_cfg.get("chat_template"), str):
+                template = tok_cfg["chat_template"]
+
+    return training_ctx, template
+
+
 def describe_model(config: Config, name: str, primary: Path) -> ModelSpec | None:
     """Build a ModelSpec, or None for models agents cannot chat with (speech models)."""
     cfg = _effective_model_config(config, primary)
-    if detect_backend(primary, cfg) != BACKEND_LLAMA:
+    backend = detect_backend(primary, cfg)
+    if backend not in {BACKEND_LLAMA, BACKEND_MLX}:
         return None
+
+    if backend == BACKEND_MLX:
+        training_ctx, mlx_template = _read_mlx_metadata(primary.parent)
+        total_ctx = cfg.ctx_size if cfg.ctx_size and cfg.ctx_size > 0 else training_ctx
+        ctx = total_ctx or FALLBACK_CONTEXT
+        known_ctx = total_ctx if total_ctx and total_ctx > 0 else None
+        reasoning = any(m in (mlx_template or "") for m in _REASONING_MARKERS)
+        # The MLX worker is text-only: it neither parses tool calls nor accepts
+        # image parts, whatever the template or processor files suggest.
+        return ModelSpec(
+            id=name,
+            name=f"{name} (drove)",
+            context_window=ctx,
+            max_output=_output_budget(ctx),
+            vision=False,
+            tool_call=False,
+            reasoning=reasoning,
+            known_context_window=known_ctx,
+        )
 
     meta = read_model_metadata(primary)
     training_ctx = meta.context_length if meta else None

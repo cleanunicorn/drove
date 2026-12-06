@@ -1,4 +1,4 @@
-"""Backend selection for models: llama-server, ASR, or TTS workers."""
+"""Backend selection for models: llama-server, MLX, ASR, or TTS workers."""
 
 from __future__ import annotations
 
@@ -9,18 +9,19 @@ if TYPE_CHECKING:
     from drove.model_config import ModelConfig
 
 BACKEND_LLAMA = "llama"
+BACKEND_MLX = "mlx"
 BACKEND_ASR = "asr"
 BACKEND_TTS = "tts"
 
-VALID_BACKENDS = frozenset({BACKEND_LLAMA, BACKEND_ASR, BACKEND_TTS})
+VALID_BACKENDS = frozenset({BACKEND_LLAMA, BACKEND_MLX, BACKEND_ASR, BACKEND_TTS})
 
 
 def detect_backend(model_path: Path, model_cfg: ModelConfig) -> str:
     """Return the backend for a model.
 
     An explicit ``backend`` key in the model config wins; otherwise the
-    primary file extension decides (``.tts`` → TTS worker, ``.onnx`` → ASR
-    worker, anything else → llama-server).
+    primary file extension decides (``.tts`` → TTS worker, ``.mlx`` → MLX
+    worker, ``.onnx`` → ASR worker, anything else → llama-server).
     """
     if model_cfg.backend:
         backend = model_cfg.backend.strip().lower()
@@ -28,9 +29,12 @@ def detect_backend(model_path: Path, model_cfg: ModelConfig) -> str:
             valid = ", ".join(sorted(VALID_BACKENDS))
             raise ValueError(f"Unknown backend '{model_cfg.backend}'. Valid backends: {valid}")
         return backend
-    if model_path.suffix.lower() == ".tts":
+    suffix = model_path.suffix.lower()
+    if suffix == ".tts":
         return BACKEND_TTS
-    if model_path.suffix.lower() == ".onnx":
+    if suffix == ".mlx":
+        return BACKEND_MLX
+    if suffix == ".onnx":
         return BACKEND_ASR
     return BACKEND_LLAMA
 

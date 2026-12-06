@@ -6,6 +6,56 @@
 
 - Added an option in chat tool confirmations to allow all tools for the current
   conversation, so different commands could run without repeated approvals.
+- Added opt-in Apple Silicon and Linux hardware auto-tuning (`drove init --auto-tune`,
+  `drove tune --apply`, or `auto_tune = true`): detects Metal unified memory, NVIDIA CUDA (`nvidia-smi`), and AMD
+  ROCm sysfs VRAM budgets (falling back to `llama-server --list-devices` when
+  `nvidia-smi` fails, so a working CUDA card is never mistaken for a CPU-only host),
+  lifts the single-model eviction cap when sufficient GPU/host
+  memory is available (never after a failed GPU probe that found no GPU), sizes the CPU thread pool using physical or performance cores
+  (counting each core once, including on ARM chips whose CPU clusters reuse core IDs),
+  binds llama-server threads to the selected physical CPUs on Linux where topology and
+  affinity are available, and enables Flash Attention, KV block shifting
+  (`cache_reuse`), and host-RAM prompt caching (`cache_ram`).
+- Added a native Apple Silicon MLX backend (`backend = "mlx"` and `.mlx` model markers)
+  with `mlx-community/*` Hugging Face downloads (`drove models download --backend` picks
+  the format explicitly; repos that are not mlx-lm text models, such as Whisper or
+  vision-language conversions, are refused), OpenAI streaming chat and completions,
+  in-memory prefix KV-cache reuse across turns, disk prompt-cache persistence across idle
+  shutdowns (tied to the exact local checkpoints and cache settings, with up to two
+  minutes to finish writing on shutdown and abandoned partial writes cleaned up),
+  speculative decoding, and agent catalog integration. MLX models are
+  text-only (registered without tool calling or vision; request `tools` are ignored so
+  replies stay plain text, and image and audio content returns
+  400), `ctx_size` caps each request's prompt plus `max_tokens`, and `mlx_kv_bits` is
+  ignored when a draft model is configured.
+- Added speculative decoding settings to per-model configuration: local draft models
+  resolved from the model store (`model_draft`, `n_gpu_layers_draft`,
+  `draft_max`, `draft_min`, `draft_p_min`) and model-free n-gram lookup decoding
+  (`spec_type`, `spec_ngram_size_n`, `spec_ngram_size_m`; llama-server only), counting
+  draft weights (including directory-based MLX drafts) against `max_memory`. Draft
+  context, n-gram settings, `spec_type = "draft-simple"` without a `model_draft`, and a
+  draft whose format does not match its model (GGUF for llama-server, MLX for the MLX
+  backend) are rejected before any model is evicted; n-gram settings cannot be set on
+  an MLX model and are ignored with a warning when it inherits them.
+- Added `drove doctor` and `drove tune` (`--memory`, `--vram`, `--platform`,
+  `--wired-limit-mb`, `--perf-cores`, `--keep-loaded`, `--kv-quant`, `--apply`) to inspect
+  hardware acceleration (including Linux NVML driver mismatch warnings and macOS
+  `iogpu.wired_limit_mb` guidance) and write tuned `config.toml` profiles; on hardware
+  with no multi-model budget, `--apply` restores the single-model limits.
+- Added macOS `launchd` user-agent support (`~/Library/LaunchAgents/dev.drove.server.plist`)
+  to `make service-install` (safe to re-run over an installed agent) and its companion
+  `service-*` targets.
+
+### Changed
+
+- Selected Apple Silicon Metal (`mps`) automatically when `tts_device` is `auto` (with
+  MPS out-of-memory chunk recovery and CPU op fallback), and preferred ONNX Runtime's
+  `CoreMLExecutionProvider` for speech-to-text on macOS arm64 (`asr_device`).
+- Treated `idle_timeout_seconds = 0` as keeping loaded models warm indefinitely until
+  evicted by count or memory limits, and rejected negative `idle_timeout_seconds` values,
+  which previously unloaded models at the first idle check.
+- Capped quantization picker RAM guidance on Apple Silicon at the active Metal
+  wired-memory budget so oversized variants are flagged accurately.
 
 ## v0.16.1 (2026-11-27)
 

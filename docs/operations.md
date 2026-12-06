@@ -37,15 +37,51 @@ drove config max_memory 24GB
 ```
 
 By default, one model stays loaded at a time, the idle timeout is 1,800 seconds,
-and the memory budget is unlimited. Both count and memory limits can evict
-models; `0` disables the corresponding limit. The memory budget is an estimate
-based on weights (or a per-engine TTS reservation), so allow for KV cache and
-runtime overhead. A single oversized model can still start. See
+and the memory budget is unlimited (`idle_timeout_seconds = 0` keeps loaded
+models warm indefinitely until evicted). Hardware auto-tuning is opt-in: run
+`drove init --auto-tune` on a new install, or `drove tune --apply` on an existing
+one, to write a tuned profile and set `auto_tune = true`. With it enabled, drove
+tunes Apple Silicon and Linux hosts:
+
+- **Apple Silicon:** lifts `max_loaded_models` to `0`, sizes `max_memory` within
+  the Metal wired-memory ceiling, enables Metal Flash Attention, KV shifting
+  (`cache_reuse = 256`), RAM prompt caching (`cache_ram`), and P-core `--threads`.
+- **Linux (NVIDIA CUDA, AMD ROCm, or high-RAM CPU):** sizes `max_memory` to ~90%
+  of discrete GPU VRAM (`>=16 GiB`) or ~80% of host RAM (`>=32 GiB` CPU-only),
+  scales `cache_ram` to host CPU RAM, enables Flash Attention and `cache_reuse`,
+  and sizes the CPU thread pool to physical cores. When Linux exposes CPU
+  topology, drove also sets a llama-server affinity mask using one available
+  logical CPU per physical core, preferring P-cores on Intel hybrid systems.
+  GPUs are found with `nvidia-smi`, then AMD sysfs, then
+  `llama-server --list-devices`, so a CUDA card is still sized correctly when
+  `nvidia-smi` fails (for example after a driver update, until a reboot). If
+  `nvidia-smi` fails and no GPU is found at all, auto-tuning keeps one model
+  loaded at a time instead of sizing the budget to host RAM.
+
+Inspect hardware capabilities, GPU/Metal memory limits, driver health, and
+recommended settings at any time:
+
+```bash
+drove doctor
+drove tune                    # preview recommended config for this Mac or Linux host
+drove tune --vram 24GiB       # plan for a Linux GPU workstation
+drove tune --platform macos --memory 128GiB  # plan for a 128 GB Mac Studio
+drove tune --keep-loaded --kv-quant --apply
+```
+
+On a 128 GB Mac Studio, macOS caps Metal wired memory at ~75% (96 GiB) by
+default; `drove doctor` prints the `sudo sysctl iogpu.wired_limit_mb=...`
+command to unlock ~90% (~115 GiB) when serving massive models or 256k contexts.
+Both count and memory limits can evict models; `0` disables the corresponding
+limit. The memory budget is an estimate based on weights (plus any speculative
+draft model, or a per-engine TTS reservation), so allow for KV cache and runtime
+overhead. A single oversized model can still start. See
 [Model eviction](./configuration.md#model-eviction) for the exact behavior.
 
-## Install a systemd user service
+## Install a background user service
 
-On Linux with systemd, run these targets from a repository checkout:
+On Linux (`systemd`) and macOS (`launchd`), run these targets from a repository
+checkout:
 
 ```bash
 make service-install
@@ -53,10 +89,10 @@ make service-status
 make service-logs
 ```
 
-`service-install` runs `make install`, writes
-`~/.config/systemd/user/drove.service`, and enables and starts it. Set your
-persistent config before installing the service. The generated service uses
-the standard config path unless you configure its environment separately.
+`service-install` runs `make install`, then writes and starts
+`~/.config/systemd/user/drove.service` on Linux or
+`~/Library/LaunchAgents/dev.drove.server.plist` on macOS. Set your persistent
+config before installing the service.
 
 | Task | Target |
 | --- | --- |
@@ -65,9 +101,9 @@ the standard config path unless you configure its environment separately.
 | Follow logs | `make service-logs` |
 | Stop, disable, and remove the unit | `make service-uninstall` |
 
-To run at boot without an active login, enable lingering with
-`loginctl enable-linger "$USER"`. These service targets are Linux-specific;
-on macOS, run the foreground command or use your own service manager.
+On Linux, enable boot-without-login lingering with
+`loginctl enable-linger "$USER"`. On macOS, the `launchd` user agent starts at
+login and logs to `~/Library/Logs/drove/server.log`.
 
 ## Watch server status
 

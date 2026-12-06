@@ -6,10 +6,12 @@ import re
 import shlex
 import tomllib
 from pathlib import Path
-from typing import Any, Literal, get_origin
+from typing import Any, Literal, get_args, get_origin
 
 import tomli_w
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from drove.backend import BACKEND_MLX, detect_backend
 
 
 class DownloadInfo(BaseModel):
@@ -26,6 +28,8 @@ _DROVE_ONLY_FIELDS = frozenset(
         "backend",
         "asr_model",
         "asr_quantization",
+        "asr_device",
+        "mlx_kv_bits",
         "tts_engine",
         "tts_voice",
         "tts_device",
@@ -43,7 +47,32 @@ _DROVE_ONLY_FIELDS = frozenset(
 _NEGATABLE_FIELDS = frozenset({"cache_prompt", "context_shift"})
 
 #: Keys whose llama-server flag is not the snake_case → --kebab-case default.
-_FLAG_OVERRIDES = {"n_parallel": "--parallel"}
+_FLAG_OVERRIDES = {
+    "n_parallel": "--parallel",
+    "n_gpu_layers_draft": "--gpu-layers-draft",
+    "draft_p_min": "--spec-draft-p-min",
+}
+
+_NGRAM_FLAGS = {
+    algo: {
+        "spec_ngram_size_n": f"--spec-{algo}-size-n",
+        "spec_ngram_size_m": f"--spec-{algo}-size-m",
+    }
+    for algo in ("ngram-simple", "ngram-map-k", "ngram-map-k4v")
+}
+_NGRAM_FLAGS["ngram-mod"] = {"spec_ngram_size_n": "--spec-ngram-mod-n-match"}
+_NGRAM_KEYS = ("spec_ngram_size_n", "spec_ngram_size_m")
+
+SpecType = Literal[
+    "none",
+    "draft-simple",
+    "ngram-simple",
+    "ngram-map-k",
+    "ngram-map-k4v",
+    "ngram-mod",
+    "ngram-cache",
+]
+_NGRAM_SPEC_TYPES = frozenset(t for t in get_args(SpecType) if t.startswith("ngram"))
 
 
 class ModelConfig(BaseModel):
@@ -108,6 +137,19 @@ class ModelConfig(BaseModel):
 
     # Model loading (auto, none, mmap, mlock, mmap+mlock, dio)
     load_mode: str | None = None
+    mlock: bool | None = None
+    no_warmup: bool | None = None
+
+    # Speculative decoding (draft model or model-free n-gram / prompt lookup)
+    model_draft: str | None = None
+    n_gpu_layers_draft: int | None = None  # → --gpu-layers-draft
+    ctx_size_draft: int | None = Field(default=None, ge=0)
+    draft_max: int | None = Field(default=None, ge=1)
+    draft_min: int | None = Field(default=None, ge=0)
+    draft_p_min: float | None = Field(default=None, ge=0.0, le=1.0)
+    spec_type: SpecType | None = None
+    spec_ngram_size_n: int | None = Field(default=None, ge=1)
+    spec_ngram_size_m: int | None = Field(default=None, ge=1)
 
     # Multimodal
     mmproj: str | None = None
@@ -117,9 +159,11 @@ class ModelConfig(BaseModel):
     extra_args: list[str] | None = None
 
     # Drove-specific settings (never passed to llama-server)
-    backend: str | None = None  # "llama" (default), "asr", or "tts"
+    backend: str | None = None  # "llama" (default), "mlx", "asr", or "tts"
     asr_model: str | None = None  # onnx-asr model type, e.g. "nemo-parakeet-tdt-0.6b-v3"
     asr_quantization: str | None = None  # e.g. "int8"
+    asr_device: Literal["auto", "cpu", "coreml", "cuda"] | None = None
+    mlx_kv_bits: int | None = Field(default=None, ge=2, le=8)
 
     tts_engine: Literal["kokoro", "qwen", "chatterbox", "fish", "kitten"] | None = None
     tts_voice: str | None = None
@@ -131,17 +175,59 @@ class ModelConfig(BaseModel):
     tts_preset: Literal["stable", "expressive"] | None = None
     tts_memory_mb: int | None = Field(default=None, gt=0)
 
+    def validate_speculative(self, backend: str) -> list[str]:
+        """Raise for speculative settings no backend can use; return keys *backend* ignores.
+
+        ``draft-simple`` drafts with ``model_draft``, so without one llama-server
+        would start with no speculative decoding at all. The MLX worker supports
+        draft-model decoding only, so it ignores ``spec_type`` and the n-gram sizes.
+        """
+        if self.spec_type == "draft-simple" and not self.model_draft:
+            raise ValueError(
+                "spec_type draft-simple needs a draft model: set model_draft, "
+                "or choose an n-gram spec_type."
+            )
+        return self.mlx_ignored_keys() if backend == BACKEND_MLX else []
+
+    def mlx_ignored_keys(self) -> list[str]:
+        """Speculative keys the MLX worker ignores (it drafts with model_draft only)."""
+        ignored = [key for key in _NGRAM_KEYS if getattr(self, key) is not None]
+        if self.spec_type in _NGRAM_SPEC_TYPES:
+            ignored.insert(0, "spec_type")
+        return ignored
+
     def to_llama_args(self) -> list[str]:
         """Convert config to llama-server CLI arguments."""
+        if self.ctx_size_draft:
+            raise ValueError("llama-server no longer supports ctx_size_draft; use ctx_size.")
+        spec_flags = _NGRAM_FLAGS.get(self.spec_type or "", {})
+        if self.spec_ngram_size_n is not None and "spec_ngram_size_n" not in spec_flags:
+            raise ValueError("spec_ngram_size_n requires a supported n-gram spec_type.")
+        if self.spec_ngram_size_m is not None and "spec_ngram_size_m" not in spec_flags:
+            raise ValueError(
+                "spec_ngram_size_m requires ngram-simple, ngram-map-k or ngram-map-k4v."
+            )
+
+        draft_limit_prefix = (
+            "--spec-ngram-mod-n"
+            if self.spec_type == "ngram-mod" and not self.model_draft
+            else "--spec-draft-n"
+        )
+        flags = {
+            **_FLAG_OVERRIDES,
+            **spec_flags,
+            "draft_min": f"{draft_limit_prefix}-min",
+            "draft_max": f"{draft_limit_prefix}-max",
+        }
         args: list[str] = []
         extra: list[str] = []
         for field, value in self.model_dump(exclude_none=True).items():
-            if field in _DROVE_ONLY_FIELDS:
+            if field in _DROVE_ONLY_FIELDS or field == "ctx_size_draft":
                 continue
             if field == "extra_args":
                 extra = [str(v) for v in value]
                 continue
-            flag = _FLAG_OVERRIDES.get(field, "--" + field.replace("_", "-"))
+            flag = flags.get(field, "--" + field.replace("_", "-"))
             if isinstance(value, bool):
                 if field in _NEGATABLE_FIELDS:
                     args.append(flag if value else "--no-" + flag.removeprefix("--"))
@@ -195,7 +281,14 @@ def _coerce_config_value(key: str, value: str) -> Any:
         raise ValueError(f"Unknown config key '{key}'. Valid keys: {valid}")
 
     _validate_drove_key(key, value)
-    if key.startswith("tts_"):
+    if key.startswith(("tts_", "spec_")) or key in {
+        "asr_device",
+        "mlx_kv_bits",
+        "ctx_size_draft",
+        "draft_max",
+        "draft_min",
+        "draft_p_min",
+    }:
         validated = ModelConfig.model_validate({key: value})
         return getattr(validated, key)
 
@@ -292,6 +385,12 @@ def set_model_config_key(model_path: Path, key: str, value: str) -> ModelConfig:
     config = load_model_config(model_path)
     coerced = _coerce_config_value(key, value)
     updated = config.model_copy(update={key: coerced})
+    if key == "spec_type" or key in _NGRAM_KEYS:
+        if detect_backend(model_path, updated) == BACKEND_MLX and key in updated.mlx_ignored_keys():
+            raise ValueError(
+                f"MLX models support draft-model speculative decoding only (model_draft); "
+                f"'{key}' applies to llama-server models."
+            )
     save_model_config(model_path, updated)
     return updated
 

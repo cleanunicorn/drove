@@ -189,10 +189,11 @@ def _synthesize(engine: Any, text: str, synth: Any) -> Any:
 
     A character cap can't guarantee the GPU fits a chunk — that depends on the
     card, on what else is using it, and on how much audio the text turns into.
-    So on CUDA OOM, halve this engine's chunk limit and re-split everything
-    still unsynthesized — not just the chunk that failed, which would leave
-    the rest of the paragraph queued at the size that just OOMed and fail
-    again a chunk later. `synth` must finish before anything is yielded, or a
+    So on a CUDA or Apple MPS out-of-memory error, halve this engine's chunk
+    limit and re-split everything still unsynthesized — not just the chunk
+    that failed, which would leave the rest of the paragraph queued at the
+    size that just OOMed and fail again a chunk later. `synth` must finish
+    before anything is yielded, or a
     retry would duplicate audio that the caller already wrote. Recovery is
     best-effort: an OOM can leave the allocator fragmented, and past
     CHUNK_FLOOR the error propagates."""
@@ -203,11 +204,16 @@ def _synthesize(engine: Any, text: str, synth: Any) -> Any:
         group = pending.pop(0)
         try:
             yield from synth(group)
-        except torch.cuda.OutOfMemoryError:
-            if engine.chunk_limit <= CHUNK_FLOOR:
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            is_cuda_oom = isinstance(exc, torch.cuda.OutOfMemoryError)
+            is_mps_oom = "MPS backend out of memory" in str(exc)
+            if not (is_cuda_oom or is_mps_oom) or engine.chunk_limit <= CHUNK_FLOOR:
                 raise
             engine.chunk_limit = max(CHUNK_FLOOR, engine.chunk_limit // 2)
-            torch.cuda.empty_cache()
+            if is_cuda_oom:
+                torch.cuda.empty_cache()
+            elif hasattr(torch, "mps"):
+                torch.mps.empty_cache()
             print(
                 f"\nnote: GPU out of memory; continuing with smaller chunks "
                 f"(--max-chunk-chars {engine.chunk_limit})",
@@ -340,7 +346,7 @@ class KokoroEngine:
 
     def paragraph(self, text: str) -> Any:
         for _, _, audio in self.pipeline(text, voice=self.voice, speed=self.speed):
-            yield audio.numpy()
+            yield audio.detach().cpu().numpy() if hasattr(audio, "cpu") else audio.numpy()
 
 
 class QwenEngine:

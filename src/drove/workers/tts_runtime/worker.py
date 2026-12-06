@@ -9,6 +9,7 @@ import argparse
 import io
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -55,6 +56,18 @@ class SpeechEngine(Protocol):
         ...
 
 
+def resolve_tts_device(device: str, torch: Any) -> str:
+    """Resolve ``auto`` to ``cuda``, Apple Silicon ``mps``, or ``cpu``."""
+    if device != "auto":
+        return device
+    if torch.cuda.is_available():
+        return "cuda"
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    if mps is not None and mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 class CathyEngine:
     """Keep one loaded engine; serialize requests so voice changes cannot race."""
 
@@ -69,10 +82,12 @@ class CathyEngine:
         normalize: bool = False,
         preset: str = "stable",
     ) -> None:
+        # Allow unsupported individual PyTorch ops to fall back to CPU cleanly
+        # while running synthesis networks on Apple Silicon Metal (MPS).
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         self.engines = import_module(f"{__package__}.engines" if __package__ else "engines")
         torch = import_module("torch")
-        if device == "auto":
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = resolve_tts_device(device, torch)
         self.name = name
         self.default_voice = voice
         self.native_speed = name == "kokoro"

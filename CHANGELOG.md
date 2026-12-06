@@ -7,8 +7,8 @@
 - Added opt-in Apple Silicon and Linux hardware auto-tuning (`drove init --auto-tune`,
   `drove tune --apply`, or `auto_tune = true`): detects Metal unified memory, NVIDIA CUDA (`nvidia-smi`), and AMD
   ROCm sysfs VRAM budgets, lifts the single-model eviction cap when sufficient GPU/host
-  memory is available, pins CPU threads to physical / hybrid performance cores (skipping
-  SMT hyperthreads and E-cores), and enables Flash Attention, KV block shifting
+  memory is available, sizes the CPU thread pool using physical or performance cores,
+  sets CPU affinity on Linux where topology is available, and enables Flash Attention, KV block shifting
   (`cache_reuse`), and host-RAM prompt caching (`cache_ram`).
 - Added a native Apple Silicon MLX backend (`backend = "mlx"` and `.mlx` model markers)
   with `mlx-community/*` Hugging Face downloads, OpenAI streaming chat and completions,
@@ -18,7 +18,7 @@
   400), `ctx_size` caps each request's prompt plus `max_tokens`, and `mlx_kv_bits` is
   ignored when a draft model is configured.
 - Added speculative decoding settings to per-model configuration: local draft models
-  resolved from the model store (`model_draft`, `n_gpu_layers_draft`, `ctx_size_draft`,
+  resolved from the model store (`model_draft`, `n_gpu_layers_draft`,
   `draft_max`, `draft_min`, `draft_p_min`) and model-free n-gram lookup decoding
   (`spec_type`, `spec_ngram_size_n`, `spec_ngram_size_m`), counting draft weights against
   `max_memory`.
@@ -39,6 +39,16 @@
   which previously unloaded models at the first idle check.
 - Capped quantization picker RAM guidance on Apple Silicon at the active Metal
   wired-memory budget so oversized variants are flagged accurately.
+
+### Fixed
+
+- Started llama-server with supported speculative decoding flags and validated draft
+  context and n-gram settings before evicting models.
+- Kept MLX disk prompt caches tied to the exact local checkpoints and cache settings.
+- Honored explicit backend choices when resolving model downloads.
+- Bound Linux auto-tuned llama-server threads to the selected physical CPUs when
+  CPU topology and affinity were available.
+- Counted safetensors weights for directory-based MLX drafts against the eviction budget.
 
 ## v0.16.1 (2026-11-27)
 

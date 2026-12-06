@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import re
 import shutil
@@ -70,26 +71,31 @@ def parse_cpulist(spec: str) -> list[int]:
     return sorted(cpus)
 
 
-def _count_physical_cores_for_cpus(cpus: list[int], sysfs_root: Path) -> int:
-    """Count distinct (package_id, core_id) pairs for *cpus*, falling back to len(cpus)."""
-    pairs: set[tuple[int, int]] = set()
+def _physical_core_cpus(cpus: list[int], sysfs_root: Path) -> tuple[int, ...]:
+    """Select one logical CPU per physical core when topology is available."""
+    cores: dict[tuple[int, int], int] = {}
     for cpu in cpus:
         topo = sysfs_root / "devices" / "system" / "cpu" / f"cpu{cpu}" / "topology"
         try:
-            core_id = int((topo / "core_id").read_text().strip())
-            pkg_file = topo / "physical_package_id"
-            pkg_id = int(pkg_file.read_text().strip()) if pkg_file.is_file() else 0
-            pairs.add((pkg_id, core_id))
+            core = int((topo / "core_id").read_text())
+            package = int((topo / "physical_package_id").read_text())
         except OSError, ValueError:
-            continue
-    return len(pairs) if pairs else len(cpus)
+            return ()
+        if min(core, package) < 0:
+            return ()
+        cores.setdefault((package, core), cpu)
+    return tuple(cores.values())
 
 
 def _detect_linux_cpu(
     sysfs_root: Path = Path("/sys"),
     proc_cpuinfo: Path = Path("/proc/cpuinfo"),
-) -> tuple[str | None, int | None, int | None, int | None]:
-    """Return (chip_brand, perf_cores, eff_cores, logical_cpus) on Linux."""
+) -> tuple[str | None, int | None, int | None, int | None, tuple[int, ...]]:
+    """Return CPU counts and the logical CPU IDs selected for inference."""
+    try:
+        allowed = set(os.sched_getaffinity(0))
+    except AttributeError, OSError:
+        allowed = set()
     brand: str | None = None
     try:
         if proc_cpuinfo.is_file():
@@ -108,29 +114,36 @@ def _detect_linux_cpu(
     except Exception:
         logical = None
 
-    # Hybrid x86 topology (Intel Alder/Raptor/Arrow Lake): pin to physical P-cores
-    # so llama-server never schedules compute barriers onto E-cores or SMT siblings.
+    # Intel hybrid topology exposes separate CPU lists for P-cores and E-cores.
     p_list_file = sysfs_root / "devices" / "cpu_core" / "cpus"
     e_list_file = sysfs_root / "devices" / "cpu_atom" / "cpus"
+    perf_cpus: list[int] = []
+    eff: int | None = None
     try:
         if p_list_file.is_file():
-            p_cpus = parse_cpulist(p_list_file.read_text())
-            if p_cpus:
-                perf = _count_physical_cores_for_cpus(p_cpus, sysfs_root)
-                eff: int | None = None
-                if e_list_file.is_file():
-                    e_cpus = parse_cpulist(e_list_file.read_text())
-                    if e_cpus:
-                        eff = _count_physical_cores_for_cpus(e_cpus, sysfs_root)
-                return brand, perf, eff, logical
+            perf_cpus = parse_cpulist(p_list_file.read_text())
+        if e_list_file.is_file():
+            e_cpus = parse_cpulist(e_list_file.read_text())
+            if e_cpus:
+                eff = len(_physical_core_cpus(e_cpus, sysfs_root) or e_cpus)
     except OSError, ValueError:
         pass
+
+    if allowed:
+        perf_cpus = [cpu for cpu in perf_cpus if cpu in allowed]
+    if perf_cpus:
+        preferred = _physical_core_cpus(perf_cpus, sysfs_root)
+        return brand, len(preferred or perf_cpus), eff, logical, preferred if allowed else ()
+
+    preferred = _physical_core_cpus(sorted(allowed), sysfs_root)
+    if preferred:
+        return brand, len(preferred), eff, logical, preferred
 
     try:
         physical = psutil.cpu_count(logical=False)
     except Exception:
         physical = None
-    return brand, physical, None, logical
+    return brand, physical, eff, logical, ()
 
 
 def _detect_nvidia_gpus() -> tuple[str | None, int, int, str | None]:
@@ -251,6 +264,7 @@ class HardwareProfile:
     gpu_vram_bytes: int = 0
     gpu_count: int = 0
     gpu_warning: str | None = None
+    preferred_cpus: tuple[int, ...] = ()
 
     @property
     def is_macos(self) -> bool:
@@ -356,8 +370,6 @@ class HardwareProfile:
             defaults["batch_size"] = 2048
             defaults["ubatch_size"] = 512
         if self.perf_cores is not None and self.perf_cores > 0:
-            # Pin CPU worker threads to physical P-cores so neither macOS E-cores
-            # nor Linux SMT hyperthreads / hybrid E-cores stall compute barriers.
             defaults["threads"] = self.perf_cores
         cache_ram = self.recommended_cache_ram_mb
         if cache_ram is not None:
@@ -423,7 +435,7 @@ def detect_hardware() -> HardwareProfile:
         )
 
     if os_name == "Linux":
-        brand, perf, eff, logical = _detect_linux_cpu()
+        brand, perf, eff, logical, preferred = _detect_linux_cpu()
         nv_name, nv_vram, nv_count, nv_warn = _detect_nvidia_gpus()
         if nv_count > 0:
             return HardwareProfile(
@@ -434,6 +446,7 @@ def detect_hardware() -> HardwareProfile:
                 perf_cores=perf,
                 eff_cores=eff,
                 logical_cpus=logical,
+                preferred_cpus=preferred,
                 gpu_backend="cuda",
                 gpu_name=nv_name,
                 gpu_vram_bytes=nv_vram,
@@ -449,6 +462,7 @@ def detect_hardware() -> HardwareProfile:
                 perf_cores=perf,
                 eff_cores=eff,
                 logical_cpus=logical,
+                preferred_cpus=preferred,
                 gpu_backend="rocm",
                 gpu_name=amd_name,
                 gpu_vram_bytes=amd_vram,
@@ -463,6 +477,7 @@ def detect_hardware() -> HardwareProfile:
             perf_cores=perf,
             eff_cores=eff,
             logical_cpus=logical,
+            preferred_cpus=preferred,
             gpu_warning=nv_warn,
         )
 

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -54,6 +55,8 @@ DEFAULT_CHAT_MAX_TOKENS = 4096
 DEFAULT_COMPLETION_MAX_TOKENS = 512
 # Safetensors metadata key holding the token ids the saved prompt cache covers.
 CACHE_TOKENS_KEY = "drove_cached_tokens"
+CACHE_MODEL_KEY = "drove_model_fingerprint"
+_CHECKPOINT_SUFFIXES = {".safetensors", ".json", ".model", ".tiktoken", ".txt", ".jinja", ".py"}
 
 Choice = dict[str, Any]
 
@@ -153,6 +156,21 @@ def _decode_cached_tokens(raw: object) -> list[int] | None:
     return tokens
 
 
+def _checkpoint_files(model_dir: Path, cache_path: Path) -> list[tuple[object, ...]]:
+    """Identify local weights and tokenizer/config files without reading the full weights."""
+    files: list[tuple[object, ...]] = []
+    for path in sorted(model_dir.iterdir()):
+        if path.name.startswith(".") or path.suffix not in _CHECKPOINT_SUFFIXES:
+            continue
+        if not path.is_file() or path.resolve() == cache_path:
+            continue
+        stat = path.stat()
+        files.append(
+            (path.name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        )
+    return files
+
+
 def _is_template_error(exc: BaseException) -> bool:
     # jinja2 ships with mlx-lm's transformers dependency, not with drove, so
     # match by module rather than importing it.
@@ -188,6 +206,28 @@ class MlxLmRuntime:
                 "The 'mlx-lm' package is required for MLX models on Apple Silicon."
             ) from exc
 
+        if kv_bits is not None and draft_model_dir is not None:
+            # mlx-lm quantizes a sliced copy of the speculative prompt cache.
+            logger.warning(
+                "Ignoring kv_bits=%d: KV-cache quantization is disabled with a draft model",
+                kv_bits,
+            )
+            kv_bits = None
+        self._kv_bits = kv_bits
+        self._cache_fingerprint: str | None = None
+        if prompt_cache_file is not None:
+            try:
+                cache_path = prompt_cache_file.resolve()
+                checkpoints = [
+                    (str(path.resolve()), _checkpoint_files(path, cache_path))
+                    for path in (model_dir, draft_model_dir)
+                    if path is not None
+                ]
+                manifest = [checkpoints, kv_bits, getattr(self._mlx_lm, "__version__", None)]
+                self._cache_fingerprint = hashlib.sha256(json.dumps(manifest).encode()).hexdigest()
+            except OSError as exc:
+                logger.warning("Could not identify model files for disk prompt caching: %s", exc)
+
         logger.info("Loading MLX model from %s", model_dir)
         self._model, self._tokenizer = self._mlx_lm.load(str(model_dir))
         self._draft_model: Any = None
@@ -198,15 +238,6 @@ class MlxLmRuntime:
         self.default_temp = default_temp
         self.default_top_p = default_top_p
         self.default_top_k = default_top_k
-        if kv_bits is not None and self._draft_model is not None:
-            # mlx-lm's speculative decoder quantizes a sliced copy of the combined
-            # prompt cache, so the cache drove keeps across turns would go stale.
-            logger.warning(
-                "Ignoring kv_bits=%d: KV-cache quantization is disabled with a draft model",
-                kv_bits,
-            )
-            kv_bits = None
-        self._kv_bits = kv_bits
         self._num_draft_tokens = max(1, num_draft_tokens)
         self._prompt_cache_file = prompt_cache_file
 
@@ -277,13 +308,22 @@ class MlxLmRuntime:
     def _restore_disk_cache(self) -> None:
         path = self._prompt_cache_file
         load_cache = getattr(self._cache_mod, "load_prompt_cache", None)
-        if path is None or load_cache is None or self._cache is None or not path.is_file():
+        if (
+            path is None
+            or self._cache_fingerprint is None
+            or load_cache is None
+            or self._cache is None
+            or not path.is_file()
+        ):
             return
         try:
             cache, metadata = load_cache(str(path), return_metadata=True)
-            tokens = _decode_cached_tokens(
-                metadata.get(CACHE_TOKENS_KEY) if isinstance(metadata, dict) else None
-            )
+            if (
+                not isinstance(metadata, dict)
+                or metadata.get(CACHE_MODEL_KEY) != self._cache_fingerprint
+            ):
+                raise ValueError("it was saved for different model weights or cache settings")
+            tokens = _decode_cached_tokens(metadata.get(CACHE_TOKENS_KEY))
             if tokens is None:
                 raise ValueError("it carries no token record")
             if len(cache) != len(self._cache):
@@ -303,6 +343,7 @@ class MlxLmRuntime:
         if (
             not self._dirty_cache
             or path is None
+            or self._cache_fingerprint is None
             or save_cache is None
             or self._cache is None
             or not self._cached_tokens
@@ -312,7 +353,14 @@ class MlxLmRuntime:
         tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.tmp.safetensors")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            save_cache(str(tmp), self._cache, {CACHE_TOKENS_KEY: json.dumps(self._cached_tokens)})
+            save_cache(
+                str(tmp),
+                self._cache,
+                {
+                    CACHE_MODEL_KEY: self._cache_fingerprint,
+                    CACHE_TOKENS_KEY: json.dumps(self._cached_tokens),
+                },
+            )
             os.replace(tmp, path)
             logger.info("Saved MLX prompt cache (%d tokens)", len(self._cached_tokens))
         except Exception as exc:

@@ -330,9 +330,13 @@ Supported keys:
 - Performance: `threads`, `threads_batch`, `flash_attn`
 - Speculative decoding: `model_draft` (a local drove model name or file inside `models_dir`),
   `n_gpu_layers_draft` (→ `--gpu-layers-draft`, defaults to `n_gpu_layers` when set),
-  `ctx_size_draft`, `draft_max`, `draft_min`, `draft_p_min`, `spec_type`
-  (`none`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache`),
-  `spec_ngram_size_n`, `spec_ngram_size_m`
+  `draft_max`, `draft_min`, `draft_p_min`, `spec_type`
+  (`none`, `draft-simple`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`,
+  `ngram-mod`, `ngram-cache`), `spec_ngram_size_n`, `spec_ngram_size_m`. Use
+  `spec_ngram_size_n` and `spec_ngram_size_m` with `ngram-simple`, `ngram-map-k`,
+  or `ngram-map-k4v`. With model-free `ngram-mod`, use `spec_ngram_size_n`
+  for lookup length and `draft_min` and `draft_max` for the draft length range.
+  Current llama-server builds use `ctx_size` for speculative decoding.
 - Prompt cache: `cache_prompt`, `cache_reuse`, `cache_ram`, `ctx_checkpoints`,
   `context_shift`, `swa_full`
 - KV quantization: `cache_type_k`, `cache_type_v`, `mlx_kv_bits` (MLX backend)

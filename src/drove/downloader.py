@@ -139,6 +139,7 @@ def parse_model_ref(ref: str) -> tuple[str, str | None]:
 
 def _fetch_files_with_sizes(
     repo_id: str,
+    backend: str | None = None,
 ) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
     """Return (model_files, mmproj_files, extra_files) as {filename: size_bytes} dicts.
 
@@ -150,7 +151,7 @@ def _fetch_files_with_sizes(
     info = api.model_info(repo_id, files_metadata=True)
     siblings = [(s.rfilename, s.size or 0) for s in info.siblings or []]
 
-    onnx_mode = any(_is_onnx_file(p) for p, _ in siblings)
+    onnx_mode = backend == "asr" or (backend is None and any(_is_onnx_file(p) for p, _ in siblings))
     model_files: dict[str, int] = {}
     mmproj_files: dict[str, int] = {}
     extra_files: dict[str, int] = {}
@@ -621,19 +622,27 @@ def resolve_download(
     repo_id, quant = parse_model_ref(model_ref)
     if backend is not None and backend not in {"llama", "mlx", "asr", "tts"}:
         raise ValueError(f"Unknown backend '{backend}'. Valid backends: asr, llama, mlx, tts")
-    engine = tts_engine or infer_tts_engine(repo_id)
+    if tts_engine is not None and backend not in {None, "tts"}:
+        raise ValueError("--tts-engine requires the TTS backend.")
+    engine = tts_engine or (infer_tts_engine(repo_id) if backend in {None, "tts"} else None)
+    if backend == "tts" and engine is None:
+        raise ValueError(f"No TTS engine recognized for '{repo_id}'; pass --tts-engine.")
     if engine:
         if quant:
             raise ValueError("TTS repositories do not support quantization tags.")
         return _resolve_tts_download(repo_id, engine, name_override)
-    if backend == "mlx" or repo_id.strip().lower().startswith("mlx-community/"):
+    if backend == "mlx" or (backend is None and is_mlx_repo(repo_id)):
         if quant:
             raise ValueError(
                 "MLX repositories publish one quantization per repo (e.g. "
                 "mlx-community/Qwen3-32B-4bit); omit :QUANT."
             )
         return _resolve_mlx_download(repo_id, name_override)
-    files, mmproj_files, extra_files = _fetch_files_with_sizes(repo_id)
+    files, mmproj_files, extra_files = _fetch_files_with_sizes(repo_id, backend)
+    if backend == "asr" and not is_onnx_files(files):
+        raise ValueError(f"No ONNX model weights found in repo '{repo_id}'.")
+    if backend == "llama" and not files:
+        raise ValueError(f"No GGUF model weights found in repo '{repo_id}'.")
 
     if not files:
         if backend is None:

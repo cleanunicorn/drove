@@ -164,7 +164,9 @@ def test_linux_cpu_only_high_ram_server_budget() -> None:
     assert "batch_size" not in llama
 
 
-def test_linux_hybrid_cpu_topology_counts_physical_p_cores_only(tmp_path: Path) -> None:
+def test_linux_hybrid_cpu_topology_counts_physical_p_cores_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert parse_cpulist("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
 
     sysfs = tmp_path / "sys"
@@ -187,7 +189,11 @@ def test_linux_hybrid_cpu_topology_counts_physical_p_cores_only(tmp_path: Path) 
     cpuinfo = tmp_path / "cpuinfo"
     cpuinfo.write_text("model name\t: Intel(R) Core(TM) i9-14900K\n")
 
-    brand, perf, eff, _ = _detect_linux_cpu(sysfs_root=sysfs, proc_cpuinfo=cpuinfo)
+    monkeypatch.setattr(
+        "drove.hardware.os.sched_getaffinity", lambda _: {1, 2, 3, 5, 6, 8, 9}, raising=False
+    )
+    brand, perf, eff, _, preferred = _detect_linux_cpu(sysfs_root=sysfs, proc_cpuinfo=cpuinfo)
+    assert preferred == (1, 2, 5, 6)
     assert brand == "Intel(R) Core(TM) i9-14900K"
     assert perf == 4
     assert eff == 4
@@ -380,9 +386,9 @@ def test_speculative_decoding_resolves_store_draft_and_counts_memory(tmp_path: P
     assert args[args.index("--model-draft") + 1] == str(draft)
     # Offloads draft layers to GPU automatically when target uses GPU offload
     assert args[args.index("--gpu-layers-draft") + 1] == "-1"
-    assert args[args.index("--draft-max") + 1] == "16"
-    assert args[args.index("--draft-min") + 1] == "2"
-    assert args[args.index("--draft-p-min") + 1] == "0.75"
+    assert args[args.index("--spec-draft-n-max") + 1] == "16"
+    assert args[args.index("--spec-draft-n-min") + 1] == "2"
+    assert args[args.index("--spec-draft-p-min") + 1] == "0.75"
 
 
 def test_speculative_decoding_ngram_lookup_flags(tmp_path: Path) -> None:
@@ -393,11 +399,33 @@ def test_speculative_decoding_ngram_lookup_flags(tmp_path: Path) -> None:
     cfg = set_model_config_key(model, "spec_ngram_size_m", "48")
     args = cfg.to_llama_args()
     assert args[args.index("--spec-type") + 1] == "ngram-simple"
-    assert args[args.index("--spec-ngram-size-n") + 1] == "12"
-    assert args[args.index("--spec-ngram-size-m") + 1] == "48"
+    assert args[args.index("--spec-ngram-simple-size-n") + 1] == "12"
+    assert args[args.index("--spec-ngram-simple-size-m") + 1] == "48"
 
     with pytest.raises(ValueError):
         set_model_config_key(model, "spec_type", "invalid-spec")
+
+
+def test_speculative_ngram_mod_flags() -> None:
+    config = ModelConfig(spec_type="ngram-mod", draft_min=16, draft_max=32, spec_ngram_size_n=12)
+    args = config.to_llama_args()
+    assert args[args.index("--spec-ngram-mod-n-min") + 1] == "16"
+    assert args[args.index("--spec-ngram-mod-n-max") + 1] == "32"
+    assert args[args.index("--spec-ngram-mod-n-match") + 1] == "12"
+
+
+def test_speculative_draft_context_override_is_rejected() -> None:
+    with pytest.raises(ValueError, match="ctx_size_draft"):
+        ModelConfig(ctx_size_draft=4096).to_llama_args()
+
+
+def test_linux_auto_tune_pins_selected_physical_cpus(tmp_path: Path) -> None:
+    hardware = HardwareProfile("Linux", "x86_64", 32 * GIB, perf_cores=2, preferred_cpus=(2, 5))
+    manager = ServerManager(_isolated_config(tmp_path, auto_tune=True), hardware=hardware)
+    args = manager._build_args(tmp_path / "model.gguf", ModelConfig(), 8081)
+    assert args[args.index("--cpu-mask") + 1] == "0x24"
+    assert args[args.index("--cpu-strict") + 1] == "1"
+    assert args[args.index("--threads") + 1] == "2"
 
 
 def test_speculative_draft_rejects_outside_models_dir(tmp_path: Path) -> None:

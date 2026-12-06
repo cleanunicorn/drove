@@ -111,9 +111,15 @@ def _estimate_model_memory(
             draft_path = _resolve_draft_model(models_dir, model_path, model_cfg.model_draft)
         except ValueError:
             draft_path = None
-        if draft_path is not None and draft_path.resolve() != model_path.resolve():
+        if draft_path is not None:
             total += _estimate_primary_memory(draft_path, None)
     return total
+
+
+def _mlx_model_dir(model_path: Path) -> Path:
+    if model_path.suffix.lower() == ".mlx" and not model_path.is_dir():
+        return model_path.parent
+    return model_path
 
 
 def _estimate_primary_memory(model_path: Path, model_cfg: ModelConfig | None = None) -> int:
@@ -131,12 +137,13 @@ def _estimate_primary_memory(model_path: Path, model_cfg: ModelConfig | None = N
                 "kitten": 6144,
             }
             return (cfg.tts_memory_mb or defaults[cfg.tts_engine or "kokoro"]) * 1024**2
-        if suffix == ".mlx":
+        if model_path.is_dir() or suffix == ".mlx":
+            model_dir = _mlx_model_dir(model_path)
             return sum(
                 f.stat().st_size
-                for f in model_path.parent.rglob("*.safetensors")
+                for f in model_dir.rglob("*.safetensors")
                 if f.is_file()
-                and not any(p.startswith(".") for p in f.relative_to(model_path.parent).parts)
+                and not any(p.startswith(".") for p in f.relative_to(model_dir).parts)
             )
         if suffix == ".onnx":
             return sum(f.stat().st_size for f in model_path.parent.glob("*.onnx") if f.is_file())
@@ -531,6 +538,8 @@ class ServerManager:
         model_path = self._resolve_model(model_name)
         model_cfg = self._effective_model_config(model_path)
         backend = detect_backend(model_path, model_cfg)
+        if backend == BACKEND_LLAMA:
+            model_cfg.to_llama_args()  # Reject unsupported speculative options before eviction.
         if model_cfg.model_draft:
             _resolve_draft_model(self._config.models_dir, model_path, model_cfg.model_draft)
         return model_path, model_cfg, backend
@@ -952,6 +961,25 @@ class ServerManager:
             # swa_full in the model config still wins.
             if uses_swa and merged.swa_full is None:
                 merged = merged.model_copy(update={"swa_full": True})
+        preferred = self._hardware.preferred_cpus
+        affinity_flags = (
+            "--cpu-mask",
+            "--cpu-range",
+            "--cpu-strict",
+            "-C",
+            "-Cr",
+        )
+        if (
+            self._config.auto_tune
+            and self._hardware.is_linux
+            and preferred
+            and merged.threads is not None
+            and 0 < merged.threads <= len(preferred)
+            and (merged.threads_batch is None or 0 < merged.threads_batch <= len(preferred))
+            and not any(arg.startswith(affinity_flags) for arg in merged.extra_args or [])
+        ):
+            mask = sum(1 << cpu for cpu in preferred)
+            args.extend(["--cpu-mask", hex(mask), "--cpu-strict", "1"])
         args.extend(merged.to_llama_args())
         return args
 
@@ -1069,7 +1097,7 @@ class ServerManager:
         merged = load_global_model_config(self._config.models_dir).model_copy(
             update=model_cfg.to_dict()
         )
-        model_dir = model_path.parent if model_path.suffix.lower() == ".mlx" else model_path
+        model_dir = _mlx_model_dir(model_path)
         worker_args = [
             "--model-dir",
             str(model_dir),
@@ -1094,10 +1122,7 @@ class ServerManager:
             draft_primary = _resolve_draft_model(
                 self._config.models_dir, model_path, merged.model_draft
             )
-            draft_dir = (
-                draft_primary.parent if draft_primary.suffix.lower() == ".mlx" else draft_primary
-            )
-            worker_args.extend(["--draft-model-dir", str(draft_dir)])
+            worker_args.extend(["--draft-model-dir", str(_mlx_model_dir(draft_primary))])
             if merged.draft_max is not None:
                 worker_args.extend(["--num-draft-tokens", str(merged.draft_max)])
         if prompt_cache_dir is not None and merged.cache_prompt is not False:

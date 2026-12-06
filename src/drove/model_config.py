@@ -48,10 +48,21 @@ _NEGATABLE_FIELDS = frozenset({"cache_prompt", "context_shift"})
 _FLAG_OVERRIDES = {
     "n_parallel": "--parallel",
     "n_gpu_layers_draft": "--gpu-layers-draft",
+    "draft_p_min": "--spec-draft-p-min",
 }
+
+_NGRAM_FLAGS = {
+    algo: {
+        "spec_ngram_size_n": f"--spec-{algo}-size-n",
+        "spec_ngram_size_m": f"--spec-{algo}-size-m",
+    }
+    for algo in ("ngram-simple", "ngram-map-k", "ngram-map-k4v")
+}
+_NGRAM_FLAGS["ngram-mod"] = {"spec_ngram_size_n": "--spec-ngram-mod-n-match"}
 
 SpecType = Literal[
     "none",
+    "draft-simple",
     "ngram-simple",
     "ngram-map-k",
     "ngram-map-k4v",
@@ -162,15 +173,36 @@ class ModelConfig(BaseModel):
 
     def to_llama_args(self) -> list[str]:
         """Convert config to llama-server CLI arguments."""
+        if self.ctx_size_draft:
+            raise ValueError("llama-server no longer supports ctx_size_draft; use ctx_size.")
+        spec_flags = _NGRAM_FLAGS.get(self.spec_type or "", {})
+        if self.spec_ngram_size_n is not None and "spec_ngram_size_n" not in spec_flags:
+            raise ValueError("spec_ngram_size_n requires a supported n-gram spec_type.")
+        if self.spec_ngram_size_m is not None and "spec_ngram_size_m" not in spec_flags:
+            raise ValueError(
+                "spec_ngram_size_m requires ngram-simple, ngram-map-k or ngram-map-k4v."
+            )
+
+        draft_limit_prefix = (
+            "--spec-ngram-mod-n"
+            if self.spec_type == "ngram-mod" and not self.model_draft
+            else "--spec-draft-n"
+        )
+        flags = {
+            **_FLAG_OVERRIDES,
+            **spec_flags,
+            "draft_min": f"{draft_limit_prefix}-min",
+            "draft_max": f"{draft_limit_prefix}-max",
+        }
         args: list[str] = []
         extra: list[str] = []
         for field, value in self.model_dump(exclude_none=True).items():
-            if field in _DROVE_ONLY_FIELDS:
+            if field in _DROVE_ONLY_FIELDS or field == "ctx_size_draft":
                 continue
             if field == "extra_args":
                 extra = [str(v) for v in value]
                 continue
-            flag = _FLAG_OVERRIDES.get(field, "--" + field.replace("_", "-"))
+            flag = flags.get(field, "--" + field.replace("_", "-"))
             if isinstance(value, bool):
                 if field in _NEGATABLE_FIELDS:
                     args.append(flag if value else "--no-" + flag.removeprefix("--"))

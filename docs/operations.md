@@ -49,8 +49,9 @@ tunes Apple Silicon and Linux hosts:
 - **Linux (NVIDIA CUDA, AMD ROCm, or high-RAM CPU):** sizes `max_memory` to ~90%
   of discrete GPU VRAM (`>=16 GiB`) or ~80% of host RAM (`>=32 GiB` CPU-only),
   scales `cache_ram` to host CPU RAM, enables Flash Attention and `cache_reuse`,
-  and pins `--threads` to physical / hybrid performance cores (skipping SMT
-  hyperthreads and E-cores).
+  and sizes the CPU thread pool to physical cores. When Linux exposes CPU
+  topology, drove also sets a llama-server affinity mask using one available
+  logical CPU per physical core, preferring P-cores on Intel hybrid systems.
 
 Inspect hardware capabilities, GPU/Metal memory limits, driver health, and
 recommended settings at any time:

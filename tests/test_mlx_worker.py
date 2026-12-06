@@ -136,6 +136,33 @@ def test_resolve_and_execute_mlx_community_download(
         resolve_download("mlx-community/Qwen3-32B-4bit:Q4_K_M")
 
 
+def test_explicit_download_backend_selects_matching_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    siblings = [
+        SimpleNamespace(rfilename="model.gguf", size=100),
+        SimpleNamespace(rfilename="model.onnx", size=100),
+        SimpleNamespace(rfilename="model.safetensors", size=100),
+    ]
+    info = SimpleNamespace(siblings=siblings, tags=["mlx"], library_name="mlx")
+    monkeypatch.setattr("drove.downloader.HfApi.model_info", lambda self, repo, **kw: info)
+
+    repo = "mlx-community/multi-format"
+    assert resolve_download(repo, backend="llama").file_names == ["model.gguf"]
+    assert resolve_download(repo, backend="asr").file_names == ["model.onnx"]
+    assert resolve_download(repo, backend="mlx").file_names == ["model.safetensors"]
+
+    info.siblings = [siblings[0]]
+    with pytest.raises(ValueError, match="ONNX"):
+        resolve_download(repo, backend="asr")
+
+
+def test_mlx_direct_draft_directory_counts_weight_shards(tmp_path: Path) -> None:
+    target = _make_mlx_model(tmp_path, "target")
+    draft = _make_mlx_model(tmp_path, "draft").parent
+    (draft / "second.safetensors").write_bytes(b"draft")
+    config = ModelConfig(model_draft=str(draft))
+    assert _estimate_model_memory(target, config, tmp_path) == 2 * 4096 + 5
+
+
 # ── ServerManager MLX command construction ───────────────────────────────────
 
 
@@ -678,6 +705,38 @@ def test_mlx_runtime_reuses_prefix_kv_cache_and_saves_on_close(
     restored = MlxLmRuntime(tmp_path, prompt_cache_file=cache_file)
     _generate(restored, [1, 2, 3, 4, 100, 5, 6, 100, 7])
     assert fake.prompts[-1] == [7]
+
+
+@pytest.mark.parametrize("changed", ["main", "draft", "draft-dir", "kv-bits"])
+def test_mlx_runtime_rejects_cache_after_model_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    fake = FakeMlx()
+    fake.install(monkeypatch)
+    main = _make_mlx_model(tmp_path, "main").parent
+    draft = None if changed == "kv-bits" else _make_mlx_model(tmp_path, "draft").parent
+    cache = tmp_path / "cache.safetensors"
+    runtime = MlxLmRuntime(main, draft_model_dir=draft, prompt_cache_file=cache)
+    _generate(runtime, [1, 2, 3])
+    runtime.close()
+    assert cache.is_file()
+
+    if changed == "main":
+        (main / "model.safetensors").write_bytes(b"r" * 4096)
+    if changed == "draft":
+        assert draft is not None
+        (draft / "model.safetensors").write_bytes(b"r" * 4096)
+    if changed == "draft-dir":
+        draft = _make_mlx_model(tmp_path, "other-draft").parent
+
+    runtime = MlxLmRuntime(
+        main,
+        draft_model_dir=draft,
+        prompt_cache_file=cache,
+        kv_bits=4 if changed == "kv-bits" else None,
+    )
+    _generate(runtime, [1, 2, 3, 4])
+    assert fake.prompts[-1] == [1, 2, 3, 4]
 
 
 def test_mlx_runtime_rejects_saved_cache_without_token_record(

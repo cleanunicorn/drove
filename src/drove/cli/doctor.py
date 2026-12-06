@@ -89,9 +89,9 @@ def _flatten_recommendations(
         "batch_size": "Larger GPU prefill batch throughput",
         "ubatch_size": "Larger GPU physical micro-batch size",
         "threads": (
-            "Pin CPU threads to P-cores (avoid macOS E-core stalls)"
+            "Match the worker count to detected performance cores"
             if hw.is_apple_silicon
-            else "Pin CPU threads to physical/P-cores (skip SMT & E-cores)"
+            else "Match the worker count to detected physical or performance cores"
         ),
         "no_warmup": "Skip redundant startup forward pass",
     }

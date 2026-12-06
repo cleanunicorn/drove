@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.17.0 (2026-12-06)
+
 ### Added
 
 - Added opt-in Apple Silicon and Linux hardware auto-tuning (`drove init --auto-tune`,

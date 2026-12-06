@@ -24,15 +24,16 @@ Client → FastAPI proxy (drove port)
 - [`proxy.py`](../src/drove/proxy.py) — OpenAI-compatible reverse proxy
 - [`server_manager.py`](../src/drove/server_manager.py) — lifecycle management for backend subprocesses
 - [`backend.py`](../src/drove/backend.py) — picks the backend for a model (llama-server, MLX worker, ASR worker, or TTS worker)
-- [`hardware.py`](../src/drove/hardware.py) — host RAM/core/Metal wired-memory detection and Apple Silicon tuning heuristics
-- [`workers/mlx_worker.py`](../src/drove/workers/mlx_worker.py) — Apple Silicon MLX text worker with prefix KV reuse, disk cache persistence, and speculative decoding
+- [`hardware.py`](../src/drove/hardware.py) — host RAM, CPU topology, Metal wired-memory and CUDA/ROCm VRAM detection (`nvidia-smi`, sysfs, then `llama-server --list-devices`), plus the Apple Silicon and Linux auto-tuning heuristics
+- [`launchd.py`](../src/drove/launchd.py) — the macOS launchd user-agent plist behind `make service-install`
+- [`workers/mlx_worker.py`](../src/drove/workers/mlx_worker.py) — Apple Silicon MLX text worker with prefix KV reuse, disk cache persistence, and draft-model speculative decoding
 - [`workers/asr.py`](../src/drove/workers/asr.py) — built-in ONNX speech-to-text worker (CoreML / CUDA / CPU)
 - [`workers/tts_runtime/`](../src/drove/workers/tts_runtime/) — text-to-speech worker (`worker.py`), the Kokoro, Qwen3-TTS,
   Chatterbox, Fish, and KittenTTS 2 engines (`engines.py`), and one requirements file per engine
 - [`config.py`](../src/drove/config.py) — global config loading + defaults
 - [`model_config.py`](../src/drove/model_config.py) — per-model config parsing
 - [`atomic_write.py`](../src/drove/atomic_write.py) — the one atomic file writer (exclusive temp file beside the target, then rename) behind chat sessions, download records and agent configs
-- [`cli/`](../src/drove/cli/) — Typer CLI
+- [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`)
 
 ## Process model
 

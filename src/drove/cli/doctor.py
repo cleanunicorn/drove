@@ -64,6 +64,17 @@ def _flatten_recommendations(
         )
     if "max_memory" in overrides:
         rows.append(("max_memory", overrides["max_memory"], _budget_reason(hw)))
+    elif overrides:
+        # No multi-model budget fits this hardware: restore the single-model
+        # defaults, so --apply also clears a budget an earlier tune wrote.
+        rows.append(
+            (
+                "max_loaded_models",
+                1,
+                "No multi-model budget fits this hardware: keep one model loaded",
+            )
+        )
+        rows.append(("max_memory", "0", "No weight budget; max_loaded_models limits residency"))
     if keep_loaded:
         rows.append(
             (

@@ -159,3 +159,36 @@ def test_tune_apply_failure_reports_keys_already_written(
     assert res.exit_code == 1
     assert "max_memory" in res.output
     assert "Already applied: auto_tune, max_loaded_models" in " ".join(res.output.split())
+
+
+def test_tune_apply_clears_a_stale_multi_model_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An earlier tune (made while the GPU went undetected) sized the budget to
+    # host RAM; on the real 10 GB card no multi-model budget fits.
+    rtx_3080_host = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=60 * GIB,
+        perf_cores=12,
+        logical_cpus=24,
+        gpu_backend="cuda",
+        gpu_name="NVIDIA GeForce RTX 3080",
+        gpu_vram_bytes=9874 * 1024**2,
+        gpu_count=1,
+    )
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: rtx_3080_host)
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    cfg_path.write_text(
+        cfg_path.read_text()
+        .replace("max_loaded_models = 1", "max_loaded_models = 0")
+        .replace('max_memory = "0"', 'max_memory = "48GiB"')
+    )
+    assert load_config(cfg_path).max_memory == "48GiB"
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--apply"])
+    assert res.exit_code == 0, res.output
+    reloaded = load_config(cfg_path)
+    assert reloaded.max_loaded_models == 1
+    assert reloaded.max_memory == "0"

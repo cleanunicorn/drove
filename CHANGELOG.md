@@ -29,14 +29,17 @@
 - Added speculative decoding settings to per-model configuration: local draft models
   resolved from the model store (`model_draft`, `n_gpu_layers_draft`,
   `draft_max`, `draft_min`, `draft_p_min`) and model-free n-gram lookup decoding
-  (`spec_type`, `spec_ngram_size_n`, `spec_ngram_size_m`), counting draft weights
-  (including directory-based MLX drafts) against `max_memory`. Draft context, n-gram
-  settings, and a draft whose format does not match its model (GGUF for llama-server,
-  MLX for the MLX backend) are rejected before any model is evicted.
+  (`spec_type`, `spec_ngram_size_n`, `spec_ngram_size_m`; llama-server only), counting
+  draft weights (including directory-based MLX drafts) against `max_memory`. Draft
+  context, n-gram settings, `spec_type = "draft-simple"` without a `model_draft`, and a
+  draft whose format does not match its model (GGUF for llama-server, MLX for the MLX
+  backend) are rejected before any model is evicted; n-gram settings cannot be set on
+  an MLX model and are ignored with a warning when it inherits them.
 - Added `drove doctor` and `drove tune` (`--memory`, `--vram`, `--platform`,
   `--wired-limit-mb`, `--perf-cores`, `--keep-loaded`, `--kv-quant`, `--apply`) to inspect
   hardware acceleration (including Linux NVML driver mismatch warnings and macOS
-  `iogpu.wired_limit_mb` guidance) and write tuned `config.toml` profiles.
+  `iogpu.wired_limit_mb` guidance) and write tuned `config.toml` profiles; on hardware
+  with no multi-model budget, `--apply` restores the single-model limits.
 - Added macOS `launchd` user-agent support (`~/Library/LaunchAgents/dev.drove.server.plist`)
   to `make service-install` (safe to re-run over an installed agent) and its companion
   `service-*` targets.

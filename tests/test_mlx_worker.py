@@ -21,7 +21,7 @@ from drove.config import Config, load_config
 from drove.downloader import resolve_download
 from drove.hardware import HardwareProfile
 from drove.integrations import describe_model
-from drove.model_config import ModelConfig, load_model_config
+from drove.model_config import ModelConfig, load_model_config, set_model_config_key
 from drove.model_store import ModelStore
 from drove.server_manager import BackendUnavailableError, ServerManager, _estimate_model_memory
 from drove.workers.mlx_worker import (
@@ -1046,3 +1046,43 @@ def test_prepare_start_accepts_matching_drafts(tmp_path: Path) -> None:
     mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir, auto_tune=False))
     assert mgr._prepare_start("qwen-mlx")[2] == BACKEND_MLX
     assert mgr._prepare_start("big")[2] == "llama"
+
+
+# ── Speculative settings an MLX model cannot use ─────────────────────────────
+
+
+def test_cli_setter_refuses_ngram_spec_type_on_mlx_models(tmp_path: Path) -> None:
+    marker = _make_mlx_model(tmp_path / "models", "qwen-mlx")
+    with pytest.raises(ValueError, match="draft-model speculative decoding only"):
+        set_model_config_key(marker, "spec_type", "ngram-simple")
+    with pytest.raises(ValueError, match="draft-model speculative decoding only"):
+        set_model_config_key(marker, "spec_ngram_size_n", "4")
+    assert load_model_config(marker).spec_type is None
+    # Draft-model settings stay allowed, in any order.
+    set_model_config_key(marker, "spec_type", "draft-simple")
+    set_model_config_key(marker, "model_draft", "qwen-mlx-draft")
+
+
+def test_prepare_start_warns_about_inherited_ngram_settings_on_mlx(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    models_dir = tmp_path / "models"
+    _make_mlx_model(models_dir, "qwen-mlx")
+    # A global n-gram default meant for GGUF models must not break MLX ones.
+    (models_dir / "_global.toml").write_text('spec_type = "ngram-cache"\n')
+
+    mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir, auto_tune=False))
+    caplog.set_level("WARNING", logger="drove.server_manager")
+    assert mgr._prepare_start("qwen-mlx")[2] == BACKEND_MLX
+    assert "ignoring spec_type" in caplog.text
+
+
+def test_prepare_start_rejects_draft_simple_without_draft(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    (models_dir).mkdir()
+    (models_dir / "big.gguf").write_bytes(b"gguf")
+    (models_dir / "big.toml").write_text('spec_type = "draft-simple"\n')
+
+    mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir, auto_tune=False))
+    with pytest.raises(ValueError, match="draft-simple needs a draft model"):
+        mgr._prepare_start("big")

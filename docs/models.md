@@ -147,7 +147,13 @@ drove models config qwen spec_type ngram-simple
 
 The draft must use the same format as its model: a GGUF draft for a
 llama-server model, an MLX draft for an MLX model. A mismatched draft fails the
-request before any loaded model is evicted.
+request before any loaded model is evicted, and so does `spec_type draft-simple`
+without a `model_draft`.
+
+N-gram lookup (`spec_type ngram-*`, `spec_ngram_size_n`, `spec_ngram_size_m`)
+is llama-server only: MLX models support draft-model decoding alone. drove
+refuses to set those keys on an MLX model, and an MLX model that inherits them
+from `_global.toml` ignores them with a warning in the server log.
 
 Effective values are resolved in this order, highest priority first:
 

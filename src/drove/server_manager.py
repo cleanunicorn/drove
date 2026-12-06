@@ -569,6 +569,17 @@ class ServerManager:
         model_path = self._resolve_model(model_name)
         model_cfg = self._effective_model_config(model_path)
         backend = detect_backend(model_path, model_cfg)
+        if backend in (BACKEND_LLAMA, BACKEND_MLX):
+            ignored = model_cfg.validate_speculative(backend)
+            if ignored:
+                # Usually inherited from _global.toml, which also serves GGUF models;
+                # setting them on an MLX model directly is refused by the CLI.
+                logger.warning(
+                    "Model %s uses the MLX backend, which supports draft-model speculative "
+                    "decoding only (model_draft); ignoring %s",
+                    model_name,
+                    ", ".join(ignored),
+                )
         if backend == BACKEND_LLAMA:
             model_cfg.to_llama_args()  # Reject unsupported speculative options before eviction.
         if model_cfg.model_draft:

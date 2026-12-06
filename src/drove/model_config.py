@@ -6,10 +6,12 @@ import re
 import shlex
 import tomllib
 from pathlib import Path
-from typing import Any, Literal, get_origin
+from typing import Any, Literal, get_args, get_origin
 
 import tomli_w
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from drove.backend import BACKEND_MLX, detect_backend
 
 
 class DownloadInfo(BaseModel):
@@ -59,6 +61,7 @@ _NGRAM_FLAGS = {
     for algo in ("ngram-simple", "ngram-map-k", "ngram-map-k4v")
 }
 _NGRAM_FLAGS["ngram-mod"] = {"spec_ngram_size_n": "--spec-ngram-mod-n-match"}
+_NGRAM_KEYS = ("spec_ngram_size_n", "spec_ngram_size_m")
 
 SpecType = Literal[
     "none",
@@ -69,6 +72,7 @@ SpecType = Literal[
     "ngram-mod",
     "ngram-cache",
 ]
+_NGRAM_SPEC_TYPES = frozenset(t for t in get_args(SpecType) if t.startswith("ngram"))
 
 
 class ModelConfig(BaseModel):
@@ -170,6 +174,27 @@ class ModelConfig(BaseModel):
     tts_normalize: bool | None = None  # Kitten: default false for multilingual safety
     tts_preset: Literal["stable", "expressive"] | None = None
     tts_memory_mb: int | None = Field(default=None, gt=0)
+
+    def validate_speculative(self, backend: str) -> list[str]:
+        """Raise for speculative settings no backend can use; return keys *backend* ignores.
+
+        ``draft-simple`` drafts with ``model_draft``, so without one llama-server
+        would start with no speculative decoding at all. The MLX worker supports
+        draft-model decoding only, so it ignores ``spec_type`` and the n-gram sizes.
+        """
+        if self.spec_type == "draft-simple" and not self.model_draft:
+            raise ValueError(
+                "spec_type draft-simple needs a draft model: set model_draft, "
+                "or choose an n-gram spec_type."
+            )
+        return self.mlx_ignored_keys() if backend == BACKEND_MLX else []
+
+    def mlx_ignored_keys(self) -> list[str]:
+        """Speculative keys the MLX worker ignores (it drafts with model_draft only)."""
+        ignored = [key for key in _NGRAM_KEYS if getattr(self, key) is not None]
+        if self.spec_type in _NGRAM_SPEC_TYPES:
+            ignored.insert(0, "spec_type")
+        return ignored
 
     def to_llama_args(self) -> list[str]:
         """Convert config to llama-server CLI arguments."""
@@ -360,6 +385,12 @@ def set_model_config_key(model_path: Path, key: str, value: str) -> ModelConfig:
     config = load_model_config(model_path)
     coerced = _coerce_config_value(key, value)
     updated = config.model_copy(update={key: coerced})
+    if key == "spec_type" or key in _NGRAM_KEYS:
+        if detect_backend(model_path, updated) == BACKEND_MLX and key in updated.mlx_ignored_keys():
+            raise ValueError(
+                f"MLX models support draft-model speculative decoding only (model_draft); "
+                f"'{key}' applies to llama-server models."
+            )
     save_model_config(model_path, updated)
     return updated
 

@@ -181,3 +181,29 @@ def test_set_int_and_bool_cache_keys(tmp_path: Path) -> None:
     model = fake_model(tmp_path)
     assert set_model_config_key(model, "cache_reuse", "256").cache_reuse == 256
     assert set_model_config_key(model, "cache_prompt", "false").cache_prompt is False
+
+
+# ── Speculative decoding validation ──────────────────────────────────────────
+
+
+def test_draft_simple_needs_a_draft_model() -> None:
+    with pytest.raises(ValueError, match="draft-simple needs a draft model"):
+        ModelConfig(spec_type="draft-simple").validate_speculative("llama")
+    with pytest.raises(ValueError, match="draft-simple needs a draft model"):
+        ModelConfig(spec_type="draft-simple").validate_speculative("mlx")
+    assert (
+        ModelConfig(spec_type="draft-simple", model_draft="small").validate_speculative("llama")
+        == []
+    )
+
+
+def test_mlx_ignores_ngram_settings_only() -> None:
+    ngram = ModelConfig(spec_type="ngram-simple", spec_ngram_size_n=4, spec_ngram_size_m=8)
+    assert ngram.validate_speculative("llama") == []
+    assert ngram.validate_speculative("mlx") == [
+        "spec_type",
+        "spec_ngram_size_n",
+        "spec_ngram_size_m",
+    ]
+    assert ModelConfig(spec_type="none").validate_speculative("mlx") == []
+    assert ModelConfig(model_draft="small", draft_max=6).validate_speculative("mlx") == []

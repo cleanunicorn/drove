@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an option in chat tool confirmations to allow all tools for the current
+  conversation, so different commands could run without repeated approvals.
+
 ## v0.17.0 (2026-12-06)
 
 ### Added

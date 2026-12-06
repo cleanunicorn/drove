@@ -545,20 +545,25 @@ async def test_fetch_grants_are_per_origin_and_wider_grants_are_ignored(tmp_path
     }
 
 
-async def test_per_call_dialog_offers_only_allow_once_or_deny(tmp_path):
+@pytest.mark.parametrize(("key", "choice"), [("y", "allow-once"), ("g", "allow-all")])
+async def test_per_call_dialog_offers_no_scoped_grants(tmp_path, key, choice):
     app = chat_app(tmp_path)
     choices: list[str] = []
     async with app.run_test() as pilot:
         modal = ToolConfirmationModal("shell_execute", "{}", per_call=True)
         app.push_screen(modal, callback=choices.append)
         await pilot.pause()
-        assert {button.id for button in app.screen.query(Button)} == {"allow-once", "deny-once"}
+        assert {button.id for button in app.screen.query(Button)} == {
+            "allow-once",
+            "deny-once",
+            "allow-all",
+        }
         await pilot.press("a", "s")
         await pilot.pause()
         assert choices == []
-        await pilot.press("y")
+        await pilot.press(key)
         await pilot.pause()
-        assert choices == ["allow-once"]
+        assert choices == [choice]
 
 
 async def test_scoped_dialog_lines_share_the_message_layout(tmp_path):
@@ -902,6 +907,38 @@ def recording_screens(app: ChatApp, monkeypatch, *answers: str) -> list:
 
     monkeypatch.setattr(app, "push_screen_wait", push_screen_wait)
     return shown
+
+
+async def test_allow_all_from_confirmation_runs_other_tools_until_new_chat(tmp_path, monkeypatch):
+    app, work, config = policy_app(tmp_path, monkeypatch)
+    fake_fetch(monkeypatch)
+    gated = gated_calls(work)
+    calls = [("shell_execute", '{"command":"echo first-shell"}'), *gated]
+    requests: list = []
+    monkeypatch.setattr(app, "_stream_chat", calls_then_reply(requests, calls))
+    before = config.read_bytes()
+
+    async with app.run_test() as pilot:
+        app._start_turn("go")
+        await until(pilot, lambda: isinstance(app.screen, ToolConfirmationModal))
+        assert await pilot.click("#allow-all")
+        await until(pilot, lambda: not app.is_generating)
+
+        results = [m["content"] for m in requests[-1] if m["role"] == "tool"]
+        assert "first-shell" in results[0]
+        assert (work / "out.txt").read_text() == "written"
+        assert "ran-shell" in results[2]
+        assert results[3] == "fetched page"
+        assert "Allow all tools" in app.query_one("#status-label", Label).render().plain
+        assert config.read_bytes() == before
+
+        await app._dispatch_command("/new")
+        monkeypatch.setattr(app, "_stream_chat", calls_then_reply([], calls[:1]))
+        app._start_turn("go")
+        await until(pilot, lambda: isinstance(app.screen, ToolConfirmationModal))
+        await pilot.press("n")
+        await until(pilot, lambda: not app.is_generating)
+        assert app.query_one(ToolCallEntry).state == "denied"
 
 
 async def test_skip_permissions_runs_write_shell_and_fetch_without_a_dialog(tmp_path, monkeypatch):

@@ -676,6 +676,7 @@ class ToolConfirmationModal(ModalScreen[str]):
         Binding("escape", "choose('deny-once')", "Deny once", show=False),
         Binding("s", "choose('allow-session')", "Allow for session"),
         Binding("a", "choose('allow-always')", "Allow always"),
+        Binding("g", "choose('allow-all')", "Allow all tools for this chat"),
     ]
 
     def action_choose(self, choice: str) -> None:
@@ -727,6 +728,8 @@ class ToolConfirmationModal(ModalScreen[str]):
                 with Horizontal(classes="buttons"):
                     yield Button("Allow for Session (s)", variant="default", id="allow-session")
                     yield Button("Allow Always (a)", variant="default", id="allow-always")
+            with Horizontal(classes="buttons"):
+                yield Button("Allow All Tools for This Chat (g)", id="allow-all", compact=True)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id)
@@ -1840,11 +1843,11 @@ class ChatApp(App[None]):
     async def _tool_allowed(self, name: str, arguments: str) -> bool:
         decision = decide(name, arguments, self._policy_context())
         allowed = not decision.prompt or await self._confirm(name, arguments, decision)
-        self._call_grant = decision.grant if allowed else None
+        self._call_grant = decision.grant if allowed and not self._allow_all else None
         return allowed
 
     async def _confirm(self, name: str, arguments: str, decision: Decision) -> bool:
-        """Ask about one call; a session/always choice records only the decision's scope.
+        """Ask about one call, with options to grant a scope or allow all for this chat.
 
         With --dangerously-skip-permissions every call is approved here, without a dialog
         and without recording any grant, so it also covers prompts met mid-fetch.
@@ -1860,6 +1863,10 @@ class ChatApp(App[None]):
             per_call=grant is None,
         )
         choice = await self.push_screen_wait(modal)
+        if choice == "allow-all":
+            self._allow_all = True
+            self._update_status()
+            return True
         if choice not in _ALLOW_CHOICES:
             return False
         if grant is not None and choice in _SCOPED_CHOICES:

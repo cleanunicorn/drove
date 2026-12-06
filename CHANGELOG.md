@@ -6,6 +6,11 @@
 
 - Added an option in chat tool confirmations to allow all tools for the current
   conversation, so different commands could run without repeated approvals.
+
+## v0.17.0 (2026-12-06)
+
+### Added
+
 - Added opt-in Apple Silicon and Linux hardware auto-tuning (`drove init --auto-tune`,
   `drove tune --apply`, or `auto_tune = true`): detects Metal unified memory, NVIDIA CUDA (`nvidia-smi`), and AMD
   ROCm sysfs VRAM budgets (falling back to `llama-server --list-devices` when

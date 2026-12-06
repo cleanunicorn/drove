@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.19.0 (2026-12-06)
+
 ### Added
 
 - Added unified diff previews to `write_file` approvals for files inside the

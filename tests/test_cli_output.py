@@ -628,7 +628,7 @@ def test_init_writes_true_defaults_not_env(
 
     monkeypatch.setattr(
         "drove.cli.main.detect_hardware",
-        lambda: HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * 1024**3),
+        lambda: HardwareProfile(os_name="Unknown", arch="unknown", total_memory_bytes=0),
     )
     custom = tmp_path / "config.toml"
     if force:

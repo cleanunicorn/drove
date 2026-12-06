@@ -38,17 +38,26 @@ drove config max_memory 24GB
 
 By default, one model stays loaded at a time, the idle timeout is 1,800 seconds,
 and the memory budget is unlimited (`idle_timeout_seconds = 0` keeps loaded
-models warm indefinitely until evicted). On Apple Silicon (`auto_tune = true`),
-`drove init` and server startup automatically lift the single-model limit and
-size `max_memory` within the active Metal wired-memory ceiling so chat, draft,
-speech-to-text, and text-to-speech models stay resident together.
+models warm indefinitely until evicted). With `auto_tune = true`, `drove init`
+and server startup automatically tune both Apple Silicon and Linux hosts:
 
-Inspect hardware capabilities, Metal wired-memory limits, and recommended
-high-memory settings at any time:
+- **Apple Silicon:** lifts `max_loaded_models` to `0`, sizes `max_memory` within
+  the Metal wired-memory ceiling, enables Metal Flash Attention, KV shifting
+  (`cache_reuse = 256`), RAM prompt caching (`cache_ram`), and P-core `--threads`.
+- **Linux (NVIDIA CUDA, AMD ROCm, or high-RAM CPU):** sizes `max_memory` to ~90%
+  of discrete GPU VRAM (`>=16 GiB`) or ~80% of host RAM (`>=32 GiB` CPU-only),
+  scales `cache_ram` to host CPU RAM, enables Flash Attention and `cache_reuse`,
+  and pins `--threads` to physical / hybrid performance cores (skipping SMT
+  hyperthreads and E-cores).
+
+Inspect hardware capabilities, GPU/Metal memory limits, driver health, and
+recommended settings at any time:
 
 ```bash
 drove doctor
-drove tune                    # preview recommended config for this Mac
+drove tune                    # preview recommended config for this Mac or Linux host
+drove tune --vram 24GiB       # plan for a Linux GPU workstation
+drove tune --memory 128GiB    # plan for a 128 GB Mac Studio
 drove tune --keep-loaded --kv-quant --apply
 ```
 

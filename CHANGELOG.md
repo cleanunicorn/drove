@@ -4,11 +4,12 @@
 
 ### Added
 
-- Added Apple Silicon unified-memory auto-tuning (`auto_tune = true` on `drove init` and
-  server startup): macOS arm64 hosts automatically lift the single-model eviction cap,
-  size `max_memory` within the Metal wired-memory ceiling, pin CPU threads to performance
-  cores, and enable Metal Flash Attention, KV block shifting (`cache_reuse`), and a larger
-  in-RAM prompt cache (`cache_ram`).
+- Added Apple Silicon and Linux hardware auto-tuning (`auto_tune = true` on `drove init`
+  and server startup): detects Metal unified memory, NVIDIA CUDA (`nvidia-smi`), and AMD
+  ROCm sysfs VRAM budgets, lifts the single-model eviction cap when sufficient GPU/host
+  memory is available, pins CPU threads to physical / hybrid performance cores (skipping
+  SMT hyperthreads and E-cores), and enables Flash Attention, KV block shifting
+  (`cache_reuse`), and host-RAM prompt caching (`cache_ram`).
 - Added a native Apple Silicon MLX backend (`backend = "mlx"` and `.mlx` model markers)
   with `mlx-community/*` Hugging Face downloads, OpenAI streaming chat and completions,
   in-memory prefix KV-cache reuse across turns, disk prompt-cache persistence across idle
@@ -18,10 +19,10 @@
   `draft_max`, `draft_min`, `draft_p_min`) and model-free n-gram lookup decoding
   (`spec_type`, `spec_ngram_size_n`, `spec_ngram_size_m`), counting draft weights against
   `max_memory`.
-- Added `drove doctor` and `drove tune` (`--memory`, `--wired-limit-mb`, `--perf-cores`,
-  `--keep-loaded`, `--kv-quant`, `--apply`) to inspect hardware acceleration, surface
-  macOS `iogpu.wired_limit_mb` guidance for high-RAM Mac Studio setups, and write tuned
-  `config.toml` profiles.
+- Added `drove doctor` and `drove tune` (`--memory`, `--vram`, `--platform`,
+  `--wired-limit-mb`, `--perf-cores`, `--keep-loaded`, `--kv-quant`, `--apply`) to inspect
+  hardware acceleration (including Linux NVML driver mismatch warnings and macOS
+  `iogpu.wired_limit_mb` guidance) and write tuned `config.toml` profiles.
 - Added macOS `launchd` user-agent support (`~/Library/LaunchAgents/dev.drove.server.plist`)
   to `make service-install` and its companion `service-*` targets.
 

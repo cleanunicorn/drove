@@ -538,14 +538,14 @@ class ServerManager:
     def _effective_eviction_limits(self) -> tuple[int, int, str]:
         """Return (max_loaded_models, max_memory_bytes, max_memory_label).
 
-        When ``auto_tune`` is enabled on Apple Silicon and neither limit was
-        explicitly set in config or environment, lift the single-model cap and
-        bound loaded weights by the Metal wired-memory budget instead.
+        When ``auto_tune`` is enabled on Apple Silicon or Linux and neither
+        limit was explicitly set in config or environment, lift the single-model
+        cap and bound loaded weights by the GPU/RAM budget instead.
         """
         fields_set = self._config.model_fields_set
         if (
             self._config.auto_tune
-            and self._hardware.is_apple_silicon
+            and self._hardware.is_tunable
             and "max_loaded_models" not in fields_set
             and "max_memory" not in fields_set
             and self._hardware.recommended_model_budget_bytes > 0
@@ -1065,8 +1065,11 @@ class ServerManager:
         if model_cfg.asr_quantization:
             cmd.extend(["--quantization", model_cfg.asr_quantization])
         device = model_cfg.asr_device
-        if device is None and self._config.auto_tune and self._hardware.is_apple_silicon:
-            device = "coreml"
+        if device is None and self._config.auto_tune:
+            if self._hardware.is_apple_silicon:
+                device = "coreml"
+            elif self._hardware.gpu_backend == "cuda":
+                device = "cuda"
         if device:
             cmd.extend(["--device", device])
         return cmd

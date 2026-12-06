@@ -67,7 +67,7 @@ not the example budget in the next section.
 | `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown (`0` = never unload on idle) |
 | `max_loaded_models` | `1` | Concurrent model count (`0` = unlimited) |
 | `max_memory` | `"0"` | Estimated combined model memory budget (`"0"` = unlimited) |
-| `auto_tune` | `true` | Auto-apply Apple Silicon unified-memory & Metal defaults when unset |
+| `auto_tune` | `true` | Auto-apply Apple Silicon & Linux GPU/CPU tuning defaults when unset |
 | `observe` | `false` | Save request/response logs |
 | `observe_dir` | `~/.local/share/drove/observe` | Request log storage |
 | `observe_max_age_days` | `30` | Delete observe records older than this many days (`0` = keep forever) |

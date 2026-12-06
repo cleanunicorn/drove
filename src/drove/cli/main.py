@@ -522,6 +522,12 @@ def init_config(
                 f"{hw.chip_brand or 'arm64'} · max_memory={conf.max_memory} · flash_attn=on",
             )
         )
+    elif hw is not None and hw.is_linux:
+        accel = hw.gpu_name or "CPU"
+        budget = (
+            f"max_memory={conf.max_memory}" if conf.max_memory != "0" else "max_loaded_models=1"
+        )
+        summary_rows.append(("Auto-tuned", f"{accel} · {budget} · flash_attn=on"))
     fields(out, summary_rows)
     success(
         f"Config written to {cfg_path}.", next_step="Review drove config, then start drove server."

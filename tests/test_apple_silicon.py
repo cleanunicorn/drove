@@ -13,7 +13,14 @@ from typer.testing import CliRunner
 
 from drove.cli import app
 from drove.config import Config, load_config, write_default_config
-from drove.hardware import HardwareProfile, detect_hardware
+from drove.hardware import (
+    HardwareProfile,
+    _detect_amd_rocm_gpus,
+    _detect_linux_cpu,
+    _detect_nvidia_gpus,
+    detect_hardware,
+    parse_cpulist,
+)
 from drove.launchd import LAUNCHD_LABEL, build_launchd_plist, write_launchd_plist
 from drove.model_config import ModelConfig, set_model_config_key
 from drove.server_manager import ServerManager, _estimate_model_memory
@@ -78,12 +85,164 @@ def test_mac_studio_128gb_with_raised_wired_limit() -> None:
     assert hw.recommended_wired_limit_mb is None
 
 
-def test_linux_profile_emits_no_apple_silicon_overrides() -> None:
-    hw = HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=128 * GIB)
+def test_unknown_platform_emits_no_overrides() -> None:
+    hw = HardwareProfile(os_name="FreeBSD", arch="x86_64", total_memory_bytes=32 * GIB)
     assert hw.is_apple_silicon is False
+    assert hw.is_tunable is False
     assert hw.recommended_max_memory == "0"
     assert hw.recommended_llama_defaults() == {}
     assert hw.recommended_config_overrides() == {}
+
+
+def test_linux_cuda_workstation_auto_tuning() -> None:
+    # 64 GiB host RAM + 24 GiB RTX 4090 + 12 physical / 24 logical cores
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        chip_brand="AMD Ryzen 9 7900X",
+        perf_cores=12,
+        logical_cpus=24,
+        gpu_backend="cuda",
+        gpu_name="NVIDIA GeForce RTX 4090",
+        gpu_vram_bytes=24 * GIB,
+        gpu_count=1,
+    )
+    assert hw.is_linux is True
+    assert hw.is_tunable is True
+    assert hw.has_gpu is True
+    # 90% of 24 GiB VRAM = 21 GiB model weight budget
+    assert hw.recommended_max_memory == "21GiB"
+    # --cache-ram uses 64 GiB host RAM → 16384 MiB
+    assert hw.recommended_cache_ram_mb == 16384
+    assert hw.recommended_llama_defaults() == {
+        "n_gpu_layers": -1,
+        "flash_attn": "on",
+        "cache_reuse": 256,
+        "no_warmup": True,
+        "batch_size": 2048,
+        "ubatch_size": 512,
+        "threads": 12,
+        "cache_ram": 16384,
+    }
+
+
+def test_linux_small_vram_gpu_keeps_single_model_cap_but_tunes_host_cache() -> None:
+    # 10 GiB RTX 3080 (<16 GiB threshold) + 60 GiB host RAM
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=60 * GIB,
+        perf_cores=12,
+        gpu_backend="cuda",
+        gpu_name="NVIDIA GeForce RTX 3080",
+        gpu_vram_bytes=10 * GIB,
+        gpu_count=1,
+    )
+    # Avoids lifting max_loaded_models on small VRAM cards, while still tuning llama_server
+    assert hw.recommended_max_memory == "0"
+    assert "max_loaded_models" not in hw.recommended_config_overrides()
+    assert hw.recommended_llama_defaults()["cache_ram"] == 16384
+    assert hw.recommended_llama_defaults()["batch_size"] == 2048
+
+
+def test_linux_cpu_only_high_ram_server_budget() -> None:
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        perf_cores=16,
+    )
+    assert hw.has_gpu is False
+    # 80% of 64 GiB RAM = 51 GiB
+    assert hw.recommended_max_memory == "51GiB"
+    llama = hw.recommended_llama_defaults()
+    assert llama["threads"] == 16
+    assert llama["flash_attn"] == "on"
+    assert llama["cache_ram"] == 16384
+    # CPU-only omits GPU micro-batch overrides
+    assert "batch_size" not in llama
+
+
+def test_linux_hybrid_cpu_topology_counts_physical_p_cores_only(tmp_path: Path) -> None:
+    assert parse_cpulist("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
+
+    sysfs = tmp_path / "sys"
+    (sysfs / "devices" / "cpu_core").mkdir(parents=True)
+    (sysfs / "devices" / "cpu_atom").mkdir(parents=True)
+    # 4 physical P-cores with SMT (8 logical CPUs: 0-7) + 4 E-cores (8-11)
+    (sysfs / "devices" / "cpu_core" / "cpus").write_text("0-7\n")
+    (sysfs / "devices" / "cpu_atom" / "cpus").write_text("8-11\n")
+    for cpu in range(8):
+        topo = sysfs / "devices" / "system" / "cpu" / f"cpu{cpu}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "core_id").write_text(f"{cpu // 2}\n")
+        (topo / "physical_package_id").write_text("0\n")
+    for cpu in range(8, 12):
+        topo = sysfs / "devices" / "system" / "cpu" / f"cpu{cpu}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "core_id").write_text(f"{cpu}\n")
+        (topo / "physical_package_id").write_text("0\n")
+
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text("model name\t: Intel(R) Core(TM) i9-14900K\n")
+
+    brand, perf, eff, _ = _detect_linux_cpu(sysfs_root=sysfs, proc_cpuinfo=cpuinfo)
+    assert brand == "Intel(R) Core(TM) i9-14900K"
+    assert perf == 4
+    assert eff == 4
+
+
+def test_linux_nvidia_smi_and_nvml_mismatch_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("drove.hardware.shutil.which", lambda _: "/usr/bin/nvidia-smi")
+
+    # Multi-GPU success
+    monkeypatch.setattr(
+        "drove.hardware.subprocess.run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=0,
+            stdout="NVIDIA RTX A6000, 49140\nNVIDIA RTX A6000, 49140\n",
+            stderr="",
+        ),
+    )
+    name, vram, count, warn = _detect_nvidia_gpus()
+    assert name == "2x NVIDIA RTX A6000"
+    assert vram == 2 * 49140 * 1024**2
+    assert count == 2
+    assert warn is None
+
+    # NVML driver/library mismatch warning
+    monkeypatch.setattr(
+        "drove.hardware.subprocess.run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=18,
+            stdout="Failed to initialize NVML: Driver/library version mismatch\n",
+            stderr="",
+        ),
+    )
+    name, vram, count, warn = _detect_nvidia_gpus()
+    assert count == 0
+    assert warn is not None and "driver/library version mismatch" in warn.lower()
+
+
+def test_linux_amd_rocm_sysfs_detection(tmp_path: Path) -> None:
+    drm = tmp_path / "drm"
+    # card0: tiny 512 MiB iGPU carveout (ignored); card1: 24 GiB RX 7900 XTX; card1-DP-1: connector
+    for folder, vendor, vram_bytes, product in [
+        ("card0", "0x1002", 512 * 1024**2, "AMD Radeon Graphics"),
+        ("card1", "0x1002", 24 * GIB, "AMD Radeon RX 7900 XTX"),
+        ("card1-DP-1", "0x1002", 24 * GIB, "Connector"),
+    ]:
+        dev = drm / folder / "device"
+        dev.mkdir(parents=True)
+        (dev / "vendor").write_text(vendor)
+        (dev / "mem_info_vram_total").write_text(str(vram_bytes))
+        (dev / "product_name").write_text(product)
+
+    name, vram, count = _detect_amd_rocm_gpus(drm_root=drm)
+    assert name == "AMD Radeon RX 7900 XTX"
+    assert vram == 24 * GIB
+    assert count == 1
 
 
 def test_detect_hardware_reads_darwin_sysctl(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -199,7 +358,7 @@ def test_speculative_decoding_resolves_store_draft_and_counts_memory(tmp_path: P
 
     manager = ServerManager(
         _isolated_config(tmp_path, models_dir=models_dir, auto_tune=False, prompt_cache=False),
-        hardware=HardwareProfile("Linux", "x86_64", 32 * GIB),
+        hardware=HardwareProfile("FreeBSD", "x86_64", 32 * GIB),
     )
     args = manager._build_args(target, cfg, 8090)
     assert args[args.index("--model-draft") + 1] == str(draft)
@@ -353,6 +512,20 @@ def test_server_manager_passes_coreml_to_asr_on_apple_silicon(
     cmd = manager._build_asr_command("parakeet-tdt-0.6b-v3", primary, ModelConfig(), 9100)
     assert cmd[cmd.index("--device") + 1] == "coreml"
 
+    linux_cuda_hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=24 * GIB,
+        gpu_count=1,
+    )
+    cuda_mgr = ServerManager(
+        _isolated_config(tmp_path, models_dir=tmp_path / "models"), hardware=linux_cuda_hw
+    )
+    cuda_cmd = cuda_mgr._build_asr_command("parakeet-tdt-0.6b-v3", primary, ModelConfig(), 9101)
+    assert cuda_cmd[cuda_cmd.index("--device") + 1] == "cuda"
+
 
 # ── CLI: drove init, drove doctor, drove tune, and launchd plist ─────────────
 
@@ -438,6 +611,41 @@ def test_tune_previews_and_applies_mac_studio_settings(tmp_path: Path) -> None:
     assert reloaded.llama_server.threads == 16
     assert reloaded.llama_server.cache_type_k == "q8_0"
     assert reloaded.llama_server.cache_type_v == "q8_0"
+
+
+def test_linux_doctor_and_tune_with_vram_and_nvml_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linux_nvml_broken = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=60 * GIB,
+        chip_brand="AMD Ryzen 9 5900X",
+        perf_cores=12,
+        logical_cpus=24,
+        gpu_warning="NVIDIA driver/library version mismatch (NVML failed); reboot to restore CUDA.",
+    )
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda: linux_nvml_broken)
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+
+    doc = CliRunner().invoke(app, ["-c", str(cfg_path), "doctor"])
+    assert doc.exit_code == 0, doc.output
+    assert "12 physical (24 logical threads)" in doc.stdout
+    assert "driver/library version mismatch" in doc.output.lower()
+
+    # Tune for a 24 GiB Linux GPU workstation and apply
+    tuned = CliRunner().invoke(
+        app,
+        ["-c", str(cfg_path), "tune", "--platform", "linux", "--vram", "24GiB", "--apply"],
+    )
+    assert tuned.exit_code == 0, tuned.output
+    reloaded = load_config(cfg_path)
+    assert reloaded.max_loaded_models == 0
+    assert reloaded.max_memory == "21GiB"
+    assert reloaded.llama_server.threads == 12
+    assert reloaded.llama_server.cache_ram == 16384
+    assert reloaded.llama_server.flash_attn == "on"
 
 
 def test_launchd_plist_round_trips_valid_xml(tmp_path: Path) -> None:

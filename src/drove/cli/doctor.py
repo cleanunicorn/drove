@@ -5,14 +5,14 @@ from __future__ import annotations
 import importlib.util
 import shutil
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 from rich.text import Text
 
 from drove.cli.output import console, error, fields, heading, hint, section, success, table, warning
 from drove.config import Config, ConfigError, parse_size, set_config_value
-from drove.hardware import HardwareProfile, detect_hardware
+from drove.hardware import GpuBackend, HardwareProfile, detect_hardware
 
 _GIB = 1024**3
 
@@ -21,6 +21,15 @@ def _fmt_gib(num_bytes: int) -> str:
     if num_bytes <= 0:
         return "unknown"
     return f"{num_bytes / _GIB:.1f} GiB"
+
+
+def _budget_reason(hw: HardwareProfile) -> str:
+    if hw.is_apple_silicon:
+        return "Fit resident weights inside Metal wired memory (~10% KV headroom)"
+    if hw.gpu_vram_bytes > 0:
+        backend = (hw.gpu_backend or "GPU").upper()
+        return f"Fit resident weights inside {backend} VRAM (~10% KV headroom)"
+    return "Keep multiple models warm within ~80% of host RAM"
 
 
 def _flatten_recommendations(
@@ -41,13 +50,7 @@ def _flatten_recommendations(
             )
         )
     if "max_memory" in overrides:
-        rows.append(
-            (
-                "max_memory",
-                overrides["max_memory"],
-                "Fit resident weights inside Metal wired memory (~10% KV headroom)",
-            )
-        )
+        rows.append(("max_memory", overrides["max_memory"], _budget_reason(hw)))
     if keep_loaded:
         rows.append(
             (
@@ -58,15 +61,26 @@ def _flatten_recommendations(
         )
 
     llama = dict(overrides.get("llama_server") or {})
+    gpu_label = (
+        "Apple Silicon Metal GPU"
+        if hw.is_apple_silicon
+        else f"{(hw.gpu_backend or 'GPU').upper()} GPU"
+        if hw.has_gpu
+        else "GPU when available (no-op on CPU builds)"
+    )
     reasons = {
-        "n_gpu_layers": "Offload all layers to Apple Silicon Metal GPU",
-        "flash_attn": "Enable Metal Flash Attention for faster prefill & long contexts",
+        "n_gpu_layers": f"Offload layers to {gpu_label}",
+        "flash_attn": "Enable Flash Attention for faster prefill & lower KV bandwidth",
         "cache_reuse": "Shift & reuse KV blocks when agents edit mid-conversation",
-        "cache_ram": "Keep multiple long-context prompt caches warm in unified RAM",
-        "batch_size": "Larger Metal prefill batch throughput",
-        "ubatch_size": "Larger Metal physical micro-batch size",
-        "threads": "Pin CPU threads to P-cores (avoid macOS E-core stalls)",
-        "no_warmup": "Skip redundant startup forward pass on unified memory",
+        "cache_ram": "Keep multiple long-context prompt caches warm in host CPU RAM",
+        "batch_size": "Larger GPU prefill batch throughput",
+        "ubatch_size": "Larger GPU physical micro-batch size",
+        "threads": (
+            "Pin CPU threads to P-cores (avoid macOS E-core stalls)"
+            if hw.is_apple_silicon
+            else "Pin CPU threads to physical/P-cores (skip SMT & E-cores)"
+        ),
+        "no_warmup": "Skip redundant startup forward pass",
     }
     for key in (
         "n_gpu_layers",
@@ -106,8 +120,20 @@ def _current_value(conf: Config, dotted_key: str) -> object:
     return getattr(conf, leaf, None)
 
 
+def _cpu_cores_label(hw: HardwareProfile) -> str | None:
+    if hw.perf_cores is None:
+        return None
+    if hw.eff_cores is not None:
+        label = f"{hw.perf_cores} performance + {hw.eff_cores} efficiency"
+    else:
+        label = f"{hw.perf_cores} physical"
+    if hw.logical_cpus is not None and hw.logical_cpus > hw.perf_cores:
+        label += f" ({hw.logical_cpus} logical threads)"
+    return label
+
+
 def doctor(ctx: typer.Context) -> None:
-    """Inspect hardware, Apple Silicon Metal limits, and backend acceleration."""
+    """Inspect hardware, GPU/Metal limits, and backend acceleration."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
     hw = detect_hardware()
@@ -119,10 +145,8 @@ def doctor(ctx: typer.Context) -> None:
         ("Platform", f"{hw.os_name} ({hw.arch})"),
         ("Total RAM", _fmt_gib(hw.total_memory_bytes)),
     ]
-    if hw.perf_cores is not None:
-        cores = f"{hw.perf_cores} performance"
-        if hw.eff_cores is not None:
-            cores += f" + {hw.eff_cores} efficiency"
+    cores = _cpu_cores_label(hw)
+    if cores:
         hw_rows.append(("CPU cores", cores))
     if hw.is_apple_silicon:
         wired_note = (
@@ -133,6 +157,17 @@ def doctor(ctx: typer.Context) -> None:
         hw_rows.append(
             ("Metal GPU budget", f"{_fmt_gib(hw.effective_gpu_budget_bytes)} ({wired_note})")
         )
+    elif hw.gpu_vram_bytes > 0:
+        backend = (hw.gpu_backend or "gpu").upper()
+        hw_rows.append(
+            (
+                "GPU",
+                f"{hw.gpu_name or backend} · {_fmt_gib(hw.gpu_vram_bytes)} VRAM ({backend})",
+            )
+        )
+    elif hw.is_linux:
+        hw_rows.append(("GPU", "none detected (CPU mode)"))
+    if hw.recommended_max_memory != "0":
         hw_rows.append(("Recommended max_memory", hw.recommended_max_memory))
     fields(out, hw_rows)
 
@@ -194,6 +229,9 @@ def doctor(ctx: typer.Context) -> None:
         ],
     )
 
+    if hw.gpu_warning:
+        warning(hw.gpu_warning)
+
     if not llama_path:
         install_hint = (
             "brew install llama.cpp"
@@ -209,7 +247,7 @@ def doctor(ctx: typer.Context) -> None:
             "for larger models/KV caches: "
             f"sudo sysctl iogpu.wired_limit_mb={hw.recommended_wired_limit_mb} (reset with =0).",
         )
-    if hw.is_apple_silicon:
+    if hw.is_tunable:
         hint(out, "Preview or persist tuned settings: drove tune --apply")
 
 
@@ -219,9 +257,23 @@ def tune(
         str | None,
         typer.Option(
             "--memory",
-            help="Target unified memory size (e.g. '128GiB') to plan for another Mac.",
+            help="Target system/unified RAM size (e.g. '128GiB' or '64GiB').",
         ),
     ] = None,
+    vram: Annotated[
+        str | None,
+        typer.Option(
+            "--vram",
+            help="Target discrete GPU VRAM size on Linux (e.g. '24GiB', '48GiB').",
+        ),
+    ] = None,
+    target_platform: Annotated[
+        Literal["auto", "macos", "linux"],
+        typer.Option(
+            "--platform",
+            help="Target OS profile: auto (current host), macos, or linux.",
+        ),
+    ] = "auto",
     wired_limit_mb: Annotated[
         int | None,
         typer.Option(
@@ -232,7 +284,9 @@ def tune(
     ] = None,
     perf_cores: Annotated[
         int | None,
-        typer.Option("--perf-cores", min=1, help="Override performance-core thread count."),
+        typer.Option(
+            "--perf-cores", min=1, help="Override physical/performance-core thread count."
+        ),
     ] = None,
     keep_loaded: Annotated[
         bool,
@@ -253,7 +307,7 @@ def tune(
         typer.Option("--apply", help="Write recommended settings into config.toml."),
     ] = False,
 ) -> None:
-    """Recommend or apply high-throughput Apple Silicon / unified-memory settings."""
+    """Recommend or apply high-throughput Apple Silicon or Linux settings."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
     detected = detect_hardware()
@@ -269,37 +323,97 @@ def tune(
             error("--memory must be greater than zero.", next_step="Example: --memory 128GiB")
             raise typer.Exit(1)
 
-    # Allow planning a Mac Studio profile from any machine when --memory is given.
-    is_target_apple = detected.is_apple_silicon or memory is not None
+    target_vram = detected.gpu_vram_bytes
+    if vram is not None:
+        try:
+            target_vram = parse_size(vram)
+        except ValueError as exc:
+            error(str(exc), next_step="Example: drove tune --vram 24GiB")
+            raise typer.Exit(1) from None
+
+    # Pick OS/arch profile:
+    # - explicit --platform wins
+    # - --vram implies Linux discrete GPU when --platform is auto
+    # - --memory / --wired-limit-mb without --vram plans an Apple Silicon profile
+    # - no overrides tunes the detected current machine (Apple Silicon or Linux)
+    if target_platform == "macos":
+        os_name, arch = "Darwin", "arm64"
+    elif target_platform == "linux":
+        os_name, arch = "Linux", detected.arch if detected.is_linux else "x86_64"
+    elif vram is not None:
+        os_name, arch = "Linux", detected.arch if detected.is_linux else "x86_64"
+    elif memory is not None or wired_limit_mb is not None:
+        os_name, arch = "Darwin", "arm64"
+    else:
+        os_name, arch = detected.os_name, detected.arch
+
+    simulated = (
+        os_name != detected.os_name
+        or memory is not None
+        or vram is not None
+        or wired_limit_mb is not None
+    )
+    gpu_backend: GpuBackend | None
+    if os_name == "Darwin" and arch == "arm64":
+        gpu_backend = "metal"
+        target_vram = 0
+    elif target_vram > 0:
+        gpu_backend = detected.gpu_backend if detected.gpu_backend in {"cuda", "rocm"} else "cuda"
+    else:
+        gpu_backend = None
+
     hw = HardwareProfile(
-        os_name="Darwin" if is_target_apple else detected.os_name,
-        arch="arm64" if is_target_apple else detected.arch,
+        os_name=os_name,
+        arch=arch,
         total_memory_bytes=target_bytes,
-        chip_brand=detected.chip_brand if detected.is_apple_silicon and memory is None else None,
-        perf_cores=perf_cores if perf_cores is not None else detected.perf_cores,
-        eff_cores=detected.eff_cores if memory is None else None,
+        chip_brand=detected.chip_brand if not simulated else None,
+        perf_cores=perf_cores
+        if perf_cores is not None
+        else (None if simulated and os_name != detected.os_name else detected.perf_cores),
+        eff_cores=detected.eff_cores if not simulated else None,
+        logical_cpus=detected.logical_cpus if not simulated else None,
         wired_limit_mb=wired_limit_mb if wired_limit_mb is not None else detected.wired_limit_mb,
+        gpu_backend=gpu_backend,
+        gpu_name=detected.gpu_name if not simulated else None,
+        gpu_vram_bytes=target_vram,
+        gpu_count=detected.gpu_count if not simulated else (1 if target_vram > 0 else 0),
     )
 
-    if not hw.is_apple_silicon:
+    if not hw.is_tunable:
         warning(
-            "Host is not Apple Silicon; pass --memory 128GiB to preview or generate a "
-            "Mac Studio profile."
+            "Unsupported host for automatic tuning; pass --memory 128GiB or --platform linux "
+            "to preview a profile."
         )
         return
 
     rows = _flatten_recommendations(hw, keep_loaded=keep_loaded, kv_quant=kv_quant)
     out = console()
-    subtitle = hw.chip_brand or f"Apple Silicon · {_fmt_gib(hw.total_memory_bytes)}"
-    heading(out, "Tuning plan", subtitle)
-    fields(
-        out,
-        [
+    if hw.is_apple_silicon:
+        subtitle = hw.chip_brand or f"Apple Silicon · {_fmt_gib(hw.total_memory_bytes)}"
+        summary_fields = [
             ("Unified memory", _fmt_gib(hw.total_memory_bytes)),
             ("Metal GPU ceiling", _fmt_gib(hw.effective_gpu_budget_bytes)),
             ("Model weight budget", hw.recommended_max_memory),
-        ],
-    )
+        ]
+    else:
+        subtitle = hw.chip_brand or f"Linux ({hw.arch}) · {_fmt_gib(hw.total_memory_bytes)}"
+        gpu_summary = (
+            f"{hw.gpu_name or (hw.gpu_backend or 'GPU').upper()} · {_fmt_gib(hw.gpu_vram_bytes)}"
+            if hw.gpu_vram_bytes > 0
+            else "CPU mode (no discrete GPU detected)"
+        )
+        summary_fields = [
+            ("Host RAM", _fmt_gib(hw.total_memory_bytes)),
+            ("GPU VRAM", gpu_summary),
+            (
+                "Model weight budget",
+                hw.recommended_max_memory
+                if hw.recommended_max_memory != "0"
+                else "single-model default",
+            ),
+        ]
+    heading(out, "Tuning plan", subtitle)
+    fields(out, summary_fields)
 
     plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
     plan_table.columns[0].style = "cyan"
@@ -316,6 +430,8 @@ def tune(
             f"sudo sysctl iogpu.wired_limit_mb={hw.recommended_wired_limit_mb}, "
             f"then re-run drove tune --wired-limit-mb {hw.recommended_wired_limit_mb} --apply",
         )
+    if detected.gpu_warning and not simulated:
+        warning(detected.gpu_warning)
 
     if not apply:
         hint(out, f"Write these settings to {cfg_path}: add --apply")

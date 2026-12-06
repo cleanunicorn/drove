@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.18.0 (2026-12-06)
+
 ### Added
 
 - Added an option in chat tool confirmations to allow all tools for the current

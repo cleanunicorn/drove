@@ -23,6 +23,11 @@ weights for speech-to-text; text-to-speech repositories keep their engine's own
 files. It never converts raw PyTorch checkpoints: a non-MLX repository that only
 holds safetensors, `.bin` or `.pt` files is refused before anything is
 downloaded. Look for a `-GGUF` or `mlx-community` build of the model instead.
+The MLX backend serves text-generation models only (via mlx-lm): an MLX repository
+tagged for another task, such as Whisper speech recognition or a vision-language
+model, is refused unless you pass `--backend mlx`, and one without `config.json`
+and a tokenizer is always refused. MLX models answer in plain text; they ignore
+a request's `tools`.
 
 ```bash
 # Native Apple Silicon MLX model
@@ -139,6 +144,10 @@ drove models config qwen draft_max 16
 # Model-free n-gram lookup (ideal for code edits and agent loops)
 drove models config qwen spec_type ngram-simple
 ```
+
+The draft must use the same format as its model: a GGUF draft for a
+llama-server model, an MLX draft for an MLX model. A mismatched draft fails the
+request before any loaded model is evicted.
 
 Effective values are resolved in this order, highest priority first:
 

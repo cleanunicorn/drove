@@ -19,7 +19,10 @@ import pytest
 
 from drove.backend import BACKEND_ASR, BACKEND_LLAMA, BACKEND_TTS
 from drove.config import Config
+from drove.hardware import HardwareProfile
+from drove.model_config import ModelConfig, set_model_config_key
 from drove.server_manager import ServerManager, _estimate_model_memory, _ModelInstance
+from tests.hardware_helpers import GIB, isolated_config, mac_studio_128gb
 
 
 def make_config(tmp_path: Path) -> Config:
@@ -1874,3 +1877,206 @@ async def test_drain_cancelled_while_relocking_keeps_lock_ownership(tmp_path: Pa
         await asyncio.gather(request, return_exceptions=True)
         if manager._lock.locked():
             manager._lock.release()
+
+
+# ── Hardware auto-tuning, multi-model residency, speculative decoding ────────
+
+
+def test_server_manager_auto_tunes_llama_args_on_mac_studio(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    model = models_dir / "qwen.gguf"
+    model.write_bytes(b"x" * 1024)
+
+    # Auto-tuning is opt-in: the default config adds no hardware flags.
+    default_mgr = ServerManager(
+        isolated_config(tmp_path, models_dir=models_dir, prompt_cache=False),
+        hardware=mac_studio_128gb(),
+    )
+    default_args = default_mgr._build_args(model, ModelConfig(), 8081)
+    for flag in ("--flash-attn", "--cache-reuse", "--cache-ram", "--batch-size", "--no-warmup"):
+        assert flag not in default_args
+
+    config = isolated_config(tmp_path, models_dir=models_dir, prompt_cache=False, auto_tune=True)
+    manager = ServerManager(config, hardware=mac_studio_128gb())
+    args = manager._build_args(model, ModelConfig(), 8081)
+
+    assert args[args.index("--flash-attn") + 1] == "on"
+    assert args[args.index("--cache-reuse") + 1] == "256"
+    assert args[args.index("--cache-ram") + 1] == "32768"
+    assert args[args.index("--batch-size") + 1] == "2048"
+    assert args[args.index("--ubatch-size") + 1] == "512"
+    assert args[args.index("--threads") + 1] == "12"
+    assert "--no-warmup" in args
+
+    # Per-model sidecar overrides win cleanly over hardware defaults
+    override = ModelConfig(flash_attn="off", threads=8, cache_reuse=512)
+    overridden_args = manager._build_args(model, override, 8081)
+    assert overridden_args[overridden_args.index("--flash-attn") + 1] == "off"
+    assert overridden_args[overridden_args.index("--threads") + 1] == "8"
+    assert overridden_args[overridden_args.index("--cache-reuse") + 1] == "512"
+
+
+def test_server_manager_lifts_single_model_cap_on_mac_studio_unless_explicit(
+    tmp_path: Path,
+) -> None:
+    models_dir = tmp_path / "models"
+    hw = mac_studio_128gb()
+
+    # Default (auto_tune off) keeps the single-model cap even on a Mac Studio
+    default_mgr = ServerManager(isolated_config(tmp_path, models_dir=models_dir), hardware=hw)
+    assert default_mgr._effective_eviction_limits() == (1, 0, "0")
+
+    # auto_tune with unset limits → multi-model residency bounded by 86 GiB Metal budget
+    auto_mgr = ServerManager(
+        isolated_config(tmp_path, models_dir=models_dir, auto_tune=True), hardware=hw
+    )
+    assert auto_mgr._effective_eviction_limits() == (0, 86 * GIB, "86GiB")
+
+    # Explicit max_loaded_models in config wins over auto_tune
+    explicit_mgr = ServerManager(
+        isolated_config(tmp_path, models_dir=models_dir, max_loaded_models=2, auto_tune=True),
+        hardware=hw,
+    )
+    assert explicit_mgr._effective_eviction_limits() == (2, 0, "0")
+
+    # auto_tune=False restores single-model default
+    untuned_mgr = ServerManager(
+        isolated_config(tmp_path, models_dir=models_dir, auto_tune=False), hardware=hw
+    )
+    assert untuned_mgr._effective_eviction_limits() == (1, 0, "0")
+
+
+def test_idle_timeout_zero_keeps_model_loaded(tmp_path: Path) -> None:
+    config = isolated_config(tmp_path, models_dir=tmp_path / "models", idle_timeout_seconds=0)
+    manager = ServerManager(config)
+    model = tmp_path / "models" / "m.gguf"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"x")
+
+    proc = MagicMock(returncode=None, stderr=None)
+    from drove.server_manager import _ModelInstance
+
+    inst = _ModelInstance("m", proc, 9001, model, manager._get_config_mtimes(model))
+    inst.last_request_time -= 999_999
+    assert manager._idle_stop_reason(inst) is None
+
+    # Config edits still trigger a reload when idle
+    model.with_suffix(".toml").write_text("ctx_size = 8192\n")
+    assert manager._idle_stop_reason(inst) == "config"
+
+
+# ── Speculative decoding (draft models + n-gram lookup) ──────────────────────
+
+
+def test_speculative_decoding_resolves_store_draft_and_counts_memory(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    target = models_dir / "big.gguf"
+    target.write_bytes(b"t" * 1000)
+    draft_dir = models_dir / "org" / "draft"
+    draft_dir.mkdir(parents=True)
+    draft = draft_dir / "small.gguf"
+    draft.write_bytes(b"d" * 250)
+
+    cfg = set_model_config_key(target, "model_draft", "org/draft")
+    cfg = set_model_config_key(target, "draft_max", "16")
+    cfg = set_model_config_key(target, "draft_min", "2")
+    cfg = set_model_config_key(target, "draft_p_min", "0.75")
+
+    assert _estimate_model_memory(target, cfg, models_dir) == 1250
+
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=models_dir, auto_tune=False, prompt_cache=False),
+        hardware=HardwareProfile("FreeBSD", "x86_64", 32 * GIB),
+    )
+    args = manager._build_args(target, cfg, 8090)
+    assert args[args.index("--model-draft") + 1] == str(draft)
+    # Offloads draft layers to GPU automatically when target uses GPU offload
+    assert args[args.index("--gpu-layers-draft") + 1] == "-1"
+    assert args[args.index("--spec-draft-n-max") + 1] == "16"
+    assert args[args.index("--spec-draft-n-min") + 1] == "2"
+    assert args[args.index("--spec-draft-p-min") + 1] == "0.75"
+
+
+def test_speculative_decoding_ngram_lookup_flags(tmp_path: Path) -> None:
+    model = tmp_path / "coder.gguf"
+    model.write_bytes(b"x")
+    cfg = set_model_config_key(model, "spec_type", "ngram-simple")
+    cfg = set_model_config_key(model, "spec_ngram_size_n", "12")
+    cfg = set_model_config_key(model, "spec_ngram_size_m", "48")
+    args = cfg.to_llama_args()
+    assert args[args.index("--spec-type") + 1] == "ngram-simple"
+    assert args[args.index("--spec-ngram-simple-size-n") + 1] == "12"
+    assert args[args.index("--spec-ngram-simple-size-m") + 1] == "48"
+
+    with pytest.raises(ValueError):
+        set_model_config_key(model, "spec_type", "invalid-spec")
+
+
+def test_speculative_ngram_mod_flags() -> None:
+    config = ModelConfig(spec_type="ngram-mod", draft_min=16, draft_max=32, spec_ngram_size_n=12)
+    args = config.to_llama_args()
+    assert args[args.index("--spec-ngram-mod-n-min") + 1] == "16"
+    assert args[args.index("--spec-ngram-mod-n-max") + 1] == "32"
+    assert args[args.index("--spec-ngram-mod-n-match") + 1] == "12"
+
+
+def test_speculative_draft_context_override_is_rejected() -> None:
+    with pytest.raises(ValueError, match="ctx_size_draft"):
+        ModelConfig(ctx_size_draft=4096).to_llama_args()
+
+
+def test_linux_auto_tune_pins_selected_physical_cpus(tmp_path: Path) -> None:
+    hardware = HardwareProfile("Linux", "x86_64", 32 * GIB, perf_cores=2, preferred_cpus=(2, 5))
+    manager = ServerManager(isolated_config(tmp_path, auto_tune=True), hardware=hardware)
+    args = manager._build_args(tmp_path / "model.gguf", ModelConfig(), 8081)
+    assert args[args.index("--cpu-mask") + 1] == "0x24"
+    assert args[args.index("--cpu-strict") + 1] == "1"
+    assert args[args.index("--threads") + 1] == "2"
+
+
+def test_speculative_draft_rejects_outside_models_dir(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    outside = tmp_path / "secret.gguf"
+    outside.write_bytes(b"s")
+    target = models_dir / "big.gguf"
+    target.write_bytes(b"t")
+    target.with_suffix(".toml").write_text(f'model_draft = "{outside}"\n')
+
+    manager = ServerManager(isolated_config(tmp_path, models_dir=models_dir, auto_tune=False))
+    with pytest.raises(ValueError, match="Draft model"):
+        manager._prepare_start("big")
+
+
+def test_server_manager_passes_coreml_to_asr_on_apple_silicon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drove.server_manager._onnx_asr_available", lambda: True)
+    models_dir = tmp_path / "models" / "parakeet-tdt-0.6b-v3"
+    models_dir.mkdir(parents=True)
+    primary = models_dir / "encoder.onnx"
+    primary.write_bytes(b"onnx")
+
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
+        hardware=mac_studio_128gb(),
+    )
+    cmd = manager._build_asr_command("parakeet-tdt-0.6b-v3", primary, ModelConfig(), 9100)
+    assert cmd[cmd.index("--device") + 1] == "coreml"
+
+    linux_cuda_hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=24 * GIB,
+        gpu_count=1,
+    )
+    cuda_mgr = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
+        hardware=linux_cuda_hw,
+    )
+    cuda_cmd = cuda_mgr._build_asr_command("parakeet-tdt-0.6b-v3", primary, ModelConfig(), 9101)
+    assert cuda_cmd[cuda_cmd.index("--device") + 1] == "cuda"

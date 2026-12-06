@@ -71,19 +71,44 @@ def parse_cpulist(spec: str) -> list[int]:
     return sorted(cpus)
 
 
+def _physical_core_key(topo: Path) -> tuple[int, ...] | None:
+    """Identify the physical core a logical CPU belongs to (None = unknown).
+
+    The SMT sibling list names the core directly. ``core_id`` alone is not
+    unique: arm64 restarts it in every cluster (an RK3588 reports core_id 0-3
+    for both its A55 and A76 clusters, all in package 0), so the fallback key
+    includes ``cluster_id`` when the kernel exposes it.
+    """
+    for name in ("core_cpus_list", "thread_siblings_list"):
+        try:
+            siblings = parse_cpulist((topo / name).read_text())
+        except OSError, ValueError:
+            continue
+        if siblings:
+            return tuple(siblings)
+    try:
+        core = int((topo / "core_id").read_text())
+        package = int((topo / "physical_package_id").read_text())
+    except OSError, ValueError:
+        return None
+    try:
+        cluster = int((topo / "cluster_id").read_text())
+    except OSError, ValueError:
+        cluster = -1
+    if min(core, package) < 0:
+        return None
+    return (-1, package, cluster, core)  # The -1 keeps it apart from sibling lists.
+
+
 def _physical_core_cpus(cpus: list[int], sysfs_root: Path) -> tuple[int, ...]:
     """Select one logical CPU per physical core when topology is available."""
-    cores: dict[tuple[int, int], int] = {}
+    cores: dict[tuple[int, ...], int] = {}
     for cpu in cpus:
         topo = sysfs_root / "devices" / "system" / "cpu" / f"cpu{cpu}" / "topology"
-        try:
-            core = int((topo / "core_id").read_text())
-            package = int((topo / "physical_package_id").read_text())
-        except OSError, ValueError:
+        key = _physical_core_key(topo)
+        if key is None:
             return ()
-        if min(core, package) < 0:
-            return ()
-        cores.setdefault((package, core), cpu)
+        cores.setdefault(key, cpu)
     return tuple(cores.values())
 
 

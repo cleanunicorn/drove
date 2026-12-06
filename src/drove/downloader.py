@@ -112,6 +112,12 @@ _TTS_SUPPORT_EXTS = {".json", ".txt", ".model", ".tiktoken", ".yaml", ".yml", ".
 # Apple Silicon MLX weights and tokenizer/config support files.
 _MLX_WEIGHT_EXTS = {".safetensors"}
 _MLX_SUPPORT_EXTS = {".json", ".txt", ".model", ".tiktoken", ".yaml", ".yml", ".jinja"}
+# mlx-lm needs config.json and a tokenizer; Whisper and most embedding repos ship neither.
+_MLX_TOKENIZER_FILES = {"tokenizer.json", "tokenizer.model", "tokenizer_config.json"}
+# HuggingFace pipeline tags of models mlx-lm can serve. Repos with another tag
+# (speech recognition, vision-language, embeddings) are not text models; a
+# repo without a tag is judged by its files alone.
+_MLX_TEXT_PIPELINES = {"text-generation", "text2text-generation", "conversational"}
 
 # ONNX weights (".data" covers external-data files like model.onnx.data).
 _ONNX_EXTS = {".onnx", ".onnx_data", ".data"}
@@ -637,7 +643,7 @@ def resolve_download(
                 "MLX repositories publish one quantization per repo (e.g. "
                 "mlx-community/Qwen3-32B-4bit); omit :QUANT."
             )
-        return _resolve_mlx_download(repo_id, name_override)
+        return _resolve_mlx_download(repo_id, name_override, explicit=backend == "mlx")
     files, mmproj_files, extra_files = _fetch_files_with_sizes(repo_id, backend)
     if backend == "asr" and not is_onnx_files(files):
         raise ValueError(f"No ONNX model weights found in repo '{repo_id}'.")
@@ -796,15 +802,42 @@ def _try_resolve_tagged_mlx(
             "MLX repositories publish one quantization per repo (e.g. "
             "mlx-community/Qwen3-32B-4bit); omit :QUANT."
         )
-    return _build_mlx_plan(repo_id, info, name_override)
+    return _build_mlx_plan(repo_id, info, name_override, explicit=False)
 
 
-def _resolve_mlx_download(repo_id: str, name: str | None) -> DownloadPlan:
+def _resolve_mlx_download(repo_id: str, name: str | None, *, explicit: bool) -> DownloadPlan:
     info = HfApi().model_info(repo_id, files_metadata=True)
-    return _build_mlx_plan(repo_id, info, name)
+    return _build_mlx_plan(repo_id, info, name, explicit=explicit)
 
 
-def _build_mlx_plan(repo_id: str, info: object, name: str | None) -> DownloadPlan:
+def _check_mlx_text_model(repo_id: str, info: object, *, explicit: bool) -> None:
+    """Reject MLX repos the mlx-lm worker cannot serve as a text model.
+
+    ``mlx-community`` also publishes Whisper, vision-language and embedding
+    conversions; registering one would list a chat model whose every request
+    fails. ``--backend mlx`` skips the pipeline-tag check (the tag can be
+    missing or wrong), but never the files mlx-lm needs to load at all.
+    """
+    # Files first: when they are missing, --backend mlx cannot help, so the
+    # pipeline-tag message (which suggests it) would mislead.
+    names = {PurePosixPath(f.rfilename).name for f in getattr(info, "siblings", None) or []}
+    if "config.json" not in names or not names & _MLX_TOKENIZER_FILES:
+        raise ValueError(
+            f"'{repo_id}' is not an mlx-lm text model: it needs config.json and a tokenizer "
+            "(tokenizer.json, tokenizer.model or tokenizer_config.json)."
+        )
+    pipeline = getattr(info, "pipeline_tag", None)
+    if not explicit and isinstance(pipeline, str) and pipeline not in _MLX_TEXT_PIPELINES:
+        raise ValueError(
+            f"'{repo_id}' is an MLX {pipeline} model; drove's MLX backend serves "
+            "text-generation models only (pass --backend mlx to download it anyway)."
+        )
+
+
+def _build_mlx_plan(
+    repo_id: str, info: object, name: str | None, *, explicit: bool
+) -> DownloadPlan:
+    _check_mlx_text_model(repo_id, info, explicit=explicit)
     local_name = validate_model_name(name if name is not None else repo_id)
     weights: dict[str, int] = {}
     support: dict[str, int] = {}

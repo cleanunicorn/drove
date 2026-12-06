@@ -90,11 +90,7 @@ class MlxEngine(Protocol):
     ``generate_stream`` must check ``cancel`` between steps and stop once it is set.
     """
 
-    def format_chat(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-    ) -> list[int]: ...
+    def format_chat(self, messages: list[dict[str, Any]]) -> list[int]: ...
 
     def encode_text(self, prompt: str) -> list[int]: ...
 
@@ -370,14 +366,15 @@ class MlxLmRuntime:
 
     # ── Tokenization ──────────────────────────────────────────────────────────
 
-    def format_chat(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-    ) -> list[int]:
-        """Render and tokenize a chat; template failures surface as ``ValueError``."""
+    def format_chat(self, messages: list[dict[str, Any]]) -> list[int]:
+        """Render and tokenize a chat; template failures surface as ``ValueError``.
+
+        Request ``tools`` are never rendered: this worker cannot parse tool calls
+        out of the output, so a model told it may call tools would hand the
+        client raw tool-call markup as plain text.
+        """
         try:
-            return self._apply_chat_template(messages, tools)
+            return self._apply_chat_template(messages)
         except ValueError:
             raise
         except Exception as exc:
@@ -385,20 +382,11 @@ class MlxLmRuntime:
                 raise ValueError(f"Chat template error: {exc}") from exc
             raise
 
-    def _apply_chat_template(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-    ) -> list[int]:
+    def _apply_chat_template(self, messages: list[dict[str, Any]]) -> list[int]:
         if hasattr(self._tokenizer, "apply_chat_template"):
-            kwargs: dict[str, Any] = {"tokenize": True, "add_generation_prompt": True}
-            if tools:
-                try:
-                    tokens = self._tokenizer.apply_chat_template(messages, tools=tools, **kwargs)
-                    return [int(t) for t in tokens]
-                except TypeError:
-                    pass
-            tokens = self._tokenizer.apply_chat_template(messages, **kwargs)
+            tokens = self._tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True
+            )
             return [int(t) for t in tokens]
         rendered = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
         return self.encode_text(rendered + "\nassistant:")
@@ -876,11 +864,10 @@ def create_mlx_app(
     async def chat_completions(request: Request) -> Response:
         body = await _read_json_object(request)
         messages = _normalize_messages(body.get("messages"))
-        tools = body.get("tools") if isinstance(body.get("tools"), list) else None
+        # ``tools`` are ignored (see MlxLmRuntime.format_chat): the model answers in
+        # plain text, which keeps clients that always send tools (drove chat) working.
         parsed = parse_sampling(body, ("max_tokens", "max_completion_tokens"))
-        prompt_tokens = await _tokenize(
-            tokenize_lock, lambda: engine.format_chat(messages, tools=tools)
-        )
+        prompt_tokens = await _tokenize(tokenize_lock, lambda: engine.format_chat(messages))
         params = build_params(parsed, len(prompt_tokens), DEFAULT_CHAT_MAX_TOKENS)
 
         resp_model = str(body.get("model") or model_name)

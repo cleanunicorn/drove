@@ -11,10 +11,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from drove.backend import BACKEND_ASR, BACKEND_LLAMA
+from drove.backend import BACKEND_ASR, BACKEND_LLAMA, BACKEND_MLX
 from drove.config import Config
 from drove.model_config import ModelConfig
-from drove.server_manager import ServerManager, _ModelInstance, _prompt_cache_slug
+from drove.server_manager import (
+    MLX_STOP_TIMEOUT_SECONDS,
+    STOP_TIMEOUT_SECONDS,
+    ServerManager,
+    _ModelInstance,
+    _prompt_cache_slug,
+)
 
 
 def make_config(tmp_path: Path, **overrides: Any) -> Config:
@@ -149,6 +155,58 @@ def test_prune_prompt_cache_sweeps_every_model(tmp_path: Path) -> None:
     assert not stale_a.exists()
     assert not stale_b.exists()
     assert fresh.exists()
+
+
+def test_abandoned_mlx_temp_files_are_pruned_even_without_ttl(tmp_path: Path) -> None:
+    # A temp file older than the MLX stop timeout is a save that was killed: it
+    # can be many GB, so it goes whatever the TTL. A recent one may be a save
+    # still in progress and stays, as does the finished cache with TTL 0.
+    manager = ServerManager(make_config(tmp_path, prompt_cache_ttl_seconds=0))
+    cache_dir = manager._prompt_cache_dir_for("org/mymodel")
+    abandoned = write_cache_file(
+        cache_dir,
+        ".mlx-cache.0123abcd.tmp.safetensors",
+        age_seconds=MLX_STOP_TIMEOUT_SECONDS + 60,
+    )
+    in_progress = write_cache_file(cache_dir, ".mlx-cache.4567ef01.tmp.safetensors")
+    finished = write_cache_file(cache_dir, "mlx-cache.safetensors", age_seconds=10_000_000)
+
+    manager._prepare_prompt_cache_dir("org/mymodel")
+
+    assert not abandoned.exists()
+    assert in_progress.exists()
+    assert finished.exists()
+
+
+@pytest.mark.parametrize(
+    ("backend", "timeout", "label"),
+    [
+        (BACKEND_LLAMA, STOP_TIMEOUT_SECONDS, "llama-server"),
+        (BACKEND_MLX, MLX_STOP_TIMEOUT_SECONDS, "mlx worker"),
+    ],
+)
+async def test_terminate_gives_mlx_time_to_save_its_cache(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    backend: str,
+    timeout: float,
+    label: str,
+) -> None:
+    manager = ServerManager(make_config(tmp_path, prompt_cache=False))
+    inst = make_instance(tmp_path, backend=backend)
+    inst.process.wait = AsyncMock(return_value=0)
+    timeouts: list[float] = []
+
+    async def fake_wait_for(aw: Any, timeout: float) -> Any:
+        timeouts.append(timeout)
+        return await aw
+
+    caplog.set_level("INFO", logger="drove.server_manager")
+    with patch("drove.server_manager.asyncio.wait_for", new=fake_wait_for):
+        await manager._terminate(inst)
+
+    assert timeouts == [timeout]
+    assert f"Stopping {label} (model=org/mymodel" in caplog.text
 
 
 def test_prune_prompt_cache_noop_when_disabled(tmp_path: Path) -> None:

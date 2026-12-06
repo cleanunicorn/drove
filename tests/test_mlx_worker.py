@@ -141,6 +141,8 @@ def test_explicit_download_backend_selects_matching_format(monkeypatch: pytest.M
         SimpleNamespace(rfilename="model.gguf", size=100),
         SimpleNamespace(rfilename="model.onnx", size=100),
         SimpleNamespace(rfilename="model.safetensors", size=100),
+        SimpleNamespace(rfilename="config.json", size=10),
+        SimpleNamespace(rfilename="tokenizer.json", size=10),
     ]
     info = SimpleNamespace(siblings=siblings, tags=["mlx"], library_name="mlx")
     monkeypatch.setattr("drove.downloader.HfApi.model_info", lambda self, repo, **kw: info)
@@ -153,6 +155,53 @@ def test_explicit_download_backend_selects_matching_format(monkeypatch: pytest.M
     info.siblings = [siblings[0]]
     with pytest.raises(ValueError, match="ONNX"):
         resolve_download(repo, backend="asr")
+
+
+@pytest.mark.parametrize(
+    ("pipeline_tag", "files"),
+    [
+        # mlx-community/whisper-large-v3-turbo: no tokenizer, speech pipeline
+        ("automatic-speech-recognition", ["weights.safetensors", "config.json"]),
+        # A vision-language conversion has a tokenizer but is not text-only
+        (
+            "image-text-to-text",
+            ["model.safetensors", "config.json", "tokenizer.json", "preprocessor_config.json"],
+        ),
+        # Untagged, but nothing mlx-lm could load
+        (None, ["weights.safetensors", "config.json"]),
+    ],
+)
+def test_mlx_download_rejects_repos_that_are_not_text_models(
+    monkeypatch: pytest.MonkeyPatch, pipeline_tag: str | None, files: list[str]
+) -> None:
+    siblings = [SimpleNamespace(rfilename=f, size=10) for f in files]
+    info = SimpleNamespace(
+        siblings=siblings, tags=["mlx"], library_name="mlx", pipeline_tag=pipeline_tag
+    )
+    monkeypatch.setattr("drove.downloader.HfApi.model_info", lambda self, repo, **kw: info)
+
+    with pytest.raises(ValueError, match="text"):
+        resolve_download("mlx-community/not-a-chat-model")
+
+
+def test_mlx_download_backend_flag_overrides_pipeline_tag_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = ["model.safetensors", "config.json", "tokenizer_config.json"]
+    siblings = [SimpleNamespace(rfilename=f, size=10) for f in files]
+    info = SimpleNamespace(
+        siblings=siblings, tags=["mlx"], library_name="mlx", pipeline_tag="image-text-to-text"
+    )
+    monkeypatch.setattr("drove.downloader.HfApi.model_info", lambda self, repo, **kw: info)
+
+    repo = "mlx-community/gemma-3-4b-it-4bit"
+    with pytest.raises(ValueError, match="--backend mlx"):
+        resolve_download(repo)
+    assert resolve_download(repo, backend="mlx").is_mlx
+
+    info.siblings = [siblings[0]]
+    with pytest.raises(ValueError, match="needs config.json and a tokenizer"):
+        resolve_download(repo, backend="mlx")
 
 
 def test_mlx_direct_draft_directory_counts_weight_shards(tmp_path: Path) -> None:
@@ -240,9 +289,7 @@ class FakeMlxEngine:
         self.max_tokens_seen: list[int] = []
         self.format_threads: list[int] = []
 
-    def format_chat(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
-    ) -> list[int]:
+    def format_chat(self, messages: list[dict[str, Any]]) -> list[int]:
         self.format_threads.append(threading.get_ident())
         text = "|".join(f"{m['role']}:{m.get('content', '')}" for m in messages)
         return [ord(c) for c in text]
@@ -422,11 +469,43 @@ async def test_mlx_worker_rejects_image_and_audio_content_parts() -> None:
     assert engine.max_tokens_seen == [4096]
 
 
+async def test_mlx_worker_answers_tool_requests_in_plain_text() -> None:
+    # The worker cannot parse tool calls, so it never offers tools to the model;
+    # clients that always send them (drove chat) still get a plain answer.
+    engine = FakeMlxEngine()
+    app = create_mlx_app(engine, model_name="qwen-mlx")
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    async with _client(app) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "Hi"}], "tools": tools},
+        )
+    assert resp.status_code == 200
+    message = resp.json()["choices"][0]["message"]
+    assert message == {"role": "assistant", "content": "Hello world!"}
+
+
+def test_mlx_runtime_never_renders_tools_into_the_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    class RecordingTokenizer(FakeMlx.Tokenizer):
+        def apply_chat_template(self, messages: list[dict[str, Any]], **kw: Any) -> list[int]:
+            seen.append(kw)
+            return super().apply_chat_template(messages, **kw)
+
+    fake = FakeMlx()
+    fake.Tokenizer = RecordingTokenizer  # type: ignore[misc]
+    fake.install(monkeypatch)
+    runtime = MlxLmRuntime(tmp_path)
+    runtime.format_chat([{"role": "user", "content": "Hi"}])
+    assert seen == [{"tokenize": True, "add_generation_prompt": True}]
+
+
 async def test_mlx_worker_maps_chat_template_errors_to_400() -> None:
     class RejectingEngine(FakeMlxEngine):
-        def format_chat(
-            self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
-        ) -> list[int]:
+        def format_chat(self, messages: list[dict[str, Any]]) -> list[int]:
             raise ValueError("Chat template error: Conversation roles must alternate")
 
     app = create_mlx_app(RejectingEngine(), model_name="qwen-mlx")
@@ -927,3 +1006,43 @@ def test_mlx_runtime_drops_top_k_at_or_above_vocab_size(
     list(runtime.generate_stream([1, 2], max_tokens=4, temp=0.7, top_p=1.0, top_k=5000))
     list(runtime.generate_stream([3, 4], max_tokens=4, temp=0.7, top_p=1.0, top_k=40))
     assert [a["top_k"] for a in fake.sampler_args] == [0, 40]
+
+
+# ── Draft model backend validation ───────────────────────────────────────────
+
+
+def test_prepare_start_rejects_gguf_draft_for_mlx_model(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    marker = _make_mlx_model(models_dir, "qwen-mlx")
+    (models_dir / "qwen-draft.gguf").write_bytes(b"gguf")
+    marker.with_name("model.toml").write_text('backend = "mlx"\nmodel_draft = "qwen-draft"\n')
+
+    mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir, auto_tune=False))
+    with pytest.raises(ValueError, match="uses the llama backend.*needs an MLX model"):
+        mgr._prepare_start("qwen-mlx")
+
+
+def test_prepare_start_rejects_mlx_draft_for_gguf_model(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    _make_mlx_model(models_dir, "qwen-draft-mlx")
+    (models_dir / "big.gguf").write_bytes(b"gguf")
+    (models_dir / "big.toml").write_text('model_draft = "qwen-draft-mlx"\n')
+
+    mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir, auto_tune=False))
+    with pytest.raises(ValueError, match="uses the mlx backend.*needs a GGUF model"):
+        mgr._prepare_start("big")
+
+
+def test_prepare_start_accepts_matching_drafts(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    marker = _make_mlx_model(models_dir, "qwen-mlx")
+    draft_dir = _make_mlx_model(models_dir, "qwen-draft-mlx").parent
+    (models_dir / "big.gguf").write_bytes(b"gguf")
+    (models_dir / "small.gguf").write_bytes(b"gguf")
+    (models_dir / "big.toml").write_text('model_draft = "small"\n')
+    # A draft given as an MLX model directory, not a store name.
+    marker.with_name("model.toml").write_text(f'backend = "mlx"\nmodel_draft = "{draft_dir}"\n')
+
+    mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir, auto_tune=False))
+    assert mgr._prepare_start("qwen-mlx")[2] == BACKEND_MLX
+    assert mgr._prepare_start("big")[2] == "llama"

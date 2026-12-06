@@ -7,27 +7,37 @@
 - Added opt-in Apple Silicon and Linux hardware auto-tuning (`drove init --auto-tune`,
   `drove tune --apply`, or `auto_tune = true`): detects Metal unified memory, NVIDIA CUDA (`nvidia-smi`), and AMD
   ROCm sysfs VRAM budgets, lifts the single-model eviction cap when sufficient GPU/host
-  memory is available, sizes the CPU thread pool using physical or performance cores,
-  sets CPU affinity on Linux where topology is available, and enables Flash Attention, KV block shifting
+  memory is available, sizes the CPU thread pool using physical or performance cores
+  (counting each core once, including on ARM chips whose CPU clusters reuse core IDs),
+  binds llama-server threads to the selected physical CPUs on Linux where topology and
+  affinity are available, and enables Flash Attention, KV block shifting
   (`cache_reuse`), and host-RAM prompt caching (`cache_ram`).
 - Added a native Apple Silicon MLX backend (`backend = "mlx"` and `.mlx` model markers)
-  with `mlx-community/*` Hugging Face downloads, OpenAI streaming chat and completions,
+  with `mlx-community/*` Hugging Face downloads (`drove models download --backend` picks
+  the format explicitly; repos that are not mlx-lm text models, such as Whisper or
+  vision-language conversions, are refused), OpenAI streaming chat and completions,
   in-memory prefix KV-cache reuse across turns, disk prompt-cache persistence across idle
-  shutdowns, speculative decoding, and agent catalog integration. MLX models are
-  text-only (registered without tool calling or vision; image and audio content returns
+  shutdowns (tied to the exact local checkpoints and cache settings, with up to two
+  minutes to finish writing on shutdown and abandoned partial writes cleaned up),
+  speculative decoding, and agent catalog integration. MLX models are
+  text-only (registered without tool calling or vision; request `tools` are ignored so
+  replies stay plain text, and image and audio content returns
   400), `ctx_size` caps each request's prompt plus `max_tokens`, and `mlx_kv_bits` is
   ignored when a draft model is configured.
 - Added speculative decoding settings to per-model configuration: local draft models
   resolved from the model store (`model_draft`, `n_gpu_layers_draft`,
   `draft_max`, `draft_min`, `draft_p_min`) and model-free n-gram lookup decoding
-  (`spec_type`, `spec_ngram_size_n`, `spec_ngram_size_m`), counting draft weights against
-  `max_memory`.
+  (`spec_type`, `spec_ngram_size_n`, `spec_ngram_size_m`), counting draft weights
+  (including directory-based MLX drafts) against `max_memory`. Draft context, n-gram
+  settings, and a draft whose format does not match its model (GGUF for llama-server,
+  MLX for the MLX backend) are rejected before any model is evicted.
 - Added `drove doctor` and `drove tune` (`--memory`, `--vram`, `--platform`,
   `--wired-limit-mb`, `--perf-cores`, `--keep-loaded`, `--kv-quant`, `--apply`) to inspect
   hardware acceleration (including Linux NVML driver mismatch warnings and macOS
   `iogpu.wired_limit_mb` guidance) and write tuned `config.toml` profiles.
 - Added macOS `launchd` user-agent support (`~/Library/LaunchAgents/dev.drove.server.plist`)
-  to `make service-install` and its companion `service-*` targets.
+  to `make service-install` (safe to re-run over an installed agent) and its companion
+  `service-*` targets.
 
 ### Changed
 
@@ -39,16 +49,6 @@
   which previously unloaded models at the first idle check.
 - Capped quantization picker RAM guidance on Apple Silicon at the active Metal
   wired-memory budget so oversized variants are flagged accurately.
-
-### Fixed
-
-- Started llama-server with supported speculative decoding flags and validated draft
-  context and n-gram settings before evicting models.
-- Kept MLX disk prompt caches tied to the exact local checkpoints and cache settings.
-- Honored explicit backend choices when resolving model downloads.
-- Bound Linux auto-tuned llama-server threads to the selected physical CPUs when
-  CPU topology and affinity were available.
-- Counted safetensors weights for directory-based MLX drafts against the eviction budget.
 
 ## v0.16.1 (2026-11-27)
 

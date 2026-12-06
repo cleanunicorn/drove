@@ -20,6 +20,8 @@ import httpx
 import psutil
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from drove.model_config import ModelConfig
 
 from drove.backend import (
@@ -46,6 +48,9 @@ logger = logging.getLogger(__name__)
 
 HEALTH_CHECK_INTERVAL = 0.5  # seconds between health poll attempts
 STOP_TIMEOUT_SECONDS = 10.0
+# An MLX worker writes its whole KV cache (tens of GB for a large model with a
+# long context) while it shuts down, so it gets far longer before SIGKILL.
+MLX_STOP_TIMEOUT_SECONDS = 120.0
 IDLE_CHECK_INTERVAL_SECONDS = 30.0  # how often each idle watcher re-evaluates its model
 
 
@@ -54,6 +59,10 @@ _STDERR_MAX_BYTES = 256 * 1024  # keep last 256 KB of stderr
 _GGUF_SHARD_RE = re.compile(r"^(.+)-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
 _PROMPT_CACHE_GLOB = "slot-*.bin"
+_MLX_CACHE_GLOB = "mlx-cache.*"
+# Temp files the MLX worker writes before renaming them into place
+# (MlxLmRuntime.close); one left behind means that save was killed.
+_MLX_CACHE_TMP_GLOB = ".mlx-cache.*.tmp.safetensors"
 _PROMPT_CACHE_FILE_RE = re.compile(r"^slot-(\d+)\.bin$")
 _PROMPT_CACHE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -89,6 +98,26 @@ def _resolve_draft_model(models_dir: Path, model_path: Path, draft_ref: str) -> 
             "Pass a downloaded drove model name or a file inside the models directory."
         )
     return candidate
+
+
+def _check_draft_backend(backend: str, draft_path: Path, draft_ref: str) -> None:
+    """Reject a draft model the target's backend cannot load as its draft.
+
+    llama-server takes a GGUF file; the MLX worker takes an MLX model directory.
+    Checked before eviction, so a mismatched draft cannot evict anything.
+    """
+    if backend not in (BACKEND_LLAMA, BACKEND_MLX):
+        return
+    if draft_path.is_dir():
+        draft_backend = BACKEND_MLX
+    else:
+        draft_backend = detect_backend(draft_path, load_model_config(draft_path))
+    if draft_backend != backend:
+        expected = "a GGUF model" if backend == BACKEND_LLAMA else "an MLX model"
+        raise ValueError(
+            f"Draft model '{draft_ref}' uses the {draft_backend} backend, but a {backend} "
+            f"model needs {expected} as its draft."
+        )
 
 
 def _estimate_model_memory(
@@ -541,7 +570,10 @@ class ServerManager:
         if backend == BACKEND_LLAMA:
             model_cfg.to_llama_args()  # Reject unsupported speculative options before eviction.
         if model_cfg.model_draft:
-            _resolve_draft_model(self._config.models_dir, model_path, model_cfg.model_draft)
+            draft_path = _resolve_draft_model(
+                self._config.models_dir, model_path, model_cfg.model_draft
+            )
+            _check_draft_backend(backend, draft_path, model_cfg.model_draft)
         return model_path, model_cfg, backend
 
     def _effective_eviction_limits(self) -> tuple[int, int, str]:
@@ -836,6 +868,7 @@ class ServerManager:
             raise
 
     async def _terminate(self, inst: _ModelInstance, *, save_cache: bool = True) -> None:
+        stop_timeout = _stop_timeout(inst)
         if inst.process_group:
             # uv supervises the Python worker. Signal its isolated process group,
             # including when the supervisor has already exited but a child remains.
@@ -844,7 +877,7 @@ class ServerManager:
             except ProcessLookupError:
                 pass
             try:
-                await asyncio.wait_for(inst.process.wait(), timeout=STOP_TIMEOUT_SECONDS)
+                await asyncio.wait_for(inst.process.wait(), timeout=stop_timeout)
             except TimeoutError:
                 logger.warning(
                     "%s worker did not stop in time, killing its process group", inst.backend
@@ -865,13 +898,14 @@ class ServerManager:
         if save_cache:
             await self._save_prompt_cache(inst)
 
-        logger.info("Stopping llama-server (model=%s, pid=%d)", inst.model_name, inst.process.pid)
+        label = _backend_label(inst.backend)
+        logger.info("Stopping %s (model=%s, pid=%d)", label, inst.model_name, inst.process.pid)
         try:
             inst.process.send_signal(signal.SIGTERM)
             try:
-                await asyncio.wait_for(inst.process.wait(), timeout=STOP_TIMEOUT_SECONDS)
+                await asyncio.wait_for(inst.process.wait(), timeout=stop_timeout)
             except TimeoutError:
-                logger.warning("llama-server did not stop in time, sending SIGKILL")
+                logger.warning("%s did not stop in time, sending SIGKILL", label)
                 inst.process.kill()
                 await _wait_reaped(inst)
         except ProcessLookupError:
@@ -1213,17 +1247,29 @@ class ServerManager:
         return cache_dir
 
     def _prune_expired(self, cache_dir: Path) -> None:
-        """Delete slot and MLX cache files older than the configured TTL (0 = never)."""
+        """Delete abandoned MLX temp files, then caches older than the TTL (0 = never).
+
+        A temp file older than the MLX stop timeout belongs to a save that was
+        killed (a live save finishes or is killed within that time), so it is
+        deleted whatever the TTL; these can be many GB each.
+        """
+        now = time.time()
+        self._unlink_older_than(
+            cache_dir.glob(_MLX_CACHE_TMP_GLOB), now - MLX_STOP_TIMEOUT_SECONDS, "abandoned"
+        )
         ttl = self._config.prompt_cache_ttl_seconds
         if ttl <= 0:
             return
-        cutoff = time.time() - ttl
-        candidates = [*cache_dir.glob(_PROMPT_CACHE_GLOB), *cache_dir.glob("mlx-cache.*")]
-        for path in candidates:
+        candidates = [*cache_dir.glob(_PROMPT_CACHE_GLOB), *cache_dir.glob(_MLX_CACHE_GLOB)]
+        self._unlink_older_than(candidates, now - ttl, "expired")
+
+    @staticmethod
+    def _unlink_older_than(paths: Iterable[Path], cutoff: float, reason: str) -> None:
+        for path in paths:
             try:
                 if path.stat().st_mtime < cutoff:
                     path.unlink()
-                    logger.info("Discarded expired prompt cache %s", path)
+                    logger.info("Discarded %s prompt cache %s", reason, path)
             except OSError:
                 continue
 
@@ -1439,6 +1485,16 @@ def _find_free_port() -> int:
         s.bind(("", 0))
         port: int = s.getsockname()[1]
         return port
+
+
+def _stop_timeout(inst: _ModelInstance) -> float:
+    """Grace period between SIGTERM and SIGKILL for a backend."""
+    return MLX_STOP_TIMEOUT_SECONDS if inst.backend == BACKEND_MLX else STOP_TIMEOUT_SECONDS
+
+
+def _backend_label(backend: str) -> str:
+    """Human-readable process name for log messages."""
+    return "llama-server" if backend == BACKEND_LLAMA else f"{backend} worker"
 
 
 def _kill_now(inst: _ModelInstance) -> None:

@@ -87,13 +87,21 @@ typecheck:
 
 # ── Background user service (systemd on Linux, launchd on macOS) ───────────────
 
+# On macOS, `launchctl bootout` can return before the job is unloaded, and an
+# immediate bootstrap then fails with error 5: wait up to 10 s for the unload,
+# then retry bootstrap a few times.
 service-install: install
 	@set -e; \
 	if [ "$$(uname -s)" = "Darwin" ]; then \
 		"$(DROVE_TOOL_PYTHON)" -m drove.launchd --bin "$(DROVE_BIN)" --path "$(PATH)" --output "$(LAUNCHD_PLIST)" --log "$(LAUNCHD_LOG)"; \
 		launchctl bootout "gui/$$(id -u)/$(LAUNCHD_LABEL)" 2>/dev/null || true; \
+		i=0; while [ $$i -lt 50 ] && launchctl print "gui/$$(id -u)/$(LAUNCHD_LABEL)" >/dev/null 2>&1; do \
+			sleep 0.2; i=$$((i + 1)); \
+		done; \
 		pkill -f "[d]rove server?( |$$)" 2>/dev/null || true; \
-		launchctl bootstrap "gui/$$(id -u)" "$(LAUNCHD_PLIST)"; \
+		i=0; until launchctl bootstrap "gui/$$(id -u)" "$(LAUNCHD_PLIST)"; do \
+			i=$$((i + 1)); [ $$i -lt 5 ] || exit 1; sleep 1; \
+		done; \
 		launchctl kickstart -k "gui/$$(id -u)/$(LAUNCHD_LABEL)"; \
 		echo "launchd user agent installed and started ($(LAUNCHD_PLIST))."; \
 	else \

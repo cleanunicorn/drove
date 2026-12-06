@@ -8,12 +8,19 @@ import struct
 import subprocess
 import unittest
 import wave
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 
 from drove.workers.tts_runtime import engines
-from drove.workers.tts_runtime.worker import CathyEngine, create_tts_app, encode_audio
+from drove.workers.tts_runtime.worker import (
+    CathyEngine,
+    create_tts_app,
+    encode_audio,
+    resolve_tts_device,
+)
 
 PCM = struct.pack("<2400h", *([1000, -1000] * 1200))
 
@@ -289,3 +296,83 @@ class AudioEncodingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── Device selection (CUDA, MPS, CPU) ─────────────────────────────────────────
+
+
+def test_resolve_tts_device_prefers_cuda_then_mps_then_cpu() -> None:
+    cuda_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+    )
+    mps_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+    )
+    cpu_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+    )
+
+    assert resolve_tts_device("auto", cuda_torch) == "cuda"
+    assert resolve_tts_device("auto", mps_torch) == "mps"
+    assert resolve_tts_device("auto", cpu_torch) == "cpu"
+    assert resolve_tts_device("cpu", mps_torch) == "cpu"
+
+
+def test_tts_synthesize_recovers_from_mps_oom(monkeypatch: pytest.MonkeyPatch) -> None:
+    emptied: list[bool] = []
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            OutOfMemoryError=MemoryError,
+            empty_cache=lambda: None,
+        ),
+        mps=SimpleNamespace(empty_cache=lambda: emptied.append(True)),
+    )
+    monkeypatch.setattr(
+        engines,
+        "import_module",
+        lambda name: fake_torch if name == "torch" else None,
+    )
+
+    engine = SimpleNamespace(chunk_limit=600)
+    calls: list[int] = []
+
+    def synth(group: str) -> list[str]:
+        calls.append(len(group))
+        if len(group) > 300:
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 96.00 GB)")
+        return [group]
+
+    long_text = "Sentence one is fairly long. " * 16
+    chunks = list(engines._synthesize(engine, long_text, synth))
+    assert emptied == [True]
+    assert engine.chunk_limit == 300
+    # The failed 600-char group was re-split, not duplicated or dropped: every
+    # sentence comes out exactly once, in order, in chunks under the new limit.
+    assert calls[0] > 300
+    assert all(len(chunk) <= 300 for chunk in chunks)
+    assert " ".join(chunks).split() == long_text.split()
+
+
+def test_tts_synthesize_reraises_non_oom_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    emptied: list[bool] = []
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(OutOfMemoryError=MemoryError, empty_cache=lambda: None),
+        mps=SimpleNamespace(empty_cache=lambda: emptied.append(True)),
+    )
+    monkeypatch.setattr(
+        engines,
+        "import_module",
+        lambda name: fake_torch if name == "torch" else None,
+    )
+    engine = SimpleNamespace(chunk_limit=600)
+
+    def synth(group: str) -> list[str]:
+        raise RuntimeError("Expected all tensors to be on the same device")
+
+    with pytest.raises(RuntimeError, match="same device"):
+        list(engines._synthesize(engine, "One sentence. Another sentence.", synth))
+    assert engine.chunk_limit == 600
+    assert emptied == []

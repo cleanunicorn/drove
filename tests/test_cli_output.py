@@ -1,5 +1,6 @@
 """Regression coverage for CLI reports and terminal-safe rendering."""
 
+import tomllib
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock
@@ -14,7 +15,9 @@ from drove.cli.main import app
 from drove.cli.models import _print_download_plan, _print_resolved_config
 from drove.cli.output import fields, heading, table
 from drove.cli.server import _exposure_note, _print_status
+from drove.config import load_config
 from drove.downloader import DownloadPlan, FileStatus
+from tests.hardware_helpers import mac_studio_128gb
 
 
 def test_reports_preserve_literal_values_at_narrow_width() -> None:
@@ -789,3 +792,54 @@ def test_unexpandable_config_path_is_readable(monkeypatch: pytest.MonkeyPatch) -
         assert result.exit_code == 1
         _no_traceback(result)
         assert "DROVE_CONFIG" in result.output
+
+
+# ── drove init --auto-tune ────────────────────────────────────────────────────
+
+
+def test_init_auto_tunes_on_mac_studio_128gb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drove.cli.main.detect_hardware", mac_studio_128gb)
+    cfg_path = tmp_path / "config.toml"
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "init", "--auto-tune"])
+    assert res.exit_code == 0, res.output
+    assert "Apple M4 Max" in res.stdout
+
+    data = tomllib.loads(cfg_path.read_text())
+    assert data["auto_tune"] is True
+    assert data["max_loaded_models"] == 0
+    assert data["max_memory"] == "86GiB"
+    assert data["llama_server"]["flash_attn"] == "on"
+    assert data["llama_server"]["cache_reuse"] == 256
+    assert data["llama_server"]["cache_ram"] == 32768
+    assert data["llama_server"]["threads"] == 12
+    assert load_config(cfg_path).max_memory == "86GiB"
+
+
+def test_init_defaults_to_untuned_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("drove.cli.main.detect_hardware", mac_studio_128gb)
+    cfg_path = tmp_path / "config.toml"
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "init"])
+    assert res.exit_code == 0, res.output
+    data = tomllib.loads(cfg_path.read_text())
+    assert data["auto_tune"] is False
+    assert data["max_loaded_models"] == 1
+    assert data["max_memory"] == "0"
+    assert "flash_attn" not in data["llama_server"]
+
+
+def test_init_no_auto_tune_writes_baseline_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drove.cli.main.detect_hardware", mac_studio_128gb)
+    cfg_path = tmp_path / "config.toml"
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "init", "--no-auto-tune"])
+    assert res.exit_code == 0, res.output
+    data = tomllib.loads(cfg_path.read_text())
+    assert data["auto_tune"] is False
+    assert data["max_loaded_models"] == 1
+    assert data["max_memory"] == "0"

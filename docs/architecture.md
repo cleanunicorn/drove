@@ -55,8 +55,10 @@ Client → FastAPI proxy (drove port)
 - Startup failures reach clients as fixed short messages (404 unknown model, 500 invalid
   config or unexpected error, 503 backend unavailable or unhealthy), and the model config and
   backend are validated before any idle restart or eviction.
-- Stopping sends SIGTERM, then SIGKILL after 10 s; the final wait is bounded too, so a process
-  whose descendants keep a pipe open cannot hold the manager lock.
+- Stopping sends SIGTERM, then SIGKILL after 10 s (120 s for an MLX worker, which writes its
+  whole KV cache to disk while shutting down); the final wait is bounded too, so a process
+  whose descendants keep a pipe open cannot hold the manager lock. A partial MLX cache file
+  left by a killed save is deleted the next time the cache directory is pruned.
 - The manager lock guards only the model registry and eviction decisions. A starting model is
   registered (it counts toward capacity) and marked as starting; the lock is released while it
   waits for health and restores its prompt cache. Meanwhile requests for already-loaded models

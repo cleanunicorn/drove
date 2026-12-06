@@ -108,3 +108,82 @@ finally:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"killed": 2, "chat_alive": True}
+
+
+def _launchd_harness(
+    tmp_path: Path, *, bootstrap_failures: int
+) -> subprocess.CompletedProcess[str]:
+    """Run the macOS service-install branch against stub uname/launchctl/pkill.
+
+    The stub job stays visible to `launchctl print` for two polls after bootout,
+    and bootstrap fails with error 5 the given number of times before succeeding.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    events = tmp_path / "events"
+    state = tmp_path / "state"
+    state.mkdir()
+    stubs = {
+        "uname": "#!/bin/sh\necho Darwin\n",
+        "pkill": f"#!/bin/sh\necho pkill >> '{events}'\n",
+        "tool-python": f"#!/bin/sh\necho plist >> '{events}'\n",
+        "launchctl": f"""#!/bin/sh
+echo "launchctl $1" >> '{events}'
+count() {{ n=$(cat '{state}/'$1 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{state}/'$1; }}
+case "$1" in
+  print) count print; [ "$n" -le 2 ] ;;
+  bootstrap) count bootstrap; if [ "$n" -le {bootstrap_failures} ]; then
+      echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi ;;
+esac
+""",
+    }
+    for name, body in stubs.items():
+        path = bin_dir / name
+        path.write_text(body)
+        path.chmod(0o755)
+    env = dict(os.environ, HOME=str(tmp_path), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+    return subprocess.run(
+        [
+            "make",
+            "-f",
+            str(MAKEFILE),
+            "-o",
+            "install",
+            "service-install",
+            f"DROVE_TOOL_PYTHON={bin_dir / 'tool-python'}",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_launchd_service_install_waits_for_unload_and_retries_bootstrap(
+    tmp_path: Path,
+) -> None:
+    result = _launchd_harness(tmp_path, bootstrap_failures=1)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    events = (tmp_path / "events").read_text().splitlines()
+    assert events == [
+        "plist",
+        "launchctl bootout",
+        "launchctl print",
+        "launchctl print",
+        "launchctl print",
+        "pkill",
+        "launchctl bootstrap",
+        "launchctl bootstrap",
+        "launchctl kickstart",
+    ]
+
+
+def test_launchd_service_install_gives_up_after_repeated_bootstrap_failures(
+    tmp_path: Path,
+) -> None:
+    result = _launchd_harness(tmp_path, bootstrap_failures=99)
+    assert result.returncode != 0
+    events = (tmp_path / "events").read_text().splitlines()
+    assert events.count("launchctl bootstrap") == 5
+    assert "launchctl kickstart" not in events

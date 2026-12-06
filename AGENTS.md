@@ -352,8 +352,10 @@ src/drove/
   observe_web.py (+ observe_web_static/)   Small web UI for observe logs
   chat_models.py       Chat catalog metadata and OpenAI-compatible model-list clients
   model_picker.py      Searchable model picker shared by startup and chat
-  sessions.py, tui.py, tools.py, stats.py Chat TUI app, session persistence,
-                       tool execution, token/process metrics
+  tui/                 Modular CLI-native chat TUI (app, widgets, inline approvals,
+                       previews/diffs, modals, SSE stream client, styles)
+  sessions.py, tools.py, stats.py Chat session persistence, tool execution,
+                       token/process metrics
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI

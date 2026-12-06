@@ -14,10 +14,13 @@ import pytest
 
 from drove.sessions import (
     Session,
+    delete_session,
     latest_session,
+    list_all_sessions,
     list_sessions,
     load_session,
     new_session,
+    relocate_session,
     save_session,
     session_endpoint,
 )
@@ -524,3 +527,78 @@ def test_saved_tool_results_are_capped_and_other_messages_kept(tmp_path: Path) -
     assert len(tool["content"].encode("utf-8")) <= TOOL_OUTPUT_LIMIT
     assert tool["content"].endswith(TRUNCATION_NOTICE)
     assert session.messages[1]["content"] == huge  # the live history is not rewritten
+
+
+def test_list_all_sessions_spans_models_isolates_endpoints_and_skips_symlinks(
+    tmp_path: Path,
+) -> None:
+    sessions = tmp_path / "sessions"
+    outside = tmp_path / "outside"
+    sessions.mkdir()
+    outside.mkdir()
+
+    s1 = new_session("org/a:Q4_K_M", endpoint="https://example.test")
+    s1.messages.append({"role": "user", "content": "alpha"})
+    save_session(sessions, s1)
+    s1.updated_at = "2026-01-01T10:00:00"
+    (sessions / "org" / "a:Q4_K_M" / f"{s1.id}.json").write_text(json.dumps(s1.to_dict()))
+
+    s2 = new_session("remote model name", endpoint="https://example.test")
+    s2.messages.append({"role": "user", "content": "beta"})
+    save_session(sessions, s2)
+    s2.updated_at = "2026-01-02T10:00:00"
+    next((sessions).glob("_remote_model_name-*/*.json")).write_text(json.dumps(s2.to_dict()))
+
+    foreign = new_session("org/a:Q4_K_M", endpoint="https://other.test")
+    save_session(sessions, foreign)
+
+    outside_session = new_session("leaked", endpoint="https://example.test")
+    save_session(outside, outside_session)
+    (sessions / "leaked").symlink_to(outside / "leaked", target_is_directory=True)
+
+    # Misplaced file claiming a different model than its directory is skipped.
+    tampered = sessions / "org" / "a:Q4_K_M" / "20260103-000000-000000-00000000.json"
+    tampered.write_text(
+        json.dumps(
+            {
+                "id": "20260103-000000-000000-00000000",
+                "model": "org/other",
+                "endpoint": "https://example.test",
+                "messages": [],
+            }
+        )
+    )
+
+    warnings: list[str] = []
+    listed = list_all_sessions(
+        sessions, endpoint="https://example.test", include_legacy=False, warn=warnings.append
+    )
+    assert [s.id for s in listed] == [s2.id, s1.id]
+    assert len(warnings) == 1
+
+
+def test_relocate_and_delete_session_preserve_attribution_and_rollback(tmp_path: Path) -> None:
+    s = new_session("m1", endpoint="http://localhost:8080")
+    s.messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "reply from m1"},
+    ]
+    save_session(tmp_path, s)
+    assert (tmp_path / "m1" / f"{s.id}.json").is_file()
+
+    def fail_save(_dir: Path, _session: Session) -> None:
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        relocate_session(tmp_path, s, "m2", save_fn=fail_save)
+    assert s.model == "m1"
+    assert "model" not in s.messages[1]
+    assert (tmp_path / "m1" / f"{s.id}.json").is_file()
+
+    relocate_session(tmp_path, s, "m2")
+    assert s.model == "m2"
+    assert s.messages[1]["model"] == "m1"
+    assert not (tmp_path / "m1" / f"{s.id}.json").exists()
+    assert (tmp_path / "m2" / f"{s.id}.json").is_file()
+    assert delete_session(tmp_path, s) is True
+    assert delete_session(tmp_path, s) is False

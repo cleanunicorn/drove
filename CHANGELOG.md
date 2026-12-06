@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added unified diff previews to `write_file` approvals for files inside the
+  working directory, so you can see what a write will change before allowing it.
+- Added in-place model switching: picking another model with `Enter` in `/model`
+  now continues the current conversation, and each reply shows which model wrote it.
+- Added `Ctrl+N` in `/model` to save the current chat and start a fresh
+  conversation with the chosen model.
+- Added cross-model conversation search, resume, and deletion (`Ctrl+X`) to
+  `/sessions`; resuming another model's conversation switches to that model.
+
+### Changed
+
+- Changed `drove chat` to a minimalist terminal-style layout with the active model
+  shown in the header.
+- Changed tool approvals to appear inline above the composer instead of as a
+  full-screen dialog, so the conversation stays visible and scrollable.
+- Changed tool calls to show concise targets and result summaries, such as the
+  file path, command, or exit code.
+
 ## v0.18.0 (2026-12-06)
 
 ### Added

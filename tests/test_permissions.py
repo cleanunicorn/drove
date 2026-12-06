@@ -221,7 +221,7 @@ async def test_rules_removal_cancel_and_later_dialog_grants(tmp_path, monkeypatc
         assert saved in app._policy_context().grants
         app._apply_permissions((frozenset(), False))
         assert saved not in app._policy_context().grants
-        monkeypatch.setattr(app, "push_screen_wait", AsyncMock(return_value="allow-session"))
+        monkeypatch.setattr(app, "_ask_approval", AsyncMock(return_value="allow-session"))
         assert await app._tool_allowed("fetch_url", '{"url":"https://other.test"}')
         assert Grant("fetch_url", origin="https://other.test:443") in app._policy_context().grants
         assert config.read_bytes() == before
@@ -334,7 +334,7 @@ async def test_allow_always_still_joins_editor_override(tmp_path, monkeypatch):
     app = app_for(tmp_path, config=config)
     async with app.run_test():
         app._apply_permissions((frozenset(), False))
-        monkeypatch.setattr(app, "push_screen_wait", AsyncMock(return_value="allow-always"))
+        monkeypatch.setattr(app, "_ask_approval", AsyncMock(return_value="allow-always"))
         assert await app._tool_allowed("fetch_url", '{"url":"https://example.com"}')
         grant = Grant("fetch_url", origin="https://example.com:443")
         assert grant in app._policy_context().grants

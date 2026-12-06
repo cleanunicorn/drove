@@ -1,0 +1,143 @@
+"""Inline tool-call approval bar (and standalone modal wrapper)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from typing import Any
+
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Button, Label
+
+from drove.tui.previews import format_tool_target
+
+# Tool approval choices that grant beyond one call, and every choice that allows it.
+_SCOPED_CHOICES = frozenset({"allow-session", "allow-always"})
+_ALLOW_CHOICES = _SCOPED_CHOICES | {"allow-once"}
+
+
+class InlineToolApproval(Vertical, can_focus=True):
+    """Compact inline approval prompt docked above the composer while transcript stays visible."""
+
+    BINDINGS = [
+        Binding("y", "choose('allow-once')", "Allow once", priority=True),
+        Binding("n", "choose('deny-once')", "Deny once", priority=True),
+        Binding("escape", "choose('deny-once')", "Deny once", show=False, priority=True),
+        Binding("s", "choose('allow-session')", "Allow for session", priority=True),
+        Binding("a", "choose('allow-always')", "Allow always", priority=True),
+        Binding("g", "choose('allow-all')", "Allow all tools for this chat", priority=True),
+    ]
+
+    def __init__(
+        self,
+        tool_name: str,
+        arguments: str,
+        *,
+        reason: str = "",
+        scope: str = "",
+        per_call: bool = False,
+        diff: tuple[str, str] | None = None,
+        on_decide: Callable[[str], Any] | None = None,
+    ) -> None:
+        super().__init__()
+        self._tool_name = tool_name
+        self._arguments = arguments
+        self._reason = reason
+        self._scope = scope
+        self._per_call = per_call
+        self._diff = diff
+        self._on_decide = on_decide
+        self._future: asyncio.Future[str] | None = None
+
+    def attach_future(self, future: asyncio.Future[str]) -> None:
+        self._future = future
+
+    def _resolve(self, choice: str) -> None:
+        if self._future is not None and not self._future.done():
+            self._future.set_result(choice)
+        if self._on_decide is not None:
+            self._on_decide(choice)
+
+    def action_choose(self, choice: str) -> None:
+        if self._per_call and choice in _SCOPED_CHOICES:
+            return
+        self._resolve(choice)
+
+    def compose(self) -> ComposeResult:
+        target = format_tool_target(
+            self._tool_name,
+            self._arguments,
+            diff_stat=self._diff[0] if self._diff is not None else None,
+        )
+        suffix = f"  {target}" if target else ""
+        yield Label(
+            f"⚡ Approve {self._tool_name}{suffix}",
+            id="approval-header",
+            classes="message",
+            markup=False,
+        )
+        if self._reason:
+            yield Label(self._reason, classes="message", id="tool-reason", markup=False)
+        if self._scope and not self._per_call:
+            yield Label(
+                f"Session and Always allow {self._scope}.",
+                classes="message",
+                id="tool-scope",
+                markup=False,
+            )
+        with ScrollableContainer(id="tool-arguments-scroll"):
+            if self._diff is not None:
+                yield Label(self._diff[1], id="tool-diff", markup=False)
+            yield Label(self._arguments, id="tool-arguments", markup=False)
+        with Horizontal(id="approval-actions", classes="buttons"):
+            yield Button("y·allow", id="allow-once", compact=True)
+            yield Button("n·deny", id="deny-once", compact=True)
+            if not self._per_call:
+                yield Button("s·sess", id="allow-session", compact=True)
+                yield Button("a·always", id="allow-always", compact=True)
+            yield Button("g·all", id="allow-all", compact=True)
+
+    def on_mount(self) -> None:
+        self.focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id:
+            self.action_choose(event.button.id)
+
+
+class ToolConfirmationModal(ModalScreen[str]):
+    """Standalone modal wrapper around ``InlineToolApproval`` for isolated callers."""
+
+    def __init__(
+        self,
+        tool_name: str,
+        arguments: str,
+        *,
+        reason: str = "",
+        scope: str = "",
+        per_call: bool = False,
+        diff: tuple[str, str] | None = None,
+    ) -> None:
+        super().__init__()
+        self._tool_name = tool_name
+        self._arguments = arguments
+        self._reason = reason
+        self._scope = scope
+        self._per_call = per_call
+        self._diff = diff
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="tool-dialog"):
+            yield InlineToolApproval(
+                self._tool_name,
+                self._arguments,
+                reason=self._reason,
+                scope=self._scope,
+                per_call=self._per_call,
+                diff=self._diff,
+                on_decide=self.dismiss,
+            )

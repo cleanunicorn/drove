@@ -173,6 +173,7 @@ def _check_message(message: Any) -> None:
         raise ValueError("tool messages need a string 'tool_call_id'")
     _optional_str(message, "content")
     _optional_str(message, "thinking")
+    _optional_str(message, "model")
     tool_calls = message.get("tool_calls", [])
     if not isinstance(tool_calls, list):
         raise ValueError("'tool_calls' must be a list")
@@ -258,3 +259,94 @@ def latest_session(
 ) -> Session | None:
     """Return the newest readable session for *model*, or None; *warn* as in list_sessions."""
     return next(_iter_sessions(sessions_dir, model, warn, endpoint), None)
+
+
+def list_all_sessions(
+    sessions_dir: Path,
+    *,
+    endpoint: str | None = None,
+    include_legacy: bool = False,
+    warn: Warn | None = None,
+) -> list[Session]:
+    """Return readable sessions across all models inside *sessions_dir*, newest first.
+
+    Verifies that every file stays within *sessions_dir* (skipping symlinks) and
+    resides at the exact canonical path for its declared ``model`` and ``id``.
+    """
+    if not sessions_dir.exists():
+        return []
+    normalized_endpoint = session_endpoint(endpoint) if endpoint is not None else None
+    found: list[Session] = []
+    for path in sessions_dir.rglob("*.json"):
+        if path.is_symlink() or not is_within(sessions_dir, path):
+            continue
+        try:
+            # Skip any symlinked ancestor directory inside sessions_dir as well.
+            rel = path.relative_to(sessions_dir)
+            cur = sessions_dir
+            if any((cur := cur / part).is_symlink() for part in rel.parts[:-1]):
+                continue
+            session = load_session(path)
+            expected = _session_path(sessions_dir, session.model, session.id)
+            if path.resolve() != expected.resolve():
+                raise ValueError("session model or id does not match its file path")
+            if normalized_endpoint is None or session.endpoint == normalized_endpoint:
+                found.append(session)
+            elif include_legacy and session.endpoint is None:
+                found.append(session)
+        except (OSError, ValueError) as exc:
+            (warn or logger.warning)(f"Skipping unreadable session file {path}: {exc}")
+    found.sort(key=lambda s: (s.updated_at, s.id), reverse=True)
+    return found
+
+
+def relocate_session(
+    sessions_dir: Path,
+    session: Session,
+    new_model: str,
+    *,
+    save_fn: Callable[[Path, Session], None] | None = None,
+) -> None:
+    """Move *session* to *new_model* atomically when switching models mid-conversation.
+
+    If *session* already exists on disk or carries non-system messages, writes the
+    session under *new_model* first and removes any old file under the prior model
+    only after the write succeeds. Rolls back ``session.model`` on failure.
+    """
+    old_model = session.model
+    if old_model == new_model:
+        return
+    old_path = _session_path(sessions_dir, old_model, session.id)
+    had_old_file = old_path.exists()
+    has_turns = any(m.get("role") != "system" for m in session.messages)
+    writer = save_fn or save_session
+    stamped: list[dict[str, Any]] = []
+    for msg in session.messages:
+        if msg.get("role") == "assistant" and "model" not in msg:
+            msg["model"] = old_model
+            stamped.append(msg)
+    session.model = new_model
+    if not had_old_file and not has_turns:
+        return
+    try:
+        writer(sessions_dir, session)
+    except BaseException:
+        session.model = old_model
+        for msg in stamped:
+            msg.pop("model", None)
+        raise
+    new_path = _session_path(sessions_dir, new_model, session.id)
+    if had_old_file and old_path != new_path:
+        try:
+            old_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def delete_session(sessions_dir: Path, session: Session) -> bool:
+    """Remove *session*'s file if present inside *sessions_dir*; return True if deleted."""
+    path = _session_path(sessions_dir, session.model, session.id)
+    if path.is_symlink() or not is_within(sessions_dir, path) or not path.is_file():
+        return False
+    path.unlink()
+    return True

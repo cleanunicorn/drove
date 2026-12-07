@@ -1028,13 +1028,22 @@ class ServerManager:
         # Linux CUDA/ROCm/CPU), then per-model MoE/PLE/VRAM-fit recommendations,
         # then layer config.toml [llama_server] → _global.toml → per-model sidecar.
         llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
-        if self._config.auto_tune and tuning is not None:
+        explicit_fit_off = model_dict.get("fit") == "off" or (
+            "fit" not in model_dict and global_dict.get("fit") == "off"
+        )
+        if self._config.auto_tune and tuning is not None and not explicit_fit_off:
             # [llama_server] carries built-in defaults (n_gpu_layers = -1) even when
-            # the user never set them; a key the recommendation clears (so --fit can
-            # size it) only survives when the user actually configured it.
+            # written by `drove init` or `drove tune --apply`; a key the recommendation
+            # clears (so --fit can size it) only survives in config.toml when the user
+            # changed it away from that built-in default (or set it in _global.toml /
+            # the model sidecar).
             user_set = self._config.llama_server.model_fields_set
+            llama_fields = type(self._config.llama_server).model_fields
             for key in tuning.clear_keys:
-                if key not in user_set:
+                field = llama_fields.get(key)
+                if key not in user_set or (
+                    field is not None and llama_overrides.get(key) == field.default
+                ):
                     llama_overrides.pop(key, None)
         user_explicit = {**llama_overrides, **global_dict, **model_dict}
 
@@ -1042,8 +1051,9 @@ class ServerManager:
         if self._config.auto_tune:
             hw_defaults = dict(self._hardware.recommended_llama_defaults())
             if tuning is not None:
-                for key in tuning.clear_keys:
-                    hw_defaults.pop(key, None)
+                if not explicit_fit_off:
+                    for key in tuning.clear_keys:
+                        hw_defaults.pop(key, None)
                 rec_settings = dict(tuning.settings)
                 if "n_cpu_moe" in user_explicit:
                     rec_settings.pop("cpu_moe", None)

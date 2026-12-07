@@ -389,7 +389,22 @@ def _tune_model(
 
     default_reasons = _llama_default_reasons(hw)
 
-    combined: dict[str, Any] = {**host_defaults, **rec.settings}
+    cleared_reasons: dict[str, str] = {}
+    for key in rec.clear_keys:
+        if getattr(current_cfg, key, None) is not None and key not in rec.settings:
+            cleared_reasons[key] = (
+                "Cleared so --fit can auto-size GPU layers"
+                if key == "n_gpu_layers"
+                else "Cleared to avoid conflicting with recommended settings"
+            )
+    if rec.settings.get("cpu_moe") is True and current_cfg.n_cpu_moe is not None:
+        cleared_reasons["n_cpu_moe"] = "Cleared because cpu_moe = True offloads all MoE experts"
+
+    combined: dict[str, Any] = {
+        **host_defaults,
+        **{k: None for k in cleared_reasons},
+        **rec.settings,
+    }
     # Host defaults are shown for context but never written: auto_tune applies
     # them at start, and freezing them in a sidecar would shadow config.toml.
     combined_reasons: dict[str, str] = {
@@ -398,6 +413,7 @@ def _tune_model(
             for k in host_defaults
             if k in default_reasons and k not in rec.settings
         },
+        **cleared_reasons,
         **rec.reasons,
     }
 
@@ -458,28 +474,37 @@ def _tune_model(
     for key, recommended, reason in rows:
         current = getattr(current_cfg, key, None)
         cur_label = "unset" if current is None else str(current)
-        rec_label = ", ".join(recommended) if isinstance(recommended, list) else str(recommended)
+        rec_label = (
+            "unset (cleared)"
+            if recommended is None
+            else ", ".join(recommended)
+            if isinstance(recommended, list)
+            else str(recommended)
+        )
         plan_table.add_row(Text(key), Text(cur_label), Text(rec_label), Text(reason))
     out.print(plan_table)
 
     for note in rec.notes:
         warning(note)
-    if "n_gpu_layers" in rec.clear_keys and "n_gpu_layers" in conf.llama_server.model_fields_set:
+    default_ngl = type(conf.llama_server).model_fields["n_gpu_layers"].default
+    if (
+        "n_gpu_layers" in rec.clear_keys
+        and "n_gpu_layers" in conf.llama_server.model_fields_set
+        and conf.llama_server.n_gpu_layers != default_ngl
+    ):
         warning(
             f"config.toml sets llama_server.n_gpu_layers = {conf.llama_server.n_gpu_layers}, "
             "which prevents --fit from auto-sizing GPU layers unless cleared."
         )
 
-    if not rec.settings and not rec.clear_keys:
+    if not rec.settings and not cleared_reasons:
         hint(out, "No model-specific settings needed; auto_tune host defaults already apply.")
         return
     if not apply:
         hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
         return
 
-    updates: dict[str, Any] = {key: None for key in rec.clear_keys}
-    if rec.settings.get("cpu_moe") is True and current_cfg.n_cpu_moe is not None:
-        updates["n_cpu_moe"] = None
+    updates: dict[str, Any] = {key: None for key in cleared_reasons}
     updates.update(rec.settings)
     try:
         updated = current_cfg.model_copy(update=updates)
@@ -488,8 +513,11 @@ def _tune_model(
         error(f"Could not write model configuration to {sidecar_path}: {exc}")
         raise typer.Exit(1) from exc
 
+    summary = f"Applied {len(rec.settings)} model-specific setting(s)"
+    if cleared_reasons:
+        summary += f" and cleared {len(cleared_reasons)}"
     success(
-        f"Applied {len(rec.settings)} model-specific setting(s) to {sidecar_path}.",
+        f"{summary} in {sidecar_path}.",
         next_step=f"Inspect with drove models config {model_name}.",
     )
 

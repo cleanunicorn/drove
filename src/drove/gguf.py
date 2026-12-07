@@ -291,7 +291,7 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
                 expert_used_counts[key.removesuffix(_EXPERT_USED_COUNT_SUFFIX)] = value
         elif key == "general.alignment":
             value = cur.read_int(value_type)
-            if value:
+            if value and value > 0:
                 alignment = value
         else:
             cur.skip_value(value_type)

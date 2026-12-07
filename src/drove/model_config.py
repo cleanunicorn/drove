@@ -338,8 +338,10 @@ def _coerce_config_value(key: str, value: str) -> Any:
         "n_cpu_moe",
         "moe_cache_mib",
         "moe_cache_cpu_share",
+        "override_tensor",
         "fit",
         "fit_ctx",
+        "ple",
     }:
         validated = ModelConfig.model_validate({key: value})
         return getattr(validated, key)

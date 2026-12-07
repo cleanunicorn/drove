@@ -281,3 +281,17 @@ def test_inspect_gguf_model_honours_general_alignment(tmp_path: Path) -> None:
     profile = inspect_gguf_model(model)
     assert profile is not None
     assert profile.ple_bytes == 500
+
+
+def test_inspect_gguf_model_ignores_non_positive_general_alignment(tmp_path: Path) -> None:
+    t_int32 = 5
+    bad_align = _str("general.alignment") + struct.pack("<Ii", t_int32, -1)
+    model = write_gguf(
+        tmp_path / "bad_align.gguf",
+        [bad_align],
+        tensors=[_tensor_info("per_layer_token_embd.weight")],
+        data_bytes=500,
+    )
+    profile = inspect_gguf_model(model)
+    assert profile is not None
+    assert profile.ple_bytes == 500

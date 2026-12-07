@@ -262,9 +262,11 @@ def test_moe_and_fit_coercions_and_cli_validation(tmp_path: Path) -> None:
     assert set_model_config_key(model, "moe_cache_cpu_share", "0.5").moe_cache_cpu_share == 0.5
     assert set_model_config_key(model, "fit", "false").fit == "off"
     assert set_model_config_key(
-        model, "override_tensor", "per_layer_token_embd=CPU"
-    ).override_tensor == ["per_layer_token_embd=CPU"]
-    assert set_model_config_key(model, "ple", "engram.gguf").ple == ["engram.gguf"]
+        model, "override_tensor", r"blk\.\d+\.ffn_.*_exps=CPU"
+    ).override_tensor == [r"blk\.\d+\.ffn_.*_exps=CPU"]
+    assert set_model_config_key(model, "ple", "/my models/engram.gguf").ple == [
+        "/my models/engram.gguf"
+    ]
 
     with pytest.raises(ValueError):
         set_model_config_key(model, "lazy_mode", "bogus")

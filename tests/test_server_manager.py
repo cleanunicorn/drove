@@ -2247,3 +2247,29 @@ def test_fit_warns_when_n_gpu_layers_is_explicit(
         kept = configured._build_args(primary, ModelConfig(), 8081, tuning=fit)
     assert kept[kept.index("--n-gpu-layers") + 1] == "20"
     assert "n_gpu_layers = 20 is set explicitly" in caplog.text
+
+    # An initialized config.toml (which writes n_gpu_layers = -1) must not defeat --fit.
+    from drove.config import load_config, set_config_value, write_default_config
+
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(tmp_path / "models"), cfg_path)
+    set_config_value("auto_tune", True, cfg_path)
+    initialized = ServerManager(
+        load_config(cfg_path),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="drove.server_manager"):
+        init_args = initialized._build_args(primary, ModelConfig(), 8081, tuning=fit)
+    assert "explicitly" not in caplog.text
+    assert "--n-gpu-layers" not in init_args
+    assert init_args[init_args.index("--fit") + 1] == "on"
+
+    # Explicit fit = "off" in the sidecar keeps the default n_gpu_layers = -1.
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="drove.server_manager"):
+        fit_off_args = initialized._build_args(primary, ModelConfig(fit="off"), 8081, tuning=fit)
+    assert "explicitly" not in caplog.text
+    assert fit_off_args[fit_off_args.index("--fit") + 1] == "off"
+    assert fit_off_args[fit_off_args.index("--n-gpu-layers") + 1] == "-1"

@@ -265,6 +265,8 @@ def test_tune_model_previews_and_applies_sidecar_for_moe_engram(
     assert "moe_cache_mib" in preview.stdout
     assert "3072" in preview.stdout
     assert "lazy_mode" in preview.stdout
+    assert "n_cpu_moe" in preview.stdout
+    assert "unset (cleared)" in preview.stdout
     assert load_model_config(primary).cpu_moe is None
 
     applied = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "qwen4-35b-a3b", "--apply"])
@@ -286,3 +288,63 @@ def test_tune_model_previews_and_applies_sidecar_for_moe_engram(
     assert reloaded_model.batch_size is None
     dl = load_download_info(primary)
     assert dl is not None and dl.repo_id == "unsloth/Qwen4-35B-A3B-GGUF"
+
+
+def test_tune_model_previews_cleared_n_gpu_layers_and_warns_only_on_custom_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "dense-14b"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "dense-14b.gguf"
+    primary.write_bytes(b"GGUF")
+    save_model_config(primary, ModelConfig(n_gpu_layers=40))
+
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)  # writes [llama_server] n_gpu_layers = -1
+    set_config_value("models_dir", str(models_dir), cfg_path)
+
+    rtx_4070 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_name="NVIDIA GeForce RTX 4070",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3", block_count=40),
+        total_bytes=10 * GIB,
+    )
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: rtx_4070)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(fit=True),
+    )
+
+    preview = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "dense-14b"])
+    assert preview.exit_code == 0, preview.output
+    assert "n_gpu_layers" in preview.stdout
+    assert "unset (cleared)" in preview.stdout
+    # Built-in n_gpu_layers = -1 written by write_default_config must not warn.
+    assert "config.toml sets llama_server.n_gpu_layers" not in preview.output
+
+    # Custom non-default n_gpu_layers in config.toml DOES warn.
+    set_config_value("llama_server.n_gpu_layers", 20, cfg_path)
+    custom_preview = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "dense-14b"])
+    assert custom_preview.exit_code == 0, custom_preview.output
+    assert "config.toml sets llama_server.n_gpu_layers = 20" in custom_preview.output
+
+    applied = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "dense-14b", "--apply"])
+    assert applied.exit_code == 0, applied.output
+    reloaded = load_model_config(primary)
+    assert reloaded.fit == "on"
+    assert reloaded.n_gpu_layers is None

@@ -9,6 +9,10 @@
   backends (chunk splitting, GPU out-of-memory recovery, voice resolution,
   reference-clip handling, and engine guardrails), raising coverage of those
   modules from 60-70% to 96-97%.
+- Tightened those new tests so they check outcomes rather than only running
+  the code: GPU out-of-memory recovery must re-synthesize the rest of the
+  paragraph exactly once, Fish engine error results must surface, and each
+  shell's completion script must have that shell's own format.
 
 ### Fixed
 

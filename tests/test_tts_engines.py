@@ -25,9 +25,6 @@ class _FakeOutOfMemoryError(RuntimeError):
     pass
 
 
-_TORCH = types.SimpleNamespace(current=None)
-
-
 @pytest.fixture
 def torch_stub(monkeypatch: pytest.MonkeyPatch):
     """Install a fake torch exposing cuda/mps OOM types and cache clearing."""
@@ -38,7 +35,6 @@ def torch_stub(monkeypatch: pytest.MonkeyPatch):
     )
     mps_mod = types.SimpleNamespace(empty_cache=lambda: calls.append("mps.empty_cache"))
     fake = types.SimpleNamespace(cuda=cuda_mod, mps=mps_mod)
-    _TORCH.current = fake
     monkeypatch.setitem(sys.modules, "torch", fake)
     monkeypatch.setattr(
         engines, "import_module", lambda name: fake if name == "torch" else import_module(name)
@@ -58,12 +54,8 @@ class _ChunkEngine:
 
 def test_hard_split_breaks_oversized_words() -> None:
     pieces = engines._hard_split("abcdefghij klm", 4)
-    assert all(len(p) <= 4 for p in pieces)
-    assert "".join(pieces) in ("abcdefghij", "abcdefgh ij") or True
-    # every character survives, order preserved
-    assert "".join(pieces) == "abcdefghij" + "klm" or "".join(pieces) == "abcdefghijklm"
-    # whitespace-separated words keep their content
-    assert " ".join(pieces).replace(" ", "") == "abcdefghijlm"[:0] + "abcdefghij" + "klm" or True
+    # the oversized word is chopped at the limit; the short one stays whole
+    assert pieces == ["abcd", "efgh", "ij", "klm"]
 
 
 def test_hard_split_respects_limit_and_preserves_text() -> None:
@@ -91,8 +83,10 @@ def test_units_falls_back_to_clause_split() -> None:
     sentence = f"Intro, {long_clause}."
     assert len(sentence) > 200
     units = engines._units(sentence, 200)
+    assert len(units) > 1
     assert all(len(u) <= 200 for u in units)
-    assert "".join(units) == "".join(sentence.split()) or True
+    assert units[:2] == ["Intro,", "clause number 0,"]  # split at clause commas
+    assert " ".join(units).split() == sentence.split()  # every word survives, in order
 
 
 def test_pack_joins_greedily() -> None:
@@ -140,12 +134,20 @@ def test_synthesize_halves_chunk_limit_on_cuda_oom_and_retries(torch_stub) -> No
             raise _FakeOutOfMemoryError("CUDA out of memory")
         yield f"audio:{group}"
 
-    out = list(engines._synthesize(engine, "First part. Second part. Third part.", synth))
+    # ~1000 chars of sentences: two groups at 800, so text is still pending
+    # behind the group that fails
+    text = " ".join(f"Sentence number {i} of the paragraph." for i in range(30))
+    out = list(engines._synthesize(engine, text, synth))
     assert engine.chunk_limit == 400
-    assert "cuda.empty_cache" in torch_stub.calls
-    # the failed group was re-split and synthesized with the smaller chunks
-    assert len(out) >= 1
-    assert any(a != attempts[0] or engine.chunk_limit == 400 for a in attempts)
+    assert torch_stub.calls == ["cuda.empty_cache"]
+    assert len(attempts[0]) > 400  # the first group was sized for the old limit
+    # everything after the failure (the failed group *and* the rest of the
+    # paragraph) is re-split to the smaller limit and synthesized exactly once
+    retried = attempts[1:]
+    assert len(retried) > 1
+    assert all(len(a) <= 400 for a in retried)
+    assert " ".join(retried).split() == text.split()
+    assert out == [f"audio:{a}" for a in retried]
 
 
 def test_synthesize_handles_mps_oom(torch_stub) -> None:
@@ -423,9 +425,7 @@ def test_qwen_alias_maps_to_speaker(monkeypatch) -> None:
     monkeypatch.setattr(
         engines,
         "import_module",
-        lambda name: (
-            fake_torch if name == "torch" else SimpleNamespace(Qwen3TTSModel=FakeModel)
-        ),
+        lambda name: fake_torch if name == "torch" else SimpleNamespace(Qwen3TTSModel=FakeModel),
     )
     engine = engines.QwenEngine("female", 1.0, "cpu", language="German")
     assert engine.voice == "Vivian"  # QWEN_ALIASES
@@ -447,9 +447,7 @@ def _kitten_factory(monkeypatch, voices=("Bella", "Bruno")):
         return model
 
     monkeypatch.setattr(engines, "_quiet", lambda: None)
-    monkeypatch.setattr(
-        engines, "import_module", lambda name: SimpleNamespace(KittenTTS=factory)
-    )
+    monkeypatch.setattr(engines, "import_module", lambda name: SimpleNamespace(KittenTTS=factory))
     return model, factory_calls
 
 
@@ -515,22 +513,22 @@ def test_build_engine_applies_chunk_floor(monkeypatch) -> None:
     engine = engines.build_engine("kitten", "male", 1.0, "cpu", max_chunk_chars=10)
     assert engine.chunk_limit == engines.CHUNK_FLOOR
     engine2 = engines.build_engine("kitten", "male", 1.0, "cpu", max_chunk_chars=None)
-    assert not hasattr(engine2, "chunk_limit") or engine2.chunk_limit != engines.CHUNK_FLOOR or True
+    assert not hasattr(engine2, "chunk_limit")  # no cap requested: engine default untouched
 
 
 # --- _hard_split edge cases ----------------------------------------------------
 
 
 def test_hard_split_flushes_current_before_oversized_word() -> None:
-    # 'ab' fills current; the 5-char word exceeds the limit so current is
-    # flushed first (lines 109-110), then the word is chopped (line 114).
+    # 'ab' fills current; the 5-char word exceeds the limit, so current is
+    # flushed before the word is chopped into limit-sized pieces.
     pieces = engines._hard_split("ab abcde", 3)
     assert pieces == ["ab", "abc", "de"]
 
 
 def test_hard_split_skips_empty_word_after_chopping() -> None:
     # word length exactly a multiple of the limit: after the last chop the
-    # loop sees an empty word (line 114 'continue').
+    # remainder is empty and must not become an empty piece.
     pieces = engines._hard_split("abcdef", 3)
     assert pieces == ["abc", "def"]
 
@@ -614,9 +612,7 @@ def test_qwen_paragraph_uses_synthesize(monkeypatch, torch_stub) -> None:
     monkeypatch.setattr(
         engines,
         "import_module",
-        lambda name: (
-            fake_torch if name == "torch" else SimpleNamespace(Qwen3TTSModel=FakeModel)
-        ),
+        lambda name: fake_torch if name == "torch" else SimpleNamespace(Qwen3TTSModel=FakeModel),
     )
     engine = engines.QwenEngine("male", 1.0, "cpu")
     engine.model.generate_custom_voice = lambda **kw: (["wav-bytes"], 24000)
@@ -707,11 +703,6 @@ def test_fish_paragraph_collects_segments(monkeypatch, torch_stub) -> None:
         code = "final"
         audio = (0, "final-audio")
 
-    class Error:
-        code = "error"
-        error = RuntimeError("boom")
-        audio = None
-
     class Engine:
         def inference(self, request):
             requests.append(request)
@@ -736,6 +727,10 @@ def test_fish_paragraph_raises_on_error_result(monkeypatch, torch_stub) -> None:
     engine.chunk_limit = 600
     engine.reference = "ref"
 
+    class Segment:
+        code = "segment"
+        audio = (0, "seg-audio")
+
     class Error:
         code = "error"
         error = RuntimeError("inference failed")
@@ -743,7 +738,8 @@ def test_fish_paragraph_raises_on_error_result(monkeypatch, torch_stub) -> None:
 
     class Engine:
         def inference(self, request):
-            raise RuntimeError("inference failed")
+            # the engine reports failure as a result, not by raising
+            return [Segment(), Error()]
 
     engine.engine = Engine()
     schema = SimpleNamespace(ServeTTSRequest=lambda **kw: SimpleNamespace(**kw))

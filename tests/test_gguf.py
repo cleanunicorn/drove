@@ -5,7 +5,13 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-from drove.gguf import ModelMetadata, read_model_metadata, uses_sliding_window_attention
+from drove.gguf import (
+    GGUFModelProfile,
+    ModelMetadata,
+    inspect_gguf_model,
+    read_model_metadata,
+    uses_sliding_window_attention,
+)
 
 # Metadata value type ids from the GGUF spec.
 T_UINT32 = 4
@@ -42,12 +48,25 @@ def _str(value: str) -> bytes:
     return struct.pack("<Q", len(raw)) + raw
 
 
+def _tensor_info(name: str, dims: tuple[int, ...] = (128, 128), ggml_type: int = 0) -> bytes:
+    body = _str(name) + struct.pack("<I", len(dims))
+    body += b"".join(struct.pack("<Q", d) for d in dims)
+    body += struct.pack("<IQ", ggml_type, 0)
+    return body
+
+
 def write_gguf(
-    path: Path, entries: list[bytes], *, version: int = 3, magic: bytes = b"GGUF"
+    path: Path,
+    entries: list[bytes],
+    *,
+    tensors: list[bytes] | None = None,
+    version: int = 3,
+    magic: bytes = b"GGUF",
 ) -> Path:
-    counts = struct.pack("<Q", 0) + struct.pack("<Q", len(entries))  # tensors, metadata pairs
+    tensor_list = tensors or []
+    counts = struct.pack("<Q", len(tensor_list)) + struct.pack("<Q", len(entries))
     header = magic + struct.pack("<I", version) + counts
-    path.write_bytes(header + b"".join(entries) + b"\x00" * 32)  # trailing tensor data
+    path.write_bytes(header + b"".join(entries) + b"".join(tensor_list) + b"\x00" * 32)
     return path
 
 
@@ -164,3 +183,52 @@ def test_metadata_is_none_for_a_non_gguf_file(tmp_path: Path) -> None:
     bogus = tmp_path / "m.gguf"
     bogus.write_bytes(b"not a gguf file at all")
     assert read_model_metadata(bogus) is None
+
+
+def test_reads_moe_counts_and_ple_tensor_from_gguf(tmp_path: Path) -> None:
+    model = write_gguf(
+        tmp_path / "qwen4.gguf",
+        [
+            _kv_string("general.architecture", "qwen4moe"),
+            _kv_uint32("qwen4moe.block_count", 40),
+            _kv_uint32("qwen4moe.expert_count", 256),
+            _kv_uint32("qwen4moe.expert_used_count", 8),
+        ],
+        tensors=[
+            _tensor_info("token_embd.weight"),
+            _tensor_info("per_layer_token_embd.weight"),
+        ],
+    )
+    meta = read_model_metadata(model)
+    assert meta is not None
+    assert meta.is_moe is True
+    assert meta.block_count == 40
+    assert meta.expert_count == 256
+    assert meta.expert_used_count == 8
+    assert meta.has_ple is True
+
+
+def test_inspect_gguf_model_detects_split_engram_shard(tmp_path: Path) -> None:
+    shard1 = write_gguf(
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        [
+            _kv_string("general.architecture", "qwen4moe"),
+            _kv_uint32("qwen4moe.block_count", 40),
+            _kv_uint32("qwen4moe.expert_count", 256),
+            _kv_uint32("qwen4moe.expert_used_count", 8),
+        ],
+        tensors=[_tensor_info("blk.0.ffn_gate_exps.weight")],
+    )
+    shard2 = write_gguf(
+        tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+        [_kv_string("general.architecture", "qwen4moe")],
+        tensors=[_tensor_info("per_layer_token_embd.weight")],
+    )
+
+    profile = inspect_gguf_model(shard1)
+    assert isinstance(profile, GGUFModelProfile)
+    assert profile.is_moe is True
+    assert profile.has_ple is True
+    assert profile.ple_bytes == shard2.stat().st_size
+    assert profile.active_weight_bytes == shard1.stat().st_size
+    assert profile.total_bytes == shard1.stat().st_size + shard2.stat().st_size

@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import logging
 import mmap
+import re
 import struct
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,6 +45,15 @@ _SLIDING_WINDOW_SUFFIX = ".attention.sliding_window"
 
 #: Key suffix for the training context length (llama.context_length, qwen3.context_length, …).
 _CONTEXT_LENGTH_SUFFIX = ".context_length"
+_BLOCK_COUNT_SUFFIX = ".block_count"
+_EXPERT_COUNT_SUFFIX = ".expert_count"
+_EXPERT_USED_COUNT_SUFFIX = ".expert_used_count"
+
+#: Tensor name fragment identifying per-layer n-gram embeddings (e.g. Qwen4 Engram).
+_PLE_TENSOR_MARKER = "per_layer_token_embd"
+
+#: Split GGUF shard name: <stem>-00001-of-00002.gguf
+_GGUF_SHARD_RE = re.compile(r"^(?P<stem>.+)-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
 #: String keys read by ``read_model_metadata``.
 _METADATA_STRING_KEYS = frozenset(
@@ -136,8 +147,8 @@ def uses_sliding_window_attention(model_path: Path) -> bool | None:
         return None
 
 
-def _open_header(buf: mmap.mmap | bytes) -> _Cursor:
-    """Validate the GGUF preamble and return a cursor at the metadata KV count."""
+def _open_header(buf: mmap.mmap | bytes) -> tuple[_Cursor, int]:
+    """Validate the GGUF preamble and return (cursor at metadata KV count, tensor count)."""
     cur = _Cursor(buf)
     if bytes(buf[:4]) != _MAGIC:
         raise _MalformedGGUF("missing GGUF magic")
@@ -145,12 +156,12 @@ def _open_header(buf: mmap.mmap | bytes) -> _Cursor:
     version = cur.u32()
     if version < _MIN_VERSION:
         raise _MalformedGGUF(f"unsupported GGUF version {version}")
-    cur.u64()  # tensor count
-    return cur
+    tensor_count = cur.u64()
+    return cur, tensor_count
 
 
 def _scan_for_sliding_window(buf: mmap.mmap | bytes) -> bool | None:
-    cur = _open_header(buf)
+    cur, _ = _open_header(buf)
     kv_count = cur.u64()
 
     for _ in range(kv_count):
@@ -165,18 +176,39 @@ def _scan_for_sliding_window(buf: mmap.mmap | bytes) -> bool | None:
     return False
 
 
+def _scan_tensors_for_ple(cur: _Cursor, tensor_count: int) -> bool:
+    """Scan GGUF tensor descriptors for per-layer embedding / Engram tensors."""
+    for _ in range(tensor_count):
+        name = cur.string()
+        if _PLE_TENSOR_MARKER in name:
+            return True
+        n_dims = cur.u32()
+        # dims (n_dims * uint64) + ggml_type (uint32) + offset (uint64)
+        cur.skip(n_dims * 8 + 12)
+    return False
+
+
 @dataclass(frozen=True)
 class ModelMetadata:
-    """The GGUF header fields drove uses to describe a model to other tools."""
+    """The GGUF header fields drove uses to describe and tune a model."""
 
     architecture: str | None = None
     name: str | None = None
     context_length: int | None = None
     chat_template: str | None = None
+    block_count: int | None = None
+    expert_count: int | None = None
+    expert_used_count: int | None = None
+    has_ple: bool = False
+
+    @property
+    def is_moe(self) -> bool:
+        """True when the GGUF declares routed Mixture-of-Experts weights."""
+        return bool(self.expert_count and self.expert_count > 0)
 
 
 def read_model_metadata(model_path: Path) -> ModelMetadata | None:
-    """Return the architecture, display name, training context and chat template.
+    """Return the architecture, display name, context, MoE, and PLE metadata.
 
     Returns None when the file cannot be inspected, like
     ``uses_sliding_window_attention``.
@@ -190,12 +222,22 @@ def read_model_metadata(model_path: Path) -> ModelMetadata | None:
         return None
 
 
+def _pick_arch_int(values: dict[str, int], arch: str | None) -> int | None:
+    val = values.get(arch) if arch else None
+    if val is None and len(values) == 1:
+        val = next(iter(values.values()))
+    return val
+
+
 def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
-    cur = _open_header(buf)
+    cur, tensor_count = _open_header(buf)
     kv_count = cur.u64()
 
     strings: dict[str, str] = {}
     context_lengths: dict[str, int] = {}
+    block_counts: dict[str, int] = {}
+    expert_counts: dict[str, int] = {}
+    expert_used_counts: dict[str, int] = {}
     for _ in range(kv_count):
         key = cur.string()
         value_type = cur.u32()
@@ -205,18 +247,124 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
             value = cur.read_int(value_type)
             if value:
                 context_lengths[key.removesuffix(_CONTEXT_LENGTH_SUFFIX)] = value
+        elif key.endswith(_BLOCK_COUNT_SUFFIX):
+            value = cur.read_int(value_type)
+            if value:
+                block_counts[key.removesuffix(_BLOCK_COUNT_SUFFIX)] = value
+        elif key.endswith(_EXPERT_COUNT_SUFFIX):
+            value = cur.read_int(value_type)
+            if value:
+                expert_counts[key.removesuffix(_EXPERT_COUNT_SUFFIX)] = value
+        elif key.endswith(_EXPERT_USED_COUNT_SUFFIX):
+            value = cur.read_int(value_type)
+            if value:
+                expert_used_counts[key.removesuffix(_EXPERT_USED_COUNT_SUFFIX)] = value
         else:
             cur.skip_value(value_type)
 
+    has_ple = False
+    if tensor_count > 0:
+        try:
+            has_ple = _scan_tensors_for_ple(cur, tensor_count)
+        except _MalformedGGUF:
+            has_ple = False
+
     arch = strings.get("general.architecture")
-    # The architecture's own key is authoritative; a lone *.context_length is a
-    # reasonable fallback for files whose architecture key is missing.
-    ctx = context_lengths.get(arch) if arch else None
-    if ctx is None and len(context_lengths) == 1:
-        ctx = next(iter(context_lengths.values()))
     return ModelMetadata(
         architecture=arch,
         name=strings.get("general.name"),
-        context_length=ctx,
+        context_length=_pick_arch_int(context_lengths, arch),
         chat_template=strings.get("tokenizer.chat_template"),
+        block_count=_pick_arch_int(block_counts, arch),
+        expert_count=_pick_arch_int(expert_counts, arch),
+        expert_used_count=_pick_arch_int(expert_used_counts, arch),
+        has_ple=has_ple,
+    )
+
+
+def _file_has_ple(path: Path) -> bool:
+    """Return True if *path* is a GGUF file containing a PLE / Engram tensor."""
+    meta = read_model_metadata(path)
+    return bool(meta and meta.has_ple)
+
+
+@dataclass(frozen=True)
+class GGUFModelProfile:
+    """Combined metadata and shard-size breakdown for a GGUF model on disk."""
+
+    metadata: ModelMetadata
+    total_bytes: int
+    ple_bytes: int = 0
+    has_ple: bool = False
+
+    @property
+    def is_moe(self) -> bool:
+        return self.metadata.is_moe
+
+    @property
+    def active_weight_bytes(self) -> int:
+        """Weight bytes excluding standalone PLE/Engram shards that can stream lazily."""
+        return max(0, self.total_bytes - self.ple_bytes)
+
+
+def inspect_gguf_model(
+    model_path: Path, *, ple_paths: Iterable[Path] = ()
+) -> GGUFModelProfile | None:
+    """Inspect a GGUF model, its split shards, and any configured ``--ple`` files."""
+    meta = read_model_metadata(model_path)
+    if meta is None:
+        return None
+
+    shards: list[Path] = [model_path]
+    match = _GGUF_SHARD_RE.match(model_path.name)
+    if match:
+        stem = match.group("stem")
+        try:
+            siblings = sorted(
+                f
+                for f in model_path.parent.iterdir()
+                if f.is_file()
+                and f != model_path
+                and (m := _GGUF_SHARD_RE.match(f.name))
+                and m.group("stem") == stem
+            )
+            shards.extend(siblings)
+        except OSError:
+            pass
+
+    total_bytes = 0
+    ple_bytes = 0
+    has_ple = meta.has_ple
+
+    for shard in shards:
+        try:
+            size = shard.stat().st_size
+        except OSError:
+            continue
+        total_bytes += size
+        if shard != model_path and _file_has_ple(shard):
+            has_ple = True
+            ple_bytes += size
+
+    seen = {s.resolve() for s in shards if s.exists()}
+    for ple_path in ple_paths:
+        if not ple_path.is_file():
+            continue
+        try:
+            resolved = ple_path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            size = ple_path.stat().st_size
+        except OSError:
+            continue
+        has_ple = True
+        total_bytes += size
+        ple_bytes += size
+
+    return GGUFModelProfile(
+        metadata=meta,
+        total_bytes=total_bytes,
+        ple_bytes=ple_bytes,
+        has_ple=has_ple,
     )

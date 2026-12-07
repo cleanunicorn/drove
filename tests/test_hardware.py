@@ -389,3 +389,152 @@ def test_broken_nvml_without_any_gpu_keeps_one_model_loaded(
     assert "max_loaded_models" not in hw.recommended_config_overrides()
     config = isolated_config(tmp_path, auto_tune=True)
     assert effective_eviction_limits(config, hw) == (1, 0, "0")
+
+
+# ── MoE, PLE/Engram, and per-model tuning recommendations ──────────────────────
+
+
+def test_parse_llama_capabilities() -> None:
+    from drove.hardware import _parse_llama_capabilities
+
+    caps = _parse_llama_capabilities(
+        "--cpu-moe\n--n-cpu-moe N\n--moe-cache-mib N\n--moe-cache-cpu-share F\n"
+        "--lazy-mode MODE\n--override-tensor X\n--fit on\n--ple FNAME\n"
+    )
+    assert caps.cpu_moe is True
+    assert caps.n_cpu_moe is True
+    assert caps.moe_cache_mib is True
+    assert caps.moe_cache_cpu_share is True
+    assert caps.lazy_mode is True
+    assert caps.override_tensor is True
+    assert caps.fit is True
+    assert caps.ple is True
+
+    old_caps = _parse_llama_capabilities("--ctx-size N\n--n-gpu-layers N\n")
+    assert old_caps.cpu_moe is False
+    assert old_caps.moe_cache_mib is False
+    assert old_caps.lazy_mode is False
+
+
+def test_recommend_model_settings_for_low_vram_moe_with_engram() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    # 8 GiB RTX 4070 laptop + 16 GiB RAM running Qwen4-35B-A3B (15 GiB core + 20 GiB Engram)
+    rtx_4070_laptop = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=16 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(
+            architecture="qwen4moe",
+            block_count=40,
+            expert_count=256,
+            expert_used_count=8,
+            has_ple=True,
+        ),
+        total_bytes=35 * GIB,
+        ple_bytes=20 * GIB,
+        has_ple=True,
+    )
+    caps = LlamaServerCapabilities(
+        cpu_moe=True,
+        n_cpu_moe=True,
+        moe_cache_mib=True,
+        moe_cache_cpu_share=True,
+        lazy_mode=True,
+        override_tensor=True,
+        fit=True,
+        ple=True,
+    )
+
+    rec = recommend_model_settings(rtx_4070_laptop, profile, caps)
+    assert rec.settings["cpu_moe"] is True
+    assert rec.settings["n_gpu_layers"] == -1
+    assert rec.settings["moe_cache_mib"] == 3072
+    assert rec.settings["moe_cache_cpu_share"] == 0.5
+    assert rec.settings["load_mode"] == "mmap"
+    assert rec.settings["lazy_mode"] == "on"
+    assert rec.settings["override_tensor"] == ["per_layer_token_embd=CPU"]
+    assert rec.settings["cache_type_k"] == "q8_0"
+    assert rec.settings["cache_type_v"] == "q8_0"
+
+
+def test_recommend_model_settings_gates_on_llama_capabilities() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    rtx_4070_laptop = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=16 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4moe", expert_count=128, has_ple=True),
+        total_bytes=30 * GIB,
+        ple_bytes=16 * GIB,
+        has_ple=True,
+    )
+    rec = recommend_model_settings(rtx_4070_laptop, profile, LlamaServerCapabilities())
+    assert "cpu_moe" not in rec.settings
+    assert "moe_cache_mib" not in rec.settings
+    assert "lazy_mode" not in rec.settings
+    assert any("--lazy-mode" in note for note in rec.notes)
+
+
+def test_recommend_model_settings_dense_overflow_uses_fit_and_clears_ngl() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    rtx_4070 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    dense_14b = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3", block_count=40),
+        total_bytes=10 * GIB,
+    )
+    rec = recommend_model_settings(rtx_4070, dense_14b, LlamaServerCapabilities(fit=True))
+    assert rec.settings["fit"] == "on"
+    assert "n_gpu_layers" in rec.clear_keys
+    assert rec.settings["cache_type_k"] == "q8_0"
+
+
+def test_recommend_model_settings_apple_silicon_uses_lazy_mode_without_cpu_moe() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    mac_24gb = HardwareProfile(
+        os_name="Darwin",
+        arch="arm64",
+        total_memory_bytes=24 * GIB,
+        perf_cores=10,
+        gpu_backend="metal",
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4moe", expert_count=256, has_ple=True),
+        total_bytes=35 * GIB,
+        ple_bytes=20 * GIB,
+        has_ple=True,
+    )
+    caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, lazy_mode=True)
+    rec = recommend_model_settings(mac_24gb, profile, caps)
+    assert rec.settings["load_mode"] == "mmap"
+    assert rec.settings["lazy_mode"] == "on"
+    assert "cpu_moe" not in rec.settings
+    assert "moe_cache_mib" not in rec.settings

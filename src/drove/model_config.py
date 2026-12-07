@@ -137,8 +137,65 @@ class ModelConfig(BaseModel):
 
     # Model loading (auto, none, mmap, mlock, mmap+mlock, dio)
     load_mode: str | None = None
+    lazy_mode: Literal["auto", "on", "off"] | None = None
     mlock: bool | None = None
     no_warmup: bool | None = None
+
+    @field_validator("lazy_mode", mode="before")
+    @classmethod
+    def _coerce_lazy_mode(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            return "on" if v else "off"
+        if isinstance(v, str):
+            lowered = v.strip().lower()
+            if lowered in ("true", "1", "yes"):
+                return "on"
+            if lowered in ("false", "0", "no"):
+                return "off"
+            return lowered
+        return v
+
+    # MoE offloading, GPU expert cache, and tensor placement
+    cpu_moe: bool | None = None
+    n_cpu_moe: int | None = Field(default=None, ge=0)
+    moe_cache_mib: int | None = Field(default=None, ge=0)
+    moe_cache_cpu_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    override_tensor: list[str] | None = None
+
+    # Automatic device-memory fitting
+    fit: Literal["on", "off"] | None = None
+    fit_target: str | None = None
+    fit_ctx: int | None = Field(default=None, ge=0)
+
+    @field_validator("fit", mode="before")
+    @classmethod
+    def _coerce_fit(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            return "on" if v else "off"
+        if isinstance(v, str):
+            lowered = v.strip().lower()
+            if lowered in ("true", "1", "yes"):
+                return "on"
+            if lowered in ("false", "0", "no"):
+                return "off"
+            return lowered
+        return v
+
+    # Extra GGUF shards (e.g. standalone PLE / Engram lookup tables)
+    ple: list[str] | None = None
+
+    @field_validator("override_tensor", "ple", mode="before")
+    @classmethod
+    def _coerce_str_list(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return [v]
+        return v
 
     # Speculative decoding (draft model or model-free n-gram / prompt lookup)
     model_draft: str | None = None
@@ -233,6 +290,9 @@ class ModelConfig(BaseModel):
                     args.append(flag if value else "--no-" + flag.removeprefix("--"))
                 elif value:
                     args.append(flag)
+            elif isinstance(value, list):
+                for item in value:
+                    args.extend([flag, str(item)])
             else:
                 args.extend([flag, str(value)])
         # Raw passthrough goes last: llama-server takes the last occurrence of a flag.
@@ -288,6 +348,12 @@ def _coerce_config_value(key: str, value: str) -> Any:
         "draft_max",
         "draft_min",
         "draft_p_min",
+        "lazy_mode",
+        "n_cpu_moe",
+        "moe_cache_mib",
+        "moe_cache_cpu_share",
+        "fit",
+        "fit_ctx",
     }:
         validated = ModelConfig.model_validate({key: value})
         return getattr(validated, key)

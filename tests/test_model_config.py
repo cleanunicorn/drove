@@ -207,3 +207,73 @@ def test_mlx_ignores_ngram_settings_only() -> None:
     ]
     assert ModelConfig(spec_type="none").validate_speculative("mlx") == []
     assert ModelConfig(model_draft="small", draft_max=6).validate_speculative("mlx") == []
+
+
+# ── MoE, PLE/Engram, and memory-fit flags ────────────────────────────────────
+
+
+def test_moe_ple_and_fit_flags_map_to_llama_args() -> None:
+    cfg = ModelConfig(
+        load_mode="mmap",
+        lazy_mode="on",
+        cpu_moe=True,
+        n_cpu_moe=24,
+        moe_cache_mib=3072,
+        moe_cache_cpu_share=0.5,
+        override_tensor=["per_layer_token_embd=CPU", ".ffn_.*_exps.=CPU"],
+        fit="off",
+        fit_target="1024",
+        fit_ctx=8192,
+        ple=["engram-Q8_0.gguf"],
+    )
+    args = cfg.to_llama_args()
+    assert args == [
+        "--load-mode",
+        "mmap",
+        "--lazy-mode",
+        "on",
+        "--cpu-moe",
+        "--n-cpu-moe",
+        "24",
+        "--moe-cache-mib",
+        "3072",
+        "--moe-cache-cpu-share",
+        "0.5",
+        "--override-tensor",
+        "per_layer_token_embd=CPU",
+        "--override-tensor",
+        ".ffn_.*_exps.=CPU",
+        "--fit",
+        "off",
+        "--fit-target",
+        "1024",
+        "--fit-ctx",
+        "8192",
+        "--ple",
+        "engram-Q8_0.gguf",
+    ]
+
+
+def test_moe_and_fit_coercions_and_cli_validation(tmp_path: Path) -> None:
+    model = fake_model(tmp_path)
+    assert set_model_config_key(model, "lazy_mode", "on").lazy_mode == "on"
+    assert set_model_config_key(model, "cpu_moe", "true").cpu_moe is True
+    assert set_model_config_key(model, "moe_cache_mib", "2048").moe_cache_mib == 2048
+    assert set_model_config_key(model, "moe_cache_cpu_share", "0.5").moe_cache_cpu_share == 0.5
+    assert set_model_config_key(model, "fit", "false").fit == "off"
+    assert set_model_config_key(
+        model, "override_tensor", "per_layer_token_embd=CPU"
+    ).override_tensor == ["per_layer_token_embd=CPU"]
+    assert set_model_config_key(model, "ple", "engram.gguf").ple == ["engram.gguf"]
+
+    with pytest.raises(ValueError):
+        set_model_config_key(model, "lazy_mode", "bogus")
+    with pytest.raises(ValueError):
+        set_model_config_key(model, "moe_cache_cpu_share", "1.5")
+    with pytest.raises(ValueError):
+        set_model_config_key(model, "moe_cache_mib", "-1")
+
+    # Single string values in TOML coerce cleanly to single-item lists
+    cfg = ModelConfig.model_validate({"ple": "engram.gguf", "override_tensor": "a=CPU"})
+    assert cfg.ple == ["engram.gguf"]
+    assert cfg.override_tensor == ["a=CPU"]

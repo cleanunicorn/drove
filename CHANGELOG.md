@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added per-model `llama-server` configuration keys for MoE offloading and GPU
+  expert caching (`cpu_moe`, `n_cpu_moe`, `moe_cache_mib`,
+  `moe_cache_cpu_share`), lazy on-demand tensor streaming (`lazy_mode`), extra
+  PLE/Engram GGUF shards (`ple`), tensor placement overrides
+  (`override_tensor`), and automatic device-memory fitting (`fit`,
+  `fit_target`, `fit_ctx`).
+- Added GGUF MoE and PLE/Engram inspection, capability-gated auto-tuning for
+  low-VRAM MoE and large Engram models, and per-model tuning via
+  `drove tune <model> [--apply]`.
+
 ## v0.19.0 (2026-12-06)
 
 ### Added

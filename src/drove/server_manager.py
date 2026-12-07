@@ -33,8 +33,14 @@ from drove.backend import (
     infer_asr_model_type,
 )
 from drove.config import Config
-from drove.gguf import uses_sliding_window_attention
-from drove.hardware import HardwareProfile, detect_hardware, effective_eviction_limits
+from drove.gguf import inspect_gguf_model, uses_sliding_window_attention
+from drove.hardware import (
+    HardwareProfile,
+    detect_hardware,
+    detect_llama_capabilities,
+    effective_eviction_limits,
+    recommend_model_settings,
+)
 from drove.model_config import (
     config_path_for_model,
     global_config_path,
@@ -959,20 +965,62 @@ class ServerManager:
     ) -> list[str]:
         from drove.model_config import ModelConfig  # local import to avoid circular
 
-        # Start with hardware auto-tuned defaults (Apple Silicon Metal + unified RAM),
+        # Start with hardware auto-tuned defaults (Apple Silicon Metal + unified RAM,
+        # Linux CUDA/ROCm/CPU), then per-model MoE/PLE/VRAM-fit recommendations,
         # then layer config.toml [llama_server] → _global.toml → per-model sidecar.
-        hw_defaults = self._hardware.recommended_llama_defaults() if self._config.auto_tune else {}
         llama_overrides = self._config.llama_server.model_dump(exclude_none=True)
+        global_model_cfg = load_global_model_config(self._config.models_dir)
+        global_dict = global_model_cfg.to_dict()
+        model_dict = model_cfg.to_dict()
+        user_explicit = {**llama_overrides, **global_dict, **model_dict}
+
+        raw_ple = user_explicit.get("ple") or []
+        resolved_ple_paths = [
+            expanded
+            if (expanded := Path(p).expanduser()).is_absolute()
+            else (model_path.parent / expanded)
+            for p in raw_ple
+        ]
+
+        hw_defaults: dict[str, object] = {}
+        if self._config.auto_tune:
+            hw_defaults = dict(self._hardware.recommended_llama_defaults())
+            profile = inspect_gguf_model(model_path, ple_paths=resolved_ple_paths)
+            if profile is not None:
+                caps = detect_llama_capabilities(self._config.llama_server_bin)
+                rec = recommend_model_settings(self._hardware, profile, caps)
+                for key in rec.clear_keys:
+                    hw_defaults.pop(key, None)
+                rec_settings = dict(rec.settings)
+                if "n_cpu_moe" in user_explicit:
+                    rec_settings.pop("cpu_moe", None)
+                if user_explicit.get("cpu_moe") is False and "n_cpu_moe" not in user_explicit:
+                    rec_settings.pop("moe_cache_mib", None)
+                    rec_settings.pop("moe_cache_cpu_share", None)
+                hw_defaults.update(rec_settings)
+
         base_cfg = ModelConfig(**{**hw_defaults, **llama_overrides})
         # Layer on global model config from _global.toml in models dir
-        global_model_cfg = load_global_model_config(self._config.models_dir)
-        merged = base_cfg.model_copy(update={k: v for k, v in global_model_cfg.to_dict().items()})
+        merged = base_cfg.model_copy(update=global_dict)
         # Model-specific overrides take precedence
-        merged = merged.model_copy(update={k: v for k, v in model_cfg.to_dict().items()})
+        merged = merged.model_copy(update=model_dict)
 
-        # Resolve relative mmproj paths against the model directory
+        # Resolve relative mmproj and ple paths against the model directory
         if merged.mmproj and not Path(merged.mmproj).is_absolute():
             merged = merged.model_copy(update={"mmproj": str(model_path.parent / merged.mmproj)})
+        if merged.ple:
+            merged = merged.model_copy(
+                update={
+                    "ple": [
+                        str(
+                            expanded
+                            if (expanded := Path(p).expanduser()).is_absolute()
+                            else (model_path.parent / expanded)
+                        )
+                        for p in merged.ple
+                    ]
+                }
+            )
 
         # Resolve draft model names/paths and offload draft layers to GPU by default
         if merged.model_draft:

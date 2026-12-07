@@ -10,14 +10,22 @@ from typing import Annotated, Any, Literal
 import typer
 from rich.text import Text
 
+from drove.backend import BACKEND_LLAMA, detect_backend
+from drove.cli.models import _complete_model_name
 from drove.cli.output import console, error, fields, heading, hint, section, success, table, warning
 from drove.config import Config, ConfigError, parse_size, set_config_value
+from drove.gguf import GGUFModelProfile, inspect_gguf_model
 from drove.hardware import (
     GpuBackend,
     HardwareProfile,
+    LlamaServerCapabilities,
     detect_hardware,
+    detect_llama_capabilities,
     effective_eviction_limits,
+    recommend_model_settings,
 )
+from drove.model_config import config_path_for_model, load_model_config, save_model_config
+from drove.model_store import ModelStore
 
 _GIB = 1024**3
 
@@ -35,6 +43,30 @@ def _budget_reason(hw: HardwareProfile) -> str:
         backend = (hw.gpu_backend or "GPU").upper()
         return f"Fit resident weights inside {backend} VRAM (~10% KV headroom)"
     return "Keep multiple models warm within ~80% of host RAM"
+
+
+def _llama_default_reasons(hw: HardwareProfile) -> dict[str, str]:
+    gpu_label = (
+        "Apple Silicon Metal GPU"
+        if hw.is_apple_silicon
+        else f"{(hw.gpu_backend or 'GPU').upper()} GPU"
+        if hw.has_gpu
+        else "GPU when available (no-op on CPU builds)"
+    )
+    return {
+        "n_gpu_layers": f"Offload layers to {gpu_label}",
+        "flash_attn": "Enable Flash Attention for faster prefill & lower KV bandwidth",
+        "cache_reuse": "Shift & reuse KV blocks when agents edit mid-conversation",
+        "cache_ram": "Keep multiple long-context prompt caches warm in host CPU RAM",
+        "batch_size": "Larger GPU prefill batch throughput",
+        "ubatch_size": "Larger GPU physical micro-batch size",
+        "threads": (
+            "Match the worker count to detected performance cores"
+            if hw.is_apple_silicon
+            else "Match the worker count to detected physical or performance cores"
+        ),
+        "no_warmup": "Skip redundant startup forward pass",
+    }
 
 
 def _flatten_recommendations(
@@ -85,27 +117,7 @@ def _flatten_recommendations(
         )
 
     llama = dict(overrides.get("llama_server") or {})
-    gpu_label = (
-        "Apple Silicon Metal GPU"
-        if hw.is_apple_silicon
-        else f"{(hw.gpu_backend or 'GPU').upper()} GPU"
-        if hw.has_gpu
-        else "GPU when available (no-op on CPU builds)"
-    )
-    reasons = {
-        "n_gpu_layers": f"Offload layers to {gpu_label}",
-        "flash_attn": "Enable Flash Attention for faster prefill & lower KV bandwidth",
-        "cache_reuse": "Shift & reuse KV blocks when agents edit mid-conversation",
-        "cache_ram": "Keep multiple long-context prompt caches warm in host CPU RAM",
-        "batch_size": "Larger GPU prefill batch throughput",
-        "ubatch_size": "Larger GPU physical micro-batch size",
-        "threads": (
-            "Match the worker count to detected performance cores"
-            if hw.is_apple_silicon
-            else "Match the worker count to detected physical or performance cores"
-        ),
-        "no_warmup": "Skip redundant startup forward pass",
-    }
+    reasons = _llama_default_reasons(hw)
     for key in (
         "n_gpu_layers",
         "threads",
@@ -290,8 +302,199 @@ def doctor(ctx: typer.Context) -> None:
         hint(out, "Preview or persist tuned settings: drove tune --apply")
 
 
+def _model_arch_summary(profile: GGUFModelProfile) -> str:
+    meta = profile.metadata
+    parts = [meta.architecture or "gguf"]
+    if meta.is_moe:
+        if meta.expert_used_count:
+            parts.append(f"MoE ({meta.expert_count} experts, {meta.expert_used_count} active)")
+        else:
+            parts.append(f"MoE ({meta.expert_count} experts)")
+    else:
+        parts.append("dense")
+    if profile.has_ple:
+        parts.append("PLE/Engram")
+    if meta.block_count:
+        parts.append(f"{meta.block_count} layers")
+    return " · ".join(parts)
+
+
+def _model_size_summary(profile: GGUFModelProfile) -> str:
+    total = _fmt_gib(profile.total_bytes)
+    if profile.ple_bytes > 0:
+        return (
+            f"{total} ({_fmt_gib(profile.active_weight_bytes)} core + "
+            f"{_fmt_gib(profile.ple_bytes)} PLE/Engram)"
+        )
+    return total
+
+
+def _tune_model(
+    conf: Config,
+    hw: HardwareProfile,
+    model_name: str,
+    *,
+    simulated: bool,
+    kv_quant: bool,
+    apply: bool,
+) -> None:
+    store = ModelStore(conf.models_dir)
+    try:
+        primary = store.resolve(model_name)
+    except (FileNotFoundError, ValueError) as exc:
+        error(str(exc), next_step="List downloaded models: drove models list")
+        raise typer.Exit(1) from None
+
+    current_cfg = load_model_config(primary)
+    backend = detect_backend(primary, current_cfg)
+    if backend != BACKEND_LLAMA:
+        warning(
+            f"Per-model tuning applies to GGUF (llama-server) models; '{model_name}' uses "
+            f"the {backend} backend."
+        )
+        return
+
+    ple_paths = [
+        expanded
+        if (expanded := Path(p).expanduser()).is_absolute()
+        else (primary.parent / expanded)
+        for p in (current_cfg.ple or [])
+    ]
+    profile = inspect_gguf_model(primary, ple_paths=ple_paths)
+    if profile is None:
+        error(
+            f"Could not read GGUF metadata from {primary}.",
+            next_step="Verify the file is a valid GGUF model.",
+        )
+        raise typer.Exit(1)
+
+    if simulated and shutil.which(conf.llama_server_bin) is None:
+        caps = LlamaServerCapabilities(
+            cpu_moe=True,
+            n_cpu_moe=True,
+            moe_cache_mib=True,
+            moe_cache_cpu_share=True,
+            lazy_mode=True,
+            override_tensor=True,
+            fit=True,
+            ple=True,
+        )
+    else:
+        caps = detect_llama_capabilities(conf.llama_server_bin)
+
+    rec = recommend_model_settings(hw, profile, caps, kv_quant=kv_quant)
+
+    host_defaults = dict(hw.recommended_llama_defaults())
+    for cleared in rec.clear_keys:
+        host_defaults.pop(cleared, None)
+
+    default_reasons = _llama_default_reasons(hw)
+
+    combined: dict[str, Any] = {**host_defaults, **rec.settings}
+    combined_reasons: dict[str, str] = {
+        **{k: default_reasons[k] for k in host_defaults if k in default_reasons},
+        **rec.reasons,
+    }
+
+    ordered_keys = [
+        "n_gpu_layers",
+        "cpu_moe",
+        "n_cpu_moe",
+        "moe_cache_mib",
+        "moe_cache_cpu_share",
+        "load_mode",
+        "lazy_mode",
+        "override_tensor",
+        "fit",
+        "cache_type_k",
+        "cache_type_v",
+        "threads",
+        "flash_attn",
+        "cache_reuse",
+        "cache_ram",
+        "batch_size",
+        "ubatch_size",
+        "no_warmup",
+    ]
+    rows: list[tuple[str, Any, str]] = [
+        (key, combined[key], combined_reasons.get(key, ""))
+        for key in ordered_keys
+        if key in combined
+    ]
+    for key, value in combined.items():
+        if key not in ordered_keys:
+            rows.append((key, value, combined_reasons.get(key, "")))
+
+    sidecar_path = config_path_for_model(primary)
+    out = console()
+    heading(out, "Model tuning plan", model_name)
+    hw_summary = (
+        f"Apple Silicon · {_fmt_gib(hw.total_memory_bytes)} unified"
+        if hw.is_apple_silicon
+        else (
+            f"{hw.gpu_name or (hw.gpu_backend or 'GPU').upper()} · "
+            f"{_fmt_gib(hw.gpu_vram_bytes)} VRAM · {_fmt_gib(hw.total_memory_bytes)} RAM"
+            if hw.gpu_vram_bytes > 0
+            else f"CPU mode · {_fmt_gib(hw.total_memory_bytes)} RAM"
+        )
+    )
+    fields(
+        out,
+        [
+            ("Architecture", _model_arch_summary(profile)),
+            ("Model size", _model_size_summary(profile)),
+            ("Target hardware", hw_summary),
+            ("Sidecar config", sidecar_path),
+        ],
+    )
+
+    plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
+    plan_table.columns[0].style = "cyan"
+    for key, recommended, reason in rows:
+        current = getattr(current_cfg, key, None)
+        cur_label = "unset" if current is None else str(current)
+        rec_label = ", ".join(recommended) if isinstance(recommended, list) else str(recommended)
+        plan_table.add_row(Text(key), Text(cur_label), Text(rec_label), Text(reason))
+    out.print(plan_table)
+
+    for note in rec.notes:
+        warning(note)
+    if "n_gpu_layers" in rec.clear_keys and conf.llama_server.n_gpu_layers is not None:
+        warning(
+            f"config.toml sets llama_server.n_gpu_layers = {conf.llama_server.n_gpu_layers}, "
+            "which prevents --fit from auto-sizing GPU layers unless cleared."
+        )
+
+    if not apply:
+        hint(out, f"Write these settings to {sidecar_path}: add --apply")
+        return
+
+    updates: dict[str, Any] = {key: None for key in rec.clear_keys}
+    if combined.get("cpu_moe") is True and current_cfg.n_cpu_moe is not None:
+        updates["n_cpu_moe"] = None
+    updates.update(combined)
+    try:
+        updated = current_cfg.model_copy(update=updates)
+        save_model_config(primary, updated)
+    except (ValueError, OSError) as exc:
+        error(f"Could not write model configuration to {sidecar_path}: {exc}")
+        raise typer.Exit(1) from exc
+
+    success(
+        f"Applied {len(rows)} tuned setting(s) to {sidecar_path}.",
+        next_step=f"Inspect with drove models config {model_name}.",
+    )
+
+
 def tune(
     ctx: typer.Context,
+    model: Annotated[
+        str | None,
+        typer.Argument(
+            help="Optional downloaded model name to tune per-model sidecar settings for.",
+            autocompletion=_complete_model_name,
+        ),
+    ] = None,
     memory: Annotated[
         str | None,
         typer.Option(
@@ -431,6 +634,10 @@ def tune(
             "Unsupported host for automatic tuning; pass --memory 128GiB or --platform linux "
             "to preview a profile."
         )
+        return
+
+    if model is not None:
+        _tune_model(conf, hw, model, simulated=simulated, kv_quant=kv_quant, apply=apply)
         return
 
     rows = _flatten_recommendations(hw, keep_loaded=keep_loaded, kv_quant=kv_quant)

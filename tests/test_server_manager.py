@@ -2080,3 +2080,68 @@ def test_server_manager_passes_coreml_to_asr_on_apple_silicon(
     )
     cuda_cmd = cuda_mgr._build_asr_command("parakeet-tdt-0.6b-v3", primary, ModelConfig(), 9101)
     assert cuda_cmd[cuda_cmd.index("--device") + 1] == "cuda"
+
+
+def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    model_dir = tmp_path / "models" / "qwen4"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "qwen4.gguf"
+    primary.write_bytes(b"")
+    engram = model_dir / "engram-Q8_0.gguf"
+    engram.write_bytes(b"")
+
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4moe", expert_count=256, has_ple=True),
+        total_bytes=35 * GIB,
+        ple_bytes=20 * GIB,
+        has_ple=True,
+    )
+    caps = LlamaServerCapabilities(
+        cpu_moe=True,
+        n_cpu_moe=True,
+        moe_cache_mib=True,
+        moe_cache_cpu_share=True,
+        lazy_mode=True,
+        override_tensor=True,
+        fit=True,
+        ple=True,
+    )
+    monkeypatch.setattr("drove.server_manager.inspect_gguf_model", lambda *_a, **_kw: profile)
+    monkeypatch.setattr("drove.server_manager.detect_llama_capabilities", lambda _bin: caps)
+
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=16 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
+        hardware=hw,
+    )
+
+    args = manager._build_args(primary, ModelConfig(ple=["engram-Q8_0.gguf"]), 8081)
+    assert "--cpu-moe" in args
+    assert args[args.index("--moe-cache-mib") + 1] == "3072"
+    assert args[args.index("--lazy-mode") + 1] == "on"
+    assert args[args.index("--override-tensor") + 1] == "per_layer_token_embd=CPU"
+    assert args[args.index("--ple") + 1] == str(engram)
+
+    # Explicit n_cpu_moe suppresses conflicting auto-injected --cpu-moe
+    args_partial = manager._build_args(primary, ModelConfig(n_cpu_moe=16), 8081)
+    assert "--cpu-moe" not in args_partial
+    assert args_partial[args_partial.index("--n-cpu-moe") + 1] == "16"
+
+    # Explicit cpu_moe=False suppresses auto-injected --moe-cache-mib
+    args_no_cpu_moe = manager._build_args(primary, ModelConfig(cpu_moe=False), 8081)
+    assert "--cpu-moe" not in args_no_cpu_moe
+    assert "--moe-cache-mib" not in args_no_cpu_moe

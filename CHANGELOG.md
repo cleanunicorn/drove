@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Expanded the test suite with contracts for shell-completion generation and
+  installation, the macOS launchd user-agent builder, and the TTS engine
+  backends (chunk splitting, GPU out-of-memory recovery, voice resolution,
+  reference-clip handling, and engine guardrails), raising coverage of those
+  modules from 60-70% to 96-97%.
+
 ### Fixed
 
 - Documented the chat approval editor module (`permissions.py`) in the agent guide's project map, which had omitted it.

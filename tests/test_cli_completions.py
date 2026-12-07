@@ -47,12 +47,21 @@ def test_detect_shell(
 # --- script generation -----------------------------------------------------
 
 
+_SCRIPT_MARKERS = {
+    "bash": ("complete -o default -F _drove_completion drove", "complete_bash"),
+    "zsh": ("#compdef drove", "compdef _drove_completion drove", "complete_zsh"),
+    "fish": ("complete --command drove", "complete_fish"),
+    "powershell": ("Register-ArgumentCompleter", "complete_powershell"),
+}
+
+
 def test_generate_script_returns_real_completion_source() -> None:
-    """The real generator must produce a Click completion script per shell."""
-    for shell in _SHELLS:
+    """The real generator must produce each shell's own completion script."""
+    assert set(_SCRIPT_MARKERS) == set(_SHELLS)
+    for shell, markers in _SCRIPT_MARKERS.items():
         script = completions._generate_script(shell)
-        assert "drove" in script
-        assert completions._SHELLS and script
+        for marker in markers:
+            assert marker in script, f"{shell} script lacks {marker!r}"
 
 
 def test_generate_script_rejects_unsupported_shell() -> None:
@@ -248,9 +257,7 @@ def test_completion_path_per_shell(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 # --- shells command ----------------------------------------------------------
 
 
-def test_shells_marks_detected(
-    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_shells_marks_detected(runner: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SHELL", "/usr/bin/fish")
     result = runner.invoke(app, ["completions", "shells"])
     assert result.exit_code == 0

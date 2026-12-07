@@ -5,6 +5,8 @@ from __future__ import annotations
 import plistlib
 from pathlib import Path
 
+import pytest
+
 from drove.launchd import LAUNCHD_LABEL, build_launchd_plist, write_launchd_plist
 
 
@@ -54,7 +56,7 @@ def test_build_launchd_plist_defaults_log_to_default_log_path(monkeypatch, tmp_p
     assert parsed["StandardErrorPath"] == str(tmp_path / "server.log")
 
 
-def test_write_launchd_plist_defaults_log_and_creates_log_dir(tmp_path: Path) -> None:
+def test_write_launchd_plist_creates_parent_and_log_dirs(tmp_path: Path) -> None:
     log_file = tmp_path / "Library" / "Logs" / "drove" / "server.log"
     out = tmp_path / "nested" / "dir" / "agent.plist"
     written = write_launchd_plist(out, drove_bin="/bin/drove", env_path="/bin", log_path=log_file)
@@ -103,9 +105,7 @@ def test_main_defaults_output_to_default_plist_path(tmp_path: Path, monkeypatch)
     assert plist.exists()
 
 
-def test_main_requires_bin_and_path(tmp_path: Path, capsys) -> None:
-    import pytest
-
+def test_main_requires_bin_and_path() -> None:
     from drove.launchd import main
 
     with pytest.raises(SystemExit) as excinfo:

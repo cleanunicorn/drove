@@ -51,8 +51,7 @@ def test_generate_script_returns_real_completion_source() -> None:
     """The real generator must produce a Click completion script per shell."""
     for shell in _SHELLS:
         script = completions._generate_script(shell)
-        assert "drove" in script
-        assert completions._SHELLS and script
+        assert "_DROVE_COMPLETE" in script, shell
 
 
 def test_generate_script_rejects_unsupported_shell() -> None:
@@ -248,9 +247,7 @@ def test_completion_path_per_shell(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 # --- shells command ----------------------------------------------------------
 
 
-def test_shells_marks_detected(
-    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_shells_marks_detected(runner: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SHELL", "/usr/bin/fish")
     result = runner.invoke(app, ["completions", "shells"])
     assert result.exit_code == 0

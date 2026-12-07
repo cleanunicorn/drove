@@ -141,9 +141,10 @@ class ModelConfig(BaseModel):
     mlock: bool | None = None
     no_warmup: bool | None = None
 
-    @field_validator("lazy_mode", mode="before")
+    @field_validator("lazy_mode", "fit", mode="before")
     @classmethod
-    def _coerce_lazy_mode(cls, v: Any) -> Any:
+    def _coerce_on_off(cls, v: Any) -> Any:
+        """Accept TOML booleans and truthy strings for llama-server on/off flags."""
         if v is None:
             return None
         if isinstance(v, bool):
@@ -168,22 +169,6 @@ class ModelConfig(BaseModel):
     fit: Literal["on", "off"] | None = None
     fit_target: str | None = None
     fit_ctx: int | None = Field(default=None, ge=0)
-
-    @field_validator("fit", mode="before")
-    @classmethod
-    def _coerce_fit(cls, v: Any) -> Any:
-        if v is None:
-            return None
-        if isinstance(v, bool):
-            return "on" if v else "off"
-        if isinstance(v, str):
-            lowered = v.strip().lower()
-            if lowered in ("true", "1", "yes"):
-                return "on"
-            if lowered in ("false", "0", "no"):
-                return "off"
-            return lowered
-        return v
 
     # Extra GGUF shards (e.g. standalone PLE / Engram lookup tables)
     ple: list[str] | None = None

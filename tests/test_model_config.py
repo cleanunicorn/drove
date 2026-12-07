@@ -279,3 +279,18 @@ def test_moe_and_fit_coercions_and_cli_validation(tmp_path: Path) -> None:
     cfg = ModelConfig.model_validate({"ple": "engram.gguf", "override_tensor": "a=CPU"})
     assert cfg.ple == ["engram.gguf"]
     assert cfg.override_tensor == ["a=CPU"]
+
+
+def test_list_config_keys_accept_several_comma_separated_entries(tmp_path: Path) -> None:
+    model = fake_model(tmp_path)
+    assert set_model_config_key(model, "ple", "a.gguf, /my models/b.gguf").ple == [
+        "a.gguf",
+        "/my models/b.gguf",
+    ]
+    cfg = set_model_config_key(
+        model, "override_tensor", r"blk\.0\.ffn=CPU,per_layer_token_embd=CPU"
+    )
+    assert cfg.override_tensor == [r"blk\.0\.ffn=CPU", "per_layer_token_embd=CPU"]
+    args = cfg.to_llama_args()
+    assert args.count("--override-tensor") == 2
+    assert args.count("--ple") == 2

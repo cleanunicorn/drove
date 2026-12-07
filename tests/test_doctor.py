@@ -348,3 +348,161 @@ def test_tune_model_previews_cleared_n_gpu_layers_and_warns_only_on_custom_confi
     reloaded = load_model_config(primary)
     assert reloaded.fit == "on"
     assert reloaded.n_gpu_layers is None
+
+
+def _moe_tune_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hw: HardwareProfile | None = None
+) -> tuple[Path, Path, list[list[Path]]]:
+    """A downloaded MoE GGUF on an 8 GiB GPU; returns (config path, model path, inspected)."""
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "moe"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "moe.gguf"
+    primary.write_bytes(b"GGUF")
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+
+    host = hw or HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=16 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4moe", expert_count=256, has_ple=True),
+        total_bytes=35 * GIB,
+        ple_bytes=20 * GIB,
+        has_ple=True,
+    )
+    caps = LlamaServerCapabilities(
+        cpu_moe=True, moe_cache_mib=True, lazy_mode=True, override_tensor=True, probed=True
+    )
+    inspected: list[list[Path]] = []
+
+    def fake_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+        inspected.append(list(ple_paths))
+        return profile
+
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: host)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", fake_inspect)
+    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda _bin: caps)
+    return cfg_path, primary, inspected
+
+
+def test_tune_model_apply_keeps_host_wide_choices_out_of_the_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.model_config import load_model_config
+
+    cfg_path, primary, _ = _moe_tune_setup(tmp_path, monkeypatch)
+    set_config_value("llama_server.cache_type_k", "q4_0", cfg_path)
+    set_config_value("llama_server.n_gpu_layers", 30, cfg_path)
+
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe", "--apply"])
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.stdout.replace("│", " ").split())
+    assert "config.toml [llama_server] sets" in flat
+    assert "q4_0" in flat
+    sidecar = load_model_config(primary)
+    assert sidecar.cache_type_k is None  # config.toml's q4_0 still applies
+    assert sidecar.n_gpu_layers is None  # config.toml's 30 still applies
+    assert sidecar.cpu_moe is True  # recommendations config.toml doesn't set are written
+    assert sidecar.cache_type_v == "q8_0"
+
+
+def test_tune_model_skips_quantized_v_cache_when_flash_attn_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.model_config import load_model_config
+
+    cfg_path, primary, _ = _moe_tune_setup(tmp_path, monkeypatch)
+    set_config_value("llama_server.flash_attn", "off", cfg_path)
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "V cache stays unquantized" in result.output
+    sidecar = load_model_config(primary)
+    assert sidecar.cache_type_v is None
+    assert sidecar.cache_type_k == "q8_0"
+
+
+def test_tune_model_reports_a_broken_sidecar_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path, primary, _ = _moe_tune_setup(tmp_path, monkeypatch)
+    primary.with_suffix(".toml").write_text('lazy_mode = "maybe"\n')
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe"])
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert "Could not read the model configuration for 'moe'" in result.output
+
+
+def test_tune_model_rejects_keep_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_path, _, _ = _moe_tune_setup(tmp_path, monkeypatch)
+    result = CliRunner().invoke(
+        app, ["-c", str(cfg_path), "tune", "moe", "--keep-loaded", "--apply"]
+    )
+    assert result.exit_code == 1
+    assert "--keep-loaded" in result.output
+    assert load_config(cfg_path).idle_timeout_seconds != 0
+
+
+def test_tune_model_runs_on_hosts_without_host_wide_tuning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    intel_mac = HardwareProfile(os_name="Darwin", arch="x86_64", total_memory_bytes=32 * GIB)
+    assert not intel_mac.is_tunable
+    cfg_path, _, _ = _moe_tune_setup(tmp_path, monkeypatch, hw=intel_mac)
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe"])
+    assert result.exit_code == 0, result.output
+    assert "Unsupported host" not in result.output
+    assert "lazy_mode" in result.stdout
+
+
+def test_tune_model_resolves_ple_from_global_config_and_warns_without_auto_tune(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.model_config import set_global_model_config_key
+
+    cfg_path, primary, inspected = _moe_tune_setup(tmp_path, monkeypatch)
+    set_global_model_config_key(primary.parent.parent, "ple", "engram.gguf")
+    set_config_value("auto_tune", False, cfg_path)
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe"])
+    assert result.exit_code == 0, result.output
+    assert inspected == [[primary.parent / "engram.gguf"]]
+    assert "auto_tune is off" in result.output
+    flat = " ".join(result.stdout.replace("│", " ").split())
+    assert "needs auto_tune" in flat
+
+
+def test_tune_model_keeps_n_cpu_moe_when_cpu_moe_is_not_recommended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host-wide cpu_moe = true must not wipe a dense model's sidecar n_cpu_moe."""
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.model_config import (
+        ModelConfig,
+        load_model_config,
+        save_model_config,
+        set_global_model_config_key,
+    )
+
+    cfg_path, primary, _ = _moe_tune_setup(tmp_path, monkeypatch)
+    dense = GGUFModelProfile(metadata=ModelMetadata(architecture="qwen3"), total_bytes=4 * GIB)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: dense)
+    set_global_model_config_key(primary.parent.parent, "cpu_moe", "true")
+    save_model_config(primary, ModelConfig(n_cpu_moe=12))
+
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert load_model_config(primary).n_cpu_moe == 12

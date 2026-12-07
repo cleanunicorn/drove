@@ -2109,6 +2109,7 @@ async def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
         lazy_mode=True,
         override_tensor=True,
         fit=True,
+        probed=True,
     )
     inspected: list[list[Path]] = []
 
@@ -2273,3 +2274,181 @@ def test_fit_warns_when_n_gpu_layers_is_explicit(
     assert "explicitly" not in caplog.text
     assert fit_off_args[fit_off_args.index("--fit") + 1] == "off"
     assert fit_off_args[fit_off_args.index("--n-gpu-layers") + 1] == "-1"
+
+
+def test_flash_attn_off_drops_recommended_quantized_v_cache(tmp_path: Path) -> None:
+    from drove.hardware import ModelTuningRecommendation
+
+    primary = tmp_path / "models" / "dense.gguf"
+    primary.parent.mkdir(parents=True)
+    primary.write_bytes(b"")
+    manager = ServerManager(
+        isolated_config(
+            tmp_path,
+            models_dir=tmp_path / "models",
+            auto_tune=True,
+            llama_server={"flash_attn": "off"},
+        ),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    rec = ModelTuningRecommendation(
+        settings={"cache_type_k": "q8_0", "cache_type_v": "q8_0"}, reasons={}
+    )
+    args = manager._build_args(primary, ModelConfig(), 8081, tuning=rec)
+    assert args[args.index("--flash-attn") + 1] == "off"
+    assert args[args.index("--cache-type-k") + 1] == "q8_0"
+    assert "--cache-type-v" not in args  # llama-server rejects a quantized V cache without FA
+
+    # A V cache type the user chose explicitly is theirs to keep.
+    explicit = manager._build_args(primary, ModelConfig(cache_type_v="q4_0"), 8081, tuning=rec)
+    assert explicit[explicit.index("--cache-type-v") + 1] == "q4_0"
+
+    # With Flash Attention on (the auto_tune default) both caches are quantized.
+    default_fa = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    on_args = default_fa._build_args(primary, ModelConfig(), 8081, tuning=rec)
+    assert on_args[on_args.index("--cache-type-v") + 1] == "q8_0"
+
+
+def test_sidecar_fit_on_drops_default_n_gpu_layers_without_auto_tune(tmp_path: Path) -> None:
+    primary = tmp_path / "models" / "dense.gguf"
+    primary.parent.mkdir(parents=True)
+    primary.write_bytes(b"")
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=False)
+    )
+    args = manager._build_args(primary, ModelConfig(fit="on"), 8081)
+    assert args[args.index("--fit") + 1] == "on"
+    assert "--n-gpu-layers" not in args  # the built-in -1 default would defeat --fit
+
+    # Without fit the built-in default still applies.
+    plain = manager._build_args(primary, ModelConfig(), 8081)
+    assert plain[plain.index("--n-gpu-layers") + 1] == "-1"
+
+    # A value the user set in config.toml is kept.
+    configured = ServerManager(
+        isolated_config(
+            tmp_path,
+            models_dir=tmp_path / "models",
+            auto_tune=False,
+            llama_server={"n_gpu_layers": 20},
+        )
+    )
+    kept = configured._build_args(primary, ModelConfig(fit="on"), 8081)
+    assert kept[kept.index("--n-gpu-layers") + 1] == "20"
+
+
+async def test_model_tuning_retries_after_failed_probe_and_tracks_ple_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    primary = model_dir / "m.gguf"
+    primary.write_bytes(b"")
+    engram = model_dir / "engram.gguf"
+
+    probes: list[LlamaServerCapabilities] = [
+        LlamaServerCapabilities(),  # --help timed out
+        LlamaServerCapabilities(fit=True, probed=True),
+    ]
+    probe_calls: list[int] = []
+    inspect_calls: list[int] = []
+
+    def fake_caps(_bin: str) -> LlamaServerCapabilities:
+        probe_calls.append(1)
+        return probes[min(len(probe_calls), len(probes)) - 1]
+
+    def fake_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+        inspect_calls.append(1)
+        return GGUFModelProfile(metadata=ModelMetadata(), total_bytes=GIB)
+
+    monkeypatch.setattr("drove.server_manager.inspect_gguf_model", fake_inspect)
+    monkeypatch.setattr("drove.server_manager.detect_llama_capabilities", fake_caps)
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=model_dir, auto_tune=True),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    cfg = ModelConfig(ple=["engram.gguf"])
+
+    await manager._model_tuning(primary, cfg)
+    assert manager._tuning_cache == {}  # a failed probe is not remembered
+    # ...but the next caller (the locked start after the warm-up) reuses it once
+    # instead of paying for another --help timeout.
+    await manager._model_tuning(primary, cfg)
+    assert len(probe_calls) == 1
+    await manager._model_tuning(primary, cfg)  # a later start probes again
+    await manager._model_tuning(primary, cfg)
+    assert len(probe_calls) == 2  # succeeded, then cached
+    assert len(inspect_calls) == 2
+
+    # The PLE file appearing changes the profile, so the cached entry no longer applies.
+    engram.write_bytes(b"")
+    await manager._model_tuning(primary, cfg)
+    assert len(inspect_calls) == 3
+
+
+async def test_ensure_running_computes_tuning_before_taking_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    (model_dir / "m.gguf").write_bytes(b"GGUF")
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=model_dir, auto_tune=True),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    lock_held: list[bool] = []
+
+    async def fake_tuning(_path: Path, _cfg: ModelConfig) -> None:
+        lock_held.append(manager._lock.locked())
+
+    async def fake_locked(_name: str, *, claim: bool) -> None:
+        return None
+
+    monkeypatch.setattr(manager, "_model_tuning", fake_tuning)
+    monkeypatch.setattr(manager, "_ensure_running_locked", fake_locked)
+    await manager.ensure_running("m")
+    assert lock_held == [False]
+
+    # A model that cannot be resolved is left for the locked path to report.
+    await manager.ensure_running("missing")
+    assert lock_held == [False]
+
+
+async def test_concurrent_cold_starts_share_one_tuning_computation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    primary = model_dir / "m.gguf"
+    primary.write_bytes(b"")
+    inspect_calls: list[int] = []
+
+    def slow_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+        inspect_calls.append(1)
+        time.sleep(0.05)
+        return GGUFModelProfile(metadata=ModelMetadata(), total_bytes=GIB)
+
+    monkeypatch.setattr("drove.server_manager.inspect_gguf_model", slow_inspect)
+    monkeypatch.setattr(
+        "drove.server_manager.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(probed=True),
+    )
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=model_dir, auto_tune=True),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    results = await asyncio.gather(
+        *(manager._model_tuning(primary, ModelConfig()) for _ in range(4))
+    )
+    assert len(inspect_calls) == 1
+    assert all(r is results[0] for r in results)
+    assert manager._tuning_inflight == {}

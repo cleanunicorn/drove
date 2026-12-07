@@ -550,3 +550,78 @@ def test_recommend_model_settings_apple_silicon_uses_lazy_mode_without_cpu_moe()
     assert rec.settings["lazy_mode"] == "on"
     assert "cpu_moe" not in rec.settings
     assert "moe_cache_mib" not in rec.settings
+
+
+def test_recommend_model_settings_sizes_moe_cache_per_gpu_on_multi_gpu_hosts() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, moe_cache_cpu_share=True)
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4moe", expert_count=256),
+        total_bytes=35 * GIB,
+    )
+
+    def host(vram_gib: int, count: int) -> HardwareProfile:
+        return HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            total_memory_bytes=64 * GIB,
+            perf_cores=8,
+            gpu_backend="cuda",
+            gpu_vram_bytes=vram_gib * GIB,
+            gpu_count=count,
+        )
+
+    one_16 = recommend_model_settings(host(16, 1), profile, caps)
+    two_8 = recommend_model_settings(host(16, 2), profile, caps)
+    # One 16 GiB card: 16 - 20% of 35 GiB (7) - 25% reserve (4) = 5 GiB of cache.
+    assert one_16.settings["moe_cache_mib"] == 5120
+    # Two 8 GiB cards must not be sized like one 16 GiB card: per card,
+    # 8 - 7/2 - 2 GiB reserve = 2.5 GiB, which fits on either card.
+    assert two_8.settings["moe_cache_mib"] == 2560
+    # The small-card tweaks follow per-device VRAM, not the 16 GiB total.
+    assert two_8.settings["cache_type_k"] == "q8_0"
+    assert two_8.settings["moe_cache_cpu_share"] == 0.5
+    assert "cache_type_k" not in one_16.settings
+
+
+def test_drop_flash_attn_dependent_removes_only_quantized_v_cache_when_off() -> None:
+    from drove.hardware import drop_flash_attn_dependent
+
+    settings: dict[str, object] = {"cache_type_k": "q8_0", "cache_type_v": "q8_0"}
+    assert drop_flash_attn_dependent(settings, "on") == []
+    assert drop_flash_attn_dependent(settings, None) == []
+    assert "cache_type_v" in settings
+    assert drop_flash_attn_dependent(settings, "off") == ["cache_type_v"]
+    assert settings == {"cache_type_k": "q8_0"}  # a quantized K cache works without FA
+    unquantized: dict[str, object] = {"cache_type_v": "f16"}
+    assert drop_flash_attn_dependent(unquantized, "off") == []
+
+
+def test_detect_llama_capabilities_does_not_cache_a_failed_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from drove import hardware
+
+    exe = tmp_path / "llama-server"
+    exe.write_text("")
+    monkeypatch.setattr(hardware.shutil, "which", lambda _bin: str(exe))
+    monkeypatch.setattr(hardware, "_CAPABILITIES_CACHE", {})
+    calls: list[int] = []
+
+    def slow_then_ok(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired("llama-server", 5.0)
+        return subprocess.CompletedProcess([], 0, stdout="--cpu-moe  --fit [on|off]", stderr="")
+
+    monkeypatch.setattr(hardware.subprocess, "run", slow_then_ok)
+    first = hardware.detect_llama_capabilities("llama-server")
+    assert first.probed is False and first.cpu_moe is False
+    second = hardware.detect_llama_capabilities("llama-server")
+    assert second.probed is True and second.cpu_moe is True and second.fit is True
+    assert hardware.detect_llama_capabilities("llama-server") is second  # now cached
+    assert len(calls) == 2

@@ -579,6 +579,9 @@ class LlamaServerCapabilities:
     lazy_mode: bool = False
     override_tensor: bool = False
     fit: bool = False
+    # False when ``--help`` could not be run or printed no flags: the result says
+    # nothing about the binary and must not be cached as if it did.
+    probed: bool = False
 
 
 _CAPABILITIES_CACHE: dict[tuple[str, int], LlamaServerCapabilities] = {}
@@ -596,6 +599,7 @@ def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
         lazy_mode="--lazy-mode" in present,
         override_tensor="--override-tensor" in present,
         fit="--fit" in present,
+        probed=bool(present),
     )
 
 
@@ -623,7 +627,8 @@ def detect_llama_capabilities(llama_server_bin: str = "llama-server") -> LlamaSe
     except OSError, subprocess.SubprocessError:
         return LlamaServerCapabilities()
     caps = _parse_llama_capabilities(f"{proc.stdout}\n{proc.stderr}")
-    _CAPABILITIES_CACHE[cache_key] = caps
+    if caps.probed:
+        _CAPABILITIES_CACHE[cache_key] = caps
     return caps
 
 
@@ -656,7 +661,11 @@ def recommend_model_settings(
     notes: list[str] = []
 
     is_discrete_gpu = not hw.is_apple_silicon and hw.gpu_vram_bytes > 0
+    # Weights can be split across GPUs, so fit checks use the total; per-device
+    # buffers (the MoE expert cache, KV pressure on small cards) use one card.
     vram = hw.gpu_vram_bytes if is_discrete_gpu else 0
+    gpu_count = max(1, hw.gpu_count)
+    device_vram = vram // gpu_count
     ram = hw.total_memory_bytes
     active_bytes = profile.active_weight_bytes
     total_bytes = profile.total_bytes
@@ -693,9 +702,9 @@ def recommend_model_settings(
                 "Offload routed MoE experts to host RAM so active layers fit in VRAM"
             )
             if capabilities.moe_cache_mib:
-                est_non_expert = int(active_bytes * 0.20)
-                vram_reserve = max(1536 * _MIB, int(vram * 0.25))
-                free_for_cache = vram - est_non_expert - vram_reserve
+                est_non_expert = int(active_bytes * 0.20) // gpu_count
+                vram_reserve = max(1536 * _MIB, int(device_vram * 0.25))
+                free_for_cache = device_vram - est_non_expert - vram_reserve
                 cache_mib = (free_for_cache // (256 * _MIB)) * 256
                 if cache_mib >= 512:
                     settings["moe_cache_mib"] = cache_mib
@@ -704,7 +713,7 @@ def recommend_model_settings(
                     )
                     if (
                         capabilities.moe_cache_cpu_share
-                        and vram <= 12 * _GIB
+                        and device_vram <= 12 * _GIB
                         and (hw.perf_cores or 0) >= 4
                     ):
                         settings["moe_cache_cpu_share"] = 0.5
@@ -715,7 +724,7 @@ def recommend_model_settings(
                 notes.append(
                     "Upgrade llama-server for --moe-cache-mib to cache hot MoE experts in VRAM."
                 )
-            if vram <= 12 * _GIB:
+            if device_vram <= 12 * _GIB:
                 settings["cache_type_k"] = "q8_0"
                 reasons["cache_type_k"] = (
                     "Halve K-cache VRAM so more memory stays free for MoE experts and context"
@@ -735,7 +744,7 @@ def recommend_model_settings(
             reasons["fit"] = (
                 "Model exceeds VRAM; let llama-server fit layers and context automatically"
             )
-        if vram <= 12 * _GIB:
+        if device_vram <= 12 * _GIB:
             settings["cache_type_k"] = "q8_0"
             reasons["cache_type_k"] = "Halve K-cache VRAM on a <=12 GiB GPU"
             settings["cache_type_v"] = "q8_0"
@@ -758,3 +767,23 @@ def recommend_model_settings(
         clear_keys=tuple(clear_keys),
         notes=tuple(notes),
     )
+
+
+# KV cache types llama-server accepts for V without Flash Attention.
+_UNQUANTIZED_KV_TYPES = frozenset({"f32", "f16", "bf16"})
+
+
+def drop_flash_attn_dependent(settings: dict[str, Any], flash_attn: object) -> list[str]:
+    """Remove recommended settings llama-server rejects when Flash Attention is off.
+
+    A quantized V cache requires Flash Attention; with ``flash_attn = "off"``
+    llama-server refuses to create the context, so the model never starts.
+    Mutates *settings* and returns the keys it removed.
+    """
+    if str(flash_attn).strip().lower() not in ("off", "false", "0", "no"):
+        return []
+    value = settings.get("cache_type_v")
+    if value is None or str(value).lower() in _UNQUANTIZED_KV_TYPES:
+        return []
+    del settings["cache_type_v"]
+    return ["cache_type_v"]

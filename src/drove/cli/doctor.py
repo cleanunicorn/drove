@@ -21,11 +21,13 @@ from drove.hardware import (
     LlamaServerCapabilities,
     detect_hardware,
     detect_llama_capabilities,
+    drop_flash_attn_dependent,
     effective_eviction_limits,
     recommend_model_settings,
 )
 from drove.model_config import (
     config_path_for_model,
+    load_global_model_config,
     load_model_config,
     resolve_model_relative_paths,
     save_model_config,
@@ -350,8 +352,16 @@ def _tune_model(
         error(str(exc), next_step="List downloaded models: drove models list")
         raise typer.Exit(1) from None
 
-    current_cfg = load_model_config(primary)
-    backend = detect_backend(primary, current_cfg)
+    try:
+        current_cfg = load_model_config(primary)
+        global_cfg = load_global_model_config(conf.models_dir)
+        backend = detect_backend(primary, current_cfg)
+    except (ValueError, OSError) as exc:
+        error(
+            f"Could not read the model configuration for '{model_name}': {exc}",
+            next_step=f"Fix or remove {config_path_for_model(primary)} and retry.",
+        )
+        raise typer.Exit(1) from None
     if backend != BACKEND_LLAMA:
         warning(
             f"Per-model tuning applies to GGUF (llama-server) models; '{model_name}' uses "
@@ -359,7 +369,11 @@ def _tune_model(
         )
         return
 
-    ple_paths = resolve_model_relative_paths(primary, current_cfg.ple or [])
+    # Same precedence as the server: the sidecar's ple wins over _global.toml's.
+    sidecar_dict = current_cfg.to_dict()
+    global_dict = global_cfg.to_dict()
+    raw_ple = sidecar_dict.get("ple", global_dict.get("ple")) or []
+    ple_paths = resolve_model_relative_paths(primary, raw_ple)
     profile = inspect_gguf_model(primary, ple_paths=ple_paths)
     if profile is None:
         error(
@@ -382,8 +396,46 @@ def _tune_model(
         caps = detect_llama_capabilities(conf.llama_server_bin)
 
     rec = recommend_model_settings(hw, profile, caps, kv_quant=kv_quant)
+    rec_settings = dict(rec.settings)
+    rec_reasons = dict(rec.reasons)
+    notes = list(rec.notes)
 
     host_defaults = dict(hw.recommended_llama_defaults())
+    # Settings the user chose host-wide (config.toml [llama_server], _global.toml)
+    # rank below the sidecar, so writing a recommendation over them there would
+    # silently override the user's choice. A key the sidecar already sets is
+    # per-model already and may be updated.
+    llama_set = {key: getattr(conf.llama_server, key) for key in conf.llama_server.model_fields_set}
+    host_explicit: dict[str, tuple[str, Any]] = {
+        **{k: ("config.toml [llama_server]", v) for k, v in llama_set.items() if v is not None},
+        **{k: ("_global.toml", v) for k, v in global_dict.items()},
+    }
+    # The flash_attn the server will launch with: sidecar, then host-wide, then
+    # the auto_tune host default.
+    if "flash_attn" in sidecar_dict:
+        effective_flash_attn: Any = sidecar_dict["flash_attn"]
+    elif "flash_attn" in host_explicit:
+        effective_flash_attn = host_explicit["flash_attn"][1]
+    else:
+        effective_flash_attn = host_defaults.get("flash_attn") if conf.auto_tune else None
+    if "cache_type_v" not in sidecar_dict and drop_flash_attn_dependent(
+        rec_settings, effective_flash_attn
+    ):
+        rec_reasons.pop("cache_type_v", None)
+        notes.append(
+            "flash_attn is off, so the V cache stays unquantized (it needs Flash Attention)."
+        )
+    kept: dict[str, str] = {}
+    for key in list(rec_settings):
+        if key in sidecar_dict or key not in host_explicit:
+            continue
+        source, value = host_explicit[key]
+        kept[key] = (
+            f"Already set in {source}"
+            if value == rec_settings[key]
+            else f"Not written: {source} sets {key} = {value}"
+        )
+        del rec_settings[key]
     for cleared in rec.clear_keys:
         host_defaults.pop(cleared, None)
 
@@ -391,30 +443,41 @@ def _tune_model(
 
     cleared_reasons: dict[str, str] = {}
     for key in rec.clear_keys:
-        if getattr(current_cfg, key, None) is not None and key not in rec.settings:
+        if getattr(current_cfg, key, None) is not None and key not in rec_settings:
             cleared_reasons[key] = (
                 "Cleared so --fit can auto-size GPU layers"
                 if key == "n_gpu_layers"
                 else "Cleared to avoid conflicting with recommended settings"
             )
-    if rec.settings.get("cpu_moe") is True and current_cfg.n_cpu_moe is not None:
+    # cpu_moe may already be on host-wide (kept above); n_cpu_moe still conflicts.
+    effective_cpu_moe = rec_settings.get(
+        "cpu_moe", host_explicit["cpu_moe"][1] if "cpu_moe" in kept else None
+    )
+    if effective_cpu_moe is True and current_cfg.n_cpu_moe is not None:
         cleared_reasons["n_cpu_moe"] = "Cleared because cpu_moe = True offloads all MoE experts"
 
     combined: dict[str, Any] = {
         **host_defaults,
         **{k: None for k in cleared_reasons},
-        **rec.settings,
+        **{k: host_explicit[k][1] for k in kept},
+        **rec_settings,
     }
     # Host defaults are shown for context but never written: auto_tune applies
     # them at start, and freezing them in a sidecar would shadow config.toml.
+    default_label = (
+        "auto_tune default; not written"
+        if conf.auto_tune
+        else "needs auto_tune = true; not written"
+    )
     combined_reasons: dict[str, str] = {
         **{
-            k: f"{default_reasons[k]} (auto_tune default; not written)"
+            k: f"{default_reasons[k]} ({default_label})"
             for k in host_defaults
-            if k in default_reasons and k not in rec.settings
+            if k in default_reasons and k not in rec_settings
         },
         **cleared_reasons,
-        **rec.reasons,
+        **rec_reasons,
+        **kept,
     }
 
     ordered_keys = [
@@ -484,8 +547,13 @@ def _tune_model(
         plan_table.add_row(Text(key), Text(cur_label), Text(rec_label), Text(reason))
     out.print(plan_table)
 
-    for note in rec.notes:
+    for note in notes:
         warning(note)
+    if not conf.auto_tune and host_defaults:
+        warning(
+            "auto_tune is off, so the host defaults above do not apply at start; "
+            "enable them with: drove config auto_tune true"
+        )
     default_ngl = type(conf.llama_server).model_fields["n_gpu_layers"].default
     if (
         "n_gpu_layers" in rec.clear_keys
@@ -497,7 +565,7 @@ def _tune_model(
             "which prevents --fit from auto-sizing GPU layers unless cleared."
         )
 
-    if not rec.settings and not cleared_reasons:
+    if not rec_settings and not cleared_reasons:
         hint(out, "No model-specific settings needed; auto_tune host defaults already apply.")
         return
     if not apply:
@@ -505,7 +573,7 @@ def _tune_model(
         return
 
     updates: dict[str, Any] = {key: None for key in cleared_reasons}
-    updates.update(rec.settings)
+    updates.update(rec_settings)
     try:
         updated = current_cfg.model_copy(update=updates)
         save_model_config(primary, updated)
@@ -513,7 +581,7 @@ def _tune_model(
         error(f"Could not write model configuration to {sidecar_path}: {exc}")
         raise typer.Exit(1) from exc
 
-    summary = f"Applied {len(rec.settings)} model-specific setting(s)"
+    summary = f"Applied {len(rec_settings)} model-specific setting(s)"
     if cleared_reasons:
         summary += f" and cleared {len(cleared_reasons)}"
     success(
@@ -585,12 +653,25 @@ def tune(
     ] = False,
     apply: Annotated[
         bool,
-        typer.Option("--apply", help="Write recommended settings into config.toml."),
+        typer.Option(
+            "--apply",
+            help=(
+                "Write recommended settings into config.toml, or into the model's "
+                "sidecar TOML when MODEL is given."
+            ),
+        ),
     ] = False,
 ) -> None:
     """Recommend or apply high-throughput Apple Silicon or Linux settings."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
+    if model is not None and keep_loaded:
+        error(
+            "--keep-loaded sets the host-wide idle_timeout_seconds and cannot be combined "
+            "with a model.",
+            next_step="Run it separately: drove tune --keep-loaded --apply",
+        )
+        raise typer.Exit(1)
     detected = detect_hardware(conf.llama_server_bin)
 
     target_bytes = detected.total_memory_bytes
@@ -665,15 +746,17 @@ def tune(
         gpu_count=detected.gpu_count if not simulated else (1 if target_vram > 0 else 0),
     )
 
+    if model is not None:
+        # Per-model settings (PLE/Engram lazy loading in particular) depend only on
+        # RAM and VRAM, so they apply on hosts without host-wide tuning too.
+        _tune_model(conf, hw, model, simulated=simulated, kv_quant=kv_quant, apply=apply)
+        return
+
     if not hw.is_tunable:
         warning(
             "Unsupported host for automatic tuning; pass --memory 128GiB or --platform linux "
             "to preview a profile."
         )
-        return
-
-    if model is not None:
-        _tune_model(conf, hw, model, simulated=simulated, kv_quant=kv_quant, apply=apply)
         return
 
     rows = _flatten_recommendations(hw, keep_loaded=keep_loaded, kv_quant=kv_quant)

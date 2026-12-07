@@ -315,6 +315,10 @@ def _validate_drove_key(key: str, value: str) -> None:
         )
 
 
+# List-valued keys set from one CLI string; each entry becomes its own flag.
+_LIST_CONFIG_KEYS = frozenset({"override_tensor", "ple"})
+
+
 def _coerce_config_value(key: str, value: str) -> Any:
     """Coerce a CLI string into the type declared for *key* on ``ModelConfig``.
 
@@ -343,7 +347,14 @@ def _coerce_config_value(key: str, value: str) -> Any:
         "fit_ctx",
         "ple",
     }:
-        validated = ModelConfig.model_validate({key: value})
+        raw: Any = value
+        if key in _LIST_CONFIG_KEYS:
+            # Several entries in one value, comma-separated (llama-server's own
+            # --override-tensor list syntax): `a.gguf,b.gguf`. Not shlex: tensor
+            # patterns are regexes whose backslashes must survive, and paths may
+            # contain spaces.
+            raw = [item.strip() for item in value.split(",") if item.strip()]
+        validated = ModelConfig.model_validate({key: raw})
         return getattr(validated, key)
 
     annotation = fields[key].annotation

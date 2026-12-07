@@ -202,6 +202,10 @@ def _estimate_primary_memory(model_path: Path, model_cfg: ModelConfig | None = N
 # Returned by ServerManager._ensure_running_locked: release the lock and retry.
 _RETRY = object()
 
+# How long an uncacheable tuning result (failed --help probe) from the pre-lock
+# warm-up stays valid for the locked start; older entries are probed again.
+_TUNING_HANDOFF_TTL_SECONDS = 60.0
+
 
 class BackendUnavailableError(RuntimeError):
     """The backend executable is missing or cannot be launched.
@@ -334,7 +338,10 @@ class ServerManager:
         self._tuning_inflight: dict[_TuningKey, asyncio.Future[_TuningResult]] = {}
         # An uncacheable result (failed --help probe) is handed to the next caller
         # once, so the pre-lock warm-up and the locked start do not both probe.
-        self._tuning_handoff: dict[_TuningKey, ModelTuningRecommendation | None] = {}
+        # Entries carry a monotonic timestamp and expire after
+        # _TUNING_HANDOFF_TTL_SECONDS, so a start that never reached the
+        # locked path cannot leave a stale result for a much later start.
+        self._tuning_handoff: dict[_TuningKey, tuple[float, ModelTuningRecommendation | None]] = {}
 
     @property
     def is_running(self) -> bool:
@@ -1033,8 +1040,11 @@ class ServerManager:
         key: _TuningKey = (str(model_path), mtime, ple_key, exe, exe_mtime)
         if key in self._tuning_cache:
             return self._tuning_cache[key]
-        if key in self._tuning_handoff:
-            return self._tuning_handoff.pop(key)
+        handoff = self._tuning_handoff.pop(key, None)
+        if handoff is not None:
+            stored_at, handed = handoff
+            if time.monotonic() - stored_at <= _TUNING_HANDOFF_TTL_SECONDS:
+                return handed
         task = self._tuning_inflight.get(key)
         if task is None:
             task = asyncio.ensure_future(
@@ -1055,7 +1065,7 @@ class ServerManager:
         if cacheable:
             self._tuning_cache[key] = rec
         else:
-            self._tuning_handoff[key] = rec
+            self._tuning_handoff[key] = (time.monotonic(), rec)
 
     def _compute_model_tuning(self, model_path: Path, ple_paths: list[Path]) -> _TuningResult:
         """Return (recommendation, whether it may be cached)."""

@@ -435,6 +435,67 @@ def test_tune_model_skips_quantized_v_cache_when_flash_attn_is_off(
     assert sidecar.cache_type_k == "q8_0"
 
 
+def test_tune_model_never_writes_a_quantized_v_cache_over_the_sidecar_when_fa_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+
+    cfg_path, primary, _ = _moe_tune_setup(tmp_path, monkeypatch)
+    set_config_value("llama_server.flash_attn", "off", cfg_path)
+    save_model_config(primary, ModelConfig(cache_type_v="f16"))
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe", "--kv-quant", "--apply"])
+    assert result.exit_code == 0, result.output
+    # llama-server rejects a quantized V cache without Flash Attention.
+    assert load_model_config(primary).cache_type_v == "f16"
+
+
+def test_tune_model_keeps_hand_set_n_gpu_layers_when_fit_stays_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "dense-14b"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "dense-14b.gguf"
+    primary.write_bytes(b"GGUF")
+    save_model_config(primary, ModelConfig(n_gpu_layers=20))
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+    (models_dir / "_global.toml").write_text('fit = "off"\n')  # host-wide: --fit stays off
+
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3", block_count=40), total_bytes=10 * GIB
+    )
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: hw)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(fit=True),
+    )
+
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "dense-14b", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "Cleared so --fit" not in result.output
+    sidecar = load_model_config(primary)
+    assert sidecar.n_gpu_layers == 20  # the user's VRAM-fitting choice survives
+    assert sidecar.fit is None
+
+
 def test_tune_model_reports_a_broken_sidecar_without_a_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

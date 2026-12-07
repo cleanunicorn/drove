@@ -2392,6 +2392,43 @@ async def test_model_tuning_retries_after_failed_probe_and_tracks_ple_files(
     assert len(inspect_calls) == 3
 
 
+async def test_model_tuning_handoff_expires_instead_of_serving_a_later_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A warm-up whose locked start never ran must not hand a stale probe to a later start."""
+    from drove import server_manager as sm
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    primary = model_dir / "m.gguf"
+    primary.write_bytes(b"")
+    probe_calls: list[int] = []
+
+    def fake_caps(_bin: str) -> LlamaServerCapabilities:
+        probe_calls.append(1)
+        return LlamaServerCapabilities()  # --help failed: uncacheable
+
+    monkeypatch.setattr(
+        "drove.server_manager.inspect_gguf_model",
+        lambda _path, *, ple_paths: GGUFModelProfile(metadata=ModelMetadata(), total_bytes=GIB),
+    )
+    monkeypatch.setattr("drove.server_manager.detect_llama_capabilities", fake_caps)
+    now = [1000.0]
+    monkeypatch.setattr(sm.time, "monotonic", lambda: now[0])
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=model_dir, auto_tune=True),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+
+    await manager._model_tuning(primary, ModelConfig())  # warm-up; locked start never runs
+    assert len(manager._tuning_handoff) == 1
+    now[0] += sm._TUNING_HANDOFF_TTL_SECONDS + 1
+    await manager._model_tuning(primary, ModelConfig())  # a much later start
+    assert len(probe_calls) == 2  # probed again rather than reusing the stale result
+
+
 async def test_ensure_running_computes_tuning_before_taking_the_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

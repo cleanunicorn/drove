@@ -11,8 +11,10 @@
   modules from 60-70% to 96-97%.
 - Tightened those new tests so they check outcomes rather than only running
   the code: GPU out-of-memory recovery must re-synthesize the rest of the
-  paragraph exactly once, Fish engine error results must surface, and each
-  shell's completion script must have that shell's own format.
+  paragraph exactly once, Fish engine error results must surface, each
+  shell's completion script must have that shell's own format, and the
+  completion tests can no longer write to the real home directory's shell
+  config files.
 - Added per-model `llama-server` configuration keys for MoE offloading and GPU
   expert caching (`cpu_moe`, `n_cpu_moe`, `moe_cache_mib`,
   `moe_cache_cpu_share`), lazy on-demand tensor streaming (`lazy_mode`), extra
@@ -25,16 +27,14 @@
   to the sidecar so `config.toml` keeps control of host-wide defaults: values
   set in `config.toml` `[llama_server]` or `_global.toml` are never overridden.
   The expert cache is sized per GPU on multi-GPU hosts, a quantized V cache is
-  never recommended when `flash_attn = "off"`, a sidecar with `fit = "on"`
+  never recommended or written when `flash_attn = "off"` (even over a sidecar's
+  own `cache_type_v`), a hand-set `n_gpu_layers` is cleared only when `--fit`
+  will actually be on, a sidecar with `fit = "on"`
   auto-sizes GPU layers even with `auto_tune` off, and model inspection runs
   before a start takes the server lock so loaded models keep serving.
 
 ### Fixed
 
-- Tightened the new completion, launchd, and TTS engine tests: assertions that
-  could never fail now check exact results, the Fish engine's error-result path
-  is actually exercised, and the completion tests can no longer reach the real
-  home directory's shell config files.
 - Documented the chat approval editor module (`permissions.py`) in the agent guide's project map, which had omitted it.
 
 ## v0.19.0 (2026-12-06)

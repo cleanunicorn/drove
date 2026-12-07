@@ -11,7 +11,7 @@ import typer
 from rich.text import Text
 
 from drove.backend import BACKEND_LLAMA, detect_backend
-from drove.cli.models import _complete_model_name
+from drove.cli.models import complete_model_name
 from drove.cli.output import console, error, fields, heading, hint, section, success, table, warning
 from drove.config import Config, ConfigError, parse_size, set_config_value
 from drove.gguf import GGUFModelProfile, inspect_gguf_model
@@ -418,9 +418,10 @@ def _tune_model(
         effective_flash_attn = host_explicit["flash_attn"][1]
     else:
         effective_flash_attn = host_defaults.get("flash_attn") if conf.auto_tune else None
-    if "cache_type_v" not in sidecar_dict and drop_flash_attn_dependent(
-        rec_settings, effective_flash_attn
-    ):
+    # Unconditional: --apply writes recommendations into the sidecar, so a
+    # quantized V cache would replace the sidecar's own value and the model
+    # would fail to start with Flash Attention off.
+    if drop_flash_attn_dependent(rec_settings, effective_flash_attn):
         rec_reasons.pop("cache_type_v", None)
         notes.append(
             "flash_attn is off, so the V cache stays unquantized (it needs Flash Attention)."
@@ -436,13 +437,18 @@ def _tune_model(
             else f"Not written: {source} sets {key} = {value}"
         )
         del rec_settings[key]
-    for cleared in rec.clear_keys:
-        host_defaults.pop(cleared, None)
+    # The clears exist to make room for --fit. When a host-wide setting kept
+    # fit from being written, clearing would only lose the user's value.
+    effective_fit = rec_settings.get("fit", host_explicit["fit"][1] if "fit" in kept else None)
+    fit_on = effective_fit == "on"
+    if fit_on:
+        for cleared in rec.clear_keys:
+            host_defaults.pop(cleared, None)
 
     default_reasons = _llama_default_reasons(hw)
 
     cleared_reasons: dict[str, str] = {}
-    for key in rec.clear_keys:
+    for key in rec.clear_keys if fit_on else ():
         if getattr(current_cfg, key, None) is not None and key not in rec_settings:
             cleared_reasons[key] = (
                 "Cleared so --fit can auto-size GPU layers"
@@ -596,7 +602,7 @@ def tune(
         str | None,
         typer.Argument(
             help="Optional downloaded model name to tune per-model sidecar settings for.",
-            autocompletion=_complete_model_name,
+            autocompletion=complete_model_name,
         ),
     ] = None,
     memory: Annotated[

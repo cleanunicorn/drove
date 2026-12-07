@@ -579,22 +579,23 @@ class LlamaServerCapabilities:
     lazy_mode: bool = False
     override_tensor: bool = False
     fit: bool = False
-    ple: bool = False
 
 
 _CAPABILITIES_CACHE: dict[tuple[str, int], LlamaServerCapabilities] = {}
 
 
 def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
+    # Whole-flag matches only: "--cpu-moe" must not match "--n-cpu-moe", nor
+    # "--fit" match "--fit-target".
+    present = set(re.findall(r"(?<![\w-])--[a-z0-9][\w-]*", help_text))
     return LlamaServerCapabilities(
-        cpu_moe="--cpu-moe" in help_text,
-        n_cpu_moe="--n-cpu-moe" in help_text,
-        moe_cache_mib="--moe-cache-mib" in help_text,
-        moe_cache_cpu_share="--moe-cache-cpu-share" in help_text,
-        lazy_mode="--lazy-mode" in help_text,
-        override_tensor="--override-tensor" in help_text,
-        fit="--fit" in help_text,
-        ple="--ple" in help_text or "--shard" in help_text,
+        cpu_moe="--cpu-moe" in present,
+        n_cpu_moe="--n-cpu-moe" in present,
+        moe_cache_mib="--moe-cache-mib" in present,
+        moe_cache_cpu_share="--moe-cache-cpu-share" in present,
+        lazy_mode="--lazy-mode" in present,
+        override_tensor="--override-tensor" in present,
+        fit="--fit" in present,
     )
 
 

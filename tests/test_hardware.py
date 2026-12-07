@@ -399,7 +399,7 @@ def test_parse_llama_capabilities() -> None:
 
     caps = _parse_llama_capabilities(
         "--cpu-moe\n--n-cpu-moe N\n--moe-cache-mib N\n--moe-cache-cpu-share F\n"
-        "--lazy-mode MODE\n--override-tensor X\n--fit on\n--ple FNAME\n"
+        "--lazy-mode MODE\n--override-tensor X\n--fit on\n"
     )
     assert caps.cpu_moe is True
     assert caps.n_cpu_moe is True
@@ -408,12 +408,25 @@ def test_parse_llama_capabilities() -> None:
     assert caps.lazy_mode is True
     assert caps.override_tensor is True
     assert caps.fit is True
-    assert caps.ple is True
 
     old_caps = _parse_llama_capabilities("--ctx-size N\n--n-gpu-layers N\n")
     assert old_caps.cpu_moe is False
     assert old_caps.moe_cache_mib is False
     assert old_caps.lazy_mode is False
+
+
+def test_parse_llama_capabilities_matches_whole_flags_only() -> None:
+    from drove.hardware import _parse_llama_capabilities
+
+    caps = _parse_llama_capabilities(
+        "-ncmoe, --n-cpu-moe N   keep N layers' experts on CPU\n"
+        "-fitt, --fit-target MiB  target margin\n"
+        "--moe-cache-mib-extra N\n"
+    )
+    assert caps.n_cpu_moe is True
+    assert caps.cpu_moe is False
+    assert caps.fit is False
+    assert caps.moe_cache_mib is False
 
 
 def test_recommend_model_settings_for_low_vram_moe_with_engram() -> None:
@@ -451,7 +464,6 @@ def test_recommend_model_settings_for_low_vram_moe_with_engram() -> None:
         lazy_mode=True,
         override_tensor=True,
         fit=True,
-        ple=True,
     )
 
     rec = recommend_model_settings(rtx_4070_laptop, profile, caps)

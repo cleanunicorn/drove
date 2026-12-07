@@ -24,7 +24,12 @@ from drove.hardware import (
     effective_eviction_limits,
     recommend_model_settings,
 )
-from drove.model_config import config_path_for_model, load_model_config, save_model_config
+from drove.model_config import (
+    config_path_for_model,
+    load_model_config,
+    resolve_model_relative_paths,
+    save_model_config,
+)
 from drove.model_store import ModelStore
 
 _GIB = 1024**3
@@ -354,12 +359,7 @@ def _tune_model(
         )
         return
 
-    ple_paths = [
-        expanded
-        if (expanded := Path(p).expanduser()).is_absolute()
-        else (primary.parent / expanded)
-        for p in (current_cfg.ple or [])
-    ]
+    ple_paths = resolve_model_relative_paths(primary, current_cfg.ple or [])
     profile = inspect_gguf_model(primary, ple_paths=ple_paths)
     if profile is None:
         error(
@@ -377,7 +377,6 @@ def _tune_model(
             lazy_mode=True,
             override_tensor=True,
             fit=True,
-            ple=True,
         )
     else:
         caps = detect_llama_capabilities(conf.llama_server_bin)
@@ -391,8 +390,14 @@ def _tune_model(
     default_reasons = _llama_default_reasons(hw)
 
     combined: dict[str, Any] = {**host_defaults, **rec.settings}
+    # Host defaults are shown for context but never written: auto_tune applies
+    # them at start, and freezing them in a sidecar would shadow config.toml.
     combined_reasons: dict[str, str] = {
-        **{k: default_reasons[k] for k in host_defaults if k in default_reasons},
+        **{
+            k: f"{default_reasons[k]} (auto_tune default; not written)"
+            for k in host_defaults
+            if k in default_reasons and k not in rec.settings
+        },
         **rec.reasons,
     }
 
@@ -459,20 +464,23 @@ def _tune_model(
 
     for note in rec.notes:
         warning(note)
-    if "n_gpu_layers" in rec.clear_keys and conf.llama_server.n_gpu_layers is not None:
+    if "n_gpu_layers" in rec.clear_keys and "n_gpu_layers" in conf.llama_server.model_fields_set:
         warning(
             f"config.toml sets llama_server.n_gpu_layers = {conf.llama_server.n_gpu_layers}, "
             "which prevents --fit from auto-sizing GPU layers unless cleared."
         )
 
+    if not rec.settings and not rec.clear_keys:
+        hint(out, "No model-specific settings needed; auto_tune host defaults already apply.")
+        return
     if not apply:
-        hint(out, f"Write these settings to {sidecar_path}: add --apply")
+        hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
         return
 
     updates: dict[str, Any] = {key: None for key in rec.clear_keys}
-    if combined.get("cpu_moe") is True and current_cfg.n_cpu_moe is not None:
+    if rec.settings.get("cpu_moe") is True and current_cfg.n_cpu_moe is not None:
         updates["n_cpu_moe"] = None
-    updates.update(combined)
+    updates.update(rec.settings)
     try:
         updated = current_cfg.model_copy(update=updates)
         save_model_config(primary, updated)
@@ -481,7 +489,7 @@ def _tune_model(
         raise typer.Exit(1) from exc
 
     success(
-        f"Applied {len(rows)} tuned setting(s) to {sidecar_path}.",
+        f"Applied {len(rec.settings)} model-specific setting(s) to {sidecar_path}.",
         next_step=f"Inspect with drove models config {model_name}.",
     )
 

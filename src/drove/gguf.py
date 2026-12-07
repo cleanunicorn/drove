@@ -52,6 +52,9 @@ _EXPERT_USED_COUNT_SUFFIX = ".expert_used_count"
 #: Tensor name fragment identifying per-layer n-gram embeddings (e.g. Qwen4 Engram).
 _PLE_TENSOR_MARKER = "per_layer_token_embd"
 
+#: Default tensor-data alignment when ``general.alignment`` is absent.
+_DEFAULT_ALIGNMENT = 32
+
 #: Split GGUF shard name: <stem>-00001-of-00002.gguf
 _GGUF_SHARD_RE = re.compile(r"^(?P<stem>.+)-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
@@ -95,6 +98,14 @@ class _Cursor:
 
     def skip(self, n: int) -> None:
         self._take(n)
+
+    @property
+    def pos(self) -> int:
+        return self._off
+
+    @property
+    def size(self) -> int:
+        return self._len
 
     def read_int(self, value_type: int) -> int | None:
         """Read an integer value, or None if this type is not an integer."""
@@ -176,16 +187,32 @@ def _scan_for_sliding_window(buf: mmap.mmap | bytes) -> bool | None:
     return False
 
 
-def _scan_tensors_for_ple(cur: _Cursor, tensor_count: int) -> bool:
-    """Scan GGUF tensor descriptors for per-layer embedding / Engram tensors."""
+def _scan_tensors_for_ple(cur: _Cursor, tensor_count: int, alignment: int) -> tuple[bool, int]:
+    """Return (has PLE/Engram tensor, bytes those tensors occupy in this file).
+
+    Tensor sizes come from the gap between consecutive data offsets (the last
+    tensor runs to end of file), so no per-quantization block-size table is
+    needed; alignment padding is counted with the tensor before it.
+    """
+    entries: list[tuple[int, bool]] = []
     for _ in range(tensor_count):
         name = cur.string()
-        if _PLE_TENSOR_MARKER in name:
-            return True
         n_dims = cur.u32()
-        # dims (n_dims * uint64) + ggml_type (uint32) + offset (uint64)
-        cur.skip(n_dims * 8 + 12)
-    return False
+        cur.skip(n_dims * 8 + 4)  # dims (n_dims * uint64) + ggml_type (uint32)
+        entries.append((cur.u64(), _PLE_TENSOR_MARKER in name))
+    if not any(is_ple for _, is_ple in entries):
+        return False, 0
+
+    data_start = -(-cur.pos // alignment) * alignment
+    data_len = max(0, cur.size - data_start)
+    entries.sort()
+    ple_bytes = 0
+    for i, (offset, is_ple) in enumerate(entries):
+        if not is_ple:
+            continue
+        end = entries[i + 1][0] if i + 1 < len(entries) else data_len
+        ple_bytes += max(0, min(end, data_len) - offset)
+    return True, ple_bytes
 
 
 @dataclass(frozen=True)
@@ -200,6 +227,8 @@ class ModelMetadata:
     expert_count: int | None = None
     expert_used_count: int | None = None
     has_ple: bool = False
+    #: Bytes the PLE/Engram tensors occupy inside this file (0 when absent).
+    ple_bytes: int = 0
 
     @property
     def is_moe(self) -> bool:
@@ -238,6 +267,7 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
     block_counts: dict[str, int] = {}
     expert_counts: dict[str, int] = {}
     expert_used_counts: dict[str, int] = {}
+    alignment = _DEFAULT_ALIGNMENT
     for _ in range(kv_count):
         key = cur.string()
         value_type = cur.u32()
@@ -259,15 +289,19 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
             value = cur.read_int(value_type)
             if value:
                 expert_used_counts[key.removesuffix(_EXPERT_USED_COUNT_SUFFIX)] = value
+        elif key == "general.alignment":
+            value = cur.read_int(value_type)
+            if value:
+                alignment = value
         else:
             cur.skip_value(value_type)
 
-    has_ple = False
+    has_ple, ple_bytes = False, 0
     if tensor_count > 0:
         try:
-            has_ple = _scan_tensors_for_ple(cur, tensor_count)
+            has_ple, ple_bytes = _scan_tensors_for_ple(cur, tensor_count, alignment)
         except _MalformedGGUF:
-            has_ple = False
+            has_ple, ple_bytes = False, 0
 
     arch = strings.get("general.architecture")
     return ModelMetadata(
@@ -279,13 +313,8 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
         expert_count=_pick_arch_int(expert_counts, arch),
         expert_used_count=_pick_arch_int(expert_used_counts, arch),
         has_ple=has_ple,
+        ple_bytes=ple_bytes,
     )
-
-
-def _file_has_ple(path: Path) -> bool:
-    """Return True if *path* is a GGUF file containing a PLE / Engram tensor."""
-    meta = read_model_metadata(path)
-    return bool(meta and meta.has_ple)
 
 
 @dataclass(frozen=True)
@@ -303,7 +332,7 @@ class GGUFModelProfile:
 
     @property
     def active_weight_bytes(self) -> int:
-        """Weight bytes excluding standalone PLE/Engram shards that can stream lazily."""
+        """Weight bytes excluding PLE/Engram tensors, which can stream lazily."""
         return max(0, self.total_bytes - self.ple_bytes)
 
 
@@ -334,7 +363,7 @@ def inspect_gguf_model(
 
     total_bytes = 0
     ple_bytes = 0
-    has_ple = meta.has_ple
+    has_ple = False
 
     for shard in shards:
         try:
@@ -342,9 +371,10 @@ def inspect_gguf_model(
         except OSError:
             continue
         total_bytes += size
-        if shard != model_path and _file_has_ple(shard):
+        shard_meta = meta if shard == model_path else read_model_metadata(shard)
+        if shard_meta is not None and shard_meta.has_ple:
             has_ple = True
-            ple_bytes += size
+            ple_bytes += shard_meta.ple_bytes
 
     seen = {s.resolve() for s in shards if s.exists()}
     for ple_path in ple_paths:

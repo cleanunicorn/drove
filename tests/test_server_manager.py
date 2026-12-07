@@ -1021,7 +1021,7 @@ async def test_backend_output_flood_does_not_block(tmp_path: Path, backend: str)
         port = next(a for a in args if isinstance(a, int))
         return [sys.executable, "-c", _FLOODING_BACKEND, str(port)]
 
-    def llama_args(*args: Any) -> list[str]:
+    def llama_args(*args: Any, **_kwargs: Any) -> list[str]:
         return command(*args)[1:]
 
     with (
@@ -2082,7 +2082,7 @@ def test_server_manager_passes_coreml_to_asr_on_apple_silicon(
     assert cuda_cmd[cuda_cmd.index("--device") + 1] == "cuda"
 
 
-def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
+async def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from drove.gguf import GGUFModelProfile, ModelMetadata
@@ -2109,9 +2109,14 @@ def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
         lazy_mode=True,
         override_tensor=True,
         fit=True,
-        ple=True,
     )
-    monkeypatch.setattr("drove.server_manager.inspect_gguf_model", lambda *_a, **_kw: profile)
+    inspected: list[list[Path]] = []
+
+    def fake_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+        inspected.append(list(ple_paths))
+        return profile
+
+    monkeypatch.setattr("drove.server_manager.inspect_gguf_model", fake_inspect)
     monkeypatch.setattr("drove.server_manager.detect_llama_capabilities", lambda _bin: caps)
 
     hw = HardwareProfile(
@@ -2129,7 +2134,16 @@ def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
         hardware=hw,
     )
 
-    args = manager._build_args(primary, ModelConfig(ple=["engram-Q8_0.gguf"]), 8081)
+    ple_cfg = ModelConfig(ple=["engram-Q8_0.gguf"])
+    tuning = await manager._model_tuning(primary, ple_cfg)
+    assert inspected == [[engram]]  # relative --ple resolved before inspection
+    assert await manager._model_tuning(primary, ple_cfg) is tuning
+    assert len(inspected) == 1  # cached per file revision
+
+    # Without a precomputed recommendation, _build_args adds no per-model tuning.
+    assert "--cpu-moe" not in manager._build_args(primary, ple_cfg, 8081)
+
+    args = manager._build_args(primary, ple_cfg, 8081, tuning=tuning)
     assert "--cpu-moe" in args
     assert args[args.index("--moe-cache-mib") + 1] == "3072"
     assert args[args.index("--lazy-mode") + 1] == "on"
@@ -2137,11 +2151,99 @@ def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
     assert args[args.index("--ple") + 1] == str(engram)
 
     # Explicit n_cpu_moe suppresses conflicting auto-injected --cpu-moe
-    args_partial = manager._build_args(primary, ModelConfig(n_cpu_moe=16), 8081)
+    args_partial = manager._build_args(primary, ModelConfig(n_cpu_moe=16), 8081, tuning=tuning)
     assert "--cpu-moe" not in args_partial
     assert args_partial[args_partial.index("--n-cpu-moe") + 1] == "16"
 
     # Explicit cpu_moe=False suppresses auto-injected --moe-cache-mib
-    args_no_cpu_moe = manager._build_args(primary, ModelConfig(cpu_moe=False), 8081)
+    args_no_cpu_moe = manager._build_args(primary, ModelConfig(cpu_moe=False), 8081, tuning=tuning)
     assert "--cpu-moe" not in args_no_cpu_moe
     assert "--moe-cache-mib" not in args_no_cpu_moe
+
+
+async def test_model_tuning_runs_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    primary = tmp_path / "models" / "m.gguf"
+    primary.parent.mkdir(parents=True)
+    primary.write_bytes(b"")
+    loop_thread = threading.get_ident()
+    threads: list[int] = []
+
+    def fake_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+        threads.append(threading.get_ident())
+        return GGUFModelProfile(metadata=ModelMetadata(), total_bytes=GIB)
+
+    def fake_caps(_bin: str) -> LlamaServerCapabilities:
+        threads.append(threading.get_ident())
+        return LlamaServerCapabilities()
+
+    monkeypatch.setattr("drove.server_manager.inspect_gguf_model", fake_inspect)
+    monkeypatch.setattr("drove.server_manager.detect_llama_capabilities", fake_caps)
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    assert await manager._model_tuning(primary, ModelConfig()) is not None
+    assert len(threads) == 2
+    assert loop_thread not in threads
+
+
+async def test_model_tuning_is_skipped_without_auto_tune(tmp_path: Path) -> None:
+    primary = tmp_path / "models" / "m.gguf"
+    primary.parent.mkdir(parents=True)
+    primary.write_bytes(b"")
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=False)
+    )
+    assert await manager._model_tuning(primary, ModelConfig()) is None
+
+
+def test_fit_warns_when_n_gpu_layers_is_explicit(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from drove.hardware import ModelTuningRecommendation
+
+    primary = tmp_path / "models" / "dense.gguf"
+    primary.parent.mkdir(parents=True)
+    primary.write_bytes(b"")
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    fit = ModelTuningRecommendation(
+        settings={"fit": "on"}, reasons={}, clear_keys=("n_gpu_layers",)
+    )
+    with caplog.at_level("WARNING", logger="drove.server_manager"):
+        args = manager._build_args(primary, ModelConfig(n_gpu_layers=99), 8081, tuning=fit)
+    assert args[args.index("--fit") + 1] == "on"
+    assert "n_gpu_layers = 99 is set explicitly" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="drove.server_manager"):
+        default_args = manager._build_args(primary, ModelConfig(), 8081, tuning=fit)
+    # The built-in [llama_server] n_gpu_layers = -1 default must not defeat --fit.
+    assert "explicitly" not in caplog.text
+    assert "--n-gpu-layers" not in default_args
+    assert default_args[default_args.index("--fit") + 1] == "on"
+
+    # A value the user set in config.toml [llama_server] is kept, with the warning.
+    caplog.clear()
+    configured = ServerManager(
+        isolated_config(
+            tmp_path,
+            models_dir=tmp_path / "models",
+            auto_tune=True,
+            llama_server={"n_gpu_layers": 20},
+        ),
+        hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB),
+    )
+    with caplog.at_level("WARNING", logger="drove.server_manager"):
+        kept = configured._build_args(primary, ModelConfig(), 8081, tuning=fit)
+    assert kept[kept.index("--n-gpu-layers") + 1] == "20"
+    assert "n_gpu_layers = 20 is set explicitly" in caplog.text

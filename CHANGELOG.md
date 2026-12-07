@@ -12,7 +12,8 @@
   `fit_target`, `fit_ctx`).
 - Added GGUF MoE and PLE/Engram inspection, capability-gated auto-tuning for
   low-VRAM MoE and large Engram models, and per-model tuning via
-  `drove tune <model> [--apply]`.
+  `drove tune <model> [--apply]`, which writes only the model-specific settings
+  to the sidecar so `config.toml` keeps control of host-wide defaults.
 
 ## v0.19.0 (2026-12-06)
 

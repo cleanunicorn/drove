@@ -14,7 +14,7 @@ import socket
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import psutil
@@ -36,6 +36,7 @@ from drove.config import Config
 from drove.gguf import inspect_gguf_model, uses_sliding_window_attention
 from drove.hardware import (
     HardwareProfile,
+    ModelTuningRecommendation,
     detect_hardware,
     detect_llama_capabilities,
     effective_eviction_limits,
@@ -47,6 +48,7 @@ from drove.model_config import (
     load_download_info,
     load_global_model_config,
     load_model_config,
+    resolve_model_relative_paths,
 )
 from drove.model_store import ModelStore, is_within, validate_model_name
 
@@ -319,6 +321,9 @@ class ServerManager:
         self._starting: dict[str, asyncio.Event] = {}
         # (path, mtime) → whether that GGUF uses sliding-window attention.
         self._swa_cache: dict[tuple[str, float], bool | None] = {}
+        self._tuning_cache: dict[
+            tuple[str, float, tuple[str, ...], str, float], ModelTuningRecommendation | None
+        ] = {}
 
     @property
     def is_running(self) -> bool:
@@ -792,9 +797,12 @@ class ServerManager:
             uses_swa = False
             if slot_save_path is not None:
                 uses_swa = bool(await self._detect_sliding_window(model_path))
+            tuning = await self._model_tuning(model_path, model_cfg)
             cmd = [
                 binary,
-                *self._build_args(model_path, model_cfg, port, slot_save_path, uses_swa),
+                *self._build_args(
+                    model_path, model_cfg, port, slot_save_path, uses_swa, tuning=tuning
+                ),
             ]
 
         logger.info("Starting %s backend: %s", backend, " ".join(cmd))
@@ -955,6 +963,54 @@ class ServerManager:
             timed_out.add_note(f"stderr (last lines):\n{_tail(stderr, 30)}")
         raise timed_out
 
+    def _explicit_llama_settings(
+        self, model_cfg: ModelConfig
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Return the user's (config.toml [llama_server], _global.toml, sidecar) settings."""
+        return (
+            self._config.llama_server.model_dump(exclude_none=True),
+            load_global_model_config(self._config.models_dir).to_dict(),
+            model_cfg.to_dict(),
+        )
+
+    async def _model_tuning(
+        self, model_path: Path, model_cfg: ModelConfig
+    ) -> ModelTuningRecommendation | None:
+        """Per-model MoE/PLE/fit recommendation, computed off the event loop.
+
+        Inspecting the GGUF walks its whole metadata and tensor table, and the
+        first probe of a llama-server binary runs ``--help``; both run in a
+        worker thread and the result is cached per file revision, configured
+        PLE files and binary.
+        """
+        if not self._config.auto_tune:
+            return None
+        llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
+        raw_ple = {**llama_overrides, **global_dict, **model_dict}.get("ple") or []
+        ple_paths = resolve_model_relative_paths(model_path, raw_ple)
+        exe = shutil.which(self._config.llama_server_bin) or self._config.llama_server_bin
+        try:
+            mtime = model_path.stat().st_mtime
+            # An upgraded binary may support new flags, so its mtime is part of the key.
+            exe_mtime = os.stat(exe).st_mtime if os.path.exists(exe) else 0.0
+        except OSError:
+            return None
+        key = (str(model_path), mtime, tuple(str(p) for p in ple_paths), exe, exe_mtime)
+        if key not in self._tuning_cache:
+            self._tuning_cache[key] = await asyncio.to_thread(
+                self._compute_model_tuning, model_path, ple_paths
+            )
+        return self._tuning_cache[key]
+
+    def _compute_model_tuning(
+        self, model_path: Path, ple_paths: list[Path]
+    ) -> ModelTuningRecommendation | None:
+        profile = inspect_gguf_model(model_path, ple_paths=ple_paths)
+        if profile is None:
+            return None
+        caps = detect_llama_capabilities(self._config.llama_server_bin)
+        return recommend_model_settings(self._hardware, profile, caps)
+
     def _build_args(
         self,
         model_path: Path,
@@ -962,41 +1018,51 @@ class ServerManager:
         port: int,
         slot_save_path: Path | None = None,
         uses_swa: bool = False,
+        *,
+        tuning: ModelTuningRecommendation | None = None,
     ) -> list[str]:
+        """Build llama-server args; *tuning* comes from ``_model_tuning`` (off-loop)."""
         from drove.model_config import ModelConfig  # local import to avoid circular
 
         # Start with hardware auto-tuned defaults (Apple Silicon Metal + unified RAM,
         # Linux CUDA/ROCm/CPU), then per-model MoE/PLE/VRAM-fit recommendations,
         # then layer config.toml [llama_server] → _global.toml → per-model sidecar.
-        llama_overrides = self._config.llama_server.model_dump(exclude_none=True)
-        global_model_cfg = load_global_model_config(self._config.models_dir)
-        global_dict = global_model_cfg.to_dict()
-        model_dict = model_cfg.to_dict()
+        llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
+        if self._config.auto_tune and tuning is not None:
+            # [llama_server] carries built-in defaults (n_gpu_layers = -1) even when
+            # the user never set them; a key the recommendation clears (so --fit can
+            # size it) only survives when the user actually configured it.
+            user_set = self._config.llama_server.model_fields_set
+            for key in tuning.clear_keys:
+                if key not in user_set:
+                    llama_overrides.pop(key, None)
         user_explicit = {**llama_overrides, **global_dict, **model_dict}
-
-        raw_ple = user_explicit.get("ple") or []
-        resolved_ple_paths = [
-            expanded
-            if (expanded := Path(p).expanduser()).is_absolute()
-            else (model_path.parent / expanded)
-            for p in raw_ple
-        ]
 
         hw_defaults: dict[str, object] = {}
         if self._config.auto_tune:
             hw_defaults = dict(self._hardware.recommended_llama_defaults())
-            profile = inspect_gguf_model(model_path, ple_paths=resolved_ple_paths)
-            if profile is not None:
-                caps = detect_llama_capabilities(self._config.llama_server_bin)
-                rec = recommend_model_settings(self._hardware, profile, caps)
-                for key in rec.clear_keys:
+            if tuning is not None:
+                for key in tuning.clear_keys:
                     hw_defaults.pop(key, None)
-                rec_settings = dict(rec.settings)
+                rec_settings = dict(tuning.settings)
                 if "n_cpu_moe" in user_explicit:
                     rec_settings.pop("cpu_moe", None)
                 if user_explicit.get("cpu_moe") is False and "n_cpu_moe" not in user_explicit:
                     rec_settings.pop("moe_cache_mib", None)
                     rec_settings.pop("moe_cache_cpu_share", None)
+                if (
+                    rec_settings.get("fit") == "on"
+                    and "fit" not in user_explicit
+                    and "n_gpu_layers" in user_explicit
+                ):
+                    logger.warning(
+                        "%s exceeds GPU memory; enabling --fit, but n_gpu_layers = %s is set "
+                        "explicitly, so llama-server will not size GPU layers. Remove "
+                        "n_gpu_layers from config.toml [llama_server], _global.toml or the "
+                        "model sidecar to let --fit choose.",
+                        model_path.name,
+                        user_explicit["n_gpu_layers"],
+                    )
                 hw_defaults.update(rec_settings)
 
         base_cfg = ModelConfig(**{**hw_defaults, **llama_overrides})
@@ -1011,14 +1077,7 @@ class ServerManager:
         if merged.ple:
             merged = merged.model_copy(
                 update={
-                    "ple": [
-                        str(
-                            expanded
-                            if (expanded := Path(p).expanduser()).is_absolute()
-                            else (model_path.parent / expanded)
-                        )
-                        for p in merged.ple
-                    ]
+                    "ple": [str(p) for p in resolve_model_relative_paths(model_path, merged.ple)]
                 }
             )
 

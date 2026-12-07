@@ -254,7 +254,6 @@ def test_tune_model_previews_and_applies_sidecar_for_moe_engram(
         lazy_mode=True,
         override_tensor=True,
         fit=True,
-        ple=True,
     )
     monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: rtx_4070_laptop)
     monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
@@ -281,5 +280,9 @@ def test_tune_model_previews_and_applies_sidecar_for_moe_engram(
     assert reloaded_model.override_tensor == ["per_layer_token_embd=CPU"]
     assert reloaded_model.cache_type_k == "q8_0"
     assert reloaded_model.cache_type_v == "q8_0"
+    # Host-wide auto_tune defaults stay out of the sidecar so config.toml keeps control.
+    assert reloaded_model.threads is None
+    assert reloaded_model.flash_attn is None
+    assert reloaded_model.batch_size is None
     dl = load_download_info(primary)
     assert dl is not None and dl.repo_id == "unsloth/Qwen4-35B-A3B-GGUF"

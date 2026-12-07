@@ -48,10 +48,12 @@ def _str(value: str) -> bytes:
     return struct.pack("<Q", len(raw)) + raw
 
 
-def _tensor_info(name: str, dims: tuple[int, ...] = (128, 128), ggml_type: int = 0) -> bytes:
+def _tensor_info(
+    name: str, dims: tuple[int, ...] = (128, 128), ggml_type: int = 0, offset: int = 0
+) -> bytes:
     body = _str(name) + struct.pack("<I", len(dims))
     body += b"".join(struct.pack("<Q", d) for d in dims)
-    body += struct.pack("<IQ", ggml_type, 0)
+    body += struct.pack("<IQ", ggml_type, offset)
     return body
 
 
@@ -60,13 +62,20 @@ def write_gguf(
     entries: list[bytes],
     *,
     tensors: list[bytes] | None = None,
+    data_bytes: int = 0,
     version: int = 3,
     magic: bytes = b"GGUF",
 ) -> Path:
+    """Write a GGUF header; with *data_bytes*, pad to 32-byte alignment and add tensor data."""
     tensor_list = tensors or []
     counts = struct.pack("<Q", len(tensor_list)) + struct.pack("<Q", len(entries))
     header = magic + struct.pack("<I", version) + counts
-    path.write_bytes(header + b"".join(entries) + b"".join(tensor_list) + b"\x00" * 32)
+    body = header + b"".join(entries) + b"".join(tensor_list)
+    if data_bytes:
+        body += b"\x00" * (-len(body) % 32) + b"\x01" * data_bytes
+    else:
+        body += b"\x00" * 32
+    path.write_bytes(body)
     return path
 
 
@@ -218,17 +227,57 @@ def test_inspect_gguf_model_detects_split_engram_shard(tmp_path: Path) -> None:
             _kv_uint32("qwen4moe.expert_used_count", 8),
         ],
         tensors=[_tensor_info("blk.0.ffn_gate_exps.weight")],
+        data_bytes=4096,
     )
     shard2 = write_gguf(
         tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
         [_kv_string("general.architecture", "qwen4moe")],
         tensors=[_tensor_info("per_layer_token_embd.weight")],
+        data_bytes=8192,
     )
 
     profile = inspect_gguf_model(shard1)
     assert isinstance(profile, GGUFModelProfile)
     assert profile.is_moe is True
     assert profile.has_ple is True
-    assert profile.ple_bytes == shard2.stat().st_size
-    assert profile.active_weight_bytes == shard1.stat().st_size
+    assert profile.ple_bytes == 8192  # the Engram tensor's data, not the shard header
     assert profile.total_bytes == shard1.stat().st_size + shard2.stat().st_size
+    assert profile.active_weight_bytes == profile.total_bytes - 8192
+
+
+def test_inspect_gguf_model_measures_engram_inside_the_main_file(tmp_path: Path) -> None:
+    # Expert tensor: offsets 0..1024 (+ padding to 1056); Engram table: 1056..end.
+    model = write_gguf(
+        tmp_path / "qwen4.gguf",
+        [
+            _kv_string("general.architecture", "qwen4moe"),
+            _kv_uint32("qwen4moe.expert_count", 256),
+        ],
+        tensors=[
+            _tensor_info("per_layer_token_embd.weight", offset=1056),
+            _tensor_info("blk.0.ffn_gate_exps.weight", offset=0),
+        ],
+        data_bytes=1056 + 20000,
+    )
+    profile = inspect_gguf_model(model)
+    assert profile is not None
+    assert profile.has_ple is True
+    assert profile.ple_bytes == 20000
+    assert profile.active_weight_bytes == profile.total_bytes - 20000
+
+
+def test_inspect_gguf_model_honours_general_alignment(tmp_path: Path) -> None:
+    header_only = write_gguf(
+        tmp_path / "probe.gguf",
+        [_kv_uint32("general.alignment", 64)],
+        tensors=[_tensor_info("per_layer_token_embd.weight")],
+    )
+    header_len = header_only.stat().st_size - 32
+    data_start = header_len + (-header_len % 64)
+    model = tmp_path / "aligned.gguf"
+    model.write_bytes(
+        header_only.read_bytes()[:header_len] + b"\x00" * (data_start - header_len) + b"\x01" * 500
+    )
+    profile = inspect_gguf_model(model)
+    assert profile is not None
+    assert profile.ple_bytes == 500

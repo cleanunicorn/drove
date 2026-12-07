@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shlex
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal, get_args, get_origin
 
@@ -397,6 +398,15 @@ def set_global_model_config_key(models_dir: Path, key: str, value: str) -> Model
     updated = config.model_copy(update={key: coerced})
     save_global_model_config(models_dir, updated)
     return updated
+
+
+def resolve_model_relative_paths(model_path: Path, paths: Iterable[str]) -> list[Path]:
+    """Expand ``~`` and resolve relative sidecar paths (``mmproj``-style) against the model dir."""
+    resolved: list[Path] = []
+    for raw in paths:
+        expanded = Path(raw).expanduser()
+        resolved.append(expanded if expanded.is_absolute() else model_path.parent / expanded)
+    return resolved
 
 
 def config_path_for_model(model_path: Path) -> Path:

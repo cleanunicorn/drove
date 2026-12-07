@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Documented the chat approval editor module (`permissions.py`) in the agent guide's project map, which had omitted it.
+
 ## v0.19.0 (2026-12-06)
 
 ### Added

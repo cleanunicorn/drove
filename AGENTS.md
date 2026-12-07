@@ -359,6 +359,9 @@ src/drove/
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
+  permissions.py       Staged chat approval editor (PermissionsModal): review tool
+                       grants and stage changes; Apply scopes them to this
+                       conversation (new/clear/model/session loads keep defaults)
   cli/                 Typer CLI: main.py (config, chat, observe, init),
                        models.py (list, download, add-tts, delete, info, config),
                        server.py (serve — default, status), integrate.py

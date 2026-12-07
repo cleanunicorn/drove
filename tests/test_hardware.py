@@ -389,3 +389,239 @@ def test_broken_nvml_without_any_gpu_keeps_one_model_loaded(
     assert "max_loaded_models" not in hw.recommended_config_overrides()
     config = isolated_config(tmp_path, auto_tune=True)
     assert effective_eviction_limits(config, hw) == (1, 0, "0")
+
+
+# ── MoE, PLE/Engram, and per-model tuning recommendations ──────────────────────
+
+
+def test_parse_llama_capabilities() -> None:
+    from drove.hardware import _parse_llama_capabilities
+
+    caps = _parse_llama_capabilities(
+        "--cpu-moe\n--n-cpu-moe N\n--moe-cache-mib N\n--moe-cache-cpu-share F\n"
+        "--lazy-mode MODE\n--override-tensor X\n--fit on\n"
+    )
+    assert caps.cpu_moe is True
+    assert caps.n_cpu_moe is True
+    assert caps.moe_cache_mib is True
+    assert caps.moe_cache_cpu_share is True
+    assert caps.lazy_mode is True
+    assert caps.override_tensor is True
+    assert caps.fit is True
+
+    old_caps = _parse_llama_capabilities("--ctx-size N\n--n-gpu-layers N\n")
+    assert old_caps.cpu_moe is False
+    assert old_caps.moe_cache_mib is False
+    assert old_caps.lazy_mode is False
+
+
+def test_parse_llama_capabilities_matches_whole_flags_only() -> None:
+    from drove.hardware import _parse_llama_capabilities
+
+    caps = _parse_llama_capabilities(
+        "-ncmoe, --n-cpu-moe N   keep N layers' experts on CPU\n"
+        "-fitt, --fit-target MiB  target margin\n"
+        "--moe-cache-mib-extra N\n"
+    )
+    assert caps.n_cpu_moe is True
+    assert caps.cpu_moe is False
+    assert caps.fit is False
+    assert caps.moe_cache_mib is False
+
+
+def test_recommend_model_settings_for_low_vram_moe_with_engram() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    # 8 GiB RTX 4070 laptop + 16 GiB RAM running Qwen4-35B-A3B (15 GiB core + 20 GiB Engram)
+    rtx_4070_laptop = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=16 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(
+            architecture="qwen4moe",
+            block_count=40,
+            expert_count=256,
+            expert_used_count=8,
+            has_ple=True,
+        ),
+        total_bytes=35 * GIB,
+        ple_bytes=20 * GIB,
+        has_ple=True,
+    )
+    caps = LlamaServerCapabilities(
+        cpu_moe=True,
+        n_cpu_moe=True,
+        moe_cache_mib=True,
+        moe_cache_cpu_share=True,
+        lazy_mode=True,
+        override_tensor=True,
+        fit=True,
+    )
+
+    rec = recommend_model_settings(rtx_4070_laptop, profile, caps)
+    assert rec.settings["cpu_moe"] is True
+    assert rec.settings["n_gpu_layers"] == -1
+    assert rec.settings["moe_cache_mib"] == 3072
+    assert rec.settings["moe_cache_cpu_share"] == 0.5
+    assert rec.settings["load_mode"] == "mmap"
+    assert rec.settings["lazy_mode"] == "on"
+    assert rec.settings["override_tensor"] == ["per_layer_token_embd=CPU"]
+    assert rec.settings["cache_type_k"] == "q8_0"
+    assert rec.settings["cache_type_v"] == "q8_0"
+
+
+def test_recommend_model_settings_gates_on_llama_capabilities() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    rtx_4070_laptop = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=16 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4moe", expert_count=128, has_ple=True),
+        total_bytes=30 * GIB,
+        ple_bytes=16 * GIB,
+        has_ple=True,
+    )
+    rec = recommend_model_settings(rtx_4070_laptop, profile, LlamaServerCapabilities())
+    assert "cpu_moe" not in rec.settings
+    assert "moe_cache_mib" not in rec.settings
+    assert "lazy_mode" not in rec.settings
+    assert any("--lazy-mode" in note for note in rec.notes)
+
+
+def test_recommend_model_settings_dense_overflow_uses_fit_and_clears_ngl() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    rtx_4070 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    dense_14b = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3", block_count=40),
+        total_bytes=10 * GIB,
+    )
+    rec = recommend_model_settings(rtx_4070, dense_14b, LlamaServerCapabilities(fit=True))
+    assert rec.settings["fit"] == "on"
+    assert "n_gpu_layers" in rec.clear_keys
+    assert rec.settings["cache_type_k"] == "q8_0"
+
+
+def test_recommend_model_settings_apple_silicon_uses_lazy_mode_without_cpu_moe() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    mac_24gb = HardwareProfile(
+        os_name="Darwin",
+        arch="arm64",
+        total_memory_bytes=24 * GIB,
+        perf_cores=10,
+        gpu_backend="metal",
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4moe", expert_count=256, has_ple=True),
+        total_bytes=35 * GIB,
+        ple_bytes=20 * GIB,
+        has_ple=True,
+    )
+    caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, lazy_mode=True)
+    rec = recommend_model_settings(mac_24gb, profile, caps)
+    assert rec.settings["load_mode"] == "mmap"
+    assert rec.settings["lazy_mode"] == "on"
+    assert "cpu_moe" not in rec.settings
+    assert "moe_cache_mib" not in rec.settings
+
+
+def test_recommend_model_settings_sizes_moe_cache_per_gpu_on_multi_gpu_hosts() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, moe_cache_cpu_share=True)
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4moe", expert_count=256),
+        total_bytes=35 * GIB,
+    )
+
+    def host(vram_gib: int, count: int) -> HardwareProfile:
+        return HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            total_memory_bytes=64 * GIB,
+            perf_cores=8,
+            gpu_backend="cuda",
+            gpu_vram_bytes=vram_gib * GIB,
+            gpu_count=count,
+        )
+
+    one_16 = recommend_model_settings(host(16, 1), profile, caps)
+    two_8 = recommend_model_settings(host(16, 2), profile, caps)
+    # One 16 GiB card: 16 - 20% of 35 GiB (7) - 25% reserve (4) = 5 GiB of cache.
+    assert one_16.settings["moe_cache_mib"] == 5120
+    # Two 8 GiB cards must not be sized like one 16 GiB card: per card,
+    # 8 - 7/2 - 2 GiB reserve = 2.5 GiB, which fits on either card.
+    assert two_8.settings["moe_cache_mib"] == 2560
+    # The small-card tweaks follow per-device VRAM, not the 16 GiB total.
+    assert two_8.settings["cache_type_k"] == "q8_0"
+    assert two_8.settings["moe_cache_cpu_share"] == 0.5
+    assert "cache_type_k" not in one_16.settings
+
+
+def test_drop_flash_attn_dependent_removes_only_quantized_v_cache_when_off() -> None:
+    from drove.hardware import drop_flash_attn_dependent
+
+    settings: dict[str, object] = {"cache_type_k": "q8_0", "cache_type_v": "q8_0"}
+    assert drop_flash_attn_dependent(settings, "on") == []
+    assert drop_flash_attn_dependent(settings, None) == []
+    assert "cache_type_v" in settings
+    assert drop_flash_attn_dependent(settings, "off") == ["cache_type_v"]
+    assert settings == {"cache_type_k": "q8_0"}  # a quantized K cache works without FA
+    unquantized: dict[str, object] = {"cache_type_v": "f16"}
+    assert drop_flash_attn_dependent(unquantized, "off") == []
+
+
+def test_detect_llama_capabilities_does_not_cache_a_failed_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from drove import hardware
+
+    exe = tmp_path / "llama-server"
+    exe.write_text("")
+    monkeypatch.setattr(hardware.shutil, "which", lambda _bin: str(exe))
+    monkeypatch.setattr(hardware, "_CAPABILITIES_CACHE", {})
+    calls: list[int] = []
+
+    def slow_then_ok(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired("llama-server", 5.0)
+        return subprocess.CompletedProcess([], 0, stdout="--cpu-moe  --fit [on|off]", stderr="")
+
+    monkeypatch.setattr(hardware.subprocess, "run", slow_then_ok)
+    first = hardware.detect_llama_capabilities("llama-server")
+    assert first.probed is False and first.cpu_moe is False
+    second = hardware.detect_llama_capabilities("llama-server")
+    assert second.probed is True and second.cpu_moe is True and second.fit is True
+    assert hardware.detect_llama_capabilities("llama-server") is second  # now cached
+    assert len(calls) == 2

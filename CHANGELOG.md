@@ -13,6 +13,21 @@
   the code: GPU out-of-memory recovery must re-synthesize the rest of the
   paragraph exactly once, Fish engine error results must surface, and each
   shell's completion script must have that shell's own format.
+- Added per-model `llama-server` configuration keys for MoE offloading and GPU
+  expert caching (`cpu_moe`, `n_cpu_moe`, `moe_cache_mib`,
+  `moe_cache_cpu_share`), lazy on-demand tensor streaming (`lazy_mode`), extra
+  PLE/Engram GGUF shards (`ple`), tensor placement overrides
+  (`override_tensor`), and automatic device-memory fitting (`fit`,
+  `fit_target`, `fit_ctx`).
+- Added GGUF MoE and PLE/Engram inspection, capability-gated auto-tuning for
+  low-VRAM MoE and large Engram models, and per-model tuning via
+  `drove tune <model> [--apply]`, which writes only the model-specific settings
+  to the sidecar so `config.toml` keeps control of host-wide defaults: values
+  set in `config.toml` `[llama_server]` or `_global.toml` are never overridden.
+  The expert cache is sized per GPU on multi-GPU hosts, a quantized V cache is
+  never recommended when `flash_attn = "off"`, a sidecar with `fit = "on"`
+  auto-sizes GPU layers even with `auto_tune` off, and model inspection runs
+  before a start takes the server lock so loaded models keep serving.
 
 ### Fixed
 

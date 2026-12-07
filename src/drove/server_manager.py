@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import importlib.util
 import logging
@@ -14,7 +15,7 @@ import socket
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import psutil
@@ -33,14 +34,23 @@ from drove.backend import (
     infer_asr_model_type,
 )
 from drove.config import Config
-from drove.gguf import uses_sliding_window_attention
-from drove.hardware import HardwareProfile, detect_hardware, effective_eviction_limits
+from drove.gguf import inspect_gguf_model, uses_sliding_window_attention
+from drove.hardware import (
+    HardwareProfile,
+    ModelTuningRecommendation,
+    detect_hardware,
+    detect_llama_capabilities,
+    drop_flash_attn_dependent,
+    effective_eviction_limits,
+    recommend_model_settings,
+)
 from drove.model_config import (
     config_path_for_model,
     global_config_path,
     load_download_info,
     load_global_model_config,
     load_model_config,
+    resolve_model_relative_paths,
 )
 from drove.model_store import ModelStore, is_within, validate_model_name
 
@@ -291,6 +301,12 @@ class _ModelInstance:
             return None
 
 
+# (model path, model mtime, ((PLE path, mtime), ...), llama-server path, its mtime)
+type _TuningKey = tuple[str, float, tuple[tuple[str, float], ...], str, float]
+# (recommendation, whether it may be cached)
+type _TuningResult = tuple[ModelTuningRecommendation | None, bool]
+
+
 class ServerManager:
     """Manages multiple llama-server subprocesses, one per model.
 
@@ -313,6 +329,12 @@ class ServerManager:
         self._starting: dict[str, asyncio.Event] = {}
         # (path, mtime) → whether that GGUF uses sliding-window attention.
         self._swa_cache: dict[tuple[str, float], bool | None] = {}
+        self._tuning_cache: dict[_TuningKey, ModelTuningRecommendation | None] = {}
+        # One computation per key at a time: concurrent cold starts share it.
+        self._tuning_inflight: dict[_TuningKey, asyncio.Future[_TuningResult]] = {}
+        # An uncacheable result (failed --help probe) is handed to the next caller
+        # once, so the pre-lock warm-up and the locked start do not both probe.
+        self._tuning_handoff: dict[_TuningKey, ModelTuningRecommendation | None] = {}
 
     @property
     def is_running(self) -> bool:
@@ -490,6 +512,10 @@ class ServerManager:
                 # Another request is starting this model: reuse its instance.
                 await starting.wait()
                 continue
+            # Inspecting the GGUF and probing llama-server can take seconds on a
+            # first start; warm that cache before taking the lock so requests for
+            # other models are not held up behind it.
+            await self._prewarm_model_tuning(model_name)
             async with self._lock:
                 if model_name in self._starting:
                     continue  # a start began while we waited for the lock
@@ -786,9 +812,12 @@ class ServerManager:
             uses_swa = False
             if slot_save_path is not None:
                 uses_swa = bool(await self._detect_sliding_window(model_path))
+            tuning = await self._model_tuning(model_path, model_cfg)
             cmd = [
                 binary,
-                *self._build_args(model_path, model_cfg, port, slot_save_path, uses_swa),
+                *self._build_args(
+                    model_path, model_cfg, port, slot_save_path, uses_swa, tuning=tuning
+                ),
             ]
 
         logger.info("Starting %s backend: %s", backend, " ".join(cmd))
@@ -949,6 +978,93 @@ class ServerManager:
             timed_out.add_note(f"stderr (last lines):\n{_tail(stderr, 30)}")
         raise timed_out
 
+    def _explicit_llama_settings(
+        self, model_cfg: ModelConfig
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Return the user's (config.toml [llama_server], _global.toml, sidecar) settings."""
+        return (
+            self._config.llama_server.model_dump(exclude_none=True),
+            load_global_model_config(self._config.models_dir).to_dict(),
+            model_cfg.to_dict(),
+        )
+
+    async def _prewarm_model_tuning(self, model_name: str) -> None:
+        """Compute and cache a GGUF model's tuning without holding the lock.
+
+        Best effort: any problem (unknown model, broken sidecar) is left for the
+        locked start path to report.
+        """
+        if not self._config.auto_tune:
+            return
+        try:
+            model_path = self._resolve_model(model_name)
+            model_cfg = self._effective_model_config(model_path)
+            if detect_backend(model_path, model_cfg) != BACKEND_LLAMA:
+                return
+            await self._model_tuning(model_path, model_cfg)
+        except Exception:  # the locked start path re-raises it with context
+            logger.debug("Could not pre-compute tuning for %s", model_name, exc_info=True)
+
+    async def _model_tuning(
+        self, model_path: Path, model_cfg: ModelConfig
+    ) -> ModelTuningRecommendation | None:
+        """Per-model MoE/PLE/fit recommendation, computed off the event loop.
+
+        Inspecting the GGUF walks its whole metadata and tensor table, and the
+        first probe of a llama-server binary runs ``--help``; both run in a
+        worker thread and the result is cached per model, PLE file and binary
+        revision. A result built from a failed ``--help`` probe is not cached,
+        so the next start probes again.
+        """
+        if not self._config.auto_tune:
+            return None
+        llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
+        raw_ple = {**llama_overrides, **global_dict, **model_dict}.get("ple") or []
+        ple_paths = resolve_model_relative_paths(model_path, raw_ple)
+        exe = shutil.which(self._config.llama_server_bin) or self._config.llama_server_bin
+        try:
+            mtime = model_path.stat().st_mtime
+            # An upgraded binary may support new flags, so its mtime is part of the key.
+            exe_mtime = os.stat(exe).st_mtime if os.path.exists(exe) else 0.0
+            # A PLE file that appears, disappears or changes alters the profile.
+            ple_key = tuple((str(p), p.stat().st_mtime if p.exists() else -1.0) for p in ple_paths)
+        except OSError:
+            return None
+        key: _TuningKey = (str(model_path), mtime, ple_key, exe, exe_mtime)
+        if key in self._tuning_cache:
+            return self._tuning_cache[key]
+        if key in self._tuning_handoff:
+            return self._tuning_handoff.pop(key)
+        task = self._tuning_inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(
+                asyncio.to_thread(self._compute_model_tuning, model_path, ple_paths)
+            )
+            self._tuning_inflight[key] = task
+            task.add_done_callback(functools.partial(self._settle_model_tuning, key))
+        # Shielded: a cancelled caller must not cancel the computation others share.
+        rec, _ = await asyncio.shield(task)
+        return rec
+
+    def _settle_model_tuning(self, key: _TuningKey, task: asyncio.Future[_TuningResult]) -> None:
+        """Record a finished tuning computation once, however many callers awaited it."""
+        self._tuning_inflight.pop(key, None)
+        if task.cancelled() or task.exception() is not None:
+            return
+        rec, cacheable = task.result()
+        if cacheable:
+            self._tuning_cache[key] = rec
+        else:
+            self._tuning_handoff[key] = rec
+
+    def _compute_model_tuning(self, model_path: Path, ple_paths: list[Path]) -> _TuningResult:
+        """Return (recommendation, whether it may be cached)."""
+        profile = inspect_gguf_model(model_path, ple_paths=ple_paths)
+        if profile is None:
+            return None, True
+        caps = detect_llama_capabilities(self._config.llama_server_bin)
+        return recommend_model_settings(self._hardware, profile, caps), caps.probed
+
     def _build_args(
         self,
         model_path: Path,
@@ -956,23 +1072,98 @@ class ServerManager:
         port: int,
         slot_save_path: Path | None = None,
         uses_swa: bool = False,
+        *,
+        tuning: ModelTuningRecommendation | None = None,
     ) -> list[str]:
+        """Build llama-server args; *tuning* comes from ``_model_tuning`` (off-loop)."""
         from drove.model_config import ModelConfig  # local import to avoid circular
 
-        # Start with hardware auto-tuned defaults (Apple Silicon Metal + unified RAM),
+        # Start with hardware auto-tuned defaults (Apple Silicon Metal + unified RAM,
+        # Linux CUDA/ROCm/CPU), then per-model MoE/PLE/VRAM-fit recommendations,
         # then layer config.toml [llama_server] → _global.toml → per-model sidecar.
-        hw_defaults = self._hardware.recommended_llama_defaults() if self._config.auto_tune else {}
-        llama_overrides = self._config.llama_server.model_dump(exclude_none=True)
+        llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
+        explicit_fit = model_dict.get("fit", global_dict.get("fit"))
+        explicit_fit_off = explicit_fit == "off"
+        # Keys to drop from config.toml's built-in defaults so --fit can size them:
+        # the recommendation's (auto_tune), or n_gpu_layers whenever the sidecar or
+        # _global.toml turns --fit on (e.g. written by `drove tune <model> --apply`),
+        # even with auto_tune off.
+        clear_keys: set[str] = set()
+        if self._config.auto_tune and tuning is not None and not explicit_fit_off:
+            clear_keys.update(tuning.clear_keys)
+        if explicit_fit == "on":
+            clear_keys.add("n_gpu_layers")
+        if clear_keys:
+            # [llama_server] carries built-in defaults (n_gpu_layers = -1) even when
+            # written by `drove init` or `drove tune --apply`; a key the recommendation
+            # clears (so --fit can size it) only survives in config.toml when the user
+            # changed it away from that built-in default (or set it in _global.toml /
+            # the model sidecar).
+            user_set = self._config.llama_server.model_fields_set
+            llama_fields = type(self._config.llama_server).model_fields
+            for key in sorted(clear_keys):
+                field = llama_fields.get(key)
+                if key not in user_set or (
+                    field is not None and llama_overrides.get(key) == field.default
+                ):
+                    llama_overrides.pop(key, None)
+        user_explicit = {**llama_overrides, **global_dict, **model_dict}
+
+        hw_defaults: dict[str, object] = {}
+        if self._config.auto_tune:
+            hw_defaults = dict(self._hardware.recommended_llama_defaults())
+            if tuning is not None:
+                if not explicit_fit_off:
+                    for key in tuning.clear_keys:
+                        hw_defaults.pop(key, None)
+                rec_settings = dict(tuning.settings)
+                if "n_cpu_moe" in user_explicit:
+                    rec_settings.pop("cpu_moe", None)
+                if user_explicit.get("cpu_moe") is False and "n_cpu_moe" not in user_explicit:
+                    rec_settings.pop("moe_cache_mib", None)
+                    rec_settings.pop("moe_cache_cpu_share", None)
+                if (
+                    rec_settings.get("fit") == "on"
+                    and "fit" not in user_explicit
+                    and "n_gpu_layers" in user_explicit
+                ):
+                    logger.warning(
+                        "%s exceeds GPU memory; enabling --fit, but n_gpu_layers = %s is set "
+                        "explicitly, so llama-server will not size GPU layers. Remove "
+                        "n_gpu_layers from config.toml [llama_server], _global.toml or the "
+                        "model sidecar to let --fit choose.",
+                        model_path.name,
+                        user_explicit["n_gpu_layers"],
+                    )
+                effective_flash_attn = user_explicit.get(
+                    "flash_attn", hw_defaults.get("flash_attn")
+                )
+                if "cache_type_v" not in user_explicit and drop_flash_attn_dependent(
+                    rec_settings, effective_flash_attn
+                ):
+                    logger.info(
+                        "%s: not quantizing the V cache because flash_attn is off",
+                        model_path.name,
+                    )
+                hw_defaults.update(rec_settings)
+            if explicit_fit == "on":
+                hw_defaults.pop("n_gpu_layers", None)
+
         base_cfg = ModelConfig(**{**hw_defaults, **llama_overrides})
         # Layer on global model config from _global.toml in models dir
-        global_model_cfg = load_global_model_config(self._config.models_dir)
-        merged = base_cfg.model_copy(update={k: v for k, v in global_model_cfg.to_dict().items()})
+        merged = base_cfg.model_copy(update=global_dict)
         # Model-specific overrides take precedence
-        merged = merged.model_copy(update={k: v for k, v in model_cfg.to_dict().items()})
+        merged = merged.model_copy(update=model_dict)
 
-        # Resolve relative mmproj paths against the model directory
+        # Resolve relative mmproj and ple paths against the model directory
         if merged.mmproj and not Path(merged.mmproj).is_absolute():
             merged = merged.model_copy(update={"mmproj": str(model_path.parent / merged.mmproj)})
+        if merged.ple:
+            merged = merged.model_copy(
+                update={
+                    "ple": [str(p) for p in resolve_model_relative_paths(model_path, merged.ple)]
+                }
+            )
 
         # Resolve draft model names/paths and offload draft layers to GPU by default
         if merged.model_draft:

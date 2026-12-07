@@ -31,9 +31,10 @@
 
 ### Fixed
 
-- Replaced four assertions in the shell-completion, launchd, and TTS engine
-  test suites that could never fail, so those tests now catch the regressions
-  they claim to guard.
+- Tightened the new completion, launchd, and TTS engine tests: assertions that
+  could never fail now check exact results, the Fish engine's error-result path
+  is actually exercised, and the completion tests can no longer reach the real
+  home directory's shell config files.
 - Documented the chat approval editor module (`permissions.py`) in the agent guide's project map, which had omitted it.
 
 ## v0.19.0 (2026-12-06)

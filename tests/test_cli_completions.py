@@ -1,0 +1,277 @@
+"""Shell completion generation, detection, and install failure contracts."""
+
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from drove.cli import completions
+from drove.cli.main import app
+
+_SHELLS = completions._SHELLS
+
+
+@pytest.fixture
+def runner() -> CliRunner:
+    return CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_home_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep tests from touching the real home directory."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+
+# --- shell detection -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("shell_bin", "expected"),
+    [
+        ("/usr/bin/zsh", "zsh"),
+        ("/usr/bin/bash", "bash"),
+        ("/usr/bin/fish", "fish"),
+        ("/usr/local/bin/MyZsh", "zsh"),  # case-insensitive name match
+        ("/usr/bin/my-bash-thing", "bash"),  # substring fallback
+        ("/usr/bin/tcsh", None),  # unsupported shell
+        ("", None),  # unset SHELL
+    ],
+)
+def test_detect_shell(
+    monkeypatch: pytest.MonkeyPatch, shell_bin: str, expected: str | None
+) -> None:
+    monkeypatch.setenv("SHELL", shell_bin)
+    assert completions._detect_shell() == expected
+
+
+# --- script generation -----------------------------------------------------
+
+
+def test_generate_script_returns_real_completion_source() -> None:
+    """The real generator must produce a Click completion script per shell."""
+    for shell in _SHELLS:
+        script = completions._generate_script(shell)
+        assert "drove" in script
+        assert completions._SHELLS and script
+
+
+def test_generate_script_rejects_unsupported_shell() -> None:
+    with pytest.raises(ValueError, match="Unsupported shell"):
+        completions._generate_script("tcsh")
+
+
+# --- generate command ------------------------------------------------------
+
+
+def test_generate_explicit_shell_prints_exact_script(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(completions, "_generate_script", lambda _: "# script\n")
+    result = runner.invoke(app, ["completions", "generate", "bash"])
+    assert result.exit_code == 0
+    assert result.stdout == "# script\n"
+
+
+def test_generate_defaults_to_zsh_when_shell_undetectable(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/tcsh")
+    generated: list[str] = []
+    monkeypatch.setattr(
+        completions, "_generate_script", lambda shell: generated.append(shell) or "# s\n"
+    )
+    result = runner.invoke(app, ["completions", "generate"])
+    assert result.exit_code == 0
+    assert generated == ["zsh"]
+    assert "Detected shell" not in result.stderr
+
+
+def test_generate_announces_detected_shell(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/fish")
+    monkeypatch.setattr(completions, "_generate_script", lambda _: "# s\n")
+    result = runner.invoke(app, ["completions", "generate"])
+    assert result.exit_code == 0
+    assert "# Detected shell: fish" in result.stderr
+
+
+def test_generate_failure_exits_with_error(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(_: str) -> str:
+        raise RuntimeError("nope")
+
+    monkeypatch.setattr(completions, "_generate_script", boom)
+    result = runner.invoke(app, ["completions", "generate", "bash"])
+    assert result.exit_code == 1
+    assert "Error:" in result.stderr and "nope" in result.stderr
+
+
+# --- install command -------------------------------------------------------
+
+
+def test_install_unknown_shell_lists_supported(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/zsh")
+    result = runner.invoke(app, ["completions", "install", "tcsh"])
+    assert result.exit_code == 1
+    assert "Error:" in result.stderr
+    for shell in _SHELLS:
+        assert shell in result.stderr
+
+
+def test_install_without_shell_and_undetectable_exits(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/tcsh")
+    result = runner.invoke(app, ["completions", "install"])
+    assert result.exit_code == 1
+    assert "Could not detect current shell." in result.stderr
+
+
+def test_install_dry_run_reports_detection(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/zsh")
+    monkeypatch.setattr(completions, "_generate_script", lambda _: "# s\n")
+    result = runner.invoke(app, ["completions", "install", "--dry-run"])
+    assert result.exit_code == 0
+    assert "Detected shell: zsh" in result.stdout
+    assert "Writing completion script" in result.stdout
+
+
+def test_install_generation_failure_exits(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/zsh")
+
+    def boom(_: str) -> str:
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(completions, "_generate_script", boom)
+    result = runner.invoke(app, ["completions", "install", "zsh"])
+    assert result.exit_code == 1
+    assert "Error:" in result.stderr and "kaboom" in result.stderr
+
+
+def test_install_oserror_exits_with_retry_hint(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/zsh")
+    monkeypatch.setattr(completions, "_generate_script", lambda _: "# s\n")
+    dest = tmp_path / "completion" / "_drove"
+    monkeypatch.setattr(completions, "_completion_path", lambda _: dest)
+    monkeypatch.setattr(completions, "_SHELL_RC", {})
+    real_write = Path.write_text
+
+    def fail_write(self: Path, *args: object, **kwargs: object) -> int:
+        if self == dest:
+            raise OSError("read-only file system")
+        return real_write(self, *args, **kwargs)  # type: ignore[arg-type,return-value]
+
+    monkeypatch.setattr(Path, "write_text", fail_write)
+    result = runner.invoke(app, ["completions", "install", "zsh"])
+    assert result.exit_code == 1
+    assert "Could not finish installing completions" in result.stderr
+    assert "read-only file system" in result.stderr
+
+
+# --- dry-run activation transcript -----------------------------------------
+
+
+def test_dry_run_shows_missing_activation_lines(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rc = tmp_path / ".zshrc"
+    monkeypatch.setattr(completions, "_generate_script", lambda _: "# s\n")
+    monkeypatch.setattr(completions, "_completion_path", lambda _: tmp_path / "_drove")
+    monkeypatch.setattr(completions, "_SHELL_RC", {"zsh": rc})
+    result = runner.invoke(app, ["completions", "install", "zsh", "--dry-run"])
+    assert result.exit_code == 0
+    for line in completions._ACTIVATION["zsh"]:
+        assert line in result.stdout
+    assert not rc.exists()  # dry run must not write
+
+
+def test_dry_run_reports_existing_activation(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rc = tmp_path / ".zshrc"
+    rc.write_text("\n".join(completions._ACTIVATION["zsh"]) + "\n")
+    monkeypatch.setattr(completions, "_generate_script", lambda _: "# s\n")
+    monkeypatch.setattr(completions, "_completion_path", lambda _: tmp_path / "_drove")
+    monkeypatch.setattr(completions, "_SHELL_RC", {"zsh": rc})
+    result = runner.invoke(app, ["completions", "install", "zsh", "--dry-run"])
+    assert result.exit_code == 0
+    assert "Activation lines already present" in result.stdout
+
+
+# --- install activation writing --------------------------------------------
+
+
+def test_install_appends_missing_activation_once(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rc = tmp_path / ".zshrc"
+    rc.write_text("# existing config\n")
+    dest = tmp_path / "completion" / "_drove"
+    monkeypatch.setattr(completions, "_generate_script", lambda _: "# s\n")
+    monkeypatch.setattr(completions, "_completion_path", lambda _: dest)
+    monkeypatch.setattr(completions, "_SHELL_RC", {"zsh": rc})
+    result = runner.invoke(app, ["completions", "install", "zsh"])
+    assert result.exit_code == 0
+    content = rc.read_text()
+    assert content.count("# drove shell completions") == 1
+    for line in completions._ACTIVATION["zsh"]:
+        assert content.count(line) == 1
+    assert "# existing config" in content
+
+
+# --- completion path mapping -----------------------------------------------
+
+
+def test_completion_path_per_shell(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    dirs = {"zsh": tmp_path / ".zfunc", "fish": tmp_path / "fish-completions"}
+    monkeypatch.setattr(completions, "_COMPLETION_DIRS", dirs)
+    expected = {
+        "bash": tmp_path / ".bash_completions" / "drove",
+        "zsh": tmp_path / ".zfunc" / "_drove",
+        "fish": tmp_path / "fish-completions" / "drove.fish",
+        "powershell": tmp_path / ".config" / "powershell" / "drove.ps1",
+    }
+    for shell, path in expected.items():
+        assert completions._completion_path(shell) == path
+
+
+# --- shells command ----------------------------------------------------------
+
+
+def test_shells_marks_detected(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SHELL", "/usr/bin/fish")
+    result = runner.invoke(app, ["completions", "shells"])
+    assert result.exit_code == 0
+    assert "fish (detected)" in result.stdout
+    for shell in _SHELLS:
+        if shell != "fish":
+            assert f"  {shell}\n" in result.stdout
+
+
+# --- helper contracts ---------------------------------------------------------
+
+
+def test_missing_activation_lines(tmp_path: Path) -> None:
+    rc = tmp_path / "rc"
+    lines = ["a", "b"]
+    assert completions._missing_activation_lines(rc, lines) == lines  # missing file
+    rc.write_text("a\n")
+    assert completions._missing_activation_lines(rc, lines) == ["b"]
+
+
+def test_append_activation_creates_parent(tmp_path: Path) -> None:
+    rc = tmp_path / "deep" / "rc"
+    completions._append_activation(rc, ["line1", "line2"])
+    assert rc.read_text() == "\n# drove shell completions\nline1\nline2\n"

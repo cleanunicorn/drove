@@ -12,6 +12,9 @@
 
 ### Fixed
 
+- Replaced four assertions in the shell-completion, launchd, and TTS engine
+  test suites that could never fail, so those tests now catch the regressions
+  they claim to guard.
 - Documented the chat approval editor module (`permissions.py`) in the agent guide's project map, which had omitted it.
 
 ## v0.19.0 (2026-12-06)

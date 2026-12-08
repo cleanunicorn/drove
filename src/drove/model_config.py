@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shlex
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal, get_args, get_origin
 
@@ -75,6 +76,42 @@ SpecType = Literal[
 _NGRAM_SPEC_TYPES = frozenset(t for t in get_args(SpecType) if t.startswith("ngram"))
 
 
+# Raw llama-server flags that affect the tuning plan or replace its settings.
+_TUNING_VALUE_FLAGS = {
+    "-fa": "flash_attn",
+    "--flash-attn": "flash_attn",
+    "-fit": "fit",
+    "--fit": "fit",
+    "-ngl": "n_gpu_layers",
+    "--gpu-layers": "n_gpu_layers",
+    "--n-gpu-layers": "n_gpu_layers",
+    "-ctk": "cache_type_k",
+    "--cache-type-k": "cache_type_k",
+    "-ctv": "cache_type_v",
+    "--cache-type-v": "cache_type_v",
+}
+
+
+def _normalize_on_off(value: str) -> str:
+    lowered = value.strip().lower()
+    if lowered in ("true", "1", "yes"):
+        return "on"
+    if lowered in ("false", "0", "no"):
+        return "off"
+    return lowered
+
+
+def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, str]:
+    """Read the last raw value of each flag used to choose tuning settings."""
+    overrides: dict[str, str] = {}
+    args = iter(extra_args)
+    for arg in args:
+        key = _TUNING_VALUE_FLAGS.get(arg)
+        if key is not None and (value := next(args, None)) is not None:
+            overrides[key] = _normalize_on_off(value) if key in ("fit", "flash_attn") else value
+    return overrides
+
+
 class ModelConfig(BaseModel):
     """Per-model parameters.
 
@@ -137,8 +174,45 @@ class ModelConfig(BaseModel):
 
     # Model loading (auto, none, mmap, mlock, mmap+mlock, dio)
     load_mode: str | None = None
+    lazy_mode: Literal["auto", "on", "off"] | None = None
     mlock: bool | None = None
     no_warmup: bool | None = None
+
+    @field_validator("lazy_mode", "fit", mode="before")
+    @classmethod
+    def _coerce_on_off(cls, v: Any) -> Any:
+        """Accept TOML booleans and truthy strings for llama-server on/off flags."""
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            return "on" if v else "off"
+        if isinstance(v, str):
+            return _normalize_on_off(v)
+        return v
+
+    # MoE offloading, GPU expert cache, and tensor placement
+    cpu_moe: bool | None = None
+    n_cpu_moe: int | None = Field(default=None, ge=0)
+    moe_cache_mib: int | None = Field(default=None, ge=0)
+    moe_cache_cpu_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    override_tensor: list[str] | None = None
+
+    # Automatic device-memory fitting
+    fit: Literal["on", "off"] | None = None
+    fit_target: str | None = None
+    fit_ctx: int | None = Field(default=None, ge=0)
+
+    # Extra GGUF shards (e.g. standalone PLE / Engram lookup tables)
+    ple: list[str] | None = None
+
+    @field_validator("override_tensor", "ple", mode="before")
+    @classmethod
+    def _coerce_str_list(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return [v]
+        return v
 
     # Speculative decoding (draft model or model-free n-gram / prompt lookup)
     model_draft: str | None = None
@@ -233,6 +307,9 @@ class ModelConfig(BaseModel):
                     args.append(flag if value else "--no-" + flag.removeprefix("--"))
                 elif value:
                     args.append(flag)
+            elif isinstance(value, list):
+                for item in value:
+                    args.extend([flag, str(item)])
             else:
                 args.extend([flag, str(value)])
         # Raw passthrough goes last: llama-server takes the last occurrence of a flag.
@@ -269,6 +346,10 @@ def _validate_drove_key(key: str, value: str) -> None:
         )
 
 
+# List-valued keys set from one CLI string; each entry becomes its own flag.
+_LIST_CONFIG_KEYS = frozenset({"override_tensor", "ple"})
+
+
 def _coerce_config_value(key: str, value: str) -> Any:
     """Coerce a CLI string into the type declared for *key* on ``ModelConfig``.
 
@@ -288,8 +369,23 @@ def _coerce_config_value(key: str, value: str) -> Any:
         "draft_max",
         "draft_min",
         "draft_p_min",
+        "lazy_mode",
+        "n_cpu_moe",
+        "moe_cache_mib",
+        "moe_cache_cpu_share",
+        "override_tensor",
+        "fit",
+        "fit_ctx",
+        "ple",
     }:
-        validated = ModelConfig.model_validate({key: value})
+        raw: Any = value
+        if key in _LIST_CONFIG_KEYS:
+            # Several entries in one value, comma-separated (llama-server's own
+            # --override-tensor list syntax): `a.gguf,b.gguf`. Not shlex: tensor
+            # patterns are regexes whose backslashes must survive, and paths may
+            # contain spaces.
+            raw = [item.strip() for item in value.split(",") if item.strip()]
+        validated = ModelConfig.model_validate({key: raw})
         return getattr(validated, key)
 
     annotation = fields[key].annotation
@@ -346,6 +442,15 @@ def set_global_model_config_key(models_dir: Path, key: str, value: str) -> Model
     updated = config.model_copy(update={key: coerced})
     save_global_model_config(models_dir, updated)
     return updated
+
+
+def resolve_model_relative_paths(model_path: Path, paths: Iterable[str]) -> list[Path]:
+    """Expand ``~`` and resolve relative sidecar paths (``mmproj``-style) against the model dir."""
+    resolved: list[Path] = []
+    for raw in paths:
+        expanded = Path(raw).expanduser()
+        resolved.append(expanded if expanded.is_absolute() else model_path.parent / expanded)
+    return resolved
 
 
 def config_path_for_model(model_path: Path) -> Path:

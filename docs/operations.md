@@ -67,6 +67,7 @@ drove tune                    # preview recommended config for this Mac or Linux
 drove tune --vram 24GiB       # plan for a Linux GPU workstation
 drove tune --platform macos --memory 128GiB  # plan for a 128 GB Mac Studio
 drove tune --keep-loaded --kv-quant --apply
+drove tune <model> --apply    # tune a specific GGUF model's sidecar (MoE cache, lazy PLE/Engram, fit)
 ```
 
 On a 128 GB Mac Studio, macOS caps Metal wired memory at ~75% (96 GiB) by

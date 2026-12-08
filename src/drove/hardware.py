@@ -15,6 +15,7 @@ import psutil
 
 if TYPE_CHECKING:
     from drove.config import Config
+    from drove.gguf import GGUFModelProfile
 
 _GIB = 1024**3
 _MIB = 1024**2
@@ -565,3 +566,232 @@ def detect_hardware(llama_server_bin: str = "llama-server") -> HardwareProfile:
         )
 
     return HardwareProfile(os_name=os_name, arch=arch, total_memory_bytes=total_mem)
+
+
+@dataclass(frozen=True)
+class LlamaServerCapabilities:
+    """Optional llama-server CLI flags detected from ``llama-server --help``."""
+
+    cpu_moe: bool = False
+    n_cpu_moe: bool = False
+    moe_cache_mib: bool = False
+    moe_cache_cpu_share: bool = False
+    lazy_mode: bool = False
+    override_tensor: bool = False
+    fit: bool = False
+    # False when ``--help`` could not be run or printed no flags: the result says
+    # nothing about the binary and must not be cached as if it did.
+    probed: bool = False
+
+
+_CAPABILITIES_CACHE: dict[tuple[str, int], LlamaServerCapabilities] = {}
+
+
+def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
+    # Whole-flag matches only: "--cpu-moe" must not match "--n-cpu-moe", nor
+    # "--fit" match "--fit-target".
+    present = set(re.findall(r"(?<![\w-])--[a-z0-9][\w-]*", help_text))
+    return LlamaServerCapabilities(
+        cpu_moe="--cpu-moe" in present,
+        n_cpu_moe="--n-cpu-moe" in present,
+        moe_cache_mib="--moe-cache-mib" in present,
+        moe_cache_cpu_share="--moe-cache-cpu-share" in present,
+        lazy_mode="--lazy-mode" in present,
+        override_tensor="--override-tensor" in present,
+        fit="--fit" in present,
+        probed=bool(present),
+    )
+
+
+def detect_llama_capabilities(llama_server_bin: str = "llama-server") -> LlamaServerCapabilities:
+    """Probe ``llama-server --help`` once per binary version for optional flags."""
+    exe = shutil.which(llama_server_bin)
+    if exe is None:
+        return LlamaServerCapabilities()
+    try:
+        mtime_ns = os.stat(exe).st_mtime_ns
+    except OSError:
+        return LlamaServerCapabilities()
+    cache_key = (exe, mtime_ns)
+    cached = _CAPABILITIES_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [exe, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return LlamaServerCapabilities()
+    caps = _parse_llama_capabilities(f"{proc.stdout}\n{proc.stderr}")
+    if caps.probed:
+        _CAPABILITIES_CACHE[cache_key] = caps
+    return caps
+
+
+@dataclass(frozen=True)
+class ModelTuningRecommendation:
+    """Per-model llama-server settings derived from hardware and GGUF structure."""
+
+    settings: dict[str, Any]
+    reasons: dict[str, str]
+    clear_keys: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+def recommend_model_settings(
+    hw: HardwareProfile,
+    profile: GGUFModelProfile,
+    capabilities: LlamaServerCapabilities,
+    *,
+    kv_quant: bool = False,
+) -> ModelTuningRecommendation:
+    """Compute per-model tuning settings for a GGUF model on *hw*.
+
+    Handles MoE expert CPU offloading + GPU LRU expert caching on discrete GPUs
+    when weights exceed VRAM, lazy SSD streaming for large PLE/Engram tables,
+    and automatic layer fitting for oversized dense models.
+    """
+    settings: dict[str, Any] = {}
+    reasons: dict[str, str] = {}
+    clear_keys: list[str] = []
+    notes: list[str] = []
+
+    is_discrete_gpu = not hw.is_apple_silicon and hw.gpu_vram_bytes > 0
+    # Weights can be split across GPUs, so fit checks use the total; per-device
+    # buffers (the MoE expert cache, KV pressure on small cards) use one card.
+    vram = hw.gpu_vram_bytes if is_discrete_gpu else 0
+    gpu_count = max(1, hw.gpu_count)
+    device_vram = vram // gpu_count
+    ram = hw.total_memory_bytes
+    active_bytes = profile.active_weight_bytes
+    total_bytes = profile.total_bytes
+
+    # 1. Large PLE / Engram lookup tables (e.g. Qwen4's per_layer_token_embd).
+    if profile.has_ple:
+        if ram > 0 and total_bytes > int(ram * 0.70):
+            if capabilities.lazy_mode:
+                settings["load_mode"] = "mmap"
+                reasons["load_mode"] = (
+                    "Memory-map weights so lazy PLE/Engram reads stream from disk"
+                )
+                settings["lazy_mode"] = "on"
+                reasons["lazy_mode"] = (
+                    "Stream large PLE/Engram rows on demand from SSD instead of filling RAM"
+                )
+            else:
+                notes.append(
+                    "Upgrade llama-server for --lazy-mode so the PLE/Engram table can "
+                    "stream from SSD instead of filling host RAM."
+                )
+
+    # 2. Weights exceeding discrete GPU VRAM.
+    exceeds_vram = is_discrete_gpu and active_bytes > int(vram * 0.85)
+    if exceeds_vram and profile.is_moe:
+        if capabilities.cpu_moe:
+            settings["n_gpu_layers"] = -1
+            reasons["n_gpu_layers"] = "Keep attention, shared layers, and KV cache on the GPU"
+            settings["cpu_moe"] = True
+            reasons["cpu_moe"] = (
+                "Offload routed MoE experts to host RAM so active layers fit in VRAM"
+            )
+            if capabilities.moe_cache_mib:
+                est_non_expert = int(active_bytes * 0.20) // gpu_count
+                vram_reserve = max(1536 * _MIB, int(device_vram * 0.25))
+                free_for_cache = device_vram - est_non_expert - vram_reserve
+                cache_mib = (free_for_cache // (256 * _MIB)) * 256
+                if cache_mib >= 512:
+                    settings["moe_cache_mib"] = cache_mib
+                    reasons["moe_cache_mib"] = (
+                        f"Pin hot MoE experts in a {cache_mib} MiB GPU LRU cache"
+                    )
+                    if (
+                        capabilities.moe_cache_cpu_share
+                        and device_vram <= 12 * _GIB
+                        and (hw.perf_cores or 0) >= 4
+                    ):
+                        settings["moe_cache_cpu_share"] = 0.5
+                        reasons["moe_cache_cpu_share"] = (
+                            "Compute half of MoE cache misses on CPU to reduce PCIe stalls"
+                        )
+            else:
+                notes.append(
+                    "Upgrade llama-server for --moe-cache-mib to cache hot MoE experts in VRAM."
+                )
+            if device_vram <= 12 * _GIB:
+                settings["cache_type_k"] = "q8_0"
+                reasons["cache_type_k"] = (
+                    "Halve K-cache VRAM so more memory stays free for MoE experts and context"
+                )
+                settings["cache_type_v"] = "q8_0"
+                reasons["cache_type_v"] = (
+                    "Halve V-cache VRAM so more memory stays free for MoE experts and context"
+                )
+        elif capabilities.fit:
+            clear_keys.append("n_gpu_layers")
+            settings["fit"] = "on"
+            reasons["fit"] = "Auto-fit layers and context into available GPU VRAM"
+    elif exceeds_vram:
+        if capabilities.fit:
+            clear_keys.append("n_gpu_layers")
+            settings["fit"] = "on"
+            reasons["fit"] = (
+                "Model exceeds VRAM; let llama-server fit layers and context automatically"
+            )
+        if device_vram <= 12 * _GIB:
+            settings["cache_type_k"] = "q8_0"
+            reasons["cache_type_k"] = "Halve K-cache VRAM on a <=12 GiB GPU"
+            settings["cache_type_v"] = "q8_0"
+            reasons["cache_type_v"] = "Halve V-cache VRAM on a <=12 GiB GPU"
+
+    # Fitting GPU layers bails out if tensor placement is already overridden.
+    if (
+        profile.has_ple
+        and is_discrete_gpu
+        and total_bytes > int(vram * 0.85)
+        and capabilities.override_tensor
+        and settings.get("fit") != "on"
+    ):
+        settings["override_tensor"] = ["per_layer_token_embd=CPU"]
+        reasons["override_tensor"] = "Keep the PLE/Engram lookup table out of scarce GPU VRAM"
+
+    # 3. Explicit KV quantization request (e.g. `drove tune <model> --kv-quant`).
+    if kv_quant:
+        settings.setdefault("cache_type_k", "q8_0")
+        reasons.setdefault(
+            "cache_type_k", "Halve K-cache memory bandwidth with near-lossless 8-bit KV"
+        )
+        settings.setdefault("cache_type_v", "q8_0")
+        reasons.setdefault(
+            "cache_type_v", "Halve V-cache memory bandwidth with near-lossless 8-bit KV"
+        )
+
+    return ModelTuningRecommendation(
+        settings=settings,
+        reasons=reasons,
+        clear_keys=tuple(clear_keys),
+        notes=tuple(notes),
+    )
+
+
+# KV cache types llama-server accepts for V without Flash Attention.
+_UNQUANTIZED_KV_TYPES = frozenset({"f32", "f16", "bf16"})
+
+
+def drop_flash_attn_dependent(settings: dict[str, Any], flash_attn: object) -> list[str]:
+    """Remove recommended settings llama-server rejects when Flash Attention is off.
+
+    A quantized V cache requires Flash Attention; with ``flash_attn = "off"``
+    llama-server refuses to create the context, so the model never starts.
+    Mutates *settings* and returns the keys it removed.
+    """
+    if str(flash_attn).strip().lower() not in ("off", "false", "0", "no"):
+        return []
+    value = settings.get("cache_type_v")
+    if value is None or str(value).lower() in _UNQUANTIZED_KV_TYPES:
+        return []
+    del settings["cache_type_v"]
+    return ["cache_type_v"]

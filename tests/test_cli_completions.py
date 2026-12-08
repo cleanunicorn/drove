@@ -18,8 +18,38 @@ def runner() -> CliRunner:
 
 @pytest.fixture(autouse=True)
 def _no_real_home_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Keep tests from touching the real home directory."""
+    """Keep tests from touching the real home directory.
+
+    `_COMPLETION_DIRS` and `_SHELL_RC` bind `Path.home()` at import time, so
+    patching `Path.home` alone would leave them pointing at the real home.
+    """
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(
+        completions,
+        "_COMPLETION_DIRS",
+        {
+            "zsh": tmp_path / ".zfunc",
+            "fish": tmp_path / ".config" / "fish" / "completions",
+        },
+    )
+    monkeypatch.setattr(
+        completions,
+        "_SHELL_RC",
+        {
+            "zsh": tmp_path / ".zshrc",
+            "bash": tmp_path / ".bashrc",
+            "powershell": tmp_path / ".config" / "powershell" / "Microsoft.PowerShell_profile.ps1",
+        },
+    )
+
+
+def test_guard_redirects_every_install_target(tmp_path: Path) -> None:
+    """No completion script or shell rc path may resolve outside tmp_path."""
+    targets = [completions._completion_path(shell) for shell in _SHELLS]
+    targets += list(completions._SHELL_RC.values())
+    assert set(completions._SHELL_RC) == {"zsh", "bash", "powershell"}
+    for target in targets:
+        assert target.is_relative_to(tmp_path), target
 
 
 # --- shell detection -------------------------------------------------------

@@ -13,7 +13,7 @@ import typer
 from drove.cli.completions import completions_app
 from drove.cli.doctor import doctor, tune
 from drove.cli.integrate import integrate
-from drove.cli.models import _complete_model_name, models_app
+from drove.cli.models import complete_model_name, models_app
 from drove.cli.output import console, error, fields, heading, info, success, unknown, warning
 from drove.cli.server import server_app
 from drove.config import (
@@ -243,7 +243,7 @@ def chat(
     ctx: typer.Context,
     model: Annotated[
         str | None,
-        typer.Argument(help="Model name to chat with.", autocompletion=_complete_model_name),
+        typer.Argument(help="Model name to chat with.", autocompletion=complete_model_name),
     ] = None,
     host: Annotated[str | None, typer.Option(help="drove host (overrides config).")] = None,
     port: Annotated[int | None, typer.Option(help="drove port (overrides config).")] = None,

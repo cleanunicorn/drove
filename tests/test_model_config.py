@@ -207,3 +207,66 @@ def test_mlx_ignores_ngram_settings_only() -> None:
     ]
     assert ModelConfig(spec_type="none").validate_speculative("mlx") == []
     assert ModelConfig(model_draft="small", draft_max=6).validate_speculative("mlx") == []
+    assert ModelConfig(spec_type="draft-mtp").validate_speculative("mlx") == ["spec_type"]
+    assert ModelConfig(spec_type="draft-mtp,ngram-mod").validate_speculative("mlx") == ["spec_type"]
+
+
+def test_draft_mtp_and_chained_spec_type(tmp_path: Path) -> None:
+    mtp = ModelConfig(spec_type="draft-mtp", draft_max=2)
+    assert mtp.validate_speculative("llama") == []
+    assert mtp.to_llama_args() == ["--spec-draft-n-max", "2", "--spec-type", "draft-mtp"]
+
+    chained = ModelConfig(
+        spec_type="draft-mtp, ngram-mod",
+        draft_max=2,
+        draft_min=1,
+        spec_ngram_size_n=12,
+    )
+    assert chained.spec_type == "draft-mtp,ngram-mod"
+    assert chained.validate_speculative("llama") == []
+    args = chained.to_llama_args()
+    assert args[args.index("--spec-type") + 1] == "draft-mtp,ngram-mod"
+    assert args[args.index("--spec-draft-n-max") + 1] == "2"
+    assert args[args.index("--spec-draft-n-min") + 1] == "1"
+    assert args[args.index("--spec-ngram-mod-n-match") + 1] == "12"
+
+    chained_simple = ModelConfig(
+        spec_type="draft-mtp,ngram-simple",
+        spec_ngram_size_n=8,
+        spec_ngram_size_m=32,
+    )
+    args = chained_simple.to_llama_args()
+    assert args[args.index("--spec-type") + 1] == "draft-mtp,ngram-simple"
+    assert args[args.index("--spec-ngram-simple-size-n") + 1] == "8"
+    assert args[args.index("--spec-ngram-simple-size-m") + 1] == "32"
+
+    # Chaining multiple n-gram types is valid without ambiguous size overrides
+    multi_ngram = ModelConfig(spec_type="ngram-simple,ngram-mod")
+    assert multi_ngram.to_llama_args() == ["--spec-type", "ngram-simple,ngram-mod"]
+
+    # CLI setter normalizes and persists chained spec_type
+    model = fake_model(tmp_path)
+    saved = set_model_config_key(model, "spec_type", "draft-mtp, ngram-mod")
+    assert saved.spec_type == "draft-mtp,ngram-mod"
+    assert load_model_config(model).spec_type == "draft-mtp,ngram-mod"
+
+
+def test_chained_spec_type_validation_errors() -> None:
+    for bad in ("", "draft-mtp,", ",ngram-mod", "draft-mtp,,ngram-mod"):
+        with pytest.raises(ValueError, match="empty"):
+            ModelConfig(spec_type=bad)
+
+    with pytest.raises(ValueError, match="Unknown spec_type"):
+        ModelConfig(spec_type="draft-mtp,bogus")
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        ModelConfig(spec_type="draft-mtp,draft-mtp")
+
+    with pytest.raises(ValueError, match="none"):
+        ModelConfig(spec_type="none,draft-mtp")
+
+    with pytest.raises(ValueError, match="draft-simple needs a draft model"):
+        ModelConfig(spec_type="draft-simple,ngram-mod").validate_speculative("llama")
+
+    with pytest.raises(ValueError, match="multiple n-gram spec_types"):
+        ModelConfig(spec_type="ngram-simple,ngram-mod", spec_ngram_size_n=8).to_llama_args()

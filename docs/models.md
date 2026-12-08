@@ -143,6 +143,10 @@ drove models config qwen draft_max 16
 
 # Model-free n-gram lookup (ideal for code edits and agent loops)
 drove models config qwen spec_type ngram-simple
+
+# Embedded Multi-Token Prediction (e.g. Qwen4), optionally chained with n-gram
+drove models config qwen4 spec_type draft-mtp,ngram-mod
+drove models config qwen4 draft_max 2
 ```
 
 The draft must use the same format as its model: a GGUF draft for a
@@ -150,10 +154,11 @@ llama-server model, an MLX draft for an MLX model. A mismatched draft fails the
 request before any loaded model is evicted, and so does `spec_type draft-simple`
 without a `model_draft`.
 
-N-gram lookup (`spec_type ngram-*`, `spec_ngram_size_n`, `spec_ngram_size_m`)
-is llama-server only: MLX models support draft-model decoding alone. drove
-refuses to set those keys on an MLX model, and an MLX model that inherits them
-from `_global.toml` ignores them with a warning in the server log.
+Embedded and n-gram speculative modes (`draft-mtp`, `ngram-*`, chained
+`spec_type` values, `spec_ngram_size_n`, `spec_ngram_size_m`) are llama-server
+only: MLX models support draft-model decoding alone. drove refuses to set those
+keys on an MLX model, and an MLX model that inherits them from `_global.toml`
+ignores them with a warning in the server log.
 
 Effective values are resolved in this order, highest priority first:
 

@@ -66,13 +66,20 @@ _NGRAM_KEYS = ("spec_ngram_size_n", "spec_ngram_size_m")
 SpecType = Literal[
     "none",
     "draft-simple",
+    "draft-eagle3",
+    "draft-mtp",
+    "draft-dflash",
+    "draft-dspark",
+    "draft-dflash2",
+    "draft-lilicorr",
     "ngram-simple",
     "ngram-map-k",
     "ngram-map-k4v",
     "ngram-mod",
     "ngram-cache",
 ]
-_NGRAM_SPEC_TYPES = frozenset(t for t in get_args(SpecType) if t.startswith("ngram"))
+_VALID_SPEC_TYPES = frozenset(get_args(SpecType))
+_MLX_ALLOWED_SPEC_TYPES = frozenset({"none", "draft-simple"})
 
 
 class ModelConfig(BaseModel):
@@ -147,9 +154,31 @@ class ModelConfig(BaseModel):
     draft_max: int | None = Field(default=None, ge=1)
     draft_min: int | None = Field(default=None, ge=0)
     draft_p_min: float | None = Field(default=None, ge=0.0, le=1.0)
-    spec_type: SpecType | None = None
+    spec_type: str | None = None
     spec_ngram_size_n: int | None = Field(default=None, ge=1)
     spec_ngram_size_m: int | None = Field(default=None, ge=1)
+
+    @field_validator("spec_type", mode="before")
+    @classmethod
+    def _validate_spec_type(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("spec_type must be a string.")
+        parts = [part.strip() for part in v.split(",")]
+        if not parts or any(not part for part in parts):
+            raise ValueError("spec_type cannot be empty or contain empty entries.")
+        invalid = [part for part in parts if part not in _VALID_SPEC_TYPES]
+        if invalid:
+            valid = ", ".join(sorted(_VALID_SPEC_TYPES))
+            raise ValueError(
+                f"Unknown spec_type {', '.join(repr(p) for p in invalid)}. Valid types: {valid}"
+            )
+        if len(set(parts)) != len(parts):
+            raise ValueError(f"Duplicate entries in spec_type: '{v}'.")
+        if "none" in parts and len(parts) > 1:
+            raise ValueError("spec_type 'none' cannot be combined with other types.")
+        return ",".join(parts)
 
     # Multimodal
     mmproj: str | None = None
@@ -175,24 +204,29 @@ class ModelConfig(BaseModel):
     tts_preset: Literal["stable", "expressive"] | None = None
     tts_memory_mb: int | None = Field(default=None, gt=0)
 
+    def _spec_types(self) -> tuple[str, ...]:
+        """Return the configured speculative decoding types in order."""
+        return tuple(self.spec_type.split(",")) if self.spec_type else ()
+
     def validate_speculative(self, backend: str) -> list[str]:
         """Raise for speculative settings no backend can use; return keys *backend* ignores.
 
         ``draft-simple`` drafts with ``model_draft``, so without one llama-server
         would start with no speculative decoding at all. The MLX worker supports
-        draft-model decoding only, so it ignores ``spec_type`` and the n-gram sizes.
+        draft-model decoding only, so it ignores non-draft-model ``spec_type``
+        values and the n-gram sizes.
         """
-        if self.spec_type == "draft-simple" and not self.model_draft:
+        if "draft-simple" in self._spec_types() and not self.model_draft:
             raise ValueError(
                 "spec_type draft-simple needs a draft model: set model_draft, "
-                "or choose an n-gram spec_type."
+                "or choose an n-gram or embedded spec_type."
             )
         return self.mlx_ignored_keys() if backend == BACKEND_MLX else []
 
     def mlx_ignored_keys(self) -> list[str]:
         """Speculative keys the MLX worker ignores (it drafts with model_draft only)."""
         ignored = [key for key in _NGRAM_KEYS if getattr(self, key) is not None]
-        if self.spec_type in _NGRAM_SPEC_TYPES:
+        if any(t not in _MLX_ALLOWED_SPEC_TYPES for t in self._spec_types()):
             ignored.insert(0, "spec_type")
         return ignored
 
@@ -200,7 +234,15 @@ class ModelConfig(BaseModel):
         """Convert config to llama-server CLI arguments."""
         if self.ctx_size_draft:
             raise ValueError("llama-server no longer supports ctx_size_draft; use ctx_size.")
-        spec_flags = _NGRAM_FLAGS.get(self.spec_type or "", {})
+        types = self._spec_types()
+        ngram_types = [t for t in types if t in _NGRAM_FLAGS]
+        has_ngram_sizes = self.spec_ngram_size_n is not None or self.spec_ngram_size_m is not None
+        if has_ngram_sizes and len(ngram_types) > 1:
+            raise ValueError(
+                "spec_ngram_size_n and spec_ngram_size_m cannot be used when chaining "
+                "multiple n-gram spec_types; use extra_args for per-algorithm flags."
+            )
+        spec_flags = _NGRAM_FLAGS[ngram_types[0]] if len(ngram_types) == 1 else {}
         if self.spec_ngram_size_n is not None and "spec_ngram_size_n" not in spec_flags:
             raise ValueError("spec_ngram_size_n requires a supported n-gram spec_type.")
         if self.spec_ngram_size_m is not None and "spec_ngram_size_m" not in spec_flags:
@@ -210,7 +252,7 @@ class ModelConfig(BaseModel):
 
         draft_limit_prefix = (
             "--spec-ngram-mod-n"
-            if self.spec_type == "ngram-mod" and not self.model_draft
+            if types == ("ngram-mod",) and not self.model_draft
             else "--spec-draft-n"
         )
         flags = {

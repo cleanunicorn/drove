@@ -4,6 +4,10 @@
 
 ### Added
 
+- Added support for llama-server's newer speculative decoding types (`draft-mtp`,
+  `draft-eagle3`, `draft-dflash`, `draft-dspark`, `draft-dflash2`,
+  `draft-lilicorr`) and comma-separated `spec_type` chains (such as
+  `draft-mtp,ngram-mod`) in per-model and global configuration.
 - Expanded the test suite with contracts for shell-completion generation and
   installation, the macOS launchd user-agent builder, and the TTS engine
   backends (chunk splitting, GPU out-of-memory recovery, voice resolution,

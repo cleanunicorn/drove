@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.20.0 (2026-12-08)
+
 ### Added
 
 - Expanded the test suite with contracts for shell-completion generation and

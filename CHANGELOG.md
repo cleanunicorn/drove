@@ -35,6 +35,11 @@
 
 ### Fixed
 
+- Honored raw llama-server fit and Flash Attention flags when tuning models, so
+  disabled fitting kept manual GPU-layer settings and disabled Flash Attention
+  kept the V cache unquantized.
+- Kept generated Engram tensor placement overrides out of GPU-layer fitting plans.
+- Refreshed automatic tuning when any shard of a split GGUF model changed.
 - Documented the chat approval editor module (`permissions.py`) in the agent guide's project map, which had omitted it.
 
 ## v0.19.0 (2026-12-06)

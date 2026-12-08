@@ -76,6 +76,42 @@ SpecType = Literal[
 _NGRAM_SPEC_TYPES = frozenset(t for t in get_args(SpecType) if t.startswith("ngram"))
 
 
+# Raw llama-server flags that affect the tuning plan or replace its settings.
+_TUNING_VALUE_FLAGS = {
+    "-fa": "flash_attn",
+    "--flash-attn": "flash_attn",
+    "-fit": "fit",
+    "--fit": "fit",
+    "-ngl": "n_gpu_layers",
+    "--gpu-layers": "n_gpu_layers",
+    "--n-gpu-layers": "n_gpu_layers",
+    "-ctk": "cache_type_k",
+    "--cache-type-k": "cache_type_k",
+    "-ctv": "cache_type_v",
+    "--cache-type-v": "cache_type_v",
+}
+
+
+def _normalize_on_off(value: str) -> str:
+    lowered = value.strip().lower()
+    if lowered in ("true", "1", "yes"):
+        return "on"
+    if lowered in ("false", "0", "no"):
+        return "off"
+    return lowered
+
+
+def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, str]:
+    """Read the last raw value of each flag used to choose tuning settings."""
+    overrides: dict[str, str] = {}
+    args = iter(extra_args)
+    for arg in args:
+        key = _TUNING_VALUE_FLAGS.get(arg)
+        if key is not None and (value := next(args, None)) is not None:
+            overrides[key] = _normalize_on_off(value) if key in ("fit", "flash_attn") else value
+    return overrides
+
+
 class ModelConfig(BaseModel):
     """Per-model parameters.
 
@@ -151,12 +187,7 @@ class ModelConfig(BaseModel):
         if isinstance(v, bool):
             return "on" if v else "off"
         if isinstance(v, str):
-            lowered = v.strip().lower()
-            if lowered in ("true", "1", "yes"):
-                return "on"
-            if lowered in ("false", "0", "no"):
-                return "off"
-            return lowered
+            return _normalize_on_off(v)
         return v
 
     # MoE offloading, GPU expert cache, and tensor placement

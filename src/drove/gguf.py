@@ -336,14 +336,8 @@ class GGUFModelProfile:
         return max(0, self.total_bytes - self.ple_bytes)
 
 
-def inspect_gguf_model(
-    model_path: Path, *, ple_paths: Iterable[Path] = ()
-) -> GGUFModelProfile | None:
-    """Inspect a GGUF model, its split shards, and any configured ``--ple`` files."""
-    meta = read_model_metadata(model_path)
-    if meta is None:
-        return None
-
+def gguf_shard_paths(model_path: Path) -> list[Path]:
+    """Return the model file followed by any sibling split GGUF shards."""
     shards: list[Path] = [model_path]
     match = _GGUF_SHARD_RE.match(model_path.name)
     if match:
@@ -360,7 +354,18 @@ def inspect_gguf_model(
             shards.extend(siblings)
         except OSError:
             pass
+    return shards
 
+
+def inspect_gguf_model(
+    model_path: Path, *, ple_paths: Iterable[Path] = ()
+) -> GGUFModelProfile | None:
+    """Inspect a GGUF model, its split shards, and any configured ``--ple`` files."""
+    meta = read_model_metadata(model_path)
+    if meta is None:
+        return None
+
+    shards = gguf_shard_paths(model_path)
     total_bytes = 0
     ple_bytes = 0
     has_ple = False

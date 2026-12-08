@@ -450,8 +450,9 @@ def test_tune_model_never_writes_a_quantized_v_cache_over_the_sidecar_when_fa_is
     assert load_model_config(primary).cache_type_v == "f16"
 
 
+@pytest.mark.parametrize("raw_flags", [False, True])
 def test_tune_model_keeps_hand_set_n_gpu_layers_when_fit_stays_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_flags: bool
 ) -> None:
     from drove.config import set_config_value
     from drove.gguf import GGUFModelProfile, ModelMetadata
@@ -463,11 +464,19 @@ def test_tune_model_keeps_hand_set_n_gpu_layers_when_fit_stays_off(
     model_dir.mkdir(parents=True)
     primary = model_dir / "dense-14b.gguf"
     primary.write_bytes(b"GGUF")
-    save_model_config(primary, ModelConfig(n_gpu_layers=20))
+    extra_args = ["-fit", "on", "--fit", "off", "--flash-attn", "on", "-fa", "off"]
+    save_model_config(
+        primary,
+        ModelConfig(
+            n_gpu_layers=20,
+            cache_type_v="f16" if raw_flags else None,
+            extra_args=extra_args if raw_flags else None,
+        ),
+    )
     cfg_path = tmp_path / "config.toml"
     write_default_config(cfg_path)
     set_config_value("models_dir", str(models_dir), cfg_path)
-    (models_dir / "_global.toml").write_text('fit = "off"\n')  # host-wide: --fit stays off
+    (models_dir / "_global.toml").write_text('fit = "on"\n' if raw_flags else 'fit = "off"\n')
 
     hw = HardwareProfile(
         os_name="Linux",
@@ -494,6 +503,9 @@ def test_tune_model_keeps_hand_set_n_gpu_layers_when_fit_stays_off(
     sidecar = load_model_config(primary)
     assert sidecar.n_gpu_layers == 20  # the user's VRAM-fitting choice survives
     assert sidecar.fit is None
+    if raw_flags:
+        assert sidecar.cache_type_v == "f16"
+        assert sidecar.extra_args == extra_args
 
 
 def test_tune_model_reports_a_broken_sidecar_without_a_traceback(

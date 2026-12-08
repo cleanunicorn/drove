@@ -527,6 +527,33 @@ def test_recommend_model_settings_dense_overflow_uses_fit_and_clears_ngl() -> No
     assert rec.settings["cache_type_k"] == "q8_0"
 
 
+def test_fit_recommendation_omits_engram_tensor_override() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=16 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    caps = LlamaServerCapabilities(fit=True, lazy_mode=True, override_tensor=True)
+    for expert_count in (None, 128):  # dense and MoE on a backend without --cpu-moe
+        model = GGUFModelProfile(
+            metadata=ModelMetadata(expert_count=expert_count),
+            total_bytes=16 * GIB,
+            ple_bytes=6 * GIB,
+            has_ple=True,
+        )
+        rec = recommend_model_settings(hw, model, caps)
+        assert rec.settings["fit"] == "on"
+        assert rec.settings["lazy_mode"] == "on"
+        assert rec.settings["load_mode"] == "mmap"
+        assert "override_tensor" not in rec.settings
+
+
 def test_recommend_model_settings_apple_silicon_uses_lazy_mode_without_cpu_moe() -> None:
     from drove.gguf import GGUFModelProfile, ModelMetadata
     from drove.hardware import LlamaServerCapabilities, recommend_model_settings

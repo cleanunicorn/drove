@@ -687,9 +687,6 @@ def recommend_model_settings(
                     "Upgrade llama-server for --lazy-mode so the PLE/Engram table can "
                     "stream from SSD instead of filling host RAM."
                 )
-        if is_discrete_gpu and total_bytes > int(vram * 0.85) and capabilities.override_tensor:
-            settings["override_tensor"] = ["per_layer_token_embd=CPU"]
-            reasons["override_tensor"] = "Keep the PLE/Engram lookup table out of scarce GPU VRAM"
 
     # 2. Weights exceeding discrete GPU VRAM.
     exceeds_vram = is_discrete_gpu and active_bytes > int(vram * 0.85)
@@ -749,6 +746,17 @@ def recommend_model_settings(
             reasons["cache_type_k"] = "Halve K-cache VRAM on a <=12 GiB GPU"
             settings["cache_type_v"] = "q8_0"
             reasons["cache_type_v"] = "Halve V-cache VRAM on a <=12 GiB GPU"
+
+    # Fitting GPU layers bails out if tensor placement is already overridden.
+    if (
+        profile.has_ple
+        and is_discrete_gpu
+        and total_bytes > int(vram * 0.85)
+        and capabilities.override_tensor
+        and settings.get("fit") != "on"
+    ):
+        settings["override_tensor"] = ["per_layer_token_embd=CPU"]
+        reasons["override_tensor"] = "Keep the PLE/Engram lookup table out of scarce GPU VRAM"
 
     # 3. Explicit KV quantization request (e.g. `drove tune <model> --kv-quant`).
     if kv_quant:

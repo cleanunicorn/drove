@@ -2312,6 +2312,35 @@ def test_flash_attn_off_drops_recommended_quantized_v_cache(tmp_path: Path) -> N
     assert on_args[on_args.index("--cache-type-v") + 1] == "q8_0"
 
 
+def test_tuning_honors_raw_flags_from_effective_config(tmp_path: Path) -> None:
+    from drove.hardware import ModelTuningRecommendation
+
+    cfg = isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True)
+    cfg.models_dir.mkdir()
+    original_args = ["-fit", "off", "--flash-attn", "on", "-fa", "off"]
+    (cfg.models_dir / "_global.toml").write_text(
+        'fit = "on"\nextra_args = ["-fit", "off", "--flash-attn", "on", "-fa", "off"]\n'
+    )
+    primary = cfg.models_dir / "dense.gguf"
+    primary.touch()
+    manager = ServerManager(
+        cfg, hardware=HardwareProfile(os_name="Linux", arch="x86_64", total_memory_bytes=16 * GIB)
+    )
+    rec = ModelTuningRecommendation(
+        settings={"fit": "on", "cache_type_v": "q8_0"}, reasons={}, clear_keys=("n_gpu_layers",)
+    )
+
+    args = manager._build_args(primary, ModelConfig(), 8081, tuning=rec)
+    assert "--cache-type-v" not in args
+    assert args[args.index("--n-gpu-layers") + 1] == "-1"
+    assert args[-len(original_args) :] == original_args
+
+    # A sidecar's extra_args replaces the global list in the actual command.
+    replaced = manager._build_args(primary, ModelConfig(extra_args=[]), 8081, tuning=rec)
+    assert replaced[replaced.index("--cache-type-v") + 1] == "q8_0"
+    assert "--n-gpu-layers" not in replaced
+
+
 def test_sidecar_fit_on_drops_default_n_gpu_layers_without_auto_tune(tmp_path: Path) -> None:
     primary = tmp_path / "models" / "dense.gguf"
     primary.parent.mkdir(parents=True)
@@ -2390,6 +2419,48 @@ async def test_model_tuning_retries_after_failed_probe_and_tracks_ple_files(
     engram.write_bytes(b"")
     await manager._model_tuning(primary, cfg)
     assert len(inspect_calls) == 3
+
+
+async def test_model_tuning_updates_when_secondary_gguf_shard_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.hardware import LlamaServerCapabilities
+    from tests.test_gguf import write_gguf
+
+    primary = write_gguf(tmp_path / "dense-00001-of-00002.gguf", [])
+    secondary = write_gguf(tmp_path / "dense-00002-of-00002.gguf", [])
+    monkeypatch.setattr(
+        "drove.server_manager.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(fit=True, probed=True),
+    )
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=tmp_path, auto_tune=True),
+        hardware=HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            total_memory_bytes=16 * GIB,
+            gpu_backend="cuda",
+            gpu_vram_bytes=8 * GIB,
+            gpu_count=1,
+        ),
+    )
+
+    before = await manager._model_tuning(primary, ModelConfig())
+    assert before is not None
+    assert "fit" not in before.settings
+    assert await manager._model_tuning(primary, ModelConfig()) is before
+
+    # Replace shard 2 while preserving its timestamp. The sparse file uses no extra disk space.
+    replacement = write_gguf(tmp_path / "replacement.gguf", [])
+    with replacement.open("r+b") as f:
+        f.truncate(10 * GIB)
+    old_stat = secondary.stat()
+    os.utime(replacement, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    replacement.replace(secondary)
+
+    after = await manager._model_tuning(primary, ModelConfig())
+    assert after is not None
+    assert after.settings["fit"] == "on"
 
 
 async def test_model_tuning_handoff_expires_instead_of_serving_a_later_start(

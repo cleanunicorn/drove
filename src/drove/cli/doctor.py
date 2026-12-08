@@ -29,6 +29,7 @@ from drove.model_config import (
     config_path_for_model,
     load_global_model_config,
     load_model_config,
+    raw_llama_tuning_overrides,
     resolve_model_relative_paths,
     save_model_config,
 )
@@ -405,15 +406,20 @@ def _tune_model(
     # rank below the sidecar, so writing a recommendation over them there would
     # silently override the user's choice. A key the sidecar already sets is
     # per-model already and may be updated.
+    raw_overrides = raw_llama_tuning_overrides(
+        sidecar_dict.get("extra_args", global_cfg.extra_args) or ()
+    )
     llama_set = {key: getattr(conf.llama_server, key) for key in conf.llama_server.model_fields_set}
     host_explicit: dict[str, tuple[str, Any]] = {
         **{k: ("config.toml [llama_server]", v) for k, v in llama_set.items() if v is not None},
         **{k: ("_global.toml", v) for k, v in global_dict.items()},
+        **{k: ("extra_args", v) for k, v in raw_overrides.items()},
     }
-    # The flash_attn the server will launch with: sidecar, then host-wide, then
-    # the auto_tune host default.
-    if "flash_attn" in sidecar_dict:
-        effective_flash_attn: Any = sidecar_dict["flash_attn"]
+    # Raw flags come last in the actual command, after all typed settings.
+    if "flash_attn" in raw_overrides:
+        effective_flash_attn: Any = raw_overrides["flash_attn"]
+    elif "flash_attn" in sidecar_dict:
+        effective_flash_attn = sidecar_dict["flash_attn"]
     elif "flash_attn" in host_explicit:
         effective_flash_attn = host_explicit["flash_attn"][1]
     else:
@@ -428,7 +434,7 @@ def _tune_model(
         )
     kept: dict[str, str] = {}
     for key in list(rec_settings):
-        if key in sidecar_dict or key not in host_explicit:
+        if key not in raw_overrides and (key in sidecar_dict or key not in host_explicit):
             continue
         source, value = host_explicit[key]
         kept[key] = (
@@ -439,9 +445,13 @@ def _tune_model(
         del rec_settings[key]
     # The clears exist to make room for --fit. When a host-wide setting kept
     # fit from being written, clearing would only lose the user's value.
-    effective_fit = rec_settings.get("fit", host_explicit["fit"][1] if "fit" in kept else None)
+    configured_fit = sidecar_dict.get("fit", global_dict.get("fit"))
+    effective_fit = raw_overrides.get("fit", rec_settings.get("fit", configured_fit))
     fit_on = effective_fit == "on"
     if fit_on:
+        # llama-server cannot fit GPU layers with a tensor placement override.
+        rec_settings.pop("override_tensor", None)
+        rec_reasons.pop("override_tensor", None)
         for cleared in rec.clear_keys:
             host_defaults.pop(cleared, None)
 
@@ -449,7 +459,9 @@ def _tune_model(
 
     cleared_reasons: dict[str, str] = {}
     for key in rec.clear_keys if fit_on else ():
-        if getattr(current_cfg, key, None) is not None and key not in rec_settings:
+        if key in raw_overrides or key in rec_settings:
+            continue
+        if getattr(current_cfg, key, None) is not None:
             cleared_reasons[key] = (
                 "Cleared so --fit can auto-size GPU layers"
                 if key == "n_gpu_layers"

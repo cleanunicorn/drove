@@ -34,7 +34,7 @@ from drove.backend import (
     infer_asr_model_type,
 )
 from drove.config import Config
-from drove.gguf import inspect_gguf_model, uses_sliding_window_attention
+from drove.gguf import gguf_shard_paths, inspect_gguf_model, uses_sliding_window_attention
 from drove.hardware import (
     HardwareProfile,
     ModelTuningRecommendation,
@@ -50,6 +50,7 @@ from drove.model_config import (
     load_download_info,
     load_global_model_config,
     load_model_config,
+    raw_llama_tuning_overrides,
     resolve_model_relative_paths,
 )
 from drove.model_store import ModelStore, is_within, validate_model_name
@@ -305,10 +306,16 @@ class _ModelInstance:
             return None
 
 
-# (model path, model mtime, ((PLE path, mtime), ...), llama-server path, its mtime)
-type _TuningKey = tuple[str, float, tuple[tuple[str, float], ...], str, float]
+# (GGUF shard revisions, PLE file revisions, llama-server path, its mtime)
+type _TuningShardRevision = tuple[Path, int, int, int]
+type _TuningKey = tuple[tuple[_TuningShardRevision, ...], tuple[tuple[str, float], ...], str, float]
 # (recommendation, whether it may be cached)
 type _TuningResult = tuple[ModelTuningRecommendation | None, bool]
+
+
+def _tuning_shard_revision(path: Path) -> _TuningShardRevision:
+    stat = path.stat()
+    return path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 
 class ServerManager:
@@ -1019,7 +1026,7 @@ class ServerManager:
 
         Inspecting the GGUF walks its whole metadata and tensor table, and the
         first probe of a llama-server binary runs ``--help``; both run in a
-        worker thread and the result is cached per model, PLE file and binary
+        worker thread and the result is cached per model shard, PLE file and binary
         revision. A result built from a failed ``--help`` probe is not cached,
         so the next start probes again.
         """
@@ -1030,14 +1037,14 @@ class ServerManager:
         ple_paths = resolve_model_relative_paths(model_path, raw_ple)
         exe = shutil.which(self._config.llama_server_bin) or self._config.llama_server_bin
         try:
-            mtime = model_path.stat().st_mtime
+            shard_key = tuple(_tuning_shard_revision(p) for p in gguf_shard_paths(model_path))
             # An upgraded binary may support new flags, so its mtime is part of the key.
             exe_mtime = os.stat(exe).st_mtime if os.path.exists(exe) else 0.0
             # A PLE file that appears, disappears or changes alters the profile.
             ple_key = tuple((str(p), p.stat().st_mtime if p.exists() else -1.0) for p in ple_paths)
         except OSError:
             return None
-        key: _TuningKey = (str(model_path), mtime, ple_key, exe, exe_mtime)
+        key: _TuningKey = (shard_key, ple_key, exe, exe_mtime)
         if key in self._tuning_cache:
             return self._tuning_cache[key]
         handoff = self._tuning_handoff.pop(key, None)
@@ -1092,7 +1099,10 @@ class ServerManager:
         # Linux CUDA/ROCm/CPU), then per-model MoE/PLE/VRAM-fit recommendations,
         # then layer config.toml [llama_server] → _global.toml → per-model sidecar.
         llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
-        explicit_fit = model_dict.get("fit", global_dict.get("fit"))
+        raw_overrides = raw_llama_tuning_overrides(
+            model_dict.get("extra_args", global_dict.get("extra_args")) or ()
+        )
+        explicit_fit = raw_overrides.get("fit", model_dict.get("fit", global_dict.get("fit")))
         explicit_fit_off = explicit_fit == "off"
         # Keys to drop from config.toml's built-in defaults so --fit can size them:
         # the recommendation's (auto_tune), or n_gpu_layers whenever the sidecar or
@@ -1117,7 +1127,7 @@ class ServerManager:
                     field is not None and llama_overrides.get(key) == field.default
                 ):
                     llama_overrides.pop(key, None)
-        user_explicit = {**llama_overrides, **global_dict, **model_dict}
+        user_explicit = {**llama_overrides, **global_dict, **model_dict, **raw_overrides}
 
         hw_defaults: dict[str, object] = {}
         if self._config.auto_tune:
@@ -1126,7 +1136,9 @@ class ServerManager:
                 if not explicit_fit_off:
                     for key in tuning.clear_keys:
                         hw_defaults.pop(key, None)
-                rec_settings = dict(tuning.settings)
+                rec_settings = {k: v for k, v in tuning.settings.items() if k not in raw_overrides}
+                if explicit_fit == "on":
+                    rec_settings.pop("override_tensor", None)
                 if "n_cpu_moe" in user_explicit:
                     rec_settings.pop("cpu_moe", None)
                 if user_explicit.get("cpu_moe") is False and "n_cpu_moe" not in user_explicit:

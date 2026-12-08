@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.21.0 (2026-12-08)
+
 ### Added
 
 - Added support for llama-server's newer speculative decoding types (`draft-mtp`,

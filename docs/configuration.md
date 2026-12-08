@@ -334,11 +334,16 @@ Supported keys:
   comma-separated chain of `none`, `draft-simple`, `draft-eagle3`, `draft-mtp`,
   `draft-dflash`, `draft-dspark`, `draft-dflash2`, `draft-lilicorr`,
   `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, `ngram-cache`,
-  such as `draft-mtp,ngram-mod`), `spec_ngram_size_n`, `spec_ngram_size_m`. Use
+  such as `draft-mtp,ngram-mod`), `spec_ngram_size_n`, `spec_ngram_size_m`.
+  Every `draft-*` type except the embedded `draft-mtp` needs `model_draft`, and
+  at most one of `draft-dflash`, `draft-dflash2`, `draft-dspark` and
+  `draft-lilicorr` may appear in a chain. Use
   `spec_ngram_size_n` and `spec_ngram_size_m` with `ngram-simple`, `ngram-map-k`,
-  or `ngram-map-k4v`. With standalone `ngram-mod`, use `spec_ngram_size_n` for
-  lookup length and `draft_min` and `draft_max` for the draft length range; when
-  chaining a draft type with `ngram-mod` (e.g. `draft-mtp,ngram-mod`),
+  or `ngram-map-k4v`. With `ngram-mod` and no draft type or `model_draft`
+  (alone, or chained with other n-gram types such as `ngram-cache,ngram-mod`),
+  use `spec_ngram_size_n` for lookup length and `draft_min` and `draft_max` for
+  the ngram-mod draft length range (`--spec-ngram-mod-n-min`/`-max`); once a
+  draft type or `model_draft` is present (e.g. `draft-mtp,ngram-mod`),
   `draft_min` and `draft_max` configure `--spec-draft-n-min` and
   `--spec-draft-n-max`. Current llama-server builds use `ctx_size` for
   speculative decoding.

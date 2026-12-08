@@ -151,12 +151,16 @@ drove models config qwen4 draft_max 2
 
 The draft must use the same format as its model: a GGUF draft for a
 llama-server model, an MLX draft for an MLX model. A mismatched draft fails the
-request before any loaded model is evicted, and so does `spec_type draft-simple`
-without a `model_draft`.
+request before any loaded model is evicted. So does a `spec_type` that drafts
+with a separate model (`draft-simple`, `draft-eagle3`, `draft-dflash`,
+`draft-dflash2`, `draft-dspark`, `draft-lilicorr`) without a `model_draft`, and
+a chain of more than one of `draft-dflash`, `draft-dflash2`, `draft-dspark` and
+`draft-lilicorr`. Only `draft-mtp` drafts with layers inside the main model.
 
-Embedded and n-gram speculative modes (`draft-mtp`, `ngram-*`, chained
-`spec_type` values, `spec_ngram_size_n`, `spec_ngram_size_m`) are llama-server
-only: MLX models support draft-model decoding alone. drove refuses to set those
+Every speculative mode except `draft-simple` (`draft-mtp`, `draft-eagle3`, the
+DFlash family, `ngram-*`, chains that include them, `spec_ngram_size_n`,
+`spec_ngram_size_m`) is llama-server only: MLX models support only
+`draft-simple` with `model_draft`. drove refuses to set those
 keys on an MLX model, and an MLX model that inherits them from `_global.toml`
 ignores them with a warning in the server log.
 

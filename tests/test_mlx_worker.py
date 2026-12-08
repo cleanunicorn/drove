@@ -1053,9 +1053,9 @@ def test_prepare_start_accepts_matching_drafts(tmp_path: Path) -> None:
 
 def test_cli_setter_refuses_ngram_spec_type_on_mlx_models(tmp_path: Path) -> None:
     marker = _make_mlx_model(tmp_path / "models", "qwen-mlx")
-    with pytest.raises(ValueError, match="draft-model speculative decoding only"):
+    with pytest.raises(ValueError, match="only draft-simple speculative decoding"):
         set_model_config_key(marker, "spec_type", "ngram-simple")
-    with pytest.raises(ValueError, match="draft-model speculative decoding only"):
+    with pytest.raises(ValueError, match="only draft-simple speculative decoding"):
         set_model_config_key(marker, "spec_ngram_size_n", "4")
     assert load_model_config(marker).spec_type is None
     # Draft-model settings stay allowed, in any order.

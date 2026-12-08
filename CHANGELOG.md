@@ -7,7 +7,9 @@
 - Added support for llama-server's newer speculative decoding types (`draft-mtp`,
   `draft-eagle3`, `draft-dflash`, `draft-dspark`, `draft-dflash2`,
   `draft-lilicorr`) and comma-separated `spec_type` chains (such as
-  `draft-mtp,ngram-mod`) in per-model and global configuration.
+  `draft-mtp,ngram-mod`) in per-model and global configuration. Draft types
+  that need a separate draft model now fail before eviction without
+  `model_draft`, instead of silently starting with no speculative decoding.
 
 ## v0.20.0 (2026-12-08)
 

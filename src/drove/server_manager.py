@@ -615,8 +615,8 @@ class ServerManager:
                 # Usually inherited from _global.toml, which also serves GGUF models;
                 # setting them on an MLX model directly is refused by the CLI.
                 logger.warning(
-                    "Model %s uses the MLX backend, which supports draft-model speculative "
-                    "decoding only (model_draft); ignoring %s",
+                    "Model %s uses the MLX backend, which supports only draft-simple "
+                    "speculative decoding with model_draft; ignoring %s",
                     model_name,
                     ", ".join(ignored),
                 )

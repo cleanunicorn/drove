@@ -24,7 +24,8 @@ Client → FastAPI proxy (drove port)
 - [`proxy.py`](../src/drove/proxy.py) — OpenAI-compatible reverse proxy
 - [`server_manager.py`](../src/drove/server_manager.py) — lifecycle management for backend subprocesses
 - [`backend.py`](../src/drove/backend.py) — picks the backend for a model (llama-server, MLX worker, ASR worker, or TTS worker)
-- [`hardware.py`](../src/drove/hardware.py) — host RAM, CPU topology, Metal wired-memory and CUDA/ROCm VRAM detection (`nvidia-smi`, sysfs, then `llama-server --list-devices`), plus the Apple Silicon and Linux auto-tuning heuristics
+- [`hardware.py`](../src/drove/hardware.py) — host RAM, CPU topology, Metal wired-memory and CUDA/ROCm VRAM detection (`nvidia-smi`, sysfs, then `llama-server --list-devices`), the Apple Silicon and Linux auto-tuning heuristics, llama-server capability probing (`--help`), and per-model MoE/Engram/fit recommendations
+- [`gguf.py`](../src/drove/gguf.py) — minimal GGUF reader: sliding-window detection, model metadata, and the MoE/PLE-Engram tensor inspection behind per-model tuning
 - [`launchd.py`](../src/drove/launchd.py) — the macOS launchd user-agent plist behind `make service-install`
 - [`workers/mlx_worker.py`](../src/drove/workers/mlx_worker.py) — Apple Silicon MLX text worker with prefix KV reuse, disk cache persistence, and draft-model speculative decoding
 - [`workers/asr.py`](../src/drove/workers/asr.py) — built-in ONNX speech-to-text worker (CoreML / CUDA / CPU)

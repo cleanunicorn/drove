@@ -57,7 +57,7 @@ def _models_dir(ctx: typer.Context) -> Path:
     return models_dir
 
 
-def _complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
+def complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
     """Shell completion callback: return model names matching the incomplete string."""
     from drove.config import DEFAULT_MODELS_DIR, load_config
 
@@ -273,7 +273,7 @@ def list_models(
 @models_app.command("info")
 def model_info(
     ctx: typer.Context,
-    name: Annotated[str, typer.Argument(help="Model name.", autocompletion=_complete_model_name)],
+    name: Annotated[str, typer.Argument(help="Model name.", autocompletion=complete_model_name)],
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-V", help="Show local paths and the downloaded file inventory."),
@@ -418,7 +418,7 @@ def _loaded_warning(ctx: typer.Context, models_dir: Path, root: Path) -> str:
 @models_app.command("delete")
 def delete_model(
     ctx: typer.Context,
-    name: Annotated[str, typer.Argument(help="Model name.", autocompletion=_complete_model_name)],
+    name: Annotated[str, typer.Argument(help="Model name.", autocompletion=complete_model_name)],
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation.")] = False,
 ) -> None:
     """Delete a model and its config."""
@@ -926,7 +926,7 @@ def model_config_cmd(
         str | None,
         typer.Argument(
             help="Model name, or config key for global config.",
-            autocompletion=_complete_model_name,
+            autocompletion=complete_model_name,
         ),
     ] = None,
     key: Annotated[

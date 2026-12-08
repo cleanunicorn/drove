@@ -733,7 +733,7 @@ def test_fish_paragraph_raises_on_error_result(monkeypatch, torch_stub) -> None:
 
     class Error:
         code = "error"
-        error = RuntimeError("inference failed")
+        error = ValueError("inference failed")
         audio = None
 
     class Engine:
@@ -748,7 +748,7 @@ def test_fish_paragraph_raises_on_error_result(monkeypatch, torch_stub) -> None:
         "import_module",
         lambda name: torch_stub.module if name == "torch" else schema,
     )
-    with pytest.raises(RuntimeError, match="inference failed"):
+    with pytest.raises(ValueError, match="inference failed"):
         list(engine.paragraph("hello"))
 
 

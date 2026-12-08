@@ -9,7 +9,7 @@ from typing import Annotated
 import typer
 from rich.text import Text
 
-from drove.cli.models import _complete_model_name, _find_model
+from drove.cli.models import _find_model, complete_model_name
 from drove.cli.output import console, error, fields, heading, success, table, unknown, warning
 from drove.config import Config
 from drove.integrations import (
@@ -45,7 +45,7 @@ def integrate(
         list[str] | None,
         typer.Argument(
             help="Models to add (default: every chat model drove has).",
-            autocompletion=_complete_model_name,
+            autocompletion=complete_model_name,
         ),
     ] = None,
     default: Annotated[
@@ -54,7 +54,7 @@ def integrate(
             "--default",
             "-d",
             help="Also make this model the agent's default.",
-            autocompletion=_complete_model_name,
+            autocompletion=complete_model_name,
         ),
     ] = None,
     remove: Annotated[

@@ -8,6 +8,11 @@
   `draft-eagle3`, `draft-dflash`, `draft-dspark`, `draft-dflash2`,
   `draft-lilicorr`) and comma-separated `spec_type` chains (such as
   `draft-mtp,ngram-mod`) in per-model and global configuration.
+
+## v0.20.0 (2026-12-08)
+
+### Added
+
 - Expanded the test suite with contracts for shell-completion generation and
   installation, the macOS launchd user-agent builder, and the TTS engine
   backends (chunk splitting, GPU out-of-memory recovery, voice resolution,
@@ -15,11 +20,35 @@
   modules from 60-70% to 96-97%.
 - Tightened those new tests so they check outcomes rather than only running
   the code: GPU out-of-memory recovery must re-synthesize the rest of the
-  paragraph exactly once, Fish engine error results must surface, and each
-  shell's completion script must have that shell's own format.
+  paragraph exactly once, Fish engine error results must surface, each
+  shell's completion script must have that shell's own format, and the
+  completion tests can no longer write to the real home directory's shell
+  config files.
+- Added per-model `llama-server` configuration keys for MoE offloading and GPU
+  expert caching (`cpu_moe`, `n_cpu_moe`, `moe_cache_mib`,
+  `moe_cache_cpu_share`), lazy on-demand tensor streaming (`lazy_mode`), extra
+  PLE/Engram GGUF shards (`ple`), tensor placement overrides
+  (`override_tensor`), and automatic device-memory fitting (`fit`,
+  `fit_target`, `fit_ctx`).
+- Added GGUF MoE and PLE/Engram inspection, capability-gated auto-tuning for
+  low-VRAM MoE and large Engram models, and per-model tuning via
+  `drove tune <model> [--apply]`, which writes only the model-specific settings
+  to the sidecar so `config.toml` keeps control of host-wide defaults: values
+  set in `config.toml` `[llama_server]` or `_global.toml` are never overridden.
+  The expert cache is sized per GPU on multi-GPU hosts, a quantized V cache is
+  never recommended or written when `flash_attn = "off"` (even over a sidecar's
+  own `cache_type_v`), a hand-set `n_gpu_layers` is cleared only when `--fit`
+  will actually be on, a sidecar with `fit = "on"`
+  auto-sizes GPU layers even with `auto_tune` off, and model inspection runs
+  before a start takes the server lock so loaded models keep serving.
 
 ### Fixed
 
+- Honored raw llama-server fit and Flash Attention flags when tuning models, so
+  disabled fitting kept manual GPU-layer settings and disabled Flash Attention
+  kept the V cache unquantized.
+- Kept generated Engram tensor placement overrides out of GPU-layer fitting plans.
+- Refreshed automatic tuning when any shard of a split GGUF model changed.
 - Documented the chat approval editor module (`permissions.py`) in the agent guide's project map, which had omitted it.
 
 ## v0.19.0 (2026-12-06)

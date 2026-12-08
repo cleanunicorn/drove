@@ -347,6 +347,12 @@ Supported keys:
 - KV quantization: `cache_type_k`, `cache_type_v`, `mlx_kv_bits` (MLX backend)
 - Rope scaling: `rope_freq_base`, `rope_freq_scale`
 - Multimodal: `mmproj`
+- MoE and memory fitting: `cpu_moe`, `n_cpu_moe`, `moe_cache_mib`,
+  `moe_cache_cpu_share`, `override_tensor` (list, one `--override-tensor` each;
+  `drove models config` takes several comma-separated),
+  `lazy_mode` (`auto`/`on`/`off`), `fit` (`on`/`off`), `fit_target`, `fit_ctx`
+- Extra GGUF shards: `ple` (list of PLE/Engram files, resolved like `mmproj`;
+  comma-separated with `drove models config`)
 - Escape hatch: `extra_args`
 
 ### Speeding up prompt processing

@@ -321,8 +321,10 @@ src/drove/
                        .tts → TTS worker (overridable via `backend`);
                        known TTS repos → engine
   hardware.py          Host detection (RAM, CPU topology, Metal, CUDA/ROCm VRAM
-                       via nvidia-smi, sysfs, or llama-server --list-devices) and
-                       the opt-in auto-tuning heuristics and eviction budget
+                       via nvidia-smi, sysfs, or llama-server --list-devices),
+                       the opt-in auto-tuning heuristics and eviction budget,
+                       llama-server capability probing (`--help`), and per-model
+                       MoE/Engram/fit recommendations (`drove tune <model>`)
   launchd.py           macOS launchd user-agent plist for `make service-install`
   server_manager.py    Subprocess lifecycle (asyncio.subprocess): lazy start,
                        /health wait, idle shutdown, LRU-first + memory-budget
@@ -346,7 +348,9 @@ src/drove/
   integrations.py      Registers models with pi, opencode, and Kilo Code; merges
                        a drove provider into each agent's JSON config, inferring
                        capabilities from model config and GGUF metadata
-  gguf.py              Minimal GGUF header reader (sliding-window detection)
+  gguf.py              Minimal GGUF reader: sliding-window detection, model
+                       metadata, and MoE/PLE-Engram tensor inspection and
+                       sizing (`inspect_gguf_model`) for per-model tuning
   observe.py           Request/response record storage
   observe_tui.py       Textual TUI browser for observe logs
   observe_web.py (+ observe_web_static/)   Small web UI for observe logs

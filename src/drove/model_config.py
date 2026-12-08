@@ -67,13 +67,37 @@ _NGRAM_KEYS = ("spec_ngram_size_n", "spec_ngram_size_m")
 SpecType = Literal[
     "none",
     "draft-simple",
+    "draft-eagle3",
+    "draft-mtp",
+    "draft-dflash",
+    "draft-dspark",
+    "draft-dflash2",
+    "draft-lilicorr",
     "ngram-simple",
     "ngram-map-k",
     "ngram-map-k4v",
     "ngram-mod",
     "ngram-cache",
 ]
-_NGRAM_SPEC_TYPES = frozenset(t for t in get_args(SpecType) if t.startswith("ngram"))
+_VALID_SPEC_TYPES = frozenset(get_args(SpecType))
+_MLX_ALLOWED_SPEC_TYPES = frozenset({"none", "draft-simple"})
+#: Draft types that run a separate draft GGUF (``model_draft``). ``draft-mtp`` is
+#: absent: it drafts with the Multi-Token Prediction layers inside the main model.
+#: Without a draft model llama-server starts with no speculative decoding at all.
+_DRAFT_MODEL_SPEC_TYPES = (
+    "draft-simple",
+    "draft-eagle3",
+    "draft-dflash",
+    "draft-dflash2",
+    "draft-dspark",
+    "draft-lilicorr",
+)
+#: Draft types llama-server refuses to chain with one another.
+_EXCLUSIVE_SPEC_TYPES = frozenset(
+    {"draft-dflash", "draft-dflash2", "draft-dspark", "draft-lilicorr"}
+)
+#: MLX speculative decoding, named once for every message that reports it.
+_MLX_SPEC_SUPPORT = "MLX models support only draft-simple speculative decoding with model_draft"
 
 
 # Raw llama-server flags that affect the tuning plan or replace its settings.
@@ -221,9 +245,38 @@ class ModelConfig(BaseModel):
     draft_max: int | None = Field(default=None, ge=1)
     draft_min: int | None = Field(default=None, ge=0)
     draft_p_min: float | None = Field(default=None, ge=0.0, le=1.0)
-    spec_type: SpecType | None = None
+    spec_type: str | None = None
     spec_ngram_size_n: int | None = Field(default=None, ge=1)
     spec_ngram_size_m: int | None = Field(default=None, ge=1)
+
+    @field_validator("spec_type", mode="before")
+    @classmethod
+    def _validate_spec_type(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("spec_type must be a string.")
+        parts = [part.strip() for part in v.split(",")]
+        if not parts or any(not part for part in parts):
+            raise ValueError("spec_type cannot be empty or contain empty entries.")
+        invalid = [part for part in parts if part not in _VALID_SPEC_TYPES]
+        if invalid:
+            valid = ", ".join(sorted(_VALID_SPEC_TYPES))
+            raise ValueError(
+                f"Unknown spec_type {', '.join(repr(p) for p in invalid)}. Valid types: {valid}"
+            )
+        if len(set(parts)) != len(parts):
+            raise ValueError(f"Duplicate entries in spec_type: '{v}'.")
+        if "none" in parts and len(parts) > 1:
+            raise ValueError("spec_type 'none' cannot be combined with other types.")
+        exclusive = [part for part in parts if part in _EXCLUSIVE_SPEC_TYPES]
+        if len(exclusive) > 1:
+            raise ValueError(
+                f"spec_type {' and '.join(exclusive)} cannot be combined: llama-server "
+                "accepts only one of draft-dflash, draft-dflash2, draft-dspark and "
+                "draft-lilicorr."
+            )
+        return ",".join(parts)
 
     # Multimodal
     mmproj: str | None = None
@@ -249,24 +302,31 @@ class ModelConfig(BaseModel):
     tts_preset: Literal["stable", "expressive"] | None = None
     tts_memory_mb: int | None = Field(default=None, gt=0)
 
+    def _spec_types(self) -> tuple[str, ...]:
+        """Return the configured speculative decoding types in order."""
+        return tuple(self.spec_type.split(",")) if self.spec_type else ()
+
     def validate_speculative(self, backend: str) -> list[str]:
         """Raise for speculative settings no backend can use; return keys *backend* ignores.
 
-        ``draft-simple`` drafts with ``model_draft``, so without one llama-server
-        would start with no speculative decoding at all. The MLX worker supports
-        draft-model decoding only, so it ignores ``spec_type`` and the n-gram sizes.
+        Every ``draft-*`` type except the embedded ``draft-mtp`` drafts with a
+        separate ``model_draft`` GGUF, so without one llama-server would start with
+        no speculative decoding at all. The MLX worker supports ``draft-simple``
+        with ``model_draft`` only, so it ignores every other ``spec_type`` value
+        and the n-gram sizes.
         """
-        if self.spec_type == "draft-simple" and not self.model_draft:
+        needs_draft = [t for t in self._spec_types() if t in _DRAFT_MODEL_SPEC_TYPES]
+        if needs_draft and not self.model_draft:
             raise ValueError(
-                "spec_type draft-simple needs a draft model: set model_draft, "
-                "or choose an n-gram spec_type."
+                f"spec_type {needs_draft[0]} needs a draft model: set model_draft, "
+                "or choose an n-gram spec_type or draft-mtp."
             )
         return self.mlx_ignored_keys() if backend == BACKEND_MLX else []
 
     def mlx_ignored_keys(self) -> list[str]:
-        """Speculative keys the MLX worker ignores (it drafts with model_draft only)."""
+        """Speculative keys the MLX worker ignores (it runs draft-simple with model_draft only)."""
         ignored = [key for key in _NGRAM_KEYS if getattr(self, key) is not None]
-        if self.spec_type in _NGRAM_SPEC_TYPES:
+        if any(t not in _MLX_ALLOWED_SPEC_TYPES for t in self._spec_types()):
             ignored.insert(0, "spec_type")
         return ignored
 
@@ -274,7 +334,15 @@ class ModelConfig(BaseModel):
         """Convert config to llama-server CLI arguments."""
         if self.ctx_size_draft:
             raise ValueError("llama-server no longer supports ctx_size_draft; use ctx_size.")
-        spec_flags = _NGRAM_FLAGS.get(self.spec_type or "", {})
+        types = self._spec_types()
+        ngram_types = [t for t in types if t in _NGRAM_FLAGS]
+        has_ngram_sizes = self.spec_ngram_size_n is not None or self.spec_ngram_size_m is not None
+        if has_ngram_sizes and len(ngram_types) > 1:
+            raise ValueError(
+                "spec_ngram_size_n and spec_ngram_size_m cannot be used when chaining "
+                "multiple n-gram spec_types; use extra_args for per-algorithm flags."
+            )
+        spec_flags = _NGRAM_FLAGS[ngram_types[0]] if len(ngram_types) == 1 else {}
         if self.spec_ngram_size_n is not None and "spec_ngram_size_n" not in spec_flags:
             raise ValueError("spec_ngram_size_n requires a supported n-gram spec_type.")
         if self.spec_ngram_size_m is not None and "spec_ngram_size_m" not in spec_flags:
@@ -282,9 +350,14 @@ class ModelConfig(BaseModel):
                 "spec_ngram_size_m requires ngram-simple, ngram-map-k or ngram-map-k4v."
             )
 
+        # draft_min/draft_max bound the draft model when one drafts; a chain of
+        # model-free n-gram types containing ngram-mod hands them to ngram-mod.
+        model_free_ngram_mod = "ngram-mod" in types and not any(
+            t.startswith("draft-") for t in types
+        )
         draft_limit_prefix = (
             "--spec-ngram-mod-n"
-            if self.spec_type == "ngram-mod" and not self.model_draft
+            if model_free_ngram_mod and not self.model_draft
             else "--spec-draft-n"
         )
         flags = {
@@ -492,10 +565,7 @@ def set_model_config_key(model_path: Path, key: str, value: str) -> ModelConfig:
     updated = config.model_copy(update={key: coerced})
     if key == "spec_type" or key in _NGRAM_KEYS:
         if detect_backend(model_path, updated) == BACKEND_MLX and key in updated.mlx_ignored_keys():
-            raise ValueError(
-                f"MLX models support draft-model speculative decoding only (model_draft); "
-                f"'{key}' applies to llama-server models."
-            )
+            raise ValueError(f"{_MLX_SPEC_SUPPORT}; '{key}' applies to llama-server models.")
     save_model_config(model_path, updated)
     return updated
 

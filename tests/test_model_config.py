@@ -207,6 +207,120 @@ def test_mlx_ignores_ngram_settings_only() -> None:
     ]
     assert ModelConfig(spec_type="none").validate_speculative("mlx") == []
     assert ModelConfig(model_draft="small", draft_max=6).validate_speculative("mlx") == []
+    assert ModelConfig(spec_type="draft-mtp").validate_speculative("mlx") == ["spec_type"]
+    assert ModelConfig(spec_type="draft-mtp,ngram-mod").validate_speculative("mlx") == ["spec_type"]
+
+
+def test_draft_mtp_and_chained_spec_type(tmp_path: Path) -> None:
+    mtp = ModelConfig(spec_type="draft-mtp", draft_max=2)
+    assert mtp.validate_speculative("llama") == []
+    assert mtp.to_llama_args() == ["--spec-draft-n-max", "2", "--spec-type", "draft-mtp"]
+
+    chained = ModelConfig(
+        spec_type="draft-mtp, ngram-mod",
+        draft_max=2,
+        draft_min=1,
+        spec_ngram_size_n=12,
+    )
+    assert chained.spec_type == "draft-mtp,ngram-mod"
+    assert chained.validate_speculative("llama") == []
+    args = chained.to_llama_args()
+    assert args[args.index("--spec-type") + 1] == "draft-mtp,ngram-mod"
+    assert args[args.index("--spec-draft-n-max") + 1] == "2"
+    assert args[args.index("--spec-draft-n-min") + 1] == "1"
+    assert args[args.index("--spec-ngram-mod-n-match") + 1] == "12"
+
+    chained_simple = ModelConfig(
+        spec_type="draft-mtp,ngram-simple",
+        spec_ngram_size_n=8,
+        spec_ngram_size_m=32,
+    )
+    args = chained_simple.to_llama_args()
+    assert args[args.index("--spec-type") + 1] == "draft-mtp,ngram-simple"
+    assert args[args.index("--spec-ngram-simple-size-n") + 1] == "8"
+    assert args[args.index("--spec-ngram-simple-size-m") + 1] == "32"
+
+    # Chaining multiple n-gram types is valid without ambiguous size overrides
+    multi_ngram = ModelConfig(spec_type="ngram-simple,ngram-mod")
+    assert multi_ngram.to_llama_args() == ["--spec-type", "ngram-simple,ngram-mod"]
+
+    # CLI setter normalizes and persists chained spec_type
+    model = fake_model(tmp_path)
+    saved = set_model_config_key(model, "spec_type", "draft-mtp, ngram-mod")
+    assert saved.spec_type == "draft-mtp,ngram-mod"
+    assert load_model_config(model).spec_type == "draft-mtp,ngram-mod"
+
+
+def test_chained_spec_type_validation_errors() -> None:
+    for bad in ("", "draft-mtp,", ",ngram-mod", "draft-mtp,,ngram-mod"):
+        with pytest.raises(ValueError, match="empty"):
+            ModelConfig(spec_type=bad)
+
+    with pytest.raises(ValueError, match="Unknown spec_type"):
+        ModelConfig(spec_type="draft-mtp,bogus")
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        ModelConfig(spec_type="draft-mtp,draft-mtp")
+
+    with pytest.raises(ValueError, match="none"):
+        ModelConfig(spec_type="none,draft-mtp")
+
+    with pytest.raises(ValueError, match="draft-simple needs a draft model"):
+        ModelConfig(spec_type="draft-simple,ngram-mod").validate_speculative("llama")
+
+    with pytest.raises(ValueError, match="multiple n-gram spec_types"):
+        ModelConfig(spec_type="ngram-simple,ngram-mod", spec_ngram_size_n=8).to_llama_args()
+
+
+@pytest.mark.parametrize(
+    "spec_type",
+    [
+        "draft-eagle3",
+        "draft-dflash",
+        "draft-dflash2",
+        "draft-dspark",
+        "draft-lilicorr",
+        "draft-mtp,draft-eagle3",
+    ],
+)
+def test_separate_drafter_spec_types_need_model_draft(spec_type: str) -> None:
+    # llama-server starts these with no speculative decoding (and no error) when
+    # no -md draft GGUF is given, so drove must refuse them before eviction.
+    drafter = spec_type.split(",")[-1]
+    with pytest.raises(ValueError, match=f"spec_type {drafter} needs a draft model"):
+        ModelConfig(spec_type=spec_type).validate_speculative("llama")
+    cfg = ModelConfig(spec_type=spec_type, model_draft="drafter")
+    assert cfg.validate_speculative("llama") == []
+    assert cfg.to_llama_args()[-2:] == ["--spec-type", spec_type]
+
+
+def test_embedded_mtp_needs_no_model_draft() -> None:
+    assert ModelConfig(spec_type="draft-mtp,ngram-cache").validate_speculative("llama") == []
+
+
+def test_dflash_family_types_cannot_be_chained() -> None:
+    with pytest.raises(ValueError, match="draft-dflash and draft-dspark cannot be combined"):
+        ModelConfig(spec_type="draft-dflash,draft-dspark")
+    # The exclusive family still chains with other types.
+    assert ModelConfig(spec_type="draft-dflash,ngram-mod").spec_type == "draft-dflash,ngram-mod"
+
+
+def test_model_free_ngram_chain_routes_draft_limits_to_ngram_mod() -> None:
+    args = ModelConfig(spec_type="ngram-cache,ngram-mod", draft_min=4, draft_max=8).to_llama_args()
+    assert args[args.index("--spec-ngram-mod-n-min") + 1] == "4"
+    assert args[args.index("--spec-ngram-mod-n-max") + 1] == "8"
+    assert not any(a.startswith("--spec-draft-n") for a in args)
+    # A draft type or a draft model takes the limits back to --spec-draft-n-*.
+    mtp = ModelConfig(spec_type="draft-mtp,ngram-mod", draft_max=2).to_llama_args()
+    assert mtp[:2] == ["--spec-draft-n-max", "2"]
+    drafted = ModelConfig(spec_type="ngram-cache,ngram-mod", model_draft="d", draft_max=2)
+    assert "--spec-draft-n-max" in drafted.to_llama_args()
+
+
+def test_mlx_ignores_separate_drafter_types_other_than_draft_simple() -> None:
+    assert ModelConfig(spec_type="draft-eagle3", model_draft="d").mlx_ignored_keys() == [
+        "spec_type"
+    ]
 
 
 # ── MoE, PLE/Engram, and memory-fit flags ────────────────────────────────────

@@ -4,6 +4,14 @@
 
 ### Added
 
+- `drove chat` now starts each conversation with the working directory, git
+  root, OS and date, and with your own instructions from `AGENTS.md` beside
+  the config file. When the folder has an `AGENTS.md` (or `CLAUDE.md`) from the
+  git root down, the chat asks before sending it to the model; the answer can
+  be remembered per folder (`chat_project_context`), and the environment block
+  can be turned off with `chat_environment_context = false`. `/info` shows
+  which instructions are loaded.
+
 - Expanded the test suite with contracts for shell-completion generation and
   installation, the macOS launchd user-agent builder, and the TTS engine
   backends (chunk splitting, GPU out-of-memory recovery, voice resolution,

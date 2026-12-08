@@ -22,6 +22,7 @@ from drove.config import (
     load_config,
     resolve_config_path,
     set_config_value,
+    user_instructions_path,
     write_default_config,
 )
 from drove.hardware import detect_hardware
@@ -281,6 +282,7 @@ def chat(
     Use /help inside the chat to see available commands (/sessions, /theme, …).
     """
     from drove.cli.tui_logging import textual_logging
+    from drove.project_context import discover_project_context
     from drove.sessions import latest_session, session_endpoint
     from drove.tui import ChatApp
 
@@ -334,6 +336,14 @@ def chat(
             )
             raise typer.Exit(1)
 
+    # Discovered even on --resume: a later /new in this run starts with it.
+    project_context = discover_project_context(
+        Path.cwd(),
+        user_instructions=user_instructions_path(ctx.obj.get("config_path")),
+        include_environment=config.chat_environment_context,
+        remembered=config.chat_project_context,
+    )
+
     tui = ChatApp(
         base_url=base_url,
         model=model,
@@ -344,6 +354,7 @@ def chat(
         theme=config.tui_theme,
         api_key=api_key,
         skip_permissions=dangerously_skip_permissions,
+        project_context=project_context,
     )
     with textual_logging():
         tui.run()

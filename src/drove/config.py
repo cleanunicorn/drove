@@ -93,6 +93,8 @@ class LlamaServerDefaults(BaseSettings):
 
 
 ChatHint = Literal["send", "newline", "commands", "details", "stop"]
+# A remembered answer to "load this folder's AGENTS.md?" in drove chat.
+ProjectContextChoice = Literal["always", "never"]
 
 
 class Config(BaseSettings):
@@ -145,6 +147,11 @@ class Config(BaseSettings):
     llama_server_host: str = "127.0.0.1"
     tui_theme: str = "textual-dark"
     tui_completed_hints: list[ChatHint] = []
+    # drove chat: start each conversation with cwd, git root, OS and date.
+    chat_environment_context: bool = True
+    # drove chat: remembered answers to loading a folder's AGENTS.md / CLAUDE.md,
+    # keyed by the folder's git root (or the directory, outside a repository).
+    chat_project_context: dict[str, ProjectContextChoice] = {}
 
     # A factory, not an instance: DROVE_LLAMA_* is then read (and can fail) in
     # load_config() rather than at import time.
@@ -329,6 +336,21 @@ def save_tui_completed_hints(hints: list[ChatHint], path: Path | None = None) ->
     set_config_value("tui_completed_hints", sorted(hints), path)
 
 
+def save_project_context_choice(
+    root: Path, choice: ProjectContextChoice, path: Path | None = None
+) -> None:
+    """Remember whether drove chat loads *root*'s instruction files, keeping other folders."""
+    choices = read_config_file(path).get("chat_project_context", {})
+    if not isinstance(choices, dict):
+        choices = {}
+    set_config_value("chat_project_context", {**choices, str(root): choice}, path)
+
+
+def user_instructions_path(path: Path | None = None) -> Path:
+    """The user's own chat instructions: ``AGENTS.md`` beside the config file."""
+    return resolve_config_path(path).parent / "AGENTS.md"
+
+
 def write_default_config(
     path: Path | None = None,
     *,
@@ -364,6 +386,8 @@ def write_default_config(
         "llama_server_host": defaults.llama_server_host,
         "tui_theme": defaults.tui_theme,
         "tui_completed_hints": defaults.tui_completed_hints,
+        "chat_environment_context": defaults.chat_environment_context,
+        "chat_project_context": defaults.chat_project_context,
         "llama_server": {
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },

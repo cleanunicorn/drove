@@ -234,3 +234,25 @@ def test_help_lists_skip_permissions_with_its_risk(monkeypatch, force_terminal: 
     assert "--dangerously-skip-permissions" in output
     assert "DANGEROUS: run every tool call without asking" in output
     assert "disposable sandbox" in output
+
+
+def test_chat_passes_discovered_project_context(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / "AGENTS.md").write_text("rules")
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'chat_environment_context = false\n[chat_project_context]\n"{repo}" = "always"\n'
+    )
+    (tmp_path / "AGENTS.md").write_text("mine")
+    monkeypatch.chdir(repo)
+    with patch("drove.tui.ChatApp") as chat:
+        result = CliRunner().invoke(app, ["--config", str(config), "chat", "m"])
+    assert result.exit_code == 0, result.output
+    context = chat.call_args.kwargs["project_context"]
+    assert context.root == repo.resolve()
+    assert context.remembered == "always"
+    assert context.environment is None
+    assert context.user_file is not None and context.user_file.text == "mine"
+    assert context.project_labels() == ["AGENTS.md"]

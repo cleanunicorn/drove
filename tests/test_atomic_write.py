@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from drove.atomic_write import stage_text, write_text_atomic
+from drove.atomic_write import stage_text, write_bytes_atomic, write_text_atomic
 
 
 def _mode(path: Path) -> int:
@@ -187,3 +187,23 @@ def test_missing_directory_is_not_created(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         write_text_atomic(tmp_path / "missing" / "f.json", "x")
     assert not (tmp_path / "missing").exists()
+
+
+def test_write_bytes_replaces_a_symlink_not_its_target(tmp_path: Path, umask_022: None) -> None:
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"keep")
+    link = tmp_path / "link"
+    link.symlink_to(victim)
+    write_bytes_atomic(link, b"a\r\nb", mode=0o777)
+    assert not link.is_symlink() and link.read_bytes() == b"a\r\nb"
+    assert victim.read_bytes() == b"keep"
+    assert _mode(link) == 0o755
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["link", "victim"]
+
+
+def test_failed_bytes_write_leaves_no_temp(tmp_path: Path) -> None:
+    target = tmp_path / "f.bin"
+    with patch("drove.atomic_write.os.replace", side_effect=OSError("boom")):
+        with pytest.raises(OSError, match="boom"):
+            write_bytes_atomic(target, b"x")
+    assert list(tmp_path.iterdir()) == []

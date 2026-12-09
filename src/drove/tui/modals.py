@@ -1,4 +1,4 @@
-"""Modal dialogs for sessions (cross-model), legacy assignment, code blocks, and info."""
+"""Modal dialogs for sessions (cross-model), legacy assignment, code blocks, info, and diffs."""
 
 from __future__ import annotations
 
@@ -229,6 +229,31 @@ class ChatDetails(ModalScreen[None]):
             with ScrollableContainer(id="details-scroll"):
                 yield Label(self.details, id="details-content", markup=False)
             yield Button("Close · Esc", id="close-details", compact=True)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.action_close()
+
+
+class DiffViewer(ModalScreen[None]):
+    """Scrollable, literal view of file changes recorded by chat snapshots (/diff)."""
+
+    BINDINGS = [Binding("escape,enter", "close", "Close")]
+
+    def __init__(self, title: str, diff: str) -> None:
+        super().__init__()
+        self.title_text = title
+        self.diff = diff
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="diff-dialog"):
+            yield Label(self.title_text, id="diff-title", markup=False)
+            with ScrollableContainer(id="diff-scroll"):
+                yield Label(self.diff, id="diff-content", markup=False)
+            yield Button("Close · Esc", id="close-diff", compact=True)
 
     def action_close(self) -> None:
         self.dismiss(None)

@@ -10,8 +10,9 @@ import httpx
 
 from drove.tools import TOOL_DEFINITIONS
 
-# UI-only metadata recorded on saved assistant messages; never forwarded to the endpoint.
-_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model"})
+# UI-only metadata recorded on saved messages (assistant model/stopped, user file
+# snapshot id); never forwarded to the endpoint.
+_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "snapshot"})
 
 
 def _http_error(status: int, body: bytes) -> str:

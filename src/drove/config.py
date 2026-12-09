@@ -28,6 +28,7 @@ DEFAULT_MODELS_DIR = Path.home() / ".local" / "share" / "drove" / "models"
 DEFAULT_SESSIONS_DIR = Path.home() / ".local" / "share" / "drove" / "sessions"
 DEFAULT_OBSERVE_DIR = Path.home() / ".local" / "share" / "drove" / "observe"
 DEFAULT_PROMPT_CACHE_DIR = Path.home() / ".local" / "share" / "drove" / "prompt-cache"
+DEFAULT_SNAPSHOTS_DIR = Path.home() / ".local" / "share" / "drove" / "snapshots"
 
 # Module-level mutable so load_config() can point to a custom path
 _config_path: Path = DEFAULT_CONFIG_PATH
@@ -145,6 +146,10 @@ class Config(BaseSettings):
     llama_server_host: str = "127.0.0.1"
     tui_theme: str = "textual-dark"
     tui_completed_hints: list[ChatHint] = []
+    # drove chat snapshots its working directory before each user message so /undo
+    # and /diff can restore and show file changes; one private git repo per directory.
+    snapshots: bool = True
+    snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR
 
     # A factory, not an instance: DROVE_LLAMA_* is then read (and can fail) in
     # load_config() rather than at import time.
@@ -162,7 +167,14 @@ class Config(BaseSettings):
         # Priority: init kwargs > env vars > TOML file > defaults
         return (init_settings, env_settings, TomlConfigSettingsSource(settings_cls))
 
-    @field_validator("models_dir", "sessions_dir", "observe_dir", "prompt_cache_dir", mode="before")
+    @field_validator(
+        "models_dir",
+        "sessions_dir",
+        "observe_dir",
+        "prompt_cache_dir",
+        "snapshots_dir",
+        mode="before",
+    )
     @classmethod
     def expand_path(cls, v: Any) -> Path:
         # Raise ValueError, not TypeError/RuntimeError, so a bad path is a validation error.
@@ -364,6 +376,8 @@ def write_default_config(
         "llama_server_host": defaults.llama_server_host,
         "tui_theme": defaults.tui_theme,
         "tui_completed_hints": defaults.tui_completed_hints,
+        "snapshots": defaults.snapshots,
+        "snapshots_dir": str(defaults.snapshots_dir),
         "llama_server": {
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },

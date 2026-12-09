@@ -33,7 +33,8 @@ Client → FastAPI proxy (drove port)
   Chatterbox, Fish, and KittenTTS 2 engines (`engines.py`), and one requirements file per engine
 - [`config.py`](../src/drove/config.py) — global config loading + defaults
 - [`model_config.py`](../src/drove/model_config.py) — per-model config parsing
-- [`atomic_write.py`](../src/drove/atomic_write.py) — the one atomic file writer (exclusive temp file beside the target, then rename) behind chat sessions, download records and agent configs
+- [`atomic_write.py`](../src/drove/atomic_write.py) — the one atomic file writer (exclusive temp file beside the target, then rename) behind chat sessions, download records, agent configs and restored snapshot files
+- [`snapshots.py`](../src/drove/snapshots.py) — per-turn snapshots of the chat's working directory in a private git repository under `snapshots_dir`, behind chat `/undo` and `/diff`; the user's own repository is only read
 - [`tui/`](../src/drove/tui/) — interactive CLI-native chat TUI (`app.py`, `widgets.py`, `approval.py`, `previews.py`, `modals.py`, `stream.py`, `styles.py`)
 - [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`)
 

@@ -363,6 +363,9 @@ src/drove/
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
+  snapshots.py         Per-turn file snapshots of the chat's working directory in a
+                       private git repo (explicit GIT_DIR/WORK_TREE/INDEX_FILE; the
+                       user's repo is only read) behind chat /undo and /diff
   permissions.py       Staged chat approval editor (PermissionsModal): review tool
                        grants and stage changes; Apply scopes them to this
                        conversation (new/clear/model/session loads keep defaults)
@@ -473,7 +476,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_observe.py`, `test_observe_web.py`, `test_proxy_observe.py`,
   `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
   `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
-  `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed
+  `test_tts_integration.py`, `test_tts_download.py`, `test_snapshots.py` and
+  `test_tui_undo.py` (chat file snapshots, /undo, /diff), `test_release.py` (reviewed
   notes promotion and retryable publication), plus `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).
   the bar).

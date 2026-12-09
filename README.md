@@ -22,11 +22,11 @@ One OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon `MLX`, ONN
 
 ## Install
 
-Requires **Linux or macOS**, Git, and Make. For GGUF text and vision models, install
+Requires **Linux or macOS**, Git, and Make. For GGUF text and vision models
+(including the Quickstart below), install
 [`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
 (`brew install llama.cpp` on macOS, or a
 [llama.cpp release binary](https://github.com/ggml-org/llama.cpp/releases) on Linux).
-Apple Silicon MLX and audio models do not require `llama-server`.
 
 ```bash
 git clone https://github.com/cleanunicorn/drove.git
@@ -101,9 +101,9 @@ to the right local backend:
 
 | Workload | Backend | Guide |
 | --- | --- | --- |
-| Text & vision | `llama-server` (GGUF) or `mlx-lm` (Apple Silicon) | [Text and vision](./docs/text-and-vision.md) |
-| Speech-to-text | Built-in ONNX worker (`/v1/audio/transcriptions`) | [Speech-to-text](./docs/speech-to-text.md) |
-| Text-to-speech | Kokoro, Qwen3-TTS, Chatterbox, Fish, KittenTTS 2 (`/v1/audio/speech`) | [Text-to-speech](./docs/text-to-speech.md) |
+| Text & vision | `llama-server` (GGUF) or `mlx-lm` (Apple Silicon — no `llama-server` needed) | [Text and vision](./docs/text-and-vision.md) |
+| Speech-to-text | Built-in ONNX worker (`/v1/audio/transcriptions`, no `llama-server` needed) | [Speech-to-text](./docs/speech-to-text.md) |
+| Text-to-speech | Kokoro, Qwen3-TTS, Chatterbox, Fish, KittenTTS 2 (`/v1/audio/speech`, no `llama-server` needed) | [Text-to-speech](./docs/text-to-speech.md) |
 
 ```text
 OpenAI client / curl / drove chat / coding agent

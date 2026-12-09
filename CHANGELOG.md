@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.28.0 (2026-12-09)
+
 ### Changed
 
 - Automatically copied mouse-selected text across all read-only `drove chat`

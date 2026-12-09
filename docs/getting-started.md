@@ -25,6 +25,15 @@ Only serving audio? Go directly to [Speech-to-text](./speech-to-text.md) or
 
 ## 1. Install
 
+For an interactive guided setup (installs drove, `llama-server`, hardware-tuned
+config, `drove doctor`, a starter model, and optional background service):
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/cleanunicorn/drove/main/install.sh | bash
+```
+
+Or run `./install.sh` (`make setup`) from a git clone. To run each step manually instead:
+
 ```bash
 git clone https://github.com/cleanunicorn/drove.git
 cd drove

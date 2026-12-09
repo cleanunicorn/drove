@@ -51,6 +51,10 @@ here.
   already on `PATH` (Homebrew on macOS; auto-detected CUDA/ROCm/Vulkan/CPU
   release tarball into `~/.local/bin/llama-server` on Linux; supports
   `LLAMA_BACKEND=` and `LLAMA_FORCE=1`).
+- **Interactive setup wizard:** `./install.sh` (or `make setup`) — installs
+  `drove` and walks interactively through `llama.cpp`, `drove init --auto-tune`,
+  `drove doctor`, downloading a starter model, background service setup, shell
+  completions, and coding-agent integration (`--no-wizard` / `--wizard-only`).
 - **Lint:** `make lint` (`ruff check .`)
 - **Format:** `make fmt` (`ruff format .`)
 - **Type-check:** `make typecheck` (`mypy src/`, strict)

@@ -1,4 +1,4 @@
-.PHONY: install install-llama completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-llama setup completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -78,6 +78,9 @@ install-llama:
 		echo "[drove] error: python3 or uv is required to run make install-llama. Run make install first." >&2; \
 		exit 1; \
 	fi
+
+setup:
+	@./install.sh
 
 # ── Development ────────────────────────────────────────────────────────────────
 

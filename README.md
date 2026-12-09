@@ -22,14 +22,28 @@ drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon
 
 ## Install
 
-**Step 1 of 4** — on **Linux or macOS** (with Git and Make — no Python 3.14,
-[uv](https://docs.astral.sh/uv/), or `llama.cpp` pre-install required):
+**Interactive installer & setup wizard (fastest)** — one command on **Linux or macOS**
+(requires Git, Make, and `curl`; no Python 3.14, [uv](https://docs.astral.sh/uv/), or
+`llama.cpp` pre-install required):
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/cleanunicorn/drove/main/install.sh | bash
+```
+
+Installs `drove`, then walks you through installing `llama.cpp`, hardware-tuned
+config (`drove init --auto-tune`), checking readiness (`drove doctor`),
+downloading a starter model, and optionally enabling the background service,
+shell completions, and coding-agent integration. (From a checkout, run
+`./install.sh` or `make setup`; pass `--no-wizard` for a non-interactive install,
+or `--wizard-only` to re-run the wizard later.)
+
+**Or run the steps manually** (**Step 1 of 4**):
 
 ```bash
 git clone https://github.com/cleanunicorn/drove.git
 cd drove
 make install
-make install-llama   # installs llama-server if not already on PATH
+make install-llama   # installs llama-server if not on PATH (optional on Apple Silicon MLX / audio)
 ```
 
 When you see `[drove] installation complete` and `[drove] llama-server installed`
@@ -37,8 +51,9 @@ When you see `[drove] installation complete` and `[drove] llama-server installed
 
 - `make install` bootstraps `uv` if missing and installs Python 3.14 and `drove`
   into an isolated `uv` tool environment (leaving your system Python untouched),
-  with speech-to-text and Apple Silicon MLX extras (Linux skips `mlx-lm`
-  automatically; use `make install DROVE_EXTRAS=` for a minimal text-only install).
+  with speech-to-text and Apple Silicon MLX extras (Apple Silicon Macs get
+  `mlx-lm` automatically; Linux skips it; use `make install DROVE_EXTRAS=` for a
+  minimal text-only install).
 - `make install-llama` installs [`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
   via Homebrew on macOS (or a prebuilt release if Homebrew is absent) and via the
   latest matching CUDA/ROCm/Vulkan/CPU GitHub release on Linux into

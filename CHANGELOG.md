@@ -4,6 +4,11 @@
 
 ### Added
 
+- Added `install.sh` (`make setup`), an installer and interactive first-time
+  setup wizard that installs `drove` (and clones the repository when piped via
+  `curl | bash`), then prompts to install `llama.cpp`, write hardware-tuned
+  configuration, run `drove doctor`, download a starter model, enable the
+  background user service, install shell completions, and register a coding agent.
 - Added `make install-llama` (`scripts/install_llama.py`) to install `llama-server`
   automatically when not already on `PATH`, using Homebrew on macOS (with a
   GitHub release fallback) and auto-detected CUDA, ROCm, Vulkan, or CPU prebuilt

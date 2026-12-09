@@ -48,15 +48,22 @@ _CONTEXT_LENGTH_SUFFIX = ".context_length"
 _BLOCK_COUNT_SUFFIX = ".block_count"
 _EXPERT_COUNT_SUFFIX = ".expert_count"
 _EXPERT_USED_COUNT_SUFFIX = ".expert_used_count"
+_NEXTN_PREDICT_LAYERS_SUFFIX = ".nextn_predict_layers"
 
 #: Tensor name fragment identifying per-layer n-gram embeddings (e.g. Qwen4 Engram).
 _PLE_TENSOR_MARKER = "per_layer_token_embd"
+#: Tensor name fragment identifying routed MoE expert weights (--cpu-moe / --n-cpu-moe).
+# Routed expert tensors: ``ffn_{up,down,gate}_exps`` and chunked ``*_chexps``
+# (shared experts are ``*_shexp`` and stay on the GPU).
+_EXPERT_TENSOR_MARKERS = ("_exps", "_chexps")
 
 #: Default tensor-data alignment when ``general.alignment`` is absent.
 _DEFAULT_ALIGNMENT = 32
 
 #: Split GGUF shard name: <stem>-00001-of-00002.gguf
 _GGUF_SHARD_RE = re.compile(r"^(?P<stem>.+)-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
+#: Transformer block tensor prefix: blk.<index>.<rest>
+_BLOCK_TENSOR_RE = re.compile(r"^blk\.(?P<idx>\d+)\.")
 
 #: String keys read by ``read_model_metadata``.
 _METADATA_STRING_KEYS = frozenset(
@@ -187,32 +194,48 @@ def _scan_for_sliding_window(buf: mmap.mmap | bytes) -> bool | None:
     return False
 
 
-def _scan_tensors_for_ple(cur: _Cursor, tensor_count: int, alignment: int) -> tuple[bool, int]:
-    """Return (has PLE/Engram tensor, bytes those tensors occupy in this file).
+def _scan_tensors(
+    cur: _Cursor, tensor_count: int, alignment: int
+) -> tuple[bool, int, int, tuple[tuple[int, int], ...]]:
+    """Return (has_ple, ple_bytes, expert_bytes, per-block expert bytes) in this file.
 
     Tensor sizes come from the gap between consecutive data offsets (the last
     tensor runs to end of file), so no per-quantization block-size table is
     needed; alignment padding is counted with the tensor before it.
     """
-    entries: list[tuple[int, bool]] = []
+    entries: list[tuple[int, bool, bool, int]] = []
     for _ in range(tensor_count):
         name = cur.string()
         n_dims = cur.u32()
         cur.skip(n_dims * 8 + 4)  # dims (n_dims * uint64) + ggml_type (uint32)
-        entries.append((cur.u64(), _PLE_TENSOR_MARKER in name))
-    if not any(is_ple for _, is_ple in entries):
-        return False, 0
+        is_ple = _PLE_TENSOR_MARKER in name
+        is_exp = not is_ple and any(marker in name for marker in _EXPERT_TENSOR_MARKERS)
+        blk_idx = -1
+        if is_exp and (m := _BLOCK_TENSOR_RE.match(name)) is not None:
+            blk_idx = int(m.group("idx"))
+        entries.append((cur.u64(), is_ple, is_exp, blk_idx))
+    has_ple = any(is_ple for _, is_ple, _, _ in entries)
+    if not has_ple and not any(is_exp for _, _, is_exp, _ in entries):
+        return False, 0, 0, ()
 
     data_start = -(-cur.pos // alignment) * alignment
     data_len = max(0, cur.size - data_start)
     entries.sort()
     ple_bytes = 0
-    for i, (offset, is_ple) in enumerate(entries):
-        if not is_ple:
+    expert_bytes = 0
+    per_block: dict[int, int] = {}
+    for i, (offset, is_ple, is_exp, blk_idx) in enumerate(entries):
+        if not is_ple and not is_exp:
             continue
         end = entries[i + 1][0] if i + 1 < len(entries) else data_len
-        ple_bytes += max(0, min(end, data_len) - offset)
-    return True, ple_bytes
+        span = max(0, min(end, data_len) - offset)
+        if is_ple:
+            ple_bytes += span
+        else:
+            expert_bytes += span
+            if blk_idx >= 0:
+                per_block[blk_idx] = per_block.get(blk_idx, 0) + span
+    return has_ple, ple_bytes, expert_bytes, tuple(sorted(per_block.items()))
 
 
 @dataclass(frozen=True)
@@ -229,11 +252,22 @@ class ModelMetadata:
     has_ple: bool = False
     #: Bytes the PLE/Engram tensors occupy inside this file (0 when absent).
     ple_bytes: int = 0
+    #: Bytes routed MoE expert tensors (``*_exps*``) occupy inside this file (0 when absent).
+    expert_bytes: int = 0
+    #: Sorted ``(block_index, routed_expert_bytes)`` pairs inside this file.
+    expert_block_bytes: tuple[tuple[int, int], ...] = ()
+    #: Embedded Multi-Token Prediction layer count (``<arch>.nextn_predict_layers``).
+    nextn_predict_layers: int | None = None
 
     @property
     def is_moe(self) -> bool:
         """True when the GGUF declares routed Mixture-of-Experts weights."""
         return bool(self.expert_count and self.expert_count > 0)
+
+    @property
+    def has_mtp(self) -> bool:
+        """True when the GGUF embeds Multi-Token Prediction (NextN) layers."""
+        return bool(self.nextn_predict_layers and self.nextn_predict_layers > 0)
 
 
 def read_model_metadata(model_path: Path) -> ModelMetadata | None:
@@ -267,6 +301,7 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
     block_counts: dict[str, int] = {}
     expert_counts: dict[str, int] = {}
     expert_used_counts: dict[str, int] = {}
+    nextn_counts: dict[str, int] = {}
     alignment = _DEFAULT_ALIGNMENT
     for _ in range(kv_count):
         key = cur.string()
@@ -289,6 +324,10 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
             value = cur.read_int(value_type)
             if value:
                 expert_used_counts[key.removesuffix(_EXPERT_USED_COUNT_SUFFIX)] = value
+        elif key.endswith(_NEXTN_PREDICT_LAYERS_SUFFIX):
+            value = cur.read_int(value_type)
+            if value and value > 0:
+                nextn_counts[key.removesuffix(_NEXTN_PREDICT_LAYERS_SUFFIX)] = value
         elif key == "general.alignment":
             value = cur.read_int(value_type)
             if value and value > 0:
@@ -296,12 +335,15 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
         else:
             cur.skip_value(value_type)
 
-    has_ple, ple_bytes = False, 0
+    has_ple, ple_bytes, expert_bytes = False, 0, 0
+    expert_block_bytes: tuple[tuple[int, int], ...] = ()
     if tensor_count > 0:
         try:
-            has_ple, ple_bytes = _scan_tensors_for_ple(cur, tensor_count, alignment)
+            has_ple, ple_bytes, expert_bytes, expert_block_bytes = _scan_tensors(
+                cur, tensor_count, alignment
+            )
         except _MalformedGGUF:
-            has_ple, ple_bytes = False, 0
+            has_ple, ple_bytes, expert_bytes, expert_block_bytes = False, 0, 0, ()
 
     arch = strings.get("general.architecture")
     return ModelMetadata(
@@ -314,6 +356,9 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
         expert_used_count=_pick_arch_int(expert_used_counts, arch),
         has_ple=has_ple,
         ple_bytes=ple_bytes,
+        expert_bytes=expert_bytes,
+        expert_block_bytes=expert_block_bytes,
+        nextn_predict_layers=_pick_arch_int(nextn_counts, arch),
     )
 
 
@@ -325,19 +370,54 @@ class GGUFModelProfile:
     total_bytes: int
     ple_bytes: int = 0
     has_ple: bool = False
+    expert_bytes: int = 0
+    mmproj_bytes: int = 0
+    expert_block_bytes: tuple[tuple[int, int], ...] = ()
 
     @property
     def is_moe(self) -> bool:
         return self.metadata.is_moe
 
     @property
+    def has_mtp(self) -> bool:
+        return self.metadata.has_mtp
+
+    @property
     def active_weight_bytes(self) -> int:
         """Weight bytes excluding PLE/Engram tensors, which can stream lazily."""
         return max(0, self.total_bytes - self.ple_bytes)
 
+    @property
+    def routed_expert_bytes(self) -> int:
+        """Bytes occupied by routed MoE expert tensors (estimated at 80% when unscanned)."""
+        if not self.is_moe:
+            return 0
+        core_active = max(0, self.active_weight_bytes - self.mmproj_bytes)
+        if self.expert_bytes > 0:
+            return min(self.expert_bytes, core_active)
+        return int(core_active * 0.80)
 
-def gguf_shard_paths(model_path: Path) -> list[Path]:
-    """Return the model file followed by any sibling split GGUF shards."""
+    @property
+    def non_expert_bytes(self) -> int:
+        """Active weight bytes that stay on GPU during MoE expert offloading (incl. mmproj)."""
+        return max(0, self.active_weight_bytes - self.routed_expert_bytes)
+
+
+def _is_within_root(root: Path, candidate: Path) -> bool:
+    """True when *candidate* resolves (following symlinks) strictly inside *root*.
+
+    Mirrors ``model_store.is_within``; duplicated because model_store imports this module.
+    """
+    try:
+        resolved_root = root.resolve()
+        resolved_candidate = candidate.resolve()
+    except OSError, RuntimeError:
+        return False
+    return resolved_candidate != resolved_root and resolved_candidate.is_relative_to(resolved_root)
+
+
+def gguf_shard_paths(model_path: Path, *, models_dir: Path | None = None) -> list[Path]:
+    """Return the model file followed by any sibling split GGUF shards inside its directory."""
     shards: list[Path] = [model_path]
     match = _GGUF_SHARD_RE.match(model_path.name)
     if match:
@@ -350,6 +430,8 @@ def gguf_shard_paths(model_path: Path) -> list[Path]:
                 and f != model_path
                 and (m := _GGUF_SHARD_RE.match(f.name))
                 and m.group("stem") == stem
+                and _is_within_root(model_path.parent, f)
+                and (models_dir is None or _is_within_root(models_dir, f))
             )
             shards.extend(siblings)
         except OSError:
@@ -358,17 +440,40 @@ def gguf_shard_paths(model_path: Path) -> list[Path]:
 
 
 def inspect_gguf_model(
-    model_path: Path, *, ple_paths: Iterable[Path] = ()
+    model_path: Path,
+    *,
+    ple_paths: Iterable[Path] = (),
+    mmproj_path: Path | None = None,
+    models_dir: Path | None = None,
 ) -> GGUFModelProfile | None:
-    """Inspect a GGUF model, its split shards, and any configured ``--ple`` files."""
+    """Inspect a GGUF model, its split shards, and any configured ``--ple`` / ``--mmproj`` files."""
+    allowed_root = models_dir if models_dir is not None else model_path.parent
+    checked_ple: list[Path] = []
+    for ple_path in ple_paths:
+        if not _is_within_root(allowed_root, ple_path):
+            raise ValueError(
+                f"Companion path '{ple_path}' resolves outside {allowed_root}. "
+                "Place companion files inside the models directory."
+            )
+        checked_ple.append(ple_path)
+    if mmproj_path is not None and not _is_within_root(allowed_root, mmproj_path):
+        raise ValueError(
+            f"Companion path '{mmproj_path}' resolves outside {allowed_root}. "
+            "Place companion files inside the models directory."
+        )
+
     meta = read_model_metadata(model_path)
     if meta is None:
         return None
 
-    shards = gguf_shard_paths(model_path)
+    shards = gguf_shard_paths(model_path, models_dir=models_dir)
     total_bytes = 0
     ple_bytes = 0
+    expert_bytes = 0
+    mmproj_bytes = 0
     has_ple = False
+    block_experts: dict[int, int] = {}
+    blocks_complete = True
 
     for shard in shards:
         try:
@@ -377,12 +482,19 @@ def inspect_gguf_model(
             continue
         total_bytes += size
         shard_meta = meta if shard == model_path else read_model_metadata(shard)
-        if shard_meta is not None and shard_meta.has_ple:
-            has_ple = True
-            ple_bytes += shard_meta.ple_bytes
+        if shard_meta is None:
+            # A partial per-block table could under-offload; use the uniform estimate.
+            blocks_complete = False
+        else:
+            expert_bytes += shard_meta.expert_bytes
+            for blk_idx, blk_bytes in shard_meta.expert_block_bytes:
+                block_experts[blk_idx] = block_experts.get(blk_idx, 0) + blk_bytes
+            if shard_meta.has_ple:
+                has_ple = True
+                ple_bytes += shard_meta.ple_bytes
 
     seen = {s.resolve() for s in shards if s.exists()}
-    for ple_path in ple_paths:
+    for ple_path in checked_ple:
         if not ple_path.is_file():
             continue
         try:
@@ -397,9 +509,22 @@ def inspect_gguf_model(
         total_bytes += size
         ple_bytes += size
 
+    if mmproj_path is not None and mmproj_path.is_file():
+        try:
+            resolved = mmproj_path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                mmproj_bytes = mmproj_path.stat().st_size
+                total_bytes += mmproj_bytes
+        except OSError:
+            pass
+
     return GGUFModelProfile(
         metadata=meta,
         total_bytes=total_bytes,
         ple_bytes=ple_bytes,
         has_ple=has_ple,
+        expert_bytes=expert_bytes if blocks_complete else 0,
+        mmproj_bytes=mmproj_bytes,
+        expert_block_bytes=tuple(sorted(block_experts.items())) if blocks_complete else (),
     )

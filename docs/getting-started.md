@@ -56,7 +56,10 @@ install for [development checks](./contributing.md).
 drove init
 ```
 
-This writes and displays `~/.config/drove/config.toml`. If it already exists,
+This writes and displays `~/.config/drove/config.toml`. On Apple Silicon or
+Linux workstations, pass `drove init --auto-tune` (or run `drove tune --apply`
+later) to detect your GPU/Metal memory and CPU cores and enable automatic host
+and per-model tuning. If the config file already exists,
 keep your settings; `drove config` displays them. For a custom path, use
 `drove --config /path/to/config.toml init` and pass the same root option to
 subsequent commands, or set `DROVE_CONFIG`.

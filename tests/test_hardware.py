@@ -652,3 +652,252 @@ def test_detect_llama_capabilities_does_not_cache_a_failed_probe(
     assert second.probed is True and second.cpu_moe is True and second.fit is True
     assert hardware.detect_llama_capabilities("llama-server") is second  # now cached
     assert len(calls) == 2
+
+
+def test_parse_llama_capabilities_detects_draft_mtp() -> None:
+    from drove.hardware import _parse_llama_capabilities
+
+    modern = _parse_llama_capabilities(
+        "--spec-type none,draft-simple,draft-eagle3,draft-mtp,ngram-simple\n"
+    )
+    assert modern.draft_mtp is True
+
+    older = _parse_llama_capabilities("--spec-type none,draft-simple,ngram-simple\n")
+    assert older.draft_mtp is False
+
+
+def test_recommend_model_settings_uses_measured_expert_bytes_for_larger_moe_cache() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    # 10 GiB RTX 3080 running a 17.3 GiB MoE model where 16.3 GiB are routed experts
+    # and only 1.0 GiB are attention/shared layers (vs 3.46 GiB under a 20% heuristic).
+    rtx_3080 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=60 * GIB,
+        perf_cores=12,
+        gpu_backend="cuda",
+        gpu_vram_bytes=10 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3moe", block_count=48, expert_count=128),
+        total_bytes=int(17.3 * GIB),
+        expert_bytes=int(16.3 * GIB),
+    )
+    caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, moe_cache_cpu_share=True)
+    rec = recommend_model_settings(rtx_3080, profile, caps)
+    # 10 GiB VRAM - 1.0 GiB non-expert - 2.5 GiB reserve = 6.5 GiB (6656 MiB) cache.
+    assert rec.settings["moe_cache_mib"] == 6656
+
+
+def test_recommend_model_settings_partial_n_cpu_moe_when_moe_cache_unavailable() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    # Standard upstream llama-server with --cpu-moe and --n-cpu-moe, no --moe-cache-mib.
+    caps = LlamaServerCapabilities(cpu_moe=True, n_cpu_moe=True, moe_cache_mib=False)
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen35moe", block_count=40, expert_count=256),
+        total_bytes=22 * GIB,
+        expert_bytes=20 * GIB,  # 0.5 GiB/layer; 2 GiB non-expert
+    )
+    rtx_4090 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        perf_cores=12,
+        gpu_backend="cuda",
+        gpu_vram_bytes=24 * GIB,
+        gpu_count=1,
+    )
+    rec = recommend_model_settings(rtx_4090, profile, caps)
+    # 24 GiB VRAM - 2 GiB non-expert - 6 GiB reserve = 16 GiB → 32 of 40 MoE layers fit!
+    assert "cpu_moe" not in rec.settings
+    assert rec.settings["n_cpu_moe"] == 8
+    assert rec.settings["n_gpu_layers"] == -1
+
+    # On a 3 GiB card where non-expert layers fit (2 GiB <= 85%) but 0 expert layers
+    # fit after the 1.5 GiB KV reserve, fall back to cpu_moe = True.
+    tiny_gpu = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=3 * GIB,
+        gpu_count=1,
+    )
+    tiny_rec = recommend_model_settings(tiny_gpu, profile, caps)
+    assert tiny_rec.settings["cpu_moe"] is True
+    assert "n_cpu_moe" not in tiny_rec.settings
+
+
+def test_recommend_model_settings_oversized_moe_non_experts_falls_back_to_fit() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    # Huge MoE model whose non-expert layers alone (12 GiB) exceed an 8 GiB GPU.
+    gpu_8gb = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=128 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    huge_moe = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="deepseek2", block_count=61, expert_count=256),
+        total_bytes=160 * GIB,
+        expert_bytes=148 * GIB,  # non_expert_bytes = 12 GiB > 8 GiB * 0.85
+    )
+    caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, fit=True)
+    rec = recommend_model_settings(gpu_8gb, huge_moe, caps)
+    assert rec.settings["fit"] == "on"
+    assert "n_gpu_layers" in rec.clear_keys
+    assert "cpu_moe" not in rec.settings
+
+
+def test_recommend_model_settings_enables_lazy_mode_for_large_ple_on_high_ram_host() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    host_64gb = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=10 * GIB,
+        gpu_count=1,
+    )
+    caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, lazy_mode=True)
+    # 33 GiB total (< 70% of 64 GiB) with an 11 GiB PLE table (>= 4 GiB) still streams lazily.
+    big_ple = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4exp", expert_count=256, has_ple=True),
+        total_bytes=33 * GIB,
+        ple_bytes=11 * GIB,
+        has_ple=True,
+    )
+    rec_big = recommend_model_settings(host_64gb, big_ple, caps)
+    assert rec_big.settings["load_mode"] == "mmap"
+    assert rec_big.settings["lazy_mode"] == "on"
+
+    # Small 1.8 GiB PLE table on a 4.6 GiB model stays resident in memory.
+    small_ple = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="gemma4", has_ple=True),
+        total_bytes=int(4.6 * GIB),
+        ple_bytes=int(1.8 * GIB),
+        has_ple=True,
+    )
+    rec_small = recommend_model_settings(host_64gb, small_ple, caps)
+    assert "lazy_mode" not in rec_small.settings
+
+
+def test_recommend_model_settings_apple_silicon_overflow_and_embedded_mtp() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import (
+        LlamaServerCapabilities,
+        recommend_mlx_settings,
+        recommend_model_settings,
+    )
+
+    caps = LlamaServerCapabilities(fit=True, draft_mtp=True)
+    mac_128 = mac_studio_128gb()  # 96 GiB Metal ceiling
+
+    # Roomy model with embedded MTP layers gets spec_type = "draft-mtp".
+    mtp_model = GGUFModelProfile(
+        metadata=ModelMetadata(
+            architecture="qwen4exp", block_count=41, expert_count=256, nextn_predict_layers=1
+        ),
+        total_bytes=33 * GIB,
+        ple_bytes=11 * GIB,
+        has_ple=True,
+    )
+    roomy_rec = recommend_model_settings(mac_128, mtp_model, caps)
+    assert roomy_rec.settings["spec_type"] == "draft-mtp"
+
+    # Oversized model (>96 GiB Metal wired ceiling) enables --fit, q8_0 KV, and sysctl note,
+    # and omits draft-mtp because memory has no MTP headroom.
+    oversized = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3", block_count=80, nextn_predict_layers=1),
+        total_bytes=100 * GIB,
+    )
+    over_rec = recommend_model_settings(mac_128, oversized, caps)
+    assert over_rec.settings["fit"] == "on"
+    assert "n_gpu_layers" in over_rec.clear_keys
+    assert over_rec.settings["cache_type_k"] == "q8_0"
+    assert "spec_type" not in over_rec.settings
+    assert any("iogpu.wired_limit_mb" in note for note in over_rec.notes)
+
+    # MLX KV quantization triggers above 75% of Metal ceiling or with kv_quant=True,
+    # and never mistakes discrete Linux CUDA/ROCm VRAM for Apple Silicon Metal memory.
+    assert recommend_mlx_settings(mac_128, 20 * GIB).settings == {}
+    assert recommend_mlx_settings(mac_128, 20 * GIB, kv_quant=True).settings == {"mlx_kv_bits": 8}
+    assert recommend_mlx_settings(mac_128, 80 * GIB).settings == {"mlx_kv_bits": 8}
+    linux_8gb = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    assert recommend_mlx_settings(linux_8gb, 7 * GIB).settings == {}
+
+
+def test_partial_n_cpu_moe_accounts_for_leading_dense_and_trailing_mtp_blocks() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    # Blocks 0, 1, 2 are dense (no _exps); blocks 3..6 are MoE (2 GiB each = 8 GiB)
+    # plus block 7 is an MTP expert block (2 GiB), total 10 GiB experts + 2 GiB non-expert.
+    blocks = tuple((idx, 2 * GIB) for idx in range(3, 8))
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(
+            architecture="deepseek2", block_count=7, expert_count=256, nextn_predict_layers=1
+        ),
+        total_bytes=12 * GIB,
+        expert_bytes=10 * GIB,
+        expert_block_bytes=blocks,
+    )
+    # 12 GiB GPU: 2 GiB non-expert + 3 GiB reserve = 7 GiB left (fits 3 MoE blocks = 6 GiB).
+    # Offloading 2 MoE blocks (blocks 3 and 4) requires --n-cpu-moe 5 (blocks 0..4), NOT 2!
+    gpu_12 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=12 * GIB,
+        gpu_count=1,
+    )
+    caps = LlamaServerCapabilities(cpu_moe=True, n_cpu_moe=True, moe_cache_mib=False)
+    rec = recommend_model_settings(gpu_12, profile, caps)
+    assert rec.settings["n_cpu_moe"] == 5
+
+
+def test_ple_vram_accounting_without_override_tensor_or_lazy_mode() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+
+    gpu_24 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=24 * GIB,
+        gpu_count=1,
+    )
+    # 14 GiB core + 14 GiB PLE = 28 GiB total. Without --override-tensor or --lazy-mode,
+    # PLE lands on GPU with n_gpu_layers = -1, so --fit must activate and draft-mtp must not.
+    ple_heavy = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4exp", block_count=40, nextn_predict_layers=1),
+        total_bytes=28 * GIB,
+        ple_bytes=14 * GIB,
+        has_ple=True,
+    )
+    rec = recommend_model_settings(
+        gpu_24, ple_heavy, LlamaServerCapabilities(fit=True, draft_mtp=True)
+    )
+    assert rec.settings["fit"] == "on"
+    assert "n_gpu_layers" in rec.clear_keys
+    assert "spec_type" not in rec.settings

@@ -18,8 +18,11 @@ def _config_in_tmp(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     """No test reads the real config file: its saved tool approvals would leak into chat tests."""
+    from drove.config import Config
+
     config = tmp_path_factory.mktemp("config") / "config.toml"
     monkeypatch.setenv("DROVE_CONFIG", str(config))
+    monkeypatch.setitem(Config.model_config, "toml_file", str(config))
 
 
 @pytest.fixture(autouse=True)
@@ -39,5 +42,6 @@ def _neutral_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
         "drove.server_manager.detect_hardware",
         "drove.cli.main.detect_hardware",
         "drove.cli.doctor.detect_hardware",
+        "drove.cli.models.detect_hardware",
     ):
         monkeypatch.setattr(target, neutral)

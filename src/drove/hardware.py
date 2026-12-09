@@ -579,6 +579,7 @@ class LlamaServerCapabilities:
     lazy_mode: bool = False
     override_tensor: bool = False
     fit: bool = False
+    draft_mtp: bool = False
     # False when ``--help`` could not be run or printed no flags: the result says
     # nothing about the binary and must not be cached as if it did.
     probed: bool = False
@@ -591,6 +592,9 @@ def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
     # Whole-flag matches only: "--cpu-moe" must not match "--n-cpu-moe", nor
     # "--fit" match "--fit-target".
     present = set(re.findall(r"(?<![\w-])--[a-z0-9][\w-]*", help_text))
+    draft_mtp = "--spec-type" in present and bool(
+        re.search(r"(?<![\w-])draft-mtp(?![\w-])", help_text)
+    )
     return LlamaServerCapabilities(
         cpu_moe="--cpu-moe" in present,
         n_cpu_moe="--n-cpu-moe" in present,
@@ -599,6 +603,7 @@ def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
         lazy_mode="--lazy-mode" in present,
         override_tensor="--override-tensor" in present,
         fit="--fit" in present,
+        draft_mtp=draft_mtp,
         probed=bool(present),
     )
 
@@ -651,9 +656,11 @@ def recommend_model_settings(
 ) -> ModelTuningRecommendation:
     """Compute per-model tuning settings for a GGUF model on *hw*.
 
-    Handles MoE expert CPU offloading + GPU LRU expert caching on discrete GPUs
-    when weights exceed VRAM, lazy SSD streaming for large PLE/Engram tables,
-    and automatic layer fitting for oversized dense models.
+    Handles MoE expert CPU offloading + GPU LRU expert caching (or partial
+    ``--n-cpu-moe`` layer offloading) on discrete GPUs when weights exceed VRAM,
+    lazy SSD streaming for large PLE/Engram tables, Apple Silicon unified-memory
+    pressure, embedded Multi-Token Prediction, and automatic layer fitting for
+    oversized models.
     """
     settings: dict[str, Any] = {}
     reasons: dict[str, str] = {}
@@ -666,74 +673,121 @@ def recommend_model_settings(
     vram = hw.gpu_vram_bytes if is_discrete_gpu else 0
     gpu_count = max(1, hw.gpu_count)
     device_vram = vram // gpu_count
+    metal_budget = hw.effective_gpu_budget_bytes if hw.is_apple_silicon else 0
+    gpu_budget = metal_budget if hw.is_apple_silicon else vram
     ram = hw.total_memory_bytes
     active_bytes = profile.active_weight_bytes
     total_bytes = profile.total_bytes
+    non_expert_bytes = profile.non_expert_bytes
 
     # 1. Large PLE / Engram lookup tables (e.g. Qwen4's per_layer_token_embd).
-    if profile.has_ple:
-        if ram > 0 and total_bytes > int(ram * 0.70):
-            if capabilities.lazy_mode:
-                settings["load_mode"] = "mmap"
-                reasons["load_mode"] = (
-                    "Memory-map weights so lazy PLE/Engram reads stream from disk"
-                )
-                settings["lazy_mode"] = "on"
-                reasons["lazy_mode"] = (
-                    "Stream large PLE/Engram rows on demand from SSD instead of filling RAM"
-                )
-            else:
-                notes.append(
-                    "Upgrade llama-server for --lazy-mode so the PLE/Engram table can "
-                    "stream from SSD instead of filling host RAM."
-                )
+    # Multi-GiB sparse n-gram tables (>=4 GiB) or models exceeding 70% of RAM
+    # stream on demand via mmap rather than faulting the entire table into RAM.
+    if profile.has_ple and (
+        profile.ple_bytes >= 4 * _GIB or (ram > 0 and total_bytes > int(ram * 0.70))
+    ):
+        if capabilities.lazy_mode:
+            settings["load_mode"] = "mmap"
+            reasons["load_mode"] = "Memory-map weights so lazy PLE/Engram reads stream from disk"
+            settings["lazy_mode"] = "on"
+            reasons["lazy_mode"] = (
+                "Stream large PLE/Engram rows on demand from SSD instead of filling RAM"
+            )
+        else:
+            notes.append(
+                "Upgrade llama-server for --lazy-mode so the PLE/Engram table can "
+                "stream from SSD instead of filling host RAM."
+            )
 
-    # 2. Weights exceeding discrete GPU VRAM.
-    exceeds_vram = is_discrete_gpu and active_bytes > int(vram * 0.85)
+    # PLE tensors stay off the GPU only when --override-tensor or --lazy-mode is active.
+    ple_stays_off_discrete_gpu = (
+        not profile.has_ple or capabilities.override_tensor or settings.get("lazy_mode") == "on"
+    )
+    discrete_gpu_weights = active_bytes if ple_stays_off_discrete_gpu else total_bytes
+    metal_weights = (
+        active_bytes if (not profile.has_ple or settings.get("lazy_mode") == "on") else total_bytes
+    )
+
+    # 2. Weights exceeding discrete GPU VRAM or Apple Silicon Metal wired memory.
+    exceeds_vram = is_discrete_gpu and discrete_gpu_weights > int(vram * 0.85)
     if exceeds_vram and profile.is_moe:
-        if capabilities.cpu_moe:
+        non_expert_gpu = (
+            non_expert_bytes if ple_stays_off_discrete_gpu else non_expert_bytes + profile.ple_bytes
+        )
+        non_experts_fit = non_expert_gpu <= int(vram * 0.85)
+        vram_reserve = max(1536 * _MIB, int(device_vram * 0.25))
+        if non_experts_fit and capabilities.cpu_moe and capabilities.moe_cache_mib:
             settings["n_gpu_layers"] = -1
             reasons["n_gpu_layers"] = "Keep attention, shared layers, and KV cache on the GPU"
             settings["cpu_moe"] = True
             reasons["cpu_moe"] = (
                 "Offload routed MoE experts to host RAM so active layers fit in VRAM"
             )
-            if capabilities.moe_cache_mib:
-                est_non_expert = int(active_bytes * 0.20) // gpu_count
-                vram_reserve = max(1536 * _MIB, int(device_vram * 0.25))
-                free_for_cache = device_vram - est_non_expert - vram_reserve
-                cache_mib = (free_for_cache // (256 * _MIB)) * 256
-                if cache_mib >= 512:
-                    settings["moe_cache_mib"] = cache_mib
-                    reasons["moe_cache_mib"] = (
-                        f"Pin hot MoE experts in a {cache_mib} MiB GPU LRU cache"
+            per_device_non_expert = non_expert_gpu // gpu_count
+            free_for_cache = device_vram - per_device_non_expert - vram_reserve
+            cache_mib = (free_for_cache // (256 * _MIB)) * 256
+            if cache_mib >= 512:
+                settings["moe_cache_mib"] = cache_mib
+                reasons["moe_cache_mib"] = f"Pin hot MoE experts in a {cache_mib} MiB GPU LRU cache"
+                if (
+                    capabilities.moe_cache_cpu_share
+                    and device_vram <= 12 * _GIB
+                    and (hw.perf_cores or 0) >= 4
+                ):
+                    settings["moe_cache_cpu_share"] = 0.5
+                    reasons["moe_cache_cpu_share"] = (
+                        "Compute half of MoE cache misses on CPU to reduce PCIe stalls"
                     )
-                    if (
-                        capabilities.moe_cache_cpu_share
-                        and device_vram <= 12 * _GIB
-                        and (hw.perf_cores or 0) >= 4
-                    ):
-                        settings["moe_cache_cpu_share"] = 0.5
-                        reasons["moe_cache_cpu_share"] = (
-                            "Compute half of MoE cache misses on CPU to reduce PCIe stalls"
-                        )
-            else:
+        elif non_experts_fit and (capabilities.n_cpu_moe or capabilities.cpu_moe):
+            free_for_experts = vram - non_expert_gpu - vram_reserve * gpu_count
+            cpu_layers, gpu_moe_layers, total_moe_layers = (
+                _plan_partial_cpu_moe(profile, free_for_experts)
+                if capabilities.n_cpu_moe
+                else (0, 0, 0)
+            )
+            if cpu_layers > 0 and gpu_moe_layers >= 1:
+                settings["n_gpu_layers"] = -1
+                reasons["n_gpu_layers"] = "Keep attention, shared layers, and KV cache on the GPU"
+                settings["n_cpu_moe"] = cpu_layers
+                reasons["n_cpu_moe"] = (
+                    f"Offload MoE experts in blocks 0-{cpu_layers - 1} "
+                    f"({total_moe_layers - gpu_moe_layers} MoE layer(s)) to host RAM; "
+                    f"keep {gpu_moe_layers} of {total_moe_layers} MoE layer(s) in VRAM"
+                )
+            elif capabilities.cpu_moe:
+                settings["n_gpu_layers"] = -1
+                reasons["n_gpu_layers"] = "Keep attention, shared layers, and KV cache on the GPU"
+                settings["cpu_moe"] = True
+                reasons["cpu_moe"] = (
+                    "Offload routed MoE experts to host RAM so active layers fit in VRAM"
+                )
                 notes.append(
                     "Upgrade llama-server for --moe-cache-mib to cache hot MoE experts in VRAM."
                 )
-            if device_vram <= 12 * _GIB:
-                settings["cache_type_k"] = "q8_0"
-                reasons["cache_type_k"] = (
-                    "Halve K-cache VRAM so more memory stays free for MoE experts and context"
-                )
-                settings["cache_type_v"] = "q8_0"
-                reasons["cache_type_v"] = (
-                    "Halve V-cache VRAM so more memory stays free for MoE experts and context"
-                )
+            elif capabilities.fit:
+                clear_keys.append("n_gpu_layers")
+                settings["fit"] = "on"
+                reasons["fit"] = "Auto-fit layers and context into available GPU VRAM"
         elif capabilities.fit:
             clear_keys.append("n_gpu_layers")
             settings["fit"] = "on"
-            reasons["fit"] = "Auto-fit layers and context into available GPU VRAM"
+            reasons["fit"] = (
+                "Non-expert layers alone exceed VRAM; let llama-server fit layers automatically"
+                if not non_experts_fit
+                else "Auto-fit layers and context into available GPU VRAM"
+            )
+
+        if device_vram <= 12 * _GIB and (
+            "cpu_moe" in settings or "n_cpu_moe" in settings or settings.get("fit") == "on"
+        ):
+            settings["cache_type_k"] = "q8_0"
+            reasons["cache_type_k"] = (
+                "Halve K-cache VRAM so more memory stays free for MoE experts and context"
+            )
+            settings["cache_type_v"] = "q8_0"
+            reasons["cache_type_v"] = (
+                "Halve V-cache VRAM so more memory stays free for MoE experts and context"
+            )
     elif exceeds_vram:
         if capabilities.fit:
             clear_keys.append("n_gpu_layers")
@@ -746,6 +800,26 @@ def recommend_model_settings(
             reasons["cache_type_k"] = "Halve K-cache VRAM on a <=12 GiB GPU"
             settings["cache_type_v"] = "q8_0"
             reasons["cache_type_v"] = "Halve V-cache VRAM on a <=12 GiB GPU"
+    elif hw.is_apple_silicon and metal_budget > 0 and metal_weights > int(metal_budget * 0.85):
+        if metal_weights > metal_budget and capabilities.fit:
+            clear_keys.append("n_gpu_layers")
+            settings["fit"] = "on"
+            reasons["fit"] = (
+                "Weights exceed the Metal wired-memory ceiling; fit layers automatically"
+            )
+            if hw.recommended_wired_limit_mb is not None:
+                notes.append(
+                    "Raise macOS Metal wired memory for full GPU offload: "
+                    f"sudo sysctl iogpu.wired_limit_mb={hw.recommended_wired_limit_mb}"
+                )
+        settings["cache_type_k"] = "q8_0"
+        reasons["cache_type_k"] = (
+            "Halve K-cache memory so weights and context fit within Metal wired memory"
+        )
+        settings["cache_type_v"] = "q8_0"
+        reasons["cache_type_v"] = (
+            "Halve V-cache memory so weights and context fit within Metal wired memory"
+        )
 
     # Fitting GPU layers bails out if tensor placement is already overridden.
     if (
@@ -758,7 +832,29 @@ def recommend_model_settings(
         settings["override_tensor"] = ["per_layer_token_embd=CPU"]
         reasons["override_tensor"] = "Keep the PLE/Engram lookup table out of scarce GPU VRAM"
 
-    # 3. Explicit KV quantization request (e.g. `drove tune <model> --kv-quant`).
+    # 3. Embedded Multi-Token Prediction (e.g. Qwen4 / Qwen3.8 nextn_predict_layers),
+    # enabled only when no VRAM overflow tuning was needed and memory leaves >=30% headroom
+    # for the MTP draft context (counting PLE in GPU memory unless lazy_mode or override_tensor
+    # kept it off the GPU).
+    if (
+        profile.has_mtp
+        and capabilities.draft_mtp
+        and "fit" not in settings
+        and "cpu_moe" not in settings
+        and "n_cpu_moe" not in settings
+    ):
+        ple_off_gpu = settings.get("lazy_mode") == "on" or "override_tensor" in settings
+        gpu_resident_bytes = active_bytes if ple_off_gpu else total_bytes
+        has_headroom = (gpu_budget > 0 and gpu_resident_bytes <= int(gpu_budget * 0.70)) or (
+            not hw.has_gpu and ram > 0 and total_bytes <= int(ram * 0.60)
+        )
+        if has_headroom:
+            settings["spec_type"] = "draft-mtp"
+            reasons["spec_type"] = (
+                "Enable embedded Multi-Token Prediction layers for faster generation"
+            )
+
+    # 4. Explicit KV quantization request (e.g. `drove tune <model> --kv-quant`).
     if kv_quant:
         settings.setdefault("cache_type_k", "q8_0")
         reasons.setdefault(
@@ -775,6 +871,147 @@ def recommend_model_settings(
         clear_keys=tuple(clear_keys),
         notes=tuple(notes),
     )
+
+
+def _plan_partial_cpu_moe(
+    profile: GGUFModelProfile,
+    free_for_experts: int,
+) -> tuple[int, int, int]:
+    """Return ``(n_cpu_moe, gpu_moe_layers, total_moe_layers)`` fitting *free_for_experts*.
+
+    ``llama-server --n-cpu-moe N`` offloads MoE experts in blocks ``0 .. N - 1``.
+    When per-block expert byte sizes were scanned from the GGUF, picks the exact
+    block cutoff ``N`` so leading dense blocks (e.g. DeepSeek) and trailing MTP
+    expert blocks are accounted for; falls back to uniform ``block_count`` division
+    for synthetic profiles without scanned tensors.
+    """
+    if free_for_experts <= 0:
+        return 0, 0, 0
+    if profile.expert_block_bytes:
+        blocks = profile.expert_block_bytes
+        total_moe = len(blocks)
+        if total_moe <= 1:
+            return 0, 0, total_moe
+        remaining = sum(sz for _, sz in blocks)
+        if remaining <= free_for_experts:
+            # Every scanned block fits, yet the model overflowed VRAM: the block
+            # table is incomplete (experts without a ``blk.N.`` prefix), so any
+            # cutoff would be a guess. Let the caller fall back to cpu_moe/fit.
+            return 0, 0, total_moe
+        for pos, (blk_idx, sz) in enumerate(blocks):
+            remaining -= sz
+            gpu_moe = total_moe - (pos + 1)
+            if gpu_moe >= 1 and remaining <= free_for_experts:
+                return blk_idx + 1, gpu_moe, total_moe
+        return 0, 0, total_moe
+
+    block_count = profile.metadata.block_count or 0
+    routed = profile.routed_expert_bytes
+    if block_count <= 1 or routed <= 0:
+        return 0, 0, block_count
+    bytes_per_layer = routed / block_count
+    gpu_moe_layers = min(block_count - 1, int(free_for_experts // bytes_per_layer))
+    if gpu_moe_layers < 1:
+        return 0, 0, block_count
+    return block_count - gpu_moe_layers, gpu_moe_layers, block_count
+
+
+def recommend_mlx_settings(
+    hw: HardwareProfile,
+    weight_bytes: int,
+    *,
+    kv_quant: bool = False,
+) -> ModelTuningRecommendation:
+    """Compute per-model tuning settings for an Apple Silicon MLX model on *hw*."""
+    settings: dict[str, Any] = {}
+    reasons: dict[str, str] = {}
+    metal_budget = hw.effective_gpu_budget_bytes if hw.is_apple_silicon else 0
+    if metal_budget > 0 and weight_bytes > int(metal_budget * 0.75):
+        settings["mlx_kv_bits"] = 8
+        reasons["mlx_kv_bits"] = (
+            "Quantize MLX KV cache to 8-bit so weights and long context fit Metal memory"
+        )
+    elif kv_quant:
+        settings["mlx_kv_bits"] = 8
+        reasons["mlx_kv_bits"] = "Halve MLX KV-cache memory bandwidth with near-lossless 8-bit KV"
+    return ModelTuningRecommendation(settings=settings, reasons=reasons)
+
+
+def resolve_llama_tuning_layer(
+    *,
+    auto_tune: bool,
+    hardware: HardwareProfile,
+    tuning: ModelTuningRecommendation | None,
+    llama_overrides: dict[str, Any],
+    llama_fields_set: set[str],
+    llama_field_defaults: dict[str, Any],
+    global_dict: dict[str, Any],
+    model_dict: dict[str, Any],
+    raw_overrides: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], bool, bool]:
+    """Return ``(auto_defaults, effective_llama_overrides, dropped_v_cache, blocked_fit_ngl)``."""
+    from drove.model_config import has_explicit_speculative
+
+    effective_llama = dict(llama_overrides)
+    explicit_fit = raw_overrides.get("fit", model_dict.get("fit", global_dict.get("fit")))
+    explicit_fit_off = explicit_fit == "off"
+    pre_explicit = {**effective_llama, **global_dict, **model_dict, **raw_overrides}
+    has_user_tensor_override = (
+        pre_explicit.get("cpu_moe") is True
+        or pre_explicit.get("n_cpu_moe") is not None
+        or bool(pre_explicit.get("override_tensor"))
+    )
+
+    clear_keys: set[str] = set()
+    if auto_tune and tuning is not None and not explicit_fit_off and not has_user_tensor_override:
+        clear_keys.update(tuning.clear_keys)
+    if explicit_fit == "on":
+        clear_keys.add("n_gpu_layers")
+    for key in sorted(clear_keys):
+        if key not in llama_fields_set or effective_llama.get(key) == llama_field_defaults.get(key):
+            effective_llama.pop(key, None)
+
+    user_explicit = {**effective_llama, **global_dict, **model_dict, **raw_overrides}
+    auto_defaults: dict[str, Any] = {}
+    dropped_v_cache = False
+    blocked_fit_ngl = False
+    if auto_tune:
+        auto_defaults = dict(hardware.recommended_llama_defaults())
+        if tuning is not None:
+            if not explicit_fit_off and not has_user_tensor_override:
+                for key in tuning.clear_keys:
+                    auto_defaults.pop(key, None)
+            rec_settings = {k: v for k, v in tuning.settings.items() if k not in raw_overrides}
+            if has_user_tensor_override and explicit_fit != "on":
+                rec_settings.pop("fit", None)
+            if explicit_fit == "on":
+                rec_settings.pop("override_tensor", None)
+            if "n_cpu_moe" in user_explicit:
+                rec_settings.pop("cpu_moe", None)
+                rec_settings.pop("moe_cache_mib", None)
+                rec_settings.pop("moe_cache_cpu_share", None)
+            if "cpu_moe" in user_explicit:
+                rec_settings.pop("n_cpu_moe", None)
+            if user_explicit.get("cpu_moe") is False:
+                rec_settings.pop("moe_cache_mib", None)
+                rec_settings.pop("moe_cache_cpu_share", None)
+            if has_explicit_speculative(user_explicit):
+                rec_settings.pop("spec_type", None)
+            blocked_fit_ngl = (
+                rec_settings.get("fit") == "on"
+                and "fit" not in user_explicit
+                and "n_gpu_layers" in user_explicit
+            )
+            effective_flash_attn = user_explicit.get("flash_attn", auto_defaults.get("flash_attn"))
+            if "cache_type_v" not in user_explicit and drop_flash_attn_dependent(
+                rec_settings, effective_flash_attn
+            ):
+                dropped_v_cache = True
+            auto_defaults.update(rec_settings)
+        if explicit_fit == "on":
+            auto_defaults.pop("n_gpu_layers", None)
+
+    return auto_defaults, effective_llama, dropped_v_cache, blocked_fit_ngl
 
 
 # KV cache types llama-server accepts for V without Flash Attention.

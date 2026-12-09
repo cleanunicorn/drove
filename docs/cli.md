@@ -5,14 +5,16 @@
 Use `drove <command> --help` for the complete option list. Root options precede
 the command; subcommand options follow it.
 
-[Commands](#core-commands) · [Chat](#chat-model-selection) · [Config](#config-management) · [Models](#models-management) ·
+[Commands](#core-commands) · [Tuning](#hardware-diagnostics-and-tuning) · [Chat](#chat-model-selection) · [Config](#config-management) · [Models](#models-management) ·
 [Agents](#coding-agent-integration) · [Completions](#shell-completions) · [Output](#output)
 
 ## Core commands
 
 | Command | Purpose | Useful options |
 | --- | --- | --- |
-| `drove init` | Write the config file with defaults | `-f, --force` overwrites |
+| `drove init` | Write the config file with defaults | `-f, --force` overwrites, `--auto-tune` writes detected hardware defaults |
+| `drove doctor` | Inspect hardware, GPU/Metal limits, backends, and effective budgets | — |
+| `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
@@ -48,6 +50,66 @@ logs to stderr as before.
 
 For walkthroughs, see [Managing models](./models.md),
 [Text and vision](./text-and-vision.md), and [Running drove](./operations.md).
+
+## Hardware diagnostics and tuning
+
+`drove doctor` inspects the current machine (RAM, physical/performance and
+efficiency CPU cores, Apple Silicon Metal wired-memory ceiling or Linux
+NVIDIA CUDA / AMD ROCm VRAM), checks installed backends (`llama-server`,
+`mlx-lm`, `onnx-asr` execution providers, `uv`, `ffmpeg`), and prints the
+active configuration including auto-tuned eviction limits and macOS
+`iogpu.wired_limit_mb` recommendations.
+
+`drove tune` operates in three modes:
+
+- **Host-wide tuning (`drove tune`):** previews recommended `config.toml`
+  settings for Apple Silicon or Linux (`auto_tune = true`, `max_loaded_models`,
+  `max_memory`, and `[llama_server]` defaults). Add `--apply` to write them to
+  the selected `config.toml`. If no multi-model weight budget fits the detected
+  hardware, `--apply` restores single-model residency (`max_loaded_models = 1`,
+  `max_memory = "0"`).
+- **Single-model tuning (`drove tune MODEL`):** inspects a downloaded GGUF
+  model's architecture, shards, `mmproj` vision projector, `ple` files, and
+  `llama-server --help` capabilities (or an Apple Silicon MLX model's weight
+  size) and previews model-specific sidecar recommendations alongside host
+  `auto_tune` defaults. Add `--apply` to write only the model-specific keys into
+  the model's sidecar TOML.
+- **Batch model tuning (`drove tune --all`):** previews or applies (`--apply`)
+  per-model sidecar tuning across every installed GGUF and MLX model, skipping
+  speech-to-text and text-to-speech models. Cannot be combined with a `MODEL`
+  argument or `--keep-loaded`.
+
+```bash
+drove doctor
+drove tune --apply                          # tune host-wide config.toml and enable auto_tune
+drove tune qwen4                            # preview per-model plan for one model
+drove tune qwen4 --kv-quant --apply         # persist per-model sidecar with 8-bit KV cache
+drove tune --all --apply                    # persist sidecar tuning for all GGUF/MLX models
+drove tune qwen4 --vram 24GiB               # simulate a 24 GiB Linux GPU workstation
+drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon Mac
+```
+
+| `tune` option | Meaning |
+| --- | --- |
+| `--all` | Run per-model tuning across all installed GGUF and MLX models. |
+| `--apply` | Write recommended settings to `config.toml` (host mode) or model sidecar TOML(s) (`MODEL` or `--all`). |
+| `--kv-quant` | Recommend 8-bit KV cache quantization (`cache_type_k`/`cache_type_v = "q8_0"` on GGUF when Flash Attention allows V quantization; `mlx_kv_bits = 8` on MLX). |
+| `--keep-loaded` | Host mode only: set `idle_timeout_seconds = 0` so loaded models stay warm until evicted. |
+| `--memory SIZE` | Simulate system or unified RAM (e.g. `64GiB`, `128GiB`). |
+| `--vram SIZE` | Simulate discrete Linux GPU VRAM (e.g. `12GiB`, `24GiB`, `48GiB`). |
+| `--platform auto\|macos\|linux` | Target OS profile (`auto` uses the current host; `--vram` implies `linux`, `--wired-limit-mb` implies `macos`). |
+| `--wired-limit-mb MB` | Simulate macOS `iogpu.wired_limit_mb` (`0` = default ~75% Metal ceiling). |
+| `--perf-cores N` | Override detected physical/performance core count for `threads`. |
+
+When writing a sidecar, `drove tune` never duplicates host-wide `auto_tune`
+defaults into the sidecar and never overwrites keys already set in
+`config.toml [llama_server]`, `_global.toml`, or `extra_args`. It keeps a
+non-MTP speculative decoding choice already in the sidecar, but clears a
+sidecar `spec_type = "draft-mtp"` that conflicts with a host-wide draft model
+or n-gram setting, and it does not write `fit = "on"` while a host-wide
+`cpu_moe`, `n_cpu_moe`, or `override_tensor` is set. See
+[Tune a model automatically](./models.md#tune-a-model-automatically) for the
+underlying MoE, PLE/Engram, MTP, `--fit`, and MLX heuristics.
 
 ## Chat model selection
 
@@ -988,6 +1050,8 @@ Default reports prioritize the next decision; detail is available on demand:
 
 | Command | Default view | More detail |
 | --- | --- | --- |
+| `doctor` | Platform, RAM, CPU topology, GPU/Metal budget, backend availability, effective eviction limits, actionable hints | — |
+| `tune [MODEL]` | Target hardware summary, current vs recommended settings table with reasons | `--all`: batch across all GGUF/MLX models; `--apply`: write changes |
 | `server status` | Endpoint, uptime, active requests, errors, network exposure (non-loopback bind only), loaded models, approximate idle-unload countdown | `--verbose` / `-V`: listen address, load/idle durations, backend memory/CPU, token counts, speed, first-token latency |
 | `models list` | Name, capability, size, total disk usage | `--verbose` / `-V`: storage directory, custom-config indicator, download origin/files |
 | `models info <name>` | Capabilities, size/file count, origin, quantization, explicit model overrides | `--verbose` / `-V`: local paths and downloaded file inventory |

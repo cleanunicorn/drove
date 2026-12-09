@@ -214,6 +214,13 @@ description: Fix a GitHub issue
 Fix issue #$ARGUMENTS: reproduce it with a failing test, then fix it.
 ```
 
+Typing `/` lists built-in and custom commands and skills. Up/Down choose one and
+**Enter** (or a click) runs it at once. A command that needs an argument
+(`/rename`, or a custom command whose text uses `$ARGUMENTS`) is filled in instead
+so you can type it, and `/clear`, `/new` and `/undo` are filled in so a second
+Enter confirms them; typed in full, any of these runs as typed. **Tab** fills in
+any command so you can add arguments.
+
 `/fix-issue 42` then sends `Fix issue #42: reproduce it …`. The file is read
 again each time you use the command (up to 64 KiB), so edits apply without
 restarting the chat.

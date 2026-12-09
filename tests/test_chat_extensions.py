@@ -13,6 +13,7 @@ from drove.chat_extensions import (
     parse_front_matter,
     skill_message,
     skills_section,
+    takes_arguments,
 )
 from drove.project_context import discover_project_context
 
@@ -101,6 +102,16 @@ def test_command_file_is_read_again_at_use_time(tmp_path):
     assert expand_command(command, "text") == "new text"
     path.unlink()
     assert expand_command(command, "text") is None
+
+
+def test_takes_arguments_reads_the_body_at_use_time(tmp_path):
+    (tmp_path / "fix.md").write_text("---\ndescription: Fix $ARGUMENTS\n---\nFix it.")
+    [command] = discover_commands(tmp_path, "user")
+    assert not takes_arguments(command)  # a placeholder in front matter is not sent
+    command.path.write_text("Fix issue #$ARGUMENTS.")
+    assert takes_arguments(command)
+    command.path.unlink()
+    assert not takes_arguments(command)
 
 
 def test_project_command_symlinked_out_of_the_root_is_ignored(tmp_path):

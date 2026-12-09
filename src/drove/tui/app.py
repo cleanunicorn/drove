@@ -36,6 +36,7 @@ from drove.chat_extensions import (
     expand_command,
     one_line,
     skill_message,
+    takes_arguments,
 )
 from drove.chat_images import (
     ImageAttachment,
@@ -767,6 +768,20 @@ class ChatApp(App[None]):
         "/diff": "/diff [all] — file changes since your last message (or session start)",
     }
 
+    # Built-ins that do nothing useful without an argument: Enter on a partly typed one
+    # in autocomplete fills it in (with a trailing space) instead of running it.
+    _ARGUMENT_REQUIRED = frozenset({"/rename"})
+    # Commands that discard work run from autocomplete only when typed in full: Enter
+    # on a partly typed one fills it in, and a second Enter runs it.
+    _CONFIRM_BY_NAME = frozenset({"/clear", "/new", "/undo"})
+
+    def _needs_argument(self, cmd: str) -> bool:
+        """Whether Enter in autocomplete should fill *cmd* in rather than run it."""
+        if cmd in self._COMMANDS:
+            return cmd in self._ARGUMENT_REQUIRED
+        entry = self._custom_entries().get(cmd)
+        return isinstance(entry, CustomCommand) and takes_arguments(entry)
+
     def _custom_candidates(self) -> list[CustomCommand | Skill]:
         """Every custom command and skill in precedence order.
 
@@ -931,6 +946,7 @@ class ChatApp(App[None]):
                 "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
                 "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
                 "Paste or drop an image file to attach it · Delete removes a focused image\n"
+                "/ lists commands: Enter or a click runs one · Tab fills it in to add arguments\n"
                 "Start with // to send literal text beginning with /\n"
                 "@ picks a file path from the working directory (Tab/Enter insert, Esc closes)\n"
                 "!cmd runs cmd with /bin/sh here and sends its output with your next message\n"
@@ -1532,10 +1548,24 @@ class ChatApp(App[None]):
     # ── Input handling ──────────────────────────────────────────────────────────
 
     def action_submit(self) -> None:
-        if self._autocomplete_mode == "file" and self._autocomplete_visible():
-            self._accept_autocomplete()
-            return
         textarea = self.query_one("#user-input", ChatInput)
+        if self._autocomplete_visible():
+            if self._autocomplete_mode == "file":
+                self._accept_autocomplete()
+                return
+            # Enter takes the highlighted command and runs it. A partly typed command
+            # that needs an argument is filled in instead, so the argument comes next,
+            # and a partly typed command that discards work is filled in to confirm;
+            # typed in full, either runs as typed (and explains its usage).
+            command = self._highlighted_option()
+            if command is not None and command != textarea.text.lower():
+                # Only a changed draft is rewritten: a rewrite reopens the suggestions.
+                if self._needs_argument(command):
+                    self._fill_command(f"{command} ")
+                    return
+                self._fill_command(command)
+                if command in self._CONFIRM_BY_NAME:
+                    return
         text = textarea.text.strip()
         if not text and not self._attachments:
             return
@@ -1813,7 +1843,7 @@ class ChatApp(App[None]):
                         entry.description or str(entry.path), AUTOCOMPLETE_DESCRIPTION_LIMIT
                     )
                     matches.append((cmd, f"{label}: {detail}"))
-            self._show_autocomplete(matches)
+            self._show_autocomplete(matches, prefix)
             return
         self._update_mention()
 
@@ -1882,7 +1912,7 @@ class ChatApp(App[None]):
         self._mentioning = False
         self._hide_autocomplete()
 
-    def _show_autocomplete(self, matches: list[tuple[str, str]]) -> None:
+    def _show_autocomplete(self, matches: list[tuple[str, str]], typed: str = "") -> None:
         ac = self.query_one("#autocomplete", OptionList)
         ac.clear_options()
         if not matches:
@@ -1892,7 +1922,8 @@ class ChatApp(App[None]):
         for cmd, desc in matches:
             # Text, not markup: custom descriptions come from files.
             ac.add_option(Option(Text(f"{cmd:<12}  {desc}"), id=cmd))
-        ac.highlighted = 0
+        # A fully typed command stays highlighted, so Enter runs what was typed.
+        ac.highlighted = next((i for i, (cmd, _) in enumerate(matches) if cmd == typed), 0)
         ac.add_class("visible")
 
     def _autocomplete_visible(self) -> bool:
@@ -1902,11 +1933,15 @@ class ChatApp(App[None]):
         ac = self.query_one("#autocomplete", OptionList)
         ac.remove_class("visible")
 
-    def _accept_autocomplete(self) -> None:
+    def _highlighted_option(self) -> str | None:
         ac = self.query_one("#autocomplete", OptionList)
-        if ac.highlighted is not None:
-            option = ac.get_option_at_index(ac.highlighted)
-            self._choose_option(option.id)
+        if ac.highlighted is None:
+            return None
+        return ac.get_option_at_index(ac.highlighted).id
+
+    def _accept_autocomplete(self) -> None:
+        if (option_id := self._highlighted_option()) is not None:
+            self._choose_option(option_id)
 
     def _choose_option(self, option_id: str | None) -> None:
         if self._autocomplete_mode == "file":
@@ -1923,9 +1958,16 @@ class ChatApp(App[None]):
         self._hide_autocomplete()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if event.option_list.id == "autocomplete":
+        if event.option_list.id != "autocomplete":
+            return
+        self.query_one("#user-input", ChatInput).focus()
+        if self._autocomplete_mode == "file":
             self._choose_option(event.option.id)
-            self.query_one("#user-input", ChatInput).focus()
+            return
+        # A clicked command acts like Enter on it: it runs, or is filled in when it
+        # needs an argument or discards work.
+        event.option_list.highlighted = event.option_index
+        self.action_submit()
 
     def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
         self.action_submit()

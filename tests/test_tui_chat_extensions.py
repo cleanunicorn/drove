@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import date
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from textual.widgets import OptionList
@@ -304,3 +305,149 @@ async def test_descriptions_from_files_are_shown_literally(tmp_path):
     assert prompt.startswith("/fix-issue    command: Fix [b]it[/] xxx")
     assert prompt.endswith("…") and len(prompt) < 130
     assert "Fix [b]it[/]" in help_text
+
+
+async def test_enter_runs_the_highlighted_command(tmp_path, monkeypatch):
+    app = _app(tmp_path, _setup(tmp_path, remembered="never"))
+    requests = _capture(app, monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        field = app.query_one(ChatInput)
+        field.focus()
+        await pilot.press("/", "h", "e")
+        await pilot.pause()
+        assert app._autocomplete_visible()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert field.text == ""
+        assert not app._autocomplete_visible()
+        assert app.query(Message).last()._content.startswith("Available commands:")
+
+        # A custom command runs the same way, with one Enter.
+        await pilot.press("/", "r", "e", "v")
+        await pilot.pause()
+        await pilot.press("enter")
+        async with asyncio.timeout(3):
+            while not requests or app.is_generating:
+                await pilot.pause()
+    assert requests[0][-1]["content"] == "Review the current diff."
+
+
+async def test_enter_fills_in_a_command_that_needs_an_argument(tmp_path, monkeypatch):
+    app = _app(tmp_path, _setup(tmp_path, remembered="never"))
+    requests = _capture(app, monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        field = app.query_one(ChatInput)
+        field.focus()
+        notes = len(app.query(Message))
+        for keys, filled in ((("/", "r", "e", "n"), "/rename "), (("/", "f", "i"), "/fix-issue ")):
+            field.clear()
+            await pilot.press(*keys)
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert field.text == filled
+            assert not app._autocomplete_visible()
+        assert len(app.query(Message)) == notes
+        await pilot.press("4", "2", "enter")
+        async with asyncio.timeout(3):
+            while not requests or app.is_generating:
+                await pilot.pause()
+    assert requests[0][-1]["content"] == "Fix issue #42 and add a test."
+
+
+async def test_enter_runs_a_fully_typed_command_over_longer_matches(tmp_path, monkeypatch):
+    context = _setup(tmp_path, remembered="never")
+    (tmp_path / "config" / "commands" / "mod.md").write_text("Moderate this.")
+    context = discover_project_context(
+        tmp_path / "repo",
+        user_commands=tmp_path / "config" / "commands",
+        user_skills=tmp_path / "config" / "skills",
+        remembered={str((tmp_path / "repo").resolve()): "never"},
+        today=date(2026, 12, 8),
+    )
+    app = _app(tmp_path, context)
+    requests = _capture(app, monkeypatch)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        field = app.query_one(ChatInput)
+        field.focus()
+        await pilot.press("/", "m", "o", "d")
+        await pilot.pause()
+        options = app.query_one("#autocomplete", OptionList)
+        ids = [options.get_option_at_index(i).id for i in range(options.option_count)]
+        assert ids == ["/model", "/mod"]  # built-ins first, but the typed one is chosen
+        assert app._highlighted_option() == "/mod"
+        await pilot.press("enter")
+        async with asyncio.timeout(3):
+            while not requests or app.is_generating:
+                await pilot.pause()
+    assert requests[0][-1]["content"] == "Moderate this."
+
+
+async def test_a_failed_full_command_keeps_its_draft_without_reopening_suggestions(tmp_path):
+    app = _app(tmp_path, _setup(tmp_path, remembered="never"))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        field = app.query_one(ChatInput)
+        field.focus()
+        await pilot.press(*"/rename")
+        await pilot.pause()
+        assert app._autocomplete_visible()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert field.text == "/rename"
+        assert "Use /rename NAME" in app.query(Message).last()._content
+        assert not app._autocomplete_visible()
+
+
+async def test_commands_that_discard_work_need_a_second_enter(tmp_path):
+    app = _app(tmp_path, _setup(tmp_path, remembered="never"))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        field = app.query_one(ChatInput)
+        field.focus()
+        clear = AsyncMock()
+        app._dispatch_command = clear  # type: ignore[method-assign]
+        for keys, command in ((("/", "u"), "/undo"), (("/", "c", "l"), "/clear")):
+            field.clear()
+            await pilot.press(*keys, "enter")
+            await pilot.pause()
+            assert field.text == command
+            clear.assert_not_called()
+            await pilot.press("enter")
+            await pilot.pause()
+            clear.assert_awaited_once_with(command)
+            clear.reset_mock()
+
+
+async def test_an_upper_case_full_command_runs_as_typed(tmp_path):
+    app = _app(tmp_path, _setup(tmp_path, remembered="never"))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        field = app.query_one(ChatInput)
+        field.focus()
+        await pilot.press(*"/RENAME")
+        await pilot.pause()
+        assert app._highlighted_option() == "/rename"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert field.text == "/RENAME"  # not rewritten into "/rename "
+        assert "Use /rename NAME" in app.query(Message).last()._content
+
+
+async def test_clicking_a_command_suggestion_runs_it(tmp_path):
+    app = _app(tmp_path, _setup(tmp_path, remembered="never"))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        field = app.query_one(ChatInput)
+        field.focus()
+        await pilot.press("/", "h", "e")
+        await pilot.pause()
+        options = app.query_one("#autocomplete", OptionList)
+        assert await pilot.click(options, offset=(2, 1))  # row 0 is the border
+        await pilot.pause()
+        assert field.text == ""
+        assert app.query(Message).last()._content.startswith("Available commands:")
+        assert isinstance(app.focused, ChatInput)

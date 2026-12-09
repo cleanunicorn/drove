@@ -397,6 +397,7 @@ def chat(
         notify=config.chat_notify,
         notify_after_seconds=config.chat_notify_after_seconds,
         history_file=config.chat_history_file,
+        snapshots_dir=config.snapshots_dir if config.snapshots else None,
     )
     with textual_logging():
         tui.run()

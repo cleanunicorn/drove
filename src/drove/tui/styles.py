@@ -369,7 +369,7 @@ ChatApp.short #user-input { max-height: 4; }
 ChatApp.short #tool-arguments-scroll { max-height: 4; }
 
 /* ── Unified CLI-native modals ───────────────────────────────────────────── */
-ChatDetails, CodePicker, SessionPicker, HistorySearch, LegacySessionConfirmation,
+ChatDetails, CodePicker, DiffViewer, SessionPicker, HistorySearch, LegacySessionConfirmation,
 ToolConfirmationModal {
     align: center middle;
 }
@@ -386,6 +386,19 @@ ToolConfirmationModal {
 #details-scroll { height: 1fr; overflow-x: hidden; }
 #details-content { width: 100%; }
 #close-details { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
+
+#diff-dialog {
+    width: 95%;
+    max-width: 120;
+    height: 85%;
+    background: $surface;
+    border: round $panel;
+    padding: 0 1;
+}
+#diff-title { text-style: bold; color: $accent; }
+#diff-scroll { height: 1fr; }
+#diff-content { width: auto; min-width: 100%; }
+#close-diff { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
 
 #code-dialog {
     width: 86%;

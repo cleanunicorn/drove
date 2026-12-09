@@ -459,8 +459,50 @@ To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips`, `/compact`, `/effort` and `/thinking` take no arguments; `/new implementation
-plan` is rejected without changing the conversation.
+`/tips`, `/compact`, `/effort`, `/thinking`, `/undo` and `/diff` take no arguments;
+`/new implementation plan` is rejected without changing the conversation.
+
+### Undo file changes: /undo and /diff
+
+Before each message you send, `drove chat` snapshots the files in its working
+directory, so you can take back what the model's `write_file` and
+`shell_execute` calls changed:
+
+- `/undo` restores the files to how they were before your last message, rewinds
+  the conversation to before that message, and puts the message back in the
+  composer to edit or resend. Files changed or deleted since are restored; files
+  created since are removed. Run it again to go back another turn, or use
+  `/undo N` to rewind the last N messages at once. It is refused while a reply
+  or tool is running; queued follow-ups are kept.
+- `/diff` shows what changed in the working directory since your last message;
+  `/diff all` shows everything since the conversation's first snapshot.
+- `/info` shows whether snapshots are on.
+
+Snapshots are commits in a private git repository under `snapshots_dir`
+(default `~/.local/share/drove/snapshots`), one per working directory. drove
+never touches your own repository: its HEAD, index, branches and stash stay as
+they were. Inside a git repository, your `.gitignore` rules apply; elsewhere,
+any `.gitignore` files in the directory do. Files over 1 MB, regenerable
+folders (`node_modules`, `.venv`, `venv`, `__pycache__`, `.mypy_cache`,
+`.pytest_cache`, `.ruff_cache`), nested repositories and anything ignored are not
+snapshotted, and `/undo` never writes or deletes them. Snapshots are skipped in
+directories with more than 50,000 files.
+
+Snapshots are **off** when the chat starts in your home directory or the
+filesystem root, when git is not installed, or with `snapshots = false` in the
+config; `/undo` then only rewinds the conversation and says why files were not
+changed. Snapshot ids are stored in the session, so `/undo` keeps working after
+`--resume` or `/sessions` in the same directory; conversations saved before this
+feature (or in another directory) rewind the conversation only.
+
+What `/undo` cannot reverse: anything outside the working directory (including
+files a shell command wrote elsewhere), skipped files (ignored, large or
+regenerable), network effects (requests sent, `git push`, deployments, package
+uploads), changes to your git repository's history or index made by commands
+such as `git commit`, ignore rules outside the directory (a parent `.gitignore`
+or `.git/info/exclude` changed during the turn), and running processes. The snapshot store is never pruned
+automatically; delete `snapshots_dir` to reclaim space.
+
 
 ## Compacting the context
 

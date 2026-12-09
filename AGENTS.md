@@ -378,6 +378,9 @@ src/drove/
   headless.py          `drove chat -p TASK`: the non-TUI tool loop (stream, policy
                        decisions with no prompts — asking means denied — tool
                        execution, session save), plain or `--json` event output
+  snapshots.py         Per-turn file snapshots of the chat's working directory in a
+                       private git repo (explicit GIT_DIR/WORK_TREE/INDEX_FILE; the
+                       user's repo is only read) behind chat /undo and /diff
   permissions.py       Staged chat approval editor (PermissionsModal): review tool
                        grants and stage changes; Apply scopes them to this
                        conversation (new/clear/model/session loads keep defaults)
@@ -489,7 +492,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
   `test_input_history.py` and `test_tui_history.py` (chat input history),
   `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
-  `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed
+  `test_tts_integration.py`, `test_tts_download.py`, `test_snapshots.py` and
+  `test_tui_undo.py` (chat file snapshots, /undo, /diff), `test_release.py` (reviewed
   notes promotion and retryable publication), `test_headless.py` (headless
   `drove chat -p`), plus `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).

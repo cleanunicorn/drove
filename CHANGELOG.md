@@ -63,6 +63,14 @@
   shows thinking in full, folded to one line, or hidden (hidden thinking is
   still saved). Choices are remembered per model across launches and appear in
   the header and Info; with the defaults, requests are unchanged.
+- Added `/undo` and `/diff` to `drove chat`. Before each message, the chat's
+  working directory is snapshotted into a private git store (never your own
+  repository), so `/undo` restores the files the model changed, rewinds the
+  conversation, and puts your message back in the composer; `/undo N` goes back
+  N messages. `/diff` shows file changes since your last message, and
+  `/diff all` since the conversation started. Ignored files, files over 1 MB and
+  regenerable folders such as `node_modules` are skipped; snapshots are off in
+  the home directory, and can be turned off with `snapshots = false`.
 
 ## v0.21.0 (2026-12-08)
 

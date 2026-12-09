@@ -66,6 +66,13 @@ from drove.sessions import (
     relocate_session,
     session_endpoint,
 )
+from drove.snapshots import (
+    RestoreResult,
+    SnapshotError,
+    SnapshotMissing,
+    SnapshotStore,
+    is_snapshot_id,
+)
 from drove.tool_policy import (
     Decision,
     Grant,
@@ -87,7 +94,13 @@ from drove.tui.approval import (
     ProjectContextPrompt,
 )
 from drove.tui.find import FindBar
-from drove.tui.modals import ChatDetails, HistorySearch, LegacySessionConfirmation, SessionPicker
+from drove.tui.modals import (
+    ChatDetails,
+    DiffViewer,
+    HistorySearch,
+    LegacySessionConfirmation,
+    SessionPicker,
+)
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
@@ -114,6 +127,42 @@ from drove.tui.widgets import (
     Transcript,
 )
 
+DIFF_VIEW_MAX_LINES = 2000
+
+
+def _take_snapshot(store: SnapshotStore) -> tuple[str | None, str | None]:
+    """Snapshot in a worker thread; never raises, so the task's result is always retrieved."""
+    try:
+        return store.snapshot(), None
+    except SnapshotError as error:
+        return None, str(error)
+    except Exception as error:
+        return None, f"File snapshot failed: {error}"
+
+
+def _restore_summary(result: RestoreResult) -> str:
+    if not result.changed and not result.failed:
+        return "Files were already as they were then."
+    parts = []
+    if result.restored:
+        parts.append(f"restored {len(result.restored)} file(s)")
+    if result.removed:
+        parts.append(f"removed {len(result.removed)} created file(s)")
+    summary = ("Files: " + ", ".join(parts) + ".") if parts else ""
+    if result.failed:
+        summary += f" Could not restore: {', '.join(result.failed[:10])}"
+        if len(result.failed) > 10:
+            summary += f" (+{len(result.failed) - 10} more)"
+    return summary.strip()
+
+
+def _cap_diff(diff: str) -> str:
+    lines = diff.rstrip("\n").split("\n")
+    if len(lines) <= DIFF_VIEW_MAX_LINES:
+        return "\n".join(lines)
+    shown = "\n".join(lines[:DIFF_VIEW_MAX_LINES])
+    return f"{shown}\n… (+{len(lines) - DIFF_VIEW_MAX_LINES} more diff lines)"
+
 
 @dataclass
 class ChatTurn:
@@ -133,6 +182,9 @@ class ChatTurn:
     tool_output: ToolOutputTail | None = None
     # Entries shown while the model writes their calls, until they run or are dropped
     preparing: list[ToolCallEntry] = field(default_factory=list)
+    # The user message that started this turn; its file snapshot id is stored on it.
+    user_message: dict[str, Any] | None = None
+    snapshot_task: asyncio.Task[tuple[str | None, str | None]] | None = None
 
 
 class ChatApp(App[None]):
@@ -181,6 +233,7 @@ class ChatApp(App[None]):
         notify: ChatNotify = "bell",
         notify_after_seconds: float = 30,
         history_file: Path | None = None,
+        snapshots_dir: Path | None = None,
     ) -> None:
         super().__init__()
         self._notify_mode: ChatNotify = notify
@@ -246,6 +299,10 @@ class ChatApp(App[None]):
         # reset by /new, /model or loading a session, and never saved to allowed_tools.
         self._skip_permissions = skip_permissions
         self._cwd = Path.cwd().resolve()
+        # File snapshots before each user message, for /undo and /diff; None = off.
+        self._snapshots = (
+            SnapshotStore(snapshots_dir, self._cwd) if snapshots_dir is not None else None
+        )
         self._remote_endpoint = not is_local_endpoint(self._base_url)
         self._call_grant: Grant | None = None
         # Project instruction files are sent only after the user agrees, once per run:
@@ -632,6 +689,8 @@ class ChatApp(App[None]):
         "/theme": "/theme [name] — list or set theme",
         "/tips": "/tips [off] — restart guidance or hide all tips",
         "/skills": "List skills the model can use",
+        "/undo": "/undo [N] — restore files and rewind the last N messages",
+        "/diff": "/diff [all] — file changes since your last message (or session start)",
     }
 
     def _custom_candidates(self) -> list[CustomCommand | Skill]:
@@ -683,7 +742,15 @@ class ChatApp(App[None]):
             if cmd in self._custom_entries():
                 return None
             return f"Unknown command '{cmd}'. Try /help, or start with // to send literal text."
-        if arg and cmd not in {"/theme", "/tips", "/compact", "/effort", "/thinking"}:
+        if arg and cmd not in {
+            "/theme",
+            "/tips",
+            "/compact",
+            "/effort",
+            "/thinking",
+            "/undo",
+            "/diff",
+        }:
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
         if cmd == "/compact" and arg not in {"", "tools"}:
             return "Use /compact to summarise older turns or /compact tools to drop old output."
@@ -696,6 +763,10 @@ class ChatApp(App[None]):
             )
         if cmd == "/tips" and arg not in {"", "off"}:
             return "Use /tips to restart guidance or /tips off to hide it."
+        if cmd == "/undo" and arg and not (arg.isdigit() and int(arg) > 0):
+            return "Use /undo to rewind your last message, or /undo N for the last N."
+        if cmd == "/diff" and arg not in {"", "all"}:
+            return "Use /diff for changes since your last message, or /diff all for the session."
         if cmd == "/theme" and len(arg.split()) > 1:
             return "Use /theme to list themes, or /theme NAME to choose one."
         if cmd == "/theme" and arg and arg not in self.available_themes:
@@ -741,6 +812,10 @@ class ChatApp(App[None]):
             await self._compact("tools" if arg == "tools" else "summary")
             if not self._quit_requested:
                 await self._dispatch_queued()
+        elif cmd == "/undo":
+            await self._undo(int(arg) if arg else 1)
+        elif cmd == "/diff":
+            await self._show_diff(everything=arg == "all")
         elif cmd == "/tips":
             self._completed_hints = set(self._HINTS) if arg == "off" else set()
             self._save_hint_progress()
@@ -1084,6 +1159,108 @@ class ChatApp(App[None]):
         await self.query_one("#messages").mount(bubble)
         self._update_status()
         self._scroll_to_bottom()
+
+    # ── File snapshots (/undo, /diff) ──────────────────────────────────────────
+
+    def _snapshot_off_reason(self) -> str | None:
+        if self._snapshots is None:
+            return "File snapshots are off (snapshots = false in the config)."
+        return self._snapshots.disabled
+
+    async def _await_snapshot(self, turn: ChatTurn) -> None:
+        """Wait for this turn's file snapshot and record its id on the user message.
+
+        Tools never run before the snapshot is taken, so /undo can restore what they change.
+        """
+        task = turn.snapshot_task
+        if task is None:
+            return
+        snapshot_id, error = await asyncio.shield(task)
+        if turn.snapshot_task is not task:
+            return
+        turn.snapshot_task = None
+        message = turn.user_message
+        if snapshot_id is not None and message is not None:
+            message["snapshot"] = snapshot_id
+        elif error is not None:
+            await self._show_note(f"{error}\n/undo will not restore files for this message.")
+
+    def _user_indexes(self) -> list[int]:
+        return [i for i, msg in enumerate(self._history) if msg["role"] == "user"]
+
+    async def _undo(self, count: int) -> None:
+        """Restore files to before the Nth-last user message and rewind the conversation."""
+        import drove.tui as _tui
+
+        if self.is_generating:
+            await self._show_note("Stop the reply and wait for any running tool before /undo.")
+            return
+        users = self._user_indexes()
+        if not users:
+            await self._show_note("Nothing to undo yet.")
+            return
+        if count > len(users):
+            await self._show_note(f"Only {len(users)} message(s) in this conversation to undo.")
+            return
+        index = users[-count]
+        message = self._history[index]
+        snapshot_id = message.get("snapshot")
+        files = self._snapshot_off_reason()
+        if files is None and not is_snapshot_id(snapshot_id):
+            files = "No file snapshot was recorded for that message."
+        if files is None:
+            assert self._snapshots is not None and isinstance(snapshot_id, str)
+            try:
+                result = await asyncio.to_thread(self._snapshots.restore, snapshot_id)
+            except SnapshotMissing as error:
+                files = str(error)
+            except (SnapshotError, OSError) as error:
+                await self._show_note(f"Could not restore files; nothing was undone. {error}")
+                return
+            else:
+                files = _restore_summary(result)
+        else:
+            files += " Files were not changed."
+        self._history = self._history[:index]
+        self._session.messages = self._history
+        try:
+            _tui.save_session(self._sessions_dir, self._session)
+        except (OSError, ValueError) as error:
+            self.notify(f"Could not save the session: {error}", severity="warning")
+        await self.query_one("#messages").remove_children()
+        await self._replay_history()
+        text = message["content"]
+        composer = self.query_one("#user-input", ChatInput)
+        composer.load_text(f"/{text}" if text.startswith("/") else text)
+        composer.focus()
+        rewound = "your last message" if count == 1 else f"your last {count} messages"
+        await self._show_note(f"Rewound {rewound}; the message is back in the composer.\n{files}")
+
+    async def _show_diff(self, *, everything: bool) -> None:
+        """Show file changes since the last user message (or the session's first snapshot)."""
+        if reason := self._snapshot_off_reason():
+            await self._show_note(reason)
+            return
+        assert self._snapshots is not None
+        users = [self._history[i] for i in self._user_indexes()]
+        if everything:
+            message = next((m for m in users if is_snapshot_id(m.get("snapshot"))), None)
+        else:
+            message = users[-1] if users else None
+        snapshot_id = message.get("snapshot") if message is not None else None
+        if not isinstance(snapshot_id, str) or not is_snapshot_id(snapshot_id):
+            await self._show_note("No file snapshot was recorded for this conversation yet.")
+            return
+        since = "the start of this conversation" if everything else "your last message"
+        try:
+            stat, diff = await asyncio.to_thread(self._snapshots.diff, snapshot_id)
+        except (SnapshotError, OSError) as error:
+            await self._show_note(f"Could not compute the diff: {error}")
+            return
+        if not diff:
+            await self._show_note(f"No file changes since {since}.")
+            return
+        self.push_screen(DiffViewer(f"Changes since {since} · {stat}", _cap_diff(diff)))
 
     async def _load_session(self, session: Session) -> None:
         import drove.tui as _tui
@@ -1513,7 +1690,8 @@ class ChatApp(App[None]):
             model=self._model,
             record=self._new_turn_record(self._model),
         )
-        turn.history.append({"role": "user", "content": text})
+        turn.user_message = {"role": "user", "content": text}
+        turn.history.append(turn.user_message)
         turn.session.messages = turn.history
         self._turn = turn
         self.is_generating = True
@@ -1627,6 +1805,9 @@ class ChatApp(App[None]):
             if not allowed:
                 entry.finish(TOOL_DENIED, "denied")
                 return TOOL_DENIED
+            await self._await_snapshot(turn)
+            if turn.stop_requested:
+                return None
             turn.tool_output = ToolOutputTail()
             entry.start()
             self._tool_seconds = 0
@@ -1862,6 +2043,11 @@ class ChatApp(App[None]):
         import drove.tui as _tui
 
         turn.started = True
+        if turn.snapshot_task is None and self._snapshot_off_reason() is None:
+            assert self._snapshots is not None
+            turn.snapshot_task = asyncio.create_task(
+                asyncio.to_thread(_take_snapshot, self._snapshots)
+            )
         t_start = float(_tui.time.monotonic())
         turn.started_at = t_start
         t_first: float | None = None
@@ -2001,6 +2187,7 @@ class ChatApp(App[None]):
                     turn.bubble.finish_thinking()
                     if turn.stop_requested:
                         turn.bubble.mark_stopped()
+                await self._await_snapshot(turn)
                 self._save_turn(turn)
             except Exception as error:
                 successful = False
@@ -2309,7 +2496,8 @@ class ChatApp(App[None]):
             f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}\n"
             "Last completion tokens: "
             f"{completion if completion is not None else 'Not reported'}\n"
-            f"Last reply speed: {speed}\nTime to first token: {ttft}"
+            f"Last reply speed: {speed}\nTime to first token: {ttft}\n"
+            f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}"
         )
 
     def _update_context_meter(self) -> None:

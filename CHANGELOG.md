@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.23.0 (2026-12-09)
+
 ### Fixed
 
 - Recognized Hugging Face MLX repositories whose repo name contains a

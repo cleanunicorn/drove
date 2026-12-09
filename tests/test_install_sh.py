@@ -83,6 +83,7 @@ esac
         "HOME": str(home),
         "PATH": clean_path,
         "MAKE_BIN": str(fake_make),
+        "DROVE_HAS_SERVICE_MANAGER": "1",
         "NO_COLOR": "1",
     }
     return repo, events, env
@@ -123,7 +124,7 @@ def test_install_sh_full_wizard_flow(tmp_path: Path) -> None:
 
     logged = events.read_text().splitlines()
     assert f"make -C {repo} install" in logged
-    assert f"make -C {repo} install-llama" in logged
+    assert f"make -C {repo} install-llama LLAMA_FORCE=1" in logged
     assert "drove init --auto-tune" in logged
     assert f"drove config models_dir {tmp_path / 'home' / 'my-models'}" in logged
     assert "drove doctor" in logged
@@ -207,6 +208,39 @@ def test_install_sh_apple_silicon_mlx_option(tmp_path: Path) -> None:
     assert not any("install-llama" in line for line in logged)
     assert "drove models download -y mlx-community/Qwen3-8B-4bit --name qwen-mlx" in logged
     assert "drove config default_model qwen-mlx" in logged
+
+
+def test_install_sh_skips_service_step_in_container_without_systemd(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    env["DROVE_HAS_SERVICE_MANAGER"] = "0"
+    answers = tmp_path / "answers.txt"
+    answers.write_text(
+        "\n".join(
+            [
+                "Y",  # Step 2: init --auto-tune
+                "",  # Step 2: default models_dir
+                "n",  # Step 3: skip doctor
+                "5",  # Step 4: skip model download
+                "n",  # Step 6: skip completions (Step 5 auto-skipped!)
+                "n",  # Step 6: skip integrate
+                "",
+            ]
+        )
+    )
+    env["DROVE_TTY"] = str(answers)
+
+    result = subprocess.run(
+        [str(repo / "install.sh"), "--wizard-only"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "Skipping background service setup" in result.stdout
+    logged = events.read_text().splitlines()
+    assert not any("service-install" in line for line in logged)
 
 
 def test_install_sh_piped_clones_repo_when_outside_checkout(tmp_path: Path) -> None:

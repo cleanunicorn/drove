@@ -180,11 +180,29 @@ def test_main_skips_when_already_installed(capsys: pytest.CaptureFixture[str]) -
     with (
         patch.object(install_llama.platform, "system", return_value="Linux"),
         patch.object(install_llama.shutil, "which", return_value="/usr/local/bin/llama-server"),
+        patch.object(
+            install_llama, "verify_llama_server", return_value=(True, "version: 1.1.1-dev")
+        ),
     ):
         rc = install_llama.main([])
     assert rc == 0
     out = capsys.readouterr().out
     assert "already installed" in out
+
+
+def test_verify_llama_server_reports_libgomp_hint() -> None:
+    class FakeResult:
+        returncode = 127
+        stdout = ""
+        stderr = (
+            "llama-server: error while loading shared libraries: libgomp.so.1: "
+            "cannot open shared object file: No such file or directory"
+        )
+
+    with patch.object(install_llama.subprocess, "run", return_value=FakeResult()):
+        ok, detail = install_llama.verify_llama_server(Path("/tmp/llama-server"))
+    assert not ok
+    assert "libgomp1" in detail
 
 
 def test_main_uses_brew_on_macos() -> None:

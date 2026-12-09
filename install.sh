@@ -237,17 +237,19 @@ printf "%sPress Enter at any prompt to accept the recommended default.%s\n" "$DI
 
 # Step 1/6: llama.cpp backend
 step "Step 1/6 · Local inference backend (llama.cpp)"
-if command -v llama-server >/dev/null 2>&1; then
+if command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1; then
     ok "llama-server already installed: $(command -v llama-server)"
 else
     if [ "$IS_APPLE_SILICON" -eq 1 ]; then
         info "Apple Silicon MLX (mlx-lm) is already installed for native MLX models."
         if prompt_yn "Also install llama-server (llama.cpp) for GGUF models?" "Y"; then
-            "$MAKE_BIN" -C "$WORK_REPO" install-llama
+            "$MAKE_BIN" -C "$WORK_REPO" install-llama LLAMA_FORCE=1 \
+                || warn "llama.cpp setup needs attention (see hint above); continuing wizard."
         fi
     else
-        if prompt_yn "llama-server was not found on PATH. Install llama.cpp now?" "Y"; then
-            "$MAKE_BIN" -C "$WORK_REPO" install-llama
+        if prompt_yn "llama-server was not found (or could not start). Install llama.cpp now?" "Y"; then
+            "$MAKE_BIN" -C "$WORK_REPO" install-llama LLAMA_FORCE=1 \
+                || warn "llama.cpp setup needs attention (see hint above); continuing wizard."
         fi
     fi
 fi
@@ -381,11 +383,25 @@ fi
 step "Step 5/6 · Background service startup"
 SERVICE_STARTED=0
 SERVICE_KIND="systemd user service"
-if [ "$OS_NAME" = "Darwin" ]; then
+HAS_SERVICE_MANAGER=0
+
+if [ "${DROVE_HAS_SERVICE_MANAGER:-}" = "1" ]; then
+    HAS_SERVICE_MANAGER=1
+elif [ "${DROVE_HAS_SERVICE_MANAGER:-}" = "0" ]; then
+    HAS_SERVICE_MANAGER=0
+elif [ "$OS_NAME" = "Darwin" ]; then
     SERVICE_KIND="launchd user agent"
+    if command -v launchctl >/dev/null 2>&1; then
+        HAS_SERVICE_MANAGER=1
+    fi
+elif command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    HAS_SERVICE_MANAGER=1
 fi
 
-if prompt_yn "Start drove automatically in the background ($SERVICE_KIND)?" "Y"; then
+if [ "$HAS_SERVICE_MANAGER" -eq 0 ]; then
+    info "No active $SERVICE_KIND session detected (container or non-systemd host)."
+    info "Skipping background service setup — start drove in the foreground with 'drove serve --host 127.0.0.1'."
+elif prompt_yn "Start drove automatically in the background ($SERVICE_KIND)?" "Y"; then
     cat <<'EOF'
   Choose where the background server should listen:
     1) 127.0.0.1 — this machine only (recommended)
@@ -398,20 +414,21 @@ EOF
         "$DROVE_BIN" config listen_host "127.0.0.1"
     fi
 
-    "$MAKE_BIN" -C "$WORK_REPO" -o install service-install \
-        DROVE_BIN="$DROVE_BIN"
-    SERVICE_STARTED=1
-
-    # Poll server status briefly to confirm startup
-    i=0
-    while [ "$i" -lt 10 ]; do
-        if "$DROVE_BIN" server status >/dev/null 2>&1; then
-            break
-        fi
-        sleep 0.5
-        i=$((i + 1))
-    done
-    "$DROVE_BIN" server status || warn "Service installed, though status check did not respond yet."
+    if "$MAKE_BIN" -C "$WORK_REPO" -o install service-install DROVE_BIN="$DROVE_BIN"; then
+        SERVICE_STARTED=1
+        # Poll server status briefly to confirm startup
+        i=0
+        while [ "$i" -lt 10 ]; do
+            if "$DROVE_BIN" server status >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.5
+            i=$((i + 1))
+        done
+        "$DROVE_BIN" server status || warn "Service installed, though status check did not respond yet."
+    else
+        warn "Background service setup failed; start drove manually with 'drove serve --host 127.0.0.1'."
+    fi
 fi
 
 # Step 6/6: Shell completions & coding-agent integration

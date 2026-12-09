@@ -9,6 +9,7 @@ GPU backend into ~/.local/share/drove/llama.cpp with a symlink in ~/.local/bin.
 from __future__ import annotations
 
 import argparse
+import ctypes.util
 import json
 import os
 import platform
@@ -89,7 +90,8 @@ def detect_linux_backend() -> tuple[str, tuple[int, int] | None]:
         return ("cuda", cuda_ver)
     if Path("/dev/kfd").exists():
         return ("rocm", None)
-    if shutil.which("vulkaninfo") or Path("/dev/dri/renderD128").exists():
+    has_vulkan_runtime = bool(shutil.which("vulkaninfo") or ctypes.util.find_library("vulkan"))
+    if has_vulkan_runtime and Path("/dev/dri/renderD128").exists():
         return ("vulkan", None)
     return ("cpu", None)
 
@@ -300,12 +302,20 @@ def install_from_archives(
     return symlink_path
 
 
+def _log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def _err(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
 def _install_macos_brew(*, force: bool) -> int:
     brew = shutil.which("brew")
     if not brew:
         return 1
     cmd = [brew, "upgrade", "llama.cpp"] if force else [brew, "install", "llama.cpp"]
-    print(f"[drove] running: {' '.join(cmd)}")
+    _log(f"[drove] running: {' '.join(cmd)}")
     result = subprocess.run(cmd, check=False)
     if result.returncode != 0 and force:
         # `brew upgrade` fails if llama.cpp wasn't installed via brew yet.
@@ -314,18 +324,57 @@ def _install_macos_brew(*, force: bool) -> int:
         return result.returncode
     found = shutil.which("llama-server")
     if found:
-        print(f"[drove] llama-server installed: {found}")
+        _log(f"[drove] llama-server installed: {found}")
     else:
-        print("[drove] llama.cpp installed via Homebrew.")
+        _log("[drove] llama.cpp installed via Homebrew.")
     return 0
+
+
+def _missing_library_hint(stderr_text: str) -> str | None:
+    if "libgomp.so.1" in stderr_text:
+        return (
+            "Missing OpenMP runtime library (libgomp.so.1). Install it with:\n"
+            "  Ubuntu/Debian: sudo apt-get update && sudo apt-get install -y libgomp1\n"
+            "  Fedora/RHEL:   sudo dnf install -y libgomp\n"
+            "  Arch Linux:    sudo pacman -S gcc-libs"
+        )
+    if "libvulkan.so.1" in stderr_text:
+        return (
+            "Missing Vulkan loader (libvulkan.so.1). Install libvulkan1 (or vulkan-loader), "
+            "or reinstall CPU build with: make install-llama LLAMA_BACKEND=cpu LLAMA_FORCE=1"
+        )
+    match = re.search(r"error while loading shared libraries:\s*([^\s:]+)", stderr_text)
+    if match:
+        return f"Missing shared library required by llama-server: {match.group(1)}"
+    return None
+
+
+def verify_llama_server(binary_path: Path) -> tuple[bool, str]:
+    """Run ``llama-server --version`` to confirm shared libraries load cleanly."""
+    try:
+        result = subprocess.run(
+            [str(binary_path), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (False, str(exc))
+    combined = f"{result.stdout}\n{result.stderr}".strip()
+    if result.returncode != 0:
+        hint = _missing_library_hint(combined)
+        return (False, hint or combined or f"exit status {result.returncode}")
+    first_line = next((line.strip() for line in combined.splitlines() if line.strip()), "ok")
+    return (True, first_line)
 
 
 def _warn_if_not_on_path(bin_dir: Path) -> None:
     path_entries = os.environ.get("PATH", "").split(os.pathsep)
     if str(bin_dir) not in path_entries:
-        print(f"[drove] warning: llama-server was installed to {bin_dir}, which is not on PATH.")
-        print("[drove] add the following to your shell profile (~/.bashrc, ~/.zshrc, etc.):")
-        print(f'  export PATH="{bin_dir}:$PATH"')
+        _log(f"[drove] warning: llama-server was installed to {bin_dir}, which is not on PATH.")
+        _log("[drove] add the following to your shell profile (~/.bashrc, ~/.zshrc, etc.):")
+        _log(f'  export PATH="{bin_dir}:$PATH"')
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -360,27 +409,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     system = platform.system()
     if system not in ("Linux", "Darwin"):
-        print(
-            f"[drove] error: unsupported OS {system} — only Linux and macOS are supported",
-            file=sys.stderr,
-        )
+        _err(f"[drove] error: unsupported OS {system} — only Linux and macOS are supported")
         return 1
 
     existing = shutil.which("llama-server")
     if existing and not args.force:
-        print(f"[drove] llama-server is already installed: {existing}")
-        print("[drove] pass LLAMA_FORCE=1 (or --force) to reinstall or upgrade.")
-        return 0
+        ok, detail = verify_llama_server(Path(existing))
+        if ok:
+            _log(f"[drove] llama-server is already installed: {existing} ({detail})")
+            _log("[drove] pass LLAMA_FORCE=1 (or --force) to reinstall or upgrade.")
+            return 0
+        _err(f"[drove] warning: found {existing} but it failed to start:\n{detail}")
 
     if system == "Darwin" and shutil.which("brew"):
         return _install_macos_brew(force=args.force)
 
     arch = normalize_arch(platform.machine())
     if arch is None:
-        print(
+        _err(
             f"[drove] error: unsupported architecture {platform.machine()}. "
-            f"Build llama.cpp from source: {BUILD_GUIDE_URL}",
-            file=sys.stderr,
+            f"Build llama.cpp from source: {BUILD_GUIDE_URL}"
         )
         return 1
 
@@ -388,17 +436,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     driver_cuda: tuple[int, int] | None = None
     if system == "Linux" and backend == "auto":
         backend, driver_cuda = detect_linux_backend()
-        print(f"[drove] detected Linux ({arch}) backend: {backend}")
+        _log(f"[drove] detected Linux ({arch}) backend: {backend}")
     elif system == "Linux" and backend == "cuda":
         driver_cuda = detect_nvidia_cuda_version()
 
     try:
         releases = fetch_releases()
     except (urllib.error.URLError, TimeoutError, RuntimeError, json.JSONDecodeError) as exc:
-        print(
+        _err(
             f"[drove] error: could not fetch llama.cpp releases ({exc}). "
-            f"Download manually from {RELEASES_PAGE_URL}",
-            file=sys.stderr,
+            f"Download manually from {RELEASES_PAGE_URL}"
         )
         return 1
 
@@ -418,15 +465,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             backend="cpu",
         )
     if selected is None:
-        print(
+        _err(
             f"[drove] error: no prebuilt llama.cpp archive found for {system}/{arch} "
             f"(backend={backend}). Download manually from {RELEASES_PAGE_URL} or build: "
-            f"{BUILD_GUIDE_URL}",
-            file=sys.stderr,
+            f"{BUILD_GUIDE_URL}"
         )
         return 1
 
-    print(
+    _log(
         f"[drove] downloading llama.cpp {selected.tag} ({selected.backend}): "
         f"{selected.primary.name}"
     )
@@ -437,7 +483,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             download_file(selected.primary.url, primary_path)
             cudart_path: Path | None = None
             if selected.cudart is not None:
-                print(f"[drove] downloading CUDA runtime: {selected.cudart.name}")
+                _log(f"[drove] downloading CUDA runtime: {selected.cudart.name}")
                 cudart_path = tmp_dir / selected.cudart.name
                 download_file(selected.cudart.url, cudart_path)
             symlink_path = install_from_archives(
@@ -447,10 +493,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cudart_archive=cudart_path,
             )
     except (urllib.error.URLError, TimeoutError, OSError, tarfile.TarError, RuntimeError) as exc:
-        print(f"[drove] error: llama.cpp installation failed: {exc}", file=sys.stderr)
+        _err(f"[drove] error: llama.cpp installation failed: {exc}")
         return 1
 
-    print(f"[drove] llama-server installed: {symlink_path}")
+    ok, detail = verify_llama_server(symlink_path)
+    if not ok:
+        _err(
+            f"[drove] error: llama-server was extracted to {symlink_path} but could not start:\n"
+            f"{detail}"
+        )
+        return 1
+
+    _log(f"[drove] llama-server installed: {symlink_path} ({detail})")
     _warn_if_not_on_path(args.bin_dir)
     return 0
 

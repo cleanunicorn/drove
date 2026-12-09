@@ -117,6 +117,7 @@ class ChatApp(App[None]):
         Binding("ctrl+c", "quit", "Quit", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True, show=False),
         Binding("escape", "stop_generation", "Stop"),
+        Binding("ctrl+o", "toggle_tool_output", "Tool output", show=False),
     ]
 
     is_generating: reactive[bool] = reactive(False)
@@ -157,6 +158,8 @@ class ChatApp(App[None]):
         self._context_length: int | None = None
         self._context_request = 0
         self._tool_seconds = 0
+        # Ctrl+O: tool entries open with full output, for the whole app run.
+        self._tool_output_expanded = False
         self._completed_hints: set[ChatHint] = set()
         self._hint_save_failed = False
         self._transcript_selection_started = False
@@ -392,7 +395,9 @@ class ChatApp(App[None]):
                 name = func.get("name", "")
                 arguments = func.get("arguments", "")
                 result = tool_results.get(tc.get("id", ""), "")
-                await bubble.append_tool_call(name, arguments, result)
+                await bubble.append_tool_call(
+                    name, arguments, result, expanded=self._tool_output_expanded
+                )
 
         self._scroll_to_bottom(force=True)
 
@@ -475,6 +480,7 @@ class ChatApp(App[None]):
                 "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
                 "Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
+                "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
                 "Start with // to send literal text beginning with /"
             )
 
@@ -815,6 +821,14 @@ class ChatApp(App[None]):
         else:
             self.exit()
 
+    def action_toggle_tool_output(self) -> None:
+        """Show every tool entry's full output, or fold them all back to their titles."""
+        self._tool_output_expanded = not self._tool_output_expanded
+        for entry in self.query(ToolCallEntry):
+            entry.set_expanded(self._tool_output_expanded)
+        # Focus stays where it was; a transcript following the reply keeps following it.
+        self.call_after_refresh(self._scroll_to_bottom)
+
     def action_stop_generation(self) -> None:
         self._hide_autocomplete()
         turn = self._turn
@@ -964,7 +978,10 @@ class ChatApp(App[None]):
         if entry is None or entry.state != "running":
             return
         if turn.tool_output is not None and (text := turn.tool_output.take()) is not None:
-            entry.show_output(text)
+            full, cut = turn.tool_output.full()
+            entry.show_output(text, full, cut=cut)
+        else:
+            entry.follow_live_output()
             self._scroll_to_bottom()
         seconds = entry.elapsed()
         if seconds != self._tool_seconds:
@@ -985,7 +1002,9 @@ class ChatApp(App[None]):
         if not call["name"]:
             return
         assert turn.bubble is not None
-        entry = await turn.bubble.append_tool_call(call["name"], call["arguments"], preparing=True)
+        entry = await turn.bubble.append_tool_call(
+            call["name"], call["arguments"], preparing=True, expanded=self._tool_output_expanded
+        )
         entries[index] = entry
         turn.preparing.append(entry)
         self._tool_timer.resume()
@@ -1008,7 +1027,9 @@ class ChatApp(App[None]):
         )
         assert turn.bubble is not None
         if entry is None:
-            entry = await turn.bubble.append_tool_call(call["name"], call["arguments"], diff=diff)
+            entry = await turn.bubble.append_tool_call(
+                call["name"], call["arguments"], diff=diff, expanded=self._tool_output_expanded
+            )
         elif diff is not None:
             entry.set_diff(diff)
         turn.tool_entry = entry
@@ -1026,7 +1047,8 @@ class ChatApp(App[None]):
             self._tool_timer.resume()
             self._update_status()
             try:
-                result = await self._run_tool(turn, call["name"], call["arguments"])
+                # Capped here too, so the entry shows exactly what the model receives.
+                result = cap_output(await self._run_tool(turn, call["name"], call["arguments"]))
             except Exception as error:
                 entry.finish(f"Error executing tool: {error}", "failed")
                 raise

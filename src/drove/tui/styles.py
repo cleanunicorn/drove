@@ -159,6 +159,9 @@ ChatApp { background: $background; }
     border-left: dashed $panel;
 }
 .tool-call.-streaming .tool-output { display: block; }
+/* Expanded, the full output shows above; keep the tail only for progress past the cap. */
+.tool-call.-open.-streaming .tool-output { display: none; }
+.tool-call.-open.-streaming.-cut .tool-output { display: block; }
 
 /* ── Inline tool approval bar (keeps transcript visible!) ────────────────── */
 #approval-slot {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from textual import events
 from textual.app import ComposeResult
@@ -10,6 +11,7 @@ from textual.binding import Binding
 from textual.containers import ScrollableContainer, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
+from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Label, Markdown, Static, TextArea
 from textual.widgets.markdown import MarkdownStream
 
@@ -22,6 +24,9 @@ from drove.tui.previews import (
     format_tool_target,
     summarize_result,
 )
+
+#: Seconds between redraws of an expanded running tool's full output.
+LIVE_OUTPUT_INTERVAL = 0.5
 
 
 def _monotonic() -> float:
@@ -54,10 +59,38 @@ class ChatInput(TextArea):
             event.stop()
 
 
+class ToolCollapsible(Collapsible):
+    """A tool entry's fold that can open or close without scrolling itself into view.
+
+    Collapsible scrolls into view whenever it toggles: right for Enter on one entry, but
+    Ctrl+O toggles every entry at once and the transcript should keep its place.
+    """
+
+    def __init__(self, *children: Widget, **kwargs: Any) -> None:
+        super().__init__(*children, **kwargs)
+        # One per queued in-place toggle: rapid Ctrl+O presses queue several scrolls.
+        self._skip_scrolls = 0
+
+    def set_collapsed_in_place(self, collapsed: bool) -> None:
+        if collapsed == self.collapsed:
+            return
+        if self.is_mounted:
+            self._skip_scrolls += 1
+        self.collapsed = collapsed
+
+    def scroll_visible(self, *args: Any, **kwargs: Any) -> None:
+        if self._skip_scrolls:
+            self._skip_scrolls -= 1
+            return
+        super().scroll_visible(*args, **kwargs)
+
+
 class ToolCallEntry(Vertical):
     """One tool call, shown while the model writes it and updated in place until it ends.
 
-    *preparing* entries are still receiving their arguments from the model.
+    *preparing* entries are still receiving their arguments from the model. *expanded*
+    entries open with their full arguments and output; folded ones build that body only
+    when first opened, so long transcripts stay cheap to mount.
     """
 
     def __init__(
@@ -68,6 +101,7 @@ class ToolCallEntry(Vertical):
         *,
         preparing: bool = False,
         diff: tuple[str, str] | None = None,
+        expanded: bool = False,
     ) -> None:
         super().__init__(classes="tool-call")
         self.tool_name = name
@@ -75,8 +109,13 @@ class ToolCallEntry(Vertical):
         self.result = result
         self.diff = diff
         self.started: float | None = None
+        self.expanded = expanded
+        self._live_output: str | None = None
+        self._live_shown = 0.0
+        self._live_stale = False
         self._shown_title: str | None = None
         self._shown_body: str | None = None
+        self.set_class(expanded, "-open")
         if preparing:
             self.state = "preparing"
         elif result is None:
@@ -86,11 +125,13 @@ class ToolCallEntry(Vertical):
         self.add_class(f"-{self.state}")
 
     def compose(self) -> ComposeResult:
-        yield Collapsible(
-            Label(self._body_text(), markup=False),
+        body = self._body_text() if self.expanded else ""
+        self._shown_body = body
+        yield ToolCollapsible(
+            Label(body, markup=False),
             # Collapsible forwards Content to its title renderer despite its str annotation.
-            title=Content(self._title_text()),  # type: ignore[arg-type]
-            collapsed=True,
+            title=Content(self._title_text()),
+            collapsed=not self.expanded,
             classes="tool-call-section",
         )
         yield Label("", markup=False, classes="tool-output")
@@ -125,7 +166,9 @@ class ToolCallEntry(Vertical):
         return f"{mark}{name}{failed}{spaced} → {preview}"
 
     def _body_text(self) -> str:
-        return format_tool_body(self.arguments, self.result, diff=self.diff)
+        return format_tool_body(
+            self.arguments, self.result, diff=self.diff, output=self._live_output
+        )
 
     def _set_state(self, state: str) -> None:
         self.remove_class(f"-{self.state}")
@@ -136,8 +179,16 @@ class ToolCallEntry(Vertical):
     def set_diff(self, diff: tuple[str, str] | None) -> None:
         self.diff = diff
         self.refresh_title()
-        if self.is_mounted and not self.query_one(Collapsible).collapsed:
+        if self.expanded:
             self._refresh_body()
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Show the full arguments and output, or fold them under the title."""
+        if not self.is_mounted:
+            self.expanded = expanded
+            self.set_class(expanded, "-open")
+            return
+        self.query_one(ToolCollapsible).set_collapsed_in_place(not expanded)
 
     def refresh_title(self) -> None:
         if not self.is_mounted:
@@ -160,11 +211,20 @@ class ToolCallEntry(Vertical):
     def follow_arguments(self) -> None:
         """Redraw the title, and the arguments when expanded, as the model writes them."""
         self.refresh_title()
-        if self.is_mounted and not self.query_one(Collapsible).collapsed:
+        if self.expanded:
             self._refresh_body()
 
     def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
+        event.stop()
+        self.expanded = True
+        self.add_class("-open")
+        self._live_stale = False
         self._refresh_body()
+
+    def on_collapsible_collapsed(self, event: Collapsible.Collapsed) -> None:
+        event.stop()
+        self.expanded = False
+        self.remove_class("-open")
 
     def ready(self) -> None:
         """The model finished writing the call: it now waits for approval and its turn."""
@@ -175,15 +235,42 @@ class ToolCallEntry(Vertical):
         self.started = _monotonic()
         self._set_state("running")
 
-    def show_output(self, text: str) -> None:
+    def show_output(self, text: str, full: str | None = None, *, cut: bool = False) -> None:
+        """Show a running tool's latest lines, and all of *full* when expanded.
+
+        Expanded, the full output replaces the short tail unless the cap *cut* it, when the
+        tail still shows the latest progress beyond what the model will receive.
+        """
         if not self.is_mounted:
             return
         self.query_one(".tool-output", Label).update(text)
         self.add_class("-streaming")
+        self.set_class(cut, "-cut")
+        if full is not None and full is not self._live_output:
+            self._live_output = full
+            self._live_stale = True
+        self.follow_live_output()
+
+    def follow_live_output(self) -> None:
+        """Redraw an expanded running tool's output, at most a few times a second.
+
+        Laying out up to 64 KiB on every UI tick would slow typing while a command floods.
+        """
+        if not (self._live_stale and self.expanded):
+            return
+        now = _monotonic()
+        if now - self._live_shown < LIVE_OUTPUT_INTERVAL:
+            return
+        self._live_shown = now
+        self._live_stale = False
+        self._refresh_body()
 
     def finish(self, result: str | None, state: str) -> None:
         self.result = result
-        self.remove_class("-streaming")
+        if result is not None:
+            # The result replaces the live output; a stopped tool keeps what it printed.
+            self._live_output = None
+        self.remove_class("-streaming", "-cut")
         self._refresh_body()
         self._set_state(state)
 
@@ -327,9 +414,12 @@ class Message(Static, can_focus=True):
         *,
         preparing: bool = False,
         diff: tuple[str, str] | None = None,
+        expanded: bool = False,
     ) -> ToolCallEntry:
         """Add a tool call section after the body: pending without a result, else finished."""
-        entry = ToolCallEntry(name, arguments, result, preparing=preparing, diff=diff)
+        entry = ToolCallEntry(
+            name, arguments, result, preparing=preparing, diff=diff, expanded=expanded
+        )
         await self.mount(entry)
         return entry
 

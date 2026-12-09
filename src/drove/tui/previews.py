@@ -12,7 +12,7 @@ from typing import Any
 
 from markdown_it import MarkdownIt
 
-from drove.tool_policy import join_tool_path
+from drove.tool_policy import TOOL_OUTPUT_LIMIT, cap_output, join_tool_path
 
 TOOL_DENIED = "Error: Tool execution denied by user."
 PERMISSIONS_OFF_LABEL = "⚠ permissions off"
@@ -266,25 +266,44 @@ def summarize_result(name: str, result: str, *, diff_stat: str | None = None) ->
 
 
 def format_tool_body(
-    arguments: str, result: str | None, *, diff: tuple[str, str] | None = None
+    arguments: str,
+    result: str | None,
+    *,
+    diff: tuple[str, str] | None = None,
+    output: str | None = None,
 ) -> str:
-    """Build the literal expanded body of a tool call entry."""
+    """Build the literal expanded body of a tool call entry.
+
+    *output* is what a running tool has printed so far; the result replaces it.
+    """
     sections = [f"Arguments: {arguments}"]
     if diff is not None:
         sections.append(f"Diff ({diff[0]}):\n{diff[1]}")
     if result is not None:
         sections.append(f"Result:\n{result}")
+    elif output:
+        sections.append(f"Output so far:\n{output}")
     return "\n\n".join(sections)
 
 
 class ToolOutputTail:
-    """Thread-safe, bounded tail of a running tool's output, read by the UI timer."""
+    """Thread-safe record of a running tool's output, read by the UI timer.
 
-    def __init__(self, limit: int = TOOL_OUTPUT_TAIL_CHARS) -> None:
+    Keeps a short tail for the folded preview and, for the expanded view, the output
+    from its start up to the tool output cap, as the model will receive it.
+    """
+
+    def __init__(
+        self, limit: int = TOOL_OUTPUT_TAIL_CHARS, full_limit: int = TOOL_OUTPUT_LIMIT
+    ) -> None:
         self._limit = limit
+        self._full_limit = full_limit
         self._lock = threading.Lock()
         self._text = ""
         self._trimmed = False
+        self._full = ""
+        self._full_bytes = 0
+        self._full_cut = False
         self._dirty = False
         self._closed = False
 
@@ -297,6 +316,12 @@ class ToolOutputTail:
             if len(self._text) > self._limit:
                 self._text = self._text[-self._limit :]
                 self._trimmed = True
+            if not self._full_cut:
+                self._full += text
+                self._full_bytes += len(text.encode("utf-8", errors="surrogatepass"))
+                if self._full_bytes > self._full_limit:
+                    self._full = cap_output(self._full, self._full_limit)
+                    self._full_cut = True
             self._dirty = True
 
     def take(self) -> str | None:
@@ -310,6 +335,11 @@ class ToolOutputTail:
             if self._trimmed or len(lines) > TOOL_OUTPUT_LINES:
                 shown = "… earlier output omitted\n" + shown
             return shown
+
+    def full(self) -> tuple[str, bool]:
+        """Everything kept from the start, and whether the cap cut it."""
+        with self._lock:
+            return self._full, self._full_cut
 
     def close(self) -> None:
         with self._lock:

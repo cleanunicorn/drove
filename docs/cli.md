@@ -184,6 +184,21 @@ order the model wrote them. When the tool ends, the same entry shows its result 
 or **⊘ not run** after a stop. Resumed sessions show earlier calls without an
 outcome mark, except denials.
 
+Entries stay folded to their one-line title by default. Press **Ctrl+O** to show
+the full output of every tool entry in the transcript, and again to fold them all;
+the choice lasts for the rest of the run, so new calls and sessions loaded with
+`/sessions` open the same way; it is not saved between launches. To open just one
+entry, Tab to its title and press Enter, or click the title (which moves focus to it). Expanded, a finished entry
+shows its arguments and exactly the result the model received, capped at 64 KiB and
+ending in `… [output truncated]` when it was cut. A running `shell_execute` shows its
+raw output from the start as it arrives, under **Output so far**, up to the same
+limit; past it, the last few lines appear below so progress stays visible. The
+model's result, which adds the `STDOUT:`/`STDERR:` sections and return code,
+replaces that output when the command ends. Ctrl+O keeps focus and your draft where
+they were; a transcript following the reply stays at the bottom, and one you
+scrolled up stays put. Output flows in the transcript as literal text, so the
+transcript's own scrolling and mouse selection cover it.
+
 Tool confirmations dock inline directly above the composer so the conversation
 transcript stays visible and scrollable while you decide. Shortcuts are **y**
 (allow once), **n** or **Esc** (deny once), **s** (allow this scope for the

@@ -366,6 +366,9 @@ src/drove/
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
+  project_context.py   drove chat project context: environment block, user and
+                       project AGENTS.md/CLAUDE.md discovery (capped, inside the
+                       git root), composed into the single system message
   permissions.py       Staged chat approval editor (PermissionsModal): review tool
                        grants and stage changes; Apply scopes them to this
                        conversation (new/clear/model/session loads keep defaults)

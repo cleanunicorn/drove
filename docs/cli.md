@@ -129,6 +129,43 @@ while Rich-style tags remain literal. Tool confirmations show the tool
 name and exact arguments as plain text. Scroll within the confirmation to review
 long arguments; the permission buttons stay available below it.
 
+## Project context
+
+A new `drove chat` conversation starts with one system message. It holds, in order:
+
+1. the `--system` text, if given;
+2. an environment block: working directory, git root, OS and date (turn it off
+   with `chat_environment_context = false`);
+3. your own instructions from `AGENTS.md` beside the config file
+   (`~/.config/drove/AGENTS.md` by default), always loaded when present;
+4. the project's instruction files, only if you agree.
+
+Project instruction files are looked up from the git root (or the working
+directory, outside a repository) down to the working directory: `AGENTS.md` in
+each directory, or `CLAUDE.md` where a directory has none. Only regular UTF-8
+files that resolve inside the root count, and all instruction text together is
+cut at 64 KiB with an `… [instructions truncated]` notice.
+
+When such files exist, an inline question above the composer names them and
+estimates their size in tokens. **y** loads them, **n** or **Esc** skips them,
+**a** always loads them in this folder, and **x** never does. **a** and **x** are
+saved in `chat_project_context`, keyed by the git root, so the question is not
+asked there again; remove the entry to be asked again. A message sent while the
+question is open stays in the composer until you answer. The answer holds for
+the rest of the run, including `/new`, `/clear` and starting a new chat from the
+model picker.
+
+The files come from the repository, so treat them like any other untrusted
+input: load them only for folders you trust. An **always** answer also covers
+later changes to those files. With `--endpoint` or a remote `--host`, the loaded
+text and the environment block (including your working directory path) are
+sent to that server.
+
+Resumed and loaded conversations keep the system message they were saved with;
+nothing is asked until `/new`. `/info` lists the instructions in use, whether the
+project's were skipped or not yet asked about, and whether the environment block
+is on.
+
 ## Chat controls
 
 Chat keeps the toolbar and composer to one row each, with a single line separating

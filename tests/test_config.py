@@ -379,3 +379,34 @@ def test_add_allowed_tool_creates_a_missing_file(tmp_path: Path) -> None:
     add_allowed_tool("entry", path)
 
     assert tomllib.loads(path.read_text()) == {"allowed_tools": ["entry"]}
+
+
+def test_project_context_choice_merges_with_other_folders(tmp_path: Path) -> None:
+    from drove.config import save_project_context_choice
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('listen_port = 8080\n[chat_project_context]\n"/a" = "never"\n')
+    save_project_context_choice(tmp_path / "b", "always", cfg_file)
+    data = tomllib.loads(cfg_file.read_text())
+    assert data["listen_port"] == 8080
+    assert data["chat_project_context"] == {"/a": "never", str(tmp_path / "b"): "always"}
+    assert load_config(cfg_file).chat_project_context[str(tmp_path / "b")] == "always"
+
+
+def test_project_context_choice_rejects_unknown_values(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[chat_project_context]\n"/a" = "sometimes"\n')
+    with pytest.raises(ConfigError):
+        load_config(cfg_file)
+
+
+def test_chat_context_defaults(tmp_path: Path) -> None:
+    cfg = load_config(tmp_path / "nonexistent.toml")
+    assert cfg.chat_environment_context is True
+    assert cfg.chat_project_context == {}
+
+
+def test_user_instructions_live_beside_the_config_file(tmp_path: Path) -> None:
+    from drove.config import user_instructions_path
+
+    assert user_instructions_path(tmp_path / "c.toml") == tmp_path / "AGENTS.md"

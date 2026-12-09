@@ -13,6 +13,13 @@
 - Added opt-in automatic compaction for `drove chat` (`tui_auto_compact`, off by
   default), which compacts after a reply once the reported context use reaches
   `tui_auto_compact_threshold` (default 80%) of the model's context length.
+- `drove chat` now starts each conversation with the working directory, git
+  root, OS and date, and with your own instructions from `AGENTS.md` beside
+  the config file. When the folder has an `AGENTS.md` (or `CLAUDE.md`) from the
+  git root down, the chat asks before sending it to the model; the answer can
+  be remembered per folder (`chat_project_context`), and the environment block
+  can be turned off with `chat_environment_context = false`. `/info` shows
+  which instructions are loaded.
 
 ## v0.21.0 (2026-12-08)
 

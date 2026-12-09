@@ -16,6 +16,7 @@ import httpx
 
 from drove.atomic_write import write_text_atomic
 from drove.model_store import is_within, validate_model_name
+from drove.project_context import compose_system_prompt
 from drove.tool_policy import cap_tool_messages
 
 logger = logging.getLogger(__name__)
@@ -114,14 +115,24 @@ class Session:
 
 
 def new_session(
-    model: str, system_prompt: str | None = None, *, endpoint: str | None = None
+    model: str,
+    system_prompt: str | None = None,
+    *,
+    endpoint: str | None = None,
+    context: str | None = None,
 ) -> Session:
+    """Start an empty session whose one system message is *system_prompt* then *context*.
+
+    ``Session.system_prompt`` keeps only the user's own text, so a later ``/new``
+    in another folder composes that folder's context instead of this one's.
+    """
     # Microseconds keep ids in chronological order; the random suffix keeps two
     # chats started at the same instant (e.g. in two windows) in separate files.
     session_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid4().hex[:8]}"
     messages: list[dict[str, Any]] = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
+    content = compose_system_prompt(system_prompt, context)
+    if content:
+        messages.append({"role": "system", "content": content})
     return Session(
         model=model,
         session_id=session_id,

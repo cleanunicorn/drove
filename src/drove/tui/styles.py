@@ -232,6 +232,42 @@ InlineToolApproval .message {
     color: $accent;
 }
 
+ProjectContextPrompt {
+    height: auto;
+    width: 100%;
+}
+ProjectContextPrompt .message {
+    margin: 0;
+    padding: 0;
+}
+#project-context-header {
+    color: $warning;
+    text-style: bold;
+    width: 100%;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#project-context-reason { color: $text-muted; }
+#project-context-actions {
+    height: auto;
+    width: 100%;
+}
+#project-context-actions Button {
+    width: auto;
+    min-width: 0;
+    height: 1;
+    border: none;
+    margin: 0 1 0 0;
+    padding: 0;
+    background: $panel;
+    color: $text;
+}
+#project-context-actions Button#load-once { color: $success; text-style: bold; }
+#project-context-actions Button:hover, #project-context-actions Button:focus {
+    background: $boost;
+    color: $accent;
+}
+
 /* ── Autocomplete, status, CLI composer, and single-line guidance ────────── */
 #autocomplete {
     display: none;

@@ -34,9 +34,15 @@ from drove.compaction import (
     summary_request,
     summary_span,
 )
-from drove.config import ChatHint, load_config, save_tui_completed_hints
+from drove.config import (
+    ChatHint,
+    load_config,
+    save_project_context_choice,
+    save_tui_completed_hints,
+)
 from drove.model_picker import ModelPicker
 from drove.permissions import PermissionsModal
+from drove.project_context import ProjectContext, compose_system_prompt, estimate_tokens
 from drove.sessions import (
     Session,
     list_all_sessions,
@@ -58,7 +64,12 @@ from drove.tool_policy import (
     read_roots,
 )
 from drove.tools import OriginApproval, ToolContext, ToolFailure
-from drove.tui.approval import _ALLOW_CHOICES, _SCOPED_CHOICES, InlineToolApproval
+from drove.tui.approval import (
+    _ALLOW_CHOICES,
+    _SCOPED_CHOICES,
+    InlineToolApproval,
+    ProjectContextPrompt,
+)
 from drove.tui.modals import ChatDetails, LegacySessionConfirmation, SessionPicker
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
@@ -141,6 +152,7 @@ class ChatApp(App[None]):
         theme: str = "textual-dark",
         api_key: str | None = None,
         skip_permissions: bool = False,
+        project_context: ProjectContext | None = None,
     ) -> None:
         super().__init__()
         self._base_url = base_url.rstrip("/")
@@ -192,6 +204,17 @@ class ChatApp(App[None]):
         self._cwd = Path.cwd().resolve()
         self._remote_endpoint = not is_local_endpoint(self._base_url)
         self._call_grant: Grant | None = None
+        # Project instruction files are sent only after the user agrees, once per run:
+        # None = not asked yet; a remembered choice for this folder answers up front.
+        self._project = project_context
+        self._project_choice: bool | None = False
+        if project_context is not None and project_context.project_files:
+            self._project_choice = (
+                None
+                if project_context.remembered is None
+                else project_context.remembered == "always"
+            )
+        self._project_prompt: ProjectContextPrompt | None = None
 
         if resume_session:
             if resume_session.model != model:
@@ -203,7 +226,9 @@ class ChatApp(App[None]):
             self._system_prompt = resume_session.system_prompt
             self._history = cap_tool_messages(resume_session.messages)
         else:
-            self._session = new_session(model, system_prompt, endpoint=self._endpoint)
+            self._session = new_session(
+                model, system_prompt, endpoint=self._endpoint, context=self._context_text()
+            )
             self._history = list(self._session.messages)
 
     def _short_cwd(self) -> str:
@@ -283,6 +308,8 @@ class ChatApp(App[None]):
     def _focus_default_target(self) -> None:
         if self._active_approval is not None and self._active_approval.is_mounted:
             self._active_approval.focus()
+        elif self._project_prompt is not None and self._project_prompt.is_mounted:
+            self._project_prompt.focus()
         else:
             self.query_one("#user-input", ChatInput).focus(scroll_visible=False)
 
@@ -361,6 +388,91 @@ class ChatApp(App[None]):
 
         if self._session.message_count > 0:
             self.call_after_refresh(self._replay_history)
+        else:
+            self.call_after_refresh(self._maybe_ask_project_context)
+            if self._project_choice and self._project is not None:
+                labels = ", ".join(self._project.project_labels())
+                self.notify(f"Loaded project instructions: {labels} (remembered for this folder)")
+
+    # ── Project context ─────────────────────────────────────────────────────────
+
+    def _context_text(self) -> str | None:
+        if self._project is None:
+            return None
+        return self._project.text(include_project=self._project_choice is True)
+
+    def _has_turns(self) -> bool:
+        return any(msg.get("role") != "system" for msg in self._history)
+
+    async def _maybe_ask_project_context(self) -> None:
+        """Ask once per run, before the first message of an empty conversation."""
+        project = self._project
+        if (
+            project is None
+            or self._project_choice is not None
+            or self._project_prompt is not None
+            or self._has_turns()
+        ):
+            return
+        prompt = ProjectContextPrompt(
+            project.project_labels(),
+            estimate_tokens(project.project_size()),
+            on_decide=self._decide_project_context,
+        )
+        self._project_prompt = prompt
+        slot = self.query_one("#approval-slot", Vertical)
+        await slot.mount(prompt)
+        slot.add_class("visible")
+        self._scroll_to_bottom()
+
+    def _decide_project_context(self, choice: str) -> None:
+        project = self._project
+        prompt, self._project_prompt = self._project_prompt, None
+        if project is None:
+            return
+        load = choice in {"load-once", "load-always"}
+        self._project_choice = load
+        if choice in {"load-always", "skip-always"}:
+            if self._config_path is None:
+                self.notify("No config file was supplied; this choice was not remembered.")
+            else:
+                try:
+                    save_project_context_choice(
+                        project.root, "always" if load else "never", self._config_path
+                    )
+                except Exception:
+                    self.notify(
+                        "Could not save this choice to the config file.", severity="warning"
+                    )
+        if not self._has_turns():
+            content = compose_system_prompt(self._system_prompt, self._context_text())
+            self._history = [{"role": "system", "content": content}] if content else []
+            self._session.messages = self._history
+        if load:
+            self.notify(f"Loaded project instructions: {', '.join(project.project_labels())}")
+        try:
+            self.query_one("#approval-slot", Vertical).remove_class("visible")
+        except NoMatches:
+            pass
+        if prompt is not None and prompt.is_mounted:
+            prompt.remove()
+        self._focus_default_target()
+
+    def _project_details(self) -> str:
+        project = self._project
+        if project is None:
+            return "Instructions: Not loaded"
+        loaded: list[str] = []
+        if project.user_file is not None:
+            loaded.append(str(project.user_file.path))
+        if self._project_choice:
+            loaded.extend(project.project_labels())
+        lines = [f"Instructions: {', '.join(loaded) if loaded else 'None'}"]
+        if project.project_files and not self._project_choice:
+            state = "not asked yet" if self._project_choice is None else "skipped"
+            lines.append(f"Project instructions {state}: {', '.join(project.project_labels())}")
+        lines.append(f"Environment context: {'on' if project.environment else 'off'}")
+        return "\n".join(lines)
 
     async def _refresh_context_length(self) -> None:
         import drove.tui as _tui
@@ -501,6 +613,7 @@ class ChatApp(App[None]):
                 f"Available commands:\n{lines}\n\n"
                 "Enter send · Shift+Enter newline · Esc stop reply\n"
                 "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
+                "Project instructions: y load · n/Esc skip · a always here · x never here\n"
                 "Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
                 "Start with // to send literal text beginning with /"
@@ -511,13 +624,19 @@ class ChatApp(App[None]):
 
         elif cmd in ("/clear", "/new"):
             await self.query_one("#messages").remove_children()
-            self._session = new_session(self._model, self._system_prompt, endpoint=self._endpoint)
+            self._session = new_session(
+                self._model,
+                self._system_prompt,
+                endpoint=self._endpoint,
+                context=self._context_text(),
+            )
             self._history = list(self._session.messages)
             self._clear_queue()
             self._reset_permissions()
             self._last_speed = self._last_ttft = None
             self._last_usage = {}
             self._update_status()
+            await self._maybe_ask_project_context()
 
         elif cmd == "/sessions":
             warnings: list[str] = []
@@ -617,10 +736,13 @@ class ChatApp(App[None]):
                         )
                         return
                 system_prompt = self._session.system_prompt
-                self._session = new_session(selected, system_prompt, endpoint=self._endpoint)
+                self._session = new_session(
+                    selected, system_prompt, endpoint=self._endpoint, context=self._context_text()
+                )
                 self._system_prompt = system_prompt
                 self._history = list(self._session.messages)
                 await self.query_one("#messages").remove_children()
+                await self._maybe_ask_project_context()
             else:
                 try:
                     relocate_session(
@@ -726,6 +848,12 @@ class ChatApp(App[None]):
                 return
             textarea.clear()
             self.run_worker(self._dispatch_command(text), exclusive=False)
+            return
+
+        if self._project_prompt is not None:
+            # The first message must carry the answer, so hold it in the composer.
+            self.notify("Answer the project instructions question first: y load · n skip.")
+            self._focus_default_target()
             return
 
         textarea.clear()
@@ -1683,6 +1811,7 @@ class ChatApp(App[None]):
             f"Session: {self._session.id}\n"
             f"Context: {context}\n"
             f"Context messages: {len(self._history)}\n"
+            f"{self._project_details()}\n"
             f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}\n"
             "Last completion tokens: "
             f"{completion if completion is not None else 'Not reported'}\n"

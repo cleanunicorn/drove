@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `drove chat` (and `drove chat -p`) getting stuck on
+  `HTTP 500: Failed to parse tool call arguments as JSON` after a model emitted
+  a tool call with malformed arguments: such calls are now sent back to the
+  server as `{}` (the tool's error result still shows the original), so the
+  conversation — including sessions saved before this fix — can continue.
+
 ## v0.28.0 (2026-12-09)
 
 ### Changed
@@ -12,14 +20,6 @@
   editable inputs — and wrote copies to native system clipboard utilities
   (`pbcopy`, `wl-copy`, `xclip`, `xsel`, `clip.exe`) alongside OSC52 so local
   terminals and multiplexers without OSC52 write support update the clipboard.
-
-### Fixed
-
-- Fixed `drove chat` (and `drove chat -p`) getting stuck on
-  `HTTP 500: Failed to parse tool call arguments as JSON` after a model emitted
-  a tool call with malformed arguments: such calls are now sent back to the
-  server as `{}` (the tool's error result still shows the original), so the
-  conversation — including sessions saved before this fix — can continue.
 
 ## v0.27.0 (2026-12-09)
 

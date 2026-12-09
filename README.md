@@ -22,17 +22,19 @@ One OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon `MLX`, ONN
 
 ## Install
 
-Requires **Linux or macOS**, Git, and Make. For GGUF text and vision models
-(including the Quickstart below), install
-[`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
-(`brew install llama.cpp` on macOS, or a
-[llama.cpp release binary](https://github.com/ggml-org/llama.cpp/releases) on Linux).
+Three commands on **Linux or macOS** (with Git and Make — no Python 3.14 or
+[uv](https://docs.astral.sh/uv/) pre-install required):
 
 ```bash
 git clone https://github.com/cleanunicorn/drove.git
 cd drove
 make install
 ```
+
+For GGUF text and vision models (including the Quickstart below), install
+[`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
+on your `PATH` (`brew install llama.cpp` on macOS, or a
+[llama.cpp release binary](https://github.com/ggml-org/llama.cpp/releases) on Linux).
 
 `make install` bootstraps [uv](https://docs.astral.sh/uv/) if missing, installs Python 3.14,
 and installs the `drove` CLI with speech-to-text and Apple Silicon MLX extras

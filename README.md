@@ -43,8 +43,8 @@ and installs the `drove` CLI with speech-to-text and Apple Silicon MLX extras
 ### 1. Initialize and download a model
 
 ```bash
-drove init --auto-tune                                          # detects GPU/CPU and writes tuned defaults
-drove models download unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen  # ~5 GB (8+ GB RAM/VRAM)
+drove init --auto-tune                                             # detects GPU/CPU and writes tuned defaults
+drove models download -y unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen  # ~5 GB (8+ GB RAM/VRAM)
 ```
 
 (`drove doctor` checks your host and backend readiness at any time.)
@@ -53,8 +53,6 @@ Want a faster <1 GB test download? Use `unsloth/Qwen3-0.6B-GGUF:Q4_K_M --name qw
 Already have local `.gguf` models? Point drove at them with
 `drove config models_dir /path/to/your/models` and check their names with
 `drove models list` — no download needed.
-Omit `:Q4_K_M` to choose a quantization interactively with sizes and RAM estimates.
-Optionally make it your default with `drove config default_model qwen`.
 
 ### 2. Start the server
 
@@ -82,9 +80,11 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 The first request loads `qwen` automatically; drove keeps it warm for subsequent
-requests and unloads it after 30 minutes idle by default. For the Python SDK,
-audio quickstarts, and step-by-step verification, see
-[Getting started](./docs/getting-started.md).
+requests and unloads it after 30 minutes idle by default. After your first reply,
+you can set `drove config default_model qwen` to skip typing the model name, or
+omit `:QUANT` on future downloads to pick quantizations interactively with RAM
+estimates. For the Python SDK, audio quickstarts, and step-by-step verification,
+see [Getting started](./docs/getting-started.md).
 
 > **Keep it running in the background:** run `make service-install` to set up a
 > `systemd` (Linux) or `launchd` (macOS) user service. Note that `drove server`

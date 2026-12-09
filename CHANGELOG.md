@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed an intermittent CI failure in the proxy's speech timeout test, which
+  could hit a connect timeout on a slow runner before the read timeout it checks.
+
 ## v0.22.0 (2026-12-09)
 
 ### Added

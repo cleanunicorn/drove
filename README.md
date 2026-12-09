@@ -72,6 +72,9 @@ second terminal for Step 4.
 
 ### Step 4 of 4 · Send your first request
 
+The first request wakes `qwen` automatically (expect a short pause while weights
+load, then the reply arrives and the model stays warm for 30 minutes).
+
 Chat directly from the terminal:
 
 ```bash
@@ -86,12 +89,11 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen","messages":[{"role":"user","content":"Write a haiku about lazy servers."}]}'
 ```
 
-The first request loads `qwen` automatically; drove keeps it warm for subsequent
-requests and unloads it after 30 minutes idle by default. After your first reply,
-you can set `drove config default_model qwen` to skip typing the model name, or
-omit `:QUANT` on future downloads to pick quantizations interactively with RAM
-estimates. For the Python SDK, audio quickstarts, and step-by-step verification,
-see [Getting started](./docs/getting-started.md).
+After your first reply, you can set `drove config default_model qwen` to skip
+typing the model name, or omit `:QUANT` on future downloads to pick
+quantizations interactively with RAM estimates. For the Python SDK, audio
+quickstarts, and step-by-step verification, see
+[Getting started](./docs/getting-started.md).
 
 > **Keep it running in the background:** run `make service-install` to set up a
 > `systemd` (Linux) or `launchd` (macOS) user service. Note that `drove server`

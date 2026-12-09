@@ -22,25 +22,28 @@ drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon
 
 ## Install
 
-**Step 1 of 4** — three commands on **Linux or macOS** (with Git and Make — no
-Python 3.14 or [uv](https://docs.astral.sh/uv/) pre-install required):
+**Step 1 of 4** — on **Linux or macOS** (with Git and Make — no Python 3.14,
+[uv](https://docs.astral.sh/uv/), or `llama.cpp` pre-install required):
 
 ```bash
 git clone https://github.com/cleanunicorn/drove.git
 cd drove
 make install
+make install-llama   # installs llama-server if not already on PATH
 ```
 
-When you see `[drove] installation complete`, the CLI is ready. For GGUF text
-and vision models (including the Quickstart below), install
-[`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
-on your `PATH` (`brew install llama.cpp` on macOS, or a
-[llama.cpp release binary](https://github.com/ggml-org/llama.cpp/releases) on Linux).
+When you see `[drove] installation complete` and `[drove] llama-server installed`
+(or `already installed`), both the CLI and GGUF backend are ready.
 
-`make install` bootstraps `uv` if missing and installs Python 3.14 and `drove`
-into an isolated `uv` tool environment (leaving your system Python untouched),
-with speech-to-text and Apple Silicon MLX extras (Linux skips `mlx-lm`
-automatically; use `make install DROVE_EXTRAS=` for a minimal text-only install).
+- `make install` bootstraps `uv` if missing and installs Python 3.14 and `drove`
+  into an isolated `uv` tool environment (leaving your system Python untouched),
+  with speech-to-text and Apple Silicon MLX extras (Linux skips `mlx-lm`
+  automatically; use `make install DROVE_EXTRAS=` for a minimal text-only install).
+- `make install-llama` installs [`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
+  via Homebrew on macOS (or a prebuilt release if Homebrew is absent) and via the
+  latest matching CUDA/ROCm/Vulkan/CPU GitHub release on Linux into
+  `~/.local/bin/llama-server` (override with `LLAMA_BACKEND=cuda|rocm|vulkan|cpu`
+  or `LLAMA_FORCE=1` to upgrade).
 
 ## Quickstart
 

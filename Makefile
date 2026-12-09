@@ -1,4 +1,4 @@
-.PHONY: install completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-llama completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -14,6 +14,10 @@ DROVE_PYTHON ?= 3.14
 # extra uses a darwin/arm64 environment marker, so Linux skips it automatically).
 # Set DROVE_EXTRAS= for a minimal text-generation-only install.
 DROVE_EXTRAS ?= asr,mlx
+LLAMA_BACKEND ?= auto
+LLAMA_INSTALL_DIR ?= $(HOME)/.local/share/drove/llama.cpp
+LLAMA_BIN_DIR ?= $(HOME)/.local/bin
+LLAMA_FORCE ?=
 
 # ── Install ────────────────────────────────────────────────────────────────────
 
@@ -43,11 +47,11 @@ install:
 	esac; \
 	if ! command -v llama-server >/dev/null 2>&1; then \
 		echo "[drove] warning: llama-server not found in PATH."; \
-		echo "[drove] drove requires llama.cpp — install it before running the server:"; \
+		echo "[drove] install llama.cpp automatically for GGUF models with:"; \
+		echo "  make install-llama"; \
 		case "$$(uname -s)" in \
-			Darwin) echo "  brew install llama.cpp" ;; \
-			*) echo "  see https://github.com/ggml-org/llama.cpp#build"; \
-			   echo "  or download a release binary: https://github.com/ggml-org/llama.cpp/releases" ;; \
+			Darwin) echo "[drove] or manually via Homebrew: brew install llama.cpp" ;; \
+			*) echo "[drove] or download a release binary: https://github.com/ggml-org/llama.cpp/releases" ;; \
 		esac; \
 	fi; \
 	echo ""; \
@@ -59,6 +63,21 @@ install:
 	echo ""; \
 	echo "  Speech-to-text:"; \
 	echo "  drove models download istupakov/parakeet-tdt-0.6b-v3-onnx"
+
+install-llama:
+	@set -eu; \
+	set -- --install-dir "$(LLAMA_INSTALL_DIR)" --bin-dir "$(LLAMA_BIN_DIR)" --backend "$(LLAMA_BACKEND)"; \
+	if [ -n "$(LLAMA_FORCE)" ]; then set -- "$$@" --force; fi; \
+	if [ -x "$(DROVE_TOOL_PYTHON)" ]; then \
+		exec "$(DROVE_TOOL_PYTHON)" scripts/install_llama.py "$$@"; \
+	elif command -v python3 >/dev/null 2>&1; then \
+		exec python3 scripts/install_llama.py "$$@"; \
+	elif command -v uv >/dev/null 2>&1; then \
+		exec uv run --python "$(DROVE_PYTHON)" --no-project scripts/install_llama.py "$$@"; \
+	else \
+		echo "[drove] error: python3 or uv is required to run make install-llama. Run make install first." >&2; \
+		exit 1; \
+	fi
 
 # ── Development ────────────────────────────────────────────────────────────────
 

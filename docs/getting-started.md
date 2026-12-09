@@ -13,9 +13,10 @@ and the first load depend on your connection and hardware.
   `make install` bootstraps [uv](https://docs.astral.sh/uv/) if needed and uses
   it to install Python 3.14 and drove.
 - **`llama-server`** from [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
-  on your `PATH` for text and vision models. On macOS, `brew install llama.cpp`
-  provides it. On Linux, use a [release binary](https://github.com/ggml-org/llama.cpp/releases)
-  or build llama.cpp for your hardware.
+  on your `PATH` for text and vision models. Run `make install-llama` in step 1
+  to install it automatically (uses `brew install llama.cpp` on macOS, or downloads
+  the matching CUDA/ROCm/Vulkan/CPU [release binary](https://github.com/ggml-org/llama.cpp/releases)
+  on Linux).
 - Enough disk space and RAM/VRAM for your chosen model. The example downloads an
   8B model at Q4_K_M quantization; choose a smaller model if needed.
 
@@ -28,6 +29,7 @@ Only serving audio? Go directly to [Speech-to-text](./speech-to-text.md) or
 git clone https://github.com/cleanunicorn/drove.git
 cd drove
 make install
+make install-llama
 drove --version
 ```
 

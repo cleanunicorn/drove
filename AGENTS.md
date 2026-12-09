@@ -47,6 +47,10 @@ here.
   with the `asr` extra by default (`make install DROVE_EXTRAS=` for a
   text-only install). Not a prerequisite for development: the targets below use
   `uv run`, which syncs the project environment automatically.
+- **Install llama.cpp:** `make install-llama` — installs `llama-server` if not
+  already on `PATH` (Homebrew on macOS; auto-detected CUDA/ROCm/Vulkan/CPU
+  release tarball into `~/.local/bin/llama-server` on Linux; supports
+  `LLAMA_BACKEND=` and `LLAMA_FORCE=1`).
 - **Lint:** `make lint` (`ruff check .`)
 - **Format:** `make fmt` (`ruff format .`)
 - **Type-check:** `make typecheck` (`mypy src/`, strict)

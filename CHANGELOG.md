@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `make install-llama` (`scripts/install_llama.py`) to install `llama-server`
+  automatically when not already on `PATH`, using Homebrew on macOS (with a
+  GitHub release fallback) and auto-detected CUDA, ROCm, Vulkan, or CPU prebuilt
+  archives on Linux.
+
 ### Changed
 
 - Redesigned `README.md` to lead with concise installation and quickstart steps, followed by a structured overview of drove's backends, lifecycle management, terminal chat, model management, and integrations.

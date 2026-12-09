@@ -138,6 +138,7 @@ ChatApp { background: $background; }
     border-left: solid $panel;
 }
 .tool-call { height: auto; }
+.shell-command { margin: 0 0 1 0; }
 .tool-call CollapsibleTitle { padding: 0; color: $text-muted; }
 .tool-call.-preparing CollapsibleTitle, .tool-call.-running CollapsibleTitle { color: $accent; }
 .tool-call.-pending CollapsibleTitle { color: $warning; }

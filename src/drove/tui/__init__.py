@@ -7,9 +7,10 @@ import time
 import httpx
 
 from drove.chat_models import fetch_context_length, fetch_models_async
+from drove.file_mentions import list_files
 from drove.sessions import save_session
-from drove.tools import execute_tool
-from drove.tui.app import ChatApp, ChatTurn
+from drove.tools import execute_tool, run_user_command
+from drove.tui.app import ChatApp, ChatTurn, ShellRun
 from drove.tui.approval import InlineToolApproval, ToolConfirmationModal
 from drove.tui.modals import ChatDetails, CodePicker, LegacySessionConfirmation, SessionPicker
 from drove.tui.previews import (
@@ -41,6 +42,7 @@ from drove.tui.widgets import (
     Message,
     QueuedMessage,
     QueuedPrompt,
+    ShellCommandEntry,
     ToolCallEntry,
     Transcript,
 )
@@ -65,6 +67,8 @@ __all__ = [
     "QueuedMessage",
     "QueuedPrompt",
     "SessionPicker",
+    "ShellCommandEntry",
+    "ShellRun",
     "TOOL_ARGUMENTS_PREVIEW",
     "TOOL_DENIED",
     "TOOL_OUTPUT_LINES",
@@ -86,6 +90,8 @@ __all__ = [
     "format_tool_body",
     "format_tool_target",
     "httpx",
+    "list_files",
+    "run_user_command",
     "save_session",
     "stream_chat_events",
     "summarize_result",

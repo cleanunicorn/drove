@@ -358,8 +358,10 @@ src/drove/
   model_picker.py      Searchable model picker shared by startup and chat
   tui/                 Modular CLI-native chat TUI (app, widgets, inline approvals,
                        previews/diffs, modals, SSE stream client, styles)
-  sessions.py, tools.py, stats.py Chat session persistence, tool execution,
-                       token/process metrics
+  sessions.py, tools.py, stats.py Chat session persistence, tool execution
+                       (and the user's own `!cmd` runs), token/process metrics
+  file_mentions.py     drove chat `@file` picker: lists the working directory's files
+                       (git-aware, bounded walk otherwise) and fuzzy-matches them
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI

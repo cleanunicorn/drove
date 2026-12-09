@@ -208,6 +208,8 @@ _SEARCH_MAX_FILE_BYTES = 1024 * 1024  # content queries skip larger files
 _SEARCH_BINARY_SAMPLE = 8192  # a NUL byte in this prefix marks a file as binary
 _SHELL_DEFAULT_TIMEOUT = 30
 _SHELL_MAX_TIMEOUT = 600
+# How often a stoppable command checks whether it was asked to stop.
+_STOP_POLL_SECONDS = 0.05
 # What a shell result keeps of each stream; both shares and the frame fit the output cap.
 _STDOUT_LIMIT = 40 * 1024
 _STDERR_LIMIT = 20 * 1024
@@ -477,6 +479,91 @@ def _shell_execute(
     return output if returncode == 0 else ToolFailure(output)
 
 
+class CommandStopped(Exception):
+    """Raised by a stoppable command run once the user asked it to stop."""
+
+
+#: What one user command keeps of its output, leaving room for its framing in the cap.
+USER_COMMAND_OUTPUT_LIMIT = _STDOUT_LIMIT + _STDERR_LIMIT
+#: A user command ends after this long, like the longest shell_execute call.
+USER_COMMAND_TIMEOUT = _SHELL_MAX_TIMEOUT
+
+
+@dataclass(frozen=True)
+class UserCommandResult:
+    """A command the user ran from the chat (``!cmd``), with its interleaved output.
+
+    *returncode* is None when the command did not exit on its own; *status* then says why.
+    """
+
+    command: str
+    output: str
+    returncode: int | None
+    status: str  # "exited", "stopped", "timed out" or "failed"
+    timeout: float = USER_COMMAND_TIMEOUT
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "exited" and self.returncode == 0
+
+    def outcome(self) -> str:
+        """A short end state: "exit 0", "stopped", "timed out after 600s" or "failed"."""
+        if self.status == "exited":
+            return f"exit {self.returncode}"
+        if self.status == "timed out":
+            return f"timed out after {self.timeout:g}s"
+        return self.status
+
+    def as_context(self) -> str:
+        """The command and its output as text for the model, capped to the tool output limit."""
+        output = self.output or "(no output)"
+        if not output.endswith("\n"):
+            output += "\n"
+        return cap_output(
+            f"I ran this command in my shell ({self.outcome()}):\n$ {self.command}\n{output}"
+        )
+
+
+def run_user_command(
+    command: str,
+    cwd: Path,
+    *,
+    on_output: OutputCallback | None = None,
+    stop: threading.Event | None = None,
+    timeout: float = USER_COMMAND_TIMEOUT,
+) -> UserCommandResult:
+    """Run a command the user typed in the chat with ``/bin/sh -c`` in *cwd*.
+
+    No approval: the user typed it. It shares the shell tool's runner (own process group,
+    killed on exit, stop or timeout; closed stdin) and keeps stdout and stderr interleaved
+    as they arrived, capped, including what came before a stop or timeout.
+    """
+    chunks: list[str] = []
+    kept = 0
+
+    def collect(text: str) -> None:
+        nonlocal kept
+        if kept <= USER_COMMAND_OUTPUT_LIMIT:  # one byte past the cap marks truncation
+            chunks.append(text)
+            kept += len(text.encode("utf-8", errors="surrogatepass"))
+        if on_output is not None:
+            on_output(text)
+
+    def result(returncode: int | None, status: str, note: str = "") -> UserCommandResult:
+        output = cap_output("".join(chunks), USER_COMMAND_OUTPUT_LIMIT) + note
+        return UserCommandResult(command, output, returncode, status, timeout)
+
+    try:
+        _, _, returncode = _run_streaming(command, timeout, collect, cwd, stop)
+    except CommandStopped:
+        return result(None, "stopped")
+    except subprocess.TimeoutExpired:
+        return result(None, "timed out")
+    except Exception as error:
+        return result(None, "failed", f"Error running command: {error}\n")
+    return result(returncode, "exited")
+
+
 def _start_background(command: str, timeout: float, cwd: Path) -> str:
     with _background_lock:
         _prune_background()
@@ -543,7 +630,11 @@ def _prune_background() -> None:
 
 
 def _run_streaming(
-    command: str, timeout: float, on_output: OutputCallback | None, cwd: Path
+    command: str,
+    timeout: float,
+    on_output: OutputCallback | None,
+    cwd: Path,
+    stop: threading.Event | None = None,
 ) -> tuple[str, str, int]:
     """Run *command*, draining stdout and stderr together until it exits or *timeout* passes.
 
@@ -554,7 +645,10 @@ def _run_streaming(
     Programs block-buffer output to a pipe, which would hold it back until they exit, so
     the command runs line-buffered: Python through PYTHONUNBUFFERED, and C stdio programs
     through coreutils stdbuf where it exists. Unlike a terminal, this keeps colour codes,
-    pagers and progress redraws out of the result.
+    pagers and progress redraws out of the result. Stdin is closed, so a command that
+    waits for input ends instead of reading the chat's terminal.
+
+    Setting *stop* kills the command and raises :class:`CommandStopped`.
     """
     deadline = time.monotonic() + timeout
     stdbuf = shutil.which("stdbuf")
@@ -562,6 +656,7 @@ def _run_streaming(
         [stdbuf, "-oL", "-eL", "/bin/sh", "-c", command] if stdbuf else command,
         shell=stdbuf is None,
         cwd=cwd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -581,9 +676,7 @@ def _run_streaming(
             for stream in streams:
                 selector.register(stream, selectors.EVENT_READ, stream)
             while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, timeout)
+                remaining = _time_left(command, timeout, deadline, stop)
                 for key, _ in selector.select(remaining):
                     source: IO[bytes] = key.data
                     chunk = os.read(key.fd, _READ_CHUNK)
@@ -597,7 +690,13 @@ def _run_streaming(
                             kept[source] += len(text)
                         if on_output is not None:
                             on_output(text)
-        returncode = proc.wait(timeout=max(deadline - time.monotonic(), 0))
+        while (returncode := proc.poll()) is None:
+            # The command let go of its pipes but has not exited yet.
+            wait = _time_left(command, timeout, deadline, stop)  # raises at the deadline
+            try:
+                proc.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                pass
     except BaseException:
         _kill_group(proc)
         proc.wait()
@@ -607,6 +706,18 @@ def _run_streaming(
         proc.stdout.close()
         proc.stderr.close()
     return "".join(streams[proc.stdout]), "".join(streams[proc.stderr]), returncode
+
+
+def _time_left(
+    command: str, timeout: float, deadline: float, stop: threading.Event | None
+) -> float:
+    """Seconds to block before checking again; raises once stopped or past the deadline."""
+    if stop is not None and stop.is_set():
+        raise CommandStopped(command)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(command, timeout)
+    return min(remaining, _STOP_POLL_SECONDS) if stop is not None else remaining
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:

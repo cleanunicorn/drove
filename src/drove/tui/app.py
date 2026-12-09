@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
@@ -15,6 +16,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
 from textual.reactive import reactive
@@ -26,6 +28,7 @@ from textual.worker import Worker
 
 from drove.chat_models import CatalogError
 from drove.config import ChatHint, load_config, save_tui_completed_hints
+from drove.file_mentions import fuzzy_match, mention_at
 from drove.model_picker import ModelPicker
 from drove.permissions import PermissionsModal
 from drove.sessions import (
@@ -44,11 +47,12 @@ from drove.tool_policy import (
     decide,
     fetch_origins,
     is_local_endpoint,
+    normalize_command,
     origin_decision,
     parse_grants,
     read_roots,
 )
-from drove.tools import OriginApproval, ToolContext, ToolFailure
+from drove.tools import OriginApproval, ToolContext, ToolFailure, UserCommandResult
 from drove.tui.approval import _ALLOW_CHOICES, _SCOPED_CHOICES, InlineToolApproval
 from drove.tui.modals import ChatDetails, LegacySessionConfirmation, SessionPicker
 from drove.tui.previews import (
@@ -60,6 +64,7 @@ from drove.tui.previews import (
     PERMISSIONS_OFF_SHORT_LABEL,
     PERMISSIONS_OFF_TOOLTIP,
     TOOL_DENIED,
+    TOOL_OUTPUT_LINES,
     ToolOutputTail,
     _compact_tokens,
     _context_used,
@@ -72,6 +77,7 @@ from drove.tui.widgets import (
     Message,
     QueuedMessage,
     QueuedPrompt,
+    ShellCommandEntry,
     ToolCallEntry,
     Transcript,
 )
@@ -93,6 +99,24 @@ class ChatTurn:
     tool_output: ToolOutputTail | None = None
     # Entries shown while the model writes their calls, until they run or are dropped
     preparing: list[ToolCallEntry] = field(default_factory=list)
+
+
+@dataclass
+class ShellRun:
+    """A ``!cmd`` the user started: its transcript entry, live output, and stop signal."""
+
+    entry: ShellCommandEntry
+    tail: ToolOutputTail = field(default_factory=ToolOutputTail)
+    stop: threading.Event = field(default_factory=threading.Event)
+
+
+def _output_tail(output: str) -> str:
+    """The last lines of *output*, as the live view shows them."""
+    lines = output.rstrip("\n").split("\n")
+    shown = "\n".join(lines[-TOOL_OUTPUT_LINES:])
+    if len(lines) > TOOL_OUTPUT_LINES:
+        shown = "… earlier output omitted\n" + shown
+    return shown
 
 
 class ChatApp(App[None]):
@@ -175,6 +199,14 @@ class ChatApp(App[None]):
         self._cwd = Path.cwd().resolve()
         self._remote_endpoint = not is_local_endpoint(self._base_url)
         self._call_grant: Grant | None = None
+        # `!cmd`: the running command, and finished ones waiting for the next message
+        self._shell_run: ShellRun | None = None
+        self._shell_context: list[str] = []
+        # Autocomplete shows slash commands or, after an @, the working directory's files
+        self._autocomplete_mode = "command"
+        self._mentioning = False
+        self._files: list[str] | None = None
+        self._files_loading = False
 
         if resume_session:
             if resume_session.model != model:
@@ -437,6 +469,10 @@ class ChatApp(App[None]):
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
+        if self._shell_run is not None and cmd in {"/new", "/clear", "/sessions", "/model"}:
+            await self._show_note("Wait for the command to finish, or stop it with Esc, first.")
+            return
+
         if self.is_generating and cmd in {"/new", "/clear", "/sessions"}:
             await self._show_note(
                 "Stop the reply and wait for any running tool before changing sessions."
@@ -475,7 +511,10 @@ class ChatApp(App[None]):
                 "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
                 "Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
-                "Start with // to send literal text beginning with /"
+                "Start with // to send literal text beginning with /\n"
+                "@ picks a file path from the working directory (Tab/Enter insert, Esc closes)\n"
+                "!cmd runs cmd with /bin/sh here and sends its output with your next message\n"
+                "!!cmd runs it without sharing · Esc stops it · \\! sends a literal !"
             )
 
         elif cmd == "/model":
@@ -485,6 +524,7 @@ class ChatApp(App[None]):
             await self.query_one("#messages").remove_children()
             self._session = new_session(self._model, self._system_prompt, endpoint=self._endpoint)
             self._history = list(self._session.messages)
+            self._shell_context.clear()
             self._clear_queue()
             self._reset_permissions()
             self._last_speed = self._last_ttft = None
@@ -592,6 +632,7 @@ class ChatApp(App[None]):
                 self._session = new_session(selected, system_prompt, endpoint=self._endpoint)
                 self._system_prompt = system_prompt
                 self._history = list(self._session.messages)
+                self._shell_context.clear()
                 await self.query_one("#messages").remove_children()
             else:
                 try:
@@ -653,6 +694,7 @@ class ChatApp(App[None]):
         self._system_prompt = session.system_prompt
         self._reset_permissions()
         self._history = cap_tool_messages(session.messages)
+        self._shell_context.clear()
         self._last_speed = self._last_ttft = None
         self._last_usage = {}
         if model_changed:
@@ -677,6 +719,9 @@ class ChatApp(App[None]):
     # ── Input handling ──────────────────────────────────────────────────────────
 
     def action_submit(self) -> None:
+        if self._autocomplete_mode == "file" and self._autocomplete_visible():
+            self._accept_autocomplete()
+            return
         textarea = self.query_one("#user-input", ChatInput)
         text = textarea.text.strip()
         if not text:
@@ -689,7 +734,12 @@ class ChatApp(App[None]):
         self._learn_hint("send")
         self._hide_autocomplete()
 
-        if text.startswith("//"):
+        if text.startswith("\\!"):
+            text = text[1:]
+        elif text.startswith("!"):
+            self._submit_command(textarea, text)
+            return
+        elif text.startswith("//"):
             text = text[1:]
         elif text.startswith("/"):
             self._learn_hint("commands")
@@ -701,24 +751,177 @@ class ChatApp(App[None]):
             return
 
         textarea.clear()
-        if self.is_generating or self._queue:
+        if self.is_generating or self._queue or self._shell_run is not None:
             self._enqueue(text)
             self._focus_default_target()
         else:
             self._start_turn(text)
+
+    # ── !cmd shell passthrough ─────────────────────────────────────────────────
+
+    def _submit_command(self, textarea: ChatInput, text: str) -> None:
+        """Run ``!cmd`` (shared with the next message) or ``!!cmd`` (not shared)."""
+        shared = not text.startswith("!!")
+        command = normalize_command(text[1:] if shared else text[2:])
+        error = None
+        if not command:
+            error = "Type a command after ! to run it, or after !! to keep its output private."
+        elif self.is_generating:
+            error = "Wait for the reply, or stop it with Esc, before running a command."
+        elif self._shell_run is not None:
+            error = "A command is already running. Esc stops it."
+        if error is not None:
+            self.run_worker(self._show_note(error))
+            return
+        textarea.clear()
+        run = ShellRun(ShellCommandEntry(command, shared=shared))
+        self._shell_run = run
+        self.refresh_bindings()
+        self.run_worker(self._run_command(run), group="shell")
+
+    async def _run_command(self, run: ShellRun) -> None:
+        import drove.tui as _tui
+
+        entry = run.entry
+        result: UserCommandResult | None = None
+        try:
+            await self.query_one("#messages").mount(entry)
+            entry.start()
+            self._tool_seconds = 0
+            self._tool_timer.resume()
+            self._update_status()
+            self._scroll_to_bottom(force=True)
+            task = asyncio.ensure_future(
+                asyncio.to_thread(
+                    _tui.run_user_command,
+                    entry.command,
+                    self._cwd,
+                    on_output=run.tail.append,
+                    stop=run.stop,
+                )
+            )
+            try:
+                result = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                run.stop.set()
+                raise
+        finally:
+            run.tail.close()
+            if self._shell_run is run:
+                self._shell_run = None
+            if self._turn is None:
+                self._tool_timer.pause()
+            self.refresh_bindings()
+            if result is None and entry.state == "running":
+                entry.finish_command("stopped", "", None, "stopped")
+        assert result is not None
+        if result.status == "stopped":
+            # Esc means "never mind": a stopped command's partial output is not shared,
+            # and messages queued behind it pause, as they do after a stopped reply.
+            entry.shared = False
+            state = "stopped"
+            if self._queue:
+                self._queue_paused = True
+        else:
+            state = "done" if result.ok else "failed"
+            if entry.shared:
+                self._shell_context.append(result.as_context())
+        entry.finish_command(
+            result.outcome(), result.output, _output_tail(result.output) or None, state
+        )
+        self._update_status()
+        self._scroll_to_bottom()
+        if self._quit_requested:
+            self.exit()
+            return
+        await self._dispatch_queued()
+
+    def _take_shell_context(self, text: str) -> str:
+        """*text* behind the shared ``!`` command output waiting for it, capped together."""
+        if not self._shell_context:
+            return text
+        context = cap_output("\n".join(self._shell_context))
+        self._shell_context.clear()
+        return f"{context}\n{text}"
 
     # ── Autocomplete ───────────────────────────────────────────────────────────
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         text = event.text_area.text
         if text.startswith("/") and "\n" not in text:
+            self._mentioning = False
             prefix = text.lower()
             matches = [
                 (cmd, desc) for cmd, desc in self._COMMANDS.items() if cmd.startswith(prefix)
             ]
             self._show_autocomplete(matches)
-        else:
+            return
+        self._update_mention()
+
+    def _current_mention(self) -> tuple[int, int, int, str] | None:
+        """The ``@query`` the cursor ends, as (row, @ column, cursor column, query)."""
+        textarea = self.query_one("#user-input", ChatInput)
+        row, column = textarea.cursor_location
+        found = mention_at(textarea.document.get_line(row), column)
+        if found is None:
+            return None
+        return row, found[0], column, found[1]
+
+    def _update_mention(self) -> None:
+        mention = self._current_mention()
+        if mention is None:
+            self._mentioning = False
             self._hide_autocomplete()
+            return
+        if not self._mentioning:
+            # A new mention: refresh the listing so new files show up.
+            self._mentioning = True
+            self._request_files()
+        if self._files is not None:
+            self._show_files(fuzzy_match(mention[3], self._files))
+
+    def _request_files(self) -> None:
+        if self._files_loading:
+            return
+        self._files_loading = True
+        self.run_worker(self._load_files(), group="files", exit_on_error=False)
+
+    async def _load_files(self) -> None:
+        import drove.tui as _tui
+
+        try:
+            files = await asyncio.to_thread(_tui.list_files, self._cwd)
+        except OSError:
+            files = []
+        finally:
+            self._files_loading = False
+        self._files = files
+        if self._mentioning:
+            self._update_mention()
+
+    def _show_files(self, paths: list[str]) -> None:
+        ac = self.query_one("#autocomplete", OptionList)
+        ac.clear_options()
+        if not paths:
+            self._hide_autocomplete()
+            return
+        self._autocomplete_mode = "file"
+        # File names are untrusted text: Content keeps them literal.
+        ac.add_options(Option(Content(path), id=path) for path in paths)
+        ac.highlighted = 0
+        ac.add_class("visible")
+
+    def _insert_mention(self, path: str | None) -> None:
+        mention = self._current_mention()
+        self._hide_autocomplete()
+        if path is None or mention is None:
+            return
+        row, start, end, _ = mention
+        textarea = self.query_one("#user-input", ChatInput)
+        # The trailing space ends the mention, so the picker does not reopen.
+        textarea.replace(f"{path} ", (row, start), (row, end), maintain_selection_offset=False)
+        self._mentioning = False
+        self._hide_autocomplete()
 
     def _show_autocomplete(self, matches: list[tuple[str, str]]) -> None:
         ac = self.query_one("#autocomplete", OptionList)
@@ -726,10 +929,14 @@ class ChatApp(App[None]):
         if not matches:
             self._hide_autocomplete()
             return
+        self._autocomplete_mode = "command"
         for cmd, desc in matches:
             ac.add_option(Option(f"{cmd:<12}  {desc}", id=cmd))
         ac.highlighted = 0
         ac.add_class("visible")
+
+    def _autocomplete_visible(self) -> bool:
+        return self.query_one("#autocomplete", OptionList).has_class("visible")
 
     def _hide_autocomplete(self) -> None:
         ac = self.query_one("#autocomplete", OptionList)
@@ -739,7 +946,13 @@ class ChatApp(App[None]):
         ac = self.query_one("#autocomplete", OptionList)
         if ac.highlighted is not None:
             option = ac.get_option_at_index(ac.highlighted)
-            self._fill_command(option.id)
+            self._choose_option(option.id)
+
+    def _choose_option(self, option_id: str | None) -> None:
+        if self._autocomplete_mode == "file":
+            self._insert_mention(option_id)
+        else:
+            self._fill_command(option_id)
 
     def _fill_command(self, cmd: str | None) -> None:
         if cmd is None:
@@ -751,7 +964,7 @@ class ChatApp(App[None]):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.id == "autocomplete":
-            self._fill_command(event.option.id)
+            self._choose_option(event.option.id)
             self.query_one("#user-input", ChatInput).focus()
 
     def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
@@ -782,7 +995,7 @@ class ChatApp(App[None]):
             event.prevent_default()
             event.stop()
         elif event.key == "escape":
-            if self.is_generating:
+            if self.is_generating or self._shell_run is not None:
                 self.action_stop_generation()
             self._hide_autocomplete()
             event.prevent_default()
@@ -804,11 +1017,13 @@ class ChatApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "quit" and isinstance(self.screen, ModelPicker):
             return False
-        if action == "stop_generation" and not self.is_generating:
+        if action == "stop_generation" and not self.is_generating and self._shell_run is None:
             return None
         return super().check_action(action, parameters)
 
     async def action_quit(self) -> None:
+        if self._shell_run is not None:
+            self._shell_run.stop.set()
         if self.is_generating:
             self._quit_requested = True
             self.action_stop_generation()
@@ -817,6 +1032,10 @@ class ChatApp(App[None]):
 
     def action_stop_generation(self) -> None:
         self._hide_autocomplete()
+        if (run := self._shell_run) is not None:
+            run.stop.set()
+            self._update_status()
+            return
         turn = self._turn
         if turn is None or turn.stop_requested:
             return
@@ -888,7 +1107,12 @@ class ChatApp(App[None]):
             self._update_status()
 
     async def _dispatch_queued(self) -> None:
-        if self.is_generating or self._queue_paused or not self._queue:
+        if (
+            self.is_generating
+            or self._shell_run is not None
+            or self._queue_paused
+            or not self._queue
+        ):
             return
         prompt = self._queue.popleft()
         self._start_turn(prompt.text)
@@ -901,7 +1125,7 @@ class ChatApp(App[None]):
         return record
 
     def _start_turn(self, text: str) -> None:
-        if self.is_generating:
+        if self.is_generating or self._shell_run is not None:
             self._enqueue(text)
             return
         if not self._queue:
@@ -913,7 +1137,8 @@ class ChatApp(App[None]):
             model=self._model,
             record=self._new_turn_record(self._model),
         )
-        turn.history.append({"role": "user", "content": text})
+        # The bubble shows what was typed; the model also gets any shared `!` output.
+        turn.history.append({"role": "user", "content": self._take_shell_context(text)})
         turn.session.messages = turn.history
         self._turn = turn
         self.is_generating = True
@@ -954,16 +1179,23 @@ class ChatApp(App[None]):
                 )
 
     def _tick_tool(self) -> None:
+        if (run := self._shell_run) is not None:
+            self._tick_entry(run.entry, run.tail)
+            return
         turn = self._turn
         if turn is None:
             return
         for preparing in turn.preparing:
             if preparing.state == "preparing":
                 preparing.follow_arguments()
-        entry = turn.tool_entry
-        if entry is None or entry.state != "running":
+        if turn.tool_entry is not None:
+            self._tick_entry(turn.tool_entry, turn.tool_output)
+
+    def _tick_entry(self, entry: ToolCallEntry, output: ToolOutputTail | None) -> None:
+        """Show a running command's new output and elapsed time."""
+        if entry.state != "running":
             return
-        if turn.tool_output is not None and (text := turn.tool_output.take()) is not None:
+        if output is not None and (text := output.take()) is not None:
             entry.show_output(text)
             self._scroll_to_bottom()
         seconds = entry.elapsed()
@@ -1532,6 +1764,10 @@ class ChatApp(App[None]):
         entry = self._turn.tool_entry if self._turn is not None else None
         if entry is not None and entry.state == "running":
             activity = f"Running {entry.tool_name}… {entry.elapsed()}s"
+        if (run := self._shell_run) is not None and run.entry.state == "running":
+            activity = f"Running {run.entry.command}… {run.entry.elapsed()}s · Esc stops"
+            if run.stop.is_set():
+                activity = "Stopping…"
         if self._active_approval is not None:
             activity = f"Awaiting approval ({self._active_approval._tool_name})…"
         if self._turn is not None and self._turn.stop_requested:
@@ -1540,6 +1776,10 @@ class ChatApp(App[None]):
             activity = "Queue paused"
         self.query_one("#activity-label", Label).update(activity)
         parts = ["Allow all tools · this conversation"] if self._allow_all else []
+        if self._shell_context:
+            count = len(self._shell_context)
+            plural = "" if count == 1 else "s"
+            parts.append(f"{count} command output{plural} go with your next message")
         if self._queue:
             paused = " (paused)" if self._queue_paused else ""
             parts.append(f"{len(self._queue)} queued{paused}")

@@ -31,7 +31,8 @@ cd drove
 make install
 ```
 
-For GGUF text and vision models (including the Quickstart below), install
+When you see `[drove] installation complete`, the CLI is ready. For GGUF text
+and vision models (including the Quickstart below), install
 [`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
 on your `PATH` (`brew install llama.cpp` on macOS, or a
 [llama.cpp release binary](https://github.com/ggml-org/llama.cpp/releases) on Linux).
@@ -53,7 +54,7 @@ drove init --auto-tune                                             # detects GPU
 drove models download -y unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen  # ~5 GB (8+ GB RAM/VRAM)
 ```
 
-(`drove doctor` checks your host and backend readiness at any time.)
+Wait for `drove / Download complete` (`drove doctor` checks host and backend readiness at any time).
 
 Want a faster <1 GB test download? Use `unsloth/Qwen3-0.6B-GGUF:Q4_K_M --name qwen` (~0.5 GB) instead.
 Already have local `.gguf` models? Point drove at them with

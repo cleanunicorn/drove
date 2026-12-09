@@ -227,6 +227,19 @@ def test_run_is_saved_and_resume_continues_it(env) -> None:
     assert resumed.messages[-1]["content"] == "Two"
 
 
+def test_continue_picks_up_this_directorys_headless_run(env) -> None:
+    assert _invoke(env, FakeStream(_text("One")), "m", "-p", "first").exit_code == 0
+    saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
+    assert saved is not None and saved.cwd == str(env["work"].resolve())
+
+    second = FakeStream(_text("Two"))
+    result = _invoke(env, second, "-c", "-p", "next")
+    assert result.exit_code == 0, result.output
+    assert [m["content"] for m in second.requests[0]] == ["first", "One", "next"]
+    continued = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
+    assert continued is not None and continued.id == saved.id
+
+
 def test_resume_without_a_session_cannot_start(env) -> None:
     result = _invoke(env, FakeStream(), "m", "-r", "-p", "next")
     assert result.exit_code == 2

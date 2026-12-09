@@ -15,7 +15,7 @@ the command; subcommand options follow it.
 | `drove init` | Write the config file with defaults | `-f, --force` overwrites |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
-| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -24,6 +24,7 @@ the command; subcommand options follow it.
 | `drove models config [NAME] [KEY] [VALUE]` | Show or edit model parameters | `-g, --global`, `--unset KEY`, `--all` |
 | `drove models delete NAME` | Remove local model files and config | `-y, --yes` |
 | `drove integrate AGENT [MODEL…]` | Configure pi, opencode, or Kilo Code | `-d, --default`, `-n, --dry-run`, `--remove` |
+| `drove sessions export ID` | Export a saved chat to Markdown or HTML | `-o, --output`, `-f, --format md\|html`, `-m, --model`, `--force` |
 | `drove observe` | Browse request logs in a TUI | `-m, --model` |
 | `drove observe web` | Serve the request log web UI | `--host`, `--port` (default `127.0.0.1:8877`) |
 | `drove completions generate [SHELL]` | Print a completion script | Shell: bash, zsh, fish, powershell |
@@ -81,9 +82,37 @@ replies or queued messages are pending, and a failed catalog fetch or session sa
 leaves the active model unchanged.
 
 Use `/sessions` to search and resume saved conversations across all models for the
-current endpoint (filter by message preview, model name, or date; press **Ctrl+X**
-to delete a saved conversation). Resuming a conversation from another model
-switches the active model automatically.
+current endpoint (filter by name, message preview, model name, directory, or date;
+press **Ctrl+R** to rename and **Ctrl+X** to delete a saved conversation). Resuming a
+conversation from another model switches the active model automatically. The
+picker opens on conversations started in the current directory, plus older ones
+saved before drove recorded directories; press **Ctrl+T** to show all directories,
+with a directory column.
+
+Each new conversation records the directory `drove chat` was started in.
+`drove chat --continue` (`-c`) reopens the latest conversation started in the
+current directory at the current endpoint, with whatever model it used, even when
+a conversation in another directory is newer. `drove chat MODEL --continue` only
+considers that model's conversations. `--continue` cannot be combined with
+`--resume` or `--system`. The chat's `-c` is `--continue`; the root `-c` before
+`chat` is still `--config`: `drove -c config.toml chat -c`.
+
+`/rename NAME` names the open conversation; the name replaces the first message as
+its title in the picker, `/info` and exports (an empty name in the picker's rename
+box restores the first message). `/fork` saves the conversation and continues in a
+copy, named after it with " (fork)": the same model, endpoint and directory, while
+the original stays as it was in `/sessions`. Forking needs at least one message and
+an idle chat.
+
+`/export [md|html] [PATH]` writes the open conversation, including system prompt,
+thinking, tool calls and tool results, to Markdown (default) or a self-contained HTML
+page with no scripts or external resources. Without `PATH` it writes
+`<title-slug>-<id>.md` (or `.html`) in the chat's directory; a relative `PATH` is
+inside that directory, and a `.html` suffix selects HTML. `drove sessions export ID`
+does the same from the shell for any saved conversation (an id prefix is enough;
+`/info` shows the id; `--model` picks between the same id under two models).
+Exports never replace an existing file: the chat asks for another path, and the CLI
+needs `--force`. Export files are created readable only by you.
 
 `drove chat MODEL` uses that model. Without `MODEL`, it uses `default_model`
 from configuration, or opens the existing model picker when no default is set.
@@ -452,15 +481,16 @@ and prevents any remaining calls or follow-up model request. New turns, session
 changes, and an explicit quit wait until that tool finishes. Closing the client
 stream does not guarantee that a remote backend immediately stops computation.
 
-Use `/save` to save a partial reply without stopping it. `/new`, `/clear`, and
-`/sessions` require the current reply (and any running tool) to finish or stop.
+Use `/save` to save a partial reply without stopping it. `/new`, `/clear`,
+`/fork`, and `/sessions` require the current reply (and any running tool) to finish or stop.
 
 To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips`, `/compact`, `/effort`, `/thinking`, `/undo` and `/diff` take no arguments;
-`/new implementation plan` is rejected without changing the conversation.
+`/tips`, `/compact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename` and `/export` take
+no arguments; `/new implementation plan` is rejected without changing the
+conversation.
 
 ### Undo file changes: /undo and /diff
 

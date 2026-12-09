@@ -79,6 +79,20 @@
   output into the transcript, and sends the command and its capped output with
   your next message. `!!cmd` runs without sharing, Esc stops a running command,
   and `\!` sends a literal `!`.
+- Added per-directory chat sessions: each new conversation records the
+  directory it was started in, and `drove chat --continue` (`-c`) reopens the
+  latest conversation started in the current directory with any model, even
+  when another project's is newer. The `/sessions` picker opens on this
+  directory's conversations, with **Ctrl+T** to show all directories.
+- Added `/rename NAME` (and **Ctrl+R** in the `/sessions` picker) to name a
+  conversation; the name replaces the first message as its title in the
+  picker, `/info` and exports.
+- Added `/fork` to continue in a copy of the current conversation while the
+  original stays as it was.
+- Added `/export [md|html] [PATH]` and `drove sessions export ID` to write a
+  conversation, including thinking, tool calls and tool results, to Markdown
+  or a self-contained HTML page. Existing files are never overwritten unless
+  `--force` is passed.
 
 ### Fixed
 

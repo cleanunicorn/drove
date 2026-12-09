@@ -133,7 +133,7 @@ class _Agent:
             session.endpoint = endpoint
             self.history = cap_tool_messages(session.messages)
         else:
-            session = new_session(run.model, run.system_prompt, endpoint=endpoint)
+            session = new_session(run.model, run.system_prompt, endpoint=endpoint, cwd=run.cwd)
             self.history = list(session.messages)
         self.session = session
         self.policy = PolicyContext(

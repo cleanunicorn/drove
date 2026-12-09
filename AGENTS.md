@@ -315,7 +315,8 @@ src/drove/
   download_state.py    Per-model .drove-download.json record (incomplete/complete,
                        expected files and sizes)
   atomic_write.py      The one atomic file writer: exclusive temp file beside the
-                       target, rename into place, cleanup on failure
+                       target, rename into place (or link without replacing, for
+                       exports), cleanup on failure
   backend.py           Picks the backend per model: .gguf → llama-server,
                        .mlx → MLX worker, .onnx → built-in ASR worker,
                        .tts → TTS worker (overridable via `backend`);
@@ -360,8 +361,9 @@ src/drove/
                        previews/diffs, modals, find bar (find.py), SSE stream
                        client, styles, notify.py long-turn bell/desktop
                        notifications)
-  sessions.py, tools.py, stats.py Chat session persistence, tool execution
-                       (and the user's own `!cmd` runs), token/process metrics
+  sessions.py, tools.py, stats.py Chat session persistence (directory, name,
+                       fork, lookup by id), tool execution (and the user's own
+                       `!cmd` runs), token/process metrics
   file_mentions.py     drove chat `@file` picker: lists the working directory's files
                        (git-aware, bounded walk otherwise) and fuzzy-matches them
   compaction.py        drove chat context compaction: /compact summary span (never
@@ -369,6 +371,8 @@ src/drove/
                        /compact tools stubs; pure history rewriting, no I/O
   input_history.py     drove chat sent-message history (↑/↓, Ctrl+R): capped,
                        deduplicated JSON file written atomically, tolerant reads
+  session_export.py    Session transcripts as Markdown or self-contained HTML,
+                       written without overwriting (`/export`, `drove sessions export`)
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
@@ -394,7 +398,7 @@ src/drove/
                        (shared CLI presentation), download_progress.py
                        (terminal and redirected progress), quant_picker.py
                        (quantization previews and interactive picker),
-                       doctor.py (doctor, tune)
+                       doctor.py (doctor, tune), sessions.py (sessions export)
 scripts/release.py      Handwritten release notes promotion and retryable publication
 scripts/check_release.py  Disposable two-release rehearsal (`make release-check`)
 tests/                 pytest module and feature suites — see tests/
@@ -497,7 +501,9 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_tts_integration.py`, `test_tts_download.py`, `test_snapshots.py` and
   `test_tui_undo.py` (chat file snapshots, /undo, /diff), `test_release.py` (reviewed
   notes promotion and retryable publication), `test_headless.py` (headless
-  `drove chat -p`), plus `test_workflows.py`
+  `drove chat -p`), `test_session_export.py`, `test_cli_sessions.py` and
+  `test_tui_sessions.py` (continue, rename, fork, export, picker directory
+  filter), plus `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).
   the bar).
 - **Fixtures / stubs:** tests fake the backends (patched start/health, temp

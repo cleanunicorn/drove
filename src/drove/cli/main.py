@@ -6,7 +6,7 @@ import logging
 import sys
 from importlib.metadata import version as _package_version
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import TYPE_CHECKING, Annotated, NoReturn
 
 import typer
 
@@ -16,6 +16,7 @@ from drove.cli.integrate import integrate
 from drove.cli.models import complete_model_name, models_app
 from drove.cli.output import console, error, fields, heading, info, success, unknown, warning
 from drove.cli.server import server_app
+from drove.cli.sessions import sessions_app
 from drove.config import (
     Config,
     ConfigError,
@@ -29,6 +30,9 @@ from drove.config import (
 )
 from drove.hardware import detect_hardware
 
+if TYPE_CHECKING:
+    from drove.sessions import Session
+
 app = typer.Typer(
     name="drove",
     help="llama.cpp server manager and proxy.",
@@ -38,6 +42,7 @@ app.add_typer(models_app, name="models")
 app.add_typer(completions_app, name="completions")
 app.add_typer(server_app, name="server")
 app.add_typer(server_app, name="serve", hidden=True)
+app.add_typer(sessions_app, name="sessions")
 app.command("integrate")(integrate)
 app.command("doctor")(doctor)
 app.command("tune")(tune)
@@ -262,7 +267,18 @@ def chat(
     ] = None,
     system: Annotated[str | None, typer.Option("--system", "-s", help="System prompt.")] = None,
     resume: Annotated[
-        bool, typer.Option("--resume", "-r", help="Resume the latest saved session.")
+        bool, typer.Option("--resume", "-r", help="Resume the model's latest saved session.")
+    ] = False,
+    continue_: Annotated[
+        bool,
+        typer.Option(
+            "--continue",
+            "-c",
+            help=(
+                "Continue the latest session started in this directory, with any model "
+                "(or only MODEL's, when given)."
+            ),
+        ),
     ] = False,
     dangerously_skip_permissions: Annotated[
         bool,
@@ -304,11 +320,23 @@ def chat(
     """
     from drove.cli.tui_logging import textual_logging
     from drove.project_context import discover_project_context
-    from drove.sessions import latest_session, session_endpoint
+    from drove.sessions import latest_session, latest_session_in_directory, session_endpoint
     from drove.tui import ChatApp
 
     config = ctx.obj["config"]
 
+    if resume and continue_:
+        error(
+            "--continue cannot be combined with --resume.",
+            next_step="Use --continue for this directory's chat, or --resume for the model's.",
+        )
+        raise typer.Exit(2)
+    if continue_ and system is not None:
+        error(
+            "--system cannot be combined with --continue; the saved system prompt is preserved.",
+            next_step="Omit --system to continue, or omit --continue to start a new conversation.",
+        )
+        raise typer.Exit(2)
     if resume and system is not None:
         error(
             "--system cannot be combined with --resume; the saved system prompt is preserved.",
@@ -334,6 +362,21 @@ def chat(
         )
         raise typer.Exit(2) from None
 
+    resume_session = None
+    if continue_:
+        cwd = Path.cwd().resolve()
+        resume_session = latest_session_in_directory(
+            config.sessions_dir, cwd, endpoint=endpoint_identity, model=model
+        )
+        if resume_session is None:
+            owner = f" for model '{model}'" if model else ""
+            warning(
+                f"No saved sessions{owner} started in {cwd} at this endpoint.",
+                next_step="Start without --continue, or pick a conversation with /sessions.",
+            )
+            raise typer.Exit(1)
+        model = resume_session.model
+
     if model is None:
         model = config.default_model
     if json_output and task is None:
@@ -348,6 +391,7 @@ def chat(
             api_key=api_key,
             system=system,
             resume=resume,
+            continued=resume_session,
             skip_permissions=dangerously_skip_permissions,
             json_output=json_output,
         )
@@ -360,7 +404,6 @@ def chat(
         if model is None:
             raise typer.Exit()
 
-    resume_session = None
     if resume:
         resume_session = latest_session(config.sessions_dir, model, endpoint=endpoint_identity)
         if resume_session is None:
@@ -412,10 +455,14 @@ def _chat_headless(
     api_key: str | None,
     system: str | None,
     resume: bool,
+    continued: Session | None = None,
     skip_permissions: bool,
     json_output: bool,
 ) -> NoReturn:
-    """Run one task without the TUI and exit with the run's code (see drove.headless)."""
+    """Run one task without the TUI and exit with the run's code (see drove.headless).
+
+    *continued* is the session --continue already found for this directory.
+    """
     import asyncio
 
     from drove.headless import EXIT_INTERRUPTED, EXIT_USAGE, HeadlessRun, run_headless
@@ -439,7 +486,7 @@ def _chat_headless(
     if not task.strip():
         error("The task is empty.", next_step="Pass the task text to -p, or pipe it with -p -.")
         raise typer.Exit(EXIT_USAGE)
-    resume_session = None
+    resume_session = continued
     if resume:
         resume_session = latest_session(
             config.sessions_dir, model, endpoint=session_endpoint(base_url)

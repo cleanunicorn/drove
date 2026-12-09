@@ -18,6 +18,7 @@ from drove.tui.modals import (
     CodePicker,
     HistorySearch,
     LegacySessionConfirmation,
+    RenameSession,
     SessionPicker,
 )
 from drove.tui.previews import (
@@ -77,6 +78,7 @@ __all__ = [
     "PERMISSIONS_OFF_TOOLTIP",
     "QueuedMessage",
     "QueuedPrompt",
+    "RenameSession",
     "SessionPicker",
     "ShellCommandEntry",
     "ShellRun",

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import re
 from collections.abc import Callable, Iterator
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 from uuid import uuid4
 
@@ -30,6 +31,12 @@ _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # turns the role into a CSS class, so any other string would crash it.
 _MESSAGE_ROLES = frozenset({"system", "user", "assistant", "tool"})
 _COMPACTION_KINDS = frozenset({"summary", "tools"})
+
+# A session name replaces the derived title in the picker, /info and exports.
+MAX_SESSION_NAME = 120
+_MAX_CWD = 4096
+_FORK_SUFFIX = " (fork)"
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 Warn = Callable[[str], None]
 
@@ -61,6 +68,9 @@ class Session:
         updated_at: str | None = None,
         endpoint: str | None = None,
         compactions: list[dict[str, Any]] | None = None,
+        *,
+        cwd: str | None = None,
+        name: str | None = None,
     ) -> None:
         self.model = model
         self.id = session_id
@@ -71,6 +81,9 @@ class Session:
         self.compactions = compactions if compactions is not None else []
         self.system_prompt = system_prompt
         self.endpoint = session_endpoint(endpoint) if endpoint is not None else None
+        # Directory the chat was started in: used to match and display, never as a tool root.
+        self.cwd = validate_session_cwd(cwd) if cwd is not None else None
+        self.name = validate_session_name(name) or None if name is not None else None
         now = datetime.now().isoformat(timespec="seconds")
         self.created_at = created_at or now
         self.updated_at = updated_at or now
@@ -83,6 +96,13 @@ class Session:
 
     @property
     def title(self) -> str:
+        """The session's name, or its first user message, truncated."""
+        if self.name:
+            return self.name
+        return self.derived_title
+
+    @property
+    def derived_title(self) -> str:
         """First user message, truncated, as a human-readable title."""
         for m in self._all_messages():
             if m["role"] == "user":
@@ -95,16 +115,21 @@ class Session:
         return sum(1 for m in self._all_messages() if m["role"] == "user")
 
     def to_dict(self) -> dict[str, Any]:
-        data = {
+        data: dict[str, Any] = {
             "id": self.id,
             "model": self.model,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "system_prompt": self.system_prompt,
             "endpoint": self.endpoint,
-            # Tool results are capped here too, so a saved session never holds a larger one.
-            "messages": cap_tool_messages(self.messages),
         }
+        # Optional metadata is written only when set, so other sessions keep their format.
+        if self.cwd is not None:
+            data["cwd"] = self.cwd
+        if self.name is not None:
+            data["name"] = self.name
+        # Tool results are capped here too, so a saved session never holds a larger one.
+        data["messages"] = cap_tool_messages(self.messages)
         # Written only once a compaction happens, so other session files keep their bytes.
         if self.compactions:
             data["compactions"] = [
@@ -114,31 +139,97 @@ class Session:
         return data
 
 
+def validate_session_name(name: str) -> str:
+    """Return *name* trimmed; reject control characters and over-long names.
+
+    An empty result means "no name": the derived title is shown instead.
+    """
+    name = name.strip()
+    if _CONTROL_RE.search(name):
+        raise ValueError("Session names cannot contain control characters or line breaks.")
+    if len(name) > MAX_SESSION_NAME:
+        raise ValueError(f"Session names are limited to {MAX_SESSION_NAME} characters.")
+    return name
+
+
+def validate_session_cwd(cwd: str) -> str:
+    """Accept an absolute directory path without control characters."""
+    if not cwd or len(cwd) > _MAX_CWD or _CONTROL_RE.search(cwd) or not PurePath(cwd).is_absolute():
+        raise ValueError("'cwd' must be an absolute path")
+    try:
+        cwd.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("'cwd' must be valid UTF-8") from None
+    return cwd
+
+
+def _storable_cwd(cwd: str | Path | None) -> str | None:
+    """The directory to record, or None when its name cannot be stored (e.g. a tab in it)."""
+    if cwd is None:
+        return None
+    try:
+        return validate_session_cwd(str(cwd))
+    except ValueError:
+        return None
+
+
+def _new_session_id() -> str:
+    # Microseconds keep ids in chronological order; the random suffix keeps two
+    # chats started at the same instant (e.g. in two windows) in separate files.
+    return f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid4().hex[:8]}"
+
+
 def new_session(
     model: str,
     system_prompt: str | None = None,
     *,
     endpoint: str | None = None,
     context: str | None = None,
+    cwd: str | Path | None = None,
 ) -> Session:
     """Start an empty session whose one system message is *system_prompt* then *context*.
 
     ``Session.system_prompt`` keeps only the user's own text, so a later ``/new``
     in another folder composes that folder's context instead of this one's.
     """
-    # Microseconds keep ids in chronological order; the random suffix keeps two
-    # chats started at the same instant (e.g. in two windows) in separate files.
-    session_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid4().hex[:8]}"
     messages: list[dict[str, Any]] = []
     content = compose_system_prompt(system_prompt, context)
     if content:
         messages.append({"role": "system", "content": content})
     return Session(
         model=model,
-        session_id=session_id,
+        session_id=_new_session_id(),
         messages=messages,
         system_prompt=system_prompt,
         endpoint=endpoint,
+        cwd=_storable_cwd(cwd),
+    )
+
+
+def fork_name(title: str) -> str:
+    """Name for a copy of a conversation titled *title*, kept within the name limit."""
+    base = title.strip()
+    if _CONTROL_RE.search(base):
+        base = _CONTROL_RE.sub(" ", base).strip()
+    base = base[: MAX_SESSION_NAME - len(_FORK_SUFFIX)].rstrip()
+    return f"{base}{_FORK_SUFFIX}" if base else _FORK_SUFFIX.strip()
+
+
+def fork_session(session: Session) -> Session:
+    """Return an independent copy of *session* under a new id.
+
+    The copy keeps the model, endpoint, directory, system prompt and compaction
+    archive; its messages are deep-copied so continuing one never changes the other.
+    """
+    return Session(
+        model=session.model,
+        session_id=_new_session_id(),
+        messages=copy.deepcopy(session.messages),
+        system_prompt=session.system_prompt,
+        endpoint=session.endpoint,
+        compactions=copy.deepcopy(session.compactions),
+        cwd=session.cwd,
+        name=fork_name(session.title),
     )
 
 
@@ -176,11 +267,15 @@ def _session_path(sessions_dir: Path, model: str, session_id: str) -> Path:
     return path
 
 
-def save_session(sessions_dir: Path, session: Session) -> None:
-    """Write *session* atomically: readers see the old file or the new one, never a mix."""
+def save_session(sessions_dir: Path, session: Session, *, touch: bool = True) -> None:
+    """Write *session* atomically: readers see the old file or the new one, never a mix.
+
+    *touch* stamps ``updated_at``; metadata-only edits such as a rename pass False.
+    """
     path = _session_path(sessions_dir, session.model, session.id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    session.updated_at = datetime.now().isoformat(timespec="seconds")
+    if touch:
+        session.updated_at = datetime.now().isoformat(timespec="seconds")
     text = json.dumps(session.to_dict(), indent=2, ensure_ascii=False)
     write_text_atomic(path, text)
 
@@ -260,6 +355,8 @@ def load_session(path: Path) -> Session:
         updated_at=_optional_str(data, "updated_at"),
         endpoint=_optional_str(data, "endpoint"),
         compactions=compactions,
+        cwd=_optional_str(data, "cwd"),
+        name=_optional_str(data, "name"),
     )
 
 
@@ -348,6 +445,47 @@ def list_all_sessions(
             (warn or logger.warning)(f"Skipping unreadable session file {path}: {exc}")
     found.sort(key=lambda s: (s.updated_at, s.id), reverse=True)
     return found
+
+
+def latest_session_in_directory(
+    sessions_dir: Path,
+    cwd: str | Path,
+    *,
+    endpoint: str,
+    model: str | None = None,
+    warn: Warn | None = None,
+) -> Session | None:
+    """Return the newest session started in *cwd* at *endpoint*, of any model (or *model*).
+
+    Sessions without a recorded directory or endpoint are never chosen.
+    """
+    directory = str(cwd)
+    for session in list_all_sessions(sessions_dir, endpoint=endpoint, warn=warn):
+        if session.cwd == directory and (model is None or session.model == model):
+            return session
+    return None
+
+
+def find_session(
+    sessions_dir: Path, ref: str, *, model: str | None = None, warn: Warn | None = None
+) -> Session:
+    """Return the one readable session (of *model*, if given) whose id equals or starts with *ref*.
+
+    Raises ``LookupError`` when no session or more than one matches.
+    """
+    ref = ref.strip()
+    if not ref:
+        raise LookupError("Pass a session id.")
+    sessions = [
+        s for s in list_all_sessions(sessions_dir, warn=warn) if model is None or s.model == model
+    ]
+    matches = [s for s in sessions if s.id == ref] or [s for s in sessions if s.id.startswith(ref)]
+    if not matches:
+        raise LookupError(f"No saved session matches '{ref}'.")
+    if len(matches) > 1:
+        listed = ", ".join(f"{s.id} ({s.model})" for s in matches[:5])
+        raise LookupError(f"'{ref}' matches more than one session: {listed}")
+    return matches[0]
 
 
 def relocate_session(

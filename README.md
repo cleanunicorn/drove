@@ -105,8 +105,9 @@ quickstarts, and step-by-step verification, see
 
 ### One endpoint for text, vision, and speech
 
-Point any OpenAI client at `http://127.0.0.1:8080/v1` and drove routes each model
-to the right local backend:
+Stop juggling separate ports, flags, and scripts for each backend. Point any
+OpenAI client at `http://127.0.0.1:8080/v1` and drove routes each model to the
+right local backend:
 
 | Workload | Backend | Guide |
 | --- | --- | --- |
@@ -129,12 +130,12 @@ OpenAI client / curl / drove chat / coding agent
 
 ### Automatic lifecycle & resource budgets
 
-- **Wake on request, sleep when idle:** backends start on demand and shut down
-  automatically after a configurable idle timeout.
-- **Count & memory eviction:** set `max_loaded_models` or a memory budget and
-  drove evicts least-recently-used models automatically.
+- **Reclaim idle VRAM/RAM:** backends wake on demand and shut down automatically
+  after a configurable idle timeout instead of pinning memory when unused.
+- **Count & memory eviction:** set `max_loaded_models` or a memory budget so
+  drove evicts least-recently-used models before switching exhausts VRAM/RAM.
 - **Persistent prompt cache:** save and restore KV caches across idle shutdowns
-  so cold reloads stay fast (supported for both `llama.cpp` and `MLX`).
+  to avoid full prompt re-processing on wake (for both `llama.cpp` and `MLX`).
 - **Live reload & diagnostics:** apply supported config changes without restarting,
   check host readiness with `drove doctor`, tune model offload with `drove tune`,
   and get actionable startup error messages instead of raw log dumps.

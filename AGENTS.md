@@ -315,7 +315,8 @@ src/drove/
   download_state.py    Per-model .drove-download.json record (incomplete/complete,
                        expected files and sizes)
   atomic_write.py      The one atomic file writer: exclusive temp file beside the
-                       target, rename into place, cleanup on failure
+                       target, rename into place (or link without replacing, for
+                       exports), cleanup on failure
   backend.py           Picks the backend per model: .gguf → llama-server,
                        .mlx → MLX worker, .onnx → built-in ASR worker,
                        .tts → TTS worker (overridable via `backend`);
@@ -358,8 +359,10 @@ src/drove/
   model_picker.py      Searchable model picker shared by startup and chat
   tui/                 Modular CLI-native chat TUI (app, widgets, inline approvals,
                        previews/diffs, modals, SSE stream client, styles)
-  sessions.py, tools.py, stats.py Chat session persistence, tool execution,
-                       token/process metrics
+  sessions.py, tools.py, stats.py Chat session persistence (directory, name,
+                       fork, lookup by id), tool execution, token/process metrics
+  session_export.py    Session transcripts as Markdown or self-contained HTML,
+                       written without overwriting (`/export`, `drove sessions export`)
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
@@ -374,7 +377,7 @@ src/drove/
                        (shared CLI presentation), download_progress.py
                        (terminal and redirected progress), quant_picker.py
                        (quantization previews and interactive picker),
-                       doctor.py (doctor, tune)
+                       doctor.py (doctor, tune), sessions.py (sessions export)
 scripts/release.py      Handwritten release notes promotion and retryable publication
 scripts/check_release.py  Disposable two-release rehearsal (`make release-check`)
 tests/                 pytest module and feature suites — see tests/
@@ -474,7 +477,9 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
   `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed
-  notes promotion and retryable publication), plus `test_workflows.py`
+  notes promotion and retryable publication), `test_session_export.py`,
+  `test_cli_sessions.py` and `test_tui_sessions.py` (continue, rename, fork,
+  export, picker directory filter), plus `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).
   the bar).
 - **Fixtures / stubs:** tests fake the backends (patched start/health, temp

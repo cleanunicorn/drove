@@ -28,12 +28,21 @@ from drove.chat_models import CatalogError
 from drove.config import ChatHint, load_config, save_tui_completed_hints
 from drove.model_picker import ModelPicker
 from drove.permissions import PermissionsModal
+from drove.session_export import (
+    ExportFormat,
+    default_export_path,
+    export_format_for,
+    render_session,
+    write_export,
+)
 from drove.sessions import (
     Session,
+    fork_session,
     list_all_sessions,
     new_session,
     relocate_session,
     session_endpoint,
+    validate_session_name,
 )
 from drove.tool_policy import (
     Decision,
@@ -186,7 +195,9 @@ class ChatApp(App[None]):
             self._system_prompt = resume_session.system_prompt
             self._history = cap_tool_messages(resume_session.messages)
         else:
-            self._session = new_session(model, system_prompt, endpoint=self._endpoint)
+            self._session = new_session(
+                model, system_prompt, endpoint=self._endpoint, cwd=self._cwd
+            )
             self._history = list(self._session.messages)
 
     def _short_cwd(self) -> str:
@@ -407,6 +418,9 @@ class ChatApp(App[None]):
         "/new": "Start a new conversation",
         "/clear": "Clear current chat (starts new session)",
         "/save": "Save session now (auto-saves after each reply)",
+        "/rename": "/rename NAME — name this conversation",
+        "/fork": "Continue in a copy of this conversation; the original stays as it was",
+        "/export": "/export [md|html] [PATH] — write this conversation to a file",
         "/theme": "/theme [name] — list or set theme",
         "/tips": "/tips [off] — restart guidance or hide all tips",
     }
@@ -417,10 +431,17 @@ class ChatApp(App[None]):
         arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd not in self._COMMANDS:
             return f"Unknown command '{cmd}'. Try /help, or start with // to send literal text."
-        if arg and cmd not in {"/theme", "/tips"}:
+        if arg and cmd not in {"/theme", "/tips", "/rename", "/export"}:
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
         if cmd == "/tips" and arg not in {"", "off"}:
             return "Use /tips to restart guidance or /tips off to hide it."
+        if cmd == "/rename":
+            if not arg:
+                return "Use /rename NAME to name this conversation."
+            try:
+                validate_session_name(arg)
+            except ValueError as exc:
+                return str(exc)
         if cmd == "/theme" and len(arg.split()) > 1:
             return "Use /theme to list themes, or /theme NAME to choose one."
         if cmd == "/theme" and arg and arg not in self.available_themes:
@@ -428,8 +449,6 @@ class ChatApp(App[None]):
         return None
 
     async def _dispatch_command(self, text: str) -> None:
-        import drove.tui as _tui
-
         if error := self._command_error(text):
             await self._show_note(error)
             return
@@ -437,7 +456,7 @@ class ChatApp(App[None]):
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        if self.is_generating and cmd in {"/new", "/clear", "/sessions"}:
+        if self.is_generating and cmd in {"/new", "/clear", "/sessions", "/fork"}:
             await self._show_note(
                 "Stop the reply and wait for any running tool before changing sessions."
             )
@@ -483,7 +502,9 @@ class ChatApp(App[None]):
 
         elif cmd in ("/clear", "/new"):
             await self.query_one("#messages").remove_children()
-            self._session = new_session(self._model, self._system_prompt, endpoint=self._endpoint)
+            self._session = new_session(
+                self._model, self._system_prompt, endpoint=self._endpoint, cwd=self._cwd
+            )
             self._history = list(self._session.messages)
             self._clear_queue()
             self._reset_permissions()
@@ -505,14 +526,19 @@ class ChatApp(App[None]):
             if not sessions:
                 await self._show_note("No saved conversations for this endpoint.")
                 return
-            result = await self.push_screen_wait(
-                SessionPicker(
-                    sessions,
-                    current_model=self._model,
-                    sessions_dir=self._sessions_dir,
-                    active_session_id=self._session.id,
-                )
+            picker = SessionPicker(
+                sessions,
+                current_model=self._model,
+                sessions_dir=self._sessions_dir,
+                active_session_id=self._session.id,
+                cwd=str(self._cwd),
             )
+            result = await self.push_screen_wait(picker)
+            # The picker renames its own copies; keep the open conversation's name in step
+            # so the next autosave does not undo a rename made there.
+            key = (self._session.model, self._session.id)
+            if key in picker.renamed:
+                self._session.name = picker.renamed[key]
             if result is not None:
                 if result.endpoint is None and not await self.push_screen_wait(
                     LegacySessionConfirmation(self._endpoint)
@@ -539,17 +565,107 @@ class ChatApp(App[None]):
 
         elif cmd == "/save":
             try:
-                if self._turn is not None:
-                    self._save_turn(self._turn, include_draft=True)
-                else:
-                    _tui.save_session(self._sessions_dir, self._session)
+                self._save_current()
             except Exception as error:
                 await self._show_note(f"Could not save the session: {error}")
             else:
                 await self._show_note(f"Session saved  ({self._session.id})")
 
+        elif cmd == "/rename":
+            await self._rename(arg)
+
+        elif cmd == "/fork":
+            await self._fork()
+
+        elif cmd == "/export":
+            await self._export(arg)
+
         else:
             await self._show_note(f"Unknown command '{cmd}'. Try /help.")
+
+    def _save_current(self) -> None:
+        """Save the open conversation, including a reply still being written."""
+        import drove.tui as _tui
+
+        if self._turn is not None and self._turn.session is self._session:
+            self._save_turn(self._turn, include_draft=True)
+        else:
+            _tui.save_session(self._sessions_dir, self._session)
+
+    async def _rename(self, name: str) -> None:
+        previous = self._session.name
+        self._session.name = validate_session_name(name)
+        if self._session.message_count > 0:
+            try:
+                self._save_current()
+            except Exception as error:
+                self._session.name = previous
+                await self._show_note(f"Could not save the new name: {error}")
+                return
+        self._update_status()
+        await self._show_note(f"Conversation renamed to “{self._session.name}”.")
+
+    async def _fork(self) -> None:
+        import drove.tui as _tui
+
+        if self._queue:
+            await self._show_note("Send or clear pending prompts before forking.")
+            return
+        if self._session.message_count == 0:
+            await self._show_note("Nothing to fork yet: send a message first.")
+            return
+        self._session.messages = self._history
+        try:
+            _tui.save_session(self._sessions_dir, self._session)
+            fork = fork_session(self._session)
+            _tui.save_session(self._sessions_dir, fork)
+        except Exception as error:
+            await self._show_note(f"Could not fork the conversation: {error}")
+            return
+        self._session = fork
+        self._history = fork.messages
+        self._update_status()
+        await self._show_note(
+            f"Forked into “{fork.title}”. Replies now continue the copy; "
+            "the original is unchanged under /sessions."
+        )
+
+    def _export_target(self, arg: str) -> tuple[ExportFormat, Path | None]:
+        """Parse ``[md|html] [PATH]``; a relative PATH is inside the chat's directory."""
+        fmt: str | None = None
+        rest = arg.strip()
+        head, _, tail = rest.partition(" ")
+        if head.lower() in {"md", "html", "markdown"}:
+            fmt, rest = head, tail.strip()
+        path = Path(rest).expanduser() if rest else None
+        if path is not None and not path.is_absolute():
+            path = self._cwd / path
+        return export_format_for(path, fmt), path
+
+    async def _export(self, arg: str) -> None:
+        fmt, path = self._export_target(arg)
+        snapshot = Session(
+            self._session.model,
+            self._session.id,
+            list(self._history),
+            self._session.system_prompt,
+            self._session.created_at,
+            self._session.updated_at,
+            self._session.endpoint,
+            cwd=self._session.cwd,
+            name=self._session.name,
+        )
+        path = path or default_export_path(snapshot, fmt, self._cwd)
+        text = render_session(snapshot, fmt)
+        try:
+            await asyncio.to_thread(write_export, path, text)
+        except FileExistsError:
+            await self._show_note(f"{path} already exists. Choose another path: /export {fmt} PATH")
+            return
+        except OSError as error:
+            await self._show_note(f"Could not export the conversation: {error}")
+            return
+        await self._show_note(f"Exported to {path}")
 
     async def _choose_model(self) -> None:
         import drove.tui as _tui
@@ -589,7 +705,9 @@ class ChatApp(App[None]):
                         )
                         return
                 system_prompt = self._session.system_prompt
-                self._session = new_session(selected, system_prompt, endpoint=self._endpoint)
+                self._session = new_session(
+                    selected, system_prompt, endpoint=self._endpoint, cwd=self._cwd
+                )
                 self._system_prompt = system_prompt
                 self._history = list(self._session.messages)
                 await self.query_one("#messages").remove_children()
@@ -1480,6 +1598,7 @@ class ChatApp(App[None]):
             context = f"{used:,} / {total:,} tokens ({used / total:.0%})"
         return (
             f"Model: {self._model}\nEndpoint: {self._base_url}\n"
+            f"Conversation: {self._session.title}\n"
             f"Session: {self._session.id}\n"
             f"Context: {context}\n"
             f"Context messages: {len(self._history)}\n"

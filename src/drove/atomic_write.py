@@ -57,6 +57,41 @@ def write_text_atomic(
         raise
 
 
+def write_text_new(target: Path, text: str, *, mode: int = 0o600) -> None:
+    """Create *target* with *text*, raising ``FileExistsError`` if anything is already there.
+
+    The text is staged beside the target and hard-linked into place, which never
+    replaces an existing file or symlink and never exposes a partial file. On
+    filesystems without hard links it falls back to an exclusive ``O_EXCL`` create.
+    """
+    tmp = stage_text(target, text, mode=mode)
+    try:
+        try:
+            os.link(tmp, target, follow_symlinks=False)
+        except FileExistsError:
+            raise
+        except OSError:
+            _write_exclusive(target, text, mode)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _write_exclusive(target: Path, text: str, mode: int) -> None:
+    fd = os.open(target, _CREATE_FLAGS, mode)
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        target.unlink(missing_ok=True)
+        raise
+    try:
+        with f:
+            f.write(text)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+
+
 def _create_temp(target: Path, mode: int) -> tuple[int, Path]:
     """Exclusively create ``.<target name>.<random>.tmp`` beside *target*."""
     for _ in range(_NAME_ATTEMPTS):

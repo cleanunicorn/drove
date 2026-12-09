@@ -11,7 +11,13 @@ from drove.sessions import save_session
 from drove.tools import execute_tool
 from drove.tui.app import ChatApp, ChatTurn
 from drove.tui.approval import InlineToolApproval, ToolConfirmationModal
-from drove.tui.modals import ChatDetails, CodePicker, LegacySessionConfirmation, SessionPicker
+from drove.tui.modals import (
+    ChatDetails,
+    CodePicker,
+    LegacySessionConfirmation,
+    RenameSession,
+    SessionPicker,
+)
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
     CONTEXT_WARN_FRACTION,
@@ -64,6 +70,7 @@ __all__ = [
     "PERMISSIONS_OFF_TOOLTIP",
     "QueuedMessage",
     "QueuedPrompt",
+    "RenameSession",
     "SessionPicker",
     "TOOL_ARGUMENTS_PREVIEW",
     "TOOL_DENIED",

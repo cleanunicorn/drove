@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/compact` to `drove chat`: it replaces older turns with a summary
+  written by the current model, keeping the system prompt and the latest turns
+  verbatim, and notes how many messages (and roughly how many tokens) it saved.
+  `/compact tools` instead drops old tool output from the context without a
+  model request. Saved sessions keep every compacted message, so nothing is
+  lost on disk, and older session files load unchanged.
+- Added opt-in automatic compaction for `drove chat` (`tui_auto_compact`, off by
+  default), which compacts after a reply once the reported context use reaches
+  `tui_auto_compact_threshold` (default 80%) of the model's context length.
+
 ## v0.21.0 (2026-12-08)
 
 ### Added

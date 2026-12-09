@@ -79,6 +79,8 @@ not the example budget in the next section.
 | `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Chat controls](cli.md#chat-controls) |
 | `tui_theme` | `textual-dark` | TUI theme |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
+| `tui_auto_compact` | `false` | Summarise older chat turns automatically once the context passes the threshold — see [Compacting the context](cli.md#compacting-the-context) |
+| `tui_auto_compact_threshold` | `0.8` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction |
 | `llama_server.n_gpu_layers` | `-1` | Default GPU layer offload |
 | `llama_server.threads` | unset | Default backend thread count |
 | `llama_server.flash_attn` | unset | Default Flash Attention mode (`on`, `off`, `auto`) |

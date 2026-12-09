@@ -146,7 +146,7 @@ percentage. The bar turns to the warning colour from 80%. When the endpoint does
 report the model's context size (`context_length` on `/v1/models`), the header shows
 the raw count instead, such as `ctx 3.2k`; when the reply reported no token usage,
 the meter is hidden. It resets on `/new`, `/clear`, a model switch, a session
-resume, and a stopped or failed reply, and returns with the next reply.
+resume, a [compaction](#compacting-the-context), and a stopped or failed reply, and returns with the next reply.
 
 One compact tip teaches a single action at a time. Sending, inserting a newline,
 using commands, opening Info, or stopping a reply retires the corresponding tip.
@@ -294,9 +294,45 @@ Use `/save` to save a partial reply without stopping it. `/new`, `/clear`, and
 To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
-draft in the composer and show how to correct it. Commands other than `/theme`
-and `/tips` take no arguments; `/new implementation plan` is rejected without
-changing the conversation.
+draft in the composer and show how to correct it. Commands other than `/theme`,
+`/tips` and `/compact` take no arguments; `/new implementation plan` is rejected
+without changing the conversation.
+
+## Compacting the context
+
+The whole conversation is sent with every request, so a long chat, and tool output
+in particular, eventually fills the model's context. Two commands shrink it without
+starting over:
+
+- **`/compact`** asks the current model to summarise every turn except the latest
+  two (only the latest in a two-turn chat), then sends that summary in place of those turns,
+  appended to the system prompt. The system prompt and the kept turns are sent
+  verbatim, so a tool call always stays with its result. A note in the transcript says
+  how many messages were compacted and, when the last reply reported token usage, an
+  estimate of the tokens saved (that usage scaled by the share of the request text
+  removed; the meter shows real counts again after the next reply). Compacting again replaces the summary with a new one
+  that covers it. The summary request sends no tool definitions and clips long tool
+  output and arguments, so it fits even when the context is nearly full.
+- **`/compact tools`** keeps every message but replaces the output of all except the
+  two most recent tool results with a short placeholder. It makes no model request,
+  and it also helps inside a single long turn.
+
+Nothing is lost on disk: the saved session keeps every compacted message, in order,
+under `compactions`, and the conversation picker still shows its original title and
+message count. The transcript keeps showing the earlier messages until the
+conversation is reloaded, when a note marks where the summary begins. While a summary
+is being written the activity row shows **Compacting…**; new messages queue, and Esc
+stops it and leaves the conversation unchanged. `/compact` requires the current
+reply to finish or stop. A failed or empty summary leaves the conversation unchanged
+and pauses queued messages.
+
+To compact automatically, set `tui_auto_compact = true` (see
+[Configuration](configuration.md)). After each reply whose reported usage reaches
+`tui_auto_compact_threshold` (default `0.8`) of the model's context length, chat runs
+`/compact` before sending any queued message. It needs an endpoint that reports both
+token usage and the context length; otherwise it does nothing. It runs between
+replies, so a single turn whose tool calls overflow the context is not rescued; use
+`/compact tools` and continue.
 
 ## Chat presentation and copying
 

@@ -19,6 +19,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
+from textual.geometry import Offset
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
@@ -50,6 +51,7 @@ from drove.config import (
     save_project_context_choice,
     save_tui_completed_hints,
 )
+from drove.input_history import add_entry, append_history, load_history
 from drove.model_picker import ModelPicker
 from drove.permissions import PermissionsModal
 from drove.project_context import ProjectContext, compose_system_prompt, estimate_tokens
@@ -75,12 +77,12 @@ from drove.tool_policy import (
 )
 from drove.tools import OriginApproval, ToolContext, ToolFailure
 from drove.tui.approval import (
-    _ALLOW_CHOICES,
-    _SCOPED_CHOICES,
     InlineToolApproval,
     ProjectContextPrompt,
+    _ALLOW_CHOICES,
+    _SCOPED_CHOICES,
 )
-from drove.tui.modals import ChatDetails, LegacySessionConfirmation, SessionPicker
+from drove.tui.modals import ChatDetails, HistorySearch, LegacySessionConfirmation, SessionPicker
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
@@ -169,6 +171,7 @@ class ChatApp(App[None]):
         project_context: ProjectContext | None = None,
         notify: ChatNotify = "bell",
         notify_after_seconds: float = 30,
+        history_file: Path | None = None,
     ) -> None:
         super().__init__()
         self._notify_mode: ChatNotify = notify
@@ -181,6 +184,12 @@ class ChatApp(App[None]):
         self._system_prompt = system_prompt
         self._api_key = api_key
         self._queue: deque[QueuedPrompt] = deque()
+        # Sent-message history (Up/Down, Ctrl+R); None keeps it for this run only.
+        self._history_file = history_file
+        self._sent: list[str] = load_history(history_file) if history_file is not None else []
+        self._recall_index: int | None = None  # entry shown in the composer while browsing
+        self._recall_draft = ""  # unsent text restored after Down past the newest entry
+        self._history_save_failed = False
         self._next_queue_id = 0
         self._queue_paused = False
         self._generation_worker: Worker[None] | None = None
@@ -688,6 +697,8 @@ class ChatApp(App[None]):
                 "Enter send · Shift+Enter newline · Esc stop reply\n"
                 "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
                 "Project instructions: y load · n/Esc skip · a always here · x never here\n"
+                "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
+                "↑ in an empty composer takes back the last queued message\n"
                 "Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
                 "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
@@ -953,6 +964,7 @@ class ChatApp(App[None]):
 
         self._learn_hint("send")
         self._hide_autocomplete()
+        typed = text
 
         if text.startswith("//"):
             text = text[1:]
@@ -981,8 +993,9 @@ class ChatApp(App[None]):
             return
 
         textarea.clear()
+        self._record_sent(typed)
         if self.is_generating or self._queue:
-            self._enqueue(text)
+            self._enqueue(text, typed)
             self._focus_default_target()
         else:
             self._start_turn(text)
@@ -1053,6 +1066,9 @@ class ChatApp(App[None]):
         ac_visible = ac.has_class("visible")
 
         if not ac_visible:
+            if event.key in {"up", "down"} and self._recall(event.key == "up"):
+                event.prevent_default()
+                event.stop()
             return
 
         if event.key == "up":
@@ -1075,6 +1091,100 @@ class ChatApp(App[None]):
             self._hide_autocomplete()
             event.prevent_default()
             event.stop()
+
+    # ── Input history ───────────────────────────────────────────────────────────
+
+    def _record_sent(self, text: str) -> None:
+        """Remember a sent (or queued) message; slash commands never reach here."""
+        self._sent = add_entry(self._sent, text)
+        self._recall_index = None
+        self._recall_draft = ""
+        if self._history_file is None:
+            return
+        try:
+            append_history(self._history_file, text)
+        except OSError:
+            if not self._history_save_failed:
+                self._history_save_failed = True
+                self.notify(
+                    f"Could not save input history to {self._history_file}.", severity="warning"
+                )
+
+    def _show_in_composer(self, text: str, *, cursor_on_first_line: bool = False) -> None:
+        textarea = self.query_one("#user-input", ChatInput)
+        textarea.load_text(text)
+        if cursor_on_first_line:
+            # End of the first visual line, so the next Up steps to an older entry.
+            far_right = Offset(1 << 30, 0)  # clamped to the end of the first visual line
+            textarea.move_cursor(textarea.wrapped_document.offset_to_location(far_right))
+        else:
+            textarea.move_cursor(textarea.document.end)
+
+    def _recall(self, older: bool) -> bool:
+        """Handle Up/Down in the composer; return whether the key was used.
+
+        Up on the first line shows the previous sent message (an empty composer with
+        queued messages takes the last one back instead); Down on the last line goes
+        forward, and past the newest entry restores the draft. Elsewhere the keys move
+        the cursor as usual.
+        """
+        textarea = self.query_one("#user-input", ChatInput)
+        if self.screen is not self.screen_stack[0] or self.focused is not textarea:
+            return False
+        # Visual rows, so a soft-wrapped line moves the cursor before switching entries.
+        row = textarea.wrapped_document.location_to_offset(textarea.cursor_location).y
+        index = self._recall_index
+        if index is not None and (index >= len(self._sent) or textarea.text != self._sent[index]):
+            # The recalled text was edited: it is now the draft, not a history entry.
+            index = self._recall_index = None
+        if older:
+            if row != 0:
+                return False
+            if index is None and not textarea.text.strip() and self._queue:
+                self._take_back_queued()
+                return True
+            if index is None:
+                if not self._sent:
+                    return False
+                self._recall_draft = textarea.text
+                index = len(self._sent)
+            if index == 0:
+                return True  # already at the oldest entry
+            self._recall_index = index - 1
+            self._show_in_composer(self._sent[index - 1], cursor_on_first_line=True)
+            return True
+        if index is None or row != textarea.wrapped_document.height - 1:
+            return False
+        if index < len(self._sent) - 1:
+            self._recall_index = index + 1
+            self._show_in_composer(self._sent[index + 1])
+        else:
+            self._recall_index = None
+            self._show_in_composer(self._recall_draft)
+            self._recall_draft = ""
+        return True
+
+    def _take_back_queued(self) -> None:
+        prompt = self._queue.pop()
+        prompt.bubble.remove()
+        self._show_in_composer(prompt.typed or prompt.text)
+        self._update_status()
+
+    def action_search_history(self) -> None:
+        if self.screen is not self.screen_stack[0]:
+            return
+        if not self._sent:
+            self.notify("No sent messages yet.")
+            return
+
+        def picked(text: str | None) -> None:
+            if text is not None:
+                self._recall_index = None
+                self._recall_draft = ""
+                self._show_in_composer(text)
+            self._focus_default_target()
+
+        self.push_screen(HistorySearch(self._sent), picked)
 
     # ── Generation ──────────────────────────────────────────────────────────────
 
@@ -1132,10 +1242,10 @@ class ChatApp(App[None]):
             self._generation_worker.cancel()
         self._update_status()
 
-    def _enqueue(self, text: str) -> None:
+    def _enqueue(self, text: str, typed: str | None = None) -> None:
         self._next_queue_id += 1
         bubble = QueuedMessage(self._next_queue_id, text)
-        self._queue.append(QueuedPrompt(self._next_queue_id, text, bubble))
+        self._queue.append(QueuedPrompt(self._next_queue_id, text, bubble, typed or text))
         self.query_one("#messages").mount(bubble)
         self._update_status()
         self._scroll_to_bottom()

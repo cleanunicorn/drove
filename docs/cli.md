@@ -260,11 +260,25 @@ drove config chat_notify system
 drove config chat_notify_after_seconds 60
 ```
 
+The composer remembers what you send. **↑** on the composer's first line (or in an
+empty composer) shows the previous sent message and **↓** on its last line goes
+forward; going past the newest message brings back the draft you were typing. In a
+multi-line message, ↑ and ↓ move the cursor and only switch messages on the first or
+last line. Editing a recalled message makes it your new draft. **Ctrl+R** opens a
+search over sent messages, newest first: type to filter, ↑/↓ to choose, **Enter** to
+put the message in the composer (replacing its text), **Esc** to cancel. Messages
+sent with a `//` escape are remembered as typed; slash commands are not remembered.
+History is shared by every model and kept across launches in `chat_history_file`
+(default `~/.local/share/drove/chat-history.json`, newest 500 messages, consecutive
+repeats stored once); a missing or unreadable file starts an empty history.
+
 Messages entered during generation appear as **queued** items. Tab to a queued
 message's **× cancel queued** button to remove it before it is sent. Normal
 replies send the queue in order. Stopping a reply or encountering an error pauses
 queued messages; **▸ resume queued** sends them in order. New input joins a paused
 queue without restarting it. Pending messages are not saved until sent.
+**↑** in an empty composer takes the last queued message back into the composer to
+edit or resend.
 
 Each tool call appears in the reply as soon as the model names it, with its name
 and shortened arguments, marked **preparing** with a character count while the model

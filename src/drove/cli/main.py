@@ -361,6 +361,7 @@ def chat(
         project_context=project_context,
         notify=config.chat_notify,
         notify_after_seconds=config.chat_notify_after_seconds,
+        history_file=config.chat_history_file,
     )
     with textual_logging():
         tui.run()

@@ -59,6 +59,7 @@ not the example budget in the next section.
 | `default_model` | unset | Preferred model for requests and chat without an explicit model; see [Default model](#default-model) |
 | `models_dir` | `~/.local/share/drove/models` | Downloaded model storage |
 | `sessions_dir` | `~/.local/share/drove/sessions` | Saved chat sessions |
+| `chat_history_file` | `~/.local/share/drove/chat-history.json` | Sent chat messages recalled with ↑/↓ and Ctrl+R — see [Chat controls](cli.md#chat-controls) |
 | `listen_host` | `0.0.0.0` | Proxy bind address (all interfaces) |
 | `listen_port` | `8080` | Proxy port |
 | `llama_server_bin` | `llama-server` | Binary name or path |

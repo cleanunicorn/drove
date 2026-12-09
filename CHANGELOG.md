@@ -38,6 +38,10 @@
   stay silent. The new `chat_notify` setting picks the terminal bell (default), a
   desktop notification (`system`, via `notify-send` or `osascript`, falling back
   to the bell), or `off`; `chat_notify_after_seconds` changes the threshold.
+- Added input history to `drove chat`: ↑/↓ recall sent messages (restoring the
+  unsent draft past the newest), Ctrl+R searches them, ↑ in an empty composer takes
+  back the last queued message, and history persists across launches in the new
+  `chat_history_file` setting.
 
 ## v0.21.0 (2026-12-08)
 

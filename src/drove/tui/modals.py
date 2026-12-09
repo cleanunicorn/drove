@@ -1,4 +1,4 @@
-"""Modal dialogs for sessions (cross-model), legacy assignment, code blocks, and info."""
+"""Modal dialogs for sessions (cross-model), legacy assignment, code blocks, history, and info."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Label
+from textual.widgets import Button, DataTable, Input, Label, OptionList
+from textual.widgets.option_list import Option
 
 from drove.sessions import Session, delete_session
 
@@ -173,6 +174,75 @@ class SessionPicker(ModalScreen[Session | None]):
         self._filter(query)
         if not self._sessions:
             self.dismiss(None)
+
+
+def _history_preview(text: str, width: int = 100) -> str:
+    """One-line preview of a sent message: lines joined with ⏎, truncated with …."""
+    flat = " ⏎ ".join(line.strip() for line in text.strip().splitlines())
+    return flat if len(flat) <= width else f"{flat[: width - 1]}…"
+
+
+class HistorySearch(ModalScreen[str | None]):
+    """Search sent messages, newest first; Enter returns the pick, Esc cancels."""
+
+    BINDINGS = [
+        Binding("escape,ctrl+c", "dismiss_none", "Cancel", priority=True),
+        Binding("up", "previous", "Previous", priority=True),
+        Binding("down", "next", "Next", priority=True),
+        Binding("enter", "select", "Use", priority=True),
+    ]
+
+    def __init__(self, entries: list[str]) -> None:
+        super().__init__()
+        self._entries = list(reversed(entries))  # newest first
+        self._visible: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="history-dialog"):
+            yield Input(placeholder="Search sent messages…", id="history-search")
+            yield OptionList(id="history-list")
+            yield Label("", id="history-hint", markup=False)
+
+    def on_mount(self) -> None:
+        self._filter("")
+        self.query_one("#history-search", Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "history-search":
+            self._filter(event.value)
+
+    def _filter(self, query: str) -> None:
+        needle = query.strip().casefold()
+        self._visible = [e for e in self._entries if not needle or needle in e.casefold()]
+        options = self.query_one("#history-list", OptionList)
+        options.clear_options()
+        options.add_options(Option(Text(_history_preview(e))) for e in self._visible)
+        if self._visible:
+            options.highlighted = 0
+        self.query_one("#history-hint", Label).update(
+            "↑/↓ choose · Enter use · Esc cancel"
+            if self._visible
+            else "No matching messages · Esc cancel"
+        )
+
+    def action_previous(self) -> None:
+        self.query_one("#history-list", OptionList).action_cursor_up()
+
+    def action_next(self) -> None:
+        self.query_one("#history-list", OptionList).action_cursor_down()
+
+    def action_select(self) -> None:
+        index = self.query_one("#history-list", OptionList).highlighted
+        if index is not None and 0 <= index < len(self._visible):
+            self.dismiss(self._visible[index])
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        if 0 <= event.option_index < len(self._visible):
+            self.dismiss(self._visible[event.option_index])
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
 
 
 class LegacySessionConfirmation(ModalScreen[bool]):

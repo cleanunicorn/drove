@@ -28,6 +28,7 @@ the command; subcommand options follow it.
 | `drove integrate AGENT [MODEL…]` | Configure pi, opencode, or Kilo Code | `-d, --default`, `-n, --dry-run`, `--remove` |
 | `drove sessions export ID` | Export a saved chat to Markdown or HTML | `-o, --output`, `-f, --format md\|html`, `-m, --model`, `--force` |
 | `drove observe` | Browse request logs in a TUI | `-m, --model` |
+| `drove upgrade` | Update the installed drove tool to the latest `main` ([details](./operations.md#upgrade-drove)) | `--ref`, `--repo`, `--extras`, `-f, --force`, `-n, --dry-run` |
 | `drove observe web` | Serve the request log web UI | `--host`, `--port` (default `127.0.0.1:8877`) |
 | `drove completions generate [SHELL]` | Print a completion script | Shell: bash, zsh, fish, powershell |
 | `drove completions install [SHELL]` | Install shell completions | Shell auto-detected if omitted |

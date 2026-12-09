@@ -17,6 +17,7 @@ from drove.cli.models import complete_model_name, models_app
 from drove.cli.output import console, error, fields, heading, info, success, unknown, warning
 from drove.cli.server import server_app
 from drove.cli.sessions import sessions_app
+from drove.cli.upgrade import upgrade
 from drove.config import (
     Config,
     ConfigError,
@@ -46,6 +47,7 @@ app.add_typer(sessions_app, name="sessions")
 app.command("integrate")(integrate)
 app.command("doctor")(doctor)
 app.command("tune")(tune)
+app.command("upgrade")(upgrade)
 
 
 def _version_callback(value: bool) -> None:
@@ -77,6 +79,10 @@ def _root(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     ctx.ensure_object(dict)
+    # `upgrade` needs no configuration file, so it still works when config.toml
+    # or DROVE_CONFIG is broken or uses settings introduced in a newer version.
+    if ctx.invoked_subcommand == "upgrade":
+        return
     try:
         ctx.obj["config_path"] = resolve_config_path(config_file)
     except ConfigError as exc:

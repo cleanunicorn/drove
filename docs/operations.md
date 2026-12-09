@@ -110,6 +110,25 @@ On Linux, enable boot-without-login lingering with
 `loginctl enable-linger "$USER"`. On macOS, the `launchd` user agent starts at
 login and logs to `~/Library/Logs/drove/server.log`.
 
+## Upgrade drove
+
+Update the installed CLI to the latest `main` on GitHub, keeping its extras,
+Python version, and extra `--with` packages:
+
+```bash
+drove upgrade
+drove upgrade --ref v0.28.0     # a specific tag, branch, or commit
+drove upgrade --repo ~/src/drove  # reinstall from a local checkout instead
+drove upgrade --dry-run         # print the uv command without running it
+```
+
+`drove upgrade` runs `uv tool install --force --upgrade` for you. A copy
+installed from a checkout with `make install` is replaced by the GitHub
+version; an editable install is left alone unless you pass `--force`. It works
+even when `config.toml` is broken. Restart the server afterwards
+(`make service-restart` for the background service) so it runs the new binary.
+uv's progress is shown as it installs, so a failure's full output stays on screen.
+
 ## Watch server status
 
 ```bash

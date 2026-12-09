@@ -59,6 +59,8 @@ When you see `[drove] installation complete` and `[drove] llama-server installed
   latest matching CUDA/ROCm/Vulkan/CPU GitHub release on Linux into
   `~/.local/bin/llama-server` (override with `LLAMA_BACKEND=cuda|rocm|vulkan|cpu`
   or `LLAMA_FORCE=1` to upgrade).
+- Later, `drove upgrade` updates drove itself to the latest `main` on GitHub,
+  keeping your extras (see [Upgrade drove](./docs/operations.md#upgrade-drove)).
 
 ## Quickstart
 

@@ -1,0 +1,379 @@
+"""`drove upgrade`: receipt parsing, package specs, and the uv reinstall command."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from click import unstyle
+from typer.testing import CliRunner
+
+from drove.cli import upgrade as upgrade_mod
+from drove.cli.main import app
+
+UV = "/fake/bin/uv"
+
+UV_SUCCESS_STDERR = """\
+Resolved 43 packages in 800ms
+Uninstalled 1 package in 1ms
+Installed 1 package in 3ms
+ - drove==0.27.0 (from git+https://github.com/cleanunicorn/drove.git@99c269a7ae5ff36ec4142bdaaf7e0309d14bbdfc)
+ + drove==0.28.0 (from git+https://github.com/cleanunicorn/drove.git@745f0c1e0c4cceb1a2ee42a3edc659d9f563488a)
+Installed 1 executable: drove
+"""
+
+
+def _output(result: Any) -> str:
+    return " ".join(unstyle(result.output).split())
+
+
+def _write_receipt(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "tools" / "drove" / "uv-receipt.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    return path
+
+
+class FakeRun:
+    """Records subprocess calls; answers uv installs and `drove --version` probes."""
+
+    def __init__(self, *, returncode: int = 0, stderr: str = UV_SUCCESS_STDERR) -> None:
+        self.calls: list[list[str]] = []
+        self.returncode = returncode
+        self.stderr = stderr
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(cmd))
+        if cmd[1:] == ["--version"]:
+            return subprocess.CompletedProcess(cmd, 0, "drove 0.28.0\n", "")
+        return subprocess.CompletedProcess(cmd, self.returncode, "", self.stderr)
+
+    def stream(self, cmd: list[str]) -> tuple[int, str]:
+        self.calls.append(list(cmd))
+        return self.returncode, self.stderr
+
+    @property
+    def installs(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:3] == [UV, "tool", "install"]]
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Hermetic upgrade environment: fake uv, git, receipt lookup, and subprocesses."""
+    state: dict[str, Any] = {"receipt": None, "run": FakeRun(), "home": tmp_path / "home"}
+    state["home"].mkdir()
+    monkeypatch.setattr(upgrade_mod, "_find_uv", lambda: UV)
+    monkeypatch.setattr(upgrade_mod, "_find_receipt_path", lambda _uv: state["receipt"])
+    monkeypatch.setattr(upgrade_mod, "_current_version", lambda: "0.27.0")
+    monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", lambda *a, **k: state["run"](*a, **k))
+    monkeypatch.setattr(upgrade_mod, "_run_streaming", lambda cmd: state["run"].stream(cmd))
+    monkeypatch.setattr(upgrade_mod.Path, "home", classmethod(lambda cls: state["home"]))
+    return state
+
+
+# ── receipt parsing ─────────────────────────────────────────────────────────────
+
+
+def test_parse_receipt_reads_extras_python_with_packages_and_entrypoint(tmp_path: Path) -> None:
+    receipt = _write_receipt(
+        tmp_path,
+        """
+[tool]
+requirements = [
+    { name = "drove", extras = ["asr", "mlx"], git = "https://github.com/me/d.git?rev=v0.27.0" },
+    { name = "rich", specifier = ">=13" },
+    { name = "plugin", extras = ["x"], git = "https://example.test/plugin.git?tag=v1" },
+    { name = "local", extras = ["y"], editable = "/src/local" },
+    { name = "bare", editable = "/src/bare" },
+]
+python = "3.14"
+entrypoints = [{ name = "drove", install-path = "/home/u/.local/bin/drove", from = "drove" }]
+""",
+    )
+    parsed = upgrade_mod._parse_receipt(receipt)
+    assert parsed is not None
+    assert parsed.extras == ("asr", "mlx")
+    assert parsed.python == "3.14"
+    assert parsed.git_url == "https://github.com/me/d.git?rev=v0.27.0"
+    assert parsed.with_requirements == (
+        "rich>=13",
+        "plugin[x] @ git+https://example.test/plugin.git@v1",
+    )
+    assert parsed.with_editables == ("/src/local[y]", "/src/bare")
+    assert parsed.install_path == Path("/home/u/.local/bin/drove")
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["not = [valid toml", "[tool]\npython = '3.14'\n", "[tool]\nrequirements = [{ name = 'x' }]\n"],
+)
+def test_parse_receipt_returns_none_for_unusable_receipts(tmp_path: Path, body: str) -> None:
+    assert upgrade_mod._parse_receipt(_write_receipt(tmp_path, body)) is None
+
+
+# ── package specs ───────────────────────────────────────────────────────────────
+
+
+def test_spec_defaults_to_github_main_and_drops_a_pinned_receipt_rev(tmp_path: Path) -> None:
+    receipt = upgrade_mod.ToolReceipt(
+        receipt_path=tmp_path / "r.toml", git_url="https://github.com/me/drove.git?rev=v0.1.0"
+    )
+    spec, source, needs_git = upgrade_mod._build_package_spec(
+        None, receipt=receipt, extras=("asr",), ref=None
+    )
+    assert spec == "drove[asr] @ git+https://github.com/me/drove.git"
+    assert source == "https://github.com/me/drove.git"
+    assert needs_git
+
+
+def test_spec_ignores_a_receipt_file_url_whose_checkout_is_gone(tmp_path: Path) -> None:
+    receipt = upgrade_mod.ToolReceipt(
+        receipt_path=tmp_path / "r.toml", git_url=(tmp_path / "gone").as_uri()
+    )
+    spec, _, _ = upgrade_mod._build_package_spec(None, receipt=receipt, extras=(), ref="v0.28.0")
+    assert spec == f"drove @ git+{upgrade_mod.DEFAULT_REPO_URL}@v0.28.0"
+
+
+def test_spec_converts_scp_style_ssh_urls() -> None:
+    spec, _, _ = upgrade_mod._build_package_spec(
+        "git@github.com:me/drove.git", receipt=None, extras=(), ref="main"
+    )
+    assert spec == "drove @ git+ssh://git@github.com/me/drove.git@main"
+
+
+def test_spec_installs_a_local_checkout_directly_without_a_ref(tmp_path: Path) -> None:
+    spec, source, needs_git = upgrade_mod._build_package_spec(
+        str(tmp_path), receipt=None, extras=("asr", "mlx"), ref=None
+    )
+    assert spec == f"{tmp_path.resolve()}[asr,mlx]"
+    assert source == str(tmp_path.resolve())
+    assert not needs_git
+
+
+def test_spec_installs_a_local_checkout_ref_through_git(tmp_path: Path) -> None:
+    spec, _, needs_git = upgrade_mod._build_package_spec(
+        str(tmp_path), receipt=None, extras=(), ref="feature"
+    )
+    assert spec == f"drove @ git+{tmp_path.resolve().as_uri()}@feature"
+    assert needs_git
+
+
+@pytest.mark.parametrize(
+    ("repo", "ref", "message"),
+    [
+        (None, "  ", "--ref cannot be empty"),
+        ("  ", None, "--repo cannot be empty"),
+        ("https://github.com/me/drove.git@v1", "v2", "already includes a '@ref'"),
+        ("/definitely/not/a/dir", None, "Repository directory not found"),
+        ("git@github.com", None, "Invalid SSH Git URL"),
+    ],
+)
+def test_spec_rejects_bad_repo_and_ref(repo: str | None, ref: str | None, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        upgrade_mod._build_package_spec(repo, receipt=None, extras=(), ref=ref)
+
+
+def test_installed_revision_comes_from_the_added_package_line() -> None:
+    assert upgrade_mod._extract_installed_revision(UV_SUCCESS_STDERR) == "745f0c1"
+    assert upgrade_mod._extract_installed_revision("Installed 1 executable: drove") is None
+
+
+# ── the command ─────────────────────────────────────────────────────────────────
+
+
+def test_upgrade_reinstalls_with_the_receipts_extras_python_and_with_packages(
+    tmp_path: Path, env: dict[str, Any]
+) -> None:
+    binary = tmp_path / "bin" / "drove"
+    binary.parent.mkdir()
+    binary.touch()
+    env["receipt"] = _write_receipt(
+        tmp_path,
+        f"""
+[tool]
+requirements = [
+    {{ name = "drove", extras = ["asr"], git = "https://github.com/cleanunicorn/drove.git" }},
+    {{ name = "rich", specifier = ">=13" }},
+    {{ name = "local", editable = "/src/local" }},
+]
+python = "3.13"
+entrypoints = [{{ name = "drove", install-path = "{binary}", from = "drove" }}]
+""",
+    )
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert env["run"].installs == [
+        [
+            UV,
+            "tool",
+            "install",
+            "--force",
+            "--upgrade",
+            "--reinstall-package",
+            "drove",
+            "--python",
+            "3.13",
+            "--with",
+            "rich>=13",
+            "--with-editable",
+            "/src/local",
+            "drove[asr] @ git+https://github.com/cleanunicorn/drove.git",
+        ]
+    ]
+    output = _output(result)
+    assert "Upgraded drove from 0.27.0 to 0.28.0 (745f0c1)." in output
+    assert "Restart any running drove server" in output
+    assert [str(binary), "--version"] in env["run"].calls
+
+
+def test_upgrade_without_a_receipt_uses_default_extras_and_python(env: dict[str, Any]) -> None:
+    result = CliRunner().invoke(app, ["upgrade", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert env["run"].calls == []
+    assert result.output.strip().endswith(
+        f"--python 3.14 'drove[asr,mlx] @ git+{upgrade_mod.DEFAULT_REPO_URL}'"
+    )
+
+
+def test_upgrade_extras_option_overrides_and_empty_means_none(env: dict[str, Any]) -> None:
+    result = CliRunner().invoke(app, ["upgrade", "--dry-run", "--extras", ""])
+    assert result.exit_code == 0, result.output
+    assert f"'drove @ git+{upgrade_mod.DEFAULT_REPO_URL}'" in result.output
+
+
+def test_upgrade_notes_that_a_checkout_install_switches_to_github(
+    tmp_path: Path, env: dict[str, Any]
+) -> None:
+    env["receipt"] = _write_receipt(
+        tmp_path,
+        '[tool]\nrequirements = [{ name = "drove", directory = "/src/drove" }]\npython = "3.14"\n',
+    )
+    result = CliRunner().invoke(app, ["upgrade", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert "installed from the local checkout /src/drove" in _output(result)
+    assert f"'drove @ git+{upgrade_mod.DEFAULT_REPO_URL}'" in result.output
+
+
+def test_upgrade_refuses_an_editable_install_unless_forced(
+    tmp_path: Path, env: dict[str, Any]
+) -> None:
+    env["receipt"] = _write_receipt(
+        tmp_path,
+        '[tool]\nrequirements = [{ name = "drove", editable = "/src/drove" }]\npython = "3.14"\n',
+    )
+    refused = CliRunner().invoke(app, ["upgrade"])
+    assert refused.exit_code == 1
+    assert "editable mode from /src/drove" in _output(refused)
+    assert env["run"].calls == []
+
+    forced = CliRunner().invoke(app, ["upgrade", "--force"])
+    assert forced.exit_code == 0, forced.output
+    assert len(env["run"].installs) == 1
+
+
+def test_upgrade_reports_uv_failure_with_its_error_lines(env: dict[str, Any]) -> None:
+    env["run"] = FakeRun(
+        returncode=2,
+        stderr="Updating https://github.com/x\nerror: Failed to fetch\nCaused by: no network\n",
+    )
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 1
+    output = _output(result)
+    assert "uv exited with 2" in output
+    assert "error: Failed to fetch Caused by: no network" in output
+
+
+def test_upgrade_rejects_a_bad_ref_with_usage_exit_code(env: dict[str, Any]) -> None:
+    result = CliRunner().invoke(app, ["upgrade", "--ref", " "])
+    assert result.exit_code == 2
+    assert "--ref cannot be empty" in _output(result)
+
+
+def test_upgrade_fails_cleanly_without_uv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(upgrade_mod, "_find_uv", lambda: None)
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 1
+    assert "uv was not found" in _output(result)
+
+
+def test_upgrade_fails_cleanly_without_git(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: None)
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 1
+    assert "git was not found" in _output(result)
+    assert env["run"].calls == []
+
+
+def test_upgrade_runs_even_when_the_config_file_is_broken(
+    tmp_path: Path, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = tmp_path / "config.toml"
+    broken.write_text("listen_port = [not valid toml")
+    monkeypatch.setenv("DROVE_CONFIG", str(broken))
+    result = CliRunner().invoke(app, ["upgrade", "--dry-run"])
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(
+    ("unit", "hint"),
+    [
+        (".config/systemd/user/drove.service", "systemctl --user restart drove.service"),
+        ("Library/LaunchAgents/dev.drove.server.plist", "launchctl kickstart -k"),
+        (None, "Restart any running drove server"),
+    ],
+)
+def test_restart_hint_matches_the_installed_service(
+    tmp_path: Path, unit: str | None, hint: str
+) -> None:
+    if unit is not None:
+        (tmp_path / unit).parent.mkdir(parents=True)
+        (tmp_path / unit).touch()
+    assert hint in upgrade_mod._restart_hint(tmp_path)
+
+
+def test_upgrade_warns_when_no_uv_tool_install_exists(env: dict[str, Any]) -> None:
+    result = CliRunner().invoke(app, ["upgrade", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert "No uv tool install of drove was found" in _output(result)
+
+
+def test_version_probe_survives_a_hanging_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "drove"
+    binary.touch()
+
+    def hang(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, 10)
+
+    monkeypatch.setattr(upgrade_mod, "_find_receipt_path", lambda _uv: None)
+    monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: str(binary))
+    monkeypatch.setattr(upgrade_mod.subprocess, "run", hang)
+    assert upgrade_mod._probe_installed_version(UV, None) is None
+
+
+def test_run_streaming_echoes_output_live_and_returns_it(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    script = "import sys; print('out line'); print('err line', file=sys.stderr); sys.exit(3)"
+    returncode, output = upgrade_mod._run_streaming([sys.executable, "-c", script])
+    assert returncode == 3
+    assert "out line" in output and "err line" in output
+    echoed = capsys.readouterr().err
+    assert "out line" in echoed and "err line" in echoed
+
+
+def test_defaults_match_the_makefile_install() -> None:
+    makefile = (Path(__file__).resolve().parents[1] / "Makefile").read_text()
+    python = re.search(r"^DROVE_PYTHON \?= (\S+)$", makefile, re.MULTILINE)
+    extras = re.search(r"^DROVE_EXTRAS \?= (\S*)$", makefile, re.MULTILINE)
+    assert python is not None and extras is not None
+    assert upgrade_mod.DEFAULT_PYTHON == python.group(1)
+    assert upgrade_mod.DEFAULT_EXTRAS == upgrade_mod._parse_extras_option(extras.group(1))

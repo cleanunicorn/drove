@@ -716,11 +716,13 @@ Esc closes the picker. These keys apply only while a message is focused. Return 
 the input with Tab, or click anywhere outside a button or dialog, to continue typing.
 Clicking a message never moves focus off the input, so mouse text selection and
 scrolling leave your draft ready to type into. Releasing a non-empty mouse selection
-in the transcript automatically copies the selected rendered text, including code
-snippets, replacing the clipboard without a notification. Double- and triple-click
-selections also copy exactly the text highlighted by the chat interface. Selections
-extending outside the transcript are ignored. Plain clicks and composer selections
-do not automatically copy.
+in any read-only view — the transcript, inline tool-approval prompts and diffs, `/diff`
+and `info` dialogs, and welcome or status text, including drags that extend past the
+transcript — automatically copies the selected rendered text without a notification.
+Double- and triple-click selections also copy the highlighted read-only text. Plain
+clicks and selections inside editable inputs (the composer and search or form fields)
+do not automatically copy, so selecting draft text to replace it preserves your
+clipboard.
 
 **Ctrl+F** opens a one-row find bar above the activity row. Typing searches the
 conversation case-insensitively — your messages, replies, reasoning, notes and errors,
@@ -741,10 +743,12 @@ the view, relative to what is currently shown; Alt+↓ past your last message re
 to the newest content. They work from the input without moving focus, so plain ↑/↓
 still move the cursor in a multi-line draft.
 
-Copying sends an OSC52 clipboard request to the terminal. The terminal must support
-and allow clipboard writes; macOS Terminal does not. For explicit copy actions, the
-confirmation means the request was sent, not that the operating-system clipboard
-was verified.
+Copying sends an OSC52 clipboard request to the terminal (serving SSH and browser
+terminals) and also writes to the first available native clipboard utility (`pbcopy`
+on macOS; `wl-copy`, `xclip`, `xsel`, or `clip.exe` on Linux), so local terminals and
+multiplexers that ignore OSC52 writes still update the system clipboard. For explicit
+copy actions, the confirmation means the copy was dispatched, not that a remote
+terminal clipboard was verified.
 
 Connection errors suggest `drove server status` and `drove serve`. Proxy errors show
 the returned message and an appropriate next step instead of a raw JSON response.

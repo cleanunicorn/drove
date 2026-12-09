@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from weakref import WeakSet
 
 from rich.text import Text
 from textual import events
@@ -26,7 +27,7 @@ from textual.geometry import Offset
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
-from textual.widgets import Button, Label, OptionList, TextArea
+from textual.widgets import Button, Input, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
 from textual.worker import Worker
 
@@ -121,6 +122,7 @@ from drove.tui.approval import (
     InlineToolApproval,
     ProjectContextPrompt,
 )
+from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
 from drove.tui.find import FindBar
 from drove.tui.modals import (
     ChatDetails,
@@ -361,7 +363,8 @@ class ChatApp(App[None]):
         self._tool_output_expanded = False
         self._completed_hints: set[ChatHint] = set()
         self._hint_save_failed = False
-        self._transcript_selection_started = False
+        self._selection_screens: WeakSet[Screen[Any]] = WeakSet()
+        self._selection_screen: Screen[Any] | None = None
         self._auto_compact = False
         self._auto_compact_threshold = 0.8
         self._compaction_task: asyncio.Task[str] | None = None
@@ -559,12 +562,30 @@ class ChatApp(App[None]):
         else:
             self.query_one("#user-input", ChatInput).focus(scroll_visible=False)
 
-    def _is_transcript_selection_target(self, widget: Widget | None) -> bool:
+    def copy_to_clipboard(self, text: str) -> None:
+        super().copy_to_clipboard(text)
+        if self.is_headless or self._driver is None:
+            return
+        commands = system_clipboard_commands()
+        if commands:
+            self.run_worker(
+                run_system_clipboard(text, commands),
+                group="clipboard",
+                exclusive=True,
+                exit_on_error=False,
+            )
+
+    def _subscribe_screen_selection(self, screen: Screen[Any]) -> None:
+        if screen in self._selection_screens:
+            return
+        self._selection_screens.add(screen)
+        screen.text_selection_started_signal.subscribe(
+            self, self._on_selection_started, immediate=True
+        )
+
+    def _is_readonly_selection_target(self, widget: Widget | None) -> bool:
         return (
-            self.screen is self.screen_stack[0]
-            and widget is not None
-            and widget.allow_select
-            and any(isinstance(node, Transcript) for node in widget.ancestors_with_self)
+            widget is not None and widget.allow_select and not isinstance(widget, (Input, TextArea))
         )
 
     def _on_selection_started(self, screen: Screen[Any]) -> None:
@@ -572,36 +593,39 @@ class ChatApp(App[None]):
             widget, _ = screen.get_widget_at(*self.mouse_position)
         except NoWidget:
             widget = None
-        self._transcript_selection_started = self._is_transcript_selection_target(widget)
+        self._selection_screen = screen if self._is_readonly_selection_target(widget) else None
 
     def on_text_selected(self, event: events.TextSelected) -> None:
-        started, self._transcript_selection_started = self._transcript_selection_started, False
-        if started:
-            self._copy_transcript_selection()
+        screen, self._selection_screen = self._selection_screen, None
+        if screen is not None:
+            self._copy_screen_selection(screen)
 
-    def _copy_transcript_selection(self) -> None:
-        if self.screen is not self.screen_stack[0]:
+    def _copy_screen_selection(self, screen: Screen[Any]) -> None:
+        if screen is not self.screen or not screen.selections:
             return
-        transcript = self.query_one(Transcript)
-        for widget, selection in self.screen.selections.items():
-            if transcript not in widget.ancestors_with_self:
-                text = widget.get_selection(selection)
-                if text is not None and text[0]:
-                    return
-        selected = self.screen.get_selected_text()
+        parts: list[str] = []
+        for widget, selection in screen.selections.items():
+            if isinstance(widget, (Input, TextArea)):
+                continue
+            extracted = widget.get_selection(selection)
+            if extracted is not None:
+                parts.extend(extracted)
+        selected = "".join(parts).rstrip("\n")
         if selected:
             self.copy_to_clipboard(selected)
 
     def on_click(self, event: events.Click) -> None:
-        """Return focus to the active prompt/composer after clicking outside controls."""
-        if self.screen is not self.screen_stack[0] or event.widget is None:
+        """Copy multi-click selections and return focus to the prompt on main-screen clicks."""
+        if event.widget is None:
             return
         if (
             event.chain >= 2
             and event.button == 1
-            and self._is_transcript_selection_target(event.widget)
+            and self._is_readonly_selection_target(event.widget)
         ):
-            self.call_after_refresh(self._copy_transcript_selection)
+            self.call_after_refresh(self._copy_screen_selection, self.screen)
+        if self.screen is not self.screen_stack[0]:
+            return
         for node in event.widget.ancestors_with_self:
             if isinstance(node, Widget) and node.focusable and node.focus_on_click():
                 return
@@ -623,9 +647,8 @@ class ChatApp(App[None]):
         self.set_class(event.size.height < 24, "short")
 
     def on_mount(self) -> None:
-        self.screen.text_selection_started_signal.subscribe(
-            self, self._on_selection_started, immediate=True
-        )
+        self._subscribe_screen_selection(self.screen)
+        self.screen_change_signal.subscribe(self, self._subscribe_screen_selection, immediate=True)
         self.title = "drove chat"
         self._tool_timer = self.set_interval(0.1, self._tick_tool, pause=True)
         self.run_worker(self._refresh_context_length(), exit_on_error=False)

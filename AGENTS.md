@@ -370,9 +370,9 @@ src/drove/
                        dropped-path detection, content parts, payload data URLs
   model_picker.py      Searchable model picker shared by startup and chat
   tui/                 Modular CLI-native chat TUI (app, widgets, inline approvals,
-                       previews/diffs, modals, find bar (find.py), SSE stream
-                       client, styles, notify.py long-turn bell/desktop
-                       notifications)
+                       clipboard.py native+OSC52 clipboard delivery, previews/diffs,
+                       modals, find bar (find.py), SSE stream client, styles,
+                       notify.py long-turn bell/desktop notifications)
   sessions.py, tools.py, stats.py Chat session persistence (directory, name,
                        fork, lookup by id), tool execution (and the user's own
                        `!cmd` runs), token/process metrics
@@ -517,7 +517,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   notes promotion and retryable publication), `test_headless.py` (headless
   `drove chat -p`), `test_session_export.py`, `test_cli_sessions.py` and
   `test_tui_sessions.py` (continue, rename, fork, export, picker directory
-  filter), plus `test_workflows.py`
+  filter), `test_tui_clipboard.py` (native OS + OSC52 chat clipboard), plus
+  `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).
   the bar).
 - **Fixtures / stubs:** tests fake the backends (patched start/health, temp

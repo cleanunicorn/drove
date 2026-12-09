@@ -10,6 +10,7 @@ used. The full stderr stays on the exception's notes for the server log.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,19 +18,26 @@ from dataclasses import dataclass
 # What a value quoted from stderr may look like: identifiers and flag names only.
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}|--?[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}")
 
+# Stands in for the model name in a hint; StartupDiagnosis.message() fills it in.
+MODEL = "<model>"
+
 # Next step when drove cannot say more than "it failed": doctor, then the log.
 LOG_HINT = "Run 'drove doctor', and check the server log for the backend's own output."
 
 
 @dataclass(frozen=True)
 class StartupDiagnosis:
-    """Why a backend failed to start, and what to do about it. Safe for clients."""
+    """Why a backend failed to start, and what to do about it. Safe for clients.
+
+    *hint* is fixed text; each :data:`MODEL` in it becomes the model name.
+    """
 
     reason: str
     hint: str
 
     def message(self, model_name: str) -> str:
-        return f"Model {model_name!r} failed to start: {self.reason}. {self.hint}"
+        hint = self.hint.replace(MODEL, model_name)
+        return f"Model {model_name!r} failed to start: {self.reason}. {hint}"
 
 
 class BackendStartupError(RuntimeError):
@@ -74,11 +82,15 @@ def _llama_architecture(match: re.Match[str]) -> StartupDiagnosis:
 
 
 def _llama_argument(match: re.Match[str]) -> StartupDiagnosis:
+    # llama-server also reports a stray *value* (say, from extra_args) this way;
+    # quote only flag-shaped tokens so a config value never reaches a client.
     token = _token(match)
+    if token and not token.startswith("-"):
+        token = None
     subject = f"the argument {token!r}" if token else "one of its arguments"
     return StartupDiagnosis(
         f"llama-server rejected {subject}",
-        "Remove it from the model's settings ('drove models config <model>', including "
+        f"Remove it from the model's settings ('drove models config {MODEL}', including "
         "extra_args) or update llama.cpp to a build that knows it.",
     )
 
@@ -95,14 +107,14 @@ _SIGNATURES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], StartupDiagno
     (re.compile(r"unknown model architecture: '([^'\n]*)'"), _llama_architecture),
     (re.compile(r"error: (?:invalid|unknown) argument: (\S+)"), _llama_argument),
     (
-        re.compile(r"The 'mlx-lm' package is required|No module named '?mlx(?:_lm)?\b"),
+        re.compile(r"The 'mlx-lm' package is required|No module named '?mlx(?:_lm)?(?![\w.])"),
         _fixed(
             "mlx-lm is not installed in drove's environment",
             "Rerun 'make install' (its default extras include mlx; on Apple Silicon only).",
         ),
     ),
     (
-        re.compile(r"No module named '?(?:onnx_asr|onnxruntime)\b"),
+        re.compile(r"No module named '?(?:onnx_asr|onnxruntime)(?![\w.])"),
         _fixed(
             "the speech-to-text extra is not installed",
             "Rerun 'make install' (its default extras include asr).",
@@ -123,18 +135,20 @@ _SIGNATURES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], StartupDiagno
         ),
         _fixed(
             "it ran out of memory while loading",
-            "Stop other loaded models, lower ctx_size ('drove models config <model>'), "
+            f"Stop other loaded models, lower ctx_size ('drove models config {MODEL}'), "
             "or use a smaller quantization.",
         ),
     ),
     (
         re.compile(
-            r"gguf_init_from_file|invalid magic|failed to read magic"
+            # Not bare gguf_init_from_file: it also prefixes open and permission
+            # failures, where deleting the model would be the wrong advice.
+            r"invalid magic|failed to read magic"
             r"|data is not within the file bounds|safetensors_rust\.SafetensorError"
         ),
         _fixed(
             "the model files could not be read; they may be corrupt or truncated",
-            "Delete the model with 'drove models delete <model>' and download it again.",
+            f"Delete the model with 'drove models delete {MODEL}' and download it again.",
         ),
     ),
 ]
@@ -151,9 +165,11 @@ def diagnose_startup_failure(stderr: str, *, timeout: float | None = None) -> St
         if match := pattern.search(stderr):
             return build(match)
     if timeout is not None:
+        # Never suggest a limit at or below the one that just ran out.
+        suggested = max(1800, math.ceil(timeout * 2))
         return StartupDiagnosis(
             f"it did not become ready within {timeout:g}s",
             "Large models and first-run text-to-speech can be slow: raise the limit with "
-            "'drove config startup_timeout_seconds 1800'. " + LOG_HINT,
+            f"'drove config startup_timeout_seconds {suggested}'. " + LOG_HINT,
         )
     return StartupDiagnosis("the backend exited during startup", LOG_HINT)

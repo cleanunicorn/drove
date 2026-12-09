@@ -124,8 +124,17 @@ def test_each_engine_uses_an_isolated_compatible_environment(tmp_path: Path, eng
 def test_missing_uv_has_actionable_error(tmp_path: Path) -> None:
     primary = register(tmp_path)
     manager = ServerManager(Config(models_dir=tmp_path))
-    with patch("shutil.which", return_value=None), pytest.raises(RuntimeError, match="requires uv"):
+    with (
+        patch("shutil.which", return_value=None),
+        pytest.raises(RuntimeError, match="requires uv") as excinfo,
+    ):
         manager._build_tts_command("kokoro", primary, load_model_config(primary), 9000)
+    diagnosis = getattr(excinfo.value, "diagnosis", None)
+    assert diagnosis is not None
+    assert diagnosis.message("kokoro") == (
+        "Model 'kokoro' failed to start: text-to-speech needs uv, which is not on the "
+        "server's PATH. Install uv (https://docs.astral.sh/uv/) and restart the drove server."
+    )
 
 
 @pytest.mark.parametrize("engine", ["kokoro", "kitten"])

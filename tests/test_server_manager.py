@@ -626,8 +626,13 @@ def test_build_asr_command_requires_onnx_asr(tmp_path: Path) -> None:
     primary = make_asr_model(config)
 
     with patch("drove.server_manager._onnx_asr_available", return_value=False):
-        with pytest.raises(RuntimeError, match="onnx-asr"):
+        with pytest.raises(BackendStartupError, match="onnx-asr") as excinfo:
             manager._build_asr_command("parakeet", primary, ModelConfig(), 9000)
+    assert excinfo.value.diagnosis is not None
+    assert excinfo.value.diagnosis.message("parakeet") == (
+        "Model 'parakeet' failed to start: the speech-to-text extra (onnx-asr) is not "
+        "installed. Rerun 'make install' (its default extras include asr)."
+    )
 
 
 def test_infer_asr_model_type_from_download_info(tmp_path: Path) -> None:
@@ -657,8 +662,14 @@ def test_infer_asr_model_type_unknown_raises(tmp_path: Path) -> None:
     manager = ServerManager(config)
     primary = make_asr_model(config, name="mystery-model")
 
-    with pytest.raises(RuntimeError, match="asr_model"):
+    with pytest.raises(BackendStartupError, match="asr_model") as excinfo:
         manager._infer_asr_model_type("mystery-model", primary)
+    assert excinfo.value.diagnosis is not None
+    assert excinfo.value.diagnosis.message("mystery-model") == (
+        "Model 'mystery-model' failed to start: drove cannot tell which speech-to-text model "
+        "type this is. Set it with 'drove models config mystery-model asr_model <type>' "
+        "(for example nemo-parakeet-tdt-0.6b-v3)."
+    )
 
 
 # ── Concurrent cold starts during an eviction drain (#113) ───────────────────

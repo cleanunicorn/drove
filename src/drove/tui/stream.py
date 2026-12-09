@@ -17,6 +17,10 @@ from drove.tools import TOOL_DEFINITIONS
 _LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed"})
 
 
+# Proxy details that start this way already end with the next step to take.
+_SELF_EXPLAINED = ("Model '", "invalid model config for ")
+
+
 def _http_error(status: int, body: bytes) -> str:
     """Extract known proxy/OpenAI messages without exposing a raw response envelope."""
     try:
@@ -33,6 +37,8 @@ def _http_error(status: int, body: bytes) -> str:
         ]
         message = next((value for value in candidates if isinstance(value, str) and value), "")
     prefix = f"Request failed (HTTP {status})"
+    if message.startswith(_SELF_EXPLAINED):
+        return f"{prefix}: {message}"
     explanation = f": {message}" if message else "."
     if status == 404:
         advice = "Check the model with drove models list."

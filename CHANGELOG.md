@@ -12,7 +12,8 @@
   that lacks the model's architecture, a rejected llama-server flag, missing
   mlx-lm, speech-to-text or sox dependencies, running out of memory, unreadable
   model files, a missing `llama-server` or `uv`, and a slow start. Unrecognized
-  failures point to `drove doctor` and the server log. Backend output itself
+  failures point to `drove doctor` and the server log, and `drove chat` shows
+  the message without adding its own generic advice. Backend output itself
   still never reaches clients.
 
 ## v0.23.0 (2026-12-09)

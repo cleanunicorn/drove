@@ -69,6 +69,18 @@ _CASES = [
         "drove models delete",
         id="corrupt-gguf",
     ),
+    pytest.param(
+        "safetensors_rust.SafetensorError: Error while deserializing header: HeaderTooLarge",
+        "could not be read",
+        "drove models delete",
+        id="corrupt-safetensors",
+    ),
+    pytest.param(
+        "Traceback (most recent call last):\nMemoryError",
+        "ran out of memory",
+        "ctx_size",
+        id="python-memoryerror",
+    ),
 ]
 
 
@@ -88,7 +100,37 @@ def test_unrecognized_exit_points_to_doctor_and_log() -> None:
 def test_timeout_suggests_raising_the_limit() -> None:
     diagnosis = diagnose_startup_failure("loading tensors...", timeout=120.0)
     assert diagnosis.reason == "it did not become ready within 120s"
-    assert "drove config startup_timeout_seconds" in diagnosis.hint
+    assert "'drove config startup_timeout_seconds 1800'" in diagnosis.hint
+
+
+@pytest.mark.parametrize(("timeout", "suggested"), [(1800.0, 3600), (2500.5, 5001)])
+def test_timeout_suggestion_is_always_above_the_current_limit(
+    timeout: float, suggested: int
+) -> None:
+    diagnosis = diagnose_startup_failure("", timeout=timeout)
+    assert f"'drove config startup_timeout_seconds {suggested}'" in diagnosis.hint
+
+
+def test_unreadable_gguf_path_is_not_called_corrupt() -> None:
+    """An open or permission failure must not advise deleting the model."""
+    stderr = "gguf_init_from_file: failed to open GGUF file 'model.gguf' (Permission denied)"
+    diagnosis = diagnose_startup_failure(stderr)
+    assert diagnosis.reason == "the backend exited during startup"
+    assert "delete" not in diagnosis.message("m")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "error: invalid argument: --bogus",
+        "cudaMalloc failed: out of memory",
+        "invalid magic characters",
+    ],
+)
+def test_hints_name_the_model_instead_of_a_placeholder(stderr: str) -> None:
+    message = diagnose_startup_failure(stderr).message("org/qwen")
+    assert "<model>" not in message
+    assert "'drove models " in message and " org/qwen" in message
 
 
 def test_a_known_cause_wins_over_a_timeout() -> None:
@@ -105,6 +147,17 @@ def test_unsafe_values_from_stderr_are_never_quoted(token: str) -> None:
     assert diagnosis.reason == "this llama-server build does not support this model's architecture"
     if token:
         assert token not in diagnosis.message("m")
+
+
+def test_a_rejected_value_is_not_quoted_only_flags_are() -> None:
+    diagnosis = diagnose_startup_failure("error: invalid argument: hf_SECRETTOKEN123")
+    assert diagnosis.reason == "llama-server rejected one of its arguments"
+    assert "hf_SECRETTOKEN123" not in diagnosis.message("m")
+
+
+def test_a_missing_mlx_submodule_is_not_reported_as_missing_mlx_lm() -> None:
+    stderr = "ModuleNotFoundError: No module named 'mlx_lm.models.qwen4_moe'"
+    assert diagnose_startup_failure(stderr).reason == "the backend exited during startup"
 
 
 def test_message_names_model_reason_and_hint() -> None:

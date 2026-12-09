@@ -822,7 +822,11 @@ def _startup_cases() -> list[Any]:
         (OSError(8, _SENTINEL), 503, failed),
         (RuntimeError(_SENTINEL), 503, failed),
         (TimeoutError(_SENTINEL), 503, failed),
-        (BackendUnavailableError(_SENTINEL), 503, f"backend unavailable for 'm'. {LOG_HINT}"),
+        (
+            BackendUnavailableError(_SENTINEL, diagnosis=StartupDiagnosis("gone", "Fix <model>.")),
+            503,
+            "Model 'm' failed to start: gone. Fix m.",
+        ),
         (BackendStartupError(_SENTINEL), 503, failed),
         (
             BackendStartupError(_SENTINEL, diagnosis=StartupDiagnosis("a reason", "A hint.")),

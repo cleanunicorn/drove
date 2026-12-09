@@ -1,6 +1,7 @@
 """Chat presentation regressions using real headless Textual widgets."""
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -270,6 +271,19 @@ async def test_proxy_errors_show_message_not_envelope(app, monkeypatch, body, ex
         if expected:
             assert expected in error
         assert not app.is_generating
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Model 'm' failed to start: it ran out of memory. Stop other loaded models.",
+        "Model 'm' not found. Run 'drove models list' to see available models.",
+        "invalid model config for 'm'. Fix it with 'drove models config m'.",
+    ],
+)
+def test_http_error_keeps_the_proxys_own_next_step(detail):
+    body = json.dumps({"detail": detail}).encode()
+    assert _http_error(503, body) == f"Request failed (HTTP 503): {detail}"
 
 
 @pytest.mark.parametrize("status", [401, 403, 404, 500])

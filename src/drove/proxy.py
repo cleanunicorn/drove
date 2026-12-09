@@ -29,7 +29,7 @@ from drove.observe import (
     prune_records,
     save_record,
 )
-from drove.server_manager import BackendUnavailableError, ServerManager
+from drove.server_manager import ServerManager
 from drove.startup_errors import LOG_HINT, BackendStartupError
 from drove.stats import ProxyStats
 
@@ -458,11 +458,6 @@ def _startup_error(model_name: str, error: Exception) -> HTTPException:
         message = error.diagnosis.message(model_name)
         logger.error("Reported to client: %s", message)
         return HTTPException(status_code=503, detail=message)
-    if isinstance(error, BackendUnavailableError):
-        return HTTPException(
-            status_code=503,
-            detail=f"backend unavailable for {model_name!r}. {LOG_HINT}",
-        )
     if isinstance(error, IncompleteModelError):
         return HTTPException(
             status_code=404,

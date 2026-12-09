@@ -299,8 +299,14 @@ def test_build_mlx_command_direct_and_uv_fallback(
 
     # 3. Clean 503 BackendUnavailableError on non-Apple-Silicon hosts without mlx_lm
     linux_mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir), hardware=linux_hw)
-    with pytest.raises(BackendUnavailableError, match="Apple Silicon"):
+    with pytest.raises(BackendUnavailableError, match="Apple Silicon") as excinfo:
         linux_mgr._build_mlx_command("qwen-mlx", marker, cfg, 8123, None)
+    assert excinfo.value.diagnosis is not None
+    assert excinfo.value.diagnosis.message("qwen-mlx") == (
+        "Model 'qwen-mlx' failed to start: MLX models need Apple Silicon and mlx-lm (or uv "
+        "on PATH to provide it). On Apple Silicon, rerun 'make install' (its default extras "
+        "include mlx); elsewhere, download a GGUF build of this model instead."
+    )
 
 
 def test_mlx_worker_script_runs_without_drove_imports() -> None:

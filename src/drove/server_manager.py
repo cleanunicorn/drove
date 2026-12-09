@@ -55,6 +55,7 @@ from drove.model_config import (
 )
 from drove.model_store import ModelStore, is_within, validate_model_name
 from drove.startup_errors import (
+    MODEL,
     BackendStartupError,
     BackendStartupTimeout,
     StartupDiagnosis,
@@ -218,8 +219,12 @@ class BackendUnavailableError(BackendStartupError):
     """The backend executable is missing or cannot be launched.
 
     Distinct from ``FileNotFoundError``, which the proxy reads as "unknown
-    model" (404); this one is a server-side problem (503).
+    model" (404); this one is a server-side problem (503). It always carries a
+    diagnosis, since drove itself knows what is missing.
     """
+
+    def __init__(self, message: str, *, diagnosis: StartupDiagnosis) -> None:
+        super().__init__(message, diagnosis=diagnosis)
 
 
 class _ModelInstance:
@@ -1479,7 +1484,7 @@ class ServerManager:
             "(e.g. nemo-parakeet-tdt-0.6b-v3)",
             diagnosis=StartupDiagnosis(
                 "drove cannot tell which speech-to-text model type this is",
-                f"Set it with 'drove models config {model_name} asr_model <type>' "
+                f"Set it with 'drove models config {MODEL} asr_model <type>' "
                 "(for example nemo-parakeet-tdt-0.6b-v3).",
             ),
         )

@@ -502,7 +502,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
   `test_input_history.py` and `test_tui_history.py` (chat input history),
   `test_launchd.py`, `test_mlx_worker.py`, `test_chat_images.py` and
-  `test_tui_images.py` (chat image attachments), and the text-to-speech suites `test_tts_worker.py`,
+  `test_tui_images.py` (chat image attachments), `test_startup_errors.py`
+  (stderr → client-safe startup diagnosis), and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_snapshots.py` and
   `test_tui_undo.py` (chat file snapshots, /undo, /diff), `test_release.py` (reviewed
   notes promotion and retryable publication), `test_headless.py` (headless

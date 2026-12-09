@@ -13,7 +13,17 @@ from textual.widgets import Button, Collapsible, DataTable, Label, OptionList
 from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
 from drove.sessions import new_session, save_session
-from drove.tui import ChatApp, ChatInput, CodePicker, Message, SessionPicker, Transcript
+from drove.tui import (
+    ChatApp,
+    ChatInput,
+    CodePicker,
+    FindInput,
+    InlineToolApproval,
+    Message,
+    SessionPicker,
+    Transcript,
+)
+from drove.tui.modals import DiffViewer
 
 
 def chat(tmp_path: Path, theme: str = "textual-dark") -> ChatApp:
@@ -484,7 +494,7 @@ async def test_click_and_empty_selection_do_not_copy(tmp_path, monkeypatch):
         copied.assert_not_called()
 
 
-async def test_composer_and_modal_drags_do_not_copy_old_transcript_selection(tmp_path, monkeypatch):
+async def test_editable_input_drags_do_not_copy_or_recopy_old_selection(tmp_path, monkeypatch):
     app = resumed_chat(tmp_path)
     copied = Mock()
     async with app.run_test(size=(100, 40)) as pilot:
@@ -501,11 +511,76 @@ async def test_composer_and_modal_drags_do_not_copy_old_transcript_selection(tmp
         await pilot.click(composer, times=2)
         await pilot.pause()
         copied.assert_not_called()
+        await pilot.press("ctrl+f")
+        await pilot.pause()
+        find_input = app.query_one(FindInput)
+        find_input.value = "search term"
+        await pilot.pause()
+        await drag_content(pilot, find_input, (0, 0), (6, 0))
+        copied.assert_not_called()
+        await pilot.click(find_input, times=2)
+        await pilot.pause()
+        copied.assert_not_called()
+
+
+async def test_modal_and_inline_readonly_views_auto_copy(tmp_path, monkeypatch):
+    app = chat(tmp_path)
+    copied = Mock()
+    notifications = Mock()
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        monkeypatch.setattr(app, "copy_to_clipboard", copied)
+        monkeypatch.setattr(app, "notify", notifications)
+
+        # Welcome screen read-only text copies silently and keeps composer focused.
+        welcome_title = app.query_one("#welcome-title", Label)
+        await drag_content(pilot, welcome_title, (0, 0), (5, 0))
+        copied.assert_called_once_with("drove")
+        notifications.assert_not_called()
+        assert isinstance(app.focused, ChatInput)
+        copied.reset_mock()
+
+        # Inline tool approval arguments/diffs outside Transcript copy and keep approval focused.
+        approval = InlineToolApproval(
+            "shell_execute",
+            '{"command": "pytest -q"}',
+            diff=("+1 -0", "+added line"),
+        )
+        app._active_approval = approval
+        slot = app.query_one("#approval-slot")
+        await slot.mount(approval)
+        slot.add_class("visible")
+        await pilot.pause()
+        diff_label = approval.query_one("#tool-diff", Label)
+        await drag_content(pilot, diff_label, (0, 0), (6, 0))
+        copied.assert_called_once_with("+added")
+        assert app.focused is not None and approval in app.focused.ancestors_with_self
+        copied.reset_mock()
+
+        # ChatDetails modal drag and double-click copy without stealing focus to background input.
         await pilot.click("#chat-details")
         await pilot.pause()
-        label = app.screen.query_one(Label)
-        await drag_content(pilot, label, (0, 0), (5, 0))
-        copied.assert_not_called()
+        details_title = app.screen.query_one("#details-title", Label)
+        await drag_content(pilot, details_title, (0, 0), (4, 0))
+        copied.assert_called_once_with("Chat")
+        assert app.screen is not app.screen_stack[0]
+        assert app.screen.focused is not None
+        copied.reset_mock()
+
+        await pilot.click(details_title, times=2)
+        await pilot.pause()
+        copied.assert_called_once_with("Chat info")
+        await pilot.press("escape")
+        await pilot.pause()
+        copied.reset_mock()
+
+        # DiffViewer (/diff) modal copies selected diff lines silently.
+        app.push_screen(DiffViewer("Changes · +1 -1", "@@ -1 +1 @@\n-old\n+new"))
+        await pilot.pause()
+        diff_content = app.screen.query_one("#diff-content", Label)
+        await drag_content(pilot, diff_content, (0, 1), (4, 1))
+        copied.assert_called_once_with("-old")
+        notifications.assert_not_called()
 
 
 @pytest.mark.parametrize("times", [2, 3])
@@ -548,11 +623,19 @@ async def test_scrollbar_drag_does_not_copy_old_selection(tmp_path, monkeypatch)
         copied.assert_not_called()
 
 
-async def test_selection_extending_outside_transcript_is_not_copied(tmp_path, monkeypatch):
+async def test_selection_extending_outside_transcript_copies_readonly_text_only(
+    tmp_path, monkeypatch
+):
     app = resumed_chat(tmp_path)
     copied = Mock()
     async with app.run_test(size=(100, 40)) as pilot:
         user, _ = await wait_for_messages(pilot, app, 2)
+        composer = app.query_one(ChatInput)
+        composer.insert("unsent composer draft")
+        await pilot.press("ctrl+f")
+        await pilot.pause()
+        find_input = app.query_one(FindInput)
+        find_input.value = "secret-find-query"
         status = app.query_one("#guidance-label", Label)
         status.update("Outside transcript")
         await pilot.pause()
@@ -564,7 +647,12 @@ async def test_selection_extending_outside_transcript_is_not_copied(tmp_path, mo
         await pilot.mouse_up(offset=(end_x + 7, end_y))
         await pilot.pause()
         assert status in app.screen.selections
-        copied.assert_not_called()
+        copied.assert_called_once()
+        copied_text = copied.call_args.args[0]
+        assert "First question" in copied_text
+        assert "Outside" in copied_text
+        assert "unsent composer draft" not in copied_text
+        assert "secret-find-query" not in copied_text
 
 
 @pytest.mark.parametrize("button", [1, 2, 3])

@@ -10,6 +10,15 @@
   and `tui_auto_compact_threshold` to the config file and showing the active
   setting in `/info`.
 
+### Changed
+
+- Automatically copied mouse-selected text across all read-only `drove chat`
+  views — including inline tool-approval prompts and diffs, `/diff` and `info`
+  dialogs, and transcript drags extending past the message list, while skipping
+  editable inputs — and wrote copies to native system clipboard utilities
+  (`pbcopy`, `wl-copy`, `xclip`, `xsel`, `clip.exe`) alongside OSC52 so local
+  terminals and multiplexers without OSC52 write support update the clipboard.
+
 ## v0.26.0 (2026-12-09)
 
 ### Added

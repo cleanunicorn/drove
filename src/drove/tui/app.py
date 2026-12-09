@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 from collections import deque
 from collections.abc import AsyncGenerator, Sequence
@@ -192,6 +193,46 @@ def _cap_diff(diff: str) -> str:
         return "\n".join(lines)
     shown = "\n".join(lines[:DIFF_VIEW_MAX_LINES])
     return f"{shown}\n… (+{len(lines) - DIFF_VIEW_MAX_LINES} more diff lines)"
+
+
+def _parse_auto_compact_threshold(token: str) -> float | None:
+    """Parse a fraction (0 < x <= 1) or percentage (0 < x% <= 100%)."""
+    is_percent = token.endswith("%")
+    raw = token[:-1] if is_percent else token
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        return None
+    if is_percent:
+        value = round(value / 100, 6)
+    if not (0 < value <= 1):
+        return None
+    return value
+
+
+def _parse_auto_compact_arg(arg: str) -> tuple[bool | None, float | None] | None:
+    """Parse ``/autocompact`` arguments into ``(enabled, threshold)``, or None if invalid."""
+    tokens = arg.lower().split()
+    if not tokens:
+        return None, None
+    if len(tokens) == 1:
+        token = tokens[0]
+        if token == "on":
+            return True, None
+        if token == "off":
+            return False, None
+        threshold = _parse_auto_compact_threshold(token)
+        return (None, threshold) if threshold is not None else None
+    if len(tokens) == 2 and tokens[0] == "on":
+        threshold = _parse_auto_compact_threshold(tokens[1])
+        return (True, threshold) if threshold is not None else None
+    return None
+
+
+def _format_threshold(threshold: float) -> str:
+    return f"{threshold * 100:g}%"
 
 
 @dataclass
@@ -755,6 +796,7 @@ class ChatApp(App[None]):
         "/clear": "Clear current chat (starts new session)",
         "/save": "Save session now (auto-saves after each reply)",
         "/compact": "/compact [tools] — summarise older turns, or drop old tool output",
+        "/autocompact": "/autocompact [on|off|THRESHOLD] — auto-compact near the context limit",
         "/effort": "/effort [low|medium|high|off] — reasoning effort for this model",
         "/thinking": "/thinking [on|off|show|fold|hide] — model thinking and how it shows",
         "/rename": "/rename NAME — name this conversation",
@@ -835,6 +877,7 @@ class ChatApp(App[None]):
             "/theme",
             "/tips",
             "/compact",
+            "/autocompact",
             "/effort",
             "/thinking",
             "/undo",
@@ -846,6 +889,8 @@ class ChatApp(App[None]):
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
         if cmd == "/compact" and arg not in {"", "tools"}:
             return "Use /compact to summarise older turns or /compact tools to drop old output."
+        if cmd == "/autocompact" and _parse_auto_compact_arg(arg) is None:
+            return "Use /autocompact on or off, or a threshold between 0 and 1 (e.g. 0.8 or 80%)."
         if cmd == "/effort" and arg.lower() not in {"", "off", *self._EFFORTS}:
             return "Use /effort low, medium or high, or /effort off to send no effort."
         if cmd == "/thinking" and arg.lower() not in {"", "on", "off", *self._DISPLAYS}:
@@ -919,6 +964,8 @@ class ChatApp(App[None]):
             await self._compact("tools" if arg == "tools" else "summary")
             if not self._quit_requested:
                 await self._dispatch_queued()
+        elif cmd == "/autocompact":
+            await self._set_auto_compact(arg)
         elif cmd == "/undo":
             await self._undo(int(arg) if arg else 1)
         elif cmd == "/diff":
@@ -1196,6 +1243,42 @@ class ChatApp(App[None]):
         except Exception:
             return "Warning: could not save it; it applies until you quit."
         return None
+
+    async def _set_auto_compact(self, arg: str) -> None:
+        parsed = _parse_auto_compact_arg(arg)
+        if parsed is None:
+            return
+        enabled, threshold = parsed
+        if enabled is None and threshold is None:
+            pct = _format_threshold(self._auto_compact_threshold)
+            state = f"on at {pct} of context" if self._auto_compact else f"off (threshold: {pct})"
+            await self._show_note(
+                f"Auto-compaction: {state}.\n"
+                "Use /autocompact on or off, or /autocompact 0.8 (or 80%) to set the threshold."
+            )
+            return
+        warnings: list[str] = []
+        if threshold is not None:
+            self._auto_compact_threshold = threshold
+            if warning := self._save_config_value("tui_auto_compact_threshold", threshold):
+                warnings.append(warning)
+        if enabled is not None:
+            self._auto_compact = enabled
+            if warning := self._save_config_value("tui_auto_compact", enabled):
+                warnings.append(warning)
+        pct = _format_threshold(self._auto_compact_threshold)
+        if enabled is False:
+            note = "Auto-compaction off."
+        elif enabled is True:
+            note = f"Auto-compaction on at {pct} of context."
+        else:
+            note = f"Auto-compaction threshold set to {pct} of context."
+            if not self._auto_compact:
+                note += " Auto-compaction is off; run /autocompact on to enable it."
+        unique_warnings = list(dict.fromkeys(warnings))
+        if unique_warnings:
+            note = f"{note} {' '.join(unique_warnings)}"
+        await self._show_note(note)
 
     def _save_config_value(self, key: str, value: Any) -> str | None:
         if self._config_path is None:
@@ -3101,6 +3184,11 @@ class ChatApp(App[None]):
             context = f"{used:,} / {total:,} tokens ({used / total:.0%})"
         effort, thinking = self._reasoning_prefs(self._model)
         thinking_state = "on (model default)" if thinking else "off (enable_thinking=false)"
+        auto_compact = (
+            f"on at {_format_threshold(self._auto_compact_threshold)} (/autocompact)"
+            if self._auto_compact
+            else "off (/autocompact)"
+        )
         return (
             f"Model: {self._model}\nEndpoint: {self._base_url}\n"
             f"Conversation: {self._session.title}\n"
@@ -3110,6 +3198,7 @@ class ChatApp(App[None]):
             f"Thinking: {thinking_state} · display {self._thinking_display}\n"
             f"Context: {context}\n"
             f"Context messages: {len(self._history)}\n"
+            f"Auto-compaction: {auto_compact}\n"
             f"{self._project_details()}\n"
             f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}\n"
             "Last completion tokens: "

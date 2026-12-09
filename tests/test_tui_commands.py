@@ -23,6 +23,14 @@ from drove.tui import ChatApp, ChatInput, Message
         "/tips invalid",
         "/compact everything",
         "/compact tools now",
+        "/autocompact maybe",
+        "/autocompact 0",
+        "/autocompact 1.5",
+        "/autocompact 80",
+        "/autocompact 0%",
+        "/autocompact 101%",
+        "/autocompact off 0.8",
+        "/autocompact on 0.8 extra",
     ],
 )
 async def test_invalid_command_keeps_draft_and_current_conversation(tmp_path, monkeypatch, draft):

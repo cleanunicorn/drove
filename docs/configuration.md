@@ -82,8 +82,8 @@ not the example budget in the next section.
 | `snapshots` | `true` | Snapshot the chat's working directory before each message for `/undo` and `/diff` — see [Undo file changes](cli.md#undo-file-changes-undo-and-diff) |
 | `snapshots_dir` | `~/.local/share/drove/snapshots` | Private snapshot repositories, one per working directory |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
-| `tui_auto_compact` | `false` | Summarise older chat turns automatically once the context passes the threshold — see [Compacting the context](cli.md#compacting-the-context) |
-| `tui_auto_compact_threshold` | `0.8` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction |
+| `tui_auto_compact` | `false` | Summarise older chat turns automatically once the context passes the threshold; set with `/autocompact on\|off` — see [Compacting the context](cli.md#compacting-the-context) |
+| `tui_auto_compact_threshold` | `0.8` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction; set with `/autocompact 0.8` or `/autocompact 80%` |
 | `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |
 | `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` (and its chat commands and skills) in `drove chat`, keyed by git root: `"always"` or `"never"` |
 | `chat_notify` | `bell` | How `drove chat` signals a long turn: `bell` (terminal bell), `system` (desktop notification via `notify-send` or `osascript`; bell when unavailable), or `off` — see [Chat controls](cli.md#chat-controls) |

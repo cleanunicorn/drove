@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/autocompact [on|off|THRESHOLD]` in `drove chat` to view, toggle, and
+  set the automatic compaction threshold (as a fraction like `0.8` or percentage
+  like `80%`, or combined as `/autocompact on 75%`), persisting `tui_auto_compact`
+  and `tui_auto_compact_threshold` to the config file and showing the active
+  setting in `/info`.
+
 ## v0.26.0 (2026-12-09)
 
 ### Added

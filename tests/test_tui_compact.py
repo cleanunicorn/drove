@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from drove.compaction import TOOL_OUTPUT_DROPPED
+from drove.config import read_config_file
 from drove.sessions import load_session, new_session
 from drove.tui import ChatApp, ChatInput, Message
 
@@ -393,3 +394,81 @@ async def test_quit_during_compaction_exits_without_compacting(tmp_path, monkeyp
                 await pilot.pause()
         assert app._history == before
         assert app._session.compactions == []
+
+
+async def test_autocompact_command_shows_toggles_and_persists_settings(tmp_path):
+    cfg = config_file(tmp_path, enabled=False)
+    app = resumed_app(tmp_path / "sessions", config_path=cfg)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/autocompact")
+        assert "Auto-compaction: off (threshold: 80%)." in last_note(app)
+        assert "Auto-compaction: off (/autocompact)" in app._details_text()
+
+        await command(app, pilot, "/autocompact 75%")
+        assert app._auto_compact is False
+        assert app._auto_compact_threshold == pytest.approx(0.75)
+        assert "threshold set to 75%" in last_note(app)
+        assert "Auto-compaction is off; run /autocompact on to enable it." in last_note(app)
+        assert read_config_file(cfg)["tui_auto_compact_threshold"] == pytest.approx(0.75)
+
+        await command(app, pilot, "/autocompact on")
+        assert app._auto_compact is True
+        assert last_note(app) == "Auto-compaction on at 75% of context."
+        assert "Auto-compaction: on at 75% (/autocompact)" in app._details_text()
+        assert read_config_file(cfg)["tui_auto_compact"] is True
+
+        await command(app, pilot, "/autocompact")
+        assert "Auto-compaction: on at 75% of context." in last_note(app)
+
+        await command(app, pilot, "/autocompact 0.9")
+        assert app._auto_compact_threshold == pytest.approx(0.9)
+        assert last_note(app) == "Auto-compaction threshold set to 90% of context."
+        assert read_config_file(cfg)["tui_auto_compact_threshold"] == pytest.approx(0.9)
+
+        await command(app, pilot, "/autocompact off")
+        assert app._auto_compact is False
+        assert last_note(app) == "Auto-compaction off."
+        assert read_config_file(cfg)["tui_auto_compact"] is False
+
+
+async def test_autocompact_on_with_threshold_enables_and_triggers_immediately(
+    tmp_path, monkeypatch
+):
+    async def lookup(base_url, api_key, model):
+        return 1000
+
+    monkeypatch.setattr("drove.tui.fetch_context_length", lookup)
+    cfg = config_file(tmp_path, enabled=False)
+    app = resumed_app(tmp_path / "sessions", config_path=cfg)
+    summary = summaries("gist")
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    monkeypatch.setattr(
+        app, "_stream_chat", recording_chat({"prompt_tokens": 740, "completion_tokens": 10})
+    )
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/autocompact on 75%")
+        assert app._auto_compact is True
+        assert app._auto_compact_threshold == pytest.approx(0.75)
+        assert last_note(app) == "Auto-compaction on at 75% of context."
+        saved_cfg = read_config_file(cfg)
+        assert saved_cfg["tui_auto_compact"] is True
+        assert saved_cfg["tui_auto_compact_threshold"] == pytest.approx(0.75)
+
+        await command(app, pilot, "question 5")
+        assert len(summary.requests) == 1
+        assert "summary" in app._history[0]
+        assert "Auto-compacted" in last_note(app)
+
+
+async def test_autocompact_without_config_file_applies_with_single_warning(tmp_path):
+    app = resumed_app(tmp_path / "sessions", config_path=None)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/autocompact on 0.6")
+        assert app._auto_compact is True
+        assert app._auto_compact_threshold == pytest.approx(0.6)
+        note = last_note(app)
+        assert note.startswith("Auto-compaction on at 60% of context.")
+        assert note.count("Not saved: no config file was supplied.") == 1

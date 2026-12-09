@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.29.0 (2026-12-09)
+
 ### Added
 
 - Added `drove tune --all [--apply]` to preview or persist per-model sidecar

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from drove.config import Config
 from drove.proxy import create_app
+from drove.startup_errors import LOG_HINT, BackendStartupError, StartupDiagnosis
 
 
 def make_config(tmp_path: Path) -> Config:
@@ -805,19 +806,36 @@ class _OddError(Exception):
 def _startup_cases() -> list[Any]:
     from drove.server_manager import BackendUnavailableError
 
-    config_detail = "invalid model config for 'm'"
-    failed = "model failed to start; see server logs"
+    config_detail = (
+        "invalid model config for 'm'. Fix it with 'drove models config m'; "
+        "the server log names the bad key."
+    )
+    failed = f"Model 'm' failed to start. {LOG_HINT}"
+    unexpected = (
+        "Model 'm' failed to start because of an unexpected error. "
+        "The server log has the traceback; please report it if it persists."
+    )
     return [
         (FileNotFoundError(_SENTINEL), 404, "Model 'm' not found. " + _LIST_HINT),
-        (TypeError(_SENTINEL), 500, "model startup failed; see server logs"),
+        (TypeError(_SENTINEL), 500, unexpected),
         (ValueError(_SENTINEL), 500, config_detail),
         (_toml_error(), 500, config_detail),
         (_validation_error(), 500, config_detail),
         (OSError(8, _SENTINEL), 503, failed),
         (RuntimeError(_SENTINEL), 503, failed),
         (TimeoutError(_SENTINEL), 503, failed),
-        (BackendUnavailableError(_SENTINEL), 503, "backend unavailable; see server logs"),
-        (_OddError(_SENTINEL), 500, "model startup failed; see server logs"),
+        (
+            BackendUnavailableError(_SENTINEL, diagnosis=StartupDiagnosis("gone", "Fix <model>.")),
+            503,
+            "Model 'm' failed to start: gone. Fix m.",
+        ),
+        (BackendStartupError(_SENTINEL), 503, failed),
+        (
+            BackendStartupError(_SENTINEL, diagnosis=StartupDiagnosis("a reason", "A hint.")),
+            503,
+            "Model 'm' failed to start: a reason. A hint.",
+        ),
+        (_OddError(_SENTINEL), 500, unexpected),
     ]
 
 
@@ -902,7 +920,9 @@ def test_missing_llama_server_binary_returns_503(tmp_path: Path) -> None:
     with patch("drove.server_manager.shutil.which", return_value=None):
         resp, requests = _post_chat(app)
     assert resp.status_code == 503
-    assert resp.json() == {"detail": "backend unavailable; see server logs"}
+    detail = resp.json()["detail"]
+    assert detail.startswith("Model 'm' failed to start: llama-server was not found")
+    assert "drove config llama_server_bin" in detail
     _assert_clean_failure(app, requests)
 
 
@@ -918,7 +938,10 @@ def test_exec_failure_returns_503(tmp_path: Path, error: OSError) -> None:
     ):
         resp, requests = _post_chat(app)
     assert resp.status_code == 503
-    assert resp.json() == {"detail": "backend unavailable; see server logs"}
+    detail = resp.json()["detail"]
+    assert detail.startswith("Model 'm' failed to start: the backend executable could not be")
+    assert "drove doctor" in detail
+    assert "Exec format error" not in detail and "gone" not in detail
     _assert_clean_failure(app, requests)
 
 
@@ -964,7 +987,7 @@ def test_broken_sidecar_returns_500_without_evicting_loaded_model(
         assert manager._instances == {"healthy": healthy}
         manager._instances.clear()
     assert resp.status_code == 500
-    assert resp.json() == {"detail": "invalid model config for 'm'"}
+    assert resp.json()["detail"].startswith("invalid model config for 'm'. Fix it with")
     assert requests["active"] == 0
     assert requests["errors"] == 1
 
@@ -1004,9 +1027,43 @@ def test_health_failure_returns_503_without_stderr_but_logs_it(
     ):
         resp, requests = _post_chat(app)
     assert resp.status_code == 503
-    assert resp.json() == {"detail": "model failed to start; see server logs"}
+    reason = "the backend exited during startup" if mode == "exit" else "did not become ready"
+    assert reason in resp.json()["detail"]
+    assert "drove doctor" in resp.json()["detail"]
     assert _SENTINEL not in resp.text
     assert caplog.text.count(_SENTINEL) == 1  # logged once, not by both layers
+    _assert_clean_failure(app, requests)
+
+
+def test_unsupported_mlx_model_type_tells_client_why_and_what_to_do(tmp_path: Path) -> None:
+    """The reported qwen4 failure: mlx-lm exits on a model type it does not know."""
+    stderr = (
+        f'Traceback (most recent call last):\n  File "{_SENTINEL}/mlx_lm/utils.py"\n'
+        "ModuleNotFoundError: No module named 'mlx_lm.models.qwen4_moe'\n"
+        "ValueError: Model type qwen4_moe not supported.\n"
+    )
+    app, _ = _real_manager_app(tmp_path, startup_timeout_seconds=0.3)
+    process = _fake_backend(1, stderr.encode())
+    with (
+        patch("drove.server_manager.shutil.which", return_value="/usr/bin/llama-server"),
+        patch(
+            "drove.server_manager.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ),
+        patch(
+            "httpx.AsyncClient.get",
+            new_callable=AsyncMock,
+            side_effect=httpx.ConnectError("refused"),
+        ),
+    ):
+        resp, requests = _post_chat(app)
+    assert resp.status_code == 503
+    detail = resp.json()["detail"]
+    assert detail.startswith(
+        "Model 'm' failed to start: the installed mlx-lm does not support model type 'qwen4_moe'."
+    )
+    assert "make install" in detail and "GGUF" in detail
+    assert _SENTINEL not in resp.text and "Traceback" not in resp.text
     _assert_clean_failure(app, requests)
 
 

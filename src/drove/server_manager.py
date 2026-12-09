@@ -54,6 +54,13 @@ from drove.model_config import (
     resolve_model_relative_paths,
 )
 from drove.model_store import ModelStore, is_within, validate_model_name
+from drove.startup_errors import (
+    MODEL,
+    BackendStartupError,
+    BackendStartupTimeout,
+    StartupDiagnosis,
+    diagnose_startup_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -208,12 +215,16 @@ _RETRY = object()
 _TUNING_HANDOFF_TTL_SECONDS = 60.0
 
 
-class BackendUnavailableError(RuntimeError):
+class BackendUnavailableError(BackendStartupError):
     """The backend executable is missing or cannot be launched.
 
     Distinct from ``FileNotFoundError``, which the proxy reads as "unknown
-    model" (404); this one is a server-side problem (503).
+    model" (404); this one is a server-side problem (503). It always carries a
+    diagnosis, since drove itself knows what is missing.
     """
+
+    def __init__(self, message: str, *, diagnosis: StartupDiagnosis) -> None:
+        super().__init__(message, diagnosis=diagnosis)
 
 
 class _ModelInstance:
@@ -820,7 +831,12 @@ class ServerManager:
             if not shutil.which(binary):
                 raise BackendUnavailableError(
                     f"llama-server binary '{binary}' not found on PATH. "
-                    "Install llama.cpp or set 'llama_server_bin' in config."
+                    "Install llama.cpp or set 'llama_server_bin' in config.",
+                    diagnosis=StartupDiagnosis(
+                        "llama-server was not found on the server's PATH",
+                        "Install llama.cpp, or point 'llama_server_bin' at it "
+                        "('drove config llama_server_bin /path/to/llama-server').",
+                    ),
                 )
             slot_save_path = self._prepare_prompt_cache_dir(model_name)
             uses_swa = False
@@ -845,7 +861,14 @@ class ServerManager:
                 start_new_session=use_process_group,
             )
         except OSError as e:
-            raise BackendUnavailableError(f"Could not launch {cmd[0]!r}: {e}") from e
+            raise BackendUnavailableError(
+                f"Could not launch {cmd[0]!r}: {e}",
+                diagnosis=StartupDiagnosis(
+                    "the backend executable could not be launched",
+                    "Check that it exists, is executable, and is built for this machine "
+                    "('drove doctor'); the server log has the operating system's error.",
+                ),
+            ) from e
 
         config_mtimes = self._get_config_mtimes(model_path)
         inst = _ModelInstance(
@@ -976,8 +999,12 @@ class ServerManager:
                 if not inst.is_running:
                     # Give the stderr reader a moment to finish draining
                     await asyncio.sleep(0.2)
-                    exited = RuntimeError("Model server exited unexpectedly during startup")
-                    if stderr := inst.stderr_text:
+                    stderr = inst.stderr_text
+                    exited = BackendStartupError(
+                        "Model server exited unexpectedly during startup",
+                        diagnosis=diagnose_startup_failure(stderr),
+                    )
+                    if stderr:
                         exited.add_note(f"stderr: {stderr}")
                     raise exited
                 try:
@@ -987,8 +1014,12 @@ class ServerManager:
                 except httpx.TransportError:
                     pass
                 await asyncio.sleep(HEALTH_CHECK_INTERVAL)
-        timed_out = TimeoutError(f"Model server did not become healthy within {timeout}s")
-        if stderr := inst.stderr_text:
+        stderr = inst.stderr_text
+        timed_out = BackendStartupTimeout(
+            f"Model server did not become healthy within {timeout}s",
+            diagnosis=diagnose_startup_failure(stderr, timeout=timeout),
+        )
+        if stderr:
             timed_out.add_note(f"stderr (last lines):\n{_tail(stderr, 30)}")
         raise timed_out
 
@@ -1258,7 +1289,11 @@ class ServerManager:
         uv = shutil.which("uv")
         if uv is None:
             raise BackendUnavailableError(
-                "Text-to-speech requires uv on PATH to manage Python 3.12 engines."
+                "Text-to-speech requires uv on PATH to manage Python 3.12 engines.",
+                diagnosis=StartupDiagnosis(
+                    "text-to-speech needs uv, which is not on the server's PATH",
+                    "Install uv (https://docs.astral.sh/uv/) and restart the drove server.",
+                ),
             )
         runtime = Path(__file__).parent / "workers" / "tts_runtime"
         engine = model_cfg.tts_engine or "kokoro"
@@ -1308,10 +1343,14 @@ class ServerManager:
     ) -> list[str]:
         """Build the command for the built-in ASR worker subprocess."""
         if not _onnx_asr_available():
-            raise RuntimeError(
+            raise BackendStartupError(
                 f"Model '{model_name}' is a speech-to-text model, but the 'onnx-asr' "
                 "package is not installed. Install drove with the asr extra: "
-                "pip install 'drove[asr]'"
+                "pip install 'drove[asr]'",
+                diagnosis=StartupDiagnosis(
+                    "the speech-to-text extra (onnx-asr) is not installed",
+                    "Rerun 'make install' (its default extras include asr).",
+                ),
             )
 
         model_type = model_cfg.asr_model or self._infer_asr_model_type(model_name, model_path)
@@ -1421,7 +1460,12 @@ class ServerManager:
 
         raise BackendUnavailableError(
             f"Model '{model_name}' uses the MLX backend, which requires Apple Silicon "
-            "(macOS arm64) and 'mlx-lm' (or 'uv' on PATH to provision it automatically)."
+            "(macOS arm64) and 'mlx-lm' (or 'uv' on PATH to provision it automatically).",
+            diagnosis=StartupDiagnosis(
+                "MLX models need Apple Silicon and mlx-lm (or uv on PATH to provide it)",
+                "On Apple Silicon, rerun 'make install' (its default extras include mlx); "
+                "elsewhere, download a GGUF build of this model instead.",
+            ),
         )
 
     def _infer_asr_model_type(self, model_name: str, model_path: Path) -> str:
@@ -1434,10 +1478,15 @@ class ServerManager:
             inferred = infer_asr_model_type(ref)
             if inferred:
                 return inferred
-        raise RuntimeError(
+        raise BackendStartupError(
             f"Cannot determine the ASR model type for '{model_name}'. "
             f"Set it explicitly with: drove models config '{model_name}' asr_model <type> "
-            "(e.g. nemo-parakeet-tdt-0.6b-v3)"
+            "(e.g. nemo-parakeet-tdt-0.6b-v3)",
+            diagnosis=StartupDiagnosis(
+                "drove cannot tell which speech-to-text model type this is",
+                f"Set it with 'drove models config {MODEL} asr_model <type>' "
+                "(for example nemo-parakeet-tdt-0.6b-v3).",
+            ),
         )
 
     # ── Prompt cache persistence ──────────────────────────────────────────────

@@ -685,6 +685,19 @@ def test_complete_shard_set_resolves_to_first_shard(tmp_path: Path) -> None:
     assert [e.name for e in store.list()] == ["big"]
 
 
+def test_shard_symlinked_outside_models_dir_is_not_served(tmp_path: Path) -> None:
+    models = tmp_path / "models"
+    _make_gguf(models, "big", "big-00001-of-00002.gguf")
+    elsewhere = tmp_path / "elsewhere.gguf"
+    elsewhere.write_bytes(b"GGUF")
+    (models / "big" / "big-00002-of-00002.gguf").symlink_to(elsewhere)
+    store = ModelStore(models)
+    assert store.list() == []
+    reason = "1 of 2 shards resolve outside the models directory"
+    with pytest.raises(IncompleteModelError, match=re.escape(reason)):
+        store.resolve("big")
+
+
 def test_incomplete_manifest_hides_model(tmp_path: Path) -> None:
     root = tmp_path / "org" / "asr"
     (root).mkdir(parents=True)

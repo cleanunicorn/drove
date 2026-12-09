@@ -20,7 +20,7 @@ import pytest
 from drove.backend import BACKEND_ASR, BACKEND_LLAMA, BACKEND_TTS
 from drove.config import Config
 from drove.hardware import HardwareProfile
-from drove.model_config import ModelConfig, set_model_config_key
+from drove.model_config import ModelConfig, resolve_active_mmproj_path, set_model_config_key
 from drove.server_manager import ServerManager, _estimate_model_memory, _ModelInstance
 from drove.startup_errors import BackendStartupError
 from tests.hardware_helpers import GIB, isolated_config, mac_studio_128gb
@@ -2131,7 +2131,9 @@ async def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
     )
     inspected: list[list[Path]] = []
 
-    def fake_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+    def fake_inspect(
+        _path: Path, *, ple_paths: list[Path], mmproj_path: Path | None = None, **_kw: object
+    ) -> GGUFModelProfile:
         inspected.append(list(ple_paths))
         return profile
 
@@ -2194,7 +2196,9 @@ async def test_model_tuning_runs_off_the_event_loop(
     loop_thread = threading.get_ident()
     threads: list[int] = []
 
-    def fake_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+    def fake_inspect(
+        _path: Path, *, ple_paths: list[Path], mmproj_path: Path | None = None, **_kw: object
+    ) -> GGUFModelProfile:
         threads.append(threading.get_ident())
         return GGUFModelProfile(metadata=ModelMetadata(), total_bytes=GIB)
 
@@ -2410,7 +2414,9 @@ async def test_model_tuning_retries_after_failed_probe_and_tracks_ple_files(
         probe_calls.append(1)
         return probes[min(len(probe_calls), len(probes)) - 1]
 
-    def fake_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+    def fake_inspect(
+        _path: Path, *, ple_paths: list[Path], mmproj_path: Path | None = None, **_kw: object
+    ) -> GGUFModelProfile:
         inspect_calls.append(1)
         return GGUFModelProfile(metadata=ModelMetadata(), total_bytes=GIB)
 
@@ -2501,7 +2507,9 @@ async def test_model_tuning_handoff_expires_instead_of_serving_a_later_start(
 
     monkeypatch.setattr(
         "drove.server_manager.inspect_gguf_model",
-        lambda _path, *, ple_paths: GGUFModelProfile(metadata=ModelMetadata(), total_bytes=GIB),
+        lambda _path, *, ple_paths, mmproj_path=None, **_kw: GGUFModelProfile(
+            metadata=ModelMetadata(), total_bytes=GIB
+        ),
     )
     monkeypatch.setattr("drove.server_manager.detect_llama_capabilities", fake_caps)
     now = [1000.0]
@@ -2558,7 +2566,9 @@ async def test_concurrent_cold_starts_share_one_tuning_computation(
     primary.write_bytes(b"")
     inspect_calls: list[int] = []
 
-    def slow_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+    def slow_inspect(
+        _path: Path, *, ple_paths: list[Path], mmproj_path: Path | None = None, **_kw: object
+    ) -> GGUFModelProfile:
         inspect_calls.append(1)
         time.sleep(0.05)
         return GGUFModelProfile(metadata=ModelMetadata(), total_bytes=GIB)
@@ -2578,3 +2588,215 @@ async def test_concurrent_cold_starts_share_one_tuning_computation(
     assert len(inspect_calls) == 1
     assert all(r is results[0] for r in results)
     assert manager._tuning_inflight == {}
+
+
+def test_estimate_model_memory_includes_active_mmproj_unless_disabled(tmp_path: Path) -> None:
+    model = tmp_path / "vision.gguf"
+    model.write_bytes(b"\x00" * 1000)
+    mmproj = tmp_path / "mmproj-BF16.gguf"
+    mmproj.write_bytes(b"\x00" * 400)
+
+    assert _estimate_model_memory(model, ModelConfig(mmproj="mmproj-BF16.gguf")) == 1400
+    assert (
+        _estimate_model_memory(
+            model, ModelConfig(mmproj="mmproj-BF16.gguf", extra_args=["--no-mmproj"])
+        )
+        == 1000
+    )
+    assert (
+        _estimate_model_memory(
+            model,
+            ModelConfig(extra_args=["--no-mmproj", f"--mmproj={mmproj}"]),
+        )
+        == 1400
+    )
+
+    # An external mmproj is ignored rather than statted or zeroing out primary shard bytes.
+    sub = tmp_path / "models"
+    sub.mkdir()
+    sub_model = sub / "vision.gguf"
+    sub_model.write_bytes(b"\x00" * 1000)
+    assert _estimate_model_memory(sub_model, ModelConfig(mmproj=str(mmproj)), sub) == 1000
+
+
+def test_server_manager_suppresses_conflicting_n_cpu_moe_moe_cache_fit_and_draft_mtp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.hardware import ModelTuningRecommendation
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    primary = models_dir / "qwen4.gguf"
+    primary.write_bytes(b"")
+    draft = models_dir / "draft.gguf"
+    draft.write_bytes(b"")
+
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=models_dir, auto_tune=True),
+        hardware=mac_studio_128gb(),
+    )
+    tuning = ModelTuningRecommendation(
+        settings={"n_cpu_moe": 8, "spec_type": "draft-mtp"},
+        reasons={},
+    )
+
+    # Default with no user conflicts emits both --n-cpu-moe and --spec-type draft-mtp.
+    args = manager._build_args(primary, ModelConfig(), 8081, tuning=tuning)
+    assert args[args.index("--n-cpu-moe") + 1] == "8"
+    assert args[args.index("--spec-type") + 1] == "draft-mtp"
+
+    # Explicit cpu_moe suppresses auto-tuned n_cpu_moe.
+    with_cpu_moe = manager._build_args(primary, ModelConfig(cpu_moe=True), 8081, tuning=tuning)
+    assert "--cpu-moe" in with_cpu_moe
+    assert "--n-cpu-moe" not in with_cpu_moe
+
+    # Explicit n_cpu_moe suppresses BOTH auto-tuned cpu_moe AND full-VRAM moe_cache_mib.
+    cache_tuning = ModelTuningRecommendation(
+        settings={"cpu_moe": True, "moe_cache_mib": 6656, "moe_cache_cpu_share": 0.5},
+        reasons={},
+    )
+    with_partial = manager._build_args(
+        primary, ModelConfig(n_cpu_moe=24), 8081, tuning=cache_tuning
+    )
+    assert with_partial[with_partial.index("--n-cpu-moe") + 1] == "24"
+    assert "--cpu-moe" not in with_partial
+    assert "--moe-cache-mib" not in with_partial
+    assert "--moe-cache-cpu-share" not in with_partial
+
+    # Explicit tensor override (cpu_moe=True) suppresses auto-tuned --fit so n_gpu_layers=-1 stays.
+    fit_tuning = ModelTuningRecommendation(
+        settings={"fit": "on"}, reasons={}, clear_keys=("n_gpu_layers",)
+    )
+    with_override = manager._build_args(primary, ModelConfig(cpu_moe=True), 8081, tuning=fit_tuning)
+    assert "--fit" not in with_override
+    assert with_override[with_override.index("--n-gpu-layers") + 1] == "-1"
+
+    # Inline --flag=value syntax in extra_args (--flash-attn=off, --model-draft=...) works too.
+    fa_tuning = ModelTuningRecommendation(
+        settings={"cache_type_k": "q8_0", "cache_type_v": "q8_0", "spec_type": "draft-mtp"},
+        reasons={},
+    )
+    with_inline = manager._build_args(
+        primary,
+        ModelConfig(extra_args=["--flash-attn=off", f"--model-draft={draft}"]),
+        8081,
+        tuning=fa_tuning,
+    )
+    assert "--cache-type-v" not in with_inline
+    assert "--spec-type" not in with_inline
+
+    # ~-prefixed mmproj expands against HOME when HOME/path stays inside models_dir,
+    # and companion paths (mmproj, ple, outward symlinks) outside models_dir are rejected.
+    outside = tmp_path / "outside.gguf"
+    outside.write_bytes(b"s")
+    outward_link = models_dir / "link-outside.gguf"
+    outward_link.symlink_to(outside)
+    for bad_cfg in (
+        ModelConfig(mmproj=str(outside)),
+        ModelConfig(mmproj="link-outside.gguf"),
+        ModelConfig(ple=["../outside.gguf"]),
+    ):
+        with pytest.raises(ValueError, match="resolves outside"):
+            manager._build_args(primary, bad_cfg, 8081)
+    # A raw extra_args --mmproj is the verbatim escape hatch: it never blocks startup,
+    # and one outside models_dir is not inspected or counted.
+    primary.with_suffix(".toml").write_text(f"extra_args = ['--mmproj={outside}']\n")
+    manager._prepare_start("qwen4")
+    assert (
+        resolve_active_mmproj_path(primary, None, [f"--mmproj={outside}"], models_dir=models_dir)
+        is None
+    )
+    primary.with_suffix(".toml").unlink(missing_ok=True)
+
+    monkeypatch.setenv("HOME", str(models_dir))
+    tilde_args = manager._build_args(primary, ModelConfig(mmproj="~/proj.gguf"), 8081)
+    assert tilde_args[tilde_args.index("--mmproj") + 1] == str(models_dir / "proj.gguf")
+
+
+async def test_model_tuning_invalidates_cache_when_mmproj_changes_or_disables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    primary = models_dir / "vision.gguf"
+    primary.write_bytes(b"")
+    mmproj = models_dir / "mmproj.gguf"
+    mmproj.write_bytes(b"\x00" * 100)
+    seen_mmproj: list[Path | None] = []
+
+    def fake_inspect(
+        _path: Path, *, ple_paths: list[Path], mmproj_path: Path | None = None, **_kw: object
+    ) -> GGUFModelProfile:
+        seen_mmproj.append(mmproj_path)
+        extra = mmproj_path.stat().st_size if mmproj_path and mmproj_path.exists() else 0
+        return GGUFModelProfile(metadata=ModelMetadata(), total_bytes=8 * GIB + extra)
+
+    monkeypatch.setattr("drove.server_manager.inspect_gguf_model", fake_inspect)
+    monkeypatch.setattr(
+        "drove.server_manager.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(fit=True, probed=True),
+    )
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=models_dir, auto_tune=True),
+        hardware=HardwareProfile(
+            os_name="Linux",
+            arch="x86_64",
+            total_memory_bytes=32 * GIB,
+            gpu_backend="cuda",
+            gpu_vram_bytes=9 * GIB,
+            gpu_count=1,
+        ),
+    )
+    cfg = ModelConfig(mmproj="mmproj.gguf")
+    first = await manager._model_tuning(primary, cfg)
+    assert await manager._model_tuning(primary, cfg) is first
+    assert len(seen_mmproj) == 1 and seen_mmproj[0] == mmproj
+
+    # Growing mmproj even with preserved mtime invalidates the cache via st_size/st_ctime_ns.
+    orig_stat = mmproj.stat()
+    mmproj.write_bytes(b"\x00" * 200)
+    os.utime(mmproj, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    await manager._model_tuning(primary, cfg)
+    assert len(seen_mmproj) == 2
+
+    # Disabling via --no-mmproj inspects with mmproj_path=None.
+    await manager._model_tuning(
+        primary, ModelConfig(mmproj="mmproj.gguf", extra_args=["--no-mmproj"])
+    )
+    assert len(seen_mmproj) == 3 and seen_mmproj[-1] is None
+
+
+def test_server_manager_auto_tunes_mlx_kv_bits_under_metal_memory_pressure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "big-mlx"
+    model_dir.mkdir(parents=True)
+    marker = model_dir / "model.mlx"
+    marker.write_bytes(b"")
+    weights = model_dir / "weights.safetensors"
+    weights.write_bytes(b"\x00" * 16)
+
+    # Fake a 24 GiB Mac (16 GiB Metal ceiling) and a 14 GiB MLX checkpoint (>75% of 16 GiB).
+    mac_24 = HardwareProfile(
+        os_name="Darwin",
+        arch="arm64",
+        total_memory_bytes=24 * GIB,
+        gpu_backend="metal",
+    )
+    monkeypatch.setattr("drove.server_manager._mlx_lm_available", lambda: True)
+    monkeypatch.setattr("drove.server_manager._estimate_primary_memory", lambda *_a: 14 * GIB)
+
+    manager = ServerManager(
+        isolated_config(tmp_path, models_dir=models_dir, auto_tune=True),
+        hardware=mac_24,
+    )
+    cmd, _ = manager._build_mlx_command("big-mlx", marker, ModelConfig(), 9200)
+    assert cmd[cmd.index("--kv-bits") + 1] == "8"
+
+    # Explicit mlx_kv_bits in the model config wins over auto_tune.
+    custom_cmd, _ = manager._build_mlx_command("big-mlx", marker, ModelConfig(mlx_kv_bits=4), 9201)
+    assert custom_cmd[custom_cmd.index("--kv-bits") + 1] == "4"

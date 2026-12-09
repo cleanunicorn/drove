@@ -105,11 +105,118 @@ picker.
 | `drove models list -V` | Include storage paths and download origins |
 | `drove models info qwen` | Inspect capabilities, quantization, and explicit overrides |
 | `drove models info qwen -V` | Include local files and paths |
-| `drove models config qwen` | See effective settings and the source of each value |
+| `drove models config qwen` | See effective settings and the source of each value (`auto_tune`, `config.toml`, `_global.toml`, sidecar) |
 | `drove models config qwen --all` | Include unset model parameters |
+| `drove tune qwen` | Preview automatic hardware-aware tuning for one GGUF or MLX model |
+| `drove tune --all` | Preview automatic per-model tuning across all installed GGUF and MLX models |
 
 Capabilities include `vision`, `stt` (speech-to-text), and `tts`
 (text-to-speech). Listing or inspecting a model does not load it into memory.
+
+## Tune a model automatically
+
+drove can tune models automatically in two ways—dynamically at server startup,
+or by writing recommended settings into a model's sidecar TOML:
+
+### 1. Zero-config runtime auto-tuning (`auto_tune = true`)
+
+Enable host and per-model auto-tuning once when initializing or configuring
+drove:
+
+```bash
+# On a fresh setup
+drove init --auto-tune
+
+# Or on an existing config (previews first; --apply writes config.toml)
+drove tune
+drove tune --apply
+```
+
+With `auto_tune = true`, drove detects your host hardware (Apple Silicon Metal
+wired-memory ceiling and P-cores, or Linux NVIDIA CUDA / AMD ROCm VRAM and
+physical CPU topology) and automatically tunes **every model on startup**
+without modifying its sidecar file:
+
+- **Host-wide `llama-server` defaults:** enables Flash Attention (`flash_attn = "on"`),
+  KV block shifting (`cache_reuse = 256`), host-RAM prompt caching (`cache_ram`
+  scaled to system RAM), GPU batch sizes (`batch_size = 2048`, `ubatch_size = 512`),
+  `no_warmup = true`, and physical/performance-core `--threads` (with a Linux
+  CPU affinity mask when topology is exposed).
+- **MoE models exceeding discrete GPU VRAM:** inspects the GGUF tensor table to
+  measure exact routed expert weights (`*_exps*`), shared/attention layers, and
+  any active vision projector (`mmproj`). When `llama-server` supports
+  `--moe-cache-mib`, drove keeps attention and shared layers on the GPU
+  (`n_gpu_layers = -1`), offloads routed experts to host RAM (`cpu_moe = true`),
+  sizes a per-GPU LRU expert cache (`moe_cache_mib`) to the remaining VRAM, and
+  splits cache-miss compute on `<=12 GiB` cards (`moe_cache_cpu_share = 0.5`).
+  On `llama-server` builds without `--moe-cache-mib`, drove uses `--n-cpu-moe`
+  to keep as many MoE layers in VRAM as fit and offload only the overflowing
+  layers (falling back to `cpu_moe = true` when no expert layer fits, or
+  `fit = "on"` when non-expert layers alone exceed VRAM).
+- **Large PLE / Engram lookup tables (e.g. Qwen4):** when `per_layer_token_embd`
+  tensors (embedded or via `ple`) total `>=4 GiB` or push total weights past 70%
+  of host RAM, drove enables `load_mode = "mmap"` and `lazy_mode = "on"` (when
+  supported by `llama-server`) so n-gram rows stream from SSD on demand instead
+  of filling RAM, and keeps the lookup table out of scarce discrete GPU VRAM via
+  `override_tensor = ["per_layer_token_embd=CPU"]` whenever `--fit` is not active.
+- **Oversized models and tight GPU/Metal memory:** when weights exceed discrete
+  VRAM or the Apple Silicon Metal wired-memory ceiling, drove enables
+  `fit = "on"` (clearing the built-in `n_gpu_layers = -1` default so
+  `llama-server` can auto-fit layers and context) and quantizes KV caches to
+  `q8_0` (`cache_type_k` and `cache_type_v`) on `<=12 GiB` GPUs or tight Apple
+  Silicon memory (`>85%` of the Metal ceiling). If `flash_attn` is explicitly
+  `off`, drove leaves `cache_type_v` unquantized so `llama-server` starts cleanly.
+- **Embedded Multi-Token Prediction (MTP):** when a GGUF embeds NextN / MTP
+  prediction layers (`<arch>.nextn_predict_layers >= 1`, such as Qwen4 or
+  Qwen3.8), `llama-server` supports `draft-mtp`, memory leaves comfortable
+  headroom (`<=70%` of GPU/Metal memory, or `<=60%` of host RAM on CPU-only
+  hosts), and no speculative decoding option is already configured, drove sets
+  `spec_type = "draft-mtp"` automatically.
+- **Apple Silicon MLX and speech-to-text:** quantizes MLX KV caches to 8-bit
+  (`mlx_kv_bits = 8` → `--kv-bits 8`) when `.safetensors` weights exceed 75% of
+  the Metal wired budget, and selects `coreml` on Apple Silicon or `cuda` on
+  NVIDIA GPUs for speech-to-text when `asr_device` is unset.
+
+Check what drove resolved for any model—including live `auto_tune` values—with:
+
+```bash
+drove models config qwen
+```
+
+### 2. Preview or persist per-model sidecars (`drove tune`)
+
+Use `drove tune <model>` to inspect the exact per-model tuning plan before
+serving, simulate another machine, or persist model-specific settings into the
+model's sidecar TOML (useful if you keep `auto_tune = false` or want a saved
+starting point to customize):
+
+```bash
+# Preview or save sidecar settings for one model
+drove tune qwen4
+drove tune qwen4 --apply
+
+# Preview or save sidecar settings across every installed GGUF and MLX model
+drove tune --all
+drove tune --all --apply
+
+# Force 8-bit KV cache quantization (q8_0 on GGUF, 8-bit on MLX)
+drove tune qwen4 --kv-quant --apply
+
+# Plan a sidecar for a different target host
+drove tune qwen4 --vram 24GiB
+drove tune qwen4 --platform macos --memory 128GiB
+```
+
+`drove tune <model> --apply` writes **only** model-specific settings into the
+sidecar (never host-wide defaults like `threads` or `cache_ram`, so
+`config.toml` stays in control), skips rewriting a sidecar that already matches
+every recommendation, and preserves unrelated sidecar keys (such as `ctx_size`,
+`mmproj`, sampling, or existing speculative decoding choices), `[download]`
+metadata, and host-wide choices in `config.toml [llama_server]`,
+`_global.toml`, or `extra_args`. Conflicting stale keys in the sidecar (such as
+`n_gpu_layers` or `override_tensor` when `fit = "on"` is applied, or
+`n_cpu_moe` / `moe_cache_mib` when MoE placement changes) are cleared
+automatically.
 
 ## Set runtime parameters
 
@@ -166,10 +273,12 @@ ignores them with a warning in the server log.
 
 Effective values are resolved in this order, highest priority first:
 
-1. The model's sidecar TOML file.
-2. `_global.toml` in the models directory.
-3. Supported defaults in `config.toml` under `[llama_server]` (`n_gpu_layers`, `threads`).
-4. The backend's own defaults for unset parameters.
+1. Raw passthrough flags in `extra_args` (from the sidecar, else `_global.toml`).
+2. The model's sidecar TOML file.
+3. `_global.toml` in the models directory.
+4. `[llama_server]` defaults in `config.toml`.
+5. Runtime `auto_tune` defaults and per-model recommendations (when `auto_tune = true`).
+6. The backend's own defaults for unset parameters.
 
 A sidecar sits beside the primary model file with its extension changed to
 `.toml`; for example, `model.gguf` uses `model.toml`. Downloaded models live in

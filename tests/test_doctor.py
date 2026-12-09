@@ -387,7 +387,9 @@ def _moe_tune_setup(
     )
     inspected: list[list[Path]] = []
 
-    def fake_inspect(_path: Path, *, ple_paths: list[Path]) -> GGUFModelProfile:
+    def fake_inspect(
+        _path: Path, *, ple_paths: list[Path], mmproj_path: Path | None = None, **_kw: object
+    ) -> GGUFModelProfile:
         inspected.append(list(ple_paths))
         return profile
 
@@ -579,3 +581,384 @@ def test_tune_model_keeps_n_cpu_moe_when_cpu_moe_is_not_recommended(
     result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe", "--apply"])
     assert result.exit_code == 0, result.output
     assert load_model_config(primary).n_cpu_moe == 12
+
+
+def test_tune_model_preserves_existing_speculative_settings_against_draft_mtp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import (
+        ModelConfig,
+        load_model_config,
+        save_model_config,
+        set_global_model_config_key,
+    )
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "qwen4"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "qwen4.gguf"
+    primary.write_bytes(b"GGUF")
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(
+            architecture="qwen4exp", block_count=41, expert_count=256, nextn_predict_layers=1
+        ),
+        total_bytes=33 * GIB,
+        ple_bytes=11 * GIB,
+        has_ple=True,
+    )
+    caps = LlamaServerCapabilities(lazy_mode=True, draft_mtp=True, probed=True)
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: mac_studio_128gb())
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
+    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda _bin: caps)
+
+    # Fresh model with no speculative config gets spec_type = "draft-mtp".
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "qwen4", "--apply"])
+    assert res.exit_code == 0, res.output
+    assert "MTP" in res.stdout
+    assert load_model_config(primary).spec_type == "draft-mtp"
+
+    # Sidecar with user-chosen spec_type = "ngram-simple" is preserved, never overwritten.
+    save_model_config(primary, ModelConfig(spec_type="ngram-simple"))
+    res_sidecar = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "qwen4", "--apply"])
+    assert res_sidecar.exit_code == 0, res_sidecar.output
+    assert load_model_config(primary).spec_type == "ngram-simple"
+
+    # _global.toml with n-gram settings clears stale sidecar draft-mtp and blocks rewriting it.
+    save_model_config(primary, ModelConfig(spec_type="draft-mtp"))
+    set_global_model_config_key(models_dir, "spec_type", "ngram-mod")
+    set_global_model_config_key(models_dir, "spec_ngram_size_n", "12")
+    res_global = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "qwen4", "--apply"])
+    assert res_global.exit_code == 0, res_global.output
+    assert load_model_config(primary).spec_type is None
+
+
+def test_tune_all_previews_and_applies_across_gguf_and_mlx_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+
+    models_dir = tmp_path / "models"
+    moe_dir = models_dir / "moe-model"
+    moe_dir.mkdir(parents=True)
+    moe_primary = moe_dir / "moe.gguf"
+    moe_primary.write_bytes(b"GGUF")
+
+    mlx_dir = models_dir / "mlx-model"
+    mlx_dir.mkdir(parents=True)
+    mlx_primary = mlx_dir / "model.mlx"
+    mlx_primary.write_bytes(b"")
+    (mlx_dir / "weights.safetensors").write_bytes(b"\x00" * 16)
+
+    tts_dir = models_dir / "kokoro"
+    tts_dir.mkdir(parents=True)
+    tts_primary = tts_dir / "kokoro.tts"
+    tts_primary.write_bytes(b"")
+    save_model_config(tts_primary, ModelConfig(backend="tts", tts_engine="kokoro"))
+
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+
+    mac_24 = HardwareProfile(
+        os_name="Darwin", arch="arm64", total_memory_bytes=24 * GIB, gpu_backend="metal"
+    )
+    moe_profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4exp", expert_count=256, has_ple=True),
+        total_bytes=35 * GIB,
+        ple_bytes=20 * GIB,
+        has_ple=True,
+    )
+    caps = LlamaServerCapabilities(lazy_mode=True, probed=True)
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: mac_24)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: moe_profile)
+    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda _bin: caps)
+    monkeypatch.setattr("drove.cli.doctor.estimate_primary_memory", lambda *_a: 14 * GIB)
+
+    # Validation errors on incompatible flag combinations
+    both = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe-model", "--all"])
+    assert both.exit_code == 1
+    keep = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--all", "--keep-loaded"])
+    assert keep.exit_code == 1
+
+    preview = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--all"])
+    assert preview.exit_code == 0, preview.output
+    assert "Recommended updates for 2 of 2 tunable model(s) (1 speech model(s) skipped)" in (
+        " ".join(preview.output.split())
+    )
+    assert load_model_config(moe_primary).lazy_mode is None
+    assert load_model_config(mlx_primary).mlx_kv_bits is None
+
+    applied = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--all", "--apply"])
+    assert applied.exit_code == 0, applied.output
+    assert load_model_config(moe_primary).lazy_mode == "on"
+    assert load_model_config(mlx_primary).mlx_kv_bits == 8
+
+    # Idempotency: re-running --all --apply finds 0 pending changes and does not rewrite mtimes.
+    moe_sidecar = moe_primary.with_suffix(".toml")
+    mlx_sidecar = mlx_primary.with_suffix(".toml")
+    moe_mtime = moe_sidecar.stat().st_mtime_ns
+    mlx_mtime = mlx_sidecar.stat().st_mtime_ns
+    again = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--all", "--apply"])
+    assert again.exit_code == 0, again.output
+    assert "Updated 0 of 2 tunable model(s)" in " ".join(again.output.split())
+    assert moe_sidecar.stat().st_mtime_ns == moe_mtime
+    assert mlx_sidecar.stat().st_mtime_ns == mlx_mtime
+
+
+def test_tune_model_clears_stale_moe_cache_and_override_tensor_on_strategy_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "moe"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "moe.gguf"
+    primary.write_bytes(b"GGUF")
+    # Prior sidecar tuned for a build with --cpu-moe + --moe-cache-mib + --override-tensor.
+    save_model_config(
+        primary,
+        ModelConfig(
+            cpu_moe=True,
+            moe_cache_mib=3072,
+            moe_cache_cpu_share=0.5,
+            override_tensor=["per_layer_token_embd=CPU"],
+        ),
+    )
+
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+
+    rtx_4090 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        perf_cores=12,
+        gpu_backend="cuda",
+        gpu_vram_bytes=24 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4exp", block_count=40, expert_count=256),
+        total_bytes=32 * GIB,
+        ple_bytes=10 * GIB,
+        has_ple=True,
+        expert_bytes=20 * GIB,
+    )
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: rtx_4090)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
+
+    # 1. Switch to upstream --n-cpu-moe (no --moe-cache-mib): clears cpu_moe & moe_cache_*.
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(
+            cpu_moe=True, n_cpu_moe=True, override_tensor=True, probed=True
+        ),
+    )
+    res_partial = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe", "--apply"])
+    assert res_partial.exit_code == 0, res_partial.output
+    partial_cfg = load_model_config(primary)
+    assert partial_cfg.n_cpu_moe is not None and partial_cfg.n_cpu_moe > 0
+    assert partial_cfg.cpu_moe is None
+    assert partial_cfg.moe_cache_mib is None
+    assert partial_cfg.moe_cache_cpu_share is None
+
+    # 2. Switch to a build with only --fit: clears override_tensor so --fit can size layers.
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(fit=True, override_tensor=True, probed=True),
+    )
+    res_fit = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe", "--apply"])
+    assert res_fit.exit_code == 0, res_fit.output
+    fit_cfg = load_model_config(primary)
+    assert fit_cfg.fit == "on"
+    assert fit_cfg.override_tensor is None
+    assert fit_cfg.n_cpu_moe is None
+
+
+def test_models_config_displays_all_llama_server_and_auto_tune_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "moe"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "moe.gguf"
+    primary.write_bytes(b"GGUF")
+
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+    set_config_value("auto_tune", True, cfg_path)
+    set_config_value("llama_server.batch_size", 4096, cfg_path)
+
+    rtx_4070 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3moe", block_count=48, expert_count=128),
+        total_bytes=int(17.3 * GIB),
+        expert_bytes=int(16.3 * GIB),
+    )
+    caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, probed=True)
+    monkeypatch.setattr("drove.cli.models.detect_hardware", lambda _bin: rtx_4070)
+    monkeypatch.setattr("drove.cli.models.inspect_gguf_model", lambda *_a, **_kw: profile)
+    monkeypatch.setattr("drove.cli.models.detect_llama_capabilities", lambda _bin: caps)
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "models", "config", "moe"])
+    assert res.exit_code == 0, res.output
+    flat = " ".join(res.stdout.replace("│", " ").split())
+    assert "batch_size 4096 config.toml" in flat
+    assert "cache_reuse 256 auto_tune" in flat
+    assert "cpu_moe True auto_tune" in flat
+    assert "moe_cache_mib 5120 auto_tune" in flat
+
+    # Raw extra_args overrides (including --flag=value) show up with SOURCE = extra_args.
+    from drove.model_config import ModelConfig, save_model_config
+
+    save_model_config(primary, ModelConfig(extra_args=["--flash-attn=off"]))
+    res_extra = CliRunner().invoke(app, ["-c", str(cfg_path), "models", "config", "moe"])
+    assert res_extra.exit_code == 0, res_extra.output
+    flat_extra = " ".join(res_extra.stdout.replace("│", " ").split())
+    assert "flash_attn off extra_args" in flat_extra
+    assert "cache_type_v" not in flat_extra
+
+    # Companion paths escaping models_dir fail drove tune cleanly, while drove models config
+    # still renders the table so the user can inspect and fix the offending sidecar key.
+    outside_ple = tmp_path / "outside-engram.gguf"
+    outside_ple.write_bytes(b"\x00" * 64)
+    save_model_config(primary, ModelConfig(ple=["../../outside-engram.gguf"]))
+    res_bad_tune = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "moe"])
+    assert res_bad_tune.exit_code == 1
+    assert "resolves outside" in res_bad_tune.output
+
+    res_inspect_bad = CliRunner().invoke(app, ["-c", str(cfg_path), "models", "config", "moe"])
+    assert res_inspect_bad.exit_code == 0, res_inspect_bad.output
+    assert "../../outside-engram.gguf" in res_inspect_bad.stdout
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_tune_model_does_not_write_fit_beside_a_host_wide_tensor_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shadowed: bool
+) -> None:
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import load_model_config
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "dense-14b"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "dense-14b.gguf"
+    primary.write_bytes(b"GGUF")
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+    if shadowed:
+        # The sidecar shadows the host cpu_moe today; clearing it for fit would expose it.
+        (models_dir / "_global.toml").write_text("cpu_moe = true\n")
+        primary.with_suffix(".toml").write_text("cpu_moe = false\n")
+    else:
+        (models_dir / "_global.toml").write_text('override_tensor = ["blk\\\\.0\\\\.=CPU"]\n')
+
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        perf_cores=8,
+        gpu_backend="cuda",
+        gpu_vram_bytes=8 * GIB,
+        gpu_count=1,
+    )
+    # A dense model larger than VRAM: on its own, tune recommends fit = "on".
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3", block_count=40), total_bytes=10 * GIB
+    )
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: hw)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(fit=True, override_tensor=True),
+    )
+
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "dense-14b", "--apply"])
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    if shadowed:
+        assert "_global.toml sets cpu_moe = True; fit not written alongside it." in output
+    else:
+        assert "fit not written alongside a tensor override" in output
+    sidecar = load_model_config(primary)
+    assert sidecar.fit is None
+    if shadowed:
+        assert sidecar.cpu_moe is False
+
+
+def test_tune_all_reports_failures_but_still_tunes_the_other_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import load_model_config
+
+    models_dir = tmp_path / "models"
+    good = models_dir / "good" / "good.gguf"
+    bad = models_dir / "bad" / "bad.gguf"
+    for path in (good, bad):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"GGUF")
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+
+    mac_24 = HardwareProfile(
+        os_name="Darwin", arch="arm64", total_memory_bytes=24 * GIB, gpu_backend="metal"
+    )
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen4exp", expert_count=256, has_ple=True),
+        total_bytes=35 * GIB,
+        ple_bytes=20 * GIB,
+        has_ple=True,
+    )
+
+    def fake_inspect(path: Path, **_kw: object) -> GGUFModelProfile | None:
+        return None if path == bad else profile
+
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: mac_24)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", fake_inspect)
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(lazy_mode=True, probed=True),
+    )
+
+    result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--all", "--apply"])
+    assert result.exit_code == 1
+    output = " ".join(result.output.split())
+    assert "Updated 1 of 2 tunable model(s)" in output
+    assert "1 model(s) could not be tuned" in output
+    assert load_model_config(good).lazy_mode == "on"
+    assert not bad.with_suffix(".toml").exists()

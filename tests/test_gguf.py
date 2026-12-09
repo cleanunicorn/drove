@@ -295,3 +295,117 @@ def test_inspect_gguf_model_ignores_non_positive_general_alignment(tmp_path: Pat
     profile = inspect_gguf_model(model)
     assert profile is not None
     assert profile.ple_bytes == 500
+
+
+def test_reads_routed_expert_bytes_and_nextn_mtp_layers(tmp_path: Path) -> None:
+    # attn: 0..512, shared expert: 512..1024, routed experts: 1024..5120 (4096 B),
+    # PLE table: 5120..7168 (2048 B).
+    model = write_gguf(
+        tmp_path / "qwen4.gguf",
+        [
+            _kv_string("general.architecture", "qwen4exp"),
+            _kv_uint32("qwen4exp.block_count", 41),
+            _kv_uint32("qwen4exp.expert_count", 256),
+            _kv_uint32("qwen4exp.expert_used_count", 8),
+            _kv_uint32("qwen4exp.nextn_predict_layers", 1),
+        ],
+        tensors=[
+            _tensor_info("blk.0.attn_qkv.weight", offset=0),
+            _tensor_info("blk.0.ffn_gate_shexp.weight", offset=512),
+            _tensor_info("blk.0.ffn_gate_exps.weight", offset=1024),
+            _tensor_info("per_layer_token_embd.weight", offset=5120),
+        ],
+        data_bytes=7168,
+    )
+    meta = read_model_metadata(model)
+    assert meta is not None
+    assert meta.has_mtp is True
+    assert meta.nextn_predict_layers == 1
+    assert meta.expert_bytes == 4096
+    assert meta.ple_bytes == 2048
+
+    mmproj = tmp_path / "mmproj-BF16.gguf"
+    mmproj.write_bytes(b"\x00" * 1000)
+    profile = inspect_gguf_model(model, mmproj_path=mmproj)
+    assert profile is not None
+    assert profile.has_mtp is True
+    assert profile.expert_bytes == 4096
+    assert profile.routed_expert_bytes == 4096
+    assert profile.mmproj_bytes == 1000
+    assert profile.ple_bytes == 2048
+    # Non-expert active bytes include the header + attention + shared experts + mmproj.
+    assert profile.non_expert_bytes == profile.active_weight_bytes - 4096
+
+
+def test_gguf_inspection_enforces_models_dir_containment_for_shards_mmproj_and_ple(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from drove.gguf import gguf_shard_paths
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "qwen"
+    shared_dir = models_dir / "shared"
+    outside_dir = tmp_path / "outside"
+    for d in (model_dir, shared_dir, outside_dir):
+        d.mkdir(parents=True)
+
+    shard1 = write_gguf(
+        model_dir / "qwen-00001-of-00002.gguf",
+        [_kv_string("general.architecture", "qwen4moe")],
+        tensors=[_tensor_info("blk.0.attn_qkv.weight")],
+        data_bytes=1024,
+    )
+    outside_shard = write_gguf(
+        outside_dir / "qwen-00002-of-00002.gguf",
+        [_kv_string("general.architecture", "qwen4moe")],
+        tensors=[_tensor_info("per_layer_token_embd.weight")],
+        data_bytes=4096,
+    )
+    (model_dir / "qwen-00002-of-00002.gguf").symlink_to(outside_shard)
+    assert gguf_shard_paths(shard1, models_dir=models_dir) == [shard1]
+
+    shared_ple = shared_dir / "engram.gguf"
+    shared_ple.write_bytes(b"\x00" * 2048)
+    profile = inspect_gguf_model(shard1, ple_paths=[shared_ple], models_dir=models_dir)
+    assert profile is not None and profile.ple_bytes == 2048
+
+    outside_file = outside_dir / "secret.gguf"
+    outside_file.write_bytes(b"\x00" * 512)
+    outward_link = model_dir / "escape.gguf"
+    outward_link.symlink_to(outside_file)
+
+    with pytest.raises(ValueError, match="resolves outside"):
+        inspect_gguf_model(shard1, ple_paths=[outside_file], models_dir=models_dir)
+    with pytest.raises(ValueError, match="resolves outside"):
+        inspect_gguf_model(shard1, ple_paths=[outward_link], models_dir=models_dir)
+    with pytest.raises(ValueError, match="resolves outside"):
+        inspect_gguf_model(shard1, mmproj_path=outward_link, models_dir=models_dir)
+
+
+def test_inspect_gguf_model_drops_per_block_plan_when_a_shard_is_unreadable(
+    tmp_path: Path,
+) -> None:
+    shard1 = write_gguf(
+        tmp_path / "moe-00001-of-00002.gguf",
+        [
+            _kv_string("general.architecture", "qwen4moe"),
+            _kv_uint32("qwen4moe.block_count", 2),
+            _kv_uint32("qwen4moe.expert_count", 64),
+        ],
+        tensors=[_tensor_info("blk.0.ffn_gate_chexps.weight")],
+        data_bytes=4096,
+    )
+    readable = inspect_gguf_model(shard1)
+    assert readable is not None
+    assert readable.expert_bytes == 4096  # chunked experts count as routed experts
+    assert readable.expert_block_bytes == ((0, 4096),)
+
+    (tmp_path / "moe-00002-of-00002.gguf").write_bytes(b"not a gguf file")
+    profile = inspect_gguf_model(shard1)
+    assert profile is not None
+    # A partial per-block table could under-offload; fall back to the estimate.
+    assert profile.expert_block_bytes == ()
+    assert profile.expert_bytes == 0
+    assert profile.routed_expert_bytes == int(profile.active_weight_bytes * 0.80)

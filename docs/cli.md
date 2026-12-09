@@ -495,7 +495,7 @@ To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips`, `/compact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
+`/tips`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
 `/image` take no arguments; `/new implementation plan` is rejected without changing
 the conversation.
 
@@ -639,10 +639,13 @@ stops it and leaves the conversation unchanged. `/compact` requires the current
 reply to finish or stop. A failed or empty summary leaves the conversation unchanged
 and pauses queued messages.
 
-To compact automatically, set `tui_auto_compact = true` (see
-[Configuration](configuration.md)). After each reply whose reported usage reaches
-`tui_auto_compact_threshold` (default `0.8`) of the model's context length, chat runs
-`/compact` before sending any queued message. It needs an endpoint that reports both
+To compact automatically, run **`/autocompact on`** (or `/autocompact on 75%` to enable
+and set the threshold at once; `/autocompact off` disables it, `/autocompact 0.8` or
+`/autocompact 80%` changes the threshold, and `/autocompact` with no arguments shows the
+current setting). The choice is saved to `tui_auto_compact` and
+`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). After
+each reply whose reported usage reaches that fraction of the model's context length, chat
+runs `/compact` before sending any queued message. It needs an endpoint that reports both
 token usage and the context length; otherwise it does nothing. It runs between
 replies, so a single turn whose tool calls overflow the context is not rescued; use
 `/compact tools` and continue.

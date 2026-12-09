@@ -36,9 +36,10 @@ For GGUF text and vision models (including the Quickstart below), install
 on your `PATH` (`brew install llama.cpp` on macOS, or a
 [llama.cpp release binary](https://github.com/ggml-org/llama.cpp/releases) on Linux).
 
-`make install` bootstraps [uv](https://docs.astral.sh/uv/) if missing, installs Python 3.14,
-and installs the `drove` CLI with speech-to-text and Apple Silicon MLX extras
-(use `make install DROVE_EXTRAS=` for a minimal install).
+`make install` bootstraps `uv` if missing and installs Python 3.14 and `drove`
+into an isolated `uv` tool environment (leaving your system Python untouched),
+with speech-to-text and Apple Silicon MLX extras (Linux skips `mlx-lm`
+automatically; use `make install DROVE_EXTRAS=` for a minimal text-only install).
 
 ## Quickstart
 

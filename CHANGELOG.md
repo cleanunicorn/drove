@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the PR Title check, which GitHub had stopped starting on every pull
+  request because it ran on `pull_request_target`; Conventional Commits PR
+  titles are validated again before merge.
+
 ## v0.29.0 (2026-12-09)
 
 ### Added

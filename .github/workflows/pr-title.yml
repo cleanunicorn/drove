@@ -1,7 +1,9 @@
 name: PR Title
 
+# `pull_request`, not `pull_request_target`: GitHub blocks the latter on public
+# repositories by default, and reading the PR title needs no secrets or write token.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 
 permissions:

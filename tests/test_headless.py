@@ -240,6 +240,13 @@ def test_continue_picks_up_this_directorys_headless_run(env) -> None:
     assert continued is not None and continued.id == saved.id
 
 
+def test_continue_without_a_session_here_cannot_start(env) -> None:
+    result = _invoke(env, FakeStream(), "-c", "-p", "next")
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "No saved sessions" in result.stderr
+
+
 def test_resume_without_a_session_cannot_start(env) -> None:
     result = _invoke(env, FakeStream(), "m", "-r", "-p", "next")
     assert result.exit_code == 2

@@ -82,7 +82,8 @@
 - Added per-directory chat sessions: each new conversation records the
   directory it was started in, and `drove chat --continue` (`-c`) reopens the
   latest conversation started in the current directory with any model, even
-  when another project's is newer. The `/sessions` picker opens on this
+  when another project's is newer (`-c -p TASK` continues it headlessly). The
+  `/sessions` picker opens on this
   directory's conversations, with **Ctrl+T** to show all directories.
 - Added `/rename NAME` (and **Ctrl+R** in the `/sessions` picker) to name a
   conversation; the name replaces the first message as its title in the
@@ -90,8 +91,8 @@
 - Added `/fork` to continue in a copy of the current conversation while the
   original stays as it was.
 - Added `/export [md|html] [PATH]` and `drove sessions export ID` to write a
-  conversation, including thinking, tool calls and tool results, to Markdown
-  or a self-contained HTML page. Existing files are never overwritten unless
+  conversation, including thinking, tool calls, tool results and turns
+  `/compact` summarised, to Markdown or a self-contained HTML page. Existing files are never overwritten unless
   `--force` is passed.
 - Added image input to `drove chat`: attach PNG, JPEG, GIF or WebP files (up to
   10 MB) with `/image PATH` or by pasting or dropping the file, review and
@@ -100,7 +101,9 @@
   vision: it keeps the draft and images and says to switch models or remove
   the images, and pauses a queued image message the same way. Saved
   sessions keep images as files beside the session, show them as
-  `[image: name]` on resume, and send them again with the conversation.
+  `[image: name]` on resume, and send them again with the conversation
+  (including headless `-r -p` runs). `/undo` and taking back a queued message
+  put the images back above the composer, and `/fork` keeps them.
 
 ### Fixed
 

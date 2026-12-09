@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from drove.compaction import TOOL_OUTPUT_DROPPED
 from drove.session_export import (
     default_export_path,
     export_format_for,
@@ -157,3 +158,36 @@ def test_image_messages_export_their_text_and_image_placeholders() -> None:
     assert "What is this?\n[image: cat.png]" in export_markdown(session)
     page = export_html(session)
     assert "What is this?\n[image: cat.png]" in page and "'type'" not in page
+
+
+def test_export_includes_compacted_turns_and_original_tool_output() -> None:
+    session = Session("m", "20261209-101500-000000-abcdef12", [])
+    call = {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+    session.messages = [
+        {"role": "system", "content": "Be brief.", "summary": "They asked about X."},
+        {"role": "user", "content": "kept question"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": TOOL_OUTPUT_DROPPED},
+    ]
+    session.compactions = [
+        {
+            "kind": "summary",
+            "at": "t",
+            "messages": [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "first answer"},
+            ],
+        },
+        {
+            "kind": "tools",
+            "at": "t",
+            "messages": [{"role": "tool", "tool_call_id": "c1", "content": "full output"}],
+        },
+    ]
+    session.name = "Compacted chat"  # keep the first question out of the title
+    text = export_markdown(session)
+    order = ["Be brief.", "first question", "first answer", "kept question", "full output"]
+    positions = [text.index(item) for item in order]
+    assert positions == sorted(positions)
+    assert TOOL_OUTPUT_DROPPED not in text
+    assert "full output" in export_html(session)

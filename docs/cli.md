@@ -500,7 +500,8 @@ directory, so you can take back what the model's `write_file` and
 
 - `/undo` restores the files to how they were before your last message, rewinds
   the conversation to before that message, and puts the message back in the
-  composer to edit or resend. Files changed or deleted since are restored; files
+  composer to edit or resend (with its images, but without any shared `!` command
+  output). Files changed or deleted since are restored; files
   created since are removed. Run it again to go back another turn, or use
   `/undo N` to rewind the last N messages at once. It is refused while a reply
   or tool is running; queued follow-ups are kept.
@@ -533,6 +534,75 @@ such as `git commit`, ignore rules outside the directory (a parent `.gitignore`
 or `.git/info/exclude` changed during the turn), and running processes. The snapshot store is never pruned
 automatically; delete `snapshots_dir` to reclaim space.
 
+### File mentions and shell commands
+
+Type `@` at the start of the draft or after a space to pick a file from the
+working directory. The list narrows as you type (file-name matches first, then
+path matches, then scattered letters); **↑/↓** move, **Tab** or **Enter** insert
+the highlighted file's relative path in place of `@query`, and **Esc** closes
+the list. Only the path is inserted, not the file's content: the model opens it
+with `read_file` when it needs it, which keeps the context small. Inside a git
+repository the list follows git (tracked files plus untracked ones that
+`.gitignore` does not exclude); elsewhere it walks the directory, skipping hidden
+entries and dependency, cache and build directories (`node_modules`, `venv`,
+`__pycache__`, `build`, `dist`, `target`). It offers at most 5,000 files.
+
+Start a message with `!` to run the rest as a shell command, such as
+`!git status` or `!make test`. It runs at once, without an approval prompt, with
+**your** permissions: `/bin/sh -c` in the chat's working directory (the shell
+tool's runner, not your login shell, so aliases and shell-specific syntax are
+unavailable), with stdin read from `/dev/null`. The transcript shows the command
+and its output as it arrives; **Esc** stops it and kills everything it started.
+It is stopped after 600 seconds. The command line, its exit status and its
+output (stdout and stderr interleaved, capped at 60 KiB per command and 64 KiB
+together) are added in front of your **next message**, not sent on their own;
+the status row counts outputs waiting to go. Failed and timed-out commands are
+shared too; a command you stop with Esc is not. `/new`, `/clear`, a new-chat
+model switch and loading another conversation discard outputs not yet sent.
+
+- `!!cmd` runs the command and only shows its output: nothing is sent to the
+  model.
+- `\!` sends a literal leading `!`: `\!important` sends `!important`.
+- Commands cannot start while a reply is generating, and one runs at a time.
+  Messages you send while a command runs are queued until it finishes, so they
+  carry its output; stopping the command pauses them, like stopping a reply.
+  `/new`, `/clear`, `/sessions` and `/model` wait for it.
+
+Shared output becomes part of the conversation: it is saved in the session (a
+resumed conversation shows it in that message) and sent to the chat endpoint,
+which may be a remote server. Use `!!` for output you do not want to leave your
+machine.
+
+### Images
+
+Attach an image with `/image PATH` (quote paths with spaces, or pass several), or
+paste or drop the image file onto the composer: terminals paste dropped files as
+paths, and a paste naming only existing image files attaches them instead of
+inserting text. Each attachment appears as a one-row chip above the composer;
+click it, or focus it with Tab and press Delete, to remove it, and use
+`/image clear` to remove them all. `/image` alone lists attachments. The next
+message you send carries them as OpenAI `image_url` content parts; an image can
+be sent without text.
+
+PNG, JPEG, GIF and WebP files up to 10 MB are accepted, recognised by their
+content rather than their name. Missing files, other formats and larger files
+are rejected with the reason. Pasting image data from the clipboard is not
+supported; save it to a file first.
+
+When the endpoint's model list shows the active model without the `vision`
+capability, chat does not send images to it: attaching shows a note, and
+sending keeps your draft and the image chips in the composer with a note naming
+the model. Switch to a vision model with `/model`, or remove the images with
+`/image clear` and send the text. A queued message with images is checked again
+when its turn comes; if the model lacks vision by then, the queue pauses with a
+note instead of sending it. When capabilities are unknown (the model list is
+unreachable, the model is not listed, or no capabilities are reported), images
+are sent without a note.
+
+Saved sessions keep images as files in a `<session-id>.assets/` directory beside
+the session file, never as base64 inside it. Resuming shows each image as
+`[image: name.png]` and sends it again with the conversation. Switching models
+moves the images with the session, and deleting a session deletes them.
 
 ## Compacting the context
 
@@ -616,82 +686,12 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
 
 Exit codes: `0` the task finished (even if some tool calls were denied), `1` the run
 failed (for example, the server could not be reached or returned an error), `2` it
-could not start (no model, an empty task, `--json` without `-p`, `-r` with no saved
-session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
+could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
+saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
 started cannot be undone: Ctrl+C waits for it to finish (stderr says so), keeps its
 real result, and runs no further calls or model requests. An interrupted or failed
 run still saves what it has, with every tool call given a result, so `-r` can
 continue it.
-
-### File mentions and shell commands
-
-Type `@` at the start of the draft or after a space to pick a file from the
-working directory. The list narrows as you type (file-name matches first, then
-path matches, then scattered letters); **↑/↓** move, **Tab** or **Enter** insert
-the highlighted file's relative path in place of `@query`, and **Esc** closes
-the list. Only the path is inserted, not the file's content: the model opens it
-with `read_file` when it needs it, which keeps the context small. Inside a git
-repository the list follows git (tracked files plus untracked ones that
-`.gitignore` does not exclude); elsewhere it walks the directory, skipping hidden
-entries and dependency, cache and build directories (`node_modules`, `venv`,
-`__pycache__`, `build`, `dist`, `target`). It offers at most 5,000 files.
-
-Start a message with `!` to run the rest as a shell command, such as
-`!git status` or `!make test`. It runs at once, without an approval prompt, with
-**your** permissions: `/bin/sh -c` in the chat's working directory (the shell
-tool's runner, not your login shell, so aliases and shell-specific syntax are
-unavailable), with stdin read from `/dev/null`. The transcript shows the command
-and its output as it arrives; **Esc** stops it and kills everything it started.
-It is stopped after 600 seconds. The command line, its exit status and its
-output (stdout and stderr interleaved, capped at 60 KiB per command and 64 KiB
-together) are added in front of your **next message**, not sent on their own;
-the status row counts outputs waiting to go. Failed and timed-out commands are
-shared too; a command you stop with Esc is not. `/new`, `/clear`, a new-chat
-model switch and loading another conversation discard outputs not yet sent.
-
-- `!!cmd` runs the command and only shows its output: nothing is sent to the
-  model.
-- `\!` sends a literal leading `!`: `\!important` sends `!important`.
-- Commands cannot start while a reply is generating, and one runs at a time.
-  Messages you send while a command runs are queued until it finishes, so they
-  carry its output; stopping the command pauses them, like stopping a reply.
-  `/new`, `/clear`, `/sessions` and `/model` wait for it.
-
-Shared output becomes part of the conversation: it is saved in the session (a
-resumed conversation shows it in that message) and sent to the chat endpoint,
-which may be a remote server. Use `!!` for output you do not want to leave your
-machine.
-
-### Images
-
-Attach an image with `/image PATH` (quote paths with spaces, or pass several), or
-paste or drop the image file onto the composer: terminals paste dropped files as
-paths, and a paste naming only existing image files attaches them instead of
-inserting text. Each attachment appears as a one-row chip above the composer;
-click it, or focus it with Tab and press Delete, to remove it, and use
-`/image clear` to remove them all. `/image` alone lists attachments. The next
-message you send carries them as OpenAI `image_url` content parts; an image can
-be sent without text.
-
-PNG, JPEG, GIF and WebP files up to 10 MB are accepted, recognised by their
-content rather than their name. Missing files, other formats and larger files
-are rejected with the reason. Pasting image data from the clipboard is not
-supported; save it to a file first.
-
-When the endpoint's model list shows the active model without the `vision`
-capability, chat does not send images to it: attaching shows a note, and
-sending keeps your draft and the image chips in the composer with a note naming
-the model. Switch to a vision model with `/model`, or remove the images with
-`/image clear` and send the text. A queued message with images is checked again
-when its turn comes; if the model lacks vision by then, the queue pauses with a
-note instead of sending it. When capabilities are unknown (the model list is
-unreachable, the model is not listed, or no capabilities are reported), images
-are sent without a note.
-
-Saved sessions keep images as files in a `<session-id>.assets/` directory beside
-the session file, never as base64 inside it. Resuming shows each image as
-`[image: name.png]` and sends it again with the conversation. Switching models
-moves the images with the session, and deleting a session deletes them.
 
 ## Chat presentation and copying
 

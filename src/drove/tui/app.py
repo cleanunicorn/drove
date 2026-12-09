@@ -1436,9 +1436,15 @@ class ChatApp(App[None]):
         await self.query_one("#messages").remove_children()
         await self._replay_history()
         content = message["content"]
-        text = content_text(content, images=False)
+        typed = message.get("typed")
+        text = typed if isinstance(typed, str) else content_text(content, images=False)
+        # Escape it again, so Enter resends it as a message rather than a command.
+        if text.startswith("/"):
+            text = f"/{text}"
+        elif text.startswith("!"):
+            text = f"\\{text}"
         composer = self.query_one("#user-input", ChatInput)
-        composer.load_text(f"/{text}" if text.startswith("/") else text)
+        composer.load_text(text)
         composer.focus()
         session = self._session
         images, missing = await asyncio.to_thread(
@@ -2240,10 +2246,11 @@ class ChatApp(App[None]):
         )
         # The bubble shows what was typed; the model also gets any shared `!` output.
         turn.session.assets.update((image.asset, image.data) for image in images)
-        turn.user_message = {
-            "role": "user",
-            "content": user_content(self._take_shell_context(text), images),
-        }
+        shared = self._take_shell_context(text)
+        turn.user_message = {"role": "user", "content": user_content(shared, images)}
+        if shared != text:
+            # Kept locally so /undo puts back what was typed, not the shared output.
+            turn.user_message["typed"] = text
         turn.history.append(turn.user_message)
         turn.session.messages = turn.history
         self._turn = turn

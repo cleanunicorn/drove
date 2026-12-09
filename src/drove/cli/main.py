@@ -370,8 +370,13 @@ def chat(
         )
         if resume_session is None:
             owner = f" for model '{model}'" if model else ""
+            message = f"No saved sessions{owner} started in {cwd} at this endpoint."
+            if task is not None:
+                # Headless runs report "could not start" as 2, like -r -p.
+                error(message, next_step="Run without --continue to start a new conversation.")
+                raise typer.Exit(2)
             warning(
-                f"No saved sessions{owner} started in {cwd} at this endpoint.",
+                message,
                 next_step="Start without --continue, or pick a conversation with /sessions.",
             )
             raise typer.Exit(1)

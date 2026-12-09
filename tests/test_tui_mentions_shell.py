@@ -199,6 +199,7 @@ async def test_bang_runs_in_cwd_and_its_output_goes_with_the_next_message(tmp_pa
             "role": "user",
             "content": f"I ran this command in my shell (exit 0):\n$ pwd\n{tmp_path}\n"
             "\nwhat is this directory?",
+            "typed": "what is this directory?",  # local: stripped before sending
         }
         # The bubble shows what was typed; the output is only sent once
         users = [m for m in app.query(Message) if m._role == "user"]
@@ -379,3 +380,33 @@ async def test_stopping_a_command_pauses_messages_queued_behind_it(tmp_path, mon
         assert [prompt.text for prompt in app._queue] == ["about that output"]
         assert app._queue_paused
         assert not requests
+
+
+@pytest.mark.parametrize(
+    "sent,restored",
+    [("\\!echo hi", "\\!echo hi"), ("//help", "//help"), ("plain", "plain")],
+)
+async def test_undo_restores_an_escaped_message_still_escaped(
+    tmp_path, monkeypatch, sent, restored
+):
+    app, _, requests = make_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        await run_in_composer(pilot, app, sent)
+        await wait_for(pilot, lambda: bool(requests) and not app.is_generating)
+        await run_in_composer(pilot, app, "/undo")
+        await wait_for(pilot, lambda: app.query_one(ChatInput).text != "")
+        assert app.query_one(ChatInput).text == restored
+        assert not entries(app)  # restoring never runs a command
+
+
+async def test_undo_restores_what_was_typed_without_shared_output(tmp_path, monkeypatch):
+    app, _, requests = make_app(tmp_path, monkeypatch)
+    async with app.run_test() as pilot:
+        await run_in_composer(pilot, app, "!echo shared")
+        await wait_idle(pilot, app)
+        await run_in_composer(pilot, app, "look at this")
+        await wait_for(pilot, lambda: bool(requests) and not app.is_generating)
+        assert "shared" in requests[0][-1]["content"]
+        await run_in_composer(pilot, app, "/undo")
+        await wait_for(pilot, lambda: app.query_one(ChatInput).text != "")
+        assert app.query_one(ChatInput).text == "look at this"

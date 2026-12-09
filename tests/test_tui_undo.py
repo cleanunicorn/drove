@@ -358,7 +358,8 @@ async def test_the_snapshot_id_is_never_sent_to_the_endpoint():
     def client(**kwargs):
         return httpx.AsyncClient(transport=httpx.MockTransport(reply), **kwargs)
 
-    messages = [{"role": "user", "content": "hi", "snapshot": "a" * 40}]
+    # "typed" (what /undo restores when `!` output was shared) is local too.
+    messages = [{"role": "user", "content": "hi", "snapshot": "a" * 40, "typed": "h"}]
     events = [
         e
         async for e in stream_chat_events(

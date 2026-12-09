@@ -382,6 +382,7 @@ def _check_message(message: Any) -> None:
     _optional_str(message, "thinking")
     _optional_str(message, "model")
     _optional_str(message, "summary")
+    _optional_str(message, "typed")
     tool_calls = message.get("tool_calls", [])
     if not isinstance(tool_calls, list):
         raise ValueError("'tool_calls' must be a list")

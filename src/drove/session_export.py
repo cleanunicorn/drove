@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from drove.atomic_write import write_text_atomic, write_text_new
 from drove.chat_images import content_text
+from drove.compaction import TOOL_OUTPUT_DROPPED
 from drove.sessions import Session
 
 ExportFormat = Literal["md", "html"]
@@ -91,9 +92,40 @@ def _inline_code(text: str) -> str:
     return f"{ticks}{pad}{text}{pad}{ticks}"
 
 
+def full_conversation(session: Session) -> list[dict[str, Any]]:
+    """The conversation as it happened, undoing what ``/compact`` did to the live history.
+
+    Turns a summary replaced come back from the archive in their original place, and
+    tool results ``/compact tools`` stubbed get their original output back.
+    """
+    live = session.messages
+    head = live[:1] if live and live[0].get("role") == "system" else []
+    archived = [
+        message
+        for record in session.compactions
+        if record.get("kind") == "summary"
+        for message in record["messages"]
+    ]
+    originals = {
+        message.get("tool_call_id"): message
+        for record in session.compactions
+        if record.get("kind") == "tools"
+        for message in record["messages"]
+    }
+    restored = []
+    for message in [*head, *archived, *live[len(head) :]]:
+        original = originals.get(message.get("tool_call_id"))
+        stubbed = message.get("role") == "tool" and message.get("content") == TOOL_OUTPUT_DROPPED
+        restored.append(original if stubbed and original is not None else message)
+    return restored
+
+
 def export_markdown(session: Session) -> str:
-    """Every message, thinking block, tool call and tool result, in conversation order."""
-    messages = session.messages
+    """Every message, thinking block, tool call and tool result, in conversation order.
+
+    Compacted turns are included: see :func:`full_conversation`.
+    """
+    messages = full_conversation(session)
     names = _tool_names(messages)
     meta = "\n".join(f"- **{label}:** {_inline_code(value)}" for label, value in _metadata(session))
     blocks = [f"# {session.title}", meta]
@@ -150,7 +182,7 @@ def _pre(text: str, css_class: str = "") -> str:
 def export_html(session: Session) -> str:
     """A self-contained page: no scripts or external resources, every value escaped."""
     esc = html.escape
-    messages = session.messages
+    messages = full_conversation(session)
     names = _tool_names(messages)
     body: list[str] = [f"<h1>{esc(session.title)}</h1>", "<dl>"]
     body += [f"<dt>{esc(label)}</dt><dd>{esc(value)}</dd>" for label, value in _metadata(session)]

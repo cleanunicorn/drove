@@ -14,7 +14,7 @@ from drove.tools import TOOL_DEFINITIONS
 # UI-only metadata recorded on saved messages (assistant model/stopped, user file
 # snapshot id); never forwarded to the endpoint. A compaction summary is joined into
 # its message's content by outgoing_message().
-_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot"})
+_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed"})
 
 
 def _http_error(status: int, body: bytes) -> str:

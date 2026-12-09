@@ -340,6 +340,8 @@ src/drove/
                        plus Kitten (engines.py; model terms in KITTEN-NOTICE);
                        run by `uv run --python 3.12` with the
                        per-engine <engine>.txt requirements, never imported by drove
+  startup_errors.py    Backend startup failures → client-safe cause + next step
+                       (stderr signature matching, allowlisted tokens only)
   proxy.py             FastAPI reverse proxy: extracts the model from JSON or
                        multipart bodies, ensures the backend is running,
                        forwards via httpx, resets the idle timer, records

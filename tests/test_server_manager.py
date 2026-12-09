@@ -22,6 +22,7 @@ from drove.config import Config
 from drove.hardware import HardwareProfile
 from drove.model_config import ModelConfig, set_model_config_key
 from drove.server_manager import ServerManager, _estimate_model_memory, _ModelInstance
+from drove.startup_errors import BackendStartupError
 from tests.hardware_helpers import GIB, isolated_config, mac_studio_128gb
 
 
@@ -549,6 +550,9 @@ async def test_wait_for_health_unexpected_exit(tmp_path: Path) -> None:
     # stderr is kept for the operator, never in the message that can reach a client
     assert "error: failed to load model" not in str(excinfo.value)
     assert any("error: failed to load model" in n for n in excinfo.value.__notes__)
+    assert isinstance(excinfo.value, BackendStartupError)
+    assert excinfo.value.diagnosis is not None
+    assert excinfo.value.diagnosis.reason == "the backend exited during startup"
 
 
 async def test_wait_for_health_timeout(tmp_path: Path) -> None:
@@ -578,6 +582,9 @@ async def test_wait_for_health_timeout(tmp_path: Path) -> None:
     assert "did not become healthy within 1.0s" in str(excinfo.value)
     assert "some warning on stderr" not in str(excinfo.value)
     assert any("some warning on stderr" in n for n in excinfo.value.__notes__)
+    assert isinstance(excinfo.value, BackendStartupError)
+    assert excinfo.value.diagnosis is not None
+    assert excinfo.value.diagnosis.reason == "it did not become ready within 1s"
 
 
 # ── ASR backend ──────────────────────────────────────────────────────────────

@@ -30,6 +30,7 @@ from drove.observe import (
     save_record,
 )
 from drove.server_manager import BackendUnavailableError, ServerManager
+from drove.startup_errors import LOG_HINT, BackendStartupError
 from drove.stats import ProxyStats
 
 logger = logging.getLogger(__name__)
@@ -444,15 +445,24 @@ async def _config_watcher(app: FastAPI, config_path: Path) -> None:
 
 
 def _startup_error(model_name: str, error: Exception) -> HTTPException:
-    """Map an ``ensure_running`` failure to a deliberate response.
+    """Map an ``ensure_running`` failure to a deliberate, actionable response.
 
-    The detail is fixed text: exception messages and notes (backend stderr,
-    paths, parser output) go to the server log only, never to the client.
+    Every detail says what went wrong and what to do next. It is built only from
+    fixed text, the model name, and a :class:`StartupDiagnosis` (whose stderr-derived
+    values are allowlisted): exception messages and notes (backend stderr, paths,
+    parser output) go to the server log only, never to the client.
     """
     # The traceback carries the exception's notes (backend stderr) exactly once.
     logger.error("Startup failed for model=%s: %s", model_name, error, exc_info=error)
+    if isinstance(error, BackendStartupError) and error.diagnosis is not None:
+        message = error.diagnosis.message(model_name)
+        logger.error("Reported to client: %s", message)
+        return HTTPException(status_code=503, detail=message)
     if isinstance(error, BackendUnavailableError):
-        return HTTPException(status_code=503, detail="backend unavailable; see server logs")
+        return HTTPException(
+            status_code=503,
+            detail=f"backend unavailable for {model_name!r}. {LOG_HINT}",
+        )
     if isinstance(error, IncompleteModelError):
         return HTTPException(
             status_code=404,
@@ -469,10 +479,25 @@ def _startup_error(model_name: str, error: Exception) -> HTTPException:
             ),
         )
     if isinstance(error, ValueError):  # includes TOMLDecodeError and ValidationError
-        return HTTPException(status_code=500, detail=f"invalid model config for {model_name!r}")
+        return HTTPException(
+            status_code=500,
+            detail=(
+                f"invalid model config for {model_name!r}. Fix it with "
+                f"'drove models config {model_name}'; the server log names the bad key."
+            ),
+        )
     if isinstance(error, RuntimeError | OSError):  # OSError includes TimeoutError
-        return HTTPException(status_code=503, detail="model failed to start; see server logs")
-    return HTTPException(status_code=500, detail="model startup failed; see server logs")
+        return HTTPException(
+            status_code=503,
+            detail=f"Model {model_name!r} failed to start. {LOG_HINT}",
+        )
+    return HTTPException(
+        status_code=500,
+        detail=(
+            f"Model {model_name!r} failed to start because of an unexpected error. "
+            "The server log has the traceback; please report it if it persists."
+        ),
+    )
 
 
 def _reload_config(app: FastAPI, config_path: Path) -> None:

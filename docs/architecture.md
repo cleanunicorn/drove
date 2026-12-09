@@ -56,9 +56,13 @@ Client → FastAPI proxy (drove port)
 - Backend stdout is discarded; stderr is drained continuously into a bounded 256 KB tail that
   is attached to startup-failure exceptions as notes and logged on the server; it is never
   sent to clients. No backend output can block a backend.
-- Startup failures reach clients as fixed short messages (404 unknown model, 500 invalid
-  config or unexpected error, 503 backend unavailable or unhealthy), and the model config and
-  backend are validated before any idle restart or eviction.
+- Startup failures reach clients as short actionable messages (404 unknown model, 500 invalid
+  config or unexpected error, 503 backend unavailable or unhealthy) that name the cause and
+  the next step. `startup_errors.py` matches backend stderr against known failure signatures
+  (unsupported model type or architecture, rejected flag, missing dependency, out of memory,
+  unreadable weights, slow start) and builds the message from fixed text; a value quoted from
+  stderr must be a safe identifier or flag. The model config and backend are validated before
+  any idle restart or eviction.
 - Stopping sends SIGTERM, then SIGKILL after 10 s (120 s for an MLX worker, which writes its
   whole KV cache to disk while shutting down); the final wait is bounded too, so a process
   whose descendants keep a pipe open cannot hold the manager lock. A partial MLX cache file

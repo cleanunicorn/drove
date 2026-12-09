@@ -16,6 +16,16 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from drove.chat_extensions import (
+    CustomCommand,
+    Skill,
+    discover_commands,
+    discover_skills,
+    merge_by_name,
+    project_commands,
+    project_skills,
+    skills_section,
+)
 from drove.config import ProjectContextChoice
 
 INSTRUCTION_NAMES = ("AGENTS.md", "CLAUDE.md")
@@ -44,9 +54,13 @@ class ProjectContext:
     user_file: InstructionFile | None
     project_files: tuple[InstructionFile, ...]
     remembered: ProjectContextChoice | None = None
+    user_commands: tuple[CustomCommand, ...] = ()
+    project_commands: tuple[CustomCommand, ...] = ()
+    user_skills: tuple[Skill, ...] = ()
+    project_skills: tuple[Skill, ...] = ()
 
     def text(self, *, include_project: bool) -> str | None:
-        """The context block, with project instruction files only when *include_project*."""
+        """The context block, with project instructions and skills only when *include_project*."""
         parts: list[str] = []
         if self.environment:
             parts.append(self.environment)
@@ -55,14 +69,39 @@ class ProjectContext:
         if include_project:
             for file in self.project_files:
                 parts.append(_file_section("Project instructions", self._display(file), file))
+        if section := skills_section(self.skills(include_project=include_project)):
+            parts.append(section)
         return "\n\n".join(parts) if parts else None
 
+    def commands(self, *, include_project: bool) -> list[CustomCommand]:
+        """Custom commands in use: the user's, then the project's not named like one of them."""
+        project = self.project_commands if include_project else ()
+        return merge_by_name(self.user_commands, project)
+
+    def skills(self, *, include_project: bool) -> list[Skill]:
+        """Skills in use: the user's, then the project's not named like one of them."""
+        project = self.project_skills if include_project else ()
+        return merge_by_name(self.user_skills, project)
+
+    def has_project_content(self) -> bool:
+        """Whether the project offers anything that needs the user's agreement."""
+        return bool(self.project_files or self.project_commands or self.project_skills)
+
     def project_labels(self) -> list[str]:
-        """Project instruction files relative to the working directory's root."""
-        return [str(self._display(file)) for file in self.project_files]
+        """Project instruction files relative to the root, then project command and skill counts."""
+        labels = [str(self._display(file)) for file in self.project_files]
+        if count := len(self.project_commands):
+            labels.append(f"{count} command{'s' if count != 1 else ''}")
+        if count := len(self.project_skills):
+            labels.append(f"{count} skill{'s' if count != 1 else ''}")
+        return labels
 
     def project_size(self) -> int:
-        return sum(len(file.text) for file in self.project_files)
+        """Characters the project adds to the system message (commands cost nothing until used)."""
+        size = sum(len(file.text) for file in self.project_files)
+        if self.project_skills:
+            size += len(skills_section(self.project_skills) or "")
+        return size
 
     def _display(self, file: InstructionFile) -> Path:
         try:
@@ -145,6 +184,8 @@ def discover_project_context(
     cwd: Path,
     *,
     user_instructions: Path | None = None,
+    user_commands: Path | None = None,
+    user_skills: Path | None = None,
     include_environment: bool = True,
     remembered: Mapping[str, ProjectContextChoice] | None = None,
     today: date | None = None,
@@ -155,6 +196,10 @@ def discover_project_context(
     down to *cwd*: ``AGENTS.md`` in each directory, ``CLAUDE.md`` where there is
     none. Only regular UTF-8 files that resolve inside the root count, and the
     instruction text is capped at ``INSTRUCTIONS_LIMIT`` characters in total.
+
+    Custom commands and skills come from *user_commands* and *user_skills* and from
+    the root's ``.drove/commands``, ``.agents/skills`` and ``.drove/skills``; project
+    ones must resolve inside the root, like instruction files.
     """
     cwd = cwd.resolve()
     git_root = find_git_root(cwd)
@@ -193,4 +238,10 @@ def discover_project_context(
         user_file=user_file,
         project_files=tuple(project_files),
         remembered=choice,
+        user_commands=tuple(
+            discover_commands(user_commands.expanduser(), "user") if user_commands else ()
+        ),
+        project_commands=tuple(project_commands(root)),
+        user_skills=tuple(discover_skills(user_skills.expanduser(), "user") if user_skills else ()),
+        project_skills=tuple(project_skills(root)),
     )

@@ -138,7 +138,9 @@ A new `drove chat` conversation starts with one system message. It holds, in ord
    with `chat_environment_context = false`);
 3. your own instructions from `AGENTS.md` beside the config file
    (`~/.config/drove/AGENTS.md` by default), always loaded when present;
-4. the project's instruction files, only if you agree.
+4. the project's instruction files, only if you agree;
+5. a `# Skills` list, one line per skill (see [Custom commands and
+   skills](#custom-commands-and-skills)).
 
 Project instruction files are looked up from the git root (or the working
 directory, outside a repository) down to the working directory: `AGENTS.md` in
@@ -146,8 +148,8 @@ each directory, or `CLAUDE.md` where a directory has none. Only regular UTF-8
 files that resolve inside the root count, and all instruction text together is
 cut at 64 KiB with an `… [instructions truncated]` notice.
 
-When such files exist, an inline question above the composer names them and
-estimates their size in tokens. **y** loads them, **n** or **Esc** skips them,
+When such files exist, or the project has its own commands or skills, an inline
+question above the composer names them and estimates their size in tokens. **y** loads them, **n** or **Esc** skips them,
 **a** always loads them in this folder, and **x** never does. **a** and **x** are
 saved in `chat_project_context`, keyed by the git root, so the question is not
 asked there again; remove the entry to be asked again. A message sent while the
@@ -164,7 +166,51 @@ sent to that server.
 Resumed and loaded conversations keep the system message they were saved with;
 nothing is asked until `/new`. `/info` lists the instructions in use, whether the
 project's were skipped or not yet asked about, and whether the environment block
-is on.
+is on, and how many custom commands and skills are in use.
+
+## Custom commands and skills
+
+**Custom commands** reuse a prompt. Each Markdown file in `commands/` beside the
+config file (`~/.config/drove/commands/` by default) becomes `/name`, where the
+name is the file stem: lowercase letters, digits, `-` and `_` (other files are
+ignored). `/name args` sends the file's text with every `$ARGUMENTS` replaced by
+`args`; without the placeholder, non-empty arguments are appended after a blank
+line. Optional front matter supplies the description shown in autocomplete and
+`/help`, and is not sent:
+
+```markdown
+---
+description: Fix a GitHub issue
+---
+Fix issue #$ARGUMENTS: reproduce it with a failing test, then fix it.
+```
+
+`/fix-issue 42` then sends `Fix issue #42: reproduce it …`. The file is read
+again each time you use the command (up to 64 KiB), so edits apply without
+restarting the chat.
+
+**Skills** are directories holding a `SKILL.md` in the
+[Agent Skills](https://agentskills.io) format: front matter with a `name` (same
+rule as command names) and a `description`, then the instructions. Put them in
+`skills/<name>/SKILL.md` beside the config file. Skills without both fields are
+ignored. The system message lists each skill in one line (name, description and
+the path to its `SKILL.md`), so a skill costs no context until the model reads
+it with `read_file`. On a local endpoint, reading a listed skill's directory
+never asks for approval. `/skills` lists them, and `/<skill> [args]` asks the
+model to use one.
+
+The project can add its own: commands in `.drove/commands/`, skills in
+`.agents/skills/` and `.drove/skills/` at the git root (or the working directory
+outside a repository). They come from the repository, so they are offered only
+when you load the project instructions (the same question and remembered choice
+as above), and files that resolve outside the root are ignored.
+
+When names clash, built-in commands always win; then your own commands and
+skills win over the project's, so a repository cannot take a name you use; and
+from the same place, a command wins over a skill. `/help` lists
+the custom commands and names any entry ignored because its name was taken.
+Commands and skills are discovered when the chat starts; restart it to pick up
+new files.
 
 ## Chat controls
 
@@ -269,7 +315,8 @@ Write rules exist only in the editor; `write_file` approvals are never saved.
 What asks for approval by default (before editor overrides or Allow all):
 
 - `read_file`, `list_files` and `search_files` run without asking inside the
-  directory `drove chat` was started in, and ask for anything outside it. Paths are
+  directory `drove chat` was started in and inside the directory of each skill
+  listed to the model, and ask for anything outside them. Paths are
   resolved first, so `..`, `~` and symlinks that lead out ask too; a recursive search or
   listing never follows a symlink out of the approved directories. When the chat
   talks to a server that is not this machine (`--endpoint`, or `--host` other than

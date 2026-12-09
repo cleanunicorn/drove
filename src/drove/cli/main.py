@@ -22,7 +22,9 @@ from drove.config import (
     load_config,
     resolve_config_path,
     set_config_value,
+    user_commands_dir,
     user_instructions_path,
+    user_skills_dir,
     write_default_config,
 )
 from drove.hardware import detect_hardware
@@ -340,6 +342,8 @@ def chat(
     project_context = discover_project_context(
         Path.cwd(),
         user_instructions=user_instructions_path(ctx.obj.get("config_path")),
+        user_commands=user_commands_dir(ctx.obj.get("config_path")),
+        user_skills=user_skills_dir(ctx.obj.get("config_path")),
         include_environment=config.chat_environment_context,
         remembered=config.chat_project_context,
     )

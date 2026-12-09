@@ -20,6 +20,13 @@
   be remembered per folder (`chat_project_context`), and the environment block
   can be turned off with `chat_environment_context = false`. `/info` shows
   which instructions are loaded.
+- `drove chat` now supports custom slash commands and skills. Each Markdown
+  file in `~/.config/drove/commands/` becomes `/name`, sending its text with
+  `$ARGUMENTS` replaced (front matter `description:` shows in autocomplete).
+  Skills (`~/.config/drove/skills/<name>/SKILL.md`) are listed to the model
+  one line each, and it reads them without an approval prompt; `/skills` lists
+  them and `/<skill>` asks the model to use one. A project's `.drove/commands/`,
+  `.agents/skills/` and `.drove/skills/` load only with its instructions.
 
 ## v0.21.0 (2026-12-08)
 

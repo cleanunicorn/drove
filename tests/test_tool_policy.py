@@ -532,3 +532,40 @@ def test_shell_scope_and_token_escape_invisible_characters(command):
     assert scope.isascii()
     assert grant.token().isascii()
     assert parse_grant(grant.token()) == grant
+
+
+# ── Skill directories ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", READ_TOOLS)
+def test_reads_in_a_listed_skill_directory_need_no_prompt(tree, name: str) -> None:
+    skill = tree["outside"] / "release"
+    (skill / "scripts").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: release\n---\n")
+    ctx = PolicyContext(cwd=tree["cwd"], remote_endpoint=False, skill_roots=(skill,))
+
+    for path in (skill / "SKILL.md", skill / "scripts", skill):
+        decision = decide(name, target_args(name, str(path)), ctx)
+        assert not decision.prompt, path
+    # Its parent and siblings stay outside the scope.
+    assert decide(name, target_args(name, str(tree["outside"] / "secret.txt")), ctx).prompt
+    assert read_roots(name, ctx, None) == (tree["cwd"], skill)
+
+
+def test_skill_directories_still_ask_with_a_remote_endpoint(tree) -> None:
+    skill = tree["outside"] / "release"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("x")
+    ctx = PolicyContext(cwd=tree["cwd"], remote_endpoint=True, skill_roots=(skill,))
+    assert decide("read_file", target_args("read_file", str(skill / "SKILL.md")), ctx).prompt
+    assert read_roots("read_file", ctx, None) == ()
+
+
+def test_a_symlink_out_of_a_skill_directory_asks(tree) -> None:
+    skill = tree["outside"] / "release"
+    skill.mkdir()
+    secret = tree["root"] / "private.txt"
+    secret.write_text("private")
+    (skill / "link.txt").symlink_to(secret)
+    ctx = PolicyContext(cwd=tree["cwd"], remote_endpoint=False, skill_roots=(skill,))
+    assert decide("read_file", target_args("read_file", str(skill / "link.txt")), ctx).prompt

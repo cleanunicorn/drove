@@ -410,3 +410,10 @@ def test_user_instructions_live_beside_the_config_file(tmp_path: Path) -> None:
     from drove.config import user_instructions_path
 
     assert user_instructions_path(tmp_path / "c.toml") == tmp_path / "AGENTS.md"
+
+
+def test_user_commands_and_skills_live_beside_the_config_file(tmp_path: Path) -> None:
+    from drove.config import user_commands_dir, user_skills_dir
+
+    assert user_commands_dir(tmp_path / "c.toml") == tmp_path / "commands"
+    assert user_skills_dir(tmp_path / "c.toml") == tmp_path / "skills"

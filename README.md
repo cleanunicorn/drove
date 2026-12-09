@@ -43,9 +43,11 @@ and installs the `drove` CLI with speech-to-text and Apple Silicon MLX extras
 ### 1. Initialize and download a model
 
 ```bash
-drove init
+drove init --auto-tune                                          # detects GPU/CPU and writes tuned defaults
 drove models download unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen  # ~5 GB (8+ GB RAM/VRAM)
 ```
+
+(`drove doctor` checks your host and backend readiness at any time.)
 
 Want a faster <1 GB test download? Use `unsloth/Qwen3-0.6B-GGUF:Q4_K_M --name qwen` (~0.5 GB) instead.
 Already have local `.gguf` models? Point drove at them with

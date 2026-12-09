@@ -27,6 +27,30 @@ def test_service_restart_runs_despite_same_named_file(tmp_path: Path) -> None:
     assert "systemctl --user restart drove.service" in result.stdout
 
 
+def test_install_llama_runs_despite_same_named_file(tmp_path: Path) -> None:
+    (tmp_path / "install-llama").touch()
+    result = subprocess.run(
+        ["make", "-n", "-f", str(MAKEFILE), "install-llama"],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "scripts/install_llama.py" in result.stdout
+
+
+def test_setup_runs_despite_same_named_file(tmp_path: Path) -> None:
+    (tmp_path / "setup").touch()
+    result = subprocess.run(
+        ["make", "-n", "-f", str(MAKEFILE), "setup"],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "./install.sh" in result.stdout
+
+
 def test_commit_types_agree() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     expected = set(project["tool"]["semantic_release"]["commit_parser_options"]["allowed_tags"])

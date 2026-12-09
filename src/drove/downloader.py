@@ -596,15 +596,23 @@ class DownloadPlan:
         return dest / Path(first_shard(self.file_names)).name
 
 
+# Matches a standalone "mlx" token in a HuggingFace repo name
+# (e.g. "unsloth/Qwen4-35B-A3B-MLX-4bit", "org/model-mlx", "org/mlx-model").
+_MLX_REPO_TOKEN_RE = re.compile(r"(?:^|[-_.])mlx(?:$|[-_.])", re.IGNORECASE)
+
+
 def is_mlx_repo(
     repo_id: str,
     *,
     tags: list[str] | None = None,
     library_name: str | None = None,
 ) -> bool:
-    """True when HuggingFace metadata identifies an Apple Silicon MLX repository."""
+    """True when HuggingFace metadata or repo naming identifies an Apple Silicon MLX repository."""
     lower = repo_id.strip().lower()
     if lower.startswith("mlx-community/"):
+        return True
+    repo_name = lower.split("/", 1)[-1]
+    if _MLX_REPO_TOKEN_RE.search(repo_name):
         return True
     if library_name and library_name.lower() == "mlx":
         return True
@@ -659,7 +667,7 @@ def resolve_download(
             f"No GGUF, MLX, or ONNX model files found in repo '{repo_id}'. drove serves GGUF "
             "(text and vision), MLX (Apple Silicon), and ONNX (speech-to-text) weights and "
             "does not convert raw PyTorch checkpoints; download a '-GGUF' or 'mlx-community' "
-            "build of this model instead."
+            "build of this model instead (or pass --backend mlx for an untagged MLX repo)."
         )
 
     onnx_files: dict[str, int] = {}

@@ -27,6 +27,11 @@
   one line each, and it reads them without an approval prompt; `/skills` lists
   them and `/<skill>` asks the model to use one. A project's `.drove/commands/`,
   `.agents/skills/` and `.drove/skills/` load only with its instructions.
+- Added full tool output on demand in `drove chat`: Ctrl+O expands every tool entry
+  to its complete output (exactly what the model received, up to 64 KiB with the
+  truncation notice) and folds them again, a running shell command streams all of
+  its output while expanded, and Enter on a focused entry opens just that one. The
+  choice applies to new calls and loaded sessions for the rest of the run.
 
 ## v0.21.0 (2026-12-08)
 

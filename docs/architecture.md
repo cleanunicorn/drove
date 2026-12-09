@@ -34,7 +34,7 @@ Client → FastAPI proxy (drove port)
 - [`config.py`](../src/drove/config.py) — global config loading + defaults
 - [`model_config.py`](../src/drove/model_config.py) — per-model config parsing
 - [`atomic_write.py`](../src/drove/atomic_write.py) — the one atomic file writer (exclusive temp file beside the target, then rename) behind chat sessions, download records and agent configs
-- [`tui/`](../src/drove/tui/) — interactive CLI-native chat TUI (`app.py`, `widgets.py`, `approval.py`, `previews.py`, `modals.py`, `stream.py`, `styles.py`)
+- [`tui/`](../src/drove/tui/) — interactive CLI-native chat TUI (`app.py`, `widgets.py`, `approval.py`, `previews.py`, `modals.py`, `find.py`, `stream.py`, `styles.py`)
 - [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`)
 
 ## Process model

@@ -243,6 +243,24 @@ InlineToolApproval .message {
 }
 #autocomplete.visible { display: block; }
 
+#find-bar {
+    display: none;
+    height: 1;
+    padding: 0 1;
+}
+#find-bar.visible { display: block; }
+#find-glyph { width: auto; color: $accent; }
+#find-input {
+    width: 1fr;
+    height: 1;
+    border: none;
+    padding: 0;
+    background: $background;
+}
+#find-count { width: auto; margin-left: 1; color: $text-muted; }
+#find-count.-empty { color: $warning; }
+.message.find-current { background: $warning 15%; }
+
 #status-bar {
     display: none;
     height: 1;

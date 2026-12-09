@@ -357,7 +357,8 @@ src/drove/
   chat_models.py       Chat catalog metadata and OpenAI-compatible model-list clients
   model_picker.py      Searchable model picker shared by startup and chat
   tui/                 Modular CLI-native chat TUI (app, widgets, inline approvals,
-                       previews/diffs, modals, SSE stream client, styles)
+                       previews/diffs, modals, find bar (find.py), SSE stream
+                       client, styles)
   sessions.py, tools.py, stats.py Chat session persistence, tool execution,
                        token/process metrics
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,

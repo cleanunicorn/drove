@@ -44,9 +44,10 @@ and installs the `drove` CLI with speech-to-text and Apple Silicon MLX extras
 
 ```bash
 drove init
-drove models download unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen
+drove models download unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen  # ~5 GB (8+ GB RAM/VRAM)
 ```
 
+Want a faster <1 GB test download? Use `unsloth/Qwen3-0.6B-GGUF:Q4_K_M --name qwen` (~0.5 GB) instead.
 Omit `:Q4_K_M` to choose a quantization interactively with sizes and RAM estimates.
 Optionally make it your default with `drove config default_model qwen`.
 

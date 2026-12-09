@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
 import httpx
@@ -61,10 +61,12 @@ async def stream_chat_events(
     api_key: str | None = None,
     client_factory: Any = None,
     tools: bool = True,
+    request_options: Mapping[str, Any] | None = None,
 ) -> AsyncGenerator[dict[str, Any]]:
     """Yield event dicts: ``{kind: "thinking" | "content" | "tool_call" | "usage", ...}``.
 
     *tools* False omits the tool definitions (used for compaction summaries).
+    *request_options* adds top-level fields (reasoning controls) to the request body.
     """
     payload: dict[str, Any] = {
         "model": model,
@@ -77,6 +79,8 @@ async def stream_chat_events(
     }
     if tools:
         payload["tools"] = TOOL_DEFINITIONS
+    if request_options:
+        payload.update(request_options)
     headers: dict[str, str] = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"

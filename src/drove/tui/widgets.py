@@ -302,9 +302,11 @@ class Message(Static, can_focus=True):
         *,
         stopped: bool = False,
         model: str | None = None,
+        thinking_display: str = "fold",
     ) -> None:
         super().__init__()
         self._role = role
+        self._thinking_display = thinking_display
         self._stopped = stopped
         self._model = model
         self._content = content
@@ -416,9 +418,11 @@ class Message(Static, can_focus=True):
             collapsible = Collapsible(
                 Label(self._thinking, id=f"thinking-{id(self)}", markup=False),
                 title="◌ thinking…",
-                collapsed=True,
+                collapsed=self._thinking_display != "show",
                 classes="thinking-section",
             )
+            # Hidden thinking is still kept (and saved by the caller), just not shown.
+            collapsible.display = self._thinking_display != "hide"
             try:
                 body = self.query_one(f"#body-{id(self)}")
                 await self.mount(collapsible, before=body)
@@ -438,6 +442,13 @@ class Message(Static, can_focus=True):
                 collapsible.title = f"◌ thought ({len(self._thinking):,} chars)"
             except NoMatches:
                 pass
+
+    def set_thinking_display(self, mode: str) -> None:
+        """Show this message's thinking in full ("show"), folded ("fold") or not ("hide")."""
+        self._thinking_display = mode
+        for collapsible in self.query(".thinking-section").results(Collapsible):
+            collapsible.display = mode != "hide"
+            collapsible.collapsed = mode != "show"
 
     async def append_tool_call(
         self,

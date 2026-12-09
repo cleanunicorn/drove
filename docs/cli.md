@@ -242,6 +242,44 @@ full command and shortcut reference. Narrow terminals keep **`info`** and **`+ne
 visible alongside the header model label; `/model` and `/sessions` remain available
 when their **`model`** and **`sessions`** buttons are hidden.
 
+### Reasoning controls
+
+Reasoning models can be steered per model, from the next request on:
+
+| Command | Effect |
+| --- | --- |
+| `/effort low\|medium\|high` | Sends `reasoning_effort` with each request |
+| `/effort off` | Sends no effort (the default) |
+| `/thinking off` | Sends `chat_template_kwargs: {"enable_thinking": false}` |
+| `/thinking on` | Sends nothing; the model decides (the default) |
+| `/thinking show\|fold\|hide` | Shows thinking in full, folded to one line, or hidden |
+
+`/effort` or `/thinking` without an argument shows the current choice. A chosen
+effort or `thinking off` appears next to the model in the header (for example
+`drove · qwen3 · effort high`) and in Info. While thinking is off, a stored
+effort is kept but not sent: llama-server hands any effort other than `none` to
+the chat template, which could turn thinking back on. With the defaults the
+request body is exactly what it was before these commands existed.
+
+Effort and thinking are remembered per model name in `tui_reasoning`, and the
+display mode globally in `tui_thinking_display`, both in the active
+configuration; without a configuration path they apply for the current run.
+Switching models or resuming another model's conversation applies that model's
+choices. Hidden thinking is only hidden: it is still saved with the session and
+appears again with `/thinking fold` or `/thinking show`. Folded thinking expands
+when you click its title or press Enter on it.
+
+What each backend does with these fields:
+
+- **llama-server** documents `reasoning_effort` (`none` disables reasoning; other
+  values are passed to the chat template) and per-request `chat_template_kwargs`.
+  `enable_thinking` only works when the model's template reads it (Qwen3-style
+  templates do); other templates ignore it and keep thinking. Thinking is shown
+  when llama-server returns it as `reasoning_content`.
+- **MLX models** ignore both fields and use the model's default template.
+- **Remote OpenAI-compatible endpoints** accept `reasoning_effort` for reasoning
+  models; strict APIs may reject `chat_template_kwargs`, so leave thinking on there.
+
 In `drove chat`, **Esc stops the current reply** and returns focus to the input.
 The partial text and thinking stay visible, are saved to the session, and show a
 **Stopped** marker when resumed. Esc while idle does not quit; use **Ctrl+C** or
@@ -421,8 +459,8 @@ To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips` and `/compact` take no arguments; `/new implementation plan` is rejected
-without changing the conversation.
+`/tips`, `/compact`, `/effort` and `/thinking` take no arguments; `/new implementation
+plan` is rejected without changing the conversation.
 
 ## Compacting the context
 

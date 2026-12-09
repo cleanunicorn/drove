@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import tomli_w
 from pydantic import Field, ValidationError, field_validator
@@ -97,6 +97,15 @@ ChatHint = Literal["send", "newline", "commands", "details", "stop"]
 # A remembered answer to "load this folder's AGENTS.md?" in drove chat.
 ProjectContextChoice = Literal["always", "never"]
 ChatNotify = Literal["bell", "system", "off"]
+ReasoningEffort = Literal["low", "medium", "high"]
+ThinkingDisplay = Literal["show", "fold", "hide"]
+
+
+class ChatReasoning(TypedDict, total=False):
+    """One model's saved chat reasoning choices; an absent key means "send nothing"."""
+
+    effort: ReasoningEffort
+    thinking: bool
 
 
 class Config(BaseSettings):
@@ -166,6 +175,10 @@ class Config(BaseSettings):
     # (notify-send / osascript, bell when missing), "off" stays silent.
     chat_notify: ChatNotify = "bell"
     chat_notify_after_seconds: int = Field(default=30, gt=0)
+    # How drove chat shows a reply's thinking: in full, folded to one line, or hidden.
+    tui_thinking_display: ThinkingDisplay = "fold"
+    # Per-model chat reasoning choices (/effort, /thinking), keyed by model name.
+    tui_reasoning: dict[str, ChatReasoning] = {}
 
     # A factory, not an instance: DROVE_LLAMA_* is then read (and can fail) in
     # load_config() rather than at import time.
@@ -382,6 +395,31 @@ def user_skills_dir(path: Path | None = None) -> Path:
     return resolve_config_path(path).parent / "skills"
 
 
+def save_chat_reasoning(
+    model: str,
+    effort: ReasoningEffort | None,
+    thinking: bool,
+    path: Path | None = None,
+) -> None:
+    """Persist *model*'s chat reasoning choices without rewriting any other key.
+
+    Defaults (no effort, thinking on) are stored by removing the model's entry.
+    Env-provided entries are never copied into the file.
+    """
+    saved = read_config_file(path).get("tui_reasoning", {})
+    prefs: dict[str, Any] = dict(saved) if isinstance(saved, dict) else {}
+    entry: dict[str, Any] = {}
+    if effort is not None:
+        entry["effort"] = effort
+    if not thinking:
+        entry["thinking"] = False
+    if entry:
+        prefs[model] = entry
+    else:
+        prefs.pop(model, None)
+    set_config_value("tui_reasoning", prefs, path)
+
+
 def write_default_config(
     path: Path | None = None,
     *,
@@ -424,6 +462,8 @@ def write_default_config(
         "chat_project_context": defaults.chat_project_context,
         "chat_notify": defaults.chat_notify,
         "chat_notify_after_seconds": defaults.chat_notify_after_seconds,
+        "tui_thinking_display": defaults.tui_thinking_display,
+        "tui_reasoning": defaults.tui_reasoning,
         "llama_server": {
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },

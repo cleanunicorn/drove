@@ -47,7 +47,11 @@ from drove.compaction import (
 from drove.config import (
     ChatHint,
     ChatNotify,
+    ChatReasoning,
+    ReasoningEffort,
+    ThinkingDisplay,
     load_config,
+    save_chat_reasoning,
     save_project_context_choice,
     save_tui_completed_hints,
 )
@@ -77,10 +81,10 @@ from drove.tool_policy import (
 )
 from drove.tools import OriginApproval, ToolContext, ToolFailure
 from drove.tui.approval import (
-    InlineToolApproval,
-    ProjectContextPrompt,
     _ALLOW_CHOICES,
     _SCOPED_CHOICES,
+    InlineToolApproval,
+    ProjectContextPrompt,
 )
 from drove.tui.find import FindBar
 from drove.tui.modals import ChatDetails, HistorySearch, LegacySessionConfirmation, SessionPicker
@@ -219,6 +223,10 @@ class ChatApp(App[None]):
         self._auto_compact_threshold = 0.8
         self._compaction_task: asyncio.Task[str] | None = None
         self._compaction_stopped = False
+        # Per-model /effort and /thinking choices; read where used, so a model switch
+        # (picker, session load) needs no separate restore step.
+        self._reasoning: dict[str, ChatReasoning] = {}
+        self._thinking_display: ThinkingDisplay = "fold"
         if config_path is not None:
             try:
                 config = load_config(config_path)
@@ -228,6 +236,8 @@ class ChatApp(App[None]):
                 self._completed_hints.update(config.tui_completed_hints)
                 self._auto_compact = config.tui_auto_compact
                 self._auto_compact_threshold = config.tui_auto_compact_threshold
+                self._reasoning = dict(config.tui_reasoning)
+                self._thinking_display = config.tui_thinking_display
         self.theme = theme
         self._session_allowed_tools: set[str] = set()
         self._conversation_rules: frozenset[Grant] | None = None
@@ -277,8 +287,8 @@ class ChatApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
-            brand = Label(f"drove · {self._model}", id="brand", markup=False)
-            brand.tooltip = f"Active model: {self._model}"
+            brand = Label(self._brand_text(), id="brand", markup=False)
+            brand.tooltip = self._brand_tooltip()
             yield brand
             if self._skip_permissions:
                 badge = Label(PERMISSIONS_OFF_LABEL, id="permissions-off", markup=False)
@@ -585,6 +595,7 @@ class ChatApp(App[None]):
                 content,
                 stopped=bool(msg.get("stopped")),
                 model=msg_model,
+                thinking_display=self._thinking_display,
             )
             await self.query_one("#messages").mount(bubble)
 
@@ -616,6 +627,8 @@ class ChatApp(App[None]):
         "/clear": "Clear current chat (starts new session)",
         "/save": "Save session now (auto-saves after each reply)",
         "/compact": "/compact [tools] — summarise older turns, or drop old tool output",
+        "/effort": "/effort [low|medium|high|off] — reasoning effort for this model",
+        "/thinking": "/thinking [on|off|show|fold|hide] — model thinking and how it shows",
         "/theme": "/theme [name] — list or set theme",
         "/tips": "/tips [off] — restart guidance or hide all tips",
         "/skills": "List skills the model can use",
@@ -670,10 +683,17 @@ class ChatApp(App[None]):
             if cmd in self._custom_entries():
                 return None
             return f"Unknown command '{cmd}'. Try /help, or start with // to send literal text."
-        if arg and cmd not in {"/theme", "/tips", "/compact"}:
+        if arg and cmd not in {"/theme", "/tips", "/compact", "/effort", "/thinking"}:
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
         if cmd == "/compact" and arg not in {"", "tools"}:
             return "Use /compact to summarise older turns or /compact tools to drop old output."
+        if cmd == "/effort" and arg.lower() not in {"", "off", *self._EFFORTS}:
+            return "Use /effort low, medium or high, or /effort off to send no effort."
+        if cmd == "/thinking" and arg.lower() not in {"", "on", "off", *self._DISPLAYS}:
+            return (
+                "Use /thinking on or off to ask the model to think, "
+                "or /thinking show, fold or hide to change how thinking is shown."
+            )
         if cmd == "/tips" and arg not in {"", "off"}:
             return "Use /tips to restart guidance or /tips off to hide it."
         if cmd == "/theme" and len(arg.split()) > 1:
@@ -748,6 +768,12 @@ class ChatApp(App[None]):
 
         elif cmd == "/model":
             await self._choose_model()
+
+        elif cmd == "/effort":
+            await self._set_effort(arg.lower())
+
+        elif cmd == "/thinking":
+            await self._set_thinking(arg.lower())
 
         elif cmd in ("/clear", "/new"):
             await self.query_one("#messages").remove_children()
@@ -864,6 +890,120 @@ class ChatApp(App[None]):
             command = f"/{skill.name}" if usable else f"{skill.name} (name taken)"
             lines.append(f"  {command} — {skill.description}\n      {skill.path}")
         return "\n".join(lines)
+
+    # ── Reasoning controls ─────────────────────────────────────────────────────
+
+    _EFFORTS: tuple[ReasoningEffort, ...] = ("low", "medium", "high")
+    _DISPLAYS: tuple[ThinkingDisplay, ...] = ("show", "fold", "hide")
+
+    def _reasoning_prefs(self, model: str) -> tuple[ReasoningEffort | None, bool]:
+        prefs = self._reasoning.get(model, {})
+        return prefs.get("effort"), prefs.get("thinking", True)
+
+    def _reasoning_options(self, model: str) -> dict[str, Any]:
+        """Request fields for *model*'s choices; empty (request unchanged) by default.
+
+        Thinking off wins over a stored effort: llama-server hands a non-"none"
+        ``reasoning_effort`` to the chat template, which could turn thinking back on.
+        """
+        effort, thinking = self._reasoning_prefs(model)
+        if not thinking:
+            return {"chat_template_kwargs": {"enable_thinking": False}}
+        if effort is not None:
+            return {"reasoning_effort": effort}
+        return {}
+
+    def _reasoning_summary(self) -> str:
+        effort, thinking = self._reasoning_prefs(self._model)
+        parts = [] if effort is None else [f"effort {effort}"]
+        if not thinking:
+            parts.append("thinking off")
+        return " · ".join(parts)
+
+    def _brand_text(self) -> str:
+        summary = self._reasoning_summary()
+        return f"drove · {self._model}" + (f" · {summary}" if summary else "")
+
+    def _brand_tooltip(self) -> str:
+        summary = self._reasoning_summary()
+        return f"Active model: {self._model}" + (f" ({summary})" if summary else "")
+
+    async def _set_effort(self, arg: str) -> None:
+        effort, thinking = self._reasoning_prefs(self._model)
+        if not arg:
+            current = effort or "off (not sent)"
+            await self._show_note(
+                f"Reasoning effort for {self._model}: {current}\n"
+                "Use /effort low, medium or high, or /effort off."
+            )
+            return
+        new_effort: ReasoningEffort | None = next((e for e in self._EFFORTS if e == arg), None)
+        warning = self._store_reasoning(new_effort, thinking)
+        label = f"set to {new_effort}" if new_effort else "off; no effort is sent"
+        note = f"Reasoning effort {label} for {self._model}."
+        if new_effort and not thinking:
+            note += " Thinking is off, so the effort is not sent until /thinking on."
+        await self._show_note(f"{note} {warning}" if warning else note)
+
+    async def _set_thinking(self, arg: str) -> None:
+        effort, thinking = self._reasoning_prefs(self._model)
+        if not arg:
+            state = "on (model default)" if thinking else "off (enable_thinking=false)"
+            await self._show_note(
+                f"Thinking for {self._model}: {state}\n"
+                f"Display: {self._thinking_display}\n"
+                "Use /thinking on or off, or /thinking show, fold or hide."
+            )
+            return
+        display = next((d for d in self._DISPLAYS if d == arg), None)
+        if display is not None:
+            self._thinking_display = display
+            for bubble in self.query(Message):
+                bubble.set_thinking_display(display)
+            warning = self._save_config_value("tui_thinking_display", display)
+            note = f"Thinking display set to {display}."
+            await self._show_note(f"{note} {warning}" if warning else note)
+            return
+        warning = self._store_reasoning(effort, arg == "on")
+        note = (
+            f"Thinking on for {self._model}; the model decides."
+            if arg == "on"
+            else f"Thinking off for {self._model}; models whose template reads "
+            "enable_thinking reply without thinking."
+        )
+        await self._show_note(f"{note} {warning}" if warning else note)
+
+    def _store_reasoning(self, effort: ReasoningEffort | None, thinking: bool) -> str | None:
+        """Apply *model*'s choice now and save it; return a warning when it was not saved."""
+        model = self._model
+        entry: ChatReasoning = {}
+        if effort is not None:
+            entry["effort"] = effort
+        if not thinking:
+            entry["thinking"] = False
+        if entry:
+            self._reasoning[model] = entry
+        else:
+            self._reasoning.pop(model, None)
+        self._update_status()
+        if self._config_path is None:
+            return "Not saved: no config file was supplied."
+        try:
+            save_chat_reasoning(model, effort, thinking, self._config_path)
+        except Exception:
+            return "Warning: could not save it; it applies until you quit."
+        return None
+
+    def _save_config_value(self, key: str, value: Any) -> str | None:
+        if self._config_path is None:
+            return "Not saved: no config file was supplied."
+        try:
+            from drove.config import set_config_value
+
+            set_config_value(key, value, self._config_path)
+        except Exception:
+            return "Warning: could not save it; it applies until you quit."
+        return None
 
     async def _choose_model(self) -> None:
         import drove.tui as _tui
@@ -1731,7 +1871,11 @@ class ChatApp(App[None]):
             await self.query_one("#messages").mount(Message("user", turn.text))
             self._scroll_to_bottom(force=True)
             while True:
-                turn.bubble = Message("assistant", model=turn.model or self._model)
+                turn.bubble = Message(
+                    "assistant",
+                    model=turn.model or self._model,
+                    thinking_display=self._thinking_display,
+                )
                 await self.query_one("#messages").mount(turn.bubble)
                 if turn.stop_requested:
                     raise asyncio.CancelledError
@@ -1848,6 +1992,7 @@ class ChatApp(App[None]):
                         turn.record.get("content") or "",
                         stopped=True,
                         model=turn.model or self._model,
+                        thinking_display=self._thinking_display,
                     )
                     await self.query_one("#messages").mount(turn.bubble)
                     if turn.record.get("thinking"):
@@ -1925,6 +2070,7 @@ class ChatApp(App[None]):
             messages=messages,
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
+            request_options=self._reasoning_options(active_model),
         ):
             yield event
 
@@ -2149,9 +2295,14 @@ class ChatApp(App[None]):
             context = f"{used:,} tokens (context size unknown)"
         else:
             context = f"{used:,} / {total:,} tokens ({used / total:.0%})"
+        effort, thinking = self._reasoning_prefs(self._model)
+        thinking_state = "on (model default)" if thinking else "off (enable_thinking=false)"
         return (
             f"Model: {self._model}\nEndpoint: {self._base_url}\n"
             f"Session: {self._session.id}\n"
+            f"Reasoning effort: {effort or 'Not set'}"
+            f"{' (not sent while thinking is off)' if effort and not thinking else ''}\n"
+            f"Thinking: {thinking_state} · display {self._thinking_display}\n"
             f"Context: {context}\n"
             f"Context messages: {len(self._history)}\n"
             f"{self._project_details()}\n"
@@ -2185,8 +2336,8 @@ class ChatApp(App[None]):
             brand = self.query_one("#brand", Label)
         except NoMatches:
             return
-        brand.update(f"drove · {self._model}")
-        brand.tooltip = f"Active model: {self._model}"
+        brand.update(self._brand_text())
+        brand.tooltip = self._brand_tooltip()
         for meta in self.query("#welcome-meta"):
             assert isinstance(meta, Label)
             meta.update(f"{self._model}  ·  {self._short_cwd()}")

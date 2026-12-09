@@ -57,6 +57,12 @@
   Shift+Enter/Shift+F3. Esc closes it and returns to your draft unchanged.
 - Added **Alt+↑** / **Alt+↓** in `drove chat` to jump to the previous or next
   message you sent.
+- Added reasoning controls to `drove chat`: `/effort low|medium|high|off` sets
+  the reasoning effort sent with each request, `/thinking off` asks models whose
+  template supports it to reply without thinking, and `/thinking show|fold|hide`
+  shows thinking in full, folded to one line, or hidden (hidden thinking is
+  still saved). Choices are remembered per model across launches and appear in
+  the header and Info; with the defaults, requests are unchanged.
 
 ## v0.21.0 (2026-12-08)
 

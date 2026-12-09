@@ -15,7 +15,7 @@ the command; subcommand options follow it.
 | `drove init` | Write the config file with defaults | `-f, --force` overwrites |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
-| `drove chat [MODEL]` | Open terminal chat | `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -297,6 +297,58 @@ plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`
 and `/tips` take no arguments; `/new implementation plan` is rejected without
 changing the conversation.
+
+## Headless chat
+
+`drove chat -p TASK` runs one task with the chat's tools and no interface, for
+scripts, git hooks and CI. The final assistant reply is printed on stdout; progress
+(each tool call and its outcome), denials and errors go to stderr, so
+`drove chat MODEL -p "say hi" > reply.txt` captures only the reply.
+
+```bash
+drove chat MODEL -p "Summarize README.md in three bullets"
+git diff | drove chat MODEL -p -            # read the task from stdin
+drove chat MODEL -r -p "Now write the tests" # continue the latest session
+drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
+```
+
+- **Model:** pass `MODEL` or set `default_model`. Headless mode never opens the
+  model picker or the TUI.
+- **Task:** `-p -` reads the whole of stdin as the task; stdin is read only then.
+- **Sessions:** every run is saved as a normal chat session, so `/sessions` in the
+  TUI shows it. `-r -p TASK` sends TASK as the next message of the latest session for
+  that model and endpoint (the same session `drove chat MODEL -r` would open).
+  `-s` sets the system prompt of a new session, as in the TUI.
+- **Permissions:** nobody can answer an approval prompt, so a tool call that would
+  ask (see [Chat controls](#chat-controls)) is denied: the model receives a denial
+  result and can carry on, and stderr says `drove: denied TOOL ...`. A call runs only
+  if it needs no approval (for example, reads in the working directory with a local
+  endpoint), a saved `allowed_tools` grant covers it, or
+  `--dangerously-skip-permissions` is set. That means, without the flag:
+  `write_file` is always denied (it cannot be saved as a grant), `shell_execute` runs
+  only commands saved with **a** for the exact command and working directory, and
+  every read is denied with a remote endpoint. A `fetch_url` redirect to an origin
+  without a grant is refused the same way.
+- **`--json`:** stdout carries one JSON object per line, flushed as it happens, and
+  nothing else. The first event is `{"type": "session", "schema": 1, ...}` with
+  `session_id`, `model`, `endpoint`, `cwd`, `resumed` and `skip_permissions`. Then
+  come `text` and `thinking` events (`delta`), `tool_start` (`id`, `name`,
+  `arguments`), `tool_end` (`id`, `name`, `status`: `done`, `failed` or `denied`),
+  and `usage` (token counts per model request, when the endpoint reports them). The
+  last event is always `result`: `status` (`success`, `error` or `interrupted`),
+  `reply`, `session_id`, total `usage`, `error` and `exit_code`. `schema` changes only
+  when an existing field changes meaning; new event types and fields may be added.
+  Denials and errors are also written to stderr.
+- **Logging:** httpx request lines are kept off stderr unless `drove -v` is set.
+
+Exit codes: `0` the task finished (even if some tool calls were denied), `1` the run
+failed (for example, the server could not be reached or returned an error), `2` it
+could not start (no model, an empty task, `--json` without `-p`, `-r` with no saved
+session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
+started cannot be undone: Ctrl+C waits for it to finish (stderr says so), keeps its
+real result, and runs no further calls or model requests. An interrupted or failed
+run still saves what it has, with every tool call given a result, so `-r` can
+continue it.
 
 ## Chat presentation and copying
 

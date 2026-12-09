@@ -272,13 +272,32 @@ def chat(
             ),
         ),
     ] = False,
+    task: Annotated[
+        str | None,
+        typer.Option(
+            "--print",
+            "-p",
+            metavar="TASK",
+            help=(
+                "Run TASK headlessly (no TUI, no prompts): print the final reply on stdout "
+                "and progress on stderr. Use - to read the task from stdin."
+            ),
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="With -p: write one JSON event per line on stdout."),
+    ] = False,
 ) -> None:
-    """Open an interactive TUI chat session.
+    """Open an interactive TUI chat session, or run one task headlessly with -p.
 
     By default connects to the local drove server. Use --endpoint to connect
     to any OpenAI-compatible API (OpenAI, Anthropic, Groq, etc.).
 
     Use /help inside the chat to see available commands (/sessions, /theme, …).
+    With -p TASK the reply goes to stdout; tool calls that would ask for approval are
+    denied unless allowed_tools grants them or --dangerously-skip-permissions is set.
+    Exit codes: 0 success, 1 error, 2 could not start, 130 interrupted.
     """
     from drove.cli.tui_logging import textual_logging
     from drove.sessions import latest_session, session_endpoint
@@ -313,6 +332,22 @@ def chat(
 
     if model is None:
         model = config.default_model
+    if json_output and task is None:
+        error("--json needs -p TASK.", next_step="Run drove chat MODEL -p TASK --json.")
+        raise typer.Exit(2)
+    if task is not None:
+        _chat_headless(
+            config,
+            base_url=base_url,
+            model=model,
+            task=task,
+            api_key=api_key,
+            system=system,
+            resume=resume,
+            skip_permissions=dangerously_skip_permissions,
+            json_output=json_output,
+        )
+        return
     if model is None:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             typer.echo("Pass a model name when not in a terminal: drove chat MODEL", err=True)
@@ -347,6 +382,80 @@ def chat(
     )
     with textual_logging():
         tui.run()
+
+
+def _chat_headless(
+    config: Config,
+    *,
+    base_url: str,
+    model: str | None,
+    task: str,
+    api_key: str | None,
+    system: str | None,
+    resume: bool,
+    skip_permissions: bool,
+    json_output: bool,
+) -> NoReturn:
+    """Run one task without the TUI and exit with the run's code (see drove.headless)."""
+    import asyncio
+
+    from drove.headless import EXIT_INTERRUPTED, EXIT_USAGE, HeadlessRun, run_headless
+    from drove.sessions import latest_session, session_endpoint
+    from drove.tool_policy import parse_grants
+
+    if model is None:
+        error(
+            "Headless chat needs a model.",
+            next_step="Pass one (drove chat MODEL -p TASK) or set default_model.",
+        )
+        raise typer.Exit(EXIT_USAGE)
+    if task == "-":
+        if sys.stdin.isatty():
+            error(
+                "-p - reads the task from stdin, but stdin is a terminal.",
+                next_step="Pipe the task in, e.g. git diff | drove chat MODEL -p -.",
+            )
+            raise typer.Exit(EXIT_USAGE)
+        task = sys.stdin.read()
+    if not task.strip():
+        error("The task is empty.", next_step="Pass the task text to -p, or pipe it with -p -.")
+        raise typer.Exit(EXIT_USAGE)
+    resume_session = None
+    if resume:
+        resume_session = latest_session(
+            config.sessions_dir, model, endpoint=session_endpoint(base_url)
+        )
+        if resume_session is None:
+            error(
+                f"No saved sessions found for model '{model}' at this endpoint.",
+                next_step="Run without --resume to start a new conversation.",
+            )
+            raise typer.Exit(EXIT_USAGE)
+    run = HeadlessRun(
+        base_url=base_url,
+        model=model,
+        task=task,
+        sessions_dir=config.sessions_dir,
+        api_key=api_key,
+        system_prompt=system,
+        resume_session=resume_session,
+        grants=parse_grants(config.allowed_tools),
+        skip_permissions=skip_permissions,
+        json_output=json_output,
+    )
+    # stderr carries progress for scripts: keep httpx's per-request INFO lines out of it
+    # unless -v asked for debug logging.
+    httpx_logger = logging.getLogger("httpx")
+    saved_level = httpx_logger.level
+    if not logging.getLogger().isEnabledFor(logging.DEBUG):
+        httpx_logger.setLevel(logging.WARNING)
+    try:
+        code = asyncio.run(run_headless(run))
+    except KeyboardInterrupt:
+        code = EXIT_INTERRUPTED
+    finally:
+        httpx_logger.setLevel(saved_level)
+    raise typer.Exit(code)
 
 
 def _select_model_from_endpoint(

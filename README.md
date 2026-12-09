@@ -22,8 +22,8 @@ One OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon `MLX`, ONN
 
 ## Install
 
-Three commands on **Linux or macOS** (with Git and Make — no Python 3.14 or
-[uv](https://docs.astral.sh/uv/) pre-install required):
+**Step 1 of 4** — three commands on **Linux or macOS** (with Git and Make — no
+Python 3.14 or [uv](https://docs.astral.sh/uv/) pre-install required):
 
 ```bash
 git clone https://github.com/cleanunicorn/drove.git
@@ -43,7 +43,10 @@ automatically; use `make install DROVE_EXTRAS=` for a minimal text-only install)
 
 ## Quickstart
 
-### 1. Initialize and download a model
+With `make install` done, you are 1 of 4 steps in — three short steps remain to
+your first reply (no manual `llama-server` flags or port juggling).
+
+### Step 2 of 4 · Initialize and get a model
 
 ```bash
 drove init --auto-tune                                             # detects GPU/CPU and writes tuned defaults
@@ -57,16 +60,16 @@ Already have local `.gguf` models? Point drove at them with
 `drove config models_dir /path/to/your/models` and check their names with
 `drove models list` — no download needed.
 
-### 2. Start the server
+### Step 3 of 4 · Start the server
 
 ```bash
 drove serve --host 127.0.0.1
 ```
 
 Wait for `Endpoint  http://127.0.0.1:8080/v1`, then leave it running and open a
-second terminal for Step 3.
+second terminal for Step 4.
 
-### 3. Send your first request
+### Step 4 of 4 · Send your first request
 
 Chat directly from the terminal:
 

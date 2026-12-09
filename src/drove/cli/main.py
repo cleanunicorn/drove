@@ -344,6 +344,8 @@ def chat(
         theme=config.tui_theme,
         api_key=api_key,
         skip_permissions=dangerously_skip_permissions,
+        notify=config.chat_notify,
+        notify_after_seconds=config.chat_notify_after_seconds,
     )
     with textual_logging():
         tui.run()

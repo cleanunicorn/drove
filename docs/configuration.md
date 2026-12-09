@@ -79,6 +79,8 @@ not the example budget in the next section.
 | `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Chat controls](cli.md#chat-controls) |
 | `tui_theme` | `textual-dark` | TUI theme |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
+| `chat_notify` | `bell` | How `drove chat` signals a long turn: `bell` (terminal bell), `system` (desktop notification via `notify-send` or `osascript`; bell when unavailable), or `off` — see [Chat controls](cli.md#chat-controls) |
+| `chat_notify_after_seconds` | `30` | A turn must run at least this long before it notifies (must be > 0) |
 | `llama_server.n_gpu_layers` | `-1` | Default GPU layer offload |
 | `llama_server.threads` | unset | Default backend thread count |
 | `llama_server.flash_attn` | unset | Default Flash Attention mode (`on`, `off`, `auto`) |

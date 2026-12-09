@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `drove chat` now signals when a reply that ran longer than 30 seconds finishes
+  or fails, and when a tool approval starts waiting after that point, so you can
+  work in another window while a local model replies. Replies you stop yourself
+  stay silent. The new `chat_notify` setting picks the terminal bell (default), a
+  desktop notification (`system`, via `notify-send` or `osascript`, falling back
+  to the bell), or `off`; `chat_notify_after_seconds` changes the threshold.
+
 ## v0.21.0 (2026-12-08)
 
 ### Added

@@ -93,6 +93,7 @@ class LlamaServerDefaults(BaseSettings):
 
 
 ChatHint = Literal["send", "newline", "commands", "details", "stop"]
+ChatNotify = Literal["bell", "system", "off"]
 
 
 class Config(BaseSettings):
@@ -145,6 +146,11 @@ class Config(BaseSettings):
     llama_server_host: str = "127.0.0.1"
     tui_theme: str = "textual-dark"
     tui_completed_hints: list[ChatHint] = []
+    # How drove chat signals a turn that ran longer than chat_notify_after_seconds:
+    # "bell" rings the terminal bell, "system" sends a desktop notification
+    # (notify-send / osascript, bell when missing), "off" stays silent.
+    chat_notify: ChatNotify = "bell"
+    chat_notify_after_seconds: int = Field(default=30, gt=0)
 
     # A factory, not an instance: DROVE_LLAMA_* is then read (and can fail) in
     # load_config() rather than at import time.
@@ -364,6 +370,8 @@ def write_default_config(
         "llama_server_host": defaults.llama_server_host,
         "tui_theme": defaults.tui_theme,
         "tui_completed_hints": defaults.tui_completed_hints,
+        "chat_notify": defaults.chat_notify,
+        "chat_notify_after_seconds": defaults.chat_notify_after_seconds,
         "llama_server": {
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },

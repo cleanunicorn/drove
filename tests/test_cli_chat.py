@@ -234,3 +234,13 @@ def test_help_lists_skip_permissions_with_its_risk(monkeypatch, force_terminal: 
     assert "--dangerously-skip-permissions" in output
     assert "DANGEROUS: run every tool call without asking" in output
     assert "disposable sandbox" in output
+
+
+def test_chat_passes_notification_settings(monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_CHAT_NOTIFY", "system")
+    monkeypatch.setenv("DROVE_CHAT_NOTIFY_AFTER_SECONDS", "45")
+    with patch("drove.tui.ChatApp") as chat:
+        result = CliRunner().invoke(app, ["chat", "specific"])
+    assert result.exit_code == 0, result.output
+    assert chat.call_args.kwargs["notify"] == "system"
+    assert chat.call_args.kwargs["notify_after_seconds"] == 45

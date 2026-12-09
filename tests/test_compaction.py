@@ -166,6 +166,75 @@ async def test_request_payload_joins_summary_and_strips_local_keys():
     assert messages[0]["content"] == "be brief"
 
 
+# Arguments a model actually streamed: its JSON escaping broke inside a shell command.
+BROKEN_ARGUMENTS = (
+    '{"command": "cd /tmp && while read -r c; do b=$(basename \\"$c\\"); '
+    'curl -sS \\"https://example.com/$c\\" -o \\"chunks/$b\\"; done < chunks'
+)
+
+
+def call(call_id: str, arguments: str) -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "run_shell", "arguments": arguments},
+    }
+
+
+@pytest.mark.parametrize(
+    "arguments", [BROKEN_ARGUMENTS, "", "[1, 2]", '"text"', "null", '{"x": NaN}']
+)
+def test_outgoing_message_replaces_arguments_that_are_not_a_json_object(arguments: str):
+    message = {"role": "assistant", "content": "", "tool_calls": [call("a", arguments)]}
+    sent = outgoing_message(message)
+    assert sent["tool_calls"] == [call("a", "{}")]
+    assert message["tool_calls"][0]["function"]["arguments"] == arguments
+
+
+def test_outgoing_message_keeps_valid_tool_calls_untouched():
+    good = call("a", '{"command": "ls"}')
+    message = {"role": "assistant", "content": "", "tool_calls": [good, call("b", "{oops")]}
+    sent = outgoing_message(message)
+    assert sent["tool_calls"][0] is good
+    assert sent["tool_calls"][1] == call("b", "{}")
+    clean = {"role": "assistant", "content": "", "tool_calls": [good]}
+    assert outgoing_message(clean)["tool_calls"] == [good]
+
+
+async def test_request_payload_repairs_a_malformed_earlier_tool_call():
+    seen: list[dict] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    real = httpx.AsyncClient
+    messages = [
+        {"role": "user", "content": "fetch the chunks"},
+        {"role": "assistant", "content": "", "tool_calls": [call("c1", BROKEN_ARGUMENTS)]},
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": f"Error: invalid JSON arguments: {BROKEN_ARGUMENTS}",
+        },
+        {"role": "user", "content": "try again"},
+    ]
+    async for _ in stream_chat_events(
+        base_url="http://x",
+        model="m",
+        messages=messages,
+        client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+    ):
+        pass
+    (payload,) = seen
+    for message in payload["messages"]:
+        for tool_call in message.get("tool_calls", []):
+            assert isinstance(json.loads(tool_call["function"]["arguments"]), dict)
+    assert payload["messages"][1]["tool_calls"] == [call("c1", "{}")]
+    assert BROKEN_ARGUMENTS in payload["messages"][2]["content"]
+    assert messages[1]["tool_calls"][0]["function"]["arguments"] == BROKEN_ARGUMENTS
+
+
 def test_session_round_trip_keeps_compacted_originals(tmp_path: Path):
     session = new_session("m", "be brief", endpoint="http://localhost:8080")
     history = conversation(3)

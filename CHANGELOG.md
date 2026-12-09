@@ -36,6 +36,12 @@
   `spec_type = "draft-mtp"` entries when re-tuning for different hardware or
   `llama-server` capabilities.
 
+- Fixed `drove chat` (and `drove chat -p`) getting stuck on
+  `HTTP 500: Failed to parse tool call arguments as JSON` after a model emitted
+  a tool call with malformed arguments: such calls are now sent back to the
+  server as `{}` (the tool's error result still shows the original), so the
+  conversation — including sessions saved before this fix — can continue.
+
 ### Security
 
 - Restricted sidecar and `_global.toml` `mmproj` and `ple` companion paths

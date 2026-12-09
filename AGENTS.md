@@ -374,6 +374,9 @@ src/drove/
   project_context.py   drove chat project context: environment block, user and
                        project AGENTS.md/CLAUDE.md discovery (capped, inside the
                        git root), composed into the single system message
+  headless.py          `drove chat -p TASK`: the non-TUI tool loop (stream, policy
+                       decisions with no prompts — asking means denied — tool
+                       execution, session save), plain or `--json` event output
   permissions.py       Staged chat approval editor (PermissionsModal): review tool
                        grants and stage changes; Apply scopes them to this
                        conversation (new/clear/model/session loads keep defaults)
@@ -486,7 +489,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_input_history.py` and `test_tui_history.py` (chat input history),
   `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed
-  notes promotion and retryable publication), plus `test_workflows.py`
+  notes promotion and retryable publication), `test_headless.py` (headless
+  `drove chat -p`), plus `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).
   the bar).
 - **Fixtures / stubs:** tests fake the backends (patched start/health, temp

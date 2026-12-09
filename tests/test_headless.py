@@ -1,0 +1,373 @@
+"""Headless ``drove chat -p``: output streams, JSON events, permissions, sessions, exits."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import time
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock, patch
+
+import pytest
+from typer.testing import CliRunner
+
+from drove.cli.main import app
+from drove.headless import HEADLESS_DENIED, SCHEMA_VERSION, HeadlessRun, run_headless
+from drove.sessions import latest_session, load_session
+from drove.tool_policy import Grant
+
+Script = list[dict[str, Any]]
+
+
+def _text(*chunks: str, usage: dict[str, int] | None = None) -> Script:
+    events: Script = [{"kind": "thinking", "chunk": "hmm"}]
+    events += [{"kind": "content", "chunk": chunk} for chunk in chunks]
+    if usage is not None:
+        events.append({"kind": "usage", "usage": usage})
+    return events
+
+
+def _call(name: str, arguments: dict[str, Any], call_id: str = "call_1") -> Script:
+    return [
+        {"kind": "content", "chunk": "Let me check."},
+        {"kind": "tool_call", "index": 0, "id": call_id, "name": name, "arguments": ""},
+        {"kind": "tool_call", "index": 0, "id": "", "name": "", "arguments": json.dumps(arguments)},
+    ]
+
+
+class FakeStream:
+    """Replaces stream_chat_events: one scripted reply per request, recording requests."""
+
+    def __init__(self, *scripts: Script | Exception) -> None:
+        self.scripts = list(scripts)
+        self.requests: list[list[dict[str, Any]]] = []
+
+    def __call__(self, **kwargs: Any) -> AsyncGenerator[dict[str, Any]]:
+        self.requests.append([dict(m) for m in kwargs["messages"]])
+        script = self.scripts.pop(0)
+        return self._events(script)
+
+    async def _events(self, script: Script | Exception) -> AsyncGenerator[dict[str, Any]]:
+        if isinstance(script, Exception):
+            raise script
+        for event in script:
+            yield event
+
+
+@pytest.fixture
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    sessions = tmp_path / "sessions"
+    config = tmp_path / "config.toml"
+    config.write_text(f'sessions_dir = "{sessions}"\n')
+    return {"config": config, "sessions": sessions, "work": work}
+
+
+def _invoke(env: dict[str, Path], stream: FakeStream, *args: str, stdin: str | None = None):
+    with patch("drove.headless.stream_chat_events", stream), patch("drove.tui.ChatApp") as tui:
+        result = CliRunner().invoke(app, ["-c", str(env["config"]), "chat", *args], input=stdin)
+    tui.assert_not_called()
+    return result
+
+
+def _events(stdout: str) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in stdout.splitlines()]
+
+
+def test_plain_output_prints_only_the_reply_on_stdout(env) -> None:
+    stream = FakeStream(_text("Hello", " there"))
+    result = _invoke(env, stream, "m", "-p", "say hi")
+    assert result.exit_code == 0
+    assert result.stdout == "Hello there\n"
+    assert result.stderr == ""
+    assert stream.requests[0][-1] == {"role": "user", "content": "say hi"}
+
+
+def test_task_from_stdin_only_when_asked(env) -> None:
+    stream = FakeStream(_text("ok"))
+    result = _invoke(env, stream, "m", "-p", "-", stdin="diff --git a b\n")
+    assert result.exit_code == 0
+    assert stream.requests[0][-1]["content"] == "diff --git a b\n"
+
+
+def test_stdin_untouched_without_dash(env, monkeypatch) -> None:
+    stream = FakeStream(_text("ok"))
+    fake_sys = Mock()
+    fake_sys.stdin.read.side_effect = AssertionError("stdin must not be read")
+    monkeypatch.setattr("drove.cli.main.sys", fake_sys)
+    result = _invoke(env, stream, "m", "-p", "inline task")
+    assert result.exit_code == 0
+    fake_sys.stdin.read.assert_not_called()
+
+
+def test_json_events_parse_line_by_line_and_end_with_result(env) -> None:
+    stream = FakeStream(
+        _call("list_files", {"path": "."}),
+        _text("Done", usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}),
+    )
+    with patch("drove.headless.execute_tool", return_value="a.txt") as tool:
+        result = _invoke(env, stream, "m", "-p", "list", "--json")
+    assert result.exit_code == 0
+    events = _events(result.stdout)
+    assert events[0]["type"] == "session"
+    assert events[0]["schema"] == SCHEMA_VERSION
+    assert events[0]["resumed"] is False
+    types = [e["type"] for e in events]
+    assert types.count("result") == 1 and types[-1] == "result"
+    assert {"text", "thinking", "tool_start", "tool_end", "usage"} <= set(types)
+    start = next(e for e in events if e["type"] == "tool_start")
+    end = next(e for e in events if e["type"] == "tool_end")
+    assert (start["name"], json.loads(start["arguments"])) == ("list_files", {"path": "."})
+    assert end["status"] == "done"
+    result_event = events[-1]
+    assert result_event["status"] == "success"
+    assert result_event["reply"] == "Done"
+    assert result_event["exit_code"] == 0
+    assert result_event["usage"]["total_tokens"] == 7
+    assert result_event["session_id"] == events[0]["session_id"]
+    tool.assert_called_once()
+    assert result.stderr == ""
+
+
+def test_tool_needing_approval_is_denied_and_reported(env) -> None:
+    stream = FakeStream(_call("shell_execute", {"command": "rm -rf build"}), _text("Gave up"))
+    with patch("drove.headless.execute_tool") as tool:
+        result = _invoke(env, stream, "m", "-p", "clean")
+    assert result.exit_code == 0
+    tool.assert_not_called()
+    assert result.stdout == "Gave up\n"
+    assert "denied shell_execute" in result.stderr
+    tool_message = stream.requests[1][-1]
+    assert tool_message == {"role": "tool", "tool_call_id": "call_1", "content": HEADLESS_DENIED}
+
+
+def test_denial_is_on_stderr_and_in_events_with_json(env) -> None:
+    stream = FakeStream(_call("write_file", {"path": "x", "content": "y"}), _text("no"))
+    with patch("drove.headless.execute_tool") as tool:
+        result = _invoke(env, stream, "m", "-p", "write", "--json")
+    tool.assert_not_called()
+    assert "denied write_file" in result.stderr
+    end = next(e for e in _events(result.stdout) if e["type"] == "tool_end")
+    assert end["status"] == "denied"
+
+
+def test_saved_grant_allows_the_exact_command(env) -> None:
+    grant = Grant("shell_execute", directory=str(env["work"].resolve()), command="make test")
+    env["config"].write_text(
+        env["config"].read_text() + f"allowed_tools = [{json.dumps(grant.token())}]\n"
+    )
+    stream = FakeStream(_call("shell_execute", {"command": "make test"}), _text("Passed"))
+    with patch("drove.headless.execute_tool", return_value="ok") as tool:
+        result = _invoke(env, stream, "m", "-p", "test")
+    assert result.exit_code == 0
+    tool.assert_called_once()
+    assert "denied" not in result.stderr
+    assert "running shell_execute" in result.stderr
+    assert stream.requests[1][-1]["content"] == "ok"
+
+
+def test_skip_permissions_runs_calls_that_would_ask(env) -> None:
+    stream = FakeStream(_call("shell_execute", {"command": "rm -rf build"}), _text("Cleaned"))
+    with patch("drove.headless.execute_tool", return_value="") as tool:
+        result = _invoke(env, stream, "m", "-p", "clean", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    tool.assert_called_once()
+    assert "denied" not in result.stderr
+
+
+def test_skip_permissions_passes_the_call_scope_to_the_tool(env, tmp_path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    stream = FakeStream(_call("read_file", {"path": str(outside)}), _text("Read"))
+    result = _invoke(env, stream, "m", "-p", "read", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    assert "secret" in stream.requests[1][-1]["content"]
+
+
+def test_fetch_redirect_to_ungranted_origin_is_approved_only_with_skip(env) -> None:
+    from drove.headless import _origin_approver, _Output
+
+    err = io.StringIO()
+    out = _Output(False, io.StringIO(), err)
+    base = HeadlessRun(base_url="http://127.0.0.1:8080", model="m", task="t", sessions_dir=Path())
+    assert _origin_approver(base, out)("https://other.test:443", False) is False
+    assert "denied fetch_url redirect" in err.getvalue()
+    skipping = HeadlessRun(**{**base.__dict__, "skip_permissions": True})
+    assert _origin_approver(skipping, out)("https://other.test:443", True) is True
+    granted = Grant("fetch_url", origin="https://other.test:443")
+    with_grant = HeadlessRun(**{**base.__dict__, "grants": frozenset({granted})})
+    assert _origin_approver(with_grant, out)("https://other.test:443", False) is True
+    assert _origin_approver(with_grant, out)("https://other.test:443", True) is False
+
+
+def test_run_is_saved_and_resume_continues_it(env) -> None:
+    first = FakeStream(_call("list_files", {}), _text("One"))
+    with patch("drove.headless.execute_tool", return_value="a.txt"):
+        assert _invoke(env, first, "m", "-p", "first").exit_code == 0
+    saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
+    assert saved is not None
+    roles = [m["role"] for m in saved.messages]
+    assert roles == ["user", "assistant", "tool", "assistant"]
+    assert saved.messages[-1]["content"] == "One"
+    assert saved.messages[-1]["thinking"] == "hmm"
+
+    second = FakeStream(_text("Two"))
+    result = _invoke(env, second, "m", "-r", "-p", "next", "--json")
+    assert result.exit_code == 0
+    assert _events(result.stdout)[0]["resumed"] is True
+    sent = second.requests[0]
+    assert [m["role"] for m in sent] == [*roles, "user"]
+    resumed = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
+    assert resumed is not None and resumed.id == saved.id
+    assert resumed.messages[-1]["content"] == "Two"
+
+
+def test_resume_without_a_session_cannot_start(env) -> None:
+    result = _invoke(env, FakeStream(), "m", "-r", "-p", "next")
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "No saved sessions" in result.stderr
+
+
+def test_system_prompt_starts_the_saved_session(env) -> None:
+    stream = FakeStream(_text("ok"))
+    assert _invoke(env, stream, "m", "-s", "Be brief.", "-p", "hi").exit_code == 0
+    assert stream.requests[0][0] == {"role": "system", "content": "Be brief."}
+
+
+@pytest.mark.parametrize(
+    "args,stdin,message",
+    [
+        (["-p", "hi"], None, "needs a model"),
+        (["m", "-p", "   "], None, "task is empty"),
+        (["m", "-p", "-"], "\n", "task is empty"),
+        (["m", "--json"], None, "--json needs -p"),
+        (["m", "-r", "-s", "x", "-p", "hi"], None, "--system cannot be combined"),
+    ],
+)
+def test_could_not_start_exits_2_without_stdout(env, args, stdin, message) -> None:
+    result = _invoke(env, FakeStream(), *args, stdin=stdin)
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert message in result.stderr
+
+
+def test_default_model_is_used_without_picker(env) -> None:
+    env["config"].write_text(env["config"].read_text() + 'default_model = "preferred"\n')
+    stream = FakeStream(_text("ok"))
+    with patch("drove.cli.main._select_model_from_endpoint") as picker:
+        result = _invoke(env, stream, "-p", "hi")
+    assert result.exit_code == 0
+    picker.assert_not_called()
+    assert latest_session(env["sessions"], "preferred", endpoint="http://127.0.0.1:8080")
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_stream_error_exits_1_and_keeps_partial_history(env, json_output) -> None:
+    stream = FakeStream(_call("list_files", {}), RuntimeError("Request failed (HTTP 500)."))
+    args = ["m", "-p", "go", *(["--json"] if json_output else [])]
+    with patch("drove.headless.execute_tool", return_value="a.txt"):
+        result = _invoke(env, stream, *args)
+    assert result.exit_code == 1
+    assert "HTTP 500" in result.stderr
+    if json_output:
+        last = _events(result.stdout)[-1]
+        assert (last["type"], last["status"], last["exit_code"]) == ("result", "error", 1)
+        assert "HTTP 500" in last["error"]
+    else:
+        assert result.stdout == ""
+    saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
+    assert saved is not None
+    assert [m["role"] for m in saved.messages] == ["user", "assistant", "tool"]
+
+
+def test_unreachable_server_is_actionable(env) -> None:
+    import httpx
+
+    result = _invoke(env, FakeStream(httpx.ConnectError("refused")), "m", "-p", "hi")
+    assert result.exit_code == 1
+    assert "Cannot reach drove server" in result.stderr
+
+
+def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Path) -> None:
+    two_calls = [
+        {"kind": "tool_call", "index": 0, "id": "c1", "name": "shell_execute", "arguments": "{}"},
+        {"kind": "tool_call", "index": 1, "id": "c2", "name": "shell_execute", "arguments": "{}"},
+    ]
+    stream = FakeStream(two_calls)
+    marker = tmp_path / "marker"
+    stdout, stderr = io.StringIO(), io.StringIO()
+    run = HeadlessRun(
+        base_url="http://127.0.0.1:8080",
+        model="m",
+        task="wait",
+        sessions_dir=tmp_path / "sessions",
+        cwd=tmp_path,
+        skip_permissions=True,
+        json_output=True,
+    )
+    calls: list[str] = []
+
+    async def main() -> int:
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def slow_tool(name: str, arguments: str, **kwargs: Any) -> str:
+            calls.append(name)
+            loop.call_soon_threadsafe(started.set)
+            time.sleep(0.3)  # a real worker thread the interrupt cannot stop
+            marker.write_text("ran")
+            return "finished"
+
+        with (
+            patch("drove.headless.stream_chat_events", stream),
+            patch("drove.headless.execute_tool", slow_tool),
+        ):
+            task = asyncio.create_task(run_headless(run, stdout=stdout, stderr=stderr))
+            await started.wait()
+            task.cancel()
+            return await task
+
+    assert asyncio.run(main()) == 130
+    assert calls == ["shell_execute"]  # the second call never starts
+    assert marker.read_text() == "ran"
+    assert "waiting for shell_execute" in stderr.getvalue()
+    events = _events(stdout.getvalue())
+    ends = [e for e in events if e["type"] == "tool_end"]
+    assert [(e["id"], e["status"]) for e in ends] == [("c1", "done")]
+    last = events[-1]
+    assert (last["type"], last["status"], last["exit_code"]) == ("result", "interrupted", 130)
+    saved = load_session(next((tmp_path / "sessions").rglob("*.json")))
+    assistant, first, second = saved.messages[-3:]
+    assert assistant["stopped"] is True
+    assert (first["tool_call_id"], first["content"]) == ("c1", "finished")
+    assert second["tool_call_id"] == "c2"
+    assert "not executed" in second["content"]
+
+
+def test_tool_exception_ends_its_event_and_exits_1(env) -> None:
+    stream = FakeStream(_call("list_files", {}))
+    with patch("drove.headless.execute_tool", side_effect=OSError("disk gone")):
+        result = _invoke(env, stream, "m", "-p", "go", "--json")
+    assert result.exit_code == 1
+    events = _events(result.stdout)
+    end = next(e for e in events if e["type"] == "tool_end")
+    assert end["status"] == "failed"
+    assert events[-1]["type"] == "result" and events[-1]["status"] == "error"
+    saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
+    assert saved is not None and saved.messages[-1]["role"] == "tool"
+
+
+def test_keyboard_interrupt_from_the_runner_exits_130(env) -> None:
+    def interrupted(coro: Any) -> int:
+        coro.close()
+        raise KeyboardInterrupt
+
+    with patch("asyncio.run", Mock(side_effect=interrupted)):
+        result = _invoke(env, FakeStream(), "m", "-p", "hi")
+    assert result.exit_code == 130

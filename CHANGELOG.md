@@ -42,6 +42,14 @@
   unsent draft past the newest), Ctrl+R searches them, ↑ in an empty composer takes
   back the last queued message, and history persists across launches in the new
   `chat_history_file` setting.
+- Added headless `drove chat MODEL -p TASK` for scripts, git hooks and CI: it
+  runs the task with the chat's tools, prints the final reply on stdout and
+  progress on stderr, and saves the run as a normal session. `-p -` reads the
+  task from stdin, `-r -p TASK` continues the latest session, and `--json`
+  writes one versioned JSON event per line. Tool calls that would ask for
+  approval are denied and reported on stderr unless `allowed_tools` grants them
+  or `--dangerously-skip-permissions` is set. Exit codes: 0 success, 1 error,
+  2 could not start, 130 interrupted.
 
 ## v0.21.0 (2026-12-08)
 

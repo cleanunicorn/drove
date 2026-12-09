@@ -15,7 +15,7 @@ the command; subcommand options follow it.
 | `drove init` | Write the config file with defaults | `-f, --force` overwrites |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
-| `drove chat [MODEL]` | Open terminal chat | `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -24,6 +24,7 @@ the command; subcommand options follow it.
 | `drove models config [NAME] [KEY] [VALUE]` | Show or edit model parameters | `-g, --global`, `--unset KEY`, `--all` |
 | `drove models delete NAME` | Remove local model files and config | `-y, --yes` |
 | `drove integrate AGENT [MODEL…]` | Configure pi, opencode, or Kilo Code | `-d, --default`, `-n, --dry-run`, `--remove` |
+| `drove sessions export ID` | Export a saved chat to Markdown or HTML | `-o, --output`, `-f, --format md\|html`, `-m, --model`, `--force` |
 | `drove observe` | Browse request logs in a TUI | `-m, --model` |
 | `drove observe web` | Serve the request log web UI | `--host`, `--port` (default `127.0.0.1:8877`) |
 | `drove completions generate [SHELL]` | Print a completion script | Shell: bash, zsh, fish, powershell |
@@ -81,9 +82,37 @@ replies or queued messages are pending, and a failed catalog fetch or session sa
 leaves the active model unchanged.
 
 Use `/sessions` to search and resume saved conversations across all models for the
-current endpoint (filter by message preview, model name, or date; press **Ctrl+X**
-to delete a saved conversation). Resuming a conversation from another model
-switches the active model automatically.
+current endpoint (filter by name, message preview, model name, directory, or date;
+press **Ctrl+R** to rename and **Ctrl+X** to delete a saved conversation). Resuming a
+conversation from another model switches the active model automatically. The
+picker opens on conversations started in the current directory, plus older ones
+saved before drove recorded directories; press **Ctrl+T** to show all directories,
+with a directory column.
+
+Each new conversation records the directory `drove chat` was started in.
+`drove chat --continue` (`-c`) reopens the latest conversation started in the
+current directory at the current endpoint, with whatever model it used, even when
+a conversation in another directory is newer. `drove chat MODEL --continue` only
+considers that model's conversations. `--continue` cannot be combined with
+`--resume` or `--system`. The chat's `-c` is `--continue`; the root `-c` before
+`chat` is still `--config`: `drove -c config.toml chat -c`.
+
+`/rename NAME` names the open conversation; the name replaces the first message as
+its title in the picker, `/info` and exports (an empty name in the picker's rename
+box restores the first message). `/fork` saves the conversation and continues in a
+copy, named after it with " (fork)": the same model, endpoint and directory, while
+the original stays as it was in `/sessions`. Forking needs at least one message and
+an idle chat.
+
+`/export [md|html] [PATH]` writes the open conversation, including system prompt,
+thinking, tool calls and tool results, to Markdown (default) or a self-contained HTML
+page with no scripts or external resources. Without `PATH` it writes
+`<title-slug>-<id>.md` (or `.html`) in the chat's directory; a relative `PATH` is
+inside that directory, and a `.html` suffix selects HTML. `drove sessions export ID`
+does the same from the shell for any saved conversation (an id prefix is enough;
+`/info` shows the id; `--model` picks between the same id under two models).
+Exports never replace an existing file: the chat asks for another path, and the CLI
+needs `--force`. Export files are created readable only by you.
 
 `drove chat MODEL` uses that model. Without `MODEL`, it uses `default_model`
 from configuration, or opens the existing model picker when no default is set.
@@ -129,6 +158,89 @@ while Rich-style tags remain literal. Tool confirmations show the tool
 name and exact arguments as plain text. Scroll within the confirmation to review
 long arguments; the permission buttons stay available below it.
 
+## Project context
+
+A new `drove chat` conversation starts with one system message. It holds, in order:
+
+1. the `--system` text, if given;
+2. an environment block: working directory, git root, OS and date (turn it off
+   with `chat_environment_context = false`);
+3. your own instructions from `AGENTS.md` beside the config file
+   (`~/.config/drove/AGENTS.md` by default), always loaded when present;
+4. the project's instruction files, only if you agree;
+5. a `# Skills` list, one line per skill (see [Custom commands and
+   skills](#custom-commands-and-skills)).
+
+Project instruction files are looked up from the git root (or the working
+directory, outside a repository) down to the working directory: `AGENTS.md` in
+each directory, or `CLAUDE.md` where a directory has none. Only regular UTF-8
+files that resolve inside the root count, and all instruction text together is
+cut at 64 KiB with an `… [instructions truncated]` notice.
+
+When such files exist, or the project has its own commands or skills, an inline
+question above the composer names them and estimates their size in tokens. **y** loads them, **n** or **Esc** skips them,
+**a** always loads them in this folder, and **x** never does. **a** and **x** are
+saved in `chat_project_context`, keyed by the git root, so the question is not
+asked there again; remove the entry to be asked again. A message sent while the
+question is open stays in the composer until you answer. The answer holds for
+the rest of the run, including `/new`, `/clear` and starting a new chat from the
+model picker.
+
+The files come from the repository, so treat them like any other untrusted
+input: load them only for folders you trust. An **always** answer also covers
+later changes to those files. With `--endpoint` or a remote `--host`, the loaded
+text and the environment block (including your working directory path) are
+sent to that server.
+
+Resumed and loaded conversations keep the system message they were saved with;
+nothing is asked until `/new`. `/info` lists the instructions in use, whether the
+project's were skipped or not yet asked about, and whether the environment block
+is on, and how many custom commands and skills are in use.
+
+## Custom commands and skills
+
+**Custom commands** reuse a prompt. Each Markdown file in `commands/` beside the
+config file (`~/.config/drove/commands/` by default) becomes `/name`, where the
+name is the file stem: lowercase letters, digits, `-` and `_` (other files are
+ignored). `/name args` sends the file's text with every `$ARGUMENTS` replaced by
+`args`; without the placeholder, non-empty arguments are appended after a blank
+line. Optional front matter supplies the description shown in autocomplete and
+`/help`, and is not sent:
+
+```markdown
+---
+description: Fix a GitHub issue
+---
+Fix issue #$ARGUMENTS: reproduce it with a failing test, then fix it.
+```
+
+`/fix-issue 42` then sends `Fix issue #42: reproduce it …`. The file is read
+again each time you use the command (up to 64 KiB), so edits apply without
+restarting the chat.
+
+**Skills** are directories holding a `SKILL.md` in the
+[Agent Skills](https://agentskills.io) format: front matter with a `name` (same
+rule as command names) and a `description`, then the instructions. Put them in
+`skills/<name>/SKILL.md` beside the config file. Skills without both fields are
+ignored. The system message lists each skill in one line (name, description and
+the path to its `SKILL.md`), so a skill costs no context until the model reads
+it with `read_file`. On a local endpoint, reading a listed skill's directory
+never asks for approval. `/skills` lists them, and `/<skill> [args]` asks the
+model to use one.
+
+The project can add its own: commands in `.drove/commands/`, skills in
+`.agents/skills/` and `.drove/skills/` at the git root (or the working directory
+outside a repository). They come from the repository, so they are offered only
+when you load the project instructions (the same question and remembered choice
+as above), and files that resolve outside the root are ignored.
+
+When names clash, built-in commands always win; then your own commands and
+skills win over the project's, so a repository cannot take a name you use; and
+from the same place, a command wins over a skill. `/help` lists
+the custom commands and names any entry ignored because its name was taken.
+Commands and skills are discovered when the chat starts; restart it to pick up
+new files.
+
 ## Chat controls
 
 Chat keeps the toolbar and composer to one row each, with a single line separating
@@ -159,16 +271,81 @@ full command and shortcut reference. Narrow terminals keep **`info`** and **`+ne
 visible alongside the header model label; `/model` and `/sessions` remain available
 when their **`model`** and **`sessions`** buttons are hidden.
 
+### Reasoning controls
+
+Reasoning models can be steered per model, from the next request on:
+
+| Command | Effect |
+| --- | --- |
+| `/effort low\|medium\|high` | Sends `reasoning_effort` with each request |
+| `/effort off` | Sends no effort (the default) |
+| `/thinking off` | Sends `chat_template_kwargs: {"enable_thinking": false}` |
+| `/thinking on` | Sends nothing; the model decides (the default) |
+| `/thinking show\|fold\|hide` | Shows thinking in full, folded to one line, or hidden |
+
+`/effort` or `/thinking` without an argument shows the current choice. A chosen
+effort or `thinking off` appears next to the model in the header (for example
+`drove · qwen3 · effort high`) and in Info. While thinking is off, a stored
+effort is kept but not sent: llama-server hands any effort other than `none` to
+the chat template, which could turn thinking back on. With the defaults the
+request body is exactly what it was before these commands existed.
+
+Effort and thinking are remembered per model name in `tui_reasoning`, and the
+display mode globally in `tui_thinking_display`, both in the active
+configuration; without a configuration path they apply for the current run.
+Switching models or resuming another model's conversation applies that model's
+choices. Hidden thinking is only hidden: it is still saved with the session and
+appears again with `/thinking fold` or `/thinking show`. Folded thinking expands
+when you click its title or press Enter on it.
+
+What each backend does with these fields:
+
+- **llama-server** documents `reasoning_effort` (`none` disables reasoning; other
+  values are passed to the chat template) and per-request `chat_template_kwargs`.
+  `enable_thinking` only works when the model's template reads it (Qwen3-style
+  templates do); other templates ignore it and keep thinking. Thinking is shown
+  when llama-server returns it as `reasoning_content`.
+- **MLX models** ignore both fields and use the model's default template.
+- **Remote OpenAI-compatible endpoints** accept `reasoning_effort` for reasoning
+  models; strict APIs may reject `chat_template_kwargs`, so leave thinking on there.
+
 In `drove chat`, **Esc stops the current reply** and returns focus to the input.
 The partial text and thinking stay visible, are saved to the session, and show a
 **Stopped** marker when resumed. Esc while idle does not quit; use **Ctrl+C** or
-**Ctrl+Q** to quit. Esc closes slash-command suggestions when idle.
+**Ctrl+Q** to quit. Esc closes slash-command and file suggestions when idle.
+
+A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
+when it finishes or fails, so you can switch windows while a local model works. A
+tool approval that starts waiting after that point signals too. A reply you stop
+yourself with Esc stays silent. `chat_notify` chooses the signal: `bell` (default)
+rings the terminal bell, `system` sends a desktop notification with `notify-send` on
+Linux or `osascript` on macOS (falling back to the bell when the tool is missing or
+fails), and `off` disables it:
+
+```bash
+drove config chat_notify system
+drove config chat_notify_after_seconds 60
+```
+
+The composer remembers what you send. **↑** on the composer's first line (or in an
+empty composer) shows the previous sent message and **↓** on its last line goes
+forward; going past the newest message brings back the draft you were typing. In a
+multi-line message, ↑ and ↓ move the cursor and only switch messages on the first or
+last line. Editing a recalled message makes it your new draft. **Ctrl+R** opens a
+search over sent messages, newest first: type to filter, ↑/↓ to choose, **Enter** to
+put the message in the composer (replacing its text), **Esc** to cancel. Messages
+sent with a `//` escape are remembered as typed; slash commands are not remembered.
+History is shared by every model and kept across launches in `chat_history_file`
+(default `~/.local/share/drove/chat-history.json`, newest 500 messages, consecutive
+repeats stored once); a missing or unreadable file starts an empty history.
 
 Messages entered during generation appear as **queued** items. Tab to a queued
 message's **× cancel queued** button to remove it before it is sent. Normal
 replies send the queue in order. Stopping a reply or encountering an error pauses
 queued messages; **▸ resume queued** sends them in order. New input joins a paused
 queue without restarting it. Pending messages are not saved until sent.
+**↑** in an empty composer takes the last queued message back into the composer to
+edit or resend.
 
 Each tool call appears in the reply as soon as the model names it, with its name
 and shortened arguments, marked **preparing** with a character count while the model
@@ -183,6 +360,21 @@ order the model wrote them. When the tool ends, the same entry shows its result 
 **✓** done, **✗ failed** (an error, timeout, or nonzero exit code), **⊘ denied**,
 or **⊘ not run** after a stop. Resumed sessions show earlier calls without an
 outcome mark, except denials.
+
+Entries stay folded to their one-line title by default. Press **Ctrl+O** to show
+the full output of every tool entry in the transcript, and again to fold them all;
+the choice lasts for the rest of the run, so new calls and sessions loaded with
+`/sessions` open the same way; it is not saved between launches. To open just one
+entry, Tab to its title and press Enter, or click the title (which moves focus to it). Expanded, a finished entry
+shows its arguments and exactly the result the model received, capped at 64 KiB and
+ending in `… [output truncated]` when it was cut. A running `shell_execute` shows its
+raw output from the start as it arrives, under **Output so far**, up to the same
+limit; past it, the last few lines appear below so progress stays visible. The
+model's result, which adds the `STDOUT:`/`STDERR:` sections and return code,
+replaces that output when the command ends. Ctrl+O keeps focus and your draft where
+they were; a transcript following the reply stays at the bottom, and one you
+scrolled up stays put. Output flows in the transcript as literal text, so the
+transcript's own scrolling and mouse selection cover it.
 
 Tool confirmations dock inline directly above the composer so the conversation
 transcript stays visible and scrollable while you decide. Shortcuts are **y**
@@ -232,7 +424,8 @@ Write rules exist only in the editor; `write_file` approvals are never saved.
 What asks for approval by default (before editor overrides or Allow all):
 
 - `read_file`, `list_files` and `search_files` run without asking inside the
-  directory `drove chat` was started in, and ask for anything outside it. Paths are
+  directory `drove chat` was started in and inside the directory of each skill
+  listed to the model, and ask for anything outside them. Paths are
   resolved first, so `..`, `~` and symlinks that lead out ask too; a recursive search or
   listing never follows a symlink out of the approved directories. When the chat
   talks to a server that is not this machine (`--endpoint`, or `--host` other than
@@ -288,15 +481,128 @@ and prevents any remaining calls or follow-up model request. New turns, session
 changes, and an explicit quit wait until that tool finishes. Closing the client
 stream does not guarantee that a remote backend immediately stops computation.
 
-Use `/save` to save a partial reply without stopping it. `/new`, `/clear`, and
-`/sessions` require the current reply (and any running tool) to finish or stop.
+Use `/save` to save a partial reply without stopping it. `/new`, `/clear`,
+`/fork`, and `/sessions` require the current reply (and any running tool) to finish or stop.
 
 To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips` and `/compact` take no arguments; `/new implementation plan` is rejected
-without changing the conversation.
+`/tips`, `/compact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
+`/image` take no arguments; `/new implementation plan` is rejected without changing
+the conversation.
+
+### Undo file changes: /undo and /diff
+
+Before each message you send, `drove chat` snapshots the files in its working
+directory, so you can take back what the model's `write_file` and
+`shell_execute` calls changed:
+
+- `/undo` restores the files to how they were before your last message, rewinds
+  the conversation to before that message, and puts the message back in the
+  composer to edit or resend (with its images, but without any shared `!` command
+  output). Files changed or deleted since are restored; files
+  created since are removed. Run it again to go back another turn, or use
+  `/undo N` to rewind the last N messages at once. It is refused while a reply
+  or tool is running; queued follow-ups are kept.
+- `/diff` shows what changed in the working directory since your last message;
+  `/diff all` shows everything since the conversation's first snapshot.
+- `/info` shows whether snapshots are on.
+
+Snapshots are commits in a private git repository under `snapshots_dir`
+(default `~/.local/share/drove/snapshots`), one per working directory. drove
+never touches your own repository: its HEAD, index, branches and stash stay as
+they were. Inside a git repository, your `.gitignore` rules apply; elsewhere,
+any `.gitignore` files in the directory do. Files over 1 MB, regenerable
+folders (`node_modules`, `.venv`, `venv`, `__pycache__`, `.mypy_cache`,
+`.pytest_cache`, `.ruff_cache`), nested repositories and anything ignored are not
+snapshotted, and `/undo` never writes or deletes them. Snapshots are skipped in
+directories with more than 50,000 files.
+
+Snapshots are **off** when the chat starts in your home directory or the
+filesystem root, when git is not installed, or with `snapshots = false` in the
+config; `/undo` then only rewinds the conversation and says why files were not
+changed. Snapshot ids are stored in the session, so `/undo` keeps working after
+`--resume` or `/sessions` in the same directory; conversations saved before this
+feature (or in another directory) rewind the conversation only.
+
+What `/undo` cannot reverse: anything outside the working directory (including
+files a shell command wrote elsewhere), skipped files (ignored, large or
+regenerable), network effects (requests sent, `git push`, deployments, package
+uploads), changes to your git repository's history or index made by commands
+such as `git commit`, ignore rules outside the directory (a parent `.gitignore`
+or `.git/info/exclude` changed during the turn), and running processes. The snapshot store is never pruned
+automatically; delete `snapshots_dir` to reclaim space.
+
+### File mentions and shell commands
+
+Type `@` at the start of the draft or after a space to pick a file from the
+working directory. The list narrows as you type (file-name matches first, then
+path matches, then scattered letters); **↑/↓** move, **Tab** or **Enter** insert
+the highlighted file's relative path in place of `@query`, and **Esc** closes
+the list. Only the path is inserted, not the file's content: the model opens it
+with `read_file` when it needs it, which keeps the context small. Inside a git
+repository the list follows git (tracked files plus untracked ones that
+`.gitignore` does not exclude); elsewhere it walks the directory, skipping hidden
+entries and dependency, cache and build directories (`node_modules`, `venv`,
+`__pycache__`, `build`, `dist`, `target`). It offers at most 5,000 files.
+
+Start a message with `!` to run the rest as a shell command, such as
+`!git status` or `!make test`. It runs at once, without an approval prompt, with
+**your** permissions: `/bin/sh -c` in the chat's working directory (the shell
+tool's runner, not your login shell, so aliases and shell-specific syntax are
+unavailable), with stdin read from `/dev/null`. The transcript shows the command
+and its output as it arrives; **Esc** stops it and kills everything it started.
+It is stopped after 600 seconds. The command line, its exit status and its
+output (stdout and stderr interleaved, capped at 60 KiB per command and 64 KiB
+together) are added in front of your **next message**, not sent on their own;
+the status row counts outputs waiting to go. Failed and timed-out commands are
+shared too; a command you stop with Esc is not. `/new`, `/clear`, a new-chat
+model switch and loading another conversation discard outputs not yet sent.
+
+- `!!cmd` runs the command and only shows its output: nothing is sent to the
+  model.
+- `\!` sends a literal leading `!`: `\!important` sends `!important`.
+- Commands cannot start while a reply is generating, and one runs at a time.
+  Messages you send while a command runs are queued until it finishes, so they
+  carry its output; stopping the command pauses them, like stopping a reply.
+  `/new`, `/clear`, `/sessions` and `/model` wait for it.
+
+Shared output becomes part of the conversation: it is saved in the session (a
+resumed conversation shows it in that message) and sent to the chat endpoint,
+which may be a remote server. Use `!!` for output you do not want to leave your
+machine.
+
+### Images
+
+Attach an image with `/image PATH` (quote paths with spaces, or pass several), or
+paste or drop the image file onto the composer: terminals paste dropped files as
+paths, and a paste naming only existing image files attaches them instead of
+inserting text. Each attachment appears as a one-row chip above the composer;
+click it, or focus it with Tab and press Delete, to remove it, and use
+`/image clear` to remove them all. `/image` alone lists attachments. The next
+message you send carries them as OpenAI `image_url` content parts; an image can
+be sent without text.
+
+PNG, JPEG, GIF and WebP files up to 10 MB are accepted, recognised by their
+content rather than their name. Missing files, other formats and larger files
+are rejected with the reason. Pasting image data from the clipboard is not
+supported; save it to a file first.
+
+When the endpoint's model list shows the active model without the `vision`
+capability, chat does not send images to it: attaching shows a note, and
+sending keeps your draft and the image chips in the composer with a note naming
+the model. Switch to a vision model with `/model`, or remove the images with
+`/image clear` and send the text. A queued message with images is checked again
+when its turn comes; if the model lacks vision by then, the queue pauses with a
+note instead of sending it. When capabilities are unknown (the model list is
+unreachable, the model is not listed, or no capabilities are reported), images
+are sent without a note.
+
+Saved sessions keep images as files in a `<session-id>.assets/` directory beside
+the session file, never as base64 inside it. Resuming shows each image as
+`[image: name.png]` and sends it again with the conversation. Switching models
+moves the images with the session, and deleting a session deletes them.
 
 ## Compacting the context
 
@@ -334,6 +640,59 @@ token usage and the context length; otherwise it does nothing. It runs between
 replies, so a single turn whose tool calls overflow the context is not rescued; use
 `/compact tools` and continue.
 
+## Headless chat
+
+`drove chat -p TASK` runs one task with the chat's tools and no interface, for
+scripts, git hooks and CI. The final assistant reply is printed on stdout; progress
+(each tool call and its outcome), denials and errors go to stderr, so
+`drove chat MODEL -p "say hi" > reply.txt` captures only the reply.
+
+```bash
+drove chat MODEL -p "Summarize README.md in three bullets"
+git diff | drove chat MODEL -p -            # read the task from stdin
+drove chat MODEL -r -p "Now write the tests" # continue the latest session
+drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
+```
+
+- **Model:** pass `MODEL` or set `default_model`. Headless mode never opens the
+  model picker or the TUI.
+- **Task:** `-p -` reads the whole of stdin as the task; stdin is read only then.
+- **Sessions:** every run is saved as a normal chat session, so `/sessions` in the
+  TUI shows it. `-r -p TASK` sends TASK as the next message of the latest session for
+  that model and endpoint (the same session `drove chat MODEL -r` would open), and
+  `-c -p TASK` continues the latest session started in this directory.
+  `-s` sets the system prompt of a new session, as in the TUI.
+- **Permissions:** nobody can answer an approval prompt, so a tool call that would
+  ask (see [Chat controls](#chat-controls)) is denied: the model receives a denial
+  result and can carry on, and stderr says `drove: denied TOOL ...`. A call runs only
+  if it needs no approval (for example, reads in the working directory with a local
+  endpoint), a saved `allowed_tools` grant covers it, or
+  `--dangerously-skip-permissions` is set. That means, without the flag:
+  `write_file` is always denied (it cannot be saved as a grant), `shell_execute` runs
+  only commands saved with **a** for the exact command and working directory, and
+  every read is denied with a remote endpoint. A `fetch_url` redirect to an origin
+  without a grant is refused the same way.
+- **`--json`:** stdout carries one JSON object per line, flushed as it happens, and
+  nothing else. The first event is `{"type": "session", "schema": 1, ...}` with
+  `session_id`, `model`, `endpoint`, `cwd`, `resumed` and `skip_permissions`. Then
+  come `text` and `thinking` events (`delta`), `tool_start` (`id`, `name`,
+  `arguments`), `tool_end` (`id`, `name`, `status`: `done`, `failed` or `denied`),
+  and `usage` (token counts per model request, when the endpoint reports them). The
+  last event is always `result`: `status` (`success`, `error` or `interrupted`),
+  `reply`, `session_id`, total `usage`, `error` and `exit_code`. `schema` changes only
+  when an existing field changes meaning; new event types and fields may be added.
+  Denials and errors are also written to stderr.
+- **Logging:** httpx request lines are kept off stderr unless `drove -v` is set.
+
+Exit codes: `0` the task finished (even if some tool calls were denied), `1` the run
+failed (for example, the server could not be reached or returned an error), `2` it
+could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
+saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
+started cannot be undone: Ctrl+C waits for it to finish (stderr says so), keeps its
+real result, and runs no further calls or model requests. An interrupted or failed
+run still saves what it has, with every tool call given a result, so `-r` can
+continue it.
+
 ## Chat presentation and copying
 
 Assistant replies render Markdown headings, lists and highlighted code blocks while
@@ -352,6 +711,25 @@ snippets, replacing the clipboard without a notification. Double- and triple-cli
 selections also copy exactly the text highlighted by the chat interface. Selections
 extending outside the transcript are ignored. Plain clicks and composer selections
 do not automatically copy.
+
+**Ctrl+F** opens a one-row find bar above the activity row. Typing searches the
+conversation case-insensitively — your messages, replies, reasoning, notes and errors,
+and each tool call's name, arguments, diff and result — and jumps to the newest match.
+Each matching part (a message's text, its reasoning, or one tool call) counts once,
+and the counter shows `i/n` in conversation order, or **no matches**. **Enter** or
+**F3** moves to the next older match and **Shift+Enter** or **Shift+F3** to the next
+newer one, wrapping at either end; Shift+Enter needs a terminal that reports it, so
+Shift+F3 is the portable choice. The view scrolls to the match and tints its message;
+folded reasoning or tool output containing the match is unfolded and stays open. **Esc**
+closes the bar and returns focus to the input with your draft intact — while a reply
+is streaming, that first Esc only closes find, and the next one stops the reply. Esc
+closes an open bar even after a click or Tab has moved focus back to the input.
+Ctrl+F again keeps the last query, selected so typing replaces it.
+
+**Alt+↑** and **Alt+↓** scroll the previous or next message you sent to the top of
+the view, relative to what is currently shown; Alt+↓ past your last message returns
+to the newest content. They work from the input without moving focus, so plain ↑/↓
+still move the cursor in a multi-line draft.
 
 Copying sends an OSC52 clipboard request to the terminal. The terminal must support
 and allow clipboard writes; macOS Terminal does not. For explicit copy actions, the

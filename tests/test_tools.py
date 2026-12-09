@@ -876,3 +876,94 @@ def test_shell_runs_in_the_approved_cwd(tmp_path, background):
                 break
             time.sleep(0.01)
     assert str(tmp_path) in result
+
+
+# ── run_user_command: the chat's !cmd ────────────────────────────────────────
+
+
+def test_user_command_runs_in_cwd_and_keeps_streams_interleaved(tmp_path: Path) -> None:
+    seen: list[str] = []
+    command = "pwd; sleep 0.1; echo err >&2; sleep 0.1; echo out"
+    result = tools.run_user_command(command, tmp_path, on_output=seen.append)
+
+    assert result.ok
+    assert result.outcome() == "exit 0"
+    assert result.output == f"{tmp_path}\nerr\nout\n"
+    assert "".join(seen) == result.output
+    assert result.as_context() == (
+        f"I ran this command in my shell (exit 0):\n$ {command}\n{result.output}"
+    )
+
+
+def test_user_command_reports_a_nonzero_exit(tmp_path: Path) -> None:
+    result = tools.run_user_command("echo partial; exit 3", tmp_path)
+
+    assert not result.ok
+    assert (result.status, result.returncode, result.outcome()) == ("exited", 3, "exit 3")
+    assert "(exit 3)" in result.as_context()
+    assert "partial" in result.as_context()
+
+
+def test_user_command_without_output_says_so(tmp_path: Path) -> None:
+    assert tools.run_user_command("true", tmp_path).as_context().endswith("$ true\n(no output)\n")
+
+
+def test_user_command_does_not_read_the_terminal(tmp_path: Path) -> None:
+    result = tools.run_user_command("cat; echo done", tmp_path, timeout=5)
+
+    assert result.ok
+    assert result.output == "done\n"
+
+
+def test_user_command_output_is_capped(tmp_path: Path) -> None:
+    result = tools.run_user_command(_python("print('x' * 300_000)"), tmp_path)
+
+    assert len(result.output.encode()) <= tools.USER_COMMAND_OUTPUT_LIMIT
+    assert result.output.endswith(TRUNCATION_NOTICE)
+    assert len(result.as_context().encode()) <= TOOL_OUTPUT_LIMIT
+
+
+# The exec form closes the shell's own pipes, so the run waits for the exit, not output.
+@pytest.mark.parametrize("redirect", ["", "; exec >/dev/null 2>&1"])
+def test_stopping_a_user_command_kills_it_and_keeps_partial_output(
+    tmp_path: Path, redirect: str
+) -> None:
+    import threading
+
+    pid_file = tmp_path / "pid"
+    stop = threading.Event()
+    threading.Timer(0.3, stop.set).start()
+    started = time.monotonic()
+    result = tools.run_user_command(
+        f"echo $$ > {pid_file}; echo before{redirect}; sleep 30", tmp_path, stop=stop
+    )
+
+    assert time.monotonic() - started < 5
+    assert (result.status, result.returncode, result.outcome()) == ("stopped", None, "stopped")
+    assert result.output == "before\n"
+    assert not _alive(int(pid_file.read_text()))
+
+
+def test_user_command_times_out(tmp_path: Path) -> None:
+    result = tools.run_user_command("echo early; sleep 30", tmp_path, timeout=0.5)
+
+    assert result.status == "timed out"
+    assert result.outcome() == "timed out after 0.5s"
+    assert result.output == "early\n"
+
+
+def test_a_command_that_closed_its_pipes_still_times_out(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    started = time.monotonic()
+    result = tools.run_user_command(
+        f"echo $$ > {pid_file}; exec >/dev/null 2>&1; sleep 30", tmp_path, timeout=0.5
+    )
+
+    assert time.monotonic() - started < 5
+    assert result.status == "timed out"
+    assert not _alive(int(pid_file.read_text()))
+
+    started = time.monotonic()
+    tool_result = _shell("exec >/dev/null 2>&1; sleep 30", timeout=1)
+    assert time.monotonic() - started < 5
+    assert tool_result == "Error: command timed out after 1 seconds"

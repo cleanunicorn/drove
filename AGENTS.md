@@ -315,7 +315,8 @@ src/drove/
   download_state.py    Per-model .drove-download.json record (incomplete/complete,
                        expected files and sizes)
   atomic_write.py      The one atomic file writer: exclusive temp file beside the
-                       target, rename into place, cleanup on failure
+                       target, rename into place (or link without replacing, for
+                       exports), cleanup on failure
   backend.py           Picks the backend per model: .gguf → llama-server,
                        .mlx → MLX worker, .onnx → built-in ASR worker,
                        .tts → TTS worker (overridable via `backend`);
@@ -355,17 +356,39 @@ src/drove/
   observe_tui.py       Textual TUI browser for observe logs
   observe_web.py (+ observe_web_static/)   Small web UI for observe logs
   chat_models.py       Chat catalog metadata and OpenAI-compatible model-list clients
+  chat_images.py       drove chat image attachments: magic-byte and size validation,
+                       dropped-path detection, content parts, payload data URLs
   model_picker.py      Searchable model picker shared by startup and chat
   tui/                 Modular CLI-native chat TUI (app, widgets, inline approvals,
-                       previews/diffs, modals, SSE stream client, styles)
-  sessions.py, tools.py, stats.py Chat session persistence, tool execution,
-                       token/process metrics
+                       previews/diffs, modals, find bar (find.py), SSE stream
+                       client, styles, notify.py long-turn bell/desktop
+                       notifications)
+  sessions.py, tools.py, stats.py Chat session persistence (directory, name,
+                       fork, lookup by id), tool execution (and the user's own
+                       `!cmd` runs), token/process metrics
+  file_mentions.py     drove chat `@file` picker: lists the working directory's files
+                       (git-aware, bounded walk otherwise) and fuzzy-matches them
   compaction.py        drove chat context compaction: /compact summary span (never
                        splits a tool call from its results), summary request,
                        /compact tools stubs; pure history rewriting, no I/O
+  input_history.py     drove chat sent-message history (↑/↓, Ctrl+R): capped,
+                       deduplicated JSON file written atomically, tolerant reads
+  session_export.py    Session transcripts as Markdown or self-contained HTML,
+                       written without overwriting (`/export`, `drove sessions export`)
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
+  chat_extensions.py   drove chat custom slash commands (commands/*.md, $ARGUMENTS)
+                       and skills (SKILL.md discovery, the system-message list)
+  project_context.py   drove chat project context: environment block, user and
+                       project AGENTS.md/CLAUDE.md discovery (capped, inside the
+                       git root), composed into the single system message
+  headless.py          `drove chat -p TASK`: the non-TUI tool loop (stream, policy
+                       decisions with no prompts — asking means denied — tool
+                       execution, session save), plain or `--json` event output
+  snapshots.py         Per-turn file snapshots of the chat's working directory in a
+                       private git repo (explicit GIT_DIR/WORK_TREE/INDEX_FILE; the
+                       user's repo is only read) behind chat /undo and /diff
   permissions.py       Staged chat approval editor (PermissionsModal): review tool
                        grants and stage changes; Apply scopes them to this
                        conversation (new/clear/model/session loads keep defaults)
@@ -377,7 +400,7 @@ src/drove/
                        (shared CLI presentation), download_progress.py
                        (terminal and redirected progress), quant_picker.py
                        (quantization previews and interactive picker),
-                       doctor.py (doctor, tune)
+                       doctor.py (doctor, tune), sessions.py (sessions export)
 scripts/release.py      Handwritten release notes promotion and retryable publication
 scripts/check_release.py  Disposable two-release rehearsal (`make release-check`)
 tests/                 pytest module and feature suites — see tests/
@@ -473,11 +496,17 @@ floor is enforced. New modules should ship with tests, including TUI modules
   health checks), `test_config.py`, `test_model_config.py`,
   `test_model_store.py`, `test_backend.py`, `test_asr_worker.py`,
   `test_downloader.py`, `test_gguf.py`, `test_prompt_cache.py`,
-  `test_observe.py`, `test_observe_web.py`, `test_proxy_observe.py`,
+  `test_observe.py`, `test_chat_extensions.py`, `test_observe_web.py`, `test_proxy_observe.py`,
   `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
-  `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
-  `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed
-  notes promotion and retryable publication), plus `test_workflows.py`
+  `test_input_history.py` and `test_tui_history.py` (chat input history),
+  `test_launchd.py`, `test_mlx_worker.py`, `test_chat_images.py` and
+  `test_tui_images.py` (chat image attachments), and the text-to-speech suites `test_tts_worker.py`,
+  `test_tts_integration.py`, `test_tts_download.py`, `test_snapshots.py` and
+  `test_tui_undo.py` (chat file snapshots, /undo, /diff), `test_release.py` (reviewed
+  notes promotion and retryable publication), `test_headless.py` (headless
+  `drove chat -p`), `test_session_export.py`, `test_cli_sessions.py` and
+  `test_tui_sessions.py` (continue, rename, fork, export, picker directory
+  filter), plus `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).
   the bar).
 - **Fixtures / stubs:** tests fake the backends (patched start/health, temp

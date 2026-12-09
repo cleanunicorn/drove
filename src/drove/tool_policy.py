@@ -1,6 +1,7 @@
 """Approval policy and output limits for the chat tools, independent of the TUI.
 
-The chat asks before a tool reads outside its working directory, before any read
+The chat asks before a tool reads outside its working directory (or a listed
+skill's directory), before any read
 when the model runs on a remote endpoint, before each file write or unapproved shell command,
 and before fetching from an origin (scheme, host and port) it has not been allowed
 to reach. "Allow for session" and "Allow always" record a :class:`Grant` scoped to
@@ -244,6 +245,9 @@ class PolicyContext:
     grants: frozenset[Grant] = frozenset()
     allow_all: bool = False
     managed: bool = False  # conversation editor may authorize shell/write rules
+    # Resolved directories of the skills listed to the model: reads there never ask on a
+    # local endpoint, like the working directory.
+    skill_roots: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -366,7 +370,7 @@ def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext) -> Decisio
             " to a remote server."
         )
         return Decision(prompt=True, grant=grant, reason=reason)
-    if target.is_relative_to(ctx.cwd):
+    if target.is_relative_to(ctx.cwd) or any(target.is_relative_to(r) for r in ctx.skill_roots):
         return _NO_PROMPT
     for granted in ctx.grants:
         if granted.tool == name and granted.directory is not None:
@@ -414,11 +418,12 @@ def fetch_origins(ctx: PolicyContext, approved: Grant | None) -> tuple[set[str],
 
 
 def read_roots(name: str, ctx: PolicyContext, approved: Grant | None) -> tuple[Path, ...]:
-    """Directories a read tool may open at execution: cwd and grants (local endpoints
-    only) plus the scope approved for this call."""
+    """Directories a read tool may open at execution: cwd, skill directories and grants
+    (local endpoints only) plus the scope approved for this call."""
     roots: list[Path] = []
     if not ctx.remote_endpoint:
         roots.append(ctx.cwd)
+        roots.extend(ctx.skill_roots)
         roots.extend(
             Path(g.directory)
             for g in sorted(ctx.grants, key=lambda g: g.directory or "")

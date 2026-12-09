@@ -7,11 +7,20 @@ import time
 import httpx
 
 from drove.chat_models import fetch_context_length, fetch_models_async
+from drove.file_mentions import list_files
 from drove.sessions import save_session
-from drove.tools import execute_tool
-from drove.tui.app import ChatApp, ChatTurn
+from drove.tools import execute_tool, run_user_command
+from drove.tui.app import ChatApp, ChatTurn, ShellRun
 from drove.tui.approval import InlineToolApproval, ToolConfirmationModal
-from drove.tui.modals import ChatDetails, CodePicker, LegacySessionConfirmation, SessionPicker
+from drove.tui.find import FindBar, FindInput, FindMatch, find_matches
+from drove.tui.modals import (
+    ChatDetails,
+    CodePicker,
+    HistorySearch,
+    LegacySessionConfirmation,
+    RenameSession,
+    SessionPicker,
+)
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
     CONTEXT_WARN_FRACTION,
@@ -37,15 +46,18 @@ from drove.tui.previews import (
 from drove.tui.stream import _chat_error, _http_error, stream_chat_events
 from drove.tui.styles import CSS
 from drove.tui.widgets import (
+    AttachmentChip,
     ChatInput,
     Message,
     QueuedMessage,
     QueuedPrompt,
+    ShellCommandEntry,
     ToolCallEntry,
     Transcript,
 )
 
 __all__ = [
+    "AttachmentChip",
     "CONTEXT_METER_CELLS",
     "CONTEXT_WARN_FRACTION",
     "CSS",
@@ -54,6 +66,10 @@ __all__ = [
     "ChatInput",
     "ChatTurn",
     "CodePicker",
+    "HistorySearch",
+    "FindBar",
+    "FindInput",
+    "FindMatch",
     "InlineToolApproval",
     "LegacySessionConfirmation",
     "Message",
@@ -64,7 +80,10 @@ __all__ = [
     "PERMISSIONS_OFF_TOOLTIP",
     "QueuedMessage",
     "QueuedPrompt",
+    "RenameSession",
     "SessionPicker",
+    "ShellCommandEntry",
+    "ShellRun",
     "TOOL_ARGUMENTS_PREVIEW",
     "TOOL_DENIED",
     "TOOL_OUTPUT_LINES",
@@ -83,9 +102,12 @@ __all__ = [
     "execute_tool",
     "fetch_context_length",
     "fetch_models_async",
+    "find_matches",
     "format_tool_body",
     "format_tool_target",
     "httpx",
+    "list_files",
+    "run_user_command",
     "save_session",
     "stream_chat_events",
     "summarize_result",

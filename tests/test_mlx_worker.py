@@ -18,7 +18,7 @@ import pytest
 from drove.backend import BACKEND_MLX, detect_backend
 from drove.cli.models import _detect_capabilities
 from drove.config import Config, load_config
-from drove.downloader import resolve_download
+from drove.downloader import is_mlx_repo, resolve_download
 from drove.hardware import HardwareProfile
 from drove.integrations import describe_model
 from drove.model_config import ModelConfig, load_model_config, set_model_config_key
@@ -202,6 +202,45 @@ def test_mlx_download_backend_flag_overrides_pipeline_tag_only(
     info.siblings = [siblings[0]]
     with pytest.raises(ValueError, match="needs config.json and a tokenizer"):
         resolve_download(repo, backend="mlx")
+
+
+@pytest.mark.parametrize(
+    ("repo_id", "expected"),
+    [
+        ("mlx-community/Qwen3-32B-4bit", True),
+        ("unsloth/Qwen4-35B-A3B-MLX-4bit", True),
+        ("lmstudio-community/Qwen3-30B-A3B-MLX-4bit", True),
+        ("org/model-mlx", True),
+        ("org/mlx_model", True),
+        ("org/model.mlx.4bit", True),
+        ("org/htmlx-4bit", False),
+        ("org/amlx-model", False),
+        ("org/raw-model", False),
+    ],
+)
+def test_is_mlx_repo_matches_standalone_mlx_name_token(repo_id: str, expected: bool) -> None:
+    assert is_mlx_repo(repo_id) is expected
+
+
+def test_mlx_repo_name_detected_without_hf_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    siblings = [
+        SimpleNamespace(rfilename="model-00001-of-00002.safetensors", size=100),
+        SimpleNamespace(rfilename="config.json", size=10),
+        SimpleNamespace(rfilename="tokenizer.json", size=10),
+    ]
+    info = SimpleNamespace(
+        siblings=siblings, tags=["safetensors", "unsloth"], library_name=None, pipeline_tag=None
+    )
+    monkeypatch.setattr("drove.downloader.HfApi.model_info", lambda self, repo, **kw: info)
+
+    plan = resolve_download("unsloth/Qwen4-35B-A3B-MLX-4bit")
+    assert plan.is_mlx is True
+    assert plan.file_names == ["model-00001-of-00002.safetensors"]
+
+    info.pipeline_tag = "image-text-to-text"
+    with pytest.raises(ValueError, match="--backend mlx"):
+        resolve_download("unsloth/Qwen4-35B-A3B-MLX-4bit")
+    assert resolve_download("unsloth/Qwen4-35B-A3B-MLX-4bit", backend="mlx").is_mlx is True
 
 
 def test_mlx_direct_draft_directory_counts_weight_shards(tmp_path: Path) -> None:

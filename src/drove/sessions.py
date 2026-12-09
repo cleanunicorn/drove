@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import re
+import shutil
 from collections.abc import Callable, Iterator
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 from uuid import uuid4
 
 import httpx
 
-from drove.atomic_write import write_text_atomic
+from drove.atomic_write import write_bytes_atomic, write_text_atomic
+from drove.chat_images import (
+    ASSET_NAME_RE,
+    MAX_IMAGE_BYTES,
+    content_text,
+    referenced_assets,
+    sniff_image,
+)
 from drove.model_store import is_within, validate_model_name
+from drove.project_context import compose_system_prompt
 from drove.tool_policy import cap_tool_messages
 
 logger = logging.getLogger(__name__)
@@ -29,6 +39,12 @@ _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # turns the role into a CSS class, so any other string would crash it.
 _MESSAGE_ROLES = frozenset({"system", "user", "assistant", "tool"})
 _COMPACTION_KINDS = frozenset({"summary", "tools"})
+
+# A session name replaces the derived title in the picker, /info and exports.
+MAX_SESSION_NAME = 120
+_MAX_CWD = 4096
+_FORK_SUFFIX = " (fork)"
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 Warn = Callable[[str], None]
 
@@ -60,6 +76,9 @@ class Session:
         updated_at: str | None = None,
         endpoint: str | None = None,
         compactions: list[dict[str, Any]] | None = None,
+        *,
+        cwd: str | None = None,
+        name: str | None = None,
     ) -> None:
         self.model = model
         self.id = session_id
@@ -70,6 +89,11 @@ class Session:
         self.compactions = compactions if compactions is not None else []
         self.system_prompt = system_prompt
         self.endpoint = session_endpoint(endpoint) if endpoint is not None else None
+        # Directory the chat was started in: used to match and display, never as a tool root.
+        self.cwd = validate_session_cwd(cwd) if cwd is not None else None
+        self.name = validate_session_name(name) or None if name is not None else None
+        #: Image bytes by asset name: attached this run, or already read from disk.
+        self.assets: dict[str, bytes] = {}
         now = datetime.now().isoformat(timespec="seconds")
         self.created_at = created_at or now
         self.updated_at = updated_at or now
@@ -82,10 +106,22 @@ class Session:
 
     @property
     def title(self) -> str:
-        """First user message, truncated, as a human-readable title."""
+        """The session's name, or its first user message, truncated."""
+        if self.name:
+            return self.name
+        return self.derived_title
+
+    @property
+    def derived_title(self) -> str:
+        """First user message, truncated, as a human-readable title.
+
+        Image-only messages fall back to their ``[image: name]`` placeholders.
+        """
         for m in self._all_messages():
             if m["role"] == "user":
-                text: str = m["content"].replace("\n", " ").strip()
+                content = m["content"]
+                raw = content_text(content, images=False) or content_text(content)
+                text = raw.replace("\n", " ").strip()
                 return text[:60] + ("…" if len(text) > 60 else "")
         return "(empty)"
 
@@ -94,16 +130,21 @@ class Session:
         return sum(1 for m in self._all_messages() if m["role"] == "user")
 
     def to_dict(self) -> dict[str, Any]:
-        data = {
+        data: dict[str, Any] = {
             "id": self.id,
             "model": self.model,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "system_prompt": self.system_prompt,
             "endpoint": self.endpoint,
-            # Tool results are capped here too, so a saved session never holds a larger one.
-            "messages": cap_tool_messages(self.messages),
         }
+        # Optional metadata is written only when set, so other sessions keep their format.
+        if self.cwd is not None:
+            data["cwd"] = self.cwd
+        if self.name is not None:
+            data["name"] = self.name
+        # Tool results are capped here too, so a saved session never holds a larger one.
+        data["messages"] = cap_tool_messages(self.messages)
         # Written only once a compaction happens, so other session files keep their bytes.
         if self.compactions:
             data["compactions"] = [
@@ -113,22 +154,108 @@ class Session:
         return data
 
 
-def new_session(
-    model: str, system_prompt: str | None = None, *, endpoint: str | None = None
-) -> Session:
+def validate_session_name(name: str) -> str:
+    """Return *name* trimmed; reject control characters and over-long names.
+
+    An empty result means "no name": the derived title is shown instead.
+    """
+    name = name.strip()
+    if _CONTROL_RE.search(name):
+        raise ValueError("Session names cannot contain control characters or line breaks.")
+    if len(name) > MAX_SESSION_NAME:
+        raise ValueError(f"Session names are limited to {MAX_SESSION_NAME} characters.")
+    return name
+
+
+def validate_session_cwd(cwd: str) -> str:
+    """Accept an absolute directory path without control characters."""
+    if not cwd or len(cwd) > _MAX_CWD or _CONTROL_RE.search(cwd) or not PurePath(cwd).is_absolute():
+        raise ValueError("'cwd' must be an absolute path")
+    try:
+        cwd.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("'cwd' must be valid UTF-8") from None
+    return cwd
+
+
+def _storable_cwd(cwd: str | Path | None) -> str | None:
+    """The directory to record, or None when its name cannot be stored (e.g. a tab in it)."""
+    if cwd is None:
+        return None
+    try:
+        return validate_session_cwd(str(cwd))
+    except ValueError:
+        return None
+
+
+def _new_session_id() -> str:
     # Microseconds keep ids in chronological order; the random suffix keeps two
     # chats started at the same instant (e.g. in two windows) in separate files.
-    session_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid4().hex[:8]}"
+    return f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid4().hex[:8]}"
+
+
+def new_session(
+    model: str,
+    system_prompt: str | None = None,
+    *,
+    endpoint: str | None = None,
+    context: str | None = None,
+    cwd: str | Path | None = None,
+) -> Session:
+    """Start an empty session whose one system message is *system_prompt* then *context*.
+
+    ``Session.system_prompt`` keeps only the user's own text, so a later ``/new``
+    in another folder composes that folder's context instead of this one's.
+    """
     messages: list[dict[str, Any]] = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
+    content = compose_system_prompt(system_prompt, context)
+    if content:
+        messages.append({"role": "system", "content": content})
     return Session(
         model=model,
-        session_id=session_id,
+        session_id=_new_session_id(),
         messages=messages,
         system_prompt=system_prompt,
         endpoint=endpoint,
+        cwd=_storable_cwd(cwd),
     )
+
+
+def fork_name(title: str) -> str:
+    """Name for a copy of a conversation titled *title*, kept within the name limit."""
+    base = title.strip()
+    if _CONTROL_RE.search(base):
+        base = _CONTROL_RE.sub(" ", base).strip()
+    base = base[: MAX_SESSION_NAME - len(_FORK_SUFFIX)].rstrip()
+    return f"{base}{_FORK_SUFFIX}" if base else _FORK_SUFFIX.strip()
+
+
+def fork_session(session: Session, sessions_dir: Path | None = None) -> Session:
+    """Return an independent copy of *session* under a new id.
+
+    The copy keeps the model, endpoint, directory, system prompt and compaction
+    archive; its messages are deep-copied so continuing one never changes the other.
+    With *sessions_dir*, the images its messages reference are loaded so the copy's
+    first save stores them beside it; an unreadable one stays a reference that is
+    sent as unavailable, as it would be in the original.
+    """
+    fork = Session(
+        model=session.model,
+        session_id=_new_session_id(),
+        messages=copy.deepcopy(session.messages),
+        system_prompt=session.system_prompt,
+        endpoint=session.endpoint,
+        compactions=copy.deepcopy(session.compactions),
+        cwd=session.cwd,
+        name=fork_name(session.title),
+    )
+    if sessions_dir is not None:
+        for asset in referenced_assets(fork.messages):
+            try:
+                fork.assets[asset] = read_asset(sessions_dir, session, asset)
+            except OSError, ValueError:
+                continue
+    return fork
 
 
 def _session_dir(sessions_dir: Path, model: str) -> Path:
@@ -165,11 +292,68 @@ def _session_path(sessions_dir: Path, model: str, session_id: str) -> Path:
     return path
 
 
-def save_session(sessions_dir: Path, session: Session) -> None:
-    """Write *session* atomically: readers see the old file or the new one, never a mix."""
+def _assets_dir(sessions_dir: Path, model: str, session_id: str) -> Path:
+    """``<session-id>.assets`` beside the session file: its image attachments."""
+    path = _session_path(sessions_dir, model, session_id)
+    return path.with_name(f"{session_id}.assets")
+
+
+def _asset_path(sessions_dir: Path, session: Session, asset: str) -> Path:
+    if not ASSET_NAME_RE.fullmatch(asset):
+        raise ValueError(f"Invalid image asset name {asset!r}.")
+    directory = _assets_dir(sessions_dir, session.model, session.id)
+    path = directory / asset
+    if directory.is_symlink() or path.is_symlink() or not is_within(sessions_dir, path):
+        raise ValueError(f"Image asset {path} is outside {sessions_dir}.")
+    return path
+
+
+def read_asset(sessions_dir: Path, session: Session, asset: str) -> bytes:
+    """Return one saved image's bytes, verified against its content-addressed name."""
+    if (cached := session.assets.get(asset)) is not None:
+        return cached
+    path = _asset_path(sessions_dir, session, asset)
+    with path.open("rb") as file:
+        data = file.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"Image asset {asset} is larger than the image limit.")
+    if hashlib.sha256(data).hexdigest() != asset.split(".", 1)[0] or (
+        sniff_image(data) != asset.rsplit(".", 1)[1]
+    ):
+        raise ValueError(f"Image asset {asset} does not match its name.")
+    session.assets[asset] = data
+    return data
+
+
+def _save_assets(sessions_dir: Path, session: Session) -> None:
+    """Write every referenced image this run holds that is not on disk yet."""
+    for asset in referenced_assets(session.messages):
+        path = _asset_path(sessions_dir, session, asset)
+        if path.exists() or (data := session.assets.get(asset)) is None:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_bytes_atomic(path, data)
+
+
+def _remove_assets(sessions_dir: Path, model: str, session_id: str) -> None:
+    directory = _assets_dir(sessions_dir, model, session_id)
+    if directory.is_symlink() or not is_within(sessions_dir, directory):
+        return
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def save_session(sessions_dir: Path, session: Session, *, touch: bool = True) -> None:
+    """Write *session* atomically: readers see the old file or the new one, never a mix.
+
+    Image attachments are written first, beside the session, so a saved session
+    never references an image that was held in memory but not yet stored.
+    *touch* stamps ``updated_at``; metadata-only edits such as a rename pass False.
+    """
     path = _session_path(sessions_dir, session.model, session.id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    session.updated_at = datetime.now().isoformat(timespec="seconds")
+    _save_assets(sessions_dir, session)
+    if touch:
+        session.updated_at = datetime.now().isoformat(timespec="seconds")
     text = json.dumps(session.to_dict(), indent=2, ensure_ascii=False)
     write_text_atomic(path, text)
 
@@ -186,14 +370,19 @@ def _check_message(message: Any) -> None:
     role = message.get("role") if isinstance(message, dict) else None
     if not isinstance(role, str) or role not in _MESSAGE_ROLES:
         raise ValueError(f"each message needs a 'role' from {sorted(_MESSAGE_ROLES)}")
-    if role == "user" and not isinstance(message.get("content"), str):
-        raise ValueError("user messages need text 'content'")
+    content = message.get("content")
+    if role == "user" and isinstance(content, list):
+        _check_parts(content)
+    elif role == "user" and not isinstance(content, str):
+        raise ValueError("user messages need text or content-part 'content'")
+    else:
+        _optional_str(message, "content")
     if role == "tool" and not isinstance(message.get("tool_call_id"), str):
         raise ValueError("tool messages need a string 'tool_call_id'")
-    _optional_str(message, "content")
     _optional_str(message, "thinking")
     _optional_str(message, "model")
     _optional_str(message, "summary")
+    _optional_str(message, "typed")
     tool_calls = message.get("tool_calls", [])
     if not isinstance(tool_calls, list):
         raise ValueError("'tool_calls' must be a list")
@@ -219,6 +408,24 @@ def _check_compaction(record: Any) -> None:
         raise ValueError("each compaction needs a 'messages' list")
     for message in messages:
         _check_message(message)
+
+
+def _check_parts(parts: list[Any]) -> None:
+    """Accept only text parts and content-addressed image references (never inline data)."""
+    if not parts:
+        raise ValueError("user content parts must not be empty")
+    for part in parts:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "text" and isinstance(part.get("text"), str):
+            continue
+        if (
+            kind == "image"
+            and isinstance(part.get("asset"), str)
+            and ASSET_NAME_RE.fullmatch(part["asset"])
+            and isinstance(part.get("name"), str)
+        ):
+            continue
+        raise ValueError("user content parts must be text or saved image references")
 
 
 def load_session(path: Path) -> Session:
@@ -249,6 +456,8 @@ def load_session(path: Path) -> Session:
         updated_at=_optional_str(data, "updated_at"),
         endpoint=_optional_str(data, "endpoint"),
         compactions=compactions,
+        cwd=_optional_str(data, "cwd"),
+        name=_optional_str(data, "name"),
     )
 
 
@@ -339,6 +548,47 @@ def list_all_sessions(
     return found
 
 
+def latest_session_in_directory(
+    sessions_dir: Path,
+    cwd: str | Path,
+    *,
+    endpoint: str,
+    model: str | None = None,
+    warn: Warn | None = None,
+) -> Session | None:
+    """Return the newest session started in *cwd* at *endpoint*, of any model (or *model*).
+
+    Sessions without a recorded directory or endpoint are never chosen.
+    """
+    directory = str(cwd)
+    for session in list_all_sessions(sessions_dir, endpoint=endpoint, warn=warn):
+        if session.cwd == directory and (model is None or session.model == model):
+            return session
+    return None
+
+
+def find_session(
+    sessions_dir: Path, ref: str, *, model: str | None = None, warn: Warn | None = None
+) -> Session:
+    """Return the one readable session (of *model*, if given) whose id equals or starts with *ref*.
+
+    Raises ``LookupError`` when no session or more than one matches.
+    """
+    ref = ref.strip()
+    if not ref:
+        raise LookupError("Pass a session id.")
+    sessions = [
+        s for s in list_all_sessions(sessions_dir, warn=warn) if model is None or s.model == model
+    ]
+    matches = [s for s in sessions if s.id == ref] or [s for s in sessions if s.id.startswith(ref)]
+    if not matches:
+        raise LookupError(f"No saved session matches '{ref}'.")
+    if len(matches) > 1:
+        listed = ", ".join(f"{s.id} ({s.model})" for s in matches[:5])
+        raise LookupError(f"'{ref}' matches more than one session: {listed}")
+    return matches[0]
+
+
 def relocate_session(
     sessions_dir: Path,
     session: Session,
@@ -359,6 +609,13 @@ def relocate_session(
     had_old_file = old_path.exists()
     has_turns = any(m.get("role") != "system" for m in session.messages)
     writer = save_fn or save_session
+    if had_old_file:
+        # Hold the images in memory so the save under the new model writes them there.
+        for asset in referenced_assets(session.messages):
+            try:
+                read_asset(sessions_dir, session, asset)
+            except OSError, ValueError:
+                pass
     stamped: list[dict[str, Any]] = []
     for msg in session.messages:
         if msg.get("role") == "assistant" and "model" not in msg:
@@ -367,9 +624,12 @@ def relocate_session(
     session.model = new_model
     if not had_old_file and not has_turns:
         return
+    had_new_assets = _assets_dir(sessions_dir, new_model, session.id).exists()
     try:
         writer(sessions_dir, session)
     except BaseException:
+        if not had_new_assets:
+            _remove_assets(sessions_dir, new_model, session.id)
         session.model = old_model
         for msg in stamped:
             msg.pop("model", None)
@@ -380,12 +640,15 @@ def relocate_session(
             old_path.unlink(missing_ok=True)
         except OSError:
             pass
+        else:
+            _remove_assets(sessions_dir, old_model, session.id)
 
 
 def delete_session(sessions_dir: Path, session: Session) -> bool:
-    """Remove *session*'s file if present inside *sessions_dir*; return True if deleted."""
+    """Remove *session*'s file and images inside *sessions_dir*; return True if deleted."""
     path = _session_path(sessions_dir, session.model, session.id)
     if path.is_symlink() or not is_within(sessions_dir, path) or not path.is_file():
         return False
     path.unlink()
+    _remove_assets(sessions_dir, session.model, session.id)
     return True

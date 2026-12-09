@@ -7,6 +7,15 @@
 - Fixed an intermittent CI failure in the proxy's speech timeout test, which
   could hit a connect timeout on a slow runner before the read timeout it checks.
 
+## v0.23.0 (2026-12-09)
+
+### Fixed
+
+- Recognized Hugging Face MLX repositories whose repo name contains a
+  standalone `mlx` token (such as `unsloth/*-MLX-*`) even when they lack an
+  `mlx` tag or `library_name`, and hinted at `--backend mlx` in the unsupported
+  repository error message.
+
 ## v0.22.0 (2026-12-09)
 
 ### Added
@@ -20,6 +29,103 @@
 - Added opt-in automatic compaction for `drove chat` (`tui_auto_compact`, off by
   default), which compacts after a reply once the reported context use reaches
   `tui_auto_compact_threshold` (default 80%) of the model's context length.
+- `drove chat` now starts each conversation with the working directory, git
+  root, OS and date, and with your own instructions from `AGENTS.md` beside
+  the config file. When the folder has an `AGENTS.md` (or `CLAUDE.md`) from the
+  git root down, the chat asks before sending it to the model; the answer can
+  be remembered per folder (`chat_project_context`), and the environment block
+  can be turned off with `chat_environment_context = false`. `/info` shows
+  which instructions are loaded.
+- `drove chat` now supports custom slash commands and skills. Each Markdown
+  file in `~/.config/drove/commands/` becomes `/name`, sending its text with
+  `$ARGUMENTS` replaced (front matter `description:` shows in autocomplete).
+  Skills (`~/.config/drove/skills/<name>/SKILL.md`) are listed to the model
+  one line each, and it reads them without an approval prompt; `/skills` lists
+  them and `/<skill>` asks the model to use one. A project's `.drove/commands/`,
+  `.agents/skills/` and `.drove/skills/` load only with its instructions.
+- Added full tool output on demand in `drove chat`: Ctrl+O expands every tool entry
+  to its complete output (exactly what the model received, up to 64 KiB with the
+  truncation notice) and folds them again, a running shell command streams all of
+  its output while expanded, and Enter on a focused entry opens just that one. The
+  choice applies to new calls and loaded sessions for the rest of the run.
+- `drove chat` now signals when a reply that ran longer than 30 seconds finishes
+  or fails, and when a tool approval starts waiting after that point, so you can
+  work in another window while a local model replies. Replies you stop yourself
+  stay silent. The new `chat_notify` setting picks the terminal bell (default), a
+  desktop notification (`system`, via `notify-send` or `osascript`, falling back
+  to the bell), or `off`; `chat_notify_after_seconds` changes the threshold.
+- Added input history to `drove chat`: ↑/↓ recall sent messages (restoring the
+  unsent draft past the newest), Ctrl+R searches them, ↑ in an empty composer takes
+  back the last queued message, and history persists across launches in the new
+  `chat_history_file` setting.
+- Added headless `drove chat MODEL -p TASK` for scripts, git hooks and CI: it
+  runs the task with the chat's tools, prints the final reply on stdout and
+  progress on stderr, and saves the run as a normal session. `-p -` reads the
+  task from stdin, `-r -p TASK` continues the latest session, and `--json`
+  writes one versioned JSON event per line. Tool calls that would ask for
+  approval are denied and reported on stderr unless `allowed_tools` grants them
+  or `--dangerously-skip-permissions` is set. Exit codes: 0 success, 1 error,
+  2 could not start, 130 interrupted.
+- Added find in conversation to `drove chat`: **Ctrl+F** opens a one-row find bar
+  that searches your messages, replies, reasoning, and tool arguments and results,
+  shows `i/n` matches, scrolls to and highlights each one (unfolding reasoning or
+  tool output that contains it), and steps older with Enter/F3 and newer with
+  Shift+Enter/Shift+F3. Esc closes it and returns to your draft unchanged.
+- Added **Alt+↑** / **Alt+↓** in `drove chat` to jump to the previous or next
+  message you sent.
+- Added reasoning controls to `drove chat`: `/effort low|medium|high|off` sets
+  the reasoning effort sent with each request, `/thinking off` asks models whose
+  template supports it to reply without thinking, and `/thinking show|fold|hide`
+  shows thinking in full, folded to one line, or hidden (hidden thinking is
+  still saved). Choices are remembered per model across launches and appear in
+  the header and Info; with the defaults, requests are unchanged.
+- Added `/undo` and `/diff` to `drove chat`. Before each message, the chat's
+  working directory is snapshotted into a private git store (never your own
+  repository), so `/undo` restores the files the model changed, rewinds the
+  conversation, and puts your message back in the composer; `/undo N` goes back
+  N messages. `/diff` shows file changes since your last message, and
+  `/diff all` since the conversation started. Ignored files, files over 1 MB and
+  regenerable folders such as `node_modules` are skipped; snapshots are off in
+  the home directory, and can be turned off with `snapshots = false`.
+- Added `@` file mentions to `drove chat`: typing `@` opens a fuzzy picker of
+  the working directory's files (respecting `.gitignore` in git repositories),
+  and choosing one inserts its relative path for the model to read.
+- Added `!cmd` shell passthrough to `drove chat`: `!git status` runs the
+  command in the working directory without an approval prompt, streams its
+  output into the transcript, and sends the command and its capped output with
+  your next message. `!!cmd` runs without sharing, Esc stops a running command,
+  and `\!` sends a literal `!`.
+- Added per-directory chat sessions: each new conversation records the
+  directory it was started in, and `drove chat --continue` (`-c`) reopens the
+  latest conversation started in the current directory with any model, even
+  when another project's is newer (`-c -p TASK` continues it headlessly). The
+  `/sessions` picker opens on this
+  directory's conversations, with **Ctrl+T** to show all directories.
+- Added `/rename NAME` (and **Ctrl+R** in the `/sessions` picker) to name a
+  conversation; the name replaces the first message as its title in the
+  picker, `/info` and exports.
+- Added `/fork` to continue in a copy of the current conversation while the
+  original stays as it was.
+- Added `/export [md|html] [PATH]` and `drove sessions export ID` to write a
+  conversation, including thinking, tool calls, tool results and turns
+  `/compact` summarised, to Markdown or a self-contained HTML page. Existing files are never overwritten unless
+  `--force` is passed.
+- Added image input to `drove chat`: attach PNG, JPEG, GIF or WebP files (up to
+  10 MB) with `/image PATH` or by pasting or dropping the file, review and
+  remove them as chips above the composer, and send them to vision models with
+  the next message. Chat does not send images to a model listed without
+  vision: it keeps the draft and images and says to switch models or remove
+  the images, and pauses a queued image message the same way. Saved
+  sessions keep images as files beside the session, show them as
+  `[image: name]` on resume, and send them again with the conversation
+  (including headless `-r -p` runs). `/undo` and taking back a queued message
+  put the images back above the composer, and `/fork` keeps them.
+
+### Fixed
+
+- Shell commands run by `drove chat` (the `shell_execute` tool) no longer
+  inherit the chat's terminal as stdin, so a command that waits for input ends
+  instead of competing with the chat for keystrokes.
 
 ## v0.21.0 (2026-12-08)
 

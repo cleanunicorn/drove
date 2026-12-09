@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from drove.atomic_write import stage_text, write_text_atomic
+from drove.atomic_write import stage_text, write_bytes_atomic, write_text_atomic, write_text_new
 
 
 def _mode(path: Path) -> int:
@@ -187,3 +187,79 @@ def test_missing_directory_is_not_created(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         write_text_atomic(tmp_path / "missing" / "f.json", "x")
     assert not (tmp_path / "missing").exists()
+
+
+def test_write_bytes_replaces_a_symlink_not_its_target(tmp_path: Path, umask_022: None) -> None:
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"keep")
+    link = tmp_path / "link"
+    link.symlink_to(victim)
+    write_bytes_atomic(link, b"a\r\nb", mode=0o777)
+    assert not link.is_symlink() and link.read_bytes() == b"a\r\nb"
+    assert victim.read_bytes() == b"keep"
+    assert _mode(link) == 0o755
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["link", "victim"]
+
+
+def test_failed_bytes_write_leaves_no_temp(tmp_path: Path) -> None:
+    target = tmp_path / "f.bin"
+    with patch("drove.atomic_write.os.replace", side_effect=OSError("boom")):
+        with pytest.raises(OSError, match="boom"):
+            write_bytes_atomic(target, b"x")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_new_creates_a_private_file_and_leaves_no_temp(
+    tmp_path: Path, umask_022: None
+) -> None:
+    target = tmp_path / "export.md"
+    write_text_new(target, "hello")
+    assert target.read_text() == "hello"
+    assert _mode(target) == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == ["export.md"]
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_write_new_never_replaces_a_file_or_symlink(tmp_path: Path, symlink: bool) -> None:
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    target = tmp_path / "export.md"
+    if symlink:
+        target.symlink_to(victim)
+    else:
+        target.write_text("keep")
+    with pytest.raises(FileExistsError):
+        write_text_new(target, "new")
+    assert victim.read_text() == "keep"
+    assert target.read_text() == "keep"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["export.md", "victim"]
+
+
+def test_write_new_falls_back_to_exclusive_create_without_hard_links(tmp_path: Path) -> None:
+    target = tmp_path / "export.md"
+    with patch("drove.atomic_write.os.link", side_effect=PermissionError("no links")):
+        write_text_new(target, "hello")
+        assert target.read_text() == "hello"
+        with pytest.raises(FileExistsError):
+            write_text_new(target, "again")
+    assert target.read_text() == "hello"
+    assert [p.name for p in tmp_path.iterdir()] == ["export.md"]
+
+
+def test_writes_bytes_privately_and_leaves_only_the_target(tmp_path: Path, umask_022: None) -> None:
+    target = tmp_path / "image.png"
+    target.write_bytes(b"old")
+    write_bytes_atomic(target, b"\x89PNG\r\n\x1a\n")
+    assert target.read_bytes() == b"\x89PNG\r\n\x1a\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert [path.name for path in tmp_path.iterdir()] == ["image.png"]
+
+
+def test_failed_bytes_replace_leaves_no_temp_and_keeps_the_target(tmp_path: Path) -> None:
+    target = tmp_path / "image.png"
+    target.write_bytes(b"old")
+    with patch("drove.atomic_write.os.replace", side_effect=OSError("boom")):
+        with pytest.raises(OSError):
+            write_bytes_atomic(target, b"new")
+    assert target.read_bytes() == b"old"
+    assert [path.name for path in tmp_path.iterdir()] == ["image.png"]

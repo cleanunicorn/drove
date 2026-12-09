@@ -138,6 +138,7 @@ ChatApp { background: $background; }
     border-left: solid $panel;
 }
 .tool-call { height: auto; }
+.shell-command { margin: 0 0 1 0; }
 .tool-call CollapsibleTitle { padding: 0; color: $text-muted; }
 .tool-call.-preparing CollapsibleTitle, .tool-call.-running CollapsibleTitle { color: $accent; }
 .tool-call.-pending CollapsibleTitle { color: $warning; }
@@ -159,6 +160,9 @@ ChatApp { background: $background; }
     border-left: dashed $panel;
 }
 .tool-call.-streaming .tool-output { display: block; }
+/* Expanded, the full output shows above; keep the tail only for progress past the cap. */
+.tool-call.-open.-streaming .tool-output { display: none; }
+.tool-call.-open.-streaming.-cut .tool-output { display: block; }
 
 /* ── Inline tool approval bar (keeps transcript visible!) ────────────────── */
 #approval-slot {
@@ -232,6 +236,42 @@ InlineToolApproval .message {
     color: $accent;
 }
 
+ProjectContextPrompt {
+    height: auto;
+    width: 100%;
+}
+ProjectContextPrompt .message {
+    margin: 0;
+    padding: 0;
+}
+#project-context-header {
+    color: $warning;
+    text-style: bold;
+    width: 100%;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#project-context-reason { color: $text-muted; }
+#project-context-actions {
+    height: auto;
+    width: 100%;
+}
+#project-context-actions Button {
+    width: auto;
+    min-width: 0;
+    height: 1;
+    border: none;
+    margin: 0 1 0 0;
+    padding: 0;
+    background: $panel;
+    color: $text;
+}
+#project-context-actions Button#load-once { color: $success; text-style: bold; }
+#project-context-actions Button:hover, #project-context-actions Button:focus {
+    background: $boost;
+    color: $accent;
+}
+
 /* ── Autocomplete, status, CLI composer, and single-line guidance ────────── */
 #autocomplete {
     display: none;
@@ -242,6 +282,24 @@ InlineToolApproval .message {
     border-left: solid $accent;
 }
 #autocomplete.visible { display: block; }
+
+#find-bar {
+    display: none;
+    height: 1;
+    padding: 0 1;
+}
+#find-bar.visible { display: block; }
+#find-glyph { width: auto; color: $accent; }
+#find-input {
+    width: 1fr;
+    height: 1;
+    border: none;
+    padding: 0;
+    background: $background;
+}
+#find-count { width: auto; margin-left: 1; color: $text-muted; }
+#find-count.-empty { color: $warning; }
+.message.find-current { background: $warning 15%; }
 
 #status-bar {
     display: none;
@@ -254,6 +312,18 @@ InlineToolApproval .message {
 #status-label { width: 1fr; text-overflow: ellipsis; text-wrap: nowrap; }
 
 #input-bar { height: auto; padding: 0 1; }
+#attachments { height: 1; display: none; }
+#attachments.visible { display: block; }
+.attachment-chip {
+    min-width: 0;
+    height: 1;
+    border: none;
+    background: transparent;
+    color: $accent;
+    padding: 0;
+    margin: 0 1 0 0;
+}
+.attachment-chip:hover, .attachment-chip:focus { color: $text; background: $surface; }
 #composer {
     height: auto;
     border-top: solid $panel;
@@ -312,7 +382,8 @@ ChatApp.short #user-input { max-height: 4; }
 ChatApp.short #tool-arguments-scroll { max-height: 4; }
 
 /* ── Unified CLI-native modals ───────────────────────────────────────────── */
-ChatDetails, CodePicker, SessionPicker, LegacySessionConfirmation, ToolConfirmationModal {
+ChatDetails, CodePicker, DiffViewer, SessionPicker, RenameSession, HistorySearch,
+LegacySessionConfirmation, ToolConfirmationModal {
     align: center middle;
 }
 #details-dialog {
@@ -328,6 +399,19 @@ ChatDetails, CodePicker, SessionPicker, LegacySessionConfirmation, ToolConfirmat
 #details-scroll { height: 1fr; overflow-x: hidden; }
 #details-content { width: 100%; }
 #close-details { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
+
+#diff-dialog {
+    width: 95%;
+    max-width: 120;
+    height: 85%;
+    background: $surface;
+    border: round $panel;
+    padding: 0 1;
+}
+#diff-title { text-style: bold; color: $accent; }
+#diff-scroll { height: 1fr; }
+#diff-content { width: auto; min-width: 100%; }
+#close-diff { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
 
 #code-dialog {
     width: 86%;
@@ -362,7 +446,44 @@ ChatDetails, CodePicker, SessionPicker, LegacySessionConfirmation, ToolConfirmat
     height: 2;
 }
 #session-table { height: 1fr; }
-#session-hint { color: $text-muted; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+#session-hint {
+    width: 100%;
+    color: $text-muted;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#rename-session-dialog {
+    width: 90%;
+    max-width: 80;
+    height: 5;
+    background: $surface;
+    border: round $accent;
+    padding: 0 1;
+}
+#rename-session-dialog .title { height: 1; text-style: bold; color: $accent; }
+#rename-session-input { border: none; background: $panel; padding: 0; height: 1; }
+#rename-session-hint { color: $text-muted; height: 1; }
+
+#history-dialog {
+    width: 90%;
+    max-width: 104;
+    height: 60%;
+    max-height: 24;
+    background: $surface;
+    border: round $accent;
+    padding: 0 1;
+}
+#history-search {
+    border: none;
+    border-bottom: solid $panel;
+    background: $surface;
+    padding: 0;
+    height: 2;
+}
+#history-list { height: 1fr; border: none; background: $surface; padding: 0; }
+#history-hint { color: $text-muted; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
 
 #legacy-session-dialog {
     width: 90%;

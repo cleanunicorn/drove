@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections import deque
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
+from textual.geometry import Offset
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
 from textual.widget import Widget
@@ -25,6 +29,26 @@ from textual.widgets import Button, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
 from textual.worker import Worker
 
+from drove.chat_extensions import (
+    AUTOCOMPLETE_DESCRIPTION_LIMIT,
+    CustomCommand,
+    Skill,
+    expand_command,
+    one_line,
+    skill_message,
+)
+from drove.chat_images import (
+    ImageAttachment,
+    ImageError,
+    content_images,
+    content_text,
+    load_image,
+    payload_messages,
+    referenced_assets,
+    resolve_path,
+    split_paths,
+    user_content,
+)
 from drove.chat_models import CatalogError
 from drove.compaction import (
     CompactionKind,
@@ -34,15 +58,45 @@ from drove.compaction import (
     summary_request,
     summary_span,
 )
-from drove.config import ChatHint, load_config, save_tui_completed_hints
+from drove.config import (
+    ChatHint,
+    ChatNotify,
+    ChatReasoning,
+    ReasoningEffort,
+    ThinkingDisplay,
+    load_config,
+    save_chat_reasoning,
+    save_project_context_choice,
+    save_tui_completed_hints,
+)
+from drove.file_mentions import fuzzy_match, mention_at
+from drove.input_history import add_entry, append_history, load_history
 from drove.model_picker import ModelPicker
 from drove.permissions import PermissionsModal
+from drove.project_context import ProjectContext, compose_system_prompt, estimate_tokens
+from drove.session_export import (
+    ExportFormat,
+    default_export_path,
+    export_format_for,
+    render_session,
+    write_export,
+)
 from drove.sessions import (
     Session,
+    fork_session,
     list_all_sessions,
     new_session,
+    read_asset,
     relocate_session,
     session_endpoint,
+    validate_session_name,
+)
+from drove.snapshots import (
+    RestoreResult,
+    SnapshotError,
+    SnapshotMissing,
+    SnapshotStore,
+    is_snapshot_id,
 )
 from drove.tool_policy import (
     Decision,
@@ -53,13 +107,27 @@ from drove.tool_policy import (
     decide,
     fetch_origins,
     is_local_endpoint,
+    normalize_command,
     origin_decision,
     parse_grants,
     read_roots,
 )
-from drove.tools import OriginApproval, ToolContext, ToolFailure
-from drove.tui.approval import _ALLOW_CHOICES, _SCOPED_CHOICES, InlineToolApproval
-from drove.tui.modals import ChatDetails, LegacySessionConfirmation, SessionPicker
+from drove.tools import OriginApproval, ToolContext, ToolFailure, UserCommandResult
+from drove.tui.approval import (
+    _ALLOW_CHOICES,
+    _SCOPED_CHOICES,
+    InlineToolApproval,
+    ProjectContextPrompt,
+)
+from drove.tui.find import FindBar
+from drove.tui.modals import (
+    ChatDetails,
+    DiffViewer,
+    HistorySearch,
+    LegacySessionConfirmation,
+    SessionPicker,
+)
+from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
     CONTEXT_WARN_FRACTION,
@@ -69,6 +137,7 @@ from drove.tui.previews import (
     PERMISSIONS_OFF_SHORT_LABEL,
     PERMISSIONS_OFF_TOOLTIP,
     TOOL_DENIED,
+    TOOL_OUTPUT_LINES,
     ToolOutputTail,
     _compact_tokens,
     _context_used,
@@ -77,13 +146,51 @@ from drove.tui.previews import (
 from drove.tui.stream import _chat_error, stream_chat_events
 from drove.tui.styles import CSS
 from drove.tui.widgets import (
+    AttachmentChip,
     ChatInput,
     Message,
     QueuedMessage,
     QueuedPrompt,
+    ShellCommandEntry,
     ToolCallEntry,
     Transcript,
 )
+
+DIFF_VIEW_MAX_LINES = 2000
+
+
+def _take_snapshot(store: SnapshotStore) -> tuple[str | None, str | None]:
+    """Snapshot in a worker thread; never raises, so the task's result is always retrieved."""
+    try:
+        return store.snapshot(), None
+    except SnapshotError as error:
+        return None, str(error)
+    except Exception as error:
+        return None, f"File snapshot failed: {error}"
+
+
+def _restore_summary(result: RestoreResult) -> str:
+    if not result.changed and not result.failed:
+        return "Files were already as they were then."
+    parts = []
+    if result.restored:
+        parts.append(f"restored {len(result.restored)} file(s)")
+    if result.removed:
+        parts.append(f"removed {len(result.removed)} created file(s)")
+    summary = ("Files: " + ", ".join(parts) + ".") if parts else ""
+    if result.failed:
+        summary += f" Could not restore: {', '.join(result.failed[:10])}"
+        if len(result.failed) > 10:
+            summary += f" (+{len(result.failed) - 10} more)"
+    return summary.strip()
+
+
+def _cap_diff(diff: str) -> str:
+    lines = diff.rstrip("\n").split("\n")
+    if len(lines) <= DIFF_VIEW_MAX_LINES:
+        return "\n".join(lines)
+    shown = "\n".join(lines[:DIFF_VIEW_MAX_LINES])
+    return f"{shown}\n… (+{len(lines) - DIFF_VIEW_MAX_LINES} more diff lines)"
 
 
 @dataclass
@@ -92,7 +199,10 @@ class ChatTurn:
     history: list[dict[str, Any]]
     text: str
     model: str = ""
+    images: tuple[ImageAttachment, ...] = ()
     started: bool = False
+    # Monotonic time the turn began sending; drives long-turn notifications
+    started_at: float | None = None
     stop_requested: bool = False
     record: dict[str, Any] = field(default_factory=lambda: {"role": "assistant", "content": ""})
     committed: bool = False
@@ -102,6 +212,27 @@ class ChatTurn:
     tool_output: ToolOutputTail | None = None
     # Entries shown while the model writes their calls, until they run or are dropped
     preparing: list[ToolCallEntry] = field(default_factory=list)
+    # The user message that started this turn; its file snapshot id is stored on it.
+    user_message: dict[str, Any] | None = None
+    snapshot_task: asyncio.Task[tuple[str | None, str | None]] | None = None
+
+
+@dataclass
+class ShellRun:
+    """A ``!cmd`` the user started: its transcript entry, live output, and stop signal."""
+
+    entry: ShellCommandEntry
+    tail: ToolOutputTail = field(default_factory=ToolOutputTail)
+    stop: threading.Event = field(default_factory=threading.Event)
+
+
+def _output_tail(output: str) -> str:
+    """The last lines of *output*, as the live view shows them."""
+    lines = output.rstrip("\n").split("\n")
+    shown = "\n".join(lines[-TOOL_OUTPUT_LINES:])
+    if len(lines) > TOOL_OUTPUT_LINES:
+        shown = "… earlier output omitted\n" + shown
+    return shown
 
 
 class ChatApp(App[None]):
@@ -126,6 +257,11 @@ class ChatApp(App[None]):
         Binding("ctrl+c", "quit", "Quit", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True, show=False),
         Binding("escape", "stop_generation", "Stop"),
+        Binding("ctrl+o", "toggle_tool_output", "Tool output", show=False),
+        # Priority: the composer's TextArea binds Ctrl+F to delete-word-right.
+        Binding("ctrl+f", "find", "Find", priority=True, show=False),
+        Binding("alt+up", "jump_user_message(-1)", "Previous prompt", show=False),
+        Binding("alt+down", "jump_user_message(1)", "Next prompt", show=False),
     ]
 
     is_generating: reactive[bool] = reactive(False)
@@ -141,8 +277,15 @@ class ChatApp(App[None]):
         theme: str = "textual-dark",
         api_key: str | None = None,
         skip_permissions: bool = False,
+        project_context: ProjectContext | None = None,
+        notify: ChatNotify = "bell",
+        notify_after_seconds: float = 30,
+        history_file: Path | None = None,
+        snapshots_dir: Path | None = None,
     ) -> None:
         super().__init__()
+        self._notify_mode: ChatNotify = notify
+        self._notify_after_seconds = notify_after_seconds
         self._base_url = base_url.rstrip("/")
         self._endpoint = session_endpoint(self._base_url)
         self._model = model
@@ -151,6 +294,12 @@ class ChatApp(App[None]):
         self._system_prompt = system_prompt
         self._api_key = api_key
         self._queue: deque[QueuedPrompt] = deque()
+        # Sent-message history (Up/Down, Ctrl+R); None keeps it for this run only.
+        self._history_file = history_file
+        self._sent: list[str] = load_history(history_file) if history_file is not None else []
+        self._recall_index: int | None = None  # entry shown in the composer while browsing
+        self._recall_draft = ""  # unsent text restored after Down past the newest entry
+        self._history_save_failed = False
         self._next_queue_id = 0
         self._queue_paused = False
         self._generation_worker: Worker[None] | None = None
@@ -166,6 +315,8 @@ class ChatApp(App[None]):
         self._context_length: int | None = None
         self._context_request = 0
         self._tool_seconds = 0
+        # Ctrl+O: tool entries open with full output, for the whole app run.
+        self._tool_output_expanded = False
         self._completed_hints: set[ChatHint] = set()
         self._hint_save_failed = False
         self._transcript_selection_started = False
@@ -173,6 +324,10 @@ class ChatApp(App[None]):
         self._auto_compact_threshold = 0.8
         self._compaction_task: asyncio.Task[str] | None = None
         self._compaction_stopped = False
+        # Per-model /effort and /thinking choices; read where used, so a model switch
+        # (picker, session load) needs no separate restore step.
+        self._reasoning: dict[str, ChatReasoning] = {}
+        self._thinking_display: ThinkingDisplay = "fold"
         if config_path is not None:
             try:
                 config = load_config(config_path)
@@ -182,6 +337,8 @@ class ChatApp(App[None]):
                 self._completed_hints.update(config.tui_completed_hints)
                 self._auto_compact = config.tui_auto_compact
                 self._auto_compact_threshold = config.tui_auto_compact_threshold
+                self._reasoning = dict(config.tui_reasoning)
+                self._thinking_display = config.tui_thinking_display
         self.theme = theme
         self._session_allowed_tools: set[str] = set()
         self._conversation_rules: frozenset[Grant] | None = None
@@ -190,8 +347,39 @@ class ChatApp(App[None]):
         # reset by /new, /model or loading a session, and never saved to allowed_tools.
         self._skip_permissions = skip_permissions
         self._cwd = Path.cwd().resolve()
+        # File snapshots before each user message, for /undo and /diff; None = off.
+        self._snapshots = (
+            SnapshotStore(snapshots_dir, self._cwd) if snapshots_dir is not None else None
+        )
         self._remote_endpoint = not is_local_endpoint(self._base_url)
         self._call_grant: Grant | None = None
+        # Project instruction files are sent only after the user agrees, once per run:
+        # None = not asked yet; a remembered choice for this folder answers up front.
+        self._project = project_context
+        self._project_choice: bool | None = False
+        if project_context is not None and project_context.has_project_content():
+            self._project_choice = (
+                None
+                if project_context.remembered is None
+                else project_context.remembered == "always"
+            )
+        self._project_prompt: ProjectContextPrompt | None = None
+        # `!cmd`: the running command, and finished ones waiting for the next message
+        self._shell_run: ShellRun | None = None
+        self._shell_context: list[str] = []
+        # Autocomplete shows slash commands or, after an @, the working directory's files
+        self._autocomplete_mode = "command"
+        self._mentioning = False
+        self._files: list[str] | None = None
+        self._files_loading = False
+        # Images waiting in the composer for the next message, by chip id.
+        self._attachments: list[tuple[int, ImageAttachment]] = []
+        self._next_attachment_id = 0
+        # Serializes chip rebuilds so overlapping refreshes never mount duplicate ids.
+        self._attachments_lock = asyncio.Lock()
+        # Capabilities of _capabilities_model from the catalog; None when unknown.
+        self._capabilities: tuple[str, ...] | None = None
+        self._capabilities_model: str | None = None
 
         if resume_session:
             if resume_session.model != model:
@@ -203,7 +391,13 @@ class ChatApp(App[None]):
             self._system_prompt = resume_session.system_prompt
             self._history = cap_tool_messages(resume_session.messages)
         else:
-            self._session = new_session(model, system_prompt, endpoint=self._endpoint)
+            self._session = new_session(
+                model,
+                system_prompt,
+                endpoint=self._endpoint,
+                context=self._context_text(),
+                cwd=self._cwd,
+            )
             self._history = list(self._session.messages)
 
     def _short_cwd(self) -> str:
@@ -218,8 +412,8 @@ class ChatApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
-            brand = Label(f"drove · {self._model}", id="brand", markup=False)
-            brand.tooltip = f"Active model: {self._model}"
+            brand = Label(self._brand_text(), id="brand", markup=False)
+            brand.tooltip = self._brand_tooltip()
             yield brand
             if self._skip_permissions:
                 badge = Label(PERMISSIONS_OFF_LABEL, id="permissions-off", markup=False)
@@ -256,6 +450,7 @@ class ChatApp(App[None]):
                         yield Button("/sessions", id="welcome-sessions", compact=True)
                         yield Button("/help", id="welcome-help", compact=True)
             yield Transcript(id="messages")
+        yield FindBar()
         yield Vertical(id="approval-slot")
         with Horizontal(id="status-bar"):
             yield Label("", id="activity-label", markup=False)
@@ -263,6 +458,7 @@ class ChatApp(App[None]):
         yield OptionList(id="autocomplete")
         with Vertical(id="input-bar"):
             yield Button("▸ resume queued", id="resume-queue", compact=True)
+            yield Horizontal(id="attachments")
             with Horizontal(id="composer"):
                 yield Label("❯ ", id="prompt-glyph", markup=False)
                 yield ChatInput(id="user-input", placeholder="Message…")
@@ -280,9 +476,44 @@ class ChatApp(App[None]):
 
         self.push_screen(ChatDetails(self._details_text()), focus_input)
 
+    # ── Find and prompt navigation ────────────────────────────────────────────
+
+    def action_find(self) -> None:
+        self._hide_autocomplete()
+        self.query_one(FindBar).open()
+
+    def _find_open(self) -> bool:
+        try:
+            return self.query_one(FindBar).is_open
+        except NoMatches:
+            return False
+
+    def on_find_bar_closed(self, event: FindBar.Closed) -> None:
+        self._focus_default_target()
+
+    def action_jump_user_message(self, direction: int) -> None:
+        """Scroll the previous (-1) or next (+1) prompt you sent to the top of the view."""
+        transcript = self.query_one(Transcript)
+        top = round(transcript.scroll_y)
+        prompts = [
+            (child.virtual_region.y, child)
+            for child in transcript.children
+            if isinstance(child, Message) and child.role == "user"
+        ]
+        if direction < 0:
+            target = next((m for y, m in reversed(prompts) if y < top), None)
+        else:
+            target = next((m for y, m in prompts if y > top), None)
+        if target is not None:
+            transcript.scroll_to_widget(target, animate=False, top=True, immediate=True)
+        elif direction > 0:
+            transcript.anchor()
+
     def _focus_default_target(self) -> None:
         if self._active_approval is not None and self._active_approval.is_mounted:
             self._active_approval.focus()
+        elif self._project_prompt is not None and self._project_prompt.is_mounted:
+            self._project_prompt.focus()
         else:
             self.query_one("#user-input", ChatInput).focus(scroll_visible=False)
 
@@ -361,6 +592,96 @@ class ChatApp(App[None]):
 
         if self._session.message_count > 0:
             self.call_after_refresh(self._replay_history)
+        else:
+            self.call_after_refresh(self._maybe_ask_project_context)
+            if self._project_choice and self._project is not None:
+                labels = ", ".join(self._project.project_labels())
+                self.notify(f"Loaded project instructions: {labels} (remembered for this folder)")
+
+    # ── Project context ─────────────────────────────────────────────────────────
+
+    def _context_text(self) -> str | None:
+        if self._project is None:
+            return None
+        return self._project.text(include_project=self._project_choice is True)
+
+    def _has_turns(self) -> bool:
+        return any(msg.get("role") != "system" for msg in self._history)
+
+    async def _maybe_ask_project_context(self) -> None:
+        """Ask once per run, before the first message of an empty conversation."""
+        project = self._project
+        if (
+            project is None
+            or self._project_choice is not None
+            or self._project_prompt is not None
+            or self._has_turns()
+        ):
+            return
+        prompt = ProjectContextPrompt(
+            project.project_labels(),
+            estimate_tokens(project.project_size()),
+            on_decide=self._decide_project_context,
+        )
+        self._project_prompt = prompt
+        slot = self.query_one("#approval-slot", Vertical)
+        await slot.mount(prompt)
+        slot.add_class("visible")
+        self._scroll_to_bottom()
+
+    def _decide_project_context(self, choice: str) -> None:
+        project = self._project
+        prompt, self._project_prompt = self._project_prompt, None
+        if project is None:
+            return
+        load = choice in {"load-once", "load-always"}
+        self._project_choice = load
+        if choice in {"load-always", "skip-always"}:
+            if self._config_path is None:
+                self.notify("No config file was supplied; this choice was not remembered.")
+            else:
+                try:
+                    save_project_context_choice(
+                        project.root, "always" if load else "never", self._config_path
+                    )
+                except Exception:
+                    self.notify(
+                        "Could not save this choice to the config file.", severity="warning"
+                    )
+        if not self._has_turns():
+            content = compose_system_prompt(self._system_prompt, self._context_text())
+            self._history = [{"role": "system", "content": content}] if content else []
+            self._session.messages = self._history
+        if load:
+            self.notify(f"Loaded project instructions: {', '.join(project.project_labels())}")
+        try:
+            self.query_one("#approval-slot", Vertical).remove_class("visible")
+        except NoMatches:
+            pass
+        if prompt is not None and prompt.is_mounted:
+            prompt.remove()
+        self._focus_default_target()
+
+    def _project_details(self) -> str:
+        project = self._project
+        if project is None:
+            return "Instructions: Not loaded"
+        loaded: list[str] = []
+        if project.user_file is not None:
+            loaded.append(str(project.user_file.path))
+        if self._project_choice:
+            loaded.extend(project.project_labels())
+        lines = [f"Instructions: {', '.join(loaded) if loaded else 'None'}"]
+        if project.has_project_content() and not self._project_choice:
+            state = "not asked yet" if self._project_choice is None else "skipped"
+            lines.append(f"Project instructions {state}: {', '.join(project.project_labels())}")
+        include = self._project_choice is True
+        lines.append(
+            f"Custom commands: {len(project.commands(include_project=include))}"
+            f" · Skills: {len(project.skills(include_project=include))}"
+        )
+        lines.append(f"Environment context: {'on' if project.environment else 'off'}")
+        return "\n".join(lines)
 
     async def _refresh_context_length(self) -> None:
         import drove.tui as _tui
@@ -387,7 +708,8 @@ class ChatApp(App[None]):
             role = msg["role"]
             if role in ("system", "tool"):
                 continue
-            content = msg.get("content") or ""
+            content = content_text(msg.get("content")) if role == "user" else msg.get("content")
+            content = content or ""
             msg_model = msg.get("model") or (self._session.model if role == "assistant" else None)
             if role == "assistant" and msg_model is not None:
                 if prev_assistant_model is not None and msg_model != prev_assistant_model:
@@ -400,6 +722,7 @@ class ChatApp(App[None]):
                 content,
                 stopped=bool(msg.get("stopped")),
                 model=msg_model,
+                thinking_display=self._thinking_display,
             )
             await self.query_one("#messages").mount(bubble)
 
@@ -413,7 +736,9 @@ class ChatApp(App[None]):
                 name = func.get("name", "")
                 arguments = func.get("arguments", "")
                 result = tool_results.get(tc.get("id", ""), "")
-                await bubble.append_tool_call(name, arguments, result)
+                await bubble.append_tool_call(
+                    name, arguments, result, expanded=self._tool_output_expanded
+                )
 
         self._scroll_to_bottom(force=True)
 
@@ -429,22 +754,103 @@ class ChatApp(App[None]):
         "/clear": "Clear current chat (starts new session)",
         "/save": "Save session now (auto-saves after each reply)",
         "/compact": "/compact [tools] — summarise older turns, or drop old tool output",
+        "/effort": "/effort [low|medium|high|off] — reasoning effort for this model",
+        "/thinking": "/thinking [on|off|show|fold|hide] — model thinking and how it shows",
+        "/rename": "/rename NAME — name this conversation",
+        "/fork": "Continue in a copy of this conversation; the original stays as it was",
+        "/export": "/export [md|html] [PATH] — write this conversation to a file",
+        "/image": "/image PATH — attach an image · /image clear",
         "/theme": "/theme [name] — list or set theme",
         "/tips": "/tips [off] — restart guidance or hide all tips",
+        "/skills": "List skills the model can use",
+        "/undo": "/undo [N] — restore files and rewind the last N messages",
+        "/diff": "/diff [all] — file changes since your last message (or session start)",
     }
+
+    def _custom_candidates(self) -> list[CustomCommand | Skill]:
+        """Every custom command and skill in precedence order.
+
+        The user's own commands and skills come before the project's, so a repository
+        can never take a name the user relies on; from the same place, commands come
+        before skills. Project entries count only once project instructions are loaded.
+        """
+        project = self._project
+        if project is None:
+            return []
+        candidates: list[CustomCommand | Skill] = [*project.user_commands, *project.user_skills]
+        if self._project_choice is True:
+            candidates.extend(project.project_commands)
+            candidates.extend(project.project_skills)
+        return candidates
+
+    def _custom_entries(self) -> dict[str, CustomCommand | Skill]:
+        """Usable custom commands and skills by ``/name``; built-in commands always win."""
+        entries: dict[str, CustomCommand | Skill] = {}
+        for item in self._custom_candidates():
+            key = f"/{item.name}"
+            if key not in self._COMMANDS:
+                entries.setdefault(key, item)
+        return entries
+
+    def _shadowed_entries(self) -> list[CustomCommand | Skill]:
+        """Custom commands and skills hidden by a built-in or an earlier entry's name."""
+        used = self._custom_entries()
+        return [item for item in self._custom_candidates() if used.get(f"/{item.name}") is not item]
+
+    def _custom_message(self, text: str) -> str | None:
+        """The message a custom ``/name args`` sends; None when *text* is not custom."""
+        parts = text.split(None, 1)
+        entry = self._custom_entries().get(parts[0].lower())
+        if entry is None:
+            return None
+        arguments = parts[1].strip() if len(parts) > 1 else ""
+        if isinstance(entry, Skill):
+            return skill_message(entry, arguments)
+        return expand_command(entry, arguments) or ""
 
     def _command_error(self, text: str) -> str | None:
         parts = text.split(None, 1)
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd not in self._COMMANDS:
+            if cmd in self._custom_entries():
+                return None
             return f"Unknown command '{cmd}'. Try /help, or start with // to send literal text."
-        if arg and cmd not in {"/theme", "/tips", "/compact"}:
+        if arg and cmd not in {
+            "/theme",
+            "/tips",
+            "/compact",
+            "/effort",
+            "/thinking",
+            "/undo",
+            "/diff",
+            "/rename",
+            "/export",
+            "/image",
+        }:
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
         if cmd == "/compact" and arg not in {"", "tools"}:
             return "Use /compact to summarise older turns or /compact tools to drop old output."
+        if cmd == "/effort" and arg.lower() not in {"", "off", *self._EFFORTS}:
+            return "Use /effort low, medium or high, or /effort off to send no effort."
+        if cmd == "/thinking" and arg.lower() not in {"", "on", "off", *self._DISPLAYS}:
+            return (
+                "Use /thinking on or off to ask the model to think, "
+                "or /thinking show, fold or hide to change how thinking is shown."
+            )
         if cmd == "/tips" and arg not in {"", "off"}:
             return "Use /tips to restart guidance or /tips off to hide it."
+        if cmd == "/undo" and arg and not (arg.isdigit() and int(arg) > 0):
+            return "Use /undo to rewind your last message, or /undo N for the last N."
+        if cmd == "/diff" and arg not in {"", "all"}:
+            return "Use /diff for changes since your last message, or /diff all for the session."
+        if cmd == "/rename":
+            if not arg:
+                return "Use /rename NAME to name this conversation."
+            try:
+                validate_session_name(arg)
+            except ValueError as exc:
+                return str(exc)
         if cmd == "/theme" and len(arg.split()) > 1:
             return "Use /theme to list themes, or /theme NAME to choose one."
         if cmd == "/theme" and arg and arg not in self.available_themes:
@@ -452,8 +858,6 @@ class ChatApp(App[None]):
         return None
 
     async def _dispatch_command(self, text: str) -> None:
-        import drove.tui as _tui
-
         if error := self._command_error(text):
             await self._show_note(error)
             return
@@ -461,7 +865,17 @@ class ChatApp(App[None]):
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        if self.is_generating and cmd in {"/new", "/clear", "/sessions"}:
+        if self._shell_run is not None and cmd in {
+            "/new",
+            "/clear",
+            "/sessions",
+            "/model",
+            "/fork",
+        }:
+            await self._show_note("Wait for the command to finish, or stop it with Esc, first.")
+            return
+
+        if self.is_generating and cmd in {"/new", "/clear", "/sessions", "/fork"}:
             await self._show_note(
                 "Stop the reply and wait for any running tool before changing sessions."
             )
@@ -490,34 +904,68 @@ class ChatApp(App[None]):
             await self._compact("tools" if arg == "tools" else "summary")
             if not self._quit_requested:
                 await self._dispatch_queued()
+        elif cmd == "/undo":
+            await self._undo(int(arg) if arg else 1)
+        elif cmd == "/diff":
+            await self._show_diff(everything=arg == "all")
         elif cmd == "/tips":
             self._completed_hints = set(self._HINTS) if arg == "off" else set()
             self._save_hint_progress()
             self._update_guidance()
+        elif cmd == "/skills":
+            await self._show_note(self._skills_note())
         elif cmd == "/help":
             self._learn_hint("commands")
             lines = "\n".join(f"  {k:<12} {v}" for k, v in self._COMMANDS.items())
             await self._show_note(
                 f"Available commands:\n{lines}\n\n"
+                f"{self._custom_help()}"
                 "Enter send · Shift+Enter newline · Esc stop reply\n"
                 "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
+                "Project instructions: y load · n/Esc skip · a always here · x never here\n"
+                "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
+                "↑ in an empty composer takes back the last queued message\n"
                 "Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
-                "Start with // to send literal text beginning with /"
+                "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
+                "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
+                "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
+                "Paste or drop an image file to attach it · Delete removes a focused image\n"
+                "Start with // to send literal text beginning with /\n"
+                "@ picks a file path from the working directory (Tab/Enter insert, Esc closes)\n"
+                "!cmd runs cmd with /bin/sh here and sends its output with your next message\n"
+                "!!cmd runs it without sharing · Esc stops it · \\! sends a literal !"
             )
 
         elif cmd == "/model":
             await self._choose_model()
 
+        elif cmd == "/effort":
+            await self._set_effort(arg.lower())
+
+        elif cmd == "/thinking":
+            await self._set_thinking(arg.lower())
+
+        elif cmd == "/image":
+            await self._image_command(arg)
+
         elif cmd in ("/clear", "/new"):
             await self.query_one("#messages").remove_children()
-            self._session = new_session(self._model, self._system_prompt, endpoint=self._endpoint)
+            self._session = new_session(
+                self._model,
+                self._system_prompt,
+                endpoint=self._endpoint,
+                context=self._context_text(),
+                cwd=self._cwd,
+            )
             self._history = list(self._session.messages)
+            self._shell_context.clear()
             self._clear_queue()
             self._reset_permissions()
             self._last_speed = self._last_ttft = None
             self._last_usage = {}
             self._update_status()
+            await self._maybe_ask_project_context()
 
         elif cmd == "/sessions":
             warnings: list[str] = []
@@ -533,14 +981,19 @@ class ChatApp(App[None]):
             if not sessions:
                 await self._show_note("No saved conversations for this endpoint.")
                 return
-            result = await self.push_screen_wait(
-                SessionPicker(
-                    sessions,
-                    current_model=self._model,
-                    sessions_dir=self._sessions_dir,
-                    active_session_id=self._session.id,
-                )
+            picker = SessionPicker(
+                sessions,
+                current_model=self._model,
+                sessions_dir=self._sessions_dir,
+                active_session_id=self._session.id,
+                cwd=str(self._cwd),
             )
+            result = await self.push_screen_wait(picker)
+            # The picker renames its own copies; keep the open conversation's name in step
+            # so the next autosave does not undo a rename made there.
+            key = (self._session.model, self._session.id)
+            if key in picker.renamed:
+                self._session.name = picker.renamed[key]
             if result is not None:
                 if result.endpoint is None and not await self.push_screen_wait(
                     LegacySessionConfirmation(self._endpoint)
@@ -567,17 +1020,262 @@ class ChatApp(App[None]):
 
         elif cmd == "/save":
             try:
-                if self._turn is not None:
-                    self._save_turn(self._turn, include_draft=True)
-                else:
-                    _tui.save_session(self._sessions_dir, self._session)
+                self._save_current()
             except Exception as error:
                 await self._show_note(f"Could not save the session: {error}")
             else:
                 await self._show_note(f"Session saved  ({self._session.id})")
 
+        elif cmd == "/rename":
+            await self._rename(arg)
+
+        elif cmd == "/fork":
+            await self._fork()
+
+        elif cmd == "/export":
+            await self._export(arg)
+
         else:
             await self._show_note(f"Unknown command '{cmd}'. Try /help.")
+
+    def _custom_help(self) -> str:
+        """The /help section for custom commands and skills, with a blank line after it."""
+        commands = [
+            (key, entry)
+            for key, entry in self._custom_entries().items()
+            if isinstance(entry, CustomCommand)
+        ]
+        lines: list[str] = []
+        if commands:
+            lines.append("Custom commands:")
+            lines.extend(
+                f"  {key:<12} {entry.description or entry.path}" for key, entry in commands
+            )
+        skills = [key for key, entry in self._custom_entries().items() if isinstance(entry, Skill)]
+        if skills:
+            lines.append(f"Skills (/skills to list): {' '.join(skills)}")
+        shadowed = self._shadowed_entries()
+        if shadowed:
+            lines.append("Ignored (name already taken):")
+            lines.extend(f"  /{item.name}  {item.path}" for item in shadowed)
+        return "\n".join(lines) + "\n\n" if lines else ""
+
+    def _skills_note(self) -> str:
+        project = self._project
+        include = self._project_choice is True
+        skills = project.skills(include_project=include) if project is not None else []
+        if not skills:
+            hidden = project is not None and project.project_skills and not include
+            note = "No skills found. Add skills/<name>/SKILL.md beside the config file."
+            if hidden:
+                note += " The project's skills load with its instructions."
+            return note
+        entries = self._custom_entries()
+        lines = ["Skills (the model reads one when relevant):"]
+        for skill in skills:
+            usable = entries.get(f"/{skill.name}") is skill
+            command = f"/{skill.name}" if usable else f"{skill.name} (name taken)"
+            lines.append(f"  {command} — {skill.description}\n      {skill.path}")
+        return "\n".join(lines)
+
+    # ── Reasoning controls ─────────────────────────────────────────────────────
+
+    _EFFORTS: tuple[ReasoningEffort, ...] = ("low", "medium", "high")
+    _DISPLAYS: tuple[ThinkingDisplay, ...] = ("show", "fold", "hide")
+
+    def _reasoning_prefs(self, model: str) -> tuple[ReasoningEffort | None, bool]:
+        prefs = self._reasoning.get(model, {})
+        return prefs.get("effort"), prefs.get("thinking", True)
+
+    def _reasoning_options(self, model: str) -> dict[str, Any]:
+        """Request fields for *model*'s choices; empty (request unchanged) by default.
+
+        Thinking off wins over a stored effort: llama-server hands a non-"none"
+        ``reasoning_effort`` to the chat template, which could turn thinking back on.
+        """
+        effort, thinking = self._reasoning_prefs(model)
+        if not thinking:
+            return {"chat_template_kwargs": {"enable_thinking": False}}
+        if effort is not None:
+            return {"reasoning_effort": effort}
+        return {}
+
+    def _reasoning_summary(self) -> str:
+        effort, thinking = self._reasoning_prefs(self._model)
+        parts = [] if effort is None else [f"effort {effort}"]
+        if not thinking:
+            parts.append("thinking off")
+        return " · ".join(parts)
+
+    def _brand_text(self) -> str:
+        summary = self._reasoning_summary()
+        return f"drove · {self._model}" + (f" · {summary}" if summary else "")
+
+    def _brand_tooltip(self) -> str:
+        summary = self._reasoning_summary()
+        return f"Active model: {self._model}" + (f" ({summary})" if summary else "")
+
+    async def _set_effort(self, arg: str) -> None:
+        effort, thinking = self._reasoning_prefs(self._model)
+        if not arg:
+            current = effort or "off (not sent)"
+            await self._show_note(
+                f"Reasoning effort for {self._model}: {current}\n"
+                "Use /effort low, medium or high, or /effort off."
+            )
+            return
+        new_effort: ReasoningEffort | None = next((e for e in self._EFFORTS if e == arg), None)
+        warning = self._store_reasoning(new_effort, thinking)
+        label = f"set to {new_effort}" if new_effort else "off; no effort is sent"
+        note = f"Reasoning effort {label} for {self._model}."
+        if new_effort and not thinking:
+            note += " Thinking is off, so the effort is not sent until /thinking on."
+        await self._show_note(f"{note} {warning}" if warning else note)
+
+    async def _set_thinking(self, arg: str) -> None:
+        effort, thinking = self._reasoning_prefs(self._model)
+        if not arg:
+            state = "on (model default)" if thinking else "off (enable_thinking=false)"
+            await self._show_note(
+                f"Thinking for {self._model}: {state}\n"
+                f"Display: {self._thinking_display}\n"
+                "Use /thinking on or off, or /thinking show, fold or hide."
+            )
+            return
+        display = next((d for d in self._DISPLAYS if d == arg), None)
+        if display is not None:
+            self._thinking_display = display
+            for bubble in self.query(Message):
+                bubble.set_thinking_display(display)
+            warning = self._save_config_value("tui_thinking_display", display)
+            note = f"Thinking display set to {display}."
+            await self._show_note(f"{note} {warning}" if warning else note)
+            return
+        warning = self._store_reasoning(effort, arg == "on")
+        note = (
+            f"Thinking on for {self._model}; the model decides."
+            if arg == "on"
+            else f"Thinking off for {self._model}; models whose template reads "
+            "enable_thinking reply without thinking."
+        )
+        await self._show_note(f"{note} {warning}" if warning else note)
+
+    def _store_reasoning(self, effort: ReasoningEffort | None, thinking: bool) -> str | None:
+        """Apply *model*'s choice now and save it; return a warning when it was not saved."""
+        model = self._model
+        entry: ChatReasoning = {}
+        if effort is not None:
+            entry["effort"] = effort
+        if not thinking:
+            entry["thinking"] = False
+        if entry:
+            self._reasoning[model] = entry
+        else:
+            self._reasoning.pop(model, None)
+        self._update_status()
+        if self._config_path is None:
+            return "Not saved: no config file was supplied."
+        try:
+            save_chat_reasoning(model, effort, thinking, self._config_path)
+        except Exception:
+            return "Warning: could not save it; it applies until you quit."
+        return None
+
+    def _save_config_value(self, key: str, value: Any) -> str | None:
+        if self._config_path is None:
+            return "Not saved: no config file was supplied."
+        try:
+            from drove.config import set_config_value
+
+            set_config_value(key, value, self._config_path)
+        except Exception:
+            return "Warning: could not save it; it applies until you quit."
+        return None
+
+    def _save_current(self) -> None:
+        """Save the open conversation, including a reply still being written."""
+        import drove.tui as _tui
+
+        if self._turn is not None and self._turn.session is self._session:
+            self._save_turn(self._turn, include_draft=True)
+        else:
+            _tui.save_session(self._sessions_dir, self._session)
+
+    async def _rename(self, name: str) -> None:
+        previous = self._session.name
+        self._session.name = validate_session_name(name)
+        if self._session.message_count > 0:
+            try:
+                self._save_current()
+            except Exception as error:
+                self._session.name = previous
+                await self._show_note(f"Could not save the new name: {error}")
+                return
+        self._update_status()
+        await self._show_note(f"Conversation renamed to “{self._session.name}”.")
+
+    async def _fork(self) -> None:
+        import drove.tui as _tui
+
+        if self._queue:
+            await self._show_note("Send or clear pending prompts before forking.")
+            return
+        if self._session.message_count == 0:
+            await self._show_note("Nothing to fork yet: send a message first.")
+            return
+        self._session.messages = self._history
+        try:
+            # Forking is not activity in the original: keep its place in the picker.
+            _tui.save_session(self._sessions_dir, self._session, touch=False)
+            fork = fork_session(self._session, self._sessions_dir)
+            _tui.save_session(self._sessions_dir, fork)
+        except Exception as error:
+            await self._show_note(f"Could not fork the conversation: {error}")
+            return
+        self._session = fork
+        self._history = fork.messages
+        self._update_status()
+        await self._show_note(
+            f"Forked into “{fork.title}”. Replies now continue the copy; "
+            "the original is unchanged under /sessions."
+        )
+
+    def _export_target(self, arg: str) -> tuple[ExportFormat, Path | None]:
+        """Parse ``[md|html] [PATH]``; a relative PATH is inside the chat's directory."""
+        fmt: str | None = None
+        rest = arg.strip()
+        head, _, tail = rest.partition(" ")
+        if head.lower() in {"md", "html", "markdown"}:
+            fmt, rest = head, tail.strip()
+        path = Path(rest).expanduser() if rest else None
+        if path is not None and not path.is_absolute():
+            path = self._cwd / path
+        return export_format_for(path, fmt), path
+
+    async def _export(self, arg: str) -> None:
+        fmt, path = self._export_target(arg)
+        snapshot = Session(
+            self._session.model,
+            self._session.id,
+            list(self._history),
+            self._session.system_prompt,
+            self._session.created_at,
+            self._session.updated_at,
+            self._session.endpoint,
+            cwd=self._session.cwd,
+            name=self._session.name,
+        )
+        path = path or default_export_path(snapshot, fmt, self._cwd)
+        text = render_session(snapshot, fmt)
+        try:
+            await asyncio.to_thread(write_export, path, text)
+        except FileExistsError:
+            await self._show_note(f"{path} already exists. Choose another path: /export {fmt} PATH")
+            return
+        except OSError as error:
+            await self._show_note(f"Could not export the conversation: {error}")
+            return
+        await self._show_note(f"Exported to {path}")
 
     async def _choose_model(self) -> None:
         import drove.tui as _tui
@@ -617,10 +1315,18 @@ class ChatApp(App[None]):
                         )
                         return
                 system_prompt = self._session.system_prompt
-                self._session = new_session(selected, system_prompt, endpoint=self._endpoint)
+                self._session = new_session(
+                    selected,
+                    system_prompt,
+                    endpoint=self._endpoint,
+                    context=self._context_text(),
+                    cwd=self._cwd,
+                )
                 self._system_prompt = system_prompt
                 self._history = list(self._session.messages)
+                self._shell_context.clear()
                 await self.query_one("#messages").remove_children()
+                await self._maybe_ask_project_context()
             else:
                 try:
                     relocate_session(
@@ -638,6 +1344,10 @@ class ChatApp(App[None]):
                     await self._show_note(f"Switched model to {selected}")
 
             self._model = selected
+            self._capabilities_model = selected
+            self._capabilities = next(
+                (model.capabilities for model in models if model.id == selected), None
+            )
             self._context_request += 1
             self._context_length = next(
                 (model.context_length for model in models if model.id == selected), None
@@ -655,6 +1365,122 @@ class ChatApp(App[None]):
         await self.query_one("#messages").mount(bubble)
         self._update_status()
         self._scroll_to_bottom()
+
+    # ── File snapshots (/undo, /diff) ──────────────────────────────────────────
+
+    def _snapshot_off_reason(self) -> str | None:
+        if self._snapshots is None:
+            return "File snapshots are off (snapshots = false in the config)."
+        return self._snapshots.disabled
+
+    async def _await_snapshot(self, turn: ChatTurn) -> None:
+        """Wait for this turn's file snapshot and record its id on the user message.
+
+        Tools never run before the snapshot is taken, so /undo can restore what they change.
+        """
+        task = turn.snapshot_task
+        if task is None:
+            return
+        snapshot_id, error = await asyncio.shield(task)
+        if turn.snapshot_task is not task:
+            return
+        turn.snapshot_task = None
+        message = turn.user_message
+        if snapshot_id is not None and message is not None:
+            message["snapshot"] = snapshot_id
+        elif error is not None:
+            await self._show_note(f"{error}\n/undo will not restore files for this message.")
+
+    def _user_indexes(self) -> list[int]:
+        return [i for i, msg in enumerate(self._history) if msg["role"] == "user"]
+
+    async def _undo(self, count: int) -> None:
+        """Restore files to before the Nth-last user message and rewind the conversation."""
+        import drove.tui as _tui
+
+        if self.is_generating:
+            await self._show_note("Stop the reply and wait for any running tool before /undo.")
+            return
+        users = self._user_indexes()
+        if not users:
+            await self._show_note("Nothing to undo yet.")
+            return
+        if count > len(users):
+            await self._show_note(f"Only {len(users)} message(s) in this conversation to undo.")
+            return
+        index = users[-count]
+        message = self._history[index]
+        snapshot_id = message.get("snapshot")
+        files = self._snapshot_off_reason()
+        if files is None and not is_snapshot_id(snapshot_id):
+            files = "No file snapshot was recorded for that message."
+        if files is None:
+            assert self._snapshots is not None and isinstance(snapshot_id, str)
+            try:
+                result = await asyncio.to_thread(self._snapshots.restore, snapshot_id)
+            except SnapshotMissing as error:
+                files = str(error)
+            except (SnapshotError, OSError) as error:
+                await self._show_note(f"Could not restore files; nothing was undone. {error}")
+                return
+            else:
+                files = _restore_summary(result)
+        else:
+            files += " Files were not changed."
+        self._history = self._history[:index]
+        self._session.messages = self._history
+        try:
+            _tui.save_session(self._sessions_dir, self._session)
+        except (OSError, ValueError) as error:
+            self.notify(f"Could not save the session: {error}", severity="warning")
+        await self.query_one("#messages").remove_children()
+        await self._replay_history()
+        content = message["content"]
+        typed = message.get("typed")
+        text = typed if isinstance(typed, str) else content_text(content, images=False)
+        # Escape it again, so Enter resends it as a message rather than a command.
+        if text.startswith("/"):
+            text = f"/{text}"
+        elif text.startswith("!"):
+            text = f"\\{text}"
+        composer = self.query_one("#user-input", ChatInput)
+        composer.load_text(text)
+        composer.focus()
+        session = self._session
+        images, missing = await asyncio.to_thread(
+            content_images, content, lambda asset: read_asset(self._sessions_dir, session, asset)
+        )
+        self._reattach(images)
+        if missing:
+            files += f"\nImages no longer available: {', '.join(missing)}."
+        rewound = "your last message" if count == 1 else f"your last {count} messages"
+        await self._show_note(f"Rewound {rewound}; the message is back in the composer.\n{files}")
+
+    async def _show_diff(self, *, everything: bool) -> None:
+        """Show file changes since the last user message (or the session's first snapshot)."""
+        if reason := self._snapshot_off_reason():
+            await self._show_note(reason)
+            return
+        assert self._snapshots is not None
+        users = [self._history[i] for i in self._user_indexes()]
+        if everything:
+            message = next((m for m in users if is_snapshot_id(m.get("snapshot"))), None)
+        else:
+            message = users[-1] if users else None
+        snapshot_id = message.get("snapshot") if message is not None else None
+        if not isinstance(snapshot_id, str) or not is_snapshot_id(snapshot_id):
+            await self._show_note("No file snapshot was recorded for this conversation yet.")
+            return
+        since = "the start of this conversation" if everything else "your last message"
+        try:
+            stat, diff = await asyncio.to_thread(self._snapshots.diff, snapshot_id)
+        except (SnapshotError, OSError) as error:
+            await self._show_note(f"Could not compute the diff: {error}")
+            return
+        if not diff:
+            await self._show_note(f"No file changes since {since}.")
+            return
+        self.push_screen(DiffViewer(f"Changes since {since} · {stat}", _cap_diff(diff)))
 
     async def _load_session(self, session: Session) -> None:
         import drove.tui as _tui
@@ -681,6 +1507,7 @@ class ChatApp(App[None]):
         self._system_prompt = session.system_prompt
         self._reset_permissions()
         self._history = cap_tool_messages(session.messages)
+        self._shell_context.clear()
         self._last_speed = self._last_ttft = None
         self._last_usage = {}
         if model_changed:
@@ -705,9 +1532,12 @@ class ChatApp(App[None]):
     # ── Input handling ──────────────────────────────────────────────────────────
 
     def action_submit(self) -> None:
+        if self._autocomplete_mode == "file" and self._autocomplete_visible():
+            self._accept_autocomplete()
+            return
         textarea = self.query_one("#user-input", ChatInput)
         text = textarea.text.strip()
-        if not text:
+        if not text and not self._attachments:
             return
 
         if self._model_picker_open:
@@ -716,37 +1546,341 @@ class ChatApp(App[None]):
 
         self._learn_hint("send")
         self._hide_autocomplete()
+        typed = text
 
-        if text.startswith("//"):
+        if text.startswith("\\!"):
+            text = text[1:]
+        elif text.startswith("!"):
+            self._submit_command(textarea, text)
+            return
+        elif text.startswith("//"):
             text = text[1:]
         elif text.startswith("/"):
             self._learn_hint("commands")
             if error := self._command_error(text):
                 self.run_worker(self._show_note(error))
                 return
-            textarea.clear()
-            self.run_worker(self._dispatch_command(text), exclusive=False)
+            custom = self._custom_message(text)
+            if custom is None:
+                textarea.clear()
+                self.run_worker(self._dispatch_command(text), exclusive=False)
+                return
+            if not custom:
+                name = text.split(None, 1)[0]
+                self.run_worker(
+                    self._show_note(f"Nothing to send: the file for {name} is missing or empty.")
+                )
+                return
+            text = custom
+
+        if self._project_prompt is not None:
+            # The first message must carry the answer, so hold it in the composer.
+            self.notify("Answer the project instructions question first: y load · n skip.")
+            self._focus_default_target()
+            return
+
+        if self._attachments and self._capabilities_model != self._model:
+            # Look the model's capabilities up once, then submit again with the answer cached.
+            self.run_worker(self._submit_after_vision_check(), exclusive=False)
+            return
+        if self._attachments and self._known_without_vision(self._model):
+            self.run_worker(self._show_note(self._vision_block(self._model)))
             return
 
         textarea.clear()
-        if self.is_generating or self._queue:
-            self._enqueue(text)
+        self._record_sent(typed)
+        images = self._take_attachments()
+        if self.is_generating or self._queue or self._shell_run is not None:
+            self._enqueue(text, typed, images)
             self._focus_default_target()
         else:
-            self._start_turn(text)
+            self._start_turn(text, images)
+
+    # ── Image attachments ──────────────────────────────────────────────────────
+
+    async def _image_command(self, arg: str) -> None:
+        if arg.lower() == "clear":
+            count = len(self._attachments)
+            self._attachments.clear()
+            await self._refresh_attachments()
+            await self._show_note(
+                f"Removed {count} image{'s' if count != 1 else ''}." if count else "No images."
+            )
+            return
+        if not arg:
+            names = ", ".join(image.name for _, image in self._attachments)
+            await self._show_note(
+                (f"Attached: {names}\n" if names else "")
+                + "Use /image PATH to attach a PNG, JPEG, GIF or WebP image (up to 10 MB), "
+                "or paste/drop the file. /image clear removes attachments."
+            )
+            return
+        # An unquoted path with spaces is one file when it exists; otherwise split shell-style.
+        try:
+            whole = resolve_path(arg, self._cwd)
+            tokens = [arg] if whole.exists() else split_paths(arg)
+            if not tokens:
+                await self._show_note("Could not read the path. Quote paths that contain spaces.")
+                return
+            paths = [resolve_path(token, self._cwd) for token in tokens]
+        except (ImageError, OSError) as error:
+            await self._show_note(f"Image not attached: {error}")
+            return
+        await self._attach_paths(paths)
+
+    async def _attach_paths(self, paths: list[Path]) -> None:
+        added = False
+        for path in paths:
+            try:
+                image = await asyncio.to_thread(load_image, path)
+            except ImageError as error:
+                await self._show_note(f"Image not attached: {error}")
+                continue
+            self._next_attachment_id += 1
+            self._attachments.append((self._next_attachment_id, image))
+            added = True
+        await self._refresh_attachments()
+        if added and await self._lacks_vision(self._model):
+            await self._show_note(self._vision_block(self._model))
+
+    def _reattach(self, images: Sequence[ImageAttachment]) -> None:
+        """Put *images* back in the attachment strip (a message taken back to edit)."""
+        for image in images:
+            self._next_attachment_id += 1
+            self._attachments.append((self._next_attachment_id, image))
+        if images:
+            self.run_worker(self._refresh_attachments())
+
+    def _take_attachments(self) -> tuple[ImageAttachment, ...]:
+        images = tuple(image for _, image in self._attachments)
+        if images:
+            self._attachments.clear()
+            self.run_worker(self._refresh_attachments())
+        return images
+
+    async def _refresh_attachments(self) -> None:
+        async with self._attachments_lock:
+            strip = self.query_one("#attachments", Horizontal)
+            await strip.remove_children()
+            await strip.mount_all(
+                AttachmentChip(chip, image.name) for chip, image in self._attachments
+            )
+            strip.set_class(bool(self._attachments), "visible")
+
+    async def _remove_attachment(self, chip: int) -> None:
+        self._attachments = [entry for entry in self._attachments if entry[0] != chip]
+        await self._refresh_attachments()
+        self._focus_default_target()
+
+    def on_chat_input_images_pasted(self, event: ChatInput.ImagesPasted) -> None:
+        self.run_worker(self._attach_paths(event.paths))
+
+    async def _lacks_vision(self, model: str) -> bool:
+        """True only when the catalog lists *model* without vision; unknown is not a no."""
+        import drove.tui as _tui
+
+        if self._capabilities_model != model:
+            try:
+                models = await _tui.fetch_models_async(self._base_url, self._api_key)
+            except CatalogError:
+                capabilities = None
+            else:
+                capabilities = next(
+                    (entry.capabilities for entry in models if entry.id == model), None
+                )
+            self._capabilities_model, self._capabilities = model, capabilities
+        return self._known_without_vision(model)
+
+    def _known_without_vision(self, model: str) -> bool:
+        """From the cached catalog lookup only: True when *model* is listed without vision."""
+        capabilities = self._capabilities if self._capabilities_model == model else None
+        return capabilities is not None and "vision" not in capabilities
+
+    async def _submit_after_vision_check(self) -> None:
+        await self._lacks_vision(self._model)
+        if self._capabilities_model == self._model:
+            self.action_submit()
+
+    @staticmethod
+    def _vision_block(model: str) -> str:
+        return (
+            f"{model} does not list the vision capability, so images are not sent to it. "
+            "Switch to a vision model with /model, or remove the images with /image clear."
+        )
+
+    # ── !cmd shell passthrough ─────────────────────────────────────────────────
+
+    def _submit_command(self, textarea: ChatInput, text: str) -> None:
+        """Run ``!cmd`` (shared with the next message) or ``!!cmd`` (not shared)."""
+        shared = not text.startswith("!!")
+        command = normalize_command(text[1:] if shared else text[2:])
+        error = None
+        if not command:
+            error = "Type a command after ! to run it, or after !! to keep its output private."
+        elif self.is_generating:
+            error = "Wait for the reply, or stop it with Esc, before running a command."
+        elif self._shell_run is not None:
+            error = "A command is already running. Esc stops it."
+        if error is not None:
+            self.run_worker(self._show_note(error))
+            return
+        textarea.clear()
+        self._record_sent(text)
+        run = ShellRun(ShellCommandEntry(command, shared=shared))
+        self._shell_run = run
+        self.refresh_bindings()
+        self.run_worker(self._run_command(run), group="shell")
+
+    async def _run_command(self, run: ShellRun) -> None:
+        import drove.tui as _tui
+
+        entry = run.entry
+        result: UserCommandResult | None = None
+        try:
+            await self.query_one("#messages").mount(entry)
+            entry.start()
+            self._tool_seconds = 0
+            self._tool_timer.resume()
+            self._update_status()
+            self._scroll_to_bottom(force=True)
+            task = asyncio.ensure_future(
+                asyncio.to_thread(
+                    _tui.run_user_command,
+                    entry.command,
+                    self._cwd,
+                    on_output=run.tail.append,
+                    stop=run.stop,
+                )
+            )
+            try:
+                result = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                run.stop.set()
+                raise
+        finally:
+            run.tail.close()
+            if self._shell_run is run:
+                self._shell_run = None
+            if self._turn is None:
+                self._tool_timer.pause()
+            self.refresh_bindings()
+            if result is None and entry.state == "running":
+                entry.finish_command("stopped", "", None, "stopped")
+        assert result is not None
+        if result.status == "stopped":
+            # Esc means "never mind": a stopped command's partial output is not shared,
+            # and messages queued behind it pause, as they do after a stopped reply.
+            entry.shared = False
+            state = "stopped"
+            if self._queue:
+                self._queue_paused = True
+        else:
+            state = "done" if result.ok else "failed"
+            if entry.shared:
+                self._shell_context.append(result.as_context())
+        entry.finish_command(
+            result.outcome(), result.output, _output_tail(result.output) or None, state
+        )
+        self._update_status()
+        self._scroll_to_bottom()
+        if self._quit_requested:
+            self.exit()
+            return
+        await self._dispatch_queued()
+
+    def _take_shell_context(self, text: str) -> str:
+        """*text* behind the shared ``!`` command output waiting for it, capped together."""
+        if not self._shell_context:
+            return text
+        context = cap_output("\n".join(self._shell_context))
+        self._shell_context.clear()
+        return f"{context}\n{text}"
 
     # ── Autocomplete ───────────────────────────────────────────────────────────
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         text = event.text_area.text
         if text.startswith("/") and "\n" not in text:
+            self._mentioning = False
             prefix = text.lower()
             matches = [
                 (cmd, desc) for cmd, desc in self._COMMANDS.items() if cmd.startswith(prefix)
             ]
+            for cmd, entry in self._custom_entries().items():
+                if cmd.startswith(prefix):
+                    label = "skill" if isinstance(entry, Skill) else "command"
+                    detail = one_line(
+                        entry.description or str(entry.path), AUTOCOMPLETE_DESCRIPTION_LIMIT
+                    )
+                    matches.append((cmd, f"{label}: {detail}"))
             self._show_autocomplete(matches)
-        else:
+            return
+        self._update_mention()
+
+    def _current_mention(self) -> tuple[int, int, int, str] | None:
+        """The ``@query`` the cursor ends, as (row, @ column, cursor column, query)."""
+        textarea = self.query_one("#user-input", ChatInput)
+        row, column = textarea.cursor_location
+        found = mention_at(textarea.document.get_line(row), column)
+        if found is None:
+            return None
+        return row, found[0], column, found[1]
+
+    def _update_mention(self) -> None:
+        mention = self._current_mention()
+        if mention is None:
+            self._mentioning = False
             self._hide_autocomplete()
+            return
+        if not self._mentioning:
+            # A new mention: refresh the listing so new files show up.
+            self._mentioning = True
+            self._request_files()
+        if self._files is not None:
+            self._show_files(fuzzy_match(mention[3], self._files))
+
+    def _request_files(self) -> None:
+        if self._files_loading:
+            return
+        self._files_loading = True
+        self.run_worker(self._load_files(), group="files", exit_on_error=False)
+
+    async def _load_files(self) -> None:
+        import drove.tui as _tui
+
+        try:
+            files = await asyncio.to_thread(_tui.list_files, self._cwd)
+        except OSError:
+            files = []
+        finally:
+            self._files_loading = False
+        self._files = files
+        if self._mentioning:
+            self._update_mention()
+
+    def _show_files(self, paths: list[str]) -> None:
+        ac = self.query_one("#autocomplete", OptionList)
+        ac.clear_options()
+        if not paths:
+            self._hide_autocomplete()
+            return
+        self._autocomplete_mode = "file"
+        # File names are untrusted text: Content keeps them literal.
+        ac.add_options(Option(Content(path), id=path) for path in paths)
+        ac.highlighted = 0
+        ac.add_class("visible")
+
+    def _insert_mention(self, path: str | None) -> None:
+        mention = self._current_mention()
+        self._hide_autocomplete()
+        if path is None or mention is None:
+            return
+        row, start, end, _ = mention
+        textarea = self.query_one("#user-input", ChatInput)
+        # The trailing space ends the mention, so the picker does not reopen.
+        textarea.replace(f"{path} ", (row, start), (row, end), maintain_selection_offset=False)
+        self._mentioning = False
+        self._hide_autocomplete()
 
     def _show_autocomplete(self, matches: list[tuple[str, str]]) -> None:
         ac = self.query_one("#autocomplete", OptionList)
@@ -754,10 +1888,15 @@ class ChatApp(App[None]):
         if not matches:
             self._hide_autocomplete()
             return
+        self._autocomplete_mode = "command"
         for cmd, desc in matches:
-            ac.add_option(Option(f"{cmd:<12}  {desc}", id=cmd))
+            # Text, not markup: custom descriptions come from files.
+            ac.add_option(Option(Text(f"{cmd:<12}  {desc}"), id=cmd))
         ac.highlighted = 0
         ac.add_class("visible")
+
+    def _autocomplete_visible(self) -> bool:
+        return self.query_one("#autocomplete", OptionList).has_class("visible")
 
     def _hide_autocomplete(self) -> None:
         ac = self.query_one("#autocomplete", OptionList)
@@ -767,7 +1906,13 @@ class ChatApp(App[None]):
         ac = self.query_one("#autocomplete", OptionList)
         if ac.highlighted is not None:
             option = ac.get_option_at_index(ac.highlighted)
-            self._fill_command(option.id)
+            self._choose_option(option.id)
+
+    def _choose_option(self, option_id: str | None) -> None:
+        if self._autocomplete_mode == "file":
+            self._insert_mention(option_id)
+        else:
+            self._fill_command(option_id)
 
     def _fill_command(self, cmd: str | None) -> None:
         if cmd is None:
@@ -779,7 +1924,7 @@ class ChatApp(App[None]):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.id == "autocomplete":
-            self._fill_command(event.option.id)
+            self._choose_option(event.option.id)
             self.query_one("#user-input", ChatInput).focus()
 
     def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
@@ -793,6 +1938,9 @@ class ChatApp(App[None]):
         ac_visible = ac.has_class("visible")
 
         if not ac_visible:
+            if event.key in {"up", "down"} and self._recall(event.key == "up"):
+                event.prevent_default()
+                event.stop()
             return
 
         if event.key == "up":
@@ -810,11 +1958,106 @@ class ChatApp(App[None]):
             event.prevent_default()
             event.stop()
         elif event.key == "escape":
-            if self.is_generating:
+            if self.is_generating or self._shell_run is not None:
                 self.action_stop_generation()
             self._hide_autocomplete()
             event.prevent_default()
             event.stop()
+
+    # ── Input history ───────────────────────────────────────────────────────────
+
+    def _record_sent(self, text: str) -> None:
+        """Remember a sent (or queued) message; slash commands never reach here."""
+        self._sent = add_entry(self._sent, text)
+        self._recall_index = None
+        self._recall_draft = ""
+        if self._history_file is None:
+            return
+        try:
+            append_history(self._history_file, text)
+        except OSError:
+            if not self._history_save_failed:
+                self._history_save_failed = True
+                self.notify(
+                    f"Could not save input history to {self._history_file}.", severity="warning"
+                )
+
+    def _show_in_composer(self, text: str, *, cursor_on_first_line: bool = False) -> None:
+        textarea = self.query_one("#user-input", ChatInput)
+        textarea.load_text(text)
+        if cursor_on_first_line:
+            # End of the first visual line, so the next Up steps to an older entry.
+            far_right = Offset(1 << 30, 0)  # clamped to the end of the first visual line
+            textarea.move_cursor(textarea.wrapped_document.offset_to_location(far_right))
+        else:
+            textarea.move_cursor(textarea.document.end)
+
+    def _recall(self, older: bool) -> bool:
+        """Handle Up/Down in the composer; return whether the key was used.
+
+        Up on the first line shows the previous sent message (an empty composer with
+        queued messages takes the last one back instead); Down on the last line goes
+        forward, and past the newest entry restores the draft. Elsewhere the keys move
+        the cursor as usual.
+        """
+        textarea = self.query_one("#user-input", ChatInput)
+        if self.screen is not self.screen_stack[0] or self.focused is not textarea:
+            return False
+        # Visual rows, so a soft-wrapped line moves the cursor before switching entries.
+        row = textarea.wrapped_document.location_to_offset(textarea.cursor_location).y
+        index = self._recall_index
+        if index is not None and (index >= len(self._sent) or textarea.text != self._sent[index]):
+            # The recalled text was edited: it is now the draft, not a history entry.
+            index = self._recall_index = None
+        if older:
+            if row != 0:
+                return False
+            if index is None and not textarea.text.strip() and self._queue:
+                self._take_back_queued()
+                return True
+            if index is None:
+                if not self._sent:
+                    return False
+                self._recall_draft = textarea.text
+                index = len(self._sent)
+            if index == 0:
+                return True  # already at the oldest entry
+            self._recall_index = index - 1
+            self._show_in_composer(self._sent[index - 1], cursor_on_first_line=True)
+            return True
+        if index is None or row != textarea.wrapped_document.height - 1:
+            return False
+        if index < len(self._sent) - 1:
+            self._recall_index = index + 1
+            self._show_in_composer(self._sent[index + 1])
+        else:
+            self._recall_index = None
+            self._show_in_composer(self._recall_draft)
+            self._recall_draft = ""
+        return True
+
+    def _take_back_queued(self) -> None:
+        prompt = self._queue.pop()
+        prompt.bubble.remove()
+        self._show_in_composer(prompt.typed or prompt.text)
+        self._reattach(prompt.images)
+        self._update_status()
+
+    def action_search_history(self) -> None:
+        if self.screen is not self.screen_stack[0]:
+            return
+        if not self._sent:
+            self.notify("No sent messages yet.")
+            return
+
+        def picked(text: str | None) -> None:
+            if text is not None:
+                self._recall_index = None
+                self._recall_draft = ""
+                self._show_in_composer(text)
+            self._focus_default_target()
+
+        self.push_screen(HistorySearch(self._sent), picked)
 
     # ── Generation ──────────────────────────────────────────────────────────────
 
@@ -832,16 +2075,33 @@ class ChatApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "quit" and isinstance(self.screen, ModelPicker):
             return False
-        if action == "stop_generation" and not self.is_generating:
+        if (
+            action == "stop_generation"
+            and not self.is_generating
+            and not self._find_open()
+            and self._shell_run is None
+        ):
             return None
+        if action in {"find", "jump_user_message"} and self.screen is not self.screen_stack[0]:
+            return False
         return super().check_action(action, parameters)
 
     async def action_quit(self) -> None:
+        if self._shell_run is not None:
+            self._shell_run.stop.set()
         if self.is_generating:
             self._quit_requested = True
             self.action_stop_generation()
         else:
             self.exit()
+
+    def action_toggle_tool_output(self) -> None:
+        """Show every tool entry's full output, or fold them all back to their titles."""
+        self._tool_output_expanded = not self._tool_output_expanded
+        for entry in self.query(ToolCallEntry):
+            entry.set_expanded(self._tool_output_expanded)
+        # Focus stays where it was; a transcript following the reply keeps following it.
+        self.call_after_refresh(self._scroll_to_bottom)
 
     def action_stop_generation(self) -> None:
         self._hide_autocomplete()
@@ -850,6 +2110,14 @@ class ChatApp(App[None]):
             self._compaction_stopped = True
             self._queue_paused = True
             task.cancel()
+            self._update_status()
+            return
+        if self._find_open():
+            # Focus left the find bar (a click or Tab): Esc still closes it first.
+            self.query_one(FindBar).close()
+            return
+        if (run := self._shell_run) is not None:
+            run.stop.set()
             self._update_status()
             return
         turn = self._turn
@@ -864,10 +2132,13 @@ class ChatApp(App[None]):
             self._generation_worker.cancel()
         self._update_status()
 
-    def _enqueue(self, text: str) -> None:
+    def _enqueue(
+        self, text: str, typed: str | None = None, images: tuple[ImageAttachment, ...] = ()
+    ) -> None:
         self._next_queue_id += 1
-        bubble = QueuedMessage(self._next_queue_id, text)
-        self._queue.append(QueuedPrompt(self._next_queue_id, text, bubble))
+        shown = content_text(user_content(text, images))
+        bubble = QueuedMessage(self._next_queue_id, shown)
+        self._queue.append(QueuedPrompt(self._next_queue_id, text, bubble, typed or text, images))
         self.query_one("#messages").mount(bubble)
         self._update_status()
         self._scroll_to_bottom()
@@ -912,6 +2183,9 @@ class ChatApp(App[None]):
             event.stop()
             self._queue_paused = False
             await self._dispatch_queued()
+        elif button_id.startswith("remove-image-"):
+            event.stop()
+            await self._remove_attachment(int(button_id.removeprefix("remove-image-")))
         elif button_id.startswith("cancel-queued-"):
             event.stop()
             prompt_id = int(button_id.removeprefix("cancel-queued-"))
@@ -923,10 +2197,31 @@ class ChatApp(App[None]):
             self._update_status()
 
     async def _dispatch_queued(self) -> None:
-        if self.is_generating or self._queue_paused or not self._queue:
+        if (
+            self.is_generating
+            or self._shell_run is not None
+            or self._queue_paused
+            or not self._queue
+        ):
             return
-        prompt = self._queue.popleft()
-        self._start_turn(prompt.text)
+        prompt = self._queue[0]
+        if prompt.images and await self._lacks_vision(self._model):
+            if self._queue and self._queue[0] is prompt and not self._queue_paused:
+                self._queue_paused = True
+                await self._show_note(
+                    f"Queue paused: {self._model} does not list the vision capability, so the "
+                    "queued message with images was not sent. Cancel it, then resume the queue."
+                )
+            return
+        if (
+            self.is_generating
+            or self._queue_paused
+            or not self._queue
+            or self._queue[0] is not prompt
+        ):
+            return
+        self._queue.popleft()
+        self._start_turn(prompt.text, prompt.images)
         await prompt.bubble.remove()
 
     def _new_turn_record(self, model: str) -> dict[str, Any]:
@@ -935,9 +2230,9 @@ class ChatApp(App[None]):
             record["model"] = model
         return record
 
-    def _start_turn(self, text: str) -> None:
-        if self.is_generating:
-            self._enqueue(text)
+    def _start_turn(self, text: str, images: tuple[ImageAttachment, ...] = ()) -> None:
+        if self.is_generating or self._shell_run is not None:
+            self._enqueue(text, images=images)
             return
         if not self._queue:
             self._queue_paused = False
@@ -946,9 +2241,17 @@ class ChatApp(App[None]):
             self._history,
             text,
             model=self._model,
+            images=images,
             record=self._new_turn_record(self._model),
         )
-        turn.history.append({"role": "user", "content": text})
+        # The bubble shows what was typed; the model also gets any shared `!` output.
+        turn.session.assets.update((image.asset, image.data) for image in images)
+        shared = self._take_shell_context(text)
+        turn.user_message = {"role": "user", "content": user_content(shared, images)}
+        if shared != text:
+            # Kept locally so /undo puts back what was typed, not the shared output.
+            turn.user_message["typed"] = text
+        turn.history.append(turn.user_message)
         turn.session.messages = turn.history
         self._turn = turn
         self.is_generating = True
@@ -989,17 +2292,27 @@ class ChatApp(App[None]):
                 )
 
     def _tick_tool(self) -> None:
+        if (run := self._shell_run) is not None:
+            self._tick_entry(run.entry, run.tail)
+            return
         turn = self._turn
         if turn is None:
             return
         for preparing in turn.preparing:
             if preparing.state == "preparing":
                 preparing.follow_arguments()
-        entry = turn.tool_entry
-        if entry is None or entry.state != "running":
+        if turn.tool_entry is not None:
+            self._tick_entry(turn.tool_entry, turn.tool_output)
+
+    def _tick_entry(self, entry: ToolCallEntry, output: ToolOutputTail | None) -> None:
+        """Show a running command's new output and elapsed time."""
+        if entry.state != "running":
             return
-        if turn.tool_output is not None and (text := turn.tool_output.take()) is not None:
-            entry.show_output(text)
+        if output is not None and (text := output.take()) is not None:
+            full, cut = output.full()
+            entry.show_output(text, full, cut=cut)
+        else:
+            entry.follow_live_output()
             self._scroll_to_bottom()
         seconds = entry.elapsed()
         if seconds != self._tool_seconds:
@@ -1020,7 +2333,9 @@ class ChatApp(App[None]):
         if not call["name"]:
             return
         assert turn.bubble is not None
-        entry = await turn.bubble.append_tool_call(call["name"], call["arguments"], preparing=True)
+        entry = await turn.bubble.append_tool_call(
+            call["name"], call["arguments"], preparing=True, expanded=self._tool_output_expanded
+        )
         entries[index] = entry
         turn.preparing.append(entry)
         self._tool_timer.resume()
@@ -1043,7 +2358,9 @@ class ChatApp(App[None]):
         )
         assert turn.bubble is not None
         if entry is None:
-            entry = await turn.bubble.append_tool_call(call["name"], call["arguments"], diff=diff)
+            entry = await turn.bubble.append_tool_call(
+                call["name"], call["arguments"], diff=diff, expanded=self._tool_output_expanded
+            )
         elif diff is not None:
             entry.set_diff(diff)
         turn.tool_entry = entry
@@ -1055,13 +2372,17 @@ class ChatApp(App[None]):
             if not allowed:
                 entry.finish(TOOL_DENIED, "denied")
                 return TOOL_DENIED
+            await self._await_snapshot(turn)
+            if turn.stop_requested:
+                return None
             turn.tool_output = ToolOutputTail()
             entry.start()
             self._tool_seconds = 0
             self._tool_timer.resume()
             self._update_status()
             try:
-                result = await self._run_tool(turn, call["name"], call["arguments"])
+                # Capped here too, so the entry shows exactly what the model receives.
+                result = cap_output(await self._run_tool(turn, call["name"], call["arguments"]))
             except Exception as error:
                 entry.finish(f"Error executing tool: {error}", "failed")
                 raise
@@ -1139,7 +2460,15 @@ class ChatApp(App[None]):
             grants,
             self._allow_all,
             self._conversation_rules is not None,
+            skill_roots=self._skill_roots(),
         )
+
+    def _skill_roots(self) -> tuple[Path, ...]:
+        """Directories of the skills listed to the model in this run."""
+        if self._project is None:
+            return ()
+        skills = self._project.skills(include_project=self._project_choice is True)
+        return tuple(dict.fromkeys(skill.directory for skill in skills))
 
     async def _tool_allowed(self, name: str, arguments: str) -> bool:
         decision = decide(name, arguments, self._policy_context())
@@ -1174,6 +2503,8 @@ class ChatApp(App[None]):
 
     async def _ask_approval(self, approval: InlineToolApproval) -> str | None:
         """Mount *approval* inline above the composer while keeping the transcript visible."""
+        import drove.tui as _tui
+
         slot = self.query_one("#approval-slot", Vertical)
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         approval.attach_future(future)
@@ -1183,6 +2514,8 @@ class ChatApp(App[None]):
         slot.add_class("visible")
         self._update_status()
         self._scroll_to_bottom()
+        if self._turn is not None and self._turn_ran_long(self._turn, float(_tui.time.monotonic())):
+            self._notify("approval")
         try:
             return await future
         finally:
@@ -1277,15 +2610,26 @@ class ChatApp(App[None]):
         import drove.tui as _tui
 
         turn.started = True
+        if turn.snapshot_task is None and self._snapshot_off_reason() is None:
+            assert self._snapshots is not None
+            turn.snapshot_task = asyncio.create_task(
+                asyncio.to_thread(_take_snapshot, self._snapshots)
+            )
         t_start = float(_tui.time.monotonic())
+        turn.started_at = t_start
         t_first: float | None = None
         chunk_count = 0
         successful = False
         try:
-            await self.query_one("#messages").mount(Message("user", turn.text))
+            shown = content_text(user_content(turn.text, turn.images))
+            await self.query_one("#messages").mount(Message("user", shown))
             self._scroll_to_bottom(force=True)
             while True:
-                turn.bubble = Message("assistant", model=turn.model or self._model)
+                turn.bubble = Message(
+                    "assistant",
+                    model=turn.model or self._model,
+                    thinking_display=self._thinking_display,
+                )
                 await self.query_one("#messages").mount(turn.bubble)
                 if turn.stop_requested:
                     raise asyncio.CancelledError
@@ -1402,6 +2746,7 @@ class ChatApp(App[None]):
                         turn.record.get("content") or "",
                         stopped=True,
                         model=turn.model or self._model,
+                        thinking_display=self._thinking_display,
                     )
                     await self.query_one("#messages").mount(turn.bubble)
                     if turn.record.get("thinking"):
@@ -1410,6 +2755,7 @@ class ChatApp(App[None]):
                     turn.bubble.finish_thinking()
                     if turn.stop_requested:
                         turn.bubble.mark_stopped()
+                await self._await_snapshot(turn)
                 self._save_turn(turn)
             except Exception as error:
                 successful = False
@@ -1419,13 +2765,16 @@ class ChatApp(App[None]):
                 )
             finally:
                 await self._settle_approval_removal()
-                elapsed = float(_tui.time.monotonic()) - t_first if t_first is not None else 0
+                t_end = float(_tui.time.monotonic())
+                elapsed = t_end - t_first if t_first is not None else 0
                 self._last_ttft = t_first - t_start if t_first is not None else None
                 self._last_speed = chunk_count / elapsed if elapsed > 0 else None
                 if self._turn is turn:
                     self._turn = None
                     self._generation_worker = None
                     self.is_generating = False
+                    if not turn.stop_requested and self._turn_ran_long(turn, t_end):
+                        self._notify("done" if successful else "failed")
                     try:
                         self._update_status()
                         self.query_one("#user-input", ChatInput).focus()
@@ -1439,6 +2788,28 @@ class ChatApp(App[None]):
                 if not self._quit_requested:
                     await self._dispatch_queued()
 
+    # ── Attention signals ───────────────────────────────────────────────────────
+
+    def _turn_ran_long(self, turn: ChatTurn, now: float) -> bool:
+        if self._notify_mode == "off" or turn.started_at is None:
+            return False
+        return now - turn.started_at >= self._notify_after_seconds
+
+    def _notify(self, event: NotifyEvent) -> None:
+        """Signal *event* without blocking or raising: bell, or a desktop notification."""
+        if self._notify_mode == "off":
+            return
+        if self._notify_mode == "system":
+            argv = system_notify_argv(NOTIFY_MESSAGES[event])
+            if argv is not None:
+                self.run_worker(self._system_notify(argv), exit_on_error=False)
+                return
+        self.bell()
+
+    async def _system_notify(self, argv: list[str]) -> None:
+        if not await run_system_notify(argv):
+            self.bell()
+
     async def _stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -1448,12 +2819,20 @@ class ChatApp(App[None]):
         active_model = (
             self._turn.model if self._turn is not None and self._turn.model else self._model
         )
+        if referenced_assets(messages):
+            session = self._turn.session if self._turn is not None else self._session
+
+            def read(asset: str) -> bytes:
+                return read_asset(self._sessions_dir, session, asset)
+
+            messages = await asyncio.to_thread(payload_messages, messages, read)
         async for event in stream_chat_events(
             base_url=self._base_url,
             model=active_model,
             messages=messages,
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
+            request_options=self._reasoning_options(active_model),
         ):
             yield event
 
@@ -1678,15 +3057,23 @@ class ChatApp(App[None]):
             context = f"{used:,} tokens (context size unknown)"
         else:
             context = f"{used:,} / {total:,} tokens ({used / total:.0%})"
+        effort, thinking = self._reasoning_prefs(self._model)
+        thinking_state = "on (model default)" if thinking else "off (enable_thinking=false)"
         return (
             f"Model: {self._model}\nEndpoint: {self._base_url}\n"
+            f"Conversation: {self._session.title}\n"
             f"Session: {self._session.id}\n"
+            f"Reasoning effort: {effort or 'Not set'}"
+            f"{' (not sent while thinking is off)' if effort and not thinking else ''}\n"
+            f"Thinking: {thinking_state} · display {self._thinking_display}\n"
             f"Context: {context}\n"
             f"Context messages: {len(self._history)}\n"
+            f"{self._project_details()}\n"
             f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}\n"
             "Last completion tokens: "
             f"{completion if completion is not None else 'Not reported'}\n"
-            f"Last reply speed: {speed}\nTime to first token: {ttft}"
+            f"Last reply speed: {speed}\nTime to first token: {ttft}\n"
+            f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}"
         )
 
     def _update_context_meter(self) -> None:
@@ -1713,8 +3100,8 @@ class ChatApp(App[None]):
             brand = self.query_one("#brand", Label)
         except NoMatches:
             return
-        brand.update(f"drove · {self._model}")
-        brand.tooltip = f"Active model: {self._model}"
+        brand.update(self._brand_text())
+        brand.tooltip = self._brand_tooltip()
         for meta in self.query("#welcome-meta"):
             assert isinstance(meta, Label)
             meta.update(f"{self._model}  ·  {self._short_cwd()}")
@@ -1734,6 +3121,10 @@ class ChatApp(App[None]):
         entry = self._turn.tool_entry if self._turn is not None else None
         if entry is not None and entry.state == "running":
             activity = f"Running {entry.tool_name}… {entry.elapsed()}s"
+        if (run := self._shell_run) is not None and run.entry.state == "running":
+            activity = f"Running {run.entry.command}… {run.entry.elapsed()}s · Esc stops"
+            if run.stop.is_set():
+                activity = "Stopping…"
         if self._active_approval is not None:
             activity = f"Awaiting approval ({self._active_approval._tool_name})…"
         if self._turn is not None and self._turn.stop_requested:
@@ -1742,6 +3133,10 @@ class ChatApp(App[None]):
             activity = "Queue paused"
         self.query_one("#activity-label", Label).update(activity)
         parts = ["Allow all tools · this conversation"] if self._allow_all else []
+        if self._shell_context:
+            count = len(self._shell_context)
+            plural = "" if count == 1 else "s"
+            parts.append(f"{count} command output{plural} go with your next message")
         if self._queue:
             paused = " (paused)" if self._queue_paused else ""
             parts.append(f"{len(self._queue)} queued{paused}")

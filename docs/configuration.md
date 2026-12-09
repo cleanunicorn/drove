@@ -59,6 +59,7 @@ not the example budget in the next section.
 | `default_model` | unset | Preferred model for requests and chat without an explicit model; see [Default model](#default-model) |
 | `models_dir` | `~/.local/share/drove/models` | Downloaded model storage |
 | `sessions_dir` | `~/.local/share/drove/sessions` | Saved chat sessions |
+| `chat_history_file` | `~/.local/share/drove/chat-history.json` | Sent chat messages recalled with ↑/↓ and Ctrl+R — see [Chat controls](cli.md#chat-controls) |
 | `listen_host` | `0.0.0.0` | Proxy bind address (all interfaces) |
 | `listen_port` | `8080` | Proxy port |
 | `llama_server_bin` | `llama-server` | Binary name or path |
@@ -78,9 +79,17 @@ not the example budget in the next section.
 | `prompt_cache_timeout_seconds` | `60` | Timeout per cache save/restore |
 | `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Chat controls](cli.md#chat-controls) |
 | `tui_theme` | `textual-dark` | TUI theme |
+| `snapshots` | `true` | Snapshot the chat's working directory before each message for `/undo` and `/diff` — see [Undo file changes](cli.md#undo-file-changes-undo-and-diff) |
+| `snapshots_dir` | `~/.local/share/drove/snapshots` | Private snapshot repositories, one per working directory |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
 | `tui_auto_compact` | `false` | Summarise older chat turns automatically once the context passes the threshold — see [Compacting the context](cli.md#compacting-the-context) |
 | `tui_auto_compact_threshold` | `0.8` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction |
+| `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |
+| `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` (and its chat commands and skills) in `drove chat`, keyed by git root: `"always"` or `"never"` |
+| `chat_notify` | `bell` | How `drove chat` signals a long turn: `bell` (terminal bell), `system` (desktop notification via `notify-send` or `osascript`; bell when unavailable), or `off` — see [Chat controls](cli.md#chat-controls) |
+| `chat_notify_after_seconds` | `30` | A turn must run at least this long before it notifies (must be > 0) |
+| `tui_thinking_display` | `fold` | How chat shows thinking: `show`, `fold` (one line) or `hide`; set with `/thinking show\|fold\|hide` |
+| `tui_reasoning` | `{}` | Per-model chat reasoning choices saved by `/effort` and `/thinking`, e.g. `[tui_reasoning."qwen3"]` with `effort = "high"` and `thinking = false` — see [Reasoning controls](cli.md#reasoning-controls) |
 | `llama_server.n_gpu_layers` | `-1` | Default GPU layer offload |
 | `llama_server.threads` | unset | Default backend thread count |
 | `llama_server.flash_attn` | unset | Default Flash Attention mode (`on`, `off`, `auto`) |

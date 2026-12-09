@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
 import httpx
@@ -11,9 +11,10 @@ import httpx
 from drove.compaction import outgoing_message
 from drove.tools import TOOL_DEFINITIONS
 
-# UI-only metadata recorded on saved messages; never forwarded to the endpoint.
-# A compaction summary is joined into its message's content by outgoing_message().
-_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary"})
+# UI-only metadata recorded on saved messages (assistant model/stopped, user file
+# snapshot id); never forwarded to the endpoint. A compaction summary is joined into
+# its message's content by outgoing_message().
+_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed"})
 
 
 def _http_error(status: int, body: bytes) -> str:
@@ -61,10 +62,12 @@ async def stream_chat_events(
     api_key: str | None = None,
     client_factory: Any = None,
     tools: bool = True,
+    request_options: Mapping[str, Any] | None = None,
 ) -> AsyncGenerator[dict[str, Any]]:
     """Yield event dicts: ``{kind: "thinking" | "content" | "tool_call" | "usage", ...}``.
 
     *tools* False omits the tool definitions (used for compaction summaries).
+    *request_options* adds top-level fields (reasoning controls) to the request body.
     """
     payload: dict[str, Any] = {
         "model": model,
@@ -77,6 +80,8 @@ async def stream_chat_events(
     }
     if tools:
         payload["tools"] = TOOL_DEFINITIONS
+    if request_options:
+        payload.update(request_options)
     headers: dict[str, str] = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"

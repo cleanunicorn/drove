@@ -1036,10 +1036,13 @@ def test_unsupported_mlx_model_type_tells_client_why_and_what_to_do(tmp_path: Pa
         "ModuleNotFoundError: No module named 'mlx_lm.models.qwen4_moe'\n"
         "ValueError: Model type qwen4_moe not supported.\n"
     )
-    app, _ = _real_manager_app(tmp_path, startup_timeout_seconds=0.3)
+    app, model_path = _real_manager_app(tmp_path, startup_timeout_seconds=0.3)
+    model_path.with_suffix(".toml").write_text('backend = "mlx"\n')
     process = _fake_backend(1, stderr.encode())
     with (
-        patch("drove.server_manager.shutil.which", return_value="/usr/bin/llama-server"),
+        patch.object(
+            app.state.manager, "_build_mlx_command", return_value=(["/bin/mlx-worker"], False)
+        ),
         patch(
             "drove.server_manager.asyncio.create_subprocess_exec",
             new=AsyncMock(return_value=process),
@@ -1056,7 +1059,7 @@ def test_unsupported_mlx_model_type_tells_client_why_and_what_to_do(tmp_path: Pa
     assert detail.startswith(
         "Model 'm' failed to start: the installed mlx-lm does not support model type 'qwen4_moe'."
     )
-    assert "make install" in detail and "GGUF" in detail
+    assert "uv tool upgrade drove" in detail and "GGUF" in detail
     assert _SENTINEL not in resp.text and "Traceback" not in resp.text
     _assert_clean_failure(app, requests)
 

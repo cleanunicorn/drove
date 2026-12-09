@@ -52,7 +52,7 @@ The response names the cause when drove recognizes it, and the next step:
 
 ```text
 Model 'unsloth/Qwen4-35B-A3B-MLX-4bit' failed to start: the installed mlx-lm does not
-support model type 'qwen4_moe'. Rerun 'make install' to pick up the newest mlx-lm. ...
+support model type 'qwen4_moe'. Upgrade mlx-lm with 'uv tool upgrade drove' ...
 ```
 
 Recognized causes include an mlx-lm or llama-server build too old for the

@@ -4,16 +4,16 @@
 
 ### Changed
 
-- When a model fails to start, the error that reaches `drove chat` and other
-  API clients now says why and what to do next instead of only "see server
-  logs". For example, an MLX model whose architecture the installed mlx-lm
-  does not know reports the unsupported model type and suggests updating
-  mlx-lm or using a GGUF build. Other recognized causes: a llama-server build
-  that lacks the model's architecture, a rejected llama-server flag, missing
-  mlx-lm, speech-to-text or sox dependencies, running out of memory, unreadable
-  model files, a missing `llama-server` or `uv`, and a slow start. Unrecognized
-  failures point to `drove doctor` and the server log. Backend output itself
-  still never reaches clients.
+- Made model startup errors in `drove chat` and other API clients say why the
+  model failed and what to do next, instead of only "see server logs". For
+  example, an MLX model whose architecture the installed mlx-lm did not know
+  reported the unsupported model type and suggested upgrading mlx-lm or using a
+  GGUF build. Other recognized causes were a llama-server build that lacked the
+  model's architecture, a rejected llama-server flag, missing mlx-lm,
+  speech-to-text, text-to-speech or sox dependencies, running out of memory,
+  missing or corrupt model files, a missing `llama-server` or `uv`, and a slow
+  start. Unrecognized failures pointed to `drove doctor` and the server log.
+  Backend output itself still never reached clients.
 
 ## v0.23.0 (2026-12-09)
 

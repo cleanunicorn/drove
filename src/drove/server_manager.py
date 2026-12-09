@@ -997,7 +997,7 @@ class ServerManager:
                     stderr = inst.stderr_text
                     exited = BackendStartupError(
                         "Model server exited unexpectedly during startup",
-                        diagnosis=diagnose_startup_failure(stderr),
+                        diagnosis=diagnose_startup_failure(stderr, backend=inst.backend),
                     )
                     if stderr:
                         exited.add_note(f"stderr: {stderr}")
@@ -1012,7 +1012,7 @@ class ServerManager:
         stderr = inst.stderr_text
         timed_out = BackendStartupTimeout(
             f"Model server did not become healthy within {timeout}s",
-            diagnosis=diagnose_startup_failure(stderr, timeout=timeout),
+            diagnosis=diagnose_startup_failure(stderr, backend=inst.backend, timeout=timeout),
         )
         if stderr:
             timed_out.add_note(f"stderr (last lines):\n{_tail(stderr, 30)}")

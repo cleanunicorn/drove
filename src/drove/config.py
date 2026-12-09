@@ -95,6 +95,7 @@ class LlamaServerDefaults(BaseSettings):
 ChatHint = Literal["send", "newline", "commands", "details", "stop"]
 # A remembered answer to "load this folder's AGENTS.md?" in drove chat.
 ProjectContextChoice = Literal["always", "never"]
+ChatNotify = Literal["bell", "system", "off"]
 
 
 class Config(BaseSettings):
@@ -157,6 +158,11 @@ class Config(BaseSettings):
     # drove chat: remembered answers to loading a folder's AGENTS.md / CLAUDE.md,
     # keyed by the folder's git root (or the directory, outside a repository).
     chat_project_context: dict[str, ProjectContextChoice] = {}
+    # How drove chat signals a turn that ran longer than chat_notify_after_seconds:
+    # "bell" rings the terminal bell, "system" sends a desktop notification
+    # (notify-send / osascript, bell when missing), "off" stays silent.
+    chat_notify: ChatNotify = "bell"
+    chat_notify_after_seconds: int = Field(default=30, gt=0)
 
     # A factory, not an instance: DROVE_LLAMA_* is then read (and can fail) in
     # load_config() rather than at import time.
@@ -405,6 +411,8 @@ def write_default_config(
         "tui_auto_compact_threshold": defaults.tui_auto_compact_threshold,
         "chat_environment_context": defaults.chat_environment_context,
         "chat_project_context": defaults.chat_project_context,
+        "chat_notify": defaults.chat_notify,
+        "chat_notify_after_seconds": defaults.chat_notify_after_seconds,
         "llama_server": {
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },

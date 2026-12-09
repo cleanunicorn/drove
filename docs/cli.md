@@ -247,6 +247,19 @@ The partial text and thinking stay visible, are saved to the session, and show a
 **Stopped** marker when resumed. Esc while idle does not quit; use **Ctrl+C** or
 **Ctrl+Q** to quit. Esc closes slash-command suggestions when idle.
 
+A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
+when it finishes or fails, so you can switch windows while a local model works. A
+tool approval that starts waiting after that point signals too. A reply you stop
+yourself with Esc stays silent. `chat_notify` chooses the signal: `bell` (default)
+rings the terminal bell, `system` sends a desktop notification with `notify-send` on
+Linux or `osascript` on macOS (falling back to the bell when the tool is missing or
+fails), and `off` disables it:
+
+```bash
+drove config chat_notify system
+drove config chat_notify_after_seconds 60
+```
+
 Messages entered during generation appear as **queued** items. Tab to a queued
 message's **× cancel queued** button to remove it before it is sent. Normal
 replies send the queue in order. Stopping a reply or encountering an error pauses

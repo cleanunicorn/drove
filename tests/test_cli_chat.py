@@ -276,3 +276,13 @@ def test_chat_finds_commands_and_skills_beside_the_config(tmp_path: Path, monkey
     context = chat.call_args.kwargs["project_context"]
     assert [c.name for c in context.user_commands] == ["fix-issue"]
     assert [s.path for s in context.user_skills] == [skill.resolve()]
+
+
+def test_chat_passes_notification_settings(monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_CHAT_NOTIFY", "system")
+    monkeypatch.setenv("DROVE_CHAT_NOTIFY_AFTER_SECONDS", "45")
+    with patch("drove.tui.ChatApp") as chat:
+        result = CliRunner().invoke(app, ["chat", "specific"])
+    assert result.exit_code == 0, result.output
+    assert chat.call_args.kwargs["notify"] == "system"
+    assert chat.call_args.kwargs["notify_after_seconds"] == 45

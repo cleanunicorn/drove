@@ -45,6 +45,7 @@ from drove.compaction import (
 )
 from drove.config import (
     ChatHint,
+    ChatNotify,
     load_config,
     save_project_context_choice,
     save_tui_completed_hints,
@@ -80,6 +81,7 @@ from drove.tui.approval import (
     ProjectContextPrompt,
 )
 from drove.tui.modals import ChatDetails, LegacySessionConfirmation, SessionPicker
+from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
     CONTEXT_WARN_FRACTION,
@@ -113,6 +115,8 @@ class ChatTurn:
     text: str
     model: str = ""
     started: bool = False
+    # Monotonic time the turn began sending; drives long-turn notifications
+    started_at: float | None = None
     stop_requested: bool = False
     record: dict[str, Any] = field(default_factory=lambda: {"role": "assistant", "content": ""})
     committed: bool = False
@@ -163,8 +167,12 @@ class ChatApp(App[None]):
         api_key: str | None = None,
         skip_permissions: bool = False,
         project_context: ProjectContext | None = None,
+        notify: ChatNotify = "bell",
+        notify_after_seconds: float = 30,
     ) -> None:
         super().__init__()
+        self._notify_mode: ChatNotify = notify
+        self._notify_after_seconds = notify_after_seconds
         self._base_url = base_url.rstrip("/")
         self._endpoint = session_endpoint(self._base_url)
         self._model = model
@@ -1450,6 +1458,8 @@ class ChatApp(App[None]):
 
     async def _ask_approval(self, approval: InlineToolApproval) -> str | None:
         """Mount *approval* inline above the composer while keeping the transcript visible."""
+        import drove.tui as _tui
+
         slot = self.query_one("#approval-slot", Vertical)
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         approval.attach_future(future)
@@ -1459,6 +1469,8 @@ class ChatApp(App[None]):
         slot.add_class("visible")
         self._update_status()
         self._scroll_to_bottom()
+        if self._turn is not None and self._turn_ran_long(self._turn, float(_tui.time.monotonic())):
+            self._notify("approval")
         try:
             return await future
         finally:
@@ -1554,6 +1566,7 @@ class ChatApp(App[None]):
 
         turn.started = True
         t_start = float(_tui.time.monotonic())
+        turn.started_at = t_start
         t_first: float | None = None
         chunk_count = 0
         successful = False
@@ -1695,13 +1708,16 @@ class ChatApp(App[None]):
                 )
             finally:
                 await self._settle_approval_removal()
-                elapsed = float(_tui.time.monotonic()) - t_first if t_first is not None else 0
+                t_end = float(_tui.time.monotonic())
+                elapsed = t_end - t_first if t_first is not None else 0
                 self._last_ttft = t_first - t_start if t_first is not None else None
                 self._last_speed = chunk_count / elapsed if elapsed > 0 else None
                 if self._turn is turn:
                     self._turn = None
                     self._generation_worker = None
                     self.is_generating = False
+                    if not turn.stop_requested and self._turn_ran_long(turn, t_end):
+                        self._notify("done" if successful else "failed")
                     try:
                         self._update_status()
                         self.query_one("#user-input", ChatInput).focus()
@@ -1714,6 +1730,28 @@ class ChatApp(App[None]):
                     await self._compact("summary", auto=True)
                 if not self._quit_requested:
                     await self._dispatch_queued()
+
+    # ── Attention signals ───────────────────────────────────────────────────────
+
+    def _turn_ran_long(self, turn: ChatTurn, now: float) -> bool:
+        if self._notify_mode == "off" or turn.started_at is None:
+            return False
+        return now - turn.started_at >= self._notify_after_seconds
+
+    def _notify(self, event: NotifyEvent) -> None:
+        """Signal *event* without blocking or raising: bell, or a desktop notification."""
+        if self._notify_mode == "off":
+            return
+        if self._notify_mode == "system":
+            argv = system_notify_argv(NOTIFY_MESSAGES[event])
+            if argv is not None:
+                self.run_worker(self._system_notify(argv), exit_on_error=False)
+                return
+        self.bell()
+
+    async def _system_notify(self, argv: list[str]) -> None:
+        if not await run_system_notify(argv):
+            self.bell()
 
     async def _stream_chat(
         self,

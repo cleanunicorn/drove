@@ -359,6 +359,8 @@ def chat(
         api_key=api_key,
         skip_permissions=dangerously_skip_permissions,
         project_context=project_context,
+        notify=config.chat_notify,
+        notify_after_seconds=config.chat_notify_after_seconds,
     )
     with textual_logging():
         tui.run()

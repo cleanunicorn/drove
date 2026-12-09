@@ -417,3 +417,33 @@ def test_user_commands_and_skills_live_beside_the_config_file(tmp_path: Path) ->
 
     assert user_commands_dir(tmp_path / "c.toml") == tmp_path / "commands"
     assert user_skills_dir(tmp_path / "c.toml") == tmp_path / "skills"
+
+
+def test_chat_notify_defaults_and_round_trip(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    defaults = load_config(cfg_file)
+    assert defaults.chat_notify == "bell"
+    assert defaults.chat_notify_after_seconds == 30
+    set_config_value("chat_notify", "system", cfg_file)
+    set_config_value("chat_notify_after_seconds", 45, cfg_file)
+    reloaded = load_config(cfg_file)
+    assert reloaded.chat_notify == "system"
+    assert reloaded.chat_notify_after_seconds == 45
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("chat_notify", "loud"),
+        ("chat_notify", ""),
+        ("chat_notify_after_seconds", 0),
+        ("chat_notify_after_seconds", -5),
+    ],
+)
+def test_chat_notify_rejects_invalid_values(tmp_path: Path, key: str, value: object) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_bytes(tomli_w.dumps({key: value}).encode())
+    with pytest.raises(ConfigError, match=key):
+        load_config(cfg_file)
+    with pytest.raises(ConfigError, match=key):
+        set_config_value(key, value, tmp_path / "other.toml")

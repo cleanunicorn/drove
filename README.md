@@ -56,9 +56,8 @@ Optionally make it your default with `drove config default_model qwen`.
 drove serve --host 127.0.0.1
 ```
 
-> Want drove running in the background? Run `make service-install` to set up a
-> `systemd` (Linux) or `launchd` (macOS) user service. Note that omitting `--host`
-> binds to `0.0.0.0` (all interfaces) — see [Running drove](./docs/operations.md).
+Wait for `Endpoint  http://127.0.0.1:8080/v1`, then leave it running and open a
+second terminal for Step 3.
 
 ### 3. Send your first request
 
@@ -80,6 +79,12 @@ The first request loads `qwen` automatically; drove keeps it warm for subsequent
 requests and unloads it after 30 minutes idle by default. For the Python SDK,
 audio quickstarts, and step-by-step verification, see
 [Getting started](./docs/getting-started.md).
+
+> **Keep it running in the background:** run `make service-install` to set up a
+> `systemd` (Linux) or `launchd` (macOS) user service. Note that `drove server`
+> binds `0.0.0.0` (all interfaces) by default — run
+> `drove config listen_host 127.0.0.1` first to keep a background service
+> local-only. See [Running drove](./docs/operations.md).
 
 ## Features
 

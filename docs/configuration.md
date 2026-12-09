@@ -80,7 +80,7 @@ not the example budget in the next section.
 | `tui_theme` | `textual-dark` | TUI theme |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
 | `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |
-| `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` in `drove chat`, keyed by git root: `"always"` or `"never"` |
+| `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` (and its chat commands and skills) in `drove chat`, keyed by git root: `"always"` or `"never"` |
 | `llama_server.n_gpu_layers` | `-1` | Default GPU layer offload |
 | `llama_server.threads` | unset | Default backend thread count |
 | `llama_server.flash_attn` | unset | Default Flash Attention mode (`on`, `off`, `auto`) |

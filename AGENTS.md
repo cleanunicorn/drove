@@ -363,6 +363,8 @@ src/drove/
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
+  chat_extensions.py   drove chat custom slash commands (commands/*.md, $ARGUMENTS)
+                       and skills (SKILL.md discovery, the system-message list)
   project_context.py   drove chat project context: environment block, user and
                        project AGENTS.md/CLAUDE.md discovery (capped, inside the
                        git root), composed into the single system message
@@ -473,7 +475,7 @@ floor is enforced. New modules should ship with tests, including TUI modules
   health checks), `test_config.py`, `test_model_config.py`,
   `test_model_store.py`, `test_backend.py`, `test_asr_worker.py`,
   `test_downloader.py`, `test_gguf.py`, `test_prompt_cache.py`,
-  `test_observe.py`, `test_observe_web.py`, `test_proxy_observe.py`,
+  `test_observe.py`, `test_chat_extensions.py`, `test_observe_web.py`, `test_proxy_observe.py`,
   `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
   `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed

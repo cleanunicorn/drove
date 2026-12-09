@@ -351,6 +351,16 @@ def user_instructions_path(path: Path | None = None) -> Path:
     return resolve_config_path(path).parent / "AGENTS.md"
 
 
+def user_commands_dir(path: Path | None = None) -> Path:
+    """The user's custom chat commands: ``commands/*.md`` beside the config file."""
+    return resolve_config_path(path).parent / "commands"
+
+
+def user_skills_dir(path: Path | None = None) -> Path:
+    """The user's chat skills: ``skills/<name>/SKILL.md`` beside the config file."""
+    return resolve_config_path(path).parent / "skills"
+
+
 def write_default_config(
     path: Path | None = None,
     *,

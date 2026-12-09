@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -24,6 +25,14 @@ from textual.widgets import Button, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
 from textual.worker import Worker
 
+from drove.chat_extensions import (
+    AUTOCOMPLETE_DESCRIPTION_LIMIT,
+    CustomCommand,
+    Skill,
+    expand_command,
+    one_line,
+    skill_message,
+)
 from drove.chat_models import CatalogError
 from drove.config import (
     ChatHint,
@@ -191,7 +200,7 @@ class ChatApp(App[None]):
         # None = not asked yet; a remembered choice for this folder answers up front.
         self._project = project_context
         self._project_choice: bool | None = False
-        if project_context is not None and project_context.project_files:
+        if project_context is not None and project_context.has_project_content():
             self._project_choice = (
                 None
                 if project_context.remembered is None
@@ -451,9 +460,14 @@ class ChatApp(App[None]):
         if self._project_choice:
             loaded.extend(project.project_labels())
         lines = [f"Instructions: {', '.join(loaded) if loaded else 'None'}"]
-        if project.project_files and not self._project_choice:
+        if project.has_project_content() and not self._project_choice:
             state = "not asked yet" if self._project_choice is None else "skipped"
             lines.append(f"Project instructions {state}: {', '.join(project.project_labels())}")
+        include = self._project_choice is True
+        lines.append(
+            f"Custom commands: {len(project.commands(include_project=include))}"
+            f" · Skills: {len(project.skills(include_project=include))}"
+        )
         lines.append(f"Environment context: {'on' if project.environment else 'off'}")
         return "\n".join(lines)
 
@@ -521,13 +535,57 @@ class ChatApp(App[None]):
         "/save": "Save session now (auto-saves after each reply)",
         "/theme": "/theme [name] — list or set theme",
         "/tips": "/tips [off] — restart guidance or hide all tips",
+        "/skills": "List skills the model can use",
     }
+
+    def _custom_candidates(self) -> list[CustomCommand | Skill]:
+        """Every custom command and skill in precedence order.
+
+        The user's own commands and skills come before the project's, so a repository
+        can never take a name the user relies on; from the same place, commands come
+        before skills. Project entries count only once project instructions are loaded.
+        """
+        project = self._project
+        if project is None:
+            return []
+        candidates: list[CustomCommand | Skill] = [*project.user_commands, *project.user_skills]
+        if self._project_choice is True:
+            candidates.extend(project.project_commands)
+            candidates.extend(project.project_skills)
+        return candidates
+
+    def _custom_entries(self) -> dict[str, CustomCommand | Skill]:
+        """Usable custom commands and skills by ``/name``; built-in commands always win."""
+        entries: dict[str, CustomCommand | Skill] = {}
+        for item in self._custom_candidates():
+            key = f"/{item.name}"
+            if key not in self._COMMANDS:
+                entries.setdefault(key, item)
+        return entries
+
+    def _shadowed_entries(self) -> list[CustomCommand | Skill]:
+        """Custom commands and skills hidden by a built-in or an earlier entry's name."""
+        used = self._custom_entries()
+        return [item for item in self._custom_candidates() if used.get(f"/{item.name}") is not item]
+
+    def _custom_message(self, text: str) -> str | None:
+        """The message a custom ``/name args`` sends; None when *text* is not custom."""
+        parts = text.split(None, 1)
+        entry = self._custom_entries().get(parts[0].lower())
+        if entry is None:
+            return None
+        arguments = parts[1].strip() if len(parts) > 1 else ""
+        if isinstance(entry, Skill):
+            return skill_message(entry, arguments)
+        return expand_command(entry, arguments) or ""
 
     def _command_error(self, text: str) -> str | None:
         parts = text.split(None, 1)
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd not in self._COMMANDS:
+            if cmd in self._custom_entries():
+                return None
             return f"Unknown command '{cmd}'. Try /help, or start with // to send literal text."
         if arg and cmd not in {"/theme", "/tips"}:
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
@@ -578,11 +636,14 @@ class ChatApp(App[None]):
             self._completed_hints = set(self._HINTS) if arg == "off" else set()
             self._save_hint_progress()
             self._update_guidance()
+        elif cmd == "/skills":
+            await self._show_note(self._skills_note())
         elif cmd == "/help":
             self._learn_hint("commands")
             lines = "\n".join(f"  {k:<12} {v}" for k, v in self._COMMANDS.items())
             await self._show_note(
                 f"Available commands:\n{lines}\n\n"
+                f"{self._custom_help()}"
                 "Enter send · Shift+Enter newline · Esc stop reply\n"
                 "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
                 "Project instructions: y load · n/Esc skip · a always here · x never here\n"
@@ -669,6 +730,46 @@ class ChatApp(App[None]):
 
         else:
             await self._show_note(f"Unknown command '{cmd}'. Try /help.")
+
+    def _custom_help(self) -> str:
+        """The /help section for custom commands and skills, with a blank line after it."""
+        commands = [
+            (key, entry)
+            for key, entry in self._custom_entries().items()
+            if isinstance(entry, CustomCommand)
+        ]
+        lines: list[str] = []
+        if commands:
+            lines.append("Custom commands:")
+            lines.extend(
+                f"  {key:<12} {entry.description or entry.path}" for key, entry in commands
+            )
+        skills = [key for key, entry in self._custom_entries().items() if isinstance(entry, Skill)]
+        if skills:
+            lines.append(f"Skills (/skills to list): {' '.join(skills)}")
+        shadowed = self._shadowed_entries()
+        if shadowed:
+            lines.append("Ignored (name already taken):")
+            lines.extend(f"  /{item.name}  {item.path}" for item in shadowed)
+        return "\n".join(lines) + "\n\n" if lines else ""
+
+    def _skills_note(self) -> str:
+        project = self._project
+        include = self._project_choice is True
+        skills = project.skills(include_project=include) if project is not None else []
+        if not skills:
+            hidden = project is not None and project.project_skills and not include
+            note = "No skills found. Add skills/<name>/SKILL.md beside the config file."
+            if hidden:
+                note += " The project's skills load with its instructions."
+            return note
+        entries = self._custom_entries()
+        lines = ["Skills (the model reads one when relevant):"]
+        for skill in skills:
+            usable = entries.get(f"/{skill.name}") is skill
+            command = f"/{skill.name}" if usable else f"{skill.name} (name taken)"
+            lines.append(f"  {command} — {skill.description}\n      {skill.path}")
+        return "\n".join(lines)
 
     async def _choose_model(self) -> None:
         import drove.tui as _tui
@@ -818,9 +919,18 @@ class ChatApp(App[None]):
             if error := self._command_error(text):
                 self.run_worker(self._show_note(error))
                 return
-            textarea.clear()
-            self.run_worker(self._dispatch_command(text), exclusive=False)
-            return
+            custom = self._custom_message(text)
+            if custom is None:
+                textarea.clear()
+                self.run_worker(self._dispatch_command(text), exclusive=False)
+                return
+            if not custom:
+                name = text.split(None, 1)[0]
+                self.run_worker(
+                    self._show_note(f"Nothing to send: the file for {name} is missing or empty.")
+                )
+                return
+            text = custom
 
         if self._project_prompt is not None:
             # The first message must carry the answer, so hold it in the composer.
@@ -844,6 +954,13 @@ class ChatApp(App[None]):
             matches = [
                 (cmd, desc) for cmd, desc in self._COMMANDS.items() if cmd.startswith(prefix)
             ]
+            for cmd, entry in self._custom_entries().items():
+                if cmd.startswith(prefix):
+                    label = "skill" if isinstance(entry, Skill) else "command"
+                    detail = one_line(
+                        entry.description or str(entry.path), AUTOCOMPLETE_DESCRIPTION_LIMIT
+                    )
+                    matches.append((cmd, f"{label}: {detail}"))
             self._show_autocomplete(matches)
         else:
             self._hide_autocomplete()
@@ -855,7 +972,8 @@ class ChatApp(App[None]):
             self._hide_autocomplete()
             return
         for cmd, desc in matches:
-            ac.add_option(Option(f"{cmd:<12}  {desc}", id=cmd))
+            # Text, not markup: custom descriptions come from files.
+            ac.add_option(Option(Text(f"{cmd:<12}  {desc}"), id=cmd))
         ac.highlighted = 0
         ac.add_class("visible")
 
@@ -1232,7 +1350,15 @@ class ChatApp(App[None]):
             grants,
             self._allow_all,
             self._conversation_rules is not None,
+            skill_roots=self._skill_roots(),
         )
+
+    def _skill_roots(self) -> tuple[Path, ...]:
+        """Directories of the skills listed to the model in this run."""
+        if self._project is None:
+            return ()
+        skills = self._project.skills(include_project=self._project_choice is True)
+        return tuple(dict.fromkeys(skill.directory for skill in skills))
 
     async def _tool_allowed(self, name: str, arguments: str) -> bool:
         decision = decide(name, arguments, self._policy_context())

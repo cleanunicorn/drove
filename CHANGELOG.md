@@ -16,28 +16,18 @@
   the message without adding its own generic advice. Backend output itself
   still never reaches clients.
 
-## v0.23.0 (2026-12-09)
-
 ### Fixed
 
-- Recognized Hugging Face MLX repositories whose repo name contains a
-  standalone `mlx` token (such as `unsloth/*-MLX-*`) even when they lack an
-  `mlx` tag or `library_name`, and hinted at `--backend mlx` in the unsupported
-  repository error message.
+- Fixed an intermittent CI failure in the proxy's speech timeout test, which
+  could hit a connect timeout on a slow runner before the read timeout it checks.
+- Moved the `drove chat` features released in v0.23.0 (project context, undo,
+  headless mode, sessions, images and the rest) from the v0.22.0 section of the
+  changelog, where a merge had placed them, to v0.23.0.
 
-## v0.22.0 (2026-12-09)
+## v0.23.0 (2026-12-09)
 
 ### Added
 
-- Added `/compact` to `drove chat`: it replaces older turns with a summary
-  written by the current model, keeping the system prompt and the latest turns
-  verbatim, and notes how many messages (and roughly how many tokens) it saved.
-  `/compact tools` instead drops old tool output from the context without a
-  model request. Saved sessions keep every compacted message, so nothing is
-  lost on disk, and older session files load unchanged.
-- Added opt-in automatic compaction for `drove chat` (`tui_auto_compact`, off by
-  default), which compacts after a reply once the reported context use reaches
-  `tui_auto_compact_threshold` (default 80%) of the model's context length.
 - `drove chat` now starts each conversation with the working directory, git
   root, OS and date, and with your own instructions from `AGENTS.md` beside
   the config file. When the folder has an `AGENTS.md` (or `CLAUDE.md`) from the
@@ -135,6 +125,24 @@
 - Shell commands run by `drove chat` (the `shell_execute` tool) no longer
   inherit the chat's terminal as stdin, so a command that waits for input ends
   instead of competing with the chat for keystrokes.
+- Recognized Hugging Face MLX repositories whose repo name contains a
+  standalone `mlx` token (such as `unsloth/*-MLX-*`) even when they lack an
+  `mlx` tag or `library_name`, and hinted at `--backend mlx` in the unsupported
+  repository error message.
+
+## v0.22.0 (2026-12-09)
+
+### Added
+
+- Added `/compact` to `drove chat`: it replaces older turns with a summary
+  written by the current model, keeping the system prompt and the latest turns
+  verbatim, and notes how many messages (and roughly how many tokens) it saved.
+  `/compact tools` instead drops old tool output from the context without a
+  model request. Saved sessions keep every compacted message, so nothing is
+  lost on disk, and older session files load unchanged.
+- Added opt-in automatic compaction for `drove chat` (`tui_auto_compact`, off by
+  default), which compacts after a reply once the reported context use reaches
+  `tui_auto_compact_threshold` (default 80%) of the model's context length.
 
 ## v0.21.0 (2026-12-08)
 

@@ -6,7 +6,7 @@ import logging
 import sys
 from importlib.metadata import version as _package_version
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import TYPE_CHECKING, Annotated, NoReturn
 
 import typer
 
@@ -16,15 +16,22 @@ from drove.cli.integrate import integrate
 from drove.cli.models import complete_model_name, models_app
 from drove.cli.output import console, error, fields, heading, info, success, unknown, warning
 from drove.cli.server import server_app
+from drove.cli.sessions import sessions_app
 from drove.config import (
     Config,
     ConfigError,
     load_config,
     resolve_config_path,
     set_config_value,
+    user_commands_dir,
+    user_instructions_path,
+    user_skills_dir,
     write_default_config,
 )
 from drove.hardware import detect_hardware
+
+if TYPE_CHECKING:
+    from drove.sessions import Session
 
 app = typer.Typer(
     name="drove",
@@ -35,6 +42,7 @@ app.add_typer(models_app, name="models")
 app.add_typer(completions_app, name="completions")
 app.add_typer(server_app, name="server")
 app.add_typer(server_app, name="serve", hidden=True)
+app.add_typer(sessions_app, name="sessions")
 app.command("integrate")(integrate)
 app.command("doctor")(doctor)
 app.command("tune")(tune)
@@ -259,7 +267,18 @@ def chat(
     ] = None,
     system: Annotated[str | None, typer.Option("--system", "-s", help="System prompt.")] = None,
     resume: Annotated[
-        bool, typer.Option("--resume", "-r", help="Resume the latest saved session.")
+        bool, typer.Option("--resume", "-r", help="Resume the model's latest saved session.")
+    ] = False,
+    continue_: Annotated[
+        bool,
+        typer.Option(
+            "--continue",
+            "-c",
+            help=(
+                "Continue the latest session started in this directory, with any model "
+                "(or only MODEL's, when given)."
+            ),
+        ),
     ] = False,
     dangerously_skip_permissions: Annotated[
         bool,
@@ -272,20 +291,52 @@ def chat(
             ),
         ),
     ] = False,
+    task: Annotated[
+        str | None,
+        typer.Option(
+            "--print",
+            "-p",
+            metavar="TASK",
+            help=(
+                "Run TASK headlessly (no TUI, no prompts): print the final reply on stdout "
+                "and progress on stderr. Use - to read the task from stdin."
+            ),
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="With -p: write one JSON event per line on stdout."),
+    ] = False,
 ) -> None:
-    """Open an interactive TUI chat session.
+    """Open an interactive TUI chat session, or run one task headlessly with -p.
 
     By default connects to the local drove server. Use --endpoint to connect
     to any OpenAI-compatible API (OpenAI, Anthropic, Groq, etc.).
 
     Use /help inside the chat to see available commands (/sessions, /theme, …).
+    With -p TASK the reply goes to stdout; tool calls that would ask for approval are
+    denied unless allowed_tools grants them or --dangerously-skip-permissions is set.
+    Exit codes: 0 success, 1 error, 2 could not start, 130 interrupted.
     """
     from drove.cli.tui_logging import textual_logging
-    from drove.sessions import latest_session, session_endpoint
+    from drove.project_context import discover_project_context
+    from drove.sessions import latest_session, latest_session_in_directory, session_endpoint
     from drove.tui import ChatApp
 
     config = ctx.obj["config"]
 
+    if resume and continue_:
+        error(
+            "--continue cannot be combined with --resume.",
+            next_step="Use --continue for this directory's chat, or --resume for the model's.",
+        )
+        raise typer.Exit(2)
+    if continue_ and system is not None:
+        error(
+            "--system cannot be combined with --continue; the saved system prompt is preserved.",
+            next_step="Omit --system to continue, or omit --continue to start a new conversation.",
+        )
+        raise typer.Exit(2)
     if resume and system is not None:
         error(
             "--system cannot be combined with --resume; the saved system prompt is preserved.",
@@ -311,8 +362,45 @@ def chat(
         )
         raise typer.Exit(2) from None
 
+    resume_session = None
+    if continue_:
+        cwd = Path.cwd().resolve()
+        resume_session = latest_session_in_directory(
+            config.sessions_dir, cwd, endpoint=endpoint_identity, model=model
+        )
+        if resume_session is None:
+            owner = f" for model '{model}'" if model else ""
+            message = f"No saved sessions{owner} started in {cwd} at this endpoint."
+            if task is not None:
+                # Headless runs report "could not start" as 2, like -r -p.
+                error(message, next_step="Run without --continue to start a new conversation.")
+                raise typer.Exit(2)
+            warning(
+                message,
+                next_step="Start without --continue, or pick a conversation with /sessions.",
+            )
+            raise typer.Exit(1)
+        model = resume_session.model
+
     if model is None:
         model = config.default_model
+    if json_output and task is None:
+        error("--json needs -p TASK.", next_step="Run drove chat MODEL -p TASK --json.")
+        raise typer.Exit(2)
+    if task is not None:
+        _chat_headless(
+            config,
+            base_url=base_url,
+            model=model,
+            task=task,
+            api_key=api_key,
+            system=system,
+            resume=resume,
+            continued=resume_session,
+            skip_permissions=dangerously_skip_permissions,
+            json_output=json_output,
+        )
+        return
     if model is None:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             typer.echo("Pass a model name when not in a terminal: drove chat MODEL", err=True)
@@ -321,7 +409,6 @@ def chat(
         if model is None:
             raise typer.Exit()
 
-    resume_session = None
     if resume:
         resume_session = latest_session(config.sessions_dir, model, endpoint=endpoint_identity)
         if resume_session is None:
@@ -334,6 +421,16 @@ def chat(
             )
             raise typer.Exit(1)
 
+    # Discovered even on --resume: a later /new in this run starts with it.
+    project_context = discover_project_context(
+        Path.cwd(),
+        user_instructions=user_instructions_path(ctx.obj.get("config_path")),
+        user_commands=user_commands_dir(ctx.obj.get("config_path")),
+        user_skills=user_skills_dir(ctx.obj.get("config_path")),
+        include_environment=config.chat_environment_context,
+        remembered=config.chat_project_context,
+    )
+
     tui = ChatApp(
         base_url=base_url,
         model=model,
@@ -344,9 +441,92 @@ def chat(
         theme=config.tui_theme,
         api_key=api_key,
         skip_permissions=dangerously_skip_permissions,
+        project_context=project_context,
+        notify=config.chat_notify,
+        notify_after_seconds=config.chat_notify_after_seconds,
+        history_file=config.chat_history_file,
+        snapshots_dir=config.snapshots_dir if config.snapshots else None,
     )
     with textual_logging():
         tui.run()
+
+
+def _chat_headless(
+    config: Config,
+    *,
+    base_url: str,
+    model: str | None,
+    task: str,
+    api_key: str | None,
+    system: str | None,
+    resume: bool,
+    continued: Session | None = None,
+    skip_permissions: bool,
+    json_output: bool,
+) -> NoReturn:
+    """Run one task without the TUI and exit with the run's code (see drove.headless).
+
+    *continued* is the session --continue already found for this directory.
+    """
+    import asyncio
+
+    from drove.headless import EXIT_INTERRUPTED, EXIT_USAGE, HeadlessRun, run_headless
+    from drove.sessions import latest_session, session_endpoint
+    from drove.tool_policy import parse_grants
+
+    if model is None:
+        error(
+            "Headless chat needs a model.",
+            next_step="Pass one (drove chat MODEL -p TASK) or set default_model.",
+        )
+        raise typer.Exit(EXIT_USAGE)
+    if task == "-":
+        if sys.stdin.isatty():
+            error(
+                "-p - reads the task from stdin, but stdin is a terminal.",
+                next_step="Pipe the task in, e.g. git diff | drove chat MODEL -p -.",
+            )
+            raise typer.Exit(EXIT_USAGE)
+        task = sys.stdin.read()
+    if not task.strip():
+        error("The task is empty.", next_step="Pass the task text to -p, or pipe it with -p -.")
+        raise typer.Exit(EXIT_USAGE)
+    resume_session = continued
+    if resume:
+        resume_session = latest_session(
+            config.sessions_dir, model, endpoint=session_endpoint(base_url)
+        )
+        if resume_session is None:
+            error(
+                f"No saved sessions found for model '{model}' at this endpoint.",
+                next_step="Run without --resume to start a new conversation.",
+            )
+            raise typer.Exit(EXIT_USAGE)
+    run = HeadlessRun(
+        base_url=base_url,
+        model=model,
+        task=task,
+        sessions_dir=config.sessions_dir,
+        api_key=api_key,
+        system_prompt=system,
+        resume_session=resume_session,
+        grants=parse_grants(config.allowed_tools),
+        skip_permissions=skip_permissions,
+        json_output=json_output,
+    )
+    # stderr carries progress for scripts: keep httpx's per-request INFO lines out of it
+    # unless -v asked for debug logging.
+    httpx_logger = logging.getLogger("httpx")
+    saved_level = httpx_logger.level
+    if not logging.getLogger().isEnabledFor(logging.DEBUG):
+        httpx_logger.setLevel(logging.WARNING)
+    try:
+        code = asyncio.run(run_headless(run))
+    except KeyboardInterrupt:
+        code = EXIT_INTERRUPTED
+    finally:
+        httpx_logger.setLevel(saved_level)
+    raise typer.Exit(code)
 
 
 def _select_model_from_endpoint(

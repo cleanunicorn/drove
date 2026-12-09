@@ -234,3 +234,55 @@ def test_help_lists_skip_permissions_with_its_risk(monkeypatch, force_terminal: 
     assert "--dangerously-skip-permissions" in output
     assert "DANGEROUS: run every tool call without asking" in output
     assert "disposable sandbox" in output
+
+
+def test_chat_passes_discovered_project_context(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / "AGENTS.md").write_text("rules")
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'chat_environment_context = false\n[chat_project_context]\n"{repo}" = "always"\n'
+    )
+    (tmp_path / "AGENTS.md").write_text("mine")
+    monkeypatch.chdir(repo)
+    with patch("drove.tui.ChatApp") as chat:
+        result = CliRunner().invoke(app, ["--config", str(config), "chat", "m"])
+    assert result.exit_code == 0, result.output
+    context = chat.call_args.kwargs["project_context"]
+    assert context.root == repo.resolve()
+    assert context.remembered == "always"
+    assert context.environment is None
+    assert context.user_file is not None and context.user_file.text == "mine"
+    assert context.project_labels() == ["AGENTS.md"]
+
+
+def test_chat_finds_commands_and_skills_beside_the_config(tmp_path: Path, monkeypatch) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    config = tmp_path / "config.toml"
+    config.write_text("chat_environment_context = false\n")
+    (tmp_path / "commands").mkdir()
+    (tmp_path / "commands" / "fix-issue.md").write_text("Fix $ARGUMENTS")
+    skill = tmp_path / "skills" / "release" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: release\ndescription: Cut a release\n---\n")
+    monkeypatch.chdir(work)
+    monkeypatch.setattr("drove.project_context.find_git_root", lambda cwd: None)
+    with patch("drove.tui.ChatApp") as chat:
+        result = CliRunner().invoke(app, ["--config", str(config), "chat", "m"])
+    assert result.exit_code == 0, result.output
+    context = chat.call_args.kwargs["project_context"]
+    assert [c.name for c in context.user_commands] == ["fix-issue"]
+    assert [s.path for s in context.user_skills] == [skill.resolve()]
+
+
+def test_chat_passes_notification_settings(monkeypatch) -> None:
+    monkeypatch.setenv("DROVE_CHAT_NOTIFY", "system")
+    monkeypatch.setenv("DROVE_CHAT_NOTIFY_AFTER_SECONDS", "45")
+    with patch("drove.tui.ChatApp") as chat:
+        result = CliRunner().invoke(app, ["chat", "specific"])
+    assert result.exit_code == 0, result.output
+    assert chat.call_args.kwargs["notify"] == "system"
+    assert chat.call_args.kwargs["notify_after_seconds"] == 45

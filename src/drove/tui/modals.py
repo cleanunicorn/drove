@@ -1,4 +1,4 @@
-"""Modal dialogs for sessions (cross-model), legacy assignment, code blocks, and info."""
+"""Modal dialogs: sessions (rename), legacy assignment, code blocks, history, info, diffs."""
 
 from __future__ import annotations
 
@@ -9,9 +9,16 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Label
+from textual.widgets import Button, DataTable, Input, Label, OptionList
+from textual.widgets.option_list import Option
 
-from drove.sessions import Session, delete_session
+from drove.sessions import (
+    MAX_SESSION_NAME,
+    Session,
+    delete_session,
+    save_session,
+    validate_session_name,
+)
 
 
 class CodePicker(ModalScreen[str | None]):
@@ -44,8 +51,28 @@ class CodePicker(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+def _short_dir(path: str | None) -> str:
+    if path is None:
+        return "—"
+    try:
+        home = str(Path.home())
+    except RuntimeError:
+        return path
+    if path == home:
+        return "~"
+    if path.startswith(home + "/"):
+        return "~" + path[len(home) :]
+    return path
+
+
 class SessionPicker(ModalScreen[Session | None]):
-    """Cross-model searchable session browser with keyboard navigation and deletion."""
+    """Cross-model searchable session browser: load, rename, delete, filter by directory.
+
+    With *cwd*, it opens on conversations started in that directory (plus older
+    ones that never recorded a directory); Ctrl+T toggles all directories.
+    ``renamed`` maps ``(model, id)`` to each new name given here, so the caller
+    can keep its open conversation in step.
+    """
 
     BINDINGS = [
         Binding("escape,ctrl+c", "dismiss_none", "Cancel", priority=True),
@@ -53,6 +80,8 @@ class SessionPicker(ModalScreen[Session | None]):
         Binding("down", "next", "Next", priority=True),
         Binding("enter", "select", "Load", priority=True),
         Binding("ctrl+x", "delete_selected", "Delete", priority=True),
+        Binding("ctrl+r", "rename_selected", "Rename", priority=True),
+        Binding("ctrl+t", "toggle_directories", "All directories", priority=True),
     ]
 
     def __init__(
@@ -62,6 +91,7 @@ class SessionPicker(ModalScreen[Session | None]):
         current_model: str | None = None,
         sessions_dir: Path | None = None,
         active_session_id: str | None = None,
+        cwd: str | None = None,
     ) -> None:
         super().__init__()
         self._sessions = list(sessions)
@@ -69,24 +99,41 @@ class SessionPicker(ModalScreen[Session | None]):
         self._current_model = current_model
         self._sessions_dir = sessions_dir
         self._active_session_id = active_session_id
+        self._cwd = cwd
+        self._all_directories = cwd is None
+        self.renamed: dict[tuple[str, str], str | None] = {}
 
     def compose(self) -> ComposeResult:
         with Vertical(id="session-dialog"):
-            yield Label("Saved conversations — all models", classes="title", markup=False)
-            yield Input(placeholder="Filter by message, model, or date…", id="session-search")
+            yield Label("", id="session-title", classes="title", markup=False)
+            yield Input(
+                placeholder="Filter by name, message, model, directory or date…",
+                id="session-search",
+            )
             table: DataTable[Text | str] = DataTable(id="session-table", cursor_type="row")
             yield table
             yield Label("", id="session-hint", markup=False)
 
     def on_mount(self) -> None:
-        table = self.query_one("#session-table", DataTable)
-        table.add_columns("Updated", "Model", "Turns", "First message")
-        self._filter("")
+        self._show_columns()
         self.query_one("#session-search", Input).focus()
+
+    def _show_columns(self) -> None:
+        table = self.query_one("#session-table", DataTable)
+        table.clear(columns=True)
+        table.add_columns("Updated", "Model", "Turns", "Conversation")
+        if self._all_directories:
+            table.add_column("Directory")
+        scope = "all directories" if self._all_directories else "this directory"
+        self.query_one("#session-title", Label).update(f"Saved conversations — all models, {scope}")
+        self._filter(self.query_one("#session-search", Input).value)
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "session-search":
             self._filter(event.value)
+
+    def _in_scope(self, session: Session) -> bool:
+        return self._all_directories or session.cwd is None or session.cwd == self._cwd
 
     def _filter(self, query: str) -> None:
         needle = query.strip().casefold()
@@ -99,10 +146,15 @@ class SessionPicker(ModalScreen[Session | None]):
         self._visible = [
             s
             for s in self._sessions
-            if not needle
-            or needle in s.title.casefold()
-            or needle in s.model.casefold()
-            or needle in s.updated_at.casefold()
+            if self._in_scope(s)
+            and (
+                not needle
+                or needle in s.title.casefold()
+                or needle in s.derived_title.casefold()
+                or needle in s.model.casefold()
+                or needle in s.updated_at.casefold()
+                or needle in (s.cwd or "").casefold()
+            )
         ]
         table.clear()
         for s in self._visible:
@@ -111,7 +163,10 @@ class SessionPicker(ModalScreen[Session | None]):
             title = s.title
             if s.endpoint is None:
                 title = f"{title} [legacy]"
-            table.add_row(date, Text(model_label), str(s.message_count), Text(title))
+            row: list[Text | str] = [date, Text(model_label), str(s.message_count), Text(title)]
+            if self._all_directories:
+                row.append(Text(_short_dir(s.cwd)))
+            table.add_row(*row)
 
         if self._visible and prev_key is not None:
             idx = next(
@@ -122,19 +177,34 @@ class SessionPicker(ModalScreen[Session | None]):
         self._update_hint()
 
     def _update_hint(self) -> None:
-        delete_hint = " · Ctrl+X delete" if self._sessions_dir is not None else ""
-        text = (
-            f"↑/↓ choose · Enter resume (switches model if needed){delete_hint} · Esc cancel"
-            if self._visible
-            else "No matching conversations · Esc cancel"
-        )
+        scope = ""
+        if self._cwd is not None:
+            scope = "Ctrl+T this dir · " if self._all_directories else "Ctrl+T all dirs · "
+        if self._visible:
+            # The toggle leads so it stays visible when a narrow dialog truncates the hint.
+            edit = " · Ctrl+R rename · Ctrl+X delete" if self._sessions_dir is not None else ""
+            text = f"{scope}Enter resume{edit} · Esc cancel"
+        elif not self._all_directories and any(not self._in_scope(s) for s in self._sessions):
+            text = "None from this directory · Ctrl+T show all directories · Esc cancel"
+        else:
+            text = "No matching conversations · Esc cancel"
         self.query_one("#session-hint", Label).update(text)
+
+    def _selected(self) -> Session | None:
+        idx = self.query_one("#session-table", DataTable).cursor_row
+        return self._visible[idx] if 0 <= idx < len(self._visible) else None
 
     def action_previous(self) -> None:
         self.query_one("#session-table", DataTable).action_cursor_up()
 
     def action_next(self) -> None:
         self.query_one("#session-table", DataTable).action_cursor_down()
+
+    def action_toggle_directories(self) -> None:
+        if self._cwd is None:
+            return
+        self._all_directories = not self._all_directories
+        self._show_columns()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         idx = event.cursor_row
@@ -145,19 +215,38 @@ class SessionPicker(ModalScreen[Session | None]):
         self.dismiss(None)
 
     def action_select(self) -> None:
-        table = self.query_one("#session-table", DataTable)
-        idx = table.cursor_row
-        if 0 <= idx < len(self._visible):
-            self.dismiss(self._visible[idx])
+        if (target := self._selected()) is not None:
+            self.dismiss(target)
+
+    def action_rename_selected(self) -> None:
+        target = self._selected()
+        if self._sessions_dir is None or target is None:
+            return
+        sessions_dir = self._sessions_dir
+
+        def renamed(name: str | None) -> None:
+            if name is None:
+                return
+            previous = target.name
+            target.name = name or None
+            try:
+                # A rename is not new activity: keep the conversation's place in the list.
+                save_session(sessions_dir, target, touch=False)
+            except OSError, ValueError:
+                target.name = previous
+                self.notify("Could not rename the conversation.", severity="error")
+                return
+            self.renamed[(target.model, target.id)] = target.name
+            self._filter(self.query_one("#session-search", Input).value)
+
+        self.app.push_screen(RenameSession(target.name or ""), renamed)
 
     def action_delete_selected(self) -> None:
         if self._sessions_dir is None:
             return
-        table = self.query_one("#session-table", DataTable)
-        idx = table.cursor_row
-        if not (0 <= idx < len(self._visible)):
+        target = self._selected()
+        if target is None:
             return
-        target = self._visible[idx]
         if target.id == self._active_session_id and target.model == self._current_model:
             self.notify("Cannot delete the currently open conversation.", severity="warning")
             return
@@ -173,6 +262,111 @@ class SessionPicker(ModalScreen[Session | None]):
         self._filter(query)
         if not self._sessions:
             self.dismiss(None)
+
+
+def _history_preview(text: str, width: int = 100) -> str:
+    """One-line preview of a sent message: lines joined with ⏎, truncated with …."""
+    flat = " ⏎ ".join(line.strip() for line in text.strip().splitlines())
+    return flat if len(flat) <= width else f"{flat[: width - 1]}…"
+
+
+class HistorySearch(ModalScreen[str | None]):
+    """Search sent messages, newest first; Enter returns the pick, Esc cancels."""
+
+    BINDINGS = [
+        Binding("escape,ctrl+c", "dismiss_none", "Cancel", priority=True),
+        Binding("up", "previous", "Previous", priority=True),
+        Binding("down", "next", "Next", priority=True),
+        Binding("enter", "select", "Use", priority=True),
+    ]
+
+    def __init__(self, entries: list[str]) -> None:
+        super().__init__()
+        self._entries = list(reversed(entries))  # newest first
+        self._visible: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="history-dialog"):
+            yield Input(placeholder="Search sent messages…", id="history-search")
+            yield OptionList(id="history-list")
+            yield Label("", id="history-hint", markup=False)
+
+    def on_mount(self) -> None:
+        self._filter("")
+        self.query_one("#history-search", Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "history-search":
+            self._filter(event.value)
+
+    def _filter(self, query: str) -> None:
+        needle = query.strip().casefold()
+        self._visible = [e for e in self._entries if not needle or needle in e.casefold()]
+        options = self.query_one("#history-list", OptionList)
+        options.clear_options()
+        options.add_options(Option(Text(_history_preview(e))) for e in self._visible)
+        if self._visible:
+            options.highlighted = 0
+        self.query_one("#history-hint", Label).update(
+            "↑/↓ choose · Enter use · Esc cancel"
+            if self._visible
+            else "No matching messages · Esc cancel"
+        )
+
+    def action_previous(self) -> None:
+        self.query_one("#history-list", OptionList).action_cursor_up()
+
+    def action_next(self) -> None:
+        self.query_one("#history-list", OptionList).action_cursor_down()
+
+    def action_select(self) -> None:
+        index = self.query_one("#history-list", OptionList).highlighted
+        if index is not None and 0 <= index < len(self._visible):
+            self.dismiss(self._visible[index])
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        if 0 <= event.option_index < len(self._visible):
+            self.dismiss(self._visible[event.option_index])
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
+class RenameSession(ModalScreen[str | None]):
+    """Edit a conversation's name; an empty name restores the derived title."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self._initial = name
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="rename-session-dialog"):
+            yield Label("Rename conversation", classes="title", markup=False)
+            yield Input(
+                self._initial,
+                placeholder="Name (empty uses the first message)",
+                id="rename-session-input",
+                max_length=MAX_SESSION_NAME,
+            )
+            yield Label("Enter save · Esc cancel", id="rename-session-hint", markup=False)
+
+    def on_mount(self) -> None:
+        self.query_one("#rename-session-input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        try:
+            name = validate_session_name(event.value)
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
+            return
+        self.dismiss(name)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class LegacySessionConfirmation(ModalScreen[bool]):
@@ -229,6 +423,31 @@ class ChatDetails(ModalScreen[None]):
             with ScrollableContainer(id="details-scroll"):
                 yield Label(self.details, id="details-content", markup=False)
             yield Button("Close · Esc", id="close-details", compact=True)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.action_close()
+
+
+class DiffViewer(ModalScreen[None]):
+    """Scrollable, literal view of file changes recorded by chat snapshots (/diff)."""
+
+    BINDINGS = [Binding("escape,enter", "close", "Close")]
+
+    def __init__(self, title: str, diff: str) -> None:
+        super().__init__()
+        self.title_text = title
+        self.diff = diff
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="diff-dialog"):
+            yield Label(self.title_text, id="diff-title", markup=False)
+            with ScrollableContainer(id="diff-scroll"):
+                yield Label(self.diff, id="diff-content", markup=False)
+            yield Button("Close · Esc", id="close-diff", compact=True)
 
     def action_close(self) -> None:
         self.dismiss(None)

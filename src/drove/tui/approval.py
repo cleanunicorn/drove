@@ -141,3 +141,59 @@ class ToolConfirmationModal(ModalScreen[str]):
                 diff=self._diff,
                 on_decide=self.dismiss,
             )
+
+
+class ProjectContextPrompt(Vertical, can_focus=True):
+    """Inline question: send this folder's instruction files (AGENTS.md…) to the model?"""
+
+    BINDINGS = [
+        Binding("y", "choose('load-once')", "Load", priority=True),
+        Binding("n", "choose('skip-once')", "Skip", priority=True),
+        Binding("escape", "choose('skip-once')", "Skip", show=False, priority=True),
+        Binding("a", "choose('load-always')", "Always load here", priority=True),
+        Binding("x", "choose('skip-always')", "Never load here", priority=True),
+    ]
+
+    def __init__(
+        self, labels: list[str], tokens: int, on_decide: Callable[[str], Any] | None = None
+    ) -> None:
+        super().__init__()
+        self._labels = labels
+        self._tokens = tokens
+        self._on_decide = on_decide
+        self._decided = False
+
+    def action_choose(self, choice: str) -> None:
+        if self._decided:
+            return
+        self._decided = True
+        if self._on_decide is not None:
+            self._on_decide(choice)
+
+    def compose(self) -> ComposeResult:
+        size = f"{self._tokens / 1000:.1f}k" if self._tokens >= 1000 else str(self._tokens)
+        yield Label(
+            f"Load project instructions?  {', '.join(self._labels)}  ·  ~{size} tokens",
+            id="project-context-header",
+            classes="message",
+            markup=False,
+        )
+        yield Label(
+            "They are sent to the model as instructions. Load only folders you trust.",
+            id="project-context-reason",
+            classes="message",
+            markup=False,
+        )
+        with Horizontal(id="project-context-actions", classes="buttons"):
+            yield Button("y·load", id="load-once", compact=True)
+            yield Button("n·skip", id="skip-once", compact=True)
+            yield Button("a·always here", id="load-always", compact=True)
+            yield Button("x·never here", id="skip-always", compact=True)
+
+    def on_mount(self) -> None:
+        self.focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id:
+            self.action_choose(event.button.id)

@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import tomli_w
 from pydantic import Field, ValidationError, field_validator
@@ -26,8 +26,10 @@ DEFAULT_CONFIG_PATH = Path.home() / ".config" / "drove" / "config.toml"
 LEGACY_CONFIG_PATH = Path.home() / ".config" / "vllama" / "config.toml"
 DEFAULT_MODELS_DIR = Path.home() / ".local" / "share" / "drove" / "models"
 DEFAULT_SESSIONS_DIR = Path.home() / ".local" / "share" / "drove" / "sessions"
+DEFAULT_CHAT_HISTORY_FILE = Path.home() / ".local" / "share" / "drove" / "chat-history.json"
 DEFAULT_OBSERVE_DIR = Path.home() / ".local" / "share" / "drove" / "observe"
 DEFAULT_PROMPT_CACHE_DIR = Path.home() / ".local" / "share" / "drove" / "prompt-cache"
+DEFAULT_SNAPSHOTS_DIR = Path.home() / ".local" / "share" / "drove" / "snapshots"
 
 # Module-level mutable so load_config() can point to a custom path
 _config_path: Path = DEFAULT_CONFIG_PATH
@@ -93,6 +95,18 @@ class LlamaServerDefaults(BaseSettings):
 
 
 ChatHint = Literal["send", "newline", "commands", "details", "stop"]
+# A remembered answer to "load this folder's AGENTS.md?" in drove chat.
+ProjectContextChoice = Literal["always", "never"]
+ChatNotify = Literal["bell", "system", "off"]
+ReasoningEffort = Literal["low", "medium", "high"]
+ThinkingDisplay = Literal["show", "fold", "hide"]
+
+
+class ChatReasoning(TypedDict, total=False):
+    """One model's saved chat reasoning choices; an absent key means "send nothing"."""
+
+    effort: ReasoningEffort
+    thinking: bool
 
 
 class Config(BaseSettings):
@@ -114,6 +128,8 @@ class Config(BaseSettings):
     models_dir: Path = DEFAULT_MODELS_DIR
     default_model: str | None = None
     sessions_dir: Path = DEFAULT_SESSIONS_DIR
+    # Sent chat messages recalled with Up/Down and Ctrl+R, kept across launches.
+    chat_history_file: Path = DEFAULT_CHAT_HISTORY_FILE
     observe: bool = False
     observe_dir: Path = DEFAULT_OBSERVE_DIR
     # Observe records older than this are deleted at startup and hourly; 0 = keep forever.
@@ -150,6 +166,24 @@ class Config(BaseSettings):
     # endpoint that reports both token usage and the context length.
     tui_auto_compact: bool = False
     tui_auto_compact_threshold: float = Field(default=0.8, gt=0, le=1)
+    # drove chat: start each conversation with cwd, git root, OS and date.
+    chat_environment_context: bool = True
+    # drove chat: remembered answers to loading a folder's AGENTS.md / CLAUDE.md,
+    # keyed by the folder's git root (or the directory, outside a repository).
+    chat_project_context: dict[str, ProjectContextChoice] = {}
+    # How drove chat signals a turn that ran longer than chat_notify_after_seconds:
+    # "bell" rings the terminal bell, "system" sends a desktop notification
+    # (notify-send / osascript, bell when missing), "off" stays silent.
+    chat_notify: ChatNotify = "bell"
+    chat_notify_after_seconds: int = Field(default=30, gt=0)
+    # How drove chat shows a reply's thinking: in full, folded to one line, or hidden.
+    tui_thinking_display: ThinkingDisplay = "fold"
+    # Per-model chat reasoning choices (/effort, /thinking), keyed by model name.
+    tui_reasoning: dict[str, ChatReasoning] = {}
+    # drove chat snapshots its working directory before each user message so /undo
+    # and /diff can restore and show file changes; one private git repo per directory.
+    snapshots: bool = True
+    snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR
 
     # A factory, not an instance: DROVE_LLAMA_* is then read (and can fail) in
     # load_config() rather than at import time.
@@ -167,7 +201,15 @@ class Config(BaseSettings):
         # Priority: init kwargs > env vars > TOML file > defaults
         return (init_settings, env_settings, TomlConfigSettingsSource(settings_cls))
 
-    @field_validator("models_dir", "sessions_dir", "observe_dir", "prompt_cache_dir", mode="before")
+    @field_validator(
+        "models_dir",
+        "sessions_dir",
+        "chat_history_file",
+        "observe_dir",
+        "prompt_cache_dir",
+        "snapshots_dir",
+        mode="before",
+    )
     @classmethod
     def expand_path(cls, v: Any) -> Path:
         # Raise ValueError, not TypeError/RuntimeError, so a bad path is a validation error.
@@ -334,6 +376,56 @@ def save_tui_completed_hints(hints: list[ChatHint], path: Path | None = None) ->
     set_config_value("tui_completed_hints", sorted(hints), path)
 
 
+def save_project_context_choice(
+    root: Path, choice: ProjectContextChoice, path: Path | None = None
+) -> None:
+    """Remember whether drove chat loads *root*'s instruction files, keeping other folders."""
+    choices = read_config_file(path).get("chat_project_context", {})
+    if not isinstance(choices, dict):
+        choices = {}
+    set_config_value("chat_project_context", {**choices, str(root): choice}, path)
+
+
+def user_instructions_path(path: Path | None = None) -> Path:
+    """The user's own chat instructions: ``AGENTS.md`` beside the config file."""
+    return resolve_config_path(path).parent / "AGENTS.md"
+
+
+def user_commands_dir(path: Path | None = None) -> Path:
+    """The user's custom chat commands: ``commands/*.md`` beside the config file."""
+    return resolve_config_path(path).parent / "commands"
+
+
+def user_skills_dir(path: Path | None = None) -> Path:
+    """The user's chat skills: ``skills/<name>/SKILL.md`` beside the config file."""
+    return resolve_config_path(path).parent / "skills"
+
+
+def save_chat_reasoning(
+    model: str,
+    effort: ReasoningEffort | None,
+    thinking: bool,
+    path: Path | None = None,
+) -> None:
+    """Persist *model*'s chat reasoning choices without rewriting any other key.
+
+    Defaults (no effort, thinking on) are stored by removing the model's entry.
+    Env-provided entries are never copied into the file.
+    """
+    saved = read_config_file(path).get("tui_reasoning", {})
+    prefs: dict[str, Any] = dict(saved) if isinstance(saved, dict) else {}
+    entry: dict[str, Any] = {}
+    if effort is not None:
+        entry["effort"] = effort
+    if not thinking:
+        entry["thinking"] = False
+    if entry:
+        prefs[model] = entry
+    else:
+        prefs.pop(model, None)
+    set_config_value("tui_reasoning", prefs, path)
+
+
 def write_default_config(
     path: Path | None = None,
     *,
@@ -349,6 +441,7 @@ def write_default_config(
     data: dict[str, Any] = {
         "models_dir": str(defaults.models_dir),
         "sessions_dir": str(defaults.sessions_dir),
+        "chat_history_file": str(defaults.chat_history_file),
         "observe": defaults.observe,
         "observe_dir": str(defaults.observe_dir),
         "observe_max_age_days": defaults.observe_max_age_days,
@@ -371,6 +464,14 @@ def write_default_config(
         "tui_completed_hints": defaults.tui_completed_hints,
         "tui_auto_compact": defaults.tui_auto_compact,
         "tui_auto_compact_threshold": defaults.tui_auto_compact_threshold,
+        "chat_environment_context": defaults.chat_environment_context,
+        "chat_project_context": defaults.chat_project_context,
+        "chat_notify": defaults.chat_notify,
+        "chat_notify_after_seconds": defaults.chat_notify_after_seconds,
+        "tui_thinking_display": defaults.tui_thinking_display,
+        "tui_reasoning": defaults.tui_reasoning,
+        "snapshots": defaults.snapshots,
+        "snapshots_dir": str(defaults.snapshots_dir),
         "llama_server": {
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },

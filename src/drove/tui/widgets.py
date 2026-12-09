@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from textual import events
 from textual.app import ComposeResult
@@ -10,18 +13,25 @@ from textual.binding import Binding
 from textual.containers import ScrollableContainer, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
+from textual.message import Message as TextualMessage
+from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Label, Markdown, Static, TextArea
 from textual.widgets.markdown import MarkdownStream
 
+from drove.chat_images import ImageAttachment, dropped_image_paths
 from drove.tui.modals import CodePicker
 from drove.tui.previews import (
     TOOL_DENIED,
     _markdown_parser,
     _preview_arguments,
+    _truncate,
     format_tool_body,
     format_tool_target,
     summarize_result,
 )
+
+#: Seconds between redraws of an expanded running tool's full output.
+LIVE_OUTPUT_INTERVAL = 0.5
 
 
 def _monotonic() -> float:
@@ -35,6 +45,7 @@ class ChatInput(TextArea):
 
     BINDINGS = [
         Binding("enter", "submit", "Send", priority=True, show=False),
+        Binding("ctrl+r", "app.search_history", "Search sent messages", show=False),
     ]
 
     def action_submit(self) -> None:
@@ -46,6 +57,22 @@ class ChatInput(TextArea):
     class NewlineInserted(TextArea.Changed):
         pass
 
+    class ImagesPasted(TextualMessage):
+        """A paste named only image files, as terminals paste dropped files."""
+
+        def __init__(self, paths: list[Path]) -> None:
+            super().__init__()
+            self.paths = paths
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        # Textual runs _on_paste for every class in the MRO; prevent_default skips
+        # TextArea's, which would otherwise insert the paths as text.
+        paths = dropped_image_paths(event.text, Path.cwd())
+        if paths:
+            self.post_message(self.ImagesPasted(paths))
+            event.prevent_default()
+            event.stop()
+
     def _on_key(self, event: events.Key) -> None:  # type: ignore[override]
         if event.key == "shift+enter":
             self.insert("\n")
@@ -54,10 +81,38 @@ class ChatInput(TextArea):
             event.stop()
 
 
+class ToolCollapsible(Collapsible):
+    """A tool entry's fold that can open or close without scrolling itself into view.
+
+    Collapsible scrolls into view whenever it toggles: right for Enter on one entry, but
+    Ctrl+O toggles every entry at once and the transcript should keep its place.
+    """
+
+    def __init__(self, *children: Widget, **kwargs: Any) -> None:
+        super().__init__(*children, **kwargs)
+        # One per queued in-place toggle: rapid Ctrl+O presses queue several scrolls.
+        self._skip_scrolls = 0
+
+    def set_collapsed_in_place(self, collapsed: bool) -> None:
+        if collapsed == self.collapsed:
+            return
+        if self.is_mounted:
+            self._skip_scrolls += 1
+        self.collapsed = collapsed
+
+    def scroll_visible(self, *args: Any, **kwargs: Any) -> None:
+        if self._skip_scrolls:
+            self._skip_scrolls -= 1
+            return
+        super().scroll_visible(*args, **kwargs)
+
+
 class ToolCallEntry(Vertical):
     """One tool call, shown while the model writes it and updated in place until it ends.
 
-    *preparing* entries are still receiving their arguments from the model.
+    *preparing* entries are still receiving their arguments from the model. *expanded*
+    entries open with their full arguments and output; folded ones build that body only
+    when first opened, so long transcripts stay cheap to mount.
     """
 
     def __init__(
@@ -68,6 +123,7 @@ class ToolCallEntry(Vertical):
         *,
         preparing: bool = False,
         diff: tuple[str, str] | None = None,
+        expanded: bool = False,
     ) -> None:
         super().__init__(classes="tool-call")
         self.tool_name = name
@@ -75,8 +131,13 @@ class ToolCallEntry(Vertical):
         self.result = result
         self.diff = diff
         self.started: float | None = None
+        self.expanded = expanded
+        self._live_output: str | None = None
+        self._live_shown = 0.0
+        self._live_stale = False
         self._shown_title: str | None = None
         self._shown_body: str | None = None
+        self.set_class(expanded, "-open")
         if preparing:
             self.state = "preparing"
         elif result is None:
@@ -86,11 +147,13 @@ class ToolCallEntry(Vertical):
         self.add_class(f"-{self.state}")
 
     def compose(self) -> ComposeResult:
-        yield Collapsible(
-            Label(self._body_text(), markup=False),
+        body = self._body_text() if self.expanded else ""
+        self._shown_body = body
+        yield ToolCollapsible(
+            Label(body, markup=False),
             # Collapsible forwards Content to its title renderer despite its str annotation.
-            title=Content(self._title_text()),  # type: ignore[arg-type]
-            collapsed=True,
+            title=Content(self._title_text()),
+            collapsed=not self.expanded,
             classes="tool-call-section",
         )
         yield Label("", markup=False, classes="tool-output")
@@ -125,7 +188,9 @@ class ToolCallEntry(Vertical):
         return f"{mark}{name}{failed}{spaced} → {preview}"
 
     def _body_text(self) -> str:
-        return format_tool_body(self.arguments, self.result, diff=self.diff)
+        return format_tool_body(
+            self.arguments, self.result, diff=self.diff, output=self._live_output
+        )
 
     def _set_state(self, state: str) -> None:
         self.remove_class(f"-{self.state}")
@@ -136,8 +201,16 @@ class ToolCallEntry(Vertical):
     def set_diff(self, diff: tuple[str, str] | None) -> None:
         self.diff = diff
         self.refresh_title()
-        if self.is_mounted and not self.query_one(Collapsible).collapsed:
+        if self.expanded:
             self._refresh_body()
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Show the full arguments and output, or fold them under the title."""
+        if not self.is_mounted:
+            self.expanded = expanded
+            self.set_class(expanded, "-open")
+            return
+        self.query_one(ToolCollapsible).set_collapsed_in_place(not expanded)
 
     def refresh_title(self) -> None:
         if not self.is_mounted:
@@ -160,11 +233,30 @@ class ToolCallEntry(Vertical):
     def follow_arguments(self) -> None:
         """Redraw the title, and the arguments when expanded, as the model writes them."""
         self.refresh_title()
-        if self.is_mounted and not self.query_one(Collapsible).collapsed:
+        if self.expanded:
             self._refresh_body()
 
     def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
+        event.stop()
+        self.expanded = True
+        self.add_class("-open")
+        self._live_stale = False
         self._refresh_body()
+
+    def on_collapsible_collapsed(self, event: Collapsible.Collapsed) -> None:
+        event.stop()
+        self.expanded = False
+        self.remove_class("-open")
+
+    def search_text(self) -> str:
+        """The raw text find searches: tool name, arguments, diff, and result."""
+        diff = self.diff[1] if self.diff is not None else ""
+        return "\n".join((self.tool_name, self.arguments, diff, self.result or ""))
+
+    def unfold(self) -> None:
+        """Unfold the arguments and result, as find does when a match is inside them."""
+        if self.is_mounted:
+            self.query_one(Collapsible).collapsed = False
 
     def ready(self) -> None:
         """The model finished writing the call: it now waits for approval and its turn."""
@@ -175,17 +267,80 @@ class ToolCallEntry(Vertical):
         self.started = _monotonic()
         self._set_state("running")
 
-    def show_output(self, text: str) -> None:
+    def show_output(self, text: str, full: str | None = None, *, cut: bool = False) -> None:
+        """Show a running tool's latest lines, and all of *full* when expanded.
+
+        Expanded, the full output replaces the short tail unless the cap *cut* it, when the
+        tail still shows the latest progress beyond what the model will receive.
+        """
         if not self.is_mounted:
             return
         self.query_one(".tool-output", Label).update(text)
         self.add_class("-streaming")
+        self.set_class(cut, "-cut")
+        if full is not None and full is not self._live_output:
+            self._live_output = full
+            self._live_stale = True
+        self.follow_live_output()
+
+    def follow_live_output(self) -> None:
+        """Redraw an expanded running tool's output, at most a few times a second.
+
+        Laying out up to 64 KiB on every UI tick would slow typing while a command floods.
+        """
+        if not (self._live_stale and self.expanded):
+            return
+        now = _monotonic()
+        if now - self._live_shown < LIVE_OUTPUT_INTERVAL:
+            return
+        self._live_shown = now
+        self._live_stale = False
+        self._refresh_body()
 
     def finish(self, result: str | None, state: str) -> None:
         self.result = result
-        self.remove_class("-streaming")
+        if result is not None:
+            # The result replaces the live output; a stopped tool keeps what it printed.
+            self._live_output = None
+        self.remove_class("-streaming", "-cut")
         self._refresh_body()
         self._set_state(state)
+
+
+class ShellCommandEntry(ToolCallEntry):
+    """A command the user ran with ``!cmd``: its live output, then its result and exit state.
+
+    Unlike a model's tool call it starts running at once and keeps the last lines of its
+    output in view after it ends. *shared* says whether it goes with the next message.
+    """
+
+    def __init__(self, command: str, *, shared: bool) -> None:
+        super().__init__("shell_execute", json.dumps({"command": command}))
+        self.command = command
+        self.shared = shared
+        self.output = ""
+        self.add_class("shell-command")
+
+    def _title_text(self) -> str:
+        target = format_tool_target(self.tool_name, self.arguments)
+        note = "" if self.shared else " · not shared"
+        if self.state in {"pending", "running"}:
+            return f"⟳ {target} · running {self.elapsed()}s{note}"
+        if self.state == "stopped":
+            return f"⊘ {target} · stopped{note}"
+        mark = "✓" if self.state == "done" else "✗"
+        return f"{mark} {target} → {_truncate(self.result or '', 80)}{note}"
+
+    def _body_text(self) -> str:
+        return self.output or "(no output)"
+
+    def finish_command(self, summary: str, output: str, tail: str | None, state: str) -> None:
+        """End the run: *summary* goes in the title, the full *output* in the expandable
+        body, and *tail*, its last lines, stays in view."""
+        self.output = output
+        self.finish(summary, state)
+        if tail:
+            self.show_output(tail)
 
 
 class Message(Static, can_focus=True):
@@ -204,9 +359,11 @@ class Message(Static, can_focus=True):
         *,
         stopped: bool = False,
         model: str | None = None,
+        thinking_display: str = "fold",
     ) -> None:
         super().__init__()
         self._role = role
+        self._thinking_display = thinking_display
         self._stopped = stopped
         self._model = model
         self._content = content
@@ -214,6 +371,28 @@ class Message(Static, can_focus=True):
         self._has_thinking_widget = False
         self._markdown_stream: MarkdownStream | None = None
         self.add_class("message", role)
+
+    @property
+    def role(self) -> str:
+        return self._role
+
+    @property
+    def source_text(self) -> str:
+        """The message's original text (Markdown source for replies)."""
+        return self._content
+
+    @property
+    def thinking(self) -> str:
+        return self._thinking
+
+    def reveal_thinking(self) -> Collapsible | None:
+        """Unfold the reasoning section, returning it, as find does for a match inside it."""
+        try:
+            section = self.query_one(".thinking-section", Collapsible)
+        except NoMatches:
+            return None
+        section.collapsed = False
+        return section
 
     def _heading_text(self) -> str:
         if self._role == "user":
@@ -296,9 +475,11 @@ class Message(Static, can_focus=True):
             collapsible = Collapsible(
                 Label(self._thinking, id=f"thinking-{id(self)}", markup=False),
                 title="◌ thinking…",
-                collapsed=True,
+                collapsed=self._thinking_display != "show",
                 classes="thinking-section",
             )
+            # Hidden thinking is still kept (and saved by the caller), just not shown.
+            collapsible.display = self._thinking_display != "hide"
             try:
                 body = self.query_one(f"#body-{id(self)}")
                 await self.mount(collapsible, before=body)
@@ -319,6 +500,13 @@ class Message(Static, can_focus=True):
             except NoMatches:
                 pass
 
+    def set_thinking_display(self, mode: str) -> None:
+        """Show this message's thinking in full ("show"), folded ("fold") or not ("hide")."""
+        self._thinking_display = mode
+        for collapsible in self.query(".thinking-section").results(Collapsible):
+            collapsible.display = mode != "hide"
+            collapsible.collapsed = mode != "show"
+
     async def append_tool_call(
         self,
         name: str,
@@ -327,9 +515,12 @@ class Message(Static, can_focus=True):
         *,
         preparing: bool = False,
         diff: tuple[str, str] | None = None,
+        expanded: bool = False,
     ) -> ToolCallEntry:
         """Add a tool call section after the body: pending without a result, else finished."""
-        entry = ToolCallEntry(name, arguments, result, preparing=preparing, diff=diff)
+        entry = ToolCallEntry(
+            name, arguments, result, preparing=preparing, diff=diff, expanded=expanded
+        )
         await self.mount(entry)
         return entry
 
@@ -338,6 +529,24 @@ class Transcript(ScrollableContainer):
     """The message list: Tab still focuses it for keyboard scrolling, a click does not."""
 
     FOCUS_ON_CLICK = False
+
+
+class AttachmentChip(Button):
+    """One pending image in the composer strip; Enter, Delete or a click removes it."""
+
+    BINDINGS = [
+        Binding("delete", "press", "Remove", show=False),
+        Binding("backspace", "press", "Remove", show=False),
+    ]
+
+    def __init__(self, attachment_id: int, name: str) -> None:
+        super().__init__(
+            Content(f"▣ {name} ×"),
+            id=f"remove-image-{attachment_id}",
+            compact=True,
+            tooltip=f"Remove {name} · Delete",
+            classes="attachment-chip",
+        )
 
 
 class QueuedMessage(Static):
@@ -357,3 +566,5 @@ class QueuedPrompt:
     id: int
     text: str
     bubble: QueuedMessage
+    typed: str = ""  # what the user typed (``//`` escape kept); restored when taken back
+    images: tuple[ImageAttachment, ...] = field(default=())

@@ -13,6 +13,7 @@ from drove.config import (
     load_config,
     parse_size,
     resolve_config_path,
+    save_chat_reasoning,
     save_tui_completed_hints,
     set_config_value,
 )
@@ -202,6 +203,38 @@ def test_saving_tip_progress_keeps_env_overrides_out_of_file(
     assert load_config(cfg_file).tui_completed_hints == ["commands", "send"]
 
 
+def test_saving_chat_reasoning_updates_one_model_and_keeps_env_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[tui_reasoning."org/a.gguf"]\neffort = "low"\n')
+    monkeypatch.setenv("DROVE_TUI_REASONING", '{"env-model": {"effort": "high"}}')
+    save_chat_reasoning("b", "medium", False, cfg_file)
+    data = tomllib.loads(cfg_file.read_text())
+    assert data["tui_reasoning"] == {
+        "org/a.gguf": {"effort": "low"},
+        "b": {"effort": "medium", "thinking": False},
+    }
+    save_chat_reasoning("org/a.gguf", None, True, cfg_file)
+    monkeypatch.delenv("DROVE_TUI_REASONING")
+    assert load_config(cfg_file).tui_reasoning == {"b": {"effort": "medium", "thinking": False}}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'tui_thinking_display = "collapsed"\n',
+        '[tui_reasoning.m]\neffort = "extreme"\n',
+        "[tui_reasoning.m]\nthinking = 3\n",
+    ],
+)
+def test_invalid_chat_reasoning_values_are_rejected(tmp_path: Path, text: str) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(text)
+    with pytest.raises(ConfigError):
+        load_config(cfg_file)
+
+
 def test_saving_tip_progress_creates_minimal_file(tmp_path: Path) -> None:
     cfg_file = tmp_path / "nested" / "config.toml"
     save_tui_completed_hints([], cfg_file)
@@ -379,3 +412,71 @@ def test_add_allowed_tool_creates_a_missing_file(tmp_path: Path) -> None:
     add_allowed_tool("entry", path)
 
     assert tomllib.loads(path.read_text()) == {"allowed_tools": ["entry"]}
+
+
+def test_project_context_choice_merges_with_other_folders(tmp_path: Path) -> None:
+    from drove.config import save_project_context_choice
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('listen_port = 8080\n[chat_project_context]\n"/a" = "never"\n')
+    save_project_context_choice(tmp_path / "b", "always", cfg_file)
+    data = tomllib.loads(cfg_file.read_text())
+    assert data["listen_port"] == 8080
+    assert data["chat_project_context"] == {"/a": "never", str(tmp_path / "b"): "always"}
+    assert load_config(cfg_file).chat_project_context[str(tmp_path / "b")] == "always"
+
+
+def test_project_context_choice_rejects_unknown_values(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[chat_project_context]\n"/a" = "sometimes"\n')
+    with pytest.raises(ConfigError):
+        load_config(cfg_file)
+
+
+def test_chat_context_defaults(tmp_path: Path) -> None:
+    cfg = load_config(tmp_path / "nonexistent.toml")
+    assert cfg.chat_environment_context is True
+    assert cfg.chat_project_context == {}
+
+
+def test_user_instructions_live_beside_the_config_file(tmp_path: Path) -> None:
+    from drove.config import user_instructions_path
+
+    assert user_instructions_path(tmp_path / "c.toml") == tmp_path / "AGENTS.md"
+
+
+def test_user_commands_and_skills_live_beside_the_config_file(tmp_path: Path) -> None:
+    from drove.config import user_commands_dir, user_skills_dir
+
+    assert user_commands_dir(tmp_path / "c.toml") == tmp_path / "commands"
+    assert user_skills_dir(tmp_path / "c.toml") == tmp_path / "skills"
+
+
+def test_chat_notify_defaults_and_round_trip(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    defaults = load_config(cfg_file)
+    assert defaults.chat_notify == "bell"
+    assert defaults.chat_notify_after_seconds == 30
+    set_config_value("chat_notify", "system", cfg_file)
+    set_config_value("chat_notify_after_seconds", 45, cfg_file)
+    reloaded = load_config(cfg_file)
+    assert reloaded.chat_notify == "system"
+    assert reloaded.chat_notify_after_seconds == 45
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("chat_notify", "loud"),
+        ("chat_notify", ""),
+        ("chat_notify_after_seconds", 0),
+        ("chat_notify_after_seconds", -5),
+    ],
+)
+def test_chat_notify_rejects_invalid_values(tmp_path: Path, key: str, value: object) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_bytes(tomli_w.dumps({key: value}).encode())
+    with pytest.raises(ConfigError, match=key):
+        load_config(cfg_file)
+    with pytest.raises(ConfigError, match=key):
+        set_config_value(key, value, tmp_path / "other.toml")

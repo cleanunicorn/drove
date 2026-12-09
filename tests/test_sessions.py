@@ -12,14 +12,20 @@ from unittest.mock import patch
 
 import pytest
 
+from drove.chat_images import ImageAttachment, user_content
 from drove.sessions import (
+    MAX_SESSION_NAME,
     Session,
     delete_session,
+    find_session,
+    fork_session,
     latest_session,
+    latest_session_in_directory,
     list_all_sessions,
     list_sessions,
     load_session,
     new_session,
+    read_asset,
     relocate_session,
     save_session,
     session_endpoint,
@@ -303,6 +309,20 @@ BAD_MESSAGES: dict[str, dict[str, object]] = {
         "role": "assistant",
         "content": "",
         "tool_calls": [{"id": "1", "function": {"name": 1, "arguments": "{}"}}],
+    },
+    "user-parts-empty": {"role": "user", "content": []},
+    "user-part-text-not-text": {"role": "user", "content": [{"type": "text", "text": 5}]},
+    "user-part-inline-data-url": {
+        "role": "user",
+        "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
+    },
+    "user-part-asset-traversal": {
+        "role": "user",
+        "content": [{"type": "image", "asset": "../../etc/passwd", "name": "x.png"}],
+    },
+    "user-part-asset-no-name": {
+        "role": "user",
+        "content": [{"type": "image", "asset": "a" * 64 + ".png"}],
     },
 }
 for _kind, _message in BAD_MESSAGES.items():
@@ -602,3 +622,285 @@ def test_relocate_and_delete_session_preserve_attribution_and_rollback(tmp_path:
     assert (tmp_path / "m2" / f"{s.id}.json").is_file()
     assert delete_session(tmp_path, s) is True
     assert delete_session(tmp_path, s) is False
+
+
+# ── Directory, name, fork ──────────────────────────────────────────────────────
+
+
+def _saved_in(
+    sessions: Path, model: str, text: str, *, cwd: str | None, endpoint: str = "https://e.test"
+) -> Session:
+    session = new_session(model, endpoint=endpoint, cwd=cwd)
+    session.messages.append({"role": "user", "content": text})
+    save_session(sessions, session)
+    return session
+
+
+def test_new_session_records_cwd_and_name_round_trips(tmp_path: Path) -> None:
+    session = _saved_in(tmp_path, "m", "hello", cwd="/work/project")
+    session.name = "Release plan"
+    save_session(tmp_path, session)
+    loaded = latest_session(tmp_path, "m")
+    assert loaded is not None
+    assert loaded.cwd == "/work/project"
+    assert loaded.name == "Release plan"
+    assert loaded.title == "Release plan"
+    assert loaded.derived_title == "hello"
+
+
+def test_old_session_files_without_cwd_or_name_still_load(tmp_path: Path) -> None:
+    path = tmp_path / "old.json"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "20250101-000000",
+                "model": "m",
+                "endpoint": "https://e.test",
+                "messages": [{"role": "user", "content": "from before"}],
+            }
+        )
+    )
+    loaded = load_session(path)
+    assert loaded.cwd is None and loaded.name is None
+    assert loaded.title == "from before"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"cwd": 5},
+        {"cwd": "relative/dir"},
+        {"cwd": ""},
+        {"cwd": "/tmp/a\nb"},
+        {"cwd": "/tmp/\udcff"},
+        {"name": ["list"]},
+        {"name": "two\nlines"},
+        {"name": "\x1b[31mred"},
+        {"name": "x" * (MAX_SESSION_NAME + 1)},
+    ],
+)
+def test_invalid_cwd_or_name_is_rejected_on_load(tmp_path: Path, extra: dict) -> None:
+    path = tmp_path / "bad.json"
+    data = {"id": "20250101-000000", "model": "m", "messages": [], **extra}
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        load_session(path)
+
+
+def test_blank_name_falls_back_to_the_derived_title(tmp_path: Path) -> None:
+    session = Session("m", "20250101-000000", [{"role": "user", "content": "q"}], name="  ")
+    assert session.name is None and session.title == "q"
+
+
+def test_latest_in_directory_ignores_newer_sessions_elsewhere_and_spans_models(
+    tmp_path: Path,
+) -> None:
+    with frozen(datetime(2026, 1, 1, 9), datetime(2026, 1, 1, 10), datetime(2026, 1, 1, 11)):
+        project_a = _saved_in(tmp_path, "model-a", "in A", cwd="/work/a")
+        project_a_other_model = _saved_in(tmp_path, "model-b", "in A again", cwd="/work/a")
+        _saved_in(tmp_path, "model-a", "in B", cwd="/work/b")  # newest overall
+    found = latest_session_in_directory(tmp_path, "/work/a", endpoint="https://e.test")
+    assert found is not None and found.id == project_a_other_model.id
+    narrowed = latest_session_in_directory(
+        tmp_path, "/work/a", endpoint="https://e.test", model="model-a"
+    )
+    assert narrowed is not None and narrowed.id == project_a.id
+
+
+def test_latest_in_directory_skips_other_endpoints_legacy_and_unknown_dirs(
+    tmp_path: Path,
+) -> None:
+    _saved_in(tmp_path, "m", "other endpoint", cwd="/work/a", endpoint="https://other.test")
+    _saved_in(tmp_path, "m", "no directory", cwd=None)
+    legacy = new_session("m", cwd="/work/a")
+    legacy.messages.append({"role": "user", "content": "no endpoint"})
+    save_session(tmp_path, legacy)
+    assert latest_session_in_directory(tmp_path, "/work/a", endpoint="https://e.test") is None
+
+
+def test_fork_is_an_independent_copy(tmp_path: Path) -> None:
+    original = _saved_in(tmp_path, "m", "branch here", cwd="/work/a")
+    original.messages.append(
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {}}]}
+    )
+    save_session(tmp_path, original)
+    fork = fork_session(original)
+    assert fork.id != original.id
+    assert (fork.model, fork.endpoint, fork.cwd) == (original.model, original.endpoint, "/work/a")
+    assert fork.name == "branch here (fork)"
+    assert fork.messages == original.messages
+    fork.messages[-1]["tool_calls"][0]["id"] = "changed"
+    fork.messages.append({"role": "user", "content": "only in the fork"})
+    save_session(tmp_path, fork)
+    reloaded = {s.id: s for s in list_sessions(tmp_path, "m")}
+    assert len(reloaded[original.id].messages) == 2
+    assert reloaded[original.id].messages[-1]["tool_calls"][0]["id"] == "1"
+    assert reloaded[fork.id].messages[-1]["content"] == "only in the fork"
+
+
+def test_fork_keeps_an_independent_compaction_archive(tmp_path: Path) -> None:
+    original = _saved_in(tmp_path, "m", "kept live", cwd="/work/a")
+    archived = {"role": "user", "content": "compacted away"}
+    original.compactions.append({"kind": "summary", "at": "t", "messages": [archived]})
+    fork = fork_session(original)
+    assert fork.compactions == original.compactions
+    assert fork.message_count == original.message_count == 2
+    fork.compactions[0]["messages"][0]["content"] = "changed"
+    assert original.compactions[0]["messages"][0]["content"] == "compacted away"
+
+
+def test_fork_stores_the_images_its_messages_reference(tmp_path: Path) -> None:
+    image = ImageAttachment("cat.png", "png", b"\x89PNG\r\n\x1a\n" + b"\x01" * 16)
+    original = new_session("m", endpoint="https://e.test")
+    original.messages.append({"role": "user", "content": user_content("look", [image])})
+    original.assets[image.asset] = image.data
+    save_session(tmp_path, original)
+    reloaded = load_session(next((tmp_path / "m").glob(f"{original.id}.json")))
+    fork = fork_session(reloaded, tmp_path)
+    save_session(tmp_path, fork)
+    assert (tmp_path / "m" / f"{fork.id}.assets" / image.asset).read_bytes() == image.data
+    delete_session(tmp_path, reloaded)
+    assert read_asset(tmp_path, load_session(tmp_path / "m" / f"{fork.id}.json"), image.asset)
+
+
+def test_fork_of_a_maximum_length_name_stays_loadable(tmp_path: Path) -> None:
+    original = _saved_in(tmp_path, "m", "q", cwd=None)
+    original.name = "n" * MAX_SESSION_NAME
+    fork = fork_session(original)
+    assert fork.name is not None and fork.name.endswith(" (fork)")
+    assert len(fork.name) <= MAX_SESSION_NAME
+    save_session(tmp_path, fork)
+    assert any(s.id == fork.id for s in list_sessions(tmp_path, "m"))
+
+
+def test_find_session_by_id_prefix_and_model(tmp_path: Path) -> None:
+    first = Session("m1", "20260101-120000-a", [], endpoint="https://e.test")
+    twin = Session("m2", "20260101-120000-a", [], endpoint="https://e.test")
+    other = Session("m1", "20260202-120000-b", [], endpoint="https://e.test")
+    for session in (first, twin, other):
+        save_session(tmp_path, session)
+    assert find_session(tmp_path, "20260202").id == other.id
+    with pytest.raises(LookupError, match="more than one"):
+        find_session(tmp_path, "20260101-120000-a")
+    assert find_session(tmp_path, "20260101-120000-a", model="m2").model == "m2"
+    with pytest.raises(LookupError, match="No saved session"):
+        find_session(tmp_path, "2030")
+    with pytest.raises(LookupError):
+        find_session(tmp_path, "../etc")
+
+
+def test_save_without_touch_keeps_updated_at(tmp_path: Path) -> None:
+    session = Session("m", "20250101-000000", [], updated_at="2025-01-01T00:00:00")
+    save_session(tmp_path, session, touch=False)
+    assert session.updated_at == "2025-01-01T00:00:00"
+    assert load_session(tmp_path / "m" / "20250101-000000.json").updated_at == session.updated_at
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x01" * 32
+
+
+def _session_with_image(model: str = "m", text: str = "What is this?") -> tuple[Session, str]:
+    image = ImageAttachment("cat.png", "png", PNG)
+    session = new_session(model)
+    session.messages.append({"role": "user", "content": user_content(text, [image])})
+    session.messages.append({"role": "assistant", "content": "A cat."})
+    session.assets[image.asset] = image.data
+    return session, image.asset
+
+
+def test_image_session_round_trips_with_assets_and_no_base64(tmp_path: Path) -> None:
+    session, asset = _session_with_image()
+    save_session(tmp_path, session)
+    path = tmp_path / "m" / f"{session.id}.json"
+    raw = path.read_text()
+    assert "base64" not in raw and "data:" not in raw
+    assert (tmp_path / "m" / f"{session.id}.assets" / asset).read_bytes() == PNG
+    loaded = load_session(path)
+    assert loaded.messages == session.messages
+    assert loaded.assets == {}
+    assert read_asset(tmp_path, loaded, asset) == PNG
+    assert [s.id for s in list_all_sessions(tmp_path)] == [session.id]
+
+
+def test_title_and_count_use_the_text_part(tmp_path: Path) -> None:
+    session, _ = _session_with_image(text="Describe\nthe picture")
+    assert session.title == "Describe the picture"
+    assert session.message_count == 1
+    only_image, _ = _session_with_image(text="")
+    assert only_image.title == "[image: cat.png]"
+
+
+def test_text_only_sessions_still_load(tmp_path: Path) -> None:
+    directory = tmp_path / "m"
+    directory.mkdir()
+    path = directory / "20260101-000000.json"
+    path.write_text(
+        json.dumps(
+            {"id": "20260101-000000", "model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    )
+    loaded = load_session(path)
+    assert loaded.title == "hi" and loaded.message_count == 1
+
+
+def test_a_tampered_or_missing_asset_is_not_read(tmp_path: Path) -> None:
+    session, asset = _session_with_image()
+    save_session(tmp_path, session)
+    loaded = load_session(tmp_path / "m" / f"{session.id}.json")
+    asset_path = tmp_path / "m" / f"{session.id}.assets" / asset
+    asset_path.write_bytes(PNG + b"tampered")
+    with pytest.raises(ValueError, match="does not match"):
+        read_asset(tmp_path, loaded, asset)
+    asset_path.unlink()
+    with pytest.raises(OSError):
+        read_asset(tmp_path, loaded, asset)
+    with pytest.raises(ValueError, match="Invalid image asset"):
+        read_asset(tmp_path, loaded, "../m.json")
+
+
+def test_symlinked_asset_is_refused(tmp_path: Path) -> None:
+    session, asset = _session_with_image()
+    save_session(tmp_path, session)
+    loaded = load_session(tmp_path / "m" / f"{session.id}.json")
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(PNG)
+    asset_path = tmp_path / "m" / f"{session.id}.assets" / asset
+    asset_path.unlink()
+    asset_path.symlink_to(secret)
+    with pytest.raises(ValueError, match="outside"):
+        read_asset(tmp_path, loaded, asset)
+
+
+def test_relocating_an_image_session_moves_its_assets(tmp_path: Path) -> None:
+    session, asset = _session_with_image("m1")
+    save_session(tmp_path, session)
+    reloaded = load_session(tmp_path / "m1" / f"{session.id}.json")
+    relocate_session(tmp_path, reloaded, "m2")
+    assert not (tmp_path / "m1" / f"{session.id}.json").exists()
+    assert not (tmp_path / "m1" / f"{session.id}.assets").exists()
+    assert (tmp_path / "m2" / f"{session.id}.assets" / asset).read_bytes() == PNG
+    moved = load_session(tmp_path / "m2" / f"{session.id}.json")
+    assert read_asset(tmp_path, moved, asset) == PNG
+
+
+def test_failed_relocation_keeps_the_old_assets_and_leaves_no_new_ones(tmp_path: Path) -> None:
+    session, asset = _session_with_image("m1")
+    save_session(tmp_path, session)
+    reloaded = load_session(tmp_path / "m1" / f"{session.id}.json")
+
+    def fail_after_assets(directory: Path, target: Session) -> None:
+        save_session(directory, target)
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        relocate_session(tmp_path, reloaded, "m2", save_fn=fail_after_assets)
+    assert reloaded.model == "m1"
+    assert (tmp_path / "m1" / f"{session.id}.assets" / asset).read_bytes() == PNG
+    assert not (tmp_path / "m2" / f"{session.id}.assets").exists()
+
+
+def test_deleting_an_image_session_removes_its_assets(tmp_path: Path) -> None:
+    session, _ = _session_with_image()
+    save_session(tmp_path, session)
+    assert delete_session(tmp_path, session) is True
+    assert list((tmp_path / "m").iterdir()) == []

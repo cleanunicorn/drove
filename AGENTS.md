@@ -360,6 +360,8 @@ src/drove/
                        previews/diffs, modals, SSE stream client, styles)
   sessions.py, tools.py, stats.py Chat session persistence, tool execution,
                        token/process metrics
+  input_history.py     drove chat sent-message history (↑/↓, Ctrl+R): capped,
+                       deduplicated JSON file written atomically, tolerant reads
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI
@@ -472,6 +474,7 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_downloader.py`, `test_gguf.py`, `test_prompt_cache.py`,
   `test_observe.py`, `test_observe_web.py`, `test_proxy_observe.py`,
   `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
+  `test_input_history.py` and `test_tui_history.py` (chat input history),
   `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed
   notes promotion and retryable publication), plus `test_workflows.py`

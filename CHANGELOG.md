@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added input history to `drove chat`: ↑/↓ recall sent messages (restoring the
+  unsent draft past the newest), Ctrl+R searches them, ↑ in an empty composer takes
+  back the last queued message, and history persists across launches in the new
+  `chat_history_file` setting.
+
 ## v0.21.0 (2026-12-08)
 
 ### Added

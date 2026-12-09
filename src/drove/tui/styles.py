@@ -312,7 +312,8 @@ ChatApp.short #user-input { max-height: 4; }
 ChatApp.short #tool-arguments-scroll { max-height: 4; }
 
 /* ── Unified CLI-native modals ───────────────────────────────────────────── */
-ChatDetails, CodePicker, SessionPicker, LegacySessionConfirmation, ToolConfirmationModal {
+ChatDetails, CodePicker, SessionPicker, HistorySearch, LegacySessionConfirmation,
+ToolConfirmationModal {
     align: center middle;
 }
 #details-dialog {
@@ -363,6 +364,25 @@ ChatDetails, CodePicker, SessionPicker, LegacySessionConfirmation, ToolConfirmat
 }
 #session-table { height: 1fr; }
 #session-hint { color: $text-muted; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+
+#history-dialog {
+    width: 90%;
+    max-width: 104;
+    height: 60%;
+    max-height: 24;
+    background: $surface;
+    border: round $accent;
+    padding: 0 1;
+}
+#history-search {
+    border: none;
+    border-bottom: solid $panel;
+    background: $surface;
+    padding: 0;
+    height: 2;
+}
+#history-list { height: 1fr; border: none; background: $surface; padding: 0; }
+#history-hint { color: $text-muted; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
 
 #legacy-session-dialog {
     width: 90%;

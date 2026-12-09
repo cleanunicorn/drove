@@ -35,6 +35,7 @@ class ChatInput(TextArea):
 
     BINDINGS = [
         Binding("enter", "submit", "Send", priority=True, show=False),
+        Binding("ctrl+r", "app.search_history", "Search sent messages", show=False),
     ]
 
     def action_submit(self) -> None:
@@ -357,3 +358,4 @@ class QueuedPrompt:
     id: int
     text: str
     bubble: QueuedMessage
+    typed: str = ""  # what the user typed (``//`` escape kept); restored when taken back

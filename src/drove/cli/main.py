@@ -344,6 +344,7 @@ def chat(
         theme=config.tui_theme,
         api_key=api_key,
         skip_permissions=dangerously_skip_permissions,
+        history_file=config.chat_history_file,
     )
     with textual_logging():
         tui.run()

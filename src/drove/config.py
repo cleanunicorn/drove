@@ -26,6 +26,7 @@ DEFAULT_CONFIG_PATH = Path.home() / ".config" / "drove" / "config.toml"
 LEGACY_CONFIG_PATH = Path.home() / ".config" / "vllama" / "config.toml"
 DEFAULT_MODELS_DIR = Path.home() / ".local" / "share" / "drove" / "models"
 DEFAULT_SESSIONS_DIR = Path.home() / ".local" / "share" / "drove" / "sessions"
+DEFAULT_CHAT_HISTORY_FILE = Path.home() / ".local" / "share" / "drove" / "chat-history.json"
 DEFAULT_OBSERVE_DIR = Path.home() / ".local" / "share" / "drove" / "observe"
 DEFAULT_PROMPT_CACHE_DIR = Path.home() / ".local" / "share" / "drove" / "prompt-cache"
 
@@ -114,6 +115,8 @@ class Config(BaseSettings):
     models_dir: Path = DEFAULT_MODELS_DIR
     default_model: str | None = None
     sessions_dir: Path = DEFAULT_SESSIONS_DIR
+    # Sent chat messages recalled with Up/Down and Ctrl+R, kept across launches.
+    chat_history_file: Path = DEFAULT_CHAT_HISTORY_FILE
     observe: bool = False
     observe_dir: Path = DEFAULT_OBSERVE_DIR
     # Observe records older than this are deleted at startup and hourly; 0 = keep forever.
@@ -162,7 +165,14 @@ class Config(BaseSettings):
         # Priority: init kwargs > env vars > TOML file > defaults
         return (init_settings, env_settings, TomlConfigSettingsSource(settings_cls))
 
-    @field_validator("models_dir", "sessions_dir", "observe_dir", "prompt_cache_dir", mode="before")
+    @field_validator(
+        "models_dir",
+        "sessions_dir",
+        "chat_history_file",
+        "observe_dir",
+        "prompt_cache_dir",
+        mode="before",
+    )
     @classmethod
     def expand_path(cls, v: Any) -> Path:
         # Raise ValueError, not TypeError/RuntimeError, so a bad path is a validation error.
@@ -344,6 +354,7 @@ def write_default_config(
     data: dict[str, Any] = {
         "models_dir": str(defaults.models_dir),
         "sessions_dir": str(defaults.sessions_dir),
+        "chat_history_file": str(defaults.chat_history_file),
         "observe": defaults.observe,
         "observe_dir": str(defaults.observe_dir),
         "observe_max_age_days": defaults.observe_max_age_days,

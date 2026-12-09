@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.27.0 (2026-12-09)
+
 ### Added
 
 - Added `/autocompact [on|off|THRESHOLD]` in `drove chat` to view, toggle, and

@@ -2,14 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `/autocompact [on|off|THRESHOLD]` in `drove chat` to view, toggle, and
-  set the automatic compaction threshold (as a fraction like `0.8` or percentage
-  like `80%`, or combined as `/autocompact on 75%`), persisting `tui_auto_compact`
-  and `tui_auto_compact_threshold` to the config file and showing the active
-  setting in `/info`.
-
 ### Changed
 
 - Automatically copied mouse-selected text across all read-only `drove chat`
@@ -18,6 +10,16 @@
   editable inputs — and wrote copies to native system clipboard utilities
   (`pbcopy`, `wl-copy`, `xclip`, `xsel`, `clip.exe`) alongside OSC52 so local
   terminals and multiplexers without OSC52 write support update the clipboard.
+
+## v0.27.0 (2026-12-09)
+
+### Added
+
+- Added `/autocompact [on|off|THRESHOLD]` in `drove chat` to view, toggle, and
+  set the automatic compaction threshold (as a fraction like `0.8` or percentage
+  like `80%`, or combined as `/autocompact on 75%`), persisting `tui_auto_compact`
+  and `tui_auto_compact_threshold` to the config file and showing the active
+  setting in `/info`.
 
 ## v0.26.0 (2026-12-09)
 

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `drove upgrade`, which updates the installed drove tool to the latest
+  `main` on GitHub (or a `--ref` tag, branch, or commit, or a `--repo` checkout)
+  while keeping its extras, Python version, and extra packages (editable ones
+  included), showing uv's progress as it installs, then reports the new
+  version and how to restart a running server. `--dry-run` prints the
+  uv command; editable installs are left alone unless `--force` is passed.
+
 ## v0.29.0 (2026-12-09)
 
 ### Added
@@ -24,12 +33,6 @@
 - Documented automatic runtime and per-model sidecar tuning across
   `docs/models.md`, `docs/cli.md`, `docs/configuration.md`,
   `docs/operations.md`, and `docs/getting-started.md`.
-- Added `drove upgrade`, which updates the installed drove tool to the latest
-  `main` on GitHub (or a `--ref` tag, branch, or commit, or a `--repo` checkout)
-  while keeping its extras, Python version, and extra packages (editable ones
-  included), showing uv's progress as it installs, then reports the new
-  version and how to restart a running server. `--dry-run` prints the
-  uv command; editable installs are left alone unless `--force` is passed.
 
 ### Fixed
 

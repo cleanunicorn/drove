@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Recognized Hugging Face MLX repositories whose repo name contains a
+  standalone `mlx` token (such as `unsloth/*-MLX-*`) even when they lack an
+  `mlx` tag or `library_name`, and hinted at `--backend mlx` in the unsupported
+  repository error message.
+
 ## v0.22.0 (2026-12-09)
 
 ### Added

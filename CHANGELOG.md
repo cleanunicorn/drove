@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added image input to `drove chat`: attach PNG, JPEG, GIF or WebP files (up to
+  10 MB) with `/image PATH` or by pasting or dropping the file, review and
+  remove them as chips above the composer, and send them to vision models with
+  the next message. Chat does not send images to a model listed without
+  vision: it keeps the draft and images and says to switch models or remove
+  the images, and pauses a queued image message the same way. Saved
+  sessions keep images as files beside the session, show them as
+  `[image: name]` on resume, and send them again with the conversation.
+
 ## v0.21.0 (2026-12-08)
 
 ### Added

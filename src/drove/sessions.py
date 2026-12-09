@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import shutil
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +15,14 @@ from uuid import uuid4
 
 import httpx
 
-from drove.atomic_write import write_text_atomic
+from drove.atomic_write import write_bytes_atomic, write_text_atomic
+from drove.chat_images import (
+    ASSET_NAME_RE,
+    MAX_IMAGE_BYTES,
+    content_text,
+    referenced_assets,
+    sniff_image,
+)
 from drove.model_store import is_within, validate_model_name
 from drove.tool_policy import cap_tool_messages
 
@@ -64,16 +72,23 @@ class Session:
         self.messages = messages
         self.system_prompt = system_prompt
         self.endpoint = session_endpoint(endpoint) if endpoint is not None else None
+        #: Image bytes by asset name: attached this run, or already read from disk.
+        self.assets: dict[str, bytes] = {}
         now = datetime.now().isoformat(timespec="seconds")
         self.created_at = created_at or now
         self.updated_at = updated_at or now
 
     @property
     def title(self) -> str:
-        """First user message, truncated, as a human-readable title."""
+        """First user message, truncated, as a human-readable title.
+
+        Image-only messages fall back to their ``[image: name]`` placeholders.
+        """
         for m in self.messages:
             if m["role"] == "user":
-                text: str = m["content"].replace("\n", " ").strip()
+                content = m["content"]
+                raw = content_text(content, images=False) or content_text(content)
+                text = raw.replace("\n", " ").strip()
                 return text[:60] + ("…" if len(text) > 60 else "")
         return "(empty)"
 
@@ -146,10 +161,65 @@ def _session_path(sessions_dir: Path, model: str, session_id: str) -> Path:
     return path
 
 
+def _assets_dir(sessions_dir: Path, model: str, session_id: str) -> Path:
+    """``<session-id>.assets`` beside the session file: its image attachments."""
+    path = _session_path(sessions_dir, model, session_id)
+    return path.with_name(f"{session_id}.assets")
+
+
+def _asset_path(sessions_dir: Path, session: Session, asset: str) -> Path:
+    if not ASSET_NAME_RE.fullmatch(asset):
+        raise ValueError(f"Invalid image asset name {asset!r}.")
+    directory = _assets_dir(sessions_dir, session.model, session.id)
+    path = directory / asset
+    if directory.is_symlink() or path.is_symlink() or not is_within(sessions_dir, path):
+        raise ValueError(f"Image asset {path} is outside {sessions_dir}.")
+    return path
+
+
+def read_asset(sessions_dir: Path, session: Session, asset: str) -> bytes:
+    """Return one saved image's bytes, verified against its content-addressed name."""
+    if (cached := session.assets.get(asset)) is not None:
+        return cached
+    path = _asset_path(sessions_dir, session, asset)
+    with path.open("rb") as file:
+        data = file.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"Image asset {asset} is larger than the image limit.")
+    if hashlib.sha256(data).hexdigest() != asset.split(".", 1)[0] or (
+        sniff_image(data) != asset.rsplit(".", 1)[1]
+    ):
+        raise ValueError(f"Image asset {asset} does not match its name.")
+    session.assets[asset] = data
+    return data
+
+
+def _save_assets(sessions_dir: Path, session: Session) -> None:
+    """Write every referenced image this run holds that is not on disk yet."""
+    for asset in referenced_assets(session.messages):
+        path = _asset_path(sessions_dir, session, asset)
+        if path.exists() or (data := session.assets.get(asset)) is None:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_bytes_atomic(path, data)
+
+
+def _remove_assets(sessions_dir: Path, model: str, session_id: str) -> None:
+    directory = _assets_dir(sessions_dir, model, session_id)
+    if directory.is_symlink() or not is_within(sessions_dir, directory):
+        return
+    shutil.rmtree(directory, ignore_errors=True)
+
+
 def save_session(sessions_dir: Path, session: Session) -> None:
-    """Write *session* atomically: readers see the old file or the new one, never a mix."""
+    """Write *session* atomically: readers see the old file or the new one, never a mix.
+
+    Image attachments are written first, beside the session, so a saved session
+    never references an image that was held in memory but not yet stored.
+    """
     path = _session_path(sessions_dir, session.model, session.id)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _save_assets(sessions_dir, session)
     session.updated_at = datetime.now().isoformat(timespec="seconds")
     text = json.dumps(session.to_dict(), indent=2, ensure_ascii=False)
     write_text_atomic(path, text)
@@ -167,11 +237,15 @@ def _check_message(message: Any) -> None:
     role = message.get("role") if isinstance(message, dict) else None
     if not isinstance(role, str) or role not in _MESSAGE_ROLES:
         raise ValueError(f"each message needs a 'role' from {sorted(_MESSAGE_ROLES)}")
-    if role == "user" and not isinstance(message.get("content"), str):
-        raise ValueError("user messages need text 'content'")
+    content = message.get("content")
+    if role == "user" and isinstance(content, list):
+        _check_parts(content)
+    elif role == "user" and not isinstance(content, str):
+        raise ValueError("user messages need text or content-part 'content'")
+    else:
+        _optional_str(message, "content")
     if role == "tool" and not isinstance(message.get("tool_call_id"), str):
         raise ValueError("tool messages need a string 'tool_call_id'")
-    _optional_str(message, "content")
     _optional_str(message, "thinking")
     _optional_str(message, "model")
     tool_calls = message.get("tool_calls", [])
@@ -187,6 +261,24 @@ def _check_message(message: Any) -> None:
         for key in ("name", "arguments"):
             if key in function and not isinstance(function[key], str):
                 raise ValueError(f"tool call '{key}' must be a string")
+
+
+def _check_parts(parts: list[Any]) -> None:
+    """Accept only text parts and content-addressed image references (never inline data)."""
+    if not parts:
+        raise ValueError("user content parts must not be empty")
+    for part in parts:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "text" and isinstance(part.get("text"), str):
+            continue
+        if (
+            kind == "image"
+            and isinstance(part.get("asset"), str)
+            and ASSET_NAME_RE.fullmatch(part["asset"])
+            and isinstance(part.get("name"), str)
+        ):
+            continue
+        raise ValueError("user content parts must be text or saved image references")
 
 
 def load_session(path: Path) -> Session:
@@ -320,6 +412,13 @@ def relocate_session(
     had_old_file = old_path.exists()
     has_turns = any(m.get("role") != "system" for m in session.messages)
     writer = save_fn or save_session
+    if had_old_file:
+        # Hold the images in memory so the save under the new model writes them there.
+        for asset in referenced_assets(session.messages):
+            try:
+                read_asset(sessions_dir, session, asset)
+            except OSError, ValueError:
+                pass
     stamped: list[dict[str, Any]] = []
     for msg in session.messages:
         if msg.get("role") == "assistant" and "model" not in msg:
@@ -328,9 +427,12 @@ def relocate_session(
     session.model = new_model
     if not had_old_file and not has_turns:
         return
+    had_new_assets = _assets_dir(sessions_dir, new_model, session.id).exists()
     try:
         writer(sessions_dir, session)
     except BaseException:
+        if not had_new_assets:
+            _remove_assets(sessions_dir, new_model, session.id)
         session.model = old_model
         for msg in stamped:
             msg.pop("model", None)
@@ -341,12 +443,15 @@ def relocate_session(
             old_path.unlink(missing_ok=True)
         except OSError:
             pass
+        else:
+            _remove_assets(sessions_dir, old_model, session.id)
 
 
 def delete_session(sessions_dir: Path, session: Session) -> bool:
-    """Remove *session*'s file if present inside *sessions_dir*; return True if deleted."""
+    """Remove *session*'s file and images inside *sessions_dir*; return True if deleted."""
     path = _session_path(sessions_dir, session.model, session.id)
     if path.is_symlink() or not is_within(sessions_dir, path) or not path.is_file():
         return False
     path.unlink()
+    _remove_assets(sessions_dir, session.model, session.id)
     return True

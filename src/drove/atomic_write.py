@@ -57,6 +57,23 @@ def write_text_atomic(
         raise
 
 
+def write_bytes_atomic(target: Path, data: bytes, *, mode: int = 0o600) -> None:
+    """Replace *target* with *data* atomically; see :func:`stage_text` for *mode*."""
+    fd, tmp = _create_temp(target, mode)
+    try:
+        try:
+            f = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)  # no file object owns the descriptor yet
+            raise
+        with f:
+            f.write(data)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _create_temp(target: Path, mode: int) -> tuple[int, Path]:
     """Exclusively create ``.<target name>.<random>.tmp`` beside *target*."""
     for _ in range(_NAME_ATTEMPTS):

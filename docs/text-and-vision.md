@@ -71,6 +71,11 @@ print(response.choices[0].message.content)
 Use the MIME type that matches your image. If vision is not detected, check the
 model's `mmproj` setting and its [effective configuration](./models.md#set-runtime-parameters).
 
+To try it from the terminal, start `drove chat gemma-vision`, attach the file with
+`/image photo.jpg` (or paste or drop the file onto the composer), and ask about it.
+Chat refuses to send images to a model listed without the `vision` capability.
+See [Images in chat](./cli.md#images).
+
 ## Terminal chat
 
 ```bash

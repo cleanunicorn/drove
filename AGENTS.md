@@ -355,6 +355,8 @@ src/drove/
   observe_tui.py       Textual TUI browser for observe logs
   observe_web.py (+ observe_web_static/)   Small web UI for observe logs
   chat_models.py       Chat catalog metadata and OpenAI-compatible model-list clients
+  chat_images.py       drove chat image attachments: magic-byte and size validation,
+                       dropped-path detection, content parts, payload data URLs
   model_picker.py      Searchable model picker shared by startup and chat
   tui/                 Modular CLI-native chat TUI (app, widgets, inline approvals,
                        previews/diffs, modals, SSE stream client, styles)
@@ -472,7 +474,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_downloader.py`, `test_gguf.py`, `test_prompt_cache.py`,
   `test_observe.py`, `test_observe_web.py`, `test_proxy_observe.py`,
   `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
-  `test_launchd.py`, `test_mlx_worker.py`, and the text-to-speech suites `test_tts_worker.py`,
+  `test_launchd.py`, `test_mlx_worker.py`, `test_chat_images.py` and
+  `test_tui_images.py` (chat image attachments), and the text-to-speech suites `test_tts_worker.py`,
   `test_tts_integration.py`, `test_tts_download.py`, `test_release.py` (reviewed
   notes promotion and retryable publication), plus `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).

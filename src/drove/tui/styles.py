@@ -254,6 +254,18 @@ InlineToolApproval .message {
 #status-label { width: 1fr; text-overflow: ellipsis; text-wrap: nowrap; }
 
 #input-bar { height: auto; padding: 0 1; }
+#attachments { height: 1; display: none; }
+#attachments.visible { display: block; }
+.attachment-chip {
+    min-width: 0;
+    height: 1;
+    border: none;
+    background: transparent;
+    color: $accent;
+    padding: 0;
+    margin: 0 1 0 0;
+}
+.attachment-chip:hover, .attachment-chip:focus { color: $text; background: $surface; }
 #composer {
     height: auto;
     border-top: solid $panel;

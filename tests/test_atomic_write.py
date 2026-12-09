@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from drove.atomic_write import stage_text, write_text_atomic
+from drove.atomic_write import stage_text, write_bytes_atomic, write_text_atomic
 
 
 def _mode(path: Path) -> int:
@@ -187,3 +187,22 @@ def test_missing_directory_is_not_created(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         write_text_atomic(tmp_path / "missing" / "f.json", "x")
     assert not (tmp_path / "missing").exists()
+
+
+def test_writes_bytes_privately_and_leaves_only_the_target(tmp_path: Path, umask_022: None) -> None:
+    target = tmp_path / "image.png"
+    target.write_bytes(b"old")
+    write_bytes_atomic(target, b"\x89PNG\r\n\x1a\n")
+    assert target.read_bytes() == b"\x89PNG\r\n\x1a\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert [path.name for path in tmp_path.iterdir()] == ["image.png"]
+
+
+def test_failed_bytes_replace_leaves_no_temp_and_keeps_the_target(tmp_path: Path) -> None:
+    target = tmp_path / "image.png"
+    target.write_bytes(b"old")
+    with patch("drove.atomic_write.os.replace", side_effect=OSError("boom")):
+        with pytest.raises(OSError):
+            write_bytes_atomic(target, b"new")
+    assert target.read_bytes() == b"old"
+    assert [path.name for path in tmp_path.iterdir()] == ["image.png"]

@@ -7,8 +7,8 @@
 
 ### Local models on demand.
 
-**drove wakes your models on the first request and puts them back to sleep when idle.**  
-One OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon `MLX`, ONNX speech-to-text, and local text-to-speech.
+**Stop letting idle models pin your VRAM and stop juggling ports across backends.**  
+drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon `MLX`, ONNX speech-to-text, and local text-to-speech — waking models on the first request, keeping KV caches warm across swaps, and putting them back to sleep when idle.
 
 <br>
 

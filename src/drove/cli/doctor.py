@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 import typer
 from rich.text import Text
 
-from drove.backend import BACKEND_LLAMA, detect_backend
+from drove.backend import BACKEND_LLAMA, BACKEND_MLX, detect_backend
 from drove.cli.models import complete_model_name
 from drove.cli.output import console, error, fields, heading, hint, section, success, table, warning
 from drove.config import Config, ConfigError, parse_size, set_config_value
@@ -23,17 +23,23 @@ from drove.hardware import (
     detect_llama_capabilities,
     drop_flash_attn_dependent,
     effective_eviction_limits,
+    recommend_mlx_settings,
     recommend_model_settings,
 )
 from drove.model_config import (
+    SPECULATIVE_CONFIG_KEYS,
+    ModelConfig,
     config_path_for_model,
+    global_config_path,
+    has_explicit_speculative,
     load_global_model_config,
     load_model_config,
     raw_llama_tuning_overrides,
+    resolve_active_mmproj_path,
     resolve_model_relative_paths,
     save_model_config,
 )
-from drove.model_store import ModelStore
+from drove.model_store import ModelStore, estimate_primary_memory
 
 _GIB = 1024**3
 
@@ -322,6 +328,8 @@ def _model_arch_summary(profile: GGUFModelProfile) -> str:
         parts.append("dense")
     if profile.has_ple:
         parts.append("PLE/Engram")
+    if profile.has_mtp:
+        parts.append("MTP")
     if meta.block_count:
         parts.append(f"{meta.block_count} layers")
     return " · ".join(parts)
@@ -329,12 +337,118 @@ def _model_arch_summary(profile: GGUFModelProfile) -> str:
 
 def _model_size_summary(profile: GGUFModelProfile) -> str:
     total = _fmt_gib(profile.total_bytes)
-    if profile.ple_bytes > 0:
-        return (
-            f"{total} ({_fmt_gib(profile.active_weight_bytes)} core + "
-            f"{_fmt_gib(profile.ple_bytes)} PLE/Engram)"
-        )
+    if profile.ple_bytes > 0 or profile.mmproj_bytes > 0:
+        core = max(0, profile.active_weight_bytes - profile.mmproj_bytes)
+        parts = [f"{_fmt_gib(core)} core"]
+        if profile.mmproj_bytes > 0:
+            parts.append(f"{_fmt_gib(profile.mmproj_bytes)} mmproj")
+        if profile.ple_bytes > 0:
+            parts.append(f"{_fmt_gib(profile.ple_bytes)} PLE/Engram")
+        return f"{total} ({' + '.join(parts)})"
     return total
+
+
+def _hw_summary_label(hw: HardwareProfile) -> str:
+    if hw.is_apple_silicon:
+        return f"Apple Silicon · {_fmt_gib(hw.total_memory_bytes)} unified"
+    if hw.gpu_vram_bytes > 0:
+        return (
+            f"{hw.gpu_name or (hw.gpu_backend or 'GPU').upper()} · "
+            f"{_fmt_gib(hw.gpu_vram_bytes)} VRAM · {_fmt_gib(hw.total_memory_bytes)} RAM"
+        )
+    return f"CPU mode · {_fmt_gib(hw.total_memory_bytes)} RAM"
+
+
+def _tune_mlx_model(
+    hw: HardwareProfile,
+    model_name: str,
+    primary: Path,
+    current_cfg: ModelConfig,
+    global_dict: dict[str, Any],
+    *,
+    kv_quant: bool,
+    apply: bool,
+) -> bool:
+    """Preview or write MLX per-model tuning settings; return True when changes apply."""
+    weight_bytes = estimate_primary_memory(primary, current_cfg)
+    rec = recommend_mlx_settings(hw, weight_bytes, kv_quant=kv_quant)
+    rec_settings = dict(rec.settings)
+    rec_reasons = dict(rec.reasons)
+    sidecar_dict = current_cfg.to_dict()
+    kept: dict[str, str] = {}
+    for key in list(rec_settings):
+        if key not in sidecar_dict and key in global_dict:
+            val = global_dict[key]
+            kept[key] = (
+                "Already set in _global.toml"
+                if val == rec_settings[key]
+                else f"Not written: _global.toml sets {key} = {val}"
+            )
+            del rec_settings[key]
+
+    sidecar_path = config_path_for_model(primary)
+    out = console()
+    heading(out, "Model tuning plan", model_name)
+    fields(
+        out,
+        [
+            ("Architecture", "MLX safetensors (Apple Silicon)"),
+            ("Model size", _fmt_gib(weight_bytes)),
+            ("Target hardware", _hw_summary_label(hw)),
+            ("Sidecar config", sidecar_path),
+        ],
+    )
+    combined = {**{k: global_dict[k] for k in kept}, **rec_settings}
+    combined_reasons = {**rec_reasons, **kept}
+    if combined:
+        plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
+        plan_table.columns[0].style = "cyan"
+        for key, recommended in combined.items():
+            current = getattr(current_cfg, key, None)
+            cur_label = "unset" if current is None else str(current)
+            plan_table.add_row(
+                Text(key),
+                Text(cur_label),
+                Text(str(recommended)),
+                Text(combined_reasons.get(key, "")),
+            )
+        out.print(plan_table)
+
+    pending_writes = {k: v for k, v in rec_settings.items() if getattr(current_cfg, k, None) != v}
+    if not pending_writes:
+        if rec_settings:
+            hint(out, f"Already tuned; {sidecar_path} matches all recommended settings.")
+        else:
+            hint(out, "No model-specific MLX settings needed for this hardware profile.")
+        return False
+    if not apply:
+        hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
+        return True
+
+    try:
+        updated = current_cfg.model_copy(update=pending_writes)
+        save_model_config(primary, updated)
+    except (ValueError, OSError) as exc:
+        error(f"Could not write model configuration to {sidecar_path}: {exc}")
+        raise typer.Exit(1) from exc
+
+    success(
+        f"Applied {len(pending_writes)} model-specific setting(s) in {sidecar_path}.",
+        next_step=f"Inspect with drove models config {model_name}.",
+    )
+    return True
+
+
+def _load_global_cfg_or_exit(models_dir: Path) -> ModelConfig:
+    try:
+        return load_global_model_config(models_dir)
+    except (ValueError, OSError) as exc:
+        gpath = global_config_path(models_dir)
+        error(
+            f"Could not read global model configuration {gpath}: {exc}",
+            next_step=f"Fix or remove {gpath} and retry.",
+        )
+        raise typer.Exit(1) from None
 
 
 def _tune_model(
@@ -345,37 +459,67 @@ def _tune_model(
     simulated: bool,
     kv_quant: bool,
     apply: bool,
-) -> None:
-    store = ModelStore(conf.models_dir)
-    try:
-        primary = store.resolve(model_name)
-    except (FileNotFoundError, ValueError) as exc:
-        error(str(exc), next_step="List downloaded models: drove models list")
-        raise typer.Exit(1) from None
+    resolved: tuple[Path, ModelConfig, ModelConfig, str] | None = None,
+) -> bool:
+    """Preview or write per-model tuning; return True when model-specific updates exist."""
+    if resolved is not None:
+        primary, current_cfg, global_cfg, backend = resolved
+    else:
+        store = ModelStore(conf.models_dir)
+        try:
+            primary = store.resolve(model_name)
+        except (FileNotFoundError, ValueError) as exc:
+            error(str(exc), next_step="List downloaded models: drove models list")
+            raise typer.Exit(1) from None
 
-    try:
-        current_cfg = load_model_config(primary)
-        global_cfg = load_global_model_config(conf.models_dir)
-        backend = detect_backend(primary, current_cfg)
-    except (ValueError, OSError) as exc:
-        error(
-            f"Could not read the model configuration for '{model_name}': {exc}",
-            next_step=f"Fix or remove {config_path_for_model(primary)} and retry.",
+        global_cfg = _load_global_cfg_or_exit(conf.models_dir)
+        try:
+            current_cfg = load_model_config(primary)
+            effective_cfg = global_cfg.model_copy(update=current_cfg.to_dict())
+            backend = detect_backend(primary, effective_cfg)
+        except (ValueError, OSError) as exc:
+            error(
+                f"Could not read the model configuration for '{model_name}': {exc}",
+                next_step=f"Fix or remove {config_path_for_model(primary)} and retry.",
+            )
+            raise typer.Exit(1) from None
+
+    global_dict = global_cfg.to_dict()
+    if backend == BACKEND_MLX:
+        return _tune_mlx_model(
+            hw, model_name, primary, current_cfg, global_dict, kv_quant=kv_quant, apply=apply
         )
-        raise typer.Exit(1) from None
     if backend != BACKEND_LLAMA:
         warning(
-            f"Per-model tuning applies to GGUF (llama-server) models; '{model_name}' uses "
-            f"the {backend} backend."
+            f"Per-model tuning applies to GGUF (llama-server) and MLX models; "
+            f"'{model_name}' uses the {backend} backend."
         )
-        return
+        return False
 
-    # Same precedence as the server: the sidecar's ple wins over _global.toml's.
+    # Same precedence as the server: sidecar > _global.toml > config.toml [llama_server].
     sidecar_dict = current_cfg.to_dict()
-    global_dict = global_cfg.to_dict()
-    raw_ple = sidecar_dict.get("ple", global_dict.get("ple")) or []
-    ple_paths = resolve_model_relative_paths(primary, raw_ple)
-    profile = inspect_gguf_model(primary, ple_paths=ple_paths)
+    effective_extra_args = sidecar_dict.get("extra_args", global_cfg.extra_args) or ()
+    try:
+        raw_ple = sidecar_dict.get("ple", global_dict.get("ple")) or []
+        ple_paths = resolve_model_relative_paths(primary, raw_ple, models_dir=conf.models_dir)
+        mmproj_path = resolve_active_mmproj_path(
+            primary,
+            sidecar_dict.get("mmproj", global_dict.get("mmproj")),
+            effective_extra_args,
+            models_dir=conf.models_dir,
+        )
+        profile = inspect_gguf_model(
+            primary,
+            ple_paths=ple_paths,
+            mmproj_path=mmproj_path,
+            models_dir=conf.models_dir,
+        )
+    except ValueError as exc:
+        error(
+            f"Could not resolve companion paths for '{model_name}': {exc}",
+            next_step=f"Check mmproj/ple in {config_path_for_model(primary)}.",
+        )
+        raise typer.Exit(1) from None
     if profile is None:
         error(
             f"Could not read GGUF metadata from {primary}.",
@@ -392,6 +536,7 @@ def _tune_model(
             lazy_mode=True,
             override_tensor=True,
             fit=True,
+            draft_mtp=True,
         )
     else:
         caps = detect_llama_capabilities(conf.llama_server_bin)
@@ -406,9 +551,7 @@ def _tune_model(
     # rank below the sidecar, so writing a recommendation over them there would
     # silently override the user's choice. A key the sidecar already sets is
     # per-model already and may be updated.
-    raw_overrides = raw_llama_tuning_overrides(
-        sidecar_dict.get("extra_args", global_cfg.extra_args) or ()
-    )
+    raw_overrides = raw_llama_tuning_overrides(effective_extra_args)
     llama_set = {key: getattr(conf.llama_server, key) for key in conf.llama_server.model_fields_set}
     host_explicit: dict[str, tuple[str, Any]] = {
         **{k: ("config.toml [llama_server]", v) for k, v in llama_set.items() if v is not None},
@@ -432,17 +575,116 @@ def _tune_model(
         notes.append(
             "flash_attn is off, so the V cache stays unquantized (it needs Flash Attention)."
         )
-    kept: dict[str, str] = {}
+    kept: dict[str, tuple[Any, str]] = {}
+    cleared_reasons: dict[str, str] = {}
+    if "spec_type" in rec_settings:
+        # 1. Host-wide model_draft or n-gram sizes (or raw --spec-type/--model-draft) take priority
+        # unless the sidecar itself sets a custom non-MTP spec_type.
+        host_spec_conflict = next(
+            (
+                skey
+                for skey in SPECULATIVE_CONFIG_KEYS
+                if skey in host_explicit
+                and (
+                    skey in raw_overrides or skey != "spec_type" or "spec_type" not in sidecar_dict
+                )
+            ),
+            None,
+        )
+        if host_spec_conflict is not None and not (
+            "spec_type" in sidecar_dict and sidecar_dict["spec_type"] != rec_settings["spec_type"]
+        ):
+            source, value = host_explicit[host_spec_conflict]
+            reason = (
+                f"Already set in {source}"
+                if host_spec_conflict == "spec_type" and value == rec_settings["spec_type"]
+                else f"Not written: {source} sets {host_spec_conflict} = {value}"
+            )
+            kept[host_spec_conflict] = (value, reason)
+            if (
+                sidecar_dict.get("spec_type") == rec_settings["spec_type"]
+                and host_spec_conflict != "spec_type"
+            ):
+                cleared_reasons["spec_type"] = (
+                    f"Cleared because {source} sets {host_spec_conflict} = {value}"
+                )
+            del rec_settings["spec_type"]
+            rec_reasons.pop("spec_type", None)
+        elif has_explicit_speculative(sidecar_dict) and (
+            sidecar_dict.get("spec_type") != rec_settings["spec_type"]
+            or any(
+                sidecar_dict.get(k) is not None
+                for k in ("model_draft", "spec_ngram_size_n", "spec_ngram_size_m")
+            )
+        ):
+            for skey in SPECULATIVE_CONFIG_KEYS:
+                if skey in sidecar_dict:
+                    kept[skey] = (
+                        sidecar_dict[skey],
+                        f"Not written: sidecar sets {skey} = {sidecar_dict[skey]}",
+                    )
+                    break
+            del rec_settings["spec_type"]
+            rec_reasons.pop("spec_type", None)
+
+    if (
+        "cpu_moe" in rec_settings
+        and "n_cpu_moe" in host_explicit
+        and ("n_cpu_moe" in raw_overrides or "cpu_moe" not in sidecar_dict)
+    ):
+        source, value = host_explicit["n_cpu_moe"]
+        kept["n_cpu_moe"] = (value, f"Not written: {source} sets n_cpu_moe = {value}")
+        for dropped in ("cpu_moe", "moe_cache_mib", "moe_cache_cpu_share"):
+            rec_settings.pop(dropped, None)
+            rec_reasons.pop(dropped, None)
+    if (
+        "n_cpu_moe" in rec_settings
+        and "cpu_moe" in host_explicit
+        and ("cpu_moe" in raw_overrides or "n_cpu_moe" not in sidecar_dict)
+    ):
+        source, value = host_explicit["cpu_moe"]
+        kept["cpu_moe"] = (value, f"Not written: {source} sets cpu_moe = {value}")
+        rec_settings.pop("n_cpu_moe", None)
+        rec_reasons.pop("n_cpu_moe", None)
+
+    # Like the server, never pair a recommended --fit with a host-wide tensor
+    # placement override: only the sidecar's own overrides are cleared for fit.
+    if "fit" in rec_settings and "fit" not in sidecar_dict and "fit" not in host_explicit:
+        for okey in ("cpu_moe", "n_cpu_moe", "override_tensor"):
+            # Even a host value the sidecar shadows today would resurface once the
+            # clears below remove the sidecar's own override for fit.
+            if okey not in host_explicit:
+                continue
+            source, value = host_explicit[okey]
+            if okey == "cpu_moe":
+                active = value is True
+            elif okey == "n_cpu_moe":
+                active = value is not None
+            else:
+                active = bool(value)
+            if active:
+                reason = f"Set in {source}; fit not written alongside a tensor override"
+                if okey in sidecar_dict and okey not in raw_overrides:
+                    # The sidecar's value is what runs today; show it, not the host's.
+                    notes.append(f"{source} sets {okey} = {value}; fit not written alongside it.")
+                else:
+                    kept.setdefault(okey, (value, reason))
+                del rec_settings["fit"]
+                rec_reasons.pop("fit", None)
+                break
+
     for key in list(rec_settings):
         if key not in raw_overrides and (key in sidecar_dict or key not in host_explicit):
             continue
         source, value = host_explicit[key]
         kept[key] = (
+            value,
             f"Already set in {source}"
             if value == rec_settings[key]
-            else f"Not written: {source} sets {key} = {value}"
+            else f"Not written: {source} sets {key} = {value}",
         )
         del rec_settings[key]
+
     # The clears exist to make room for --fit. When a host-wide setting kept
     # fit from being written, clearing would only lose the user's value.
     configured_fit = sidecar_dict.get("fit", global_dict.get("fit"))
@@ -452,12 +694,26 @@ def _tune_model(
         # llama-server cannot fit GPU layers with a tensor placement override.
         rec_settings.pop("override_tensor", None)
         rec_reasons.pop("override_tensor", None)
+        if "fit" in rec_settings:
+            if "override_tensor" not in raw_overrides and current_cfg.override_tensor is not None:
+                cleared_reasons["override_tensor"] = "Cleared so --fit can auto-size GPU layers"
+            if (
+                "cpu_moe" not in rec_settings
+                and "cpu_moe" not in raw_overrides
+                and current_cfg.cpu_moe is not None
+            ):
+                cleared_reasons["cpu_moe"] = "Cleared so --fit can auto-size GPU layers"
+            if (
+                "n_cpu_moe" not in rec_settings
+                and "n_cpu_moe" not in raw_overrides
+                and current_cfg.n_cpu_moe is not None
+            ):
+                cleared_reasons["n_cpu_moe"] = "Cleared so --fit can auto-size GPU layers"
         for cleared in rec.clear_keys:
             host_defaults.pop(cleared, None)
 
     default_reasons = _llama_default_reasons(hw)
 
-    cleared_reasons: dict[str, str] = {}
     for key in rec.clear_keys if fit_on else ():
         if key in raw_overrides or key in rec_settings:
             continue
@@ -467,17 +723,61 @@ def _tune_model(
                 if key == "n_gpu_layers"
                 else "Cleared to avoid conflicting with recommended settings"
             )
-    # cpu_moe may already be on host-wide (kept above); n_cpu_moe still conflicts.
-    effective_cpu_moe = rec_settings.get(
-        "cpu_moe", host_explicit["cpu_moe"][1] if "cpu_moe" in kept else None
-    )
-    if effective_cpu_moe is True and current_cfg.n_cpu_moe is not None:
+    # cpu_moe and n_cpu_moe conflict in either direction when one is recommended.
+    if (
+        rec_settings.get("cpu_moe") is True
+        and "n_cpu_moe" not in raw_overrides
+        and current_cfg.n_cpu_moe is not None
+    ):
         cleared_reasons["n_cpu_moe"] = "Cleared because cpu_moe = True offloads all MoE experts"
+    if (
+        rec_settings.get("n_cpu_moe") is not None
+        and "cpu_moe" not in raw_overrides
+        and current_cfg.cpu_moe is not None
+    ):
+        cleared_reasons["cpu_moe"] = (
+            "Cleared because n_cpu_moe offloads only overflowing MoE layers"
+        )
 
+    # When full MoE CPU offloading is not active (e.g. host cpu_moe = false, n_cpu_moe, or fit),
+    # a full-VRAM MoE expert cache does not apply and any stale sidecar cache must be cleared.
+    sidecar_cpu_moe = None if "cpu_moe" in cleared_reasons else sidecar_dict.get("cpu_moe")
+    sidecar_n_cpu_moe = None if "n_cpu_moe" in cleared_reasons else sidecar_dict.get("n_cpu_moe")
+    effective_cpu_moe = raw_overrides.get(
+        "cpu_moe",
+        rec_settings.get(
+            "cpu_moe",
+            kept["cpu_moe"][0]
+            if "cpu_moe" in kept
+            else (sidecar_cpu_moe if sidecar_cpu_moe is not None else global_dict.get("cpu_moe")),
+        ),
+    )
+    effective_n_cpu_moe = raw_overrides.get(
+        "n_cpu_moe",
+        rec_settings.get(
+            "n_cpu_moe",
+            kept["n_cpu_moe"][0]
+            if "n_cpu_moe" in kept
+            else (
+                sidecar_n_cpu_moe if sidecar_n_cpu_moe is not None else global_dict.get("n_cpu_moe")
+            ),
+        ),
+    )
+    if effective_cpu_moe is not True or effective_n_cpu_moe is not None:
+        for cache_key in ("moe_cache_mib", "moe_cache_cpu_share"):
+            rec_settings.pop(cache_key, None)
+            rec_reasons.pop(cache_key, None)
+            if cache_key not in raw_overrides and getattr(current_cfg, cache_key, None) is not None:
+                cleared_reasons[cache_key] = (
+                    "Cleared because full MoE CPU offloading (cpu_moe = true) is not active"
+                )
+
+    kept_values = {k: v for k, (v, _) in kept.items() if v is not None}
+    kept_reasons = {k: reason for k, (_, reason) in kept.items() if k in kept_values}
     combined: dict[str, Any] = {
         **host_defaults,
         **{k: None for k in cleared_reasons},
-        **{k: host_explicit[k][1] for k in kept},
+        **kept_values,
         **rec_settings,
     }
     # Host defaults are shown for context but never written: auto_tune applies
@@ -495,7 +795,7 @@ def _tune_model(
         },
         **cleared_reasons,
         **rec_reasons,
-        **kept,
+        **kept_reasons,
     }
 
     ordered_keys = [
@@ -510,6 +810,7 @@ def _tune_model(
         "fit",
         "cache_type_k",
         "cache_type_v",
+        "spec_type",
         "threads",
         "flash_attn",
         "cache_reuse",
@@ -530,22 +831,12 @@ def _tune_model(
     sidecar_path = config_path_for_model(primary)
     out = console()
     heading(out, "Model tuning plan", model_name)
-    hw_summary = (
-        f"Apple Silicon · {_fmt_gib(hw.total_memory_bytes)} unified"
-        if hw.is_apple_silicon
-        else (
-            f"{hw.gpu_name or (hw.gpu_backend or 'GPU').upper()} · "
-            f"{_fmt_gib(hw.gpu_vram_bytes)} VRAM · {_fmt_gib(hw.total_memory_bytes)} RAM"
-            if hw.gpu_vram_bytes > 0
-            else f"CPU mode · {_fmt_gib(hw.total_memory_bytes)} RAM"
-        )
-    )
     fields(
         out,
         [
             ("Architecture", _model_arch_summary(profile)),
             ("Model size", _model_size_summary(profile)),
-            ("Target hardware", hw_summary),
+            ("Target hardware", _hw_summary_label(hw)),
             ("Sidecar config", sidecar_path),
         ],
     )
@@ -583,15 +874,19 @@ def _tune_model(
             "which prevents --fit from auto-sizing GPU layers unless cleared."
         )
 
-    if not rec_settings and not cleared_reasons:
-        hint(out, "No model-specific settings needed; auto_tune host defaults already apply.")
-        return
+    pending_writes = {k: v for k, v in rec_settings.items() if getattr(current_cfg, k, None) != v}
+    if not pending_writes and not cleared_reasons:
+        if rec_settings:
+            hint(out, f"Already tuned; {sidecar_path} matches all recommended settings.")
+        else:
+            hint(out, "No model-specific settings needed; auto_tune host defaults already apply.")
+        return False
     if not apply:
         hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
-        return
+        return True
 
     updates: dict[str, Any] = {key: None for key in cleared_reasons}
-    updates.update(rec_settings)
+    updates.update(pending_writes)
     try:
         updated = current_cfg.model_copy(update=updates)
         save_model_config(primary, updated)
@@ -599,13 +894,79 @@ def _tune_model(
         error(f"Could not write model configuration to {sidecar_path}: {exc}")
         raise typer.Exit(1) from exc
 
-    summary = f"Applied {len(rec_settings)} model-specific setting(s)"
+    summary = f"Applied {len(pending_writes)} model-specific setting(s)"
     if cleared_reasons:
         summary += f" and cleared {len(cleared_reasons)}"
     success(
         f"{summary} in {sidecar_path}.",
         next_step=f"Inspect with drove models config {model_name}.",
     )
+    return True
+
+
+def _tune_all_models(
+    conf: Config,
+    hw: HardwareProfile,
+    *,
+    simulated: bool,
+    kv_quant: bool,
+    apply: bool,
+) -> None:
+    """Preview or apply per-model tuning across every installed GGUF and MLX model."""
+    global_cfg = _load_global_cfg_or_exit(conf.models_dir)
+    entries = ModelStore(conf.models_dir).list()
+    out = console()
+    if not entries:
+        out.print("No models found.")
+        hint(out, "Download a model: drove models download <org/repo[:QUANT]>")
+        return
+
+    tunable = 0
+    changed = 0
+    skipped_audio = 0
+    failures = 0
+    for entry in entries:
+        try:
+            cfg = load_model_config(entry.primary)
+            effective_cfg = global_cfg.model_copy(update=cfg.to_dict())
+            backend = detect_backend(entry.primary, effective_cfg)
+        except (ValueError, OSError) as exc:
+            warning(f"Skipping '{entry.name}': invalid model configuration ({exc}).")
+            failures += 1
+            continue
+        if backend not in (BACKEND_LLAMA, BACKEND_MLX):
+            skipped_audio += 1
+            continue
+        tunable += 1
+        try:
+            if _tune_model(
+                conf,
+                hw,
+                entry.name,
+                simulated=simulated,
+                kv_quant=kv_quant,
+                apply=apply,
+                resolved=(entry.primary, cfg, global_cfg, backend),
+            ):
+                changed += 1
+        except typer.Exit:
+            failures += 1
+
+    if tunable == 0 and failures == 0:
+        warning("No GGUF or MLX models found to tune.")
+        return
+
+    verb = "Updated" if apply else "Recommended updates for"
+    extra = f" ({skipped_audio} speech model(s) skipped)" if skipped_audio else ""
+    hint(out, f"{verb} {changed} of {tunable} tunable model(s){extra}.")
+    if changed and not apply:
+        hint(out, "Write sidecar settings for all models: drove tune --all --apply")
+    if failures:
+        error(
+            f"{failures} model(s) could not be tuned.",
+            next_step="Fix the errors above and rerun drove tune --all.",
+        )
+        raise typer.Exit(1)
 
 
 def tune(
@@ -655,6 +1016,13 @@ def tune(
             "--perf-cores", min=1, help="Override physical/performance-core thread count."
         ),
     ] = None,
+    all_models: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            help="Preview or apply per-model sidecar tuning across all downloaded GGUF/MLX models.",
+        ),
+    ] = False,
     keep_loaded: Annotated[
         bool,
         typer.Option(
@@ -666,7 +1034,10 @@ def tune(
         bool,
         typer.Option(
             "--kv-quant",
-            help="Quantize llama-server K/V caches to q8_0 (~50% less KV memory & bandwidth).",
+            help=(
+                "Quantize KV caches to 8-bit (llama-server q8_0 or MLX --kv-bits 8; "
+                "~50% less KV memory & bandwidth)."
+            ),
         ),
     ] = False,
     apply: Annotated[
@@ -674,8 +1045,8 @@ def tune(
         typer.Option(
             "--apply",
             help=(
-                "Write recommended settings into config.toml, or into the model's "
-                "sidecar TOML when MODEL is given."
+                "Write recommended settings into config.toml, or into model sidecar TOML(s) "
+                "when MODEL or --all is given."
             ),
         ),
     ] = False,
@@ -683,10 +1054,16 @@ def tune(
     """Recommend or apply high-throughput Apple Silicon or Linux settings."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
-    if model is not None and keep_loaded:
+    if model is not None and all_models:
+        error(
+            "Pass either a single MODEL or --all, not both.",
+            next_step="Example: drove tune --all --apply",
+        )
+        raise typer.Exit(1)
+    if (model is not None or all_models) and keep_loaded:
         error(
             "--keep-loaded sets the host-wide idle_timeout_seconds and cannot be combined "
-            "with a model.",
+            "with a model or --all.",
             next_step="Run it separately: drove tune --keep-loaded --apply",
         )
         raise typer.Exit(1)
@@ -763,6 +1140,10 @@ def tune(
         gpu_vram_bytes=target_vram,
         gpu_count=detected.gpu_count if not simulated else (1 if target_vram > 0 else 0),
     )
+
+    if all_models:
+        _tune_all_models(conf, hw, simulated=simulated, kv_quant=kv_quant, apply=apply)
+        return
 
     if model is not None:
         # Per-model settings (PLE/Engram lazy loading in particular) depend only on

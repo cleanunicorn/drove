@@ -7,11 +7,21 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
 from drove.download_state import MANIFEST_NAME, UNREADABLE, read_state
-from drove.model_config import load_download_info, resolve_model_alias
+from drove.gguf import gguf_shard_paths
+from drove.model_config import (
+    load_download_info,
+    load_model_config,
+    resolve_active_mmproj_path,
+    resolve_model_alias,
+)
+
+if TYPE_CHECKING:
+    from drove.model_config import ModelConfig
 
 # Suffixes that mark a directory as a model root rather than a namespace.  Raw
 # weights count so an unservable download is not mistaken for a namespace; only
@@ -285,7 +295,7 @@ class ModelStore:
                 if reason is not None:
                     return reason
                 directory = directory.parent
-        return _split_reason(primary) or _split_reason(real_primary)
+        return _split_reason(primary, self._dir) or _split_reason(real_primary, real_dir)
 
     def _direct_root(self, name: str) -> Path | None:
         """Return model directory or legacy flat file without alias resolution."""
@@ -373,8 +383,12 @@ def _record_reason(root: Path, primary: Path) -> str | None:
     return None
 
 
-def _split_reason(primary: Path) -> str | None:
-    """Why a split GGUF *primary* cannot be served, or None (also for unsplit files)."""
+def _split_reason(primary: Path, root: Path) -> str | None:
+    """Why a split GGUF *primary* cannot be served, or None (also for unsplit files).
+
+    Every shard must exist and, like model files themselves, resolve inside *root*
+    (a shard symlinked out of the models directory is refused, not silently loaded).
+    """
     match = _SPLIT_GGUF.match(primary.name)
     if match is None:
         return None
@@ -382,11 +396,76 @@ def _split_reason(primary: Path) -> str | None:
         return f"{primary.name} is not the first shard"
     count = match["count"]
     stem, suffix = match["stem"], primary.suffix
-    missing = [
-        index
+    shards = [
+        primary.parent / f"{stem}-{index:05d}-of-{count}{suffix}"
         for index in range(2, int(count) + 1)
-        if not (primary.parent / f"{stem}-{index:05d}-of-{count}{suffix}").is_file()
     ]
+    missing = [shard for shard in shards if not shard.is_file()]
     if missing:
         return f"{len(missing)} of {int(count)} shards are missing"
+    outside = [shard for shard in shards if not is_within(root, shard)]
+    if outside:
+        return f"{len(outside)} of {int(count)} shards resolve outside the models directory"
     return None
+
+
+def mlx_model_dir(model_path: Path) -> Path:
+    """Return the directory holding an MLX model's ``.safetensors`` files."""
+    if model_path.suffix.lower() == ".mlx" and not model_path.is_dir():
+        return model_path.parent
+    return model_path
+
+
+def estimate_primary_memory(
+    model_path: Path,
+    model_cfg: ModelConfig | None = None,
+    models_dir: Path | None = None,
+) -> int:
+    """Estimate on-disk weight bytes for *model_path* (excluding any draft model)."""
+    try:
+        suffix = model_path.suffix.lower()
+        if suffix == ".tts":
+            cfg = model_cfg if model_cfg is not None else load_model_config(model_path)
+            defaults = {
+                "kokoro": 3072,
+                "qwen": 4096,
+                "chatterbox": 4096,
+                "fish": 8192,
+                "kitten": 6144,
+            }
+            return (cfg.tts_memory_mb or defaults[cfg.tts_engine or "kokoro"]) * 1024**2
+        if model_path.is_dir() or suffix == ".mlx":
+            model_dir = mlx_model_dir(model_path)
+            return sum(
+                f.stat().st_size
+                for f in model_dir.rglob("*.safetensors")
+                if f.is_file()
+                and is_within(model_dir, f)
+                and not any(p.startswith(".") for p in f.relative_to(model_dir).parts)
+            )
+        if suffix == ".onnx":
+            parent = model_path.parent
+            return sum(
+                f.stat().st_size
+                for f in parent.glob("*.onnx")
+                if f.is_file() and is_within(parent, f)
+            )
+        shards = gguf_shard_paths(model_path, models_dir=models_dir)
+        total = sum(f.stat().st_size for f in shards)
+        if model_cfg is not None:
+            try:
+                mmproj = resolve_active_mmproj_path(
+                    model_path,
+                    model_cfg.mmproj,
+                    model_cfg.extra_args,
+                    models_dir=models_dir,
+                )
+            except ValueError:
+                mmproj = None
+            if mmproj is not None and mmproj.is_file():
+                seen = {f.resolve() for f in shards if f.exists()}
+                if mmproj.resolve() not in seen:
+                    total += mmproj.stat().st_size
+        return total
+    except OSError, ValueError:
+        return 0

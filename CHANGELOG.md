@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `drove tune --all [--apply]` to preview or persist per-model sidecar
+  tuning across all installed GGUF and MLX models in one pass, and extended
+  `drove tune <model>` and runtime `auto_tune` to quantize Apple Silicon MLX KV
+  caches to 8-bit (`mlx_kv_bits = 8`) when weights exceeded 75% of the Metal
+  wired-memory budget (or when `--kv-quant` was passed).
+- Improved automatic per-model GGUF tuning by measuring routed MoE expert
+  tensors (`*_exps*`) and active vision projectors (`mmproj`) directly instead
+  of estimating non-expert weights at 20%, falling back to `--fit` when
+  non-expert layers alone exceeded VRAM, offloading only overflowing MoE layers
+  via `--n-cpu-moe` on `llama-server` builds without `--moe-cache-mib`,
+  enabling lazy `mmap` streaming for PLE/Engram tables of 4 GiB or larger,
+  enabling `q8_0` KV caches and `--fit` for Apple Silicon models
+  approaching or exceeding the Metal wired ceiling, and enabling
+  `spec_type = "draft-mtp"` on models with embedded Multi-Token Prediction
+  layers when memory headroom allowed and no speculative option was configured.
+- Documented automatic runtime and per-model sidecar tuning across
+  `docs/models.md`, `docs/cli.md`, `docs/configuration.md`,
+  `docs/operations.md`, and `docs/getting-started.md`.
+
+### Fixed
+
+- Fixed `drove models config` to show all `[llama_server]` defaults from
+  `config.toml`, `extra_args` flag overrides, and active `auto_tune` host and
+  per-model values, and included active `mmproj` vision projectors in GGUF
+  eviction memory estimates.
+- Fixed `drove tune --apply` to avoid rewriting unchanged sidecar files and to
+  clear stale `moe_cache_*`, `cpu_moe`, `n_cpu_moe`, `override_tensor`, and
+  `spec_type = "draft-mtp"` entries when re-tuning for different hardware or
+  `llama-server` capabilities.
+
+### Security
+
+- Restricted sidecar and `_global.toml` `mmproj` and `ple` companion paths
+  (including symlink targets) to `models_dir`, matching `model_draft`
+  containment, and refused to serve split GGUF models whose shards were
+  symlinked outside `models_dir`. A model whose projector or PLE file lived
+  elsewhere now fails to start with a clear error: move the file into
+  `models_dir` (or point `models_dir` at the disk that holds it). A raw
+  `--mmproj` in `extra_args` is still passed through unchanged.
+
 ## v0.28.0 (2026-12-09)
 
 ### Changed

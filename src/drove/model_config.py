@@ -5,13 +5,14 @@ from __future__ import annotations
 import re
 import shlex
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal, get_args, get_origin
 
 import tomli_w
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from drove.atomic_write import write_text_atomic
 from drove.backend import BACKEND_MLX, detect_backend
 
 
@@ -106,14 +107,37 @@ _TUNING_VALUE_FLAGS = {
     "--flash-attn": "flash_attn",
     "-fit": "fit",
     "--fit": "fit",
+    "-lzm": "lazy_mode",
+    "--lazy-mode": "lazy_mode",
+    "-lm": "load_mode",
+    "--load-mode": "load_mode",
     "-ngl": "n_gpu_layers",
     "--gpu-layers": "n_gpu_layers",
     "--n-gpu-layers": "n_gpu_layers",
+    "-ncmoe": "n_cpu_moe",
+    "--n-cpu-moe": "n_cpu_moe",
+    "--moe-cache-mib": "moe_cache_mib",
+    "--moe-cache-cpu-share": "moe_cache_cpu_share",
+    "-ot": "override_tensor",
+    "--override-tensor": "override_tensor",
+    "--spec-type": "spec_type",
+    "-md": "model_draft",
+    "--model-draft": "model_draft",
     "-ctk": "cache_type_k",
     "--cache-type-k": "cache_type_k",
     "-ctv": "cache_type_v",
     "--cache-type-v": "cache_type_v",
 }
+_TUNING_SWITCH_FLAGS = {
+    "-cmoe": ("cpu_moe", True),
+    "--cpu-moe": ("cpu_moe", True),
+}
+SPECULATIVE_CONFIG_KEYS = ("spec_type", "model_draft", "spec_ngram_size_n", "spec_ngram_size_m")
+
+
+def has_explicit_speculative(mapping: Mapping[str, Any]) -> bool:
+    """Return True when *mapping* configures any speculative decoding setting."""
+    return any(mapping.get(key) is not None for key in SPECULATIVE_CONFIG_KEYS)
 
 
 def _normalize_on_off(value: str) -> str:
@@ -125,14 +149,47 @@ def _normalize_on_off(value: str) -> str:
     return lowered
 
 
-def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, str]:
+def _split_long_flag(arg: str) -> tuple[str, str | None]:
+    """Split ``--flag=value`` into ``('--flag', 'value')``, else ``(arg, None)``."""
+    if arg.startswith("--") and "=" in arg:
+        flag, _, val = arg.partition("=")
+        return flag, val
+    return arg, None
+
+
+def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
     """Read the last raw value of each flag used to choose tuning settings."""
-    overrides: dict[str, str] = {}
+    overrides: dict[str, Any] = {}
     args = iter(extra_args)
-    for arg in args:
+    for raw_arg in args:
+        arg, inline_val = _split_long_flag(raw_arg)
+        if inline_val is None and arg in _TUNING_SWITCH_FLAGS:
+            skey, sval = _TUNING_SWITCH_FLAGS[arg]
+            overrides[skey] = sval
+            continue
         key = _TUNING_VALUE_FLAGS.get(arg)
-        if key is not None and (value := next(args, None)) is not None:
-            overrides[key] = _normalize_on_off(value) if key in ("fit", "flash_attn") else value
+        if key is None:
+            continue
+        value = inline_val if inline_val is not None else next(args, None)
+        if value is None:
+            continue
+        if key in ("fit", "flash_attn", "lazy_mode"):
+            overrides[key] = _normalize_on_off(value)
+        elif key in ("n_gpu_layers", "n_cpu_moe", "moe_cache_mib"):
+            try:
+                overrides[key] = int(value)
+            except ValueError:
+                overrides[key] = value
+        elif key == "moe_cache_cpu_share":
+            try:
+                overrides[key] = float(value)
+            except ValueError:
+                overrides[key] = value
+        elif key == "override_tensor":
+            existing = overrides.get(key)
+            overrides[key] = [*existing, value] if isinstance(existing, list) else [value]
+        else:
+            overrides[key] = value
     return overrides
 
 
@@ -505,7 +562,7 @@ def save_global_model_config(models_dir: Path, config: ModelConfig) -> None:
     """Write global model config to _global.toml."""
     cfg_path = global_config_path(models_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_bytes(tomli_w.dumps(config.to_dict()).encode())
+    write_text_atomic(cfg_path, tomli_w.dumps(config.to_dict()), mode=0o666, keep_mode=True)
 
 
 def set_global_model_config_key(models_dir: Path, key: str, value: str) -> ModelConfig:
@@ -517,13 +574,72 @@ def set_global_model_config_key(models_dir: Path, key: str, value: str) -> Model
     return updated
 
 
-def resolve_model_relative_paths(model_path: Path, paths: Iterable[str]) -> list[Path]:
-    """Expand ``~`` and resolve relative sidecar paths (``mmproj``-style) against the model dir."""
+def resolve_model_relative_paths(
+    model_path: Path,
+    paths: Iterable[str],
+    *,
+    models_dir: Path | None = None,
+) -> list[Path]:
+    """Expand ``~`` and resolve companion paths inside *models_dir* (or the model directory)."""
+    from drove.model_store import is_within  # local: model_store imports this module
+
+    allowed_root = models_dir if models_dir is not None else model_path.parent
     resolved: list[Path] = []
     for raw in paths:
-        expanded = Path(raw).expanduser()
-        resolved.append(expanded if expanded.is_absolute() else model_path.parent / expanded)
+        try:
+            expanded = Path(raw).expanduser()
+        except RuntimeError as exc:
+            raise ValueError(f"Cannot expand '~' in path {raw!r}: unknown user or home.") from exc
+        candidate = expanded if expanded.is_absolute() else model_path.parent / expanded
+        if not is_within(allowed_root, candidate):
+            raise ValueError(
+                f"Companion path '{raw}' resolves outside {allowed_root}. "
+                "Place companion files inside the models directory."
+            )
+        resolved.append(candidate)
     return resolved
+
+
+def resolve_active_mmproj_path(
+    model_path: Path,
+    mmproj: str | None,
+    extra_args: Iterable[str] | None = None,
+    *,
+    models_dir: Path | None = None,
+) -> Path | None:
+    """Return the active vision projector path for *model_path*, or None when disabled/unset.
+
+    A sidecar ``mmproj`` must resolve inside *models_dir* (``ValueError`` otherwise).
+    An ``extra_args`` ``--mmproj`` is the verbatim escape hatch: llama-server opens it
+    relative to drove's working directory, so it is resolved the same way and never
+    blocks startup; one outside *models_dir* is simply not inspected (None).
+    """
+    from drove.model_store import is_within  # local: model_store imports this module
+
+    selected = mmproj
+    from_extra_args = False
+    if extra_args is not None:
+        it = iter(extra_args)
+        for raw_arg in it:
+            arg, inline_val = _split_long_flag(raw_arg)
+            if arg in ("-mm", "--mmproj"):
+                val = inline_val if inline_val is not None else next(it, None)
+                if val is not None:
+                    selected = val
+                    from_extra_args = True
+            elif arg == "--no-mmproj" and inline_val is None:
+                selected = None
+                from_extra_args = False
+    if not selected:
+        return None
+    if not from_extra_args:
+        return resolve_model_relative_paths(model_path, (selected,), models_dir=models_dir)[0]
+    try:
+        candidate = Path(selected).expanduser().absolute()
+    except RuntimeError:
+        return None
+    allowed_root = models_dir if models_dir is not None else model_path.parent
+    return candidate if is_within(allowed_root, candidate) else None
 
 
 def config_path_for_model(model_path: Path) -> Path:
@@ -555,7 +671,7 @@ def save_model_config(model_path: Path, config: ModelConfig) -> None:
     if "download" in existing:
         data["download"] = existing["download"]
 
-    cfg_path.write_bytes(tomli_w.dumps(data).encode())
+    write_text_atomic(cfg_path, tomli_w.dumps(data), mode=0o666, keep_mode=True)
 
 
 def set_model_config_key(model_path: Path, key: str, value: str) -> ModelConfig:
@@ -630,4 +746,4 @@ def save_download_info(model_path: Path, info: DownloadInfo) -> None:
             existing = tomllib.load(f)
 
     existing["download"] = info.model_dump(exclude_none=True)
-    cfg_path.write_bytes(tomli_w.dumps(existing).encode())
+    write_text_atomic(cfg_path, tomli_w.dumps(existing), mode=0o666, keep_mode=True)

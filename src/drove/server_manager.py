@@ -40,9 +40,10 @@ from drove.hardware import (
     ModelTuningRecommendation,
     detect_hardware,
     detect_llama_capabilities,
-    drop_flash_attn_dependent,
     effective_eviction_limits,
+    recommend_mlx_settings,
     recommend_model_settings,
+    resolve_llama_tuning_layer,
 )
 from drove.model_config import (
     config_path_for_model,
@@ -51,9 +52,16 @@ from drove.model_config import (
     load_global_model_config,
     load_model_config,
     raw_llama_tuning_overrides,
+    resolve_active_mmproj_path,
     resolve_model_relative_paths,
 )
-from drove.model_store import ModelStore, is_within, validate_model_name
+from drove.model_store import (
+    ModelStore,
+    estimate_primary_memory,
+    is_within,
+    mlx_model_dir,
+    validate_model_name,
+)
 from drove.startup_errors import (
     MODEL,
     BackendStartupError,
@@ -73,8 +81,6 @@ IDLE_CHECK_INTERVAL_SECONDS = 30.0  # how often each idle watcher re-evaluates i
 
 
 _STDERR_MAX_BYTES = 256 * 1024  # keep last 256 KB of stderr
-
-_GGUF_SHARD_RE = re.compile(r"^(.+)-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
 _PROMPT_CACHE_GLOB = "slot-*.bin"
 _MLX_CACHE_GLOB = "mlx-cache.*"
@@ -152,59 +158,19 @@ def _estimate_model_memory(
     weights are included too. KV cache and runtime overhead are not counted, so
     budgets should leave headroom.
     """
-    total = _estimate_primary_memory(model_path, model_cfg)
+    total = _estimate_primary_memory(model_path, model_cfg, models_dir)
     if model_cfg is not None and model_cfg.model_draft and models_dir is not None:
         try:
             draft_path = _resolve_draft_model(models_dir, model_path, model_cfg.model_draft)
         except ValueError:
             draft_path = None
         if draft_path is not None:
-            total += _estimate_primary_memory(draft_path, None)
+            total += _estimate_primary_memory(draft_path, None, models_dir)
     return total
 
 
-def _mlx_model_dir(model_path: Path) -> Path:
-    if model_path.suffix.lower() == ".mlx" and not model_path.is_dir():
-        return model_path.parent
-    return model_path
-
-
-def _estimate_primary_memory(model_path: Path, model_cfg: ModelConfig | None = None) -> int:
-    try:
-        suffix = model_path.suffix.lower()
-        if suffix == ".tts":
-            cfg = model_cfg if model_cfg is not None else load_model_config(model_path)
-            # Cached TTS weights live outside models_dir, so reserve an engine
-            # budget instead of estimating memory from the registration marker.
-            defaults = {
-                "kokoro": 3072,
-                "qwen": 4096,
-                "chatterbox": 4096,
-                "fish": 8192,
-                "kitten": 6144,
-            }
-            return (cfg.tts_memory_mb or defaults[cfg.tts_engine or "kokoro"]) * 1024**2
-        if model_path.is_dir() or suffix == ".mlx":
-            model_dir = _mlx_model_dir(model_path)
-            return sum(
-                f.stat().st_size
-                for f in model_dir.rglob("*.safetensors")
-                if f.is_file()
-                and not any(p.startswith(".") for p in f.relative_to(model_dir).parts)
-            )
-        if suffix == ".onnx":
-            return sum(f.stat().st_size for f in model_path.parent.glob("*.onnx") if f.is_file())
-        shard = _GGUF_SHARD_RE.match(model_path.name)
-        if shard:
-            prefix = shard.group(1)
-            return sum(
-                f.stat().st_size
-                for f in model_path.parent.iterdir()
-                if f.is_file() and (m := _GGUF_SHARD_RE.match(f.name)) and m.group(1) == prefix
-            )
-        return model_path.stat().st_size
-    except OSError:
-        return 0
+_mlx_model_dir = mlx_model_dir
+_estimate_primary_memory = estimate_primary_memory
 
 
 # Returned by ServerManager._ensure_running_locked: release the lock and retry.
@@ -317,9 +283,15 @@ class _ModelInstance:
             return None
 
 
-# (GGUF shard revisions, PLE file revisions, llama-server path, its mtime)
+# (GGUF shard revisions, PLE file revisions, mmproj revision, llama-server path, its mtime)
 type _TuningShardRevision = tuple[Path, int, int, int]
-type _TuningKey = tuple[tuple[_TuningShardRevision, ...], tuple[tuple[str, float], ...], str, float]
+type _TuningKey = tuple[
+    tuple[_TuningShardRevision, ...],
+    tuple[_TuningShardRevision, ...],
+    _TuningShardRevision | None,
+    str,
+    float,
+]
 # (recommendation, whether it may be cached)
 type _TuningResult = tuple[ModelTuningRecommendation | None, bool]
 
@@ -327,6 +299,10 @@ type _TuningResult = tuple[ModelTuningRecommendation | None, bool]
 def _tuning_shard_revision(path: Path) -> _TuningShardRevision:
     stat = path.stat()
     return path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
+def _tuning_optional_revision(path: Path) -> _TuningShardRevision:
+    return _tuning_shard_revision(path) if path.exists() else (path, -1, -1, -1)
 
 
 class ServerManager:
@@ -633,6 +609,16 @@ class ServerManager:
                 )
         if backend == BACKEND_LLAMA:
             model_cfg.to_llama_args()  # Reject unsupported speculative options before eviction.
+            llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
+            combined = {**llama_overrides, **global_dict, **model_dict}
+            if combined.get("mmproj"):
+                resolve_model_relative_paths(
+                    model_path, (combined["mmproj"],), models_dir=self._config.models_dir
+                )
+            if combined.get("ple"):
+                resolve_model_relative_paths(
+                    model_path, combined["ple"], models_dir=self._config.models_dir
+                )
         if model_cfg.model_draft:
             draft_path = _resolve_draft_model(
                 self._config.models_dir, model_path, model_cfg.model_draft
@@ -1064,18 +1050,31 @@ class ServerManager:
         if not self._config.auto_tune:
             return None
         llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
-        raw_ple = {**llama_overrides, **global_dict, **model_dict}.get("ple") or []
-        ple_paths = resolve_model_relative_paths(model_path, raw_ple)
+        combined = {**llama_overrides, **global_dict, **model_dict}
+        raw_ple = combined.get("ple") or []
+        ple_paths = resolve_model_relative_paths(
+            model_path, raw_ple, models_dir=self._config.models_dir
+        )
+        mmproj_path = resolve_active_mmproj_path(
+            model_path,
+            combined.get("mmproj"),
+            model_dict.get("extra_args", global_dict.get("extra_args")),
+            models_dir=self._config.models_dir,
+        )
         exe = shutil.which(self._config.llama_server_bin) or self._config.llama_server_bin
         try:
-            shard_key = tuple(_tuning_shard_revision(p) for p in gguf_shard_paths(model_path))
+            shard_key = tuple(
+                _tuning_shard_revision(p)
+                for p in gguf_shard_paths(model_path, models_dir=self._config.models_dir)
+            )
             # An upgraded binary may support new flags, so its mtime is part of the key.
             exe_mtime = os.stat(exe).st_mtime if os.path.exists(exe) else 0.0
-            # A PLE file that appears, disappears or changes alters the profile.
-            ple_key = tuple((str(p), p.stat().st_mtime if p.exists() else -1.0) for p in ple_paths)
+            # A PLE or mmproj file that appears, disappears or changes alters the profile.
+            ple_key = tuple(_tuning_optional_revision(p) for p in ple_paths)
+            mmproj_key = _tuning_optional_revision(mmproj_path) if mmproj_path is not None else None
         except OSError:
             return None
-        key: _TuningKey = (shard_key, ple_key, exe, exe_mtime)
+        key: _TuningKey = (shard_key, ple_key, mmproj_key, exe, exe_mtime)
         if key in self._tuning_cache:
             return self._tuning_cache[key]
         handoff = self._tuning_handoff.pop(key, None)
@@ -1086,7 +1085,7 @@ class ServerManager:
         task = self._tuning_inflight.get(key)
         if task is None:
             task = asyncio.ensure_future(
-                asyncio.to_thread(self._compute_model_tuning, model_path, ple_paths)
+                asyncio.to_thread(self._compute_model_tuning, model_path, ple_paths, mmproj_path)
             )
             self._tuning_inflight[key] = task
             task.add_done_callback(functools.partial(self._settle_model_tuning, key))
@@ -1105,9 +1104,19 @@ class ServerManager:
         else:
             self._tuning_handoff[key] = (time.monotonic(), rec)
 
-    def _compute_model_tuning(self, model_path: Path, ple_paths: list[Path]) -> _TuningResult:
+    def _compute_model_tuning(
+        self,
+        model_path: Path,
+        ple_paths: list[Path],
+        mmproj_path: Path | None = None,
+    ) -> _TuningResult:
         """Return (recommendation, whether it may be cached)."""
-        profile = inspect_gguf_model(model_path, ple_paths=ple_paths)
+        profile = inspect_gguf_model(
+            model_path,
+            ple_paths=ple_paths,
+            mmproj_path=mmproj_path,
+            models_dir=self._config.models_dir,
+        )
         if profile is None:
             return None, True
         caps = detect_llama_capabilities(self._config.llama_server_bin)
@@ -1133,74 +1142,33 @@ class ServerManager:
         raw_overrides = raw_llama_tuning_overrides(
             model_dict.get("extra_args", global_dict.get("extra_args")) or ()
         )
-        explicit_fit = raw_overrides.get("fit", model_dict.get("fit", global_dict.get("fit")))
-        explicit_fit_off = explicit_fit == "off"
-        # Keys to drop from config.toml's built-in defaults so --fit can size them:
-        # the recommendation's (auto_tune), or n_gpu_layers whenever the sidecar or
-        # _global.toml turns --fit on (e.g. written by `drove tune <model> --apply`),
-        # even with auto_tune off.
-        clear_keys: set[str] = set()
-        if self._config.auto_tune and tuning is not None and not explicit_fit_off:
-            clear_keys.update(tuning.clear_keys)
-        if explicit_fit == "on":
-            clear_keys.add("n_gpu_layers")
-        if clear_keys:
-            # [llama_server] carries built-in defaults (n_gpu_layers = -1) even when
-            # written by `drove init` or `drove tune --apply`; a key the recommendation
-            # clears (so --fit can size it) only survives in config.toml when the user
-            # changed it away from that built-in default (or set it in _global.toml /
-            # the model sidecar).
-            user_set = self._config.llama_server.model_fields_set
-            llama_fields = type(self._config.llama_server).model_fields
-            for key in sorted(clear_keys):
-                field = llama_fields.get(key)
-                if key not in user_set or (
-                    field is not None and llama_overrides.get(key) == field.default
-                ):
-                    llama_overrides.pop(key, None)
+        llama_fields = type(self._config.llama_server).model_fields
+        hw_defaults, llama_overrides, dropped_v_cache, blocked_fit_ngl = resolve_llama_tuning_layer(
+            auto_tune=self._config.auto_tune,
+            hardware=self._hardware,
+            tuning=tuning,
+            llama_overrides=llama_overrides,
+            llama_fields_set=set(self._config.llama_server.model_fields_set),
+            llama_field_defaults={k: f.default for k, f in llama_fields.items()},
+            global_dict=global_dict,
+            model_dict=model_dict,
+            raw_overrides=raw_overrides,
+        )
         user_explicit = {**llama_overrides, **global_dict, **model_dict, **raw_overrides}
-
-        hw_defaults: dict[str, object] = {}
-        if self._config.auto_tune:
-            hw_defaults = dict(self._hardware.recommended_llama_defaults())
-            if tuning is not None:
-                if not explicit_fit_off:
-                    for key in tuning.clear_keys:
-                        hw_defaults.pop(key, None)
-                rec_settings = {k: v for k, v in tuning.settings.items() if k not in raw_overrides}
-                if explicit_fit == "on":
-                    rec_settings.pop("override_tensor", None)
-                if "n_cpu_moe" in user_explicit:
-                    rec_settings.pop("cpu_moe", None)
-                if user_explicit.get("cpu_moe") is False and "n_cpu_moe" not in user_explicit:
-                    rec_settings.pop("moe_cache_mib", None)
-                    rec_settings.pop("moe_cache_cpu_share", None)
-                if (
-                    rec_settings.get("fit") == "on"
-                    and "fit" not in user_explicit
-                    and "n_gpu_layers" in user_explicit
-                ):
-                    logger.warning(
-                        "%s exceeds GPU memory; enabling --fit, but n_gpu_layers = %s is set "
-                        "explicitly, so llama-server will not size GPU layers. Remove "
-                        "n_gpu_layers from config.toml [llama_server], _global.toml or the "
-                        "model sidecar to let --fit choose.",
-                        model_path.name,
-                        user_explicit["n_gpu_layers"],
-                    )
-                effective_flash_attn = user_explicit.get(
-                    "flash_attn", hw_defaults.get("flash_attn")
-                )
-                if "cache_type_v" not in user_explicit and drop_flash_attn_dependent(
-                    rec_settings, effective_flash_attn
-                ):
-                    logger.info(
-                        "%s: not quantizing the V cache because flash_attn is off",
-                        model_path.name,
-                    )
-                hw_defaults.update(rec_settings)
-            if explicit_fit == "on":
-                hw_defaults.pop("n_gpu_layers", None)
+        if blocked_fit_ngl:
+            logger.warning(
+                "%s exceeds GPU memory; enabling --fit, but n_gpu_layers = %s is set "
+                "explicitly, so llama-server will not size GPU layers. Remove "
+                "n_gpu_layers from config.toml [llama_server], _global.toml or the "
+                "model sidecar to let --fit choose.",
+                model_path.name,
+                user_explicit["n_gpu_layers"],
+            )
+        if dropped_v_cache:
+            logger.info(
+                "%s: not quantizing the V cache because flash_attn is off",
+                model_path.name,
+            )
 
         base_cfg = ModelConfig(**{**hw_defaults, **llama_overrides})
         # Layer on global model config from _global.toml in models dir
@@ -1208,13 +1176,26 @@ class ServerManager:
         # Model-specific overrides take precedence
         merged = merged.model_copy(update=model_dict)
 
-        # Resolve relative mmproj and ple paths against the model directory
-        if merged.mmproj and not Path(merged.mmproj).is_absolute():
-            merged = merged.model_copy(update={"mmproj": str(model_path.parent / merged.mmproj)})
+        # Resolve relative and ~-prefixed mmproj and ple paths inside models_dir
+        if merged.mmproj:
+            merged = merged.model_copy(
+                update={
+                    "mmproj": str(
+                        resolve_model_relative_paths(
+                            model_path, (merged.mmproj,), models_dir=self._config.models_dir
+                        )[0]
+                    )
+                }
+            )
         if merged.ple:
             merged = merged.model_copy(
                 update={
-                    "ple": [str(p) for p in resolve_model_relative_paths(model_path, merged.ple)]
+                    "ple": [
+                        str(p)
+                        for p in resolve_model_relative_paths(
+                            model_path, merged.ple, models_dir=self._config.models_dir
+                        )
+                    ]
                 }
             )
 
@@ -1415,8 +1396,15 @@ class ServerManager:
             worker_args.extend(["--top-p", str(merged.top_p)])
         if merged.top_k is not None:
             worker_args.extend(["--top-k", str(merged.top_k)])
-        if merged.mlx_kv_bits is not None:
-            worker_args.extend(["--kv-bits", str(merged.mlx_kv_bits)])
+        kv_bits = merged.mlx_kv_bits
+        if kv_bits is None and self._config.auto_tune:
+            # Primary weights only, matching `drove tune` and `drove models config`.
+            mlx_rec = recommend_mlx_settings(
+                self._hardware, _estimate_primary_memory(model_path, merged)
+            )
+            kv_bits = mlx_rec.settings.get("mlx_kv_bits")
+        if kv_bits is not None:
+            worker_args.extend(["--kv-bits", str(kv_bits)])
         if merged.model_draft:
             draft_primary = _resolve_draft_model(
                 self._config.models_dir, model_path, merged.model_draft

@@ -69,7 +69,7 @@ not the example budget in the next section.
 | `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown (`0` = never unload on idle) |
 | `max_loaded_models` | `1` | Concurrent model count (`0` = unlimited) |
 | `max_memory` | `"0"` | Estimated combined model memory budget (`"0"` = unlimited) |
-| `auto_tune` | `false` | Opt-in Apple Silicon & Linux GPU/CPU tuning defaults; set by `drove init --auto-tune` or `drove tune --apply` |
+| `auto_tune` | `false` | Opt-in Apple Silicon & Linux host and per-model runtime tuning (MoE cache/offload, lazy PLE/Engram, `--fit`, KV quantization, embedded `draft-mtp`, MLX KV bits, ASR device); set by `drove init --auto-tune` or `drove tune --apply` |
 | `observe` | `false` | Save request/response logs |
 | `observe_dir` | `~/.local/share/drove/observe` | Request log storage |
 | `observe_max_age_days` | `30` | Delete observe records older than this many days (`0` = keep forever) |
@@ -213,7 +213,9 @@ stopped):
   number of bytes.
 
 The memory used by a model is estimated from its on-disk file size (all shards
-for sharded GGUF models, all `.onnx` files for speech-to-text models).
+plus any active `mmproj` vision projector for GGUF models, all `.safetensors`
+files for MLX models, all `.onnx` files for speech-to-text models, plus any
+configured `model_draft` weights).
 Text-to-speech models reserve a fixed per-engine estimate instead — 3 GiB for
 Kokoro, 4 GiB for Qwen3-TTS and Chatterbox, 8 GiB for Fish, 6 GiB for KittenTTS 2 — which the
 `tts_memory_mb` model key overrides. Context
@@ -304,10 +306,15 @@ Notes:
 
 ## Per-model config
 
-Use `drove models config <name>` to inspect effective values and their sources.
+Use `drove models config <name>` to inspect effective values and their sources
+(`auto_tune`, `config.toml`, `_global.toml`, and `<name>.toml`).
 Per-model sidecars override `_global.toml` in the models directory, which
-overrides `[llama_server]` defaults (`n_gpu_layers` and `threads`) from the
-global config. Unset values fall back to backend defaults.
+overrides `[llama_server]` defaults in `config.toml`, which override runtime
+`auto_tune` host and per-model defaults when `auto_tune = true`. Unset values
+fall back to backend defaults. See
+[Tune a model automatically](./models.md#tune-a-model-automatically) for how
+`auto_tune` and `drove tune <name>` / `drove tune --all` derive per-model
+settings.
 
 ```bash
 drove models config qwen ctx_size 8192
@@ -362,13 +369,14 @@ Supported keys:
   `context_shift`, `swa_full`
 - KV quantization: `cache_type_k`, `cache_type_v`, `mlx_kv_bits` (MLX backend)
 - Rope scaling: `rope_freq_base`, `rope_freq_scale`
-- Multimodal: `mmproj`
+- Multimodal: `mmproj` (vision projector file inside `models_dir`, relative to
+  the model directory or absolute)
 - MoE and memory fitting: `cpu_moe`, `n_cpu_moe`, `moe_cache_mib`,
   `moe_cache_cpu_share`, `override_tensor` (list, one `--override-tensor` each;
   `drove models config` takes several comma-separated),
   `lazy_mode` (`auto`/`on`/`off`), `fit` (`on`/`off`), `fit_target`, `fit_ctx`
-- Extra GGUF shards: `ple` (list of PLE/Engram files, resolved like `mmproj`;
-  comma-separated with `drove models config`)
+- Extra GGUF shards: `ple` (list of PLE/Engram files inside `models_dir`,
+  resolved like `mmproj`; comma-separated with `drove models config`)
 - Escape hatch: `extra_args`
 
 ### Speeding up prompt processing

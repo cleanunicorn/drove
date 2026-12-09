@@ -34,6 +34,15 @@ if TYPE_CHECKING:
     from drove.cli.quant_picker import QuantCandidate
     from drove.downloader import DownloadPlan, FileStatus
 
+from drove.backend import BACKEND_ASR, BACKEND_LLAMA, BACKEND_MLX, detect_backend
+from drove.gguf import inspect_gguf_model, uses_sliding_window_attention
+from drove.hardware import (
+    detect_hardware,
+    detect_llama_capabilities,
+    recommend_mlx_settings,
+    recommend_model_settings,
+    resolve_llama_tuning_layer,
+)
 from drove.model_config import (
     DownloadInfo,
     ModelConfig,
@@ -41,13 +50,21 @@ from drove.model_config import (
     load_download_info,
     load_global_model_config,
     load_model_config,
+    raw_llama_tuning_overrides,
+    resolve_active_mmproj_path,
+    resolve_model_relative_paths,
     save_download_info,
     save_global_model_config,
     save_model_config,
     set_global_model_config_key,
     set_model_config_key,
 )
-from drove.model_store import IncompleteModelError, ModelStore, validate_model_name
+from drove.model_store import (
+    IncompleteModelError,
+    ModelStore,
+    estimate_primary_memory,
+    validate_model_name,
+)
 
 models_app = typer.Typer(help="Manage models.", no_args_is_help=True)
 
@@ -1018,18 +1035,24 @@ def model_config_cmd(
             return
 
         if effective_key is None:
+            config = ctx.obj["config"]
             base = _base_model_config(ctx)
             cfg = load_global_model_config(models_dir)
             all_fields = ModelConfig().model_dump()
-            heading(console(), "Global model configuration", "Effective values and their sources")
-            _print_resolved_config(
-                all_fields,
+            layers: list[tuple[str, dict[str, object]]] = []
+            if config.auto_tune:
+                hw = detect_hardware(config.llama_server_bin)
+                auto_defaults = dict(hw.recommended_llama_defaults())
+                if auto_defaults:
+                    layers.append(("auto_tune", auto_defaults))
+            layers.extend(
                 [
                     ("config.toml", base.to_dict()),
                     ("_global.toml", cfg.to_dict()),
-                ],
-                show_all=show_all,
+                ]
             )
+            heading(console(), "Global model configuration", "Effective values and their sources")
+            _print_resolved_config(all_fields, layers, show_all=show_all)
             return
 
         if effective_key not in ModelConfig.model_fields:
@@ -1094,18 +1117,11 @@ def model_config_cmd(
         return
 
     if key is None:
-        base = _base_model_config(ctx)
-        global_cfg = load_global_model_config(models_dir)
-        model_cfg = load_model_config(model_path)
         all_fields = ModelConfig().model_dump()
         heading(console(), "Model configuration", name)
         _print_resolved_config(
             all_fields,
-            [
-                ("config.toml", base.to_dict()),
-                ("_global.toml", global_cfg.to_dict()),
-                (f"{name}.toml", model_cfg.to_dict()),
-            ],
+            _resolved_model_layers(ctx, models_dir, name, model_path),
             show_all=show_all,
         )
         return
@@ -1135,12 +1151,123 @@ def model_config_cmd(
 
 
 def _base_model_config(ctx: typer.Context) -> ModelConfig:
-    """Build the base ModelConfig from config.toml [llama_server] defaults."""
+    """Build the base ModelConfig from all config.toml [llama_server] defaults."""
     config = ctx.obj["config"]
-    return ModelConfig(
-        n_gpu_layers=config.llama_server.n_gpu_layers,
-        threads=config.llama_server.threads,
+    return ModelConfig(**config.llama_server.model_dump(exclude_none=True))
+
+
+def _resolved_model_layers(
+    ctx: typer.Context,
+    models_dir: Path,
+    name: str,
+    model_path: Path,
+) -> list[tuple[str, dict[str, object]]]:
+    """Return ordered (source_label, values) layers matching ServerManager precedence."""
+    config = ctx.obj["config"]
+    llama_overrides = _base_model_config(ctx).to_dict()
+    global_cfg = load_global_model_config(models_dir)
+    model_cfg = load_model_config(model_path)
+    global_dict = global_cfg.to_dict()
+    model_dict = model_cfg.to_dict()
+    effective_cfg = global_cfg.model_copy(update=model_dict)
+    backend = detect_backend(model_path, effective_cfg)
+
+    if backend == BACKEND_MLX:
+        layers: list[tuple[str, dict[str, object]]] = []
+        if config.auto_tune:
+            hw = detect_hardware(config.llama_server_bin)
+            mlx_rec = recommend_mlx_settings(
+                hw, estimate_primary_memory(model_path, effective_cfg, models_dir)
+            )
+            if mlx_rec.settings:
+                layers.append(("auto_tune", dict(mlx_rec.settings)))
+        layers.extend([("_global.toml", global_dict), (f"{name}.toml", model_dict)])
+        return layers
+
+    if backend == BACKEND_ASR:
+        layers = []
+        if config.auto_tune:
+            hw = detect_hardware(config.llama_server_bin)
+            asr_auto: dict[str, object] = {}
+            if hw.is_apple_silicon:
+                asr_auto["asr_device"] = "coreml"
+            elif hw.gpu_backend == "cuda":
+                asr_auto["asr_device"] = "cuda"
+            if asr_auto:
+                layers.append(("auto_tune", asr_auto))
+        layers.extend([("_global.toml", global_dict), (f"{name}.toml", model_dict)])
+        return layers
+
+    if backend != BACKEND_LLAMA:
+        return [("_global.toml", global_dict), (f"{name}.toml", model_dict)]
+
+    raw_overrides = raw_llama_tuning_overrides(
+        model_dict.get("extra_args", global_dict.get("extra_args")) or ()
     )
+    hw = detect_hardware(config.llama_server_bin)
+    tuning = None
+    if config.auto_tune:
+        combined = {**llama_overrides, **global_dict, **model_dict}
+        try:
+            ple_paths = resolve_model_relative_paths(
+                model_path, combined.get("ple") or [], models_dir=models_dir
+            )
+        except ValueError:
+            ple_paths = []
+        try:
+            mmproj_path = resolve_active_mmproj_path(
+                model_path,
+                combined.get("mmproj"),
+                model_dict.get("extra_args", global_dict.get("extra_args")),
+                models_dir=models_dir,
+            )
+        except ValueError:
+            mmproj_path = None
+        profile = inspect_gguf_model(
+            model_path, ple_paths=ple_paths, mmproj_path=mmproj_path, models_dir=models_dir
+        )
+        if profile is not None:
+            caps = detect_llama_capabilities(config.llama_server_bin)
+            tuning = recommend_model_settings(hw, profile, caps)
+
+    llama_fields = type(config.llama_server).model_fields
+    auto_defaults, llama_overrides, _, _ = resolve_llama_tuning_layer(
+        auto_tune=config.auto_tune,
+        hardware=hw,
+        tuning=tuning,
+        llama_overrides=llama_overrides,
+        llama_fields_set=set(config.llama_server.model_fields_set),
+        llama_field_defaults={k: f.default for k, f in llama_fields.items()},
+        global_dict=global_dict,
+        model_dict=model_dict,
+        raw_overrides=raw_overrides,
+    )
+
+    layers = []
+    if config.prompt_cache and uses_sliding_window_attention(model_path):
+        layers.append(("prompt_cache", {"swa_full": True}))
+    if auto_defaults:
+        layers.append(("auto_tune", auto_defaults))
+    layers.extend(
+        [
+            ("config.toml", llama_overrides),
+            ("_global.toml", global_dict),
+            (f"{name}.toml", model_dict),
+        ]
+    )
+    if raw_overrides:
+        layers.append(("extra_args", raw_overrides))
+
+    resolved_so_far: dict[str, object] = {}
+    for _, vals in layers:
+        resolved_so_far.update(vals)
+    if (
+        resolved_so_far.get("model_draft")
+        and resolved_so_far.get("n_gpu_layers_draft") is None
+        and resolved_so_far.get("n_gpu_layers") not in (None, 0)
+    ):
+        layers.append(("model_draft", {"n_gpu_layers_draft": resolved_so_far["n_gpu_layers"]}))
+    return layers
 
 
 def _print_resolved_config(

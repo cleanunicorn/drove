@@ -14,6 +14,7 @@ results with a short stub, which keeps each call paired with its result.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -54,8 +55,46 @@ def summary_block(summary: str) -> str:
     return f"{SUMMARY_HEADER}\n{summary}"
 
 
+def _valid_arguments(arguments: object) -> bool:
+    if not isinstance(arguments, str):
+        return False
+    try:
+        return isinstance(json.loads(arguments, parse_constant=_reject_constant), dict)
+    except ValueError:
+        return False
+
+
+def _reject_constant(name: str) -> Any:
+    # NaN and Infinity parse in Python but not in llama-server's strict JSON parser.
+    raise ValueError(name)
+
+
+def _outgoing_call(call: Any) -> Any:
+    """A tool call whose ``arguments`` is not a JSON object is sent with ``{}`` instead.
+
+    llama-server parses every earlier call's arguments while applying the chat
+    template and rejects the whole request (HTTP 500) when one does not parse, so a
+    single malformed call -- a model that broke its own JSON escaping, or a reply cut
+    off mid-call -- would block the conversation for good. The tool's error result
+    still quotes the original arguments, so the model sees what went wrong.
+    """
+    if not isinstance(call, dict):
+        return call
+    function = call.get("function")
+    if not isinstance(function, dict) or _valid_arguments(function.get("arguments")):
+        return call
+    return {**call, "function": {**function, "arguments": "{}"}}
+
+
 def outgoing_message(message: dict[str, Any]) -> dict[str, Any]:
-    """Return *message* as the endpoint should see it: the summary joined to the content."""
+    """Return *message* as the endpoint should see it.
+
+    The summary is joined to the content, and tool calls whose arguments are not a
+    JSON object carry ``{}`` instead (the saved message keeps the original).
+    """
+    calls = message.get("tool_calls")
+    if isinstance(calls, list) and calls:
+        message = {**message, "tool_calls": [_outgoing_call(call) for call in calls]}
     summary = message.get("summary")
     if not isinstance(summary, str):
         return message

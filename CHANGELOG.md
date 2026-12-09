@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Redesigned `README.md` to lead with concise installation and quickstart steps, followed by a structured overview of drove's backends, lifecycle management, terminal chat, model management, and integrations.
+
 ## v0.24.0 (2026-12-09)
 
 ### Changed

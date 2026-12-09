@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.26.0 (2026-12-09)
+
 ### Added
 
 - Added `install.sh` (`make setup`), an installer and interactive first-time

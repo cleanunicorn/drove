@@ -17,6 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from drove.chat_images import content_text
+
 CompactionKind = Literal["summary", "tools"]
 
 # User turns kept verbatim by a summary compaction (fewer when the chat is shorter).
@@ -93,7 +95,7 @@ def render_transcript(messages: list[dict[str, Any]], previous_summary: str | No
         parts.append(f"Summary of the conversation before this:\n{previous_summary}")
     for message in messages:
         role = message.get("role")
-        content = message.get("content") or ""
+        content = content_text(message.get("content"))
         if role == "user":
             parts.append(f"User:\n{content}")
         elif role == "assistant":

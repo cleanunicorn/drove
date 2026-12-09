@@ -46,6 +46,7 @@ from drove.tui.previews import (
 from drove.tui.stream import _chat_error, _http_error, stream_chat_events
 from drove.tui.styles import CSS
 from drove.tui.widgets import (
+    AttachmentChip,
     ChatInput,
     Message,
     QueuedMessage,
@@ -56,6 +57,7 @@ from drove.tui.widgets import (
 )
 
 __all__ = [
+    "AttachmentChip",
     "CONTEXT_METER_CELLS",
     "CONTEXT_WARN_FRACTION",
     "CSS",

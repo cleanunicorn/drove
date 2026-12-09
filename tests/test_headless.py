@@ -384,3 +384,27 @@ def test_keyboard_interrupt_from_the_runner_exits_130(env) -> None:
     with patch("asyncio.run", Mock(side_effect=interrupted)):
         result = _invoke(env, FakeStream(), "m", "-p", "hi")
     assert result.exit_code == 130
+
+
+def test_resumed_images_are_sent_as_data_urls(env) -> None:
+    from drove.chat_images import ImageAttachment, user_content
+    from drove.sessions import new_session, save_session
+
+    png = b"\x89PNG\r\n\x1a\n" + b"\x03" * 16
+    image = ImageAttachment("cat.png", "png", png)
+    session = new_session("m", endpoint="http://127.0.0.1:8080")
+    session.messages += [
+        {"role": "user", "content": user_content("What is this?", [image])},
+        {"role": "assistant", "content": "A cat."},
+    ]
+    session.assets[image.asset] = png
+    save_session(env["sessions"], session)
+
+    stream = FakeStream(_text("Grey."))
+    assert _invoke(env, stream, "m", "-r", "-p", "colour?").exit_code == 0
+    first = stream.requests[0][0]["content"]
+    assert first[0] == {"type": "text", "text": "What is this?"}
+    assert first[1]["type"] == "image_url"
+    assert first[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
+    assert saved is not None and saved.messages[0]["content"][1]["type"] == "image"

@@ -488,9 +488,9 @@ To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips`, `/compact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename` and `/export` take
-no arguments; `/new implementation plan` is rejected without changing the
-conversation.
+`/tips`, `/compact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
+`/image` take no arguments; `/new implementation plan` is rejected without changing
+the conversation.
 
 ### Undo file changes: /undo and /diff
 
@@ -589,7 +589,8 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
 - **Task:** `-p -` reads the whole of stdin as the task; stdin is read only then.
 - **Sessions:** every run is saved as a normal chat session, so `/sessions` in the
   TUI shows it. `-r -p TASK` sends TASK as the next message of the latest session for
-  that model and endpoint (the same session `drove chat MODEL -r` would open).
+  that model and endpoint (the same session `drove chat MODEL -r` would open), and
+  `-c -p TASK` continues the latest session started in this directory.
   `-s` sets the system prompt of a new session, as in the TUI.
 - **Permissions:** nobody can answer an approval prompt, so a tool call that would
   ask (see [Chat controls](#chat-controls)) is denied: the model receives a denial
@@ -660,6 +661,37 @@ Shared output becomes part of the conversation: it is saved in the session (a
 resumed conversation shows it in that message) and sent to the chat endpoint,
 which may be a remote server. Use `!!` for output you do not want to leave your
 machine.
+
+### Images
+
+Attach an image with `/image PATH` (quote paths with spaces, or pass several), or
+paste or drop the image file onto the composer: terminals paste dropped files as
+paths, and a paste naming only existing image files attaches them instead of
+inserting text. Each attachment appears as a one-row chip above the composer;
+click it, or focus it with Tab and press Delete, to remove it, and use
+`/image clear` to remove them all. `/image` alone lists attachments. The next
+message you send carries them as OpenAI `image_url` content parts; an image can
+be sent without text.
+
+PNG, JPEG, GIF and WebP files up to 10 MB are accepted, recognised by their
+content rather than their name. Missing files, other formats and larger files
+are rejected with the reason. Pasting image data from the clipboard is not
+supported; save it to a file first.
+
+When the endpoint's model list shows the active model without the `vision`
+capability, chat does not send images to it: attaching shows a note, and
+sending keeps your draft and the image chips in the composer with a note naming
+the model. Switch to a vision model with `/model`, or remove the images with
+`/image clear` and send the text. A queued message with images is checked again
+when its turn comes; if the model lacks vision by then, the queue pauses with a
+note instead of sending it. When capabilities are unknown (the model list is
+unreachable, the model is not listed, or no capabilities are reported), images
+are sent without a note.
+
+Saved sessions keep images as files in a `<session-id>.assets/` directory beside
+the session file, never as base64 inside it. Resuming shows each image as
+`[image: name.png]` and sends it again with the conversation. Switching models
+moves the images with the session, and deleting a session deletes them.
 
 ## Chat presentation and copying
 

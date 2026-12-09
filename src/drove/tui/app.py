@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 from collections import deque
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -36,6 +36,18 @@ from drove.chat_extensions import (
     expand_command,
     one_line,
     skill_message,
+)
+from drove.chat_images import (
+    ImageAttachment,
+    ImageError,
+    content_images,
+    content_text,
+    load_image,
+    payload_messages,
+    referenced_assets,
+    resolve_path,
+    split_paths,
+    user_content,
 )
 from drove.chat_models import CatalogError
 from drove.compaction import (
@@ -74,6 +86,7 @@ from drove.sessions import (
     fork_session,
     list_all_sessions,
     new_session,
+    read_asset,
     relocate_session,
     session_endpoint,
     validate_session_name,
@@ -133,6 +146,7 @@ from drove.tui.previews import (
 from drove.tui.stream import _chat_error, stream_chat_events
 from drove.tui.styles import CSS
 from drove.tui.widgets import (
+    AttachmentChip,
     ChatInput,
     Message,
     QueuedMessage,
@@ -185,6 +199,7 @@ class ChatTurn:
     history: list[dict[str, Any]]
     text: str
     model: str = ""
+    images: tuple[ImageAttachment, ...] = ()
     started: bool = False
     # Monotonic time the turn began sending; drives long-turn notifications
     started_at: float | None = None
@@ -357,6 +372,14 @@ class ChatApp(App[None]):
         self._mentioning = False
         self._files: list[str] | None = None
         self._files_loading = False
+        # Images waiting in the composer for the next message, by chip id.
+        self._attachments: list[tuple[int, ImageAttachment]] = []
+        self._next_attachment_id = 0
+        # Serializes chip rebuilds so overlapping refreshes never mount duplicate ids.
+        self._attachments_lock = asyncio.Lock()
+        # Capabilities of _capabilities_model from the catalog; None when unknown.
+        self._capabilities: tuple[str, ...] | None = None
+        self._capabilities_model: str | None = None
 
         if resume_session:
             if resume_session.model != model:
@@ -435,6 +458,7 @@ class ChatApp(App[None]):
         yield OptionList(id="autocomplete")
         with Vertical(id="input-bar"):
             yield Button("▸ resume queued", id="resume-queue", compact=True)
+            yield Horizontal(id="attachments")
             with Horizontal(id="composer"):
                 yield Label("❯ ", id="prompt-glyph", markup=False)
                 yield ChatInput(id="user-input", placeholder="Message…")
@@ -684,7 +708,8 @@ class ChatApp(App[None]):
             role = msg["role"]
             if role in ("system", "tool"):
                 continue
-            content = msg.get("content") or ""
+            content = content_text(msg.get("content")) if role == "user" else msg.get("content")
+            content = content or ""
             msg_model = msg.get("model") or (self._session.model if role == "assistant" else None)
             if role == "assistant" and msg_model is not None:
                 if prev_assistant_model is not None and msg_model != prev_assistant_model:
@@ -734,6 +759,7 @@ class ChatApp(App[None]):
         "/rename": "/rename NAME — name this conversation",
         "/fork": "Continue in a copy of this conversation; the original stays as it was",
         "/export": "/export [md|html] [PATH] — write this conversation to a file",
+        "/image": "/image PATH — attach an image · /image clear",
         "/theme": "/theme [name] — list or set theme",
         "/tips": "/tips [off] — restart guidance or hide all tips",
         "/skills": "List skills the model can use",
@@ -800,6 +826,7 @@ class ChatApp(App[None]):
             "/diff",
             "/rename",
             "/export",
+            "/image",
         }:
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
         if cmd == "/compact" and arg not in {"", "tools"}:
@@ -903,6 +930,7 @@ class ChatApp(App[None]):
                 "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
                 "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
                 "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
+                "Paste or drop an image file to attach it · Delete removes a focused image\n"
                 "Start with // to send literal text beginning with /\n"
                 "@ picks a file path from the working directory (Tab/Enter insert, Esc closes)\n"
                 "!cmd runs cmd with /bin/sh here and sends its output with your next message\n"
@@ -917,6 +945,9 @@ class ChatApp(App[None]):
 
         elif cmd == "/thinking":
             await self._set_thinking(arg.lower())
+
+        elif cmd == "/image":
+            await self._image_command(arg)
 
         elif cmd in ("/clear", "/new"):
             await self.query_one("#messages").remove_children()
@@ -1196,7 +1227,7 @@ class ChatApp(App[None]):
         try:
             # Forking is not activity in the original: keep its place in the picker.
             _tui.save_session(self._sessions_dir, self._session, touch=False)
-            fork = fork_session(self._session)
+            fork = fork_session(self._session, self._sessions_dir)
             _tui.save_session(self._sessions_dir, fork)
         except Exception as error:
             await self._show_note(f"Could not fork the conversation: {error}")
@@ -1313,6 +1344,10 @@ class ChatApp(App[None]):
                     await self._show_note(f"Switched model to {selected}")
 
             self._model = selected
+            self._capabilities_model = selected
+            self._capabilities = next(
+                (model.capabilities for model in models if model.id == selected), None
+            )
             self._context_request += 1
             self._context_length = next(
                 (model.context_length for model in models if model.id == selected), None
@@ -1400,10 +1435,18 @@ class ChatApp(App[None]):
             self.notify(f"Could not save the session: {error}", severity="warning")
         await self.query_one("#messages").remove_children()
         await self._replay_history()
-        text = message["content"]
+        content = message["content"]
+        text = content_text(content, images=False)
         composer = self.query_one("#user-input", ChatInput)
         composer.load_text(f"/{text}" if text.startswith("/") else text)
         composer.focus()
+        session = self._session
+        images, missing = await asyncio.to_thread(
+            content_images, content, lambda asset: read_asset(self._sessions_dir, session, asset)
+        )
+        self._reattach(images)
+        if missing:
+            files += f"\nImages no longer available: {', '.join(missing)}."
         rewound = "your last message" if count == 1 else f"your last {count} messages"
         await self._show_note(f"Rewound {rewound}; the message is back in the composer.\n{files}")
 
@@ -1488,7 +1531,7 @@ class ChatApp(App[None]):
             return
         textarea = self.query_one("#user-input", ChatInput)
         text = textarea.text.strip()
-        if not text:
+        if not text and not self._attachments:
             return
 
         if self._model_picker_open:
@@ -1530,13 +1573,134 @@ class ChatApp(App[None]):
             self._focus_default_target()
             return
 
+        if self._attachments and self._capabilities_model != self._model:
+            # Look the model's capabilities up once, then submit again with the answer cached.
+            self.run_worker(self._submit_after_vision_check(), exclusive=False)
+            return
+        if self._attachments and self._known_without_vision(self._model):
+            self.run_worker(self._show_note(self._vision_block(self._model)))
+            return
+
         textarea.clear()
         self._record_sent(typed)
+        images = self._take_attachments()
         if self.is_generating or self._queue or self._shell_run is not None:
-            self._enqueue(text, typed)
+            self._enqueue(text, typed, images)
             self._focus_default_target()
         else:
-            self._start_turn(text)
+            self._start_turn(text, images)
+
+    # ── Image attachments ──────────────────────────────────────────────────────
+
+    async def _image_command(self, arg: str) -> None:
+        if arg.lower() == "clear":
+            count = len(self._attachments)
+            self._attachments.clear()
+            await self._refresh_attachments()
+            await self._show_note(
+                f"Removed {count} image{'s' if count != 1 else ''}." if count else "No images."
+            )
+            return
+        if not arg:
+            names = ", ".join(image.name for _, image in self._attachments)
+            await self._show_note(
+                (f"Attached: {names}\n" if names else "")
+                + "Use /image PATH to attach a PNG, JPEG, GIF or WebP image (up to 10 MB), "
+                "or paste/drop the file. /image clear removes attachments."
+            )
+            return
+        # An unquoted path with spaces is one file when it exists; otherwise split shell-style.
+        try:
+            whole = resolve_path(arg, self._cwd)
+            tokens = [arg] if whole.exists() else split_paths(arg)
+            if not tokens:
+                await self._show_note("Could not read the path. Quote paths that contain spaces.")
+                return
+            paths = [resolve_path(token, self._cwd) for token in tokens]
+        except (ImageError, OSError) as error:
+            await self._show_note(f"Image not attached: {error}")
+            return
+        await self._attach_paths(paths)
+
+    async def _attach_paths(self, paths: list[Path]) -> None:
+        added = False
+        for path in paths:
+            try:
+                image = await asyncio.to_thread(load_image, path)
+            except ImageError as error:
+                await self._show_note(f"Image not attached: {error}")
+                continue
+            self._next_attachment_id += 1
+            self._attachments.append((self._next_attachment_id, image))
+            added = True
+        await self._refresh_attachments()
+        if added and await self._lacks_vision(self._model):
+            await self._show_note(self._vision_block(self._model))
+
+    def _reattach(self, images: Sequence[ImageAttachment]) -> None:
+        """Put *images* back in the attachment strip (a message taken back to edit)."""
+        for image in images:
+            self._next_attachment_id += 1
+            self._attachments.append((self._next_attachment_id, image))
+        if images:
+            self.run_worker(self._refresh_attachments())
+
+    def _take_attachments(self) -> tuple[ImageAttachment, ...]:
+        images = tuple(image for _, image in self._attachments)
+        if images:
+            self._attachments.clear()
+            self.run_worker(self._refresh_attachments())
+        return images
+
+    async def _refresh_attachments(self) -> None:
+        async with self._attachments_lock:
+            strip = self.query_one("#attachments", Horizontal)
+            await strip.remove_children()
+            await strip.mount_all(
+                AttachmentChip(chip, image.name) for chip, image in self._attachments
+            )
+            strip.set_class(bool(self._attachments), "visible")
+
+    async def _remove_attachment(self, chip: int) -> None:
+        self._attachments = [entry for entry in self._attachments if entry[0] != chip]
+        await self._refresh_attachments()
+        self._focus_default_target()
+
+    def on_chat_input_images_pasted(self, event: ChatInput.ImagesPasted) -> None:
+        self.run_worker(self._attach_paths(event.paths))
+
+    async def _lacks_vision(self, model: str) -> bool:
+        """True only when the catalog lists *model* without vision; unknown is not a no."""
+        import drove.tui as _tui
+
+        if self._capabilities_model != model:
+            try:
+                models = await _tui.fetch_models_async(self._base_url, self._api_key)
+            except CatalogError:
+                capabilities = None
+            else:
+                capabilities = next(
+                    (entry.capabilities for entry in models if entry.id == model), None
+                )
+            self._capabilities_model, self._capabilities = model, capabilities
+        return self._known_without_vision(model)
+
+    def _known_without_vision(self, model: str) -> bool:
+        """From the cached catalog lookup only: True when *model* is listed without vision."""
+        capabilities = self._capabilities if self._capabilities_model == model else None
+        return capabilities is not None and "vision" not in capabilities
+
+    async def _submit_after_vision_check(self) -> None:
+        await self._lacks_vision(self._model)
+        if self._capabilities_model == self._model:
+            self.action_submit()
+
+    @staticmethod
+    def _vision_block(model: str) -> str:
+        return (
+            f"{model} does not list the vision capability, so images are not sent to it. "
+            "Switch to a vision model with /model, or remove the images with /image clear."
+        )
 
     # ── !cmd shell passthrough ─────────────────────────────────────────────────
 
@@ -1870,6 +2034,7 @@ class ChatApp(App[None]):
         prompt = self._queue.pop()
         prompt.bubble.remove()
         self._show_in_composer(prompt.typed or prompt.text)
+        self._reattach(prompt.images)
         self._update_status()
 
     def action_search_history(self) -> None:
@@ -1961,10 +2126,13 @@ class ChatApp(App[None]):
             self._generation_worker.cancel()
         self._update_status()
 
-    def _enqueue(self, text: str, typed: str | None = None) -> None:
+    def _enqueue(
+        self, text: str, typed: str | None = None, images: tuple[ImageAttachment, ...] = ()
+    ) -> None:
         self._next_queue_id += 1
-        bubble = QueuedMessage(self._next_queue_id, text)
-        self._queue.append(QueuedPrompt(self._next_queue_id, text, bubble, typed or text))
+        shown = content_text(user_content(text, images))
+        bubble = QueuedMessage(self._next_queue_id, shown)
+        self._queue.append(QueuedPrompt(self._next_queue_id, text, bubble, typed or text, images))
         self.query_one("#messages").mount(bubble)
         self._update_status()
         self._scroll_to_bottom()
@@ -2009,6 +2177,9 @@ class ChatApp(App[None]):
             event.stop()
             self._queue_paused = False
             await self._dispatch_queued()
+        elif button_id.startswith("remove-image-"):
+            event.stop()
+            await self._remove_attachment(int(button_id.removeprefix("remove-image-")))
         elif button_id.startswith("cancel-queued-"):
             event.stop()
             prompt_id = int(button_id.removeprefix("cancel-queued-"))
@@ -2027,8 +2198,24 @@ class ChatApp(App[None]):
             or not self._queue
         ):
             return
-        prompt = self._queue.popleft()
-        self._start_turn(prompt.text)
+        prompt = self._queue[0]
+        if prompt.images and await self._lacks_vision(self._model):
+            if self._queue and self._queue[0] is prompt and not self._queue_paused:
+                self._queue_paused = True
+                await self._show_note(
+                    f"Queue paused: {self._model} does not list the vision capability, so the "
+                    "queued message with images was not sent. Cancel it, then resume the queue."
+                )
+            return
+        if (
+            self.is_generating
+            or self._queue_paused
+            or not self._queue
+            or self._queue[0] is not prompt
+        ):
+            return
+        self._queue.popleft()
+        self._start_turn(prompt.text, prompt.images)
         await prompt.bubble.remove()
 
     def _new_turn_record(self, model: str) -> dict[str, Any]:
@@ -2037,9 +2224,9 @@ class ChatApp(App[None]):
             record["model"] = model
         return record
 
-    def _start_turn(self, text: str) -> None:
+    def _start_turn(self, text: str, images: tuple[ImageAttachment, ...] = ()) -> None:
         if self.is_generating or self._shell_run is not None:
-            self._enqueue(text)
+            self._enqueue(text, images=images)
             return
         if not self._queue:
             self._queue_paused = False
@@ -2048,10 +2235,15 @@ class ChatApp(App[None]):
             self._history,
             text,
             model=self._model,
+            images=images,
             record=self._new_turn_record(self._model),
         )
         # The bubble shows what was typed; the model also gets any shared `!` output.
-        turn.user_message = {"role": "user", "content": self._take_shell_context(text)}
+        turn.session.assets.update((image.asset, image.data) for image in images)
+        turn.user_message = {
+            "role": "user",
+            "content": user_content(self._take_shell_context(text), images),
+        }
         turn.history.append(turn.user_message)
         turn.session.messages = turn.history
         self._turn = turn
@@ -2422,7 +2614,8 @@ class ChatApp(App[None]):
         chunk_count = 0
         successful = False
         try:
-            await self.query_one("#messages").mount(Message("user", turn.text))
+            shown = content_text(user_content(turn.text, turn.images))
+            await self.query_one("#messages").mount(Message("user", shown))
             self._scroll_to_bottom(force=True)
             while True:
                 turn.bubble = Message(
@@ -2619,6 +2812,13 @@ class ChatApp(App[None]):
         active_model = (
             self._turn.model if self._turn is not None and self._turn.model else self._model
         )
+        if referenced_assets(messages):
+            session = self._turn.session if self._turn is not None else self._session
+
+            def read(asset: str) -> bytes:
+                return read_asset(self._sessions_dir, session, asset)
+
+            messages = await asyncio.to_thread(payload_messages, messages, read)
         async for event in stream_chat_events(
             base_url=self._base_url,
             model=active_model,

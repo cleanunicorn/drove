@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from drove.atomic_write import write_text_atomic, write_text_new
+from drove.chat_images import content_text
 from drove.sessions import Session
 
 ExportFormat = Literal["md", "html"]
@@ -98,7 +99,7 @@ def export_markdown(session: Session) -> str:
     blocks = [f"# {session.title}", meta]
     for m in messages:
         role = m["role"]
-        content = m.get("content") or ""
+        content = content_text(m.get("content"))
         if role == "system":
             blocks += ["## System prompt", _fence(content)]
         elif role == "user":
@@ -156,7 +157,7 @@ def export_html(session: Session) -> str:
     body.append("</dl>")
     for m in messages:
         role = m["role"]
-        content = m.get("content") or ""
+        content = content_text(m.get("content"))
         if role == "system":
             body.append(f'<section class="system"><h2>System prompt</h2>{_pre(content)}</section>')
         elif role == "user":

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from drove.chat_images import ImageAttachment, user_content
 from drove.sessions import (
     MAX_SESSION_NAME,
     Session,
@@ -24,6 +25,7 @@ from drove.sessions import (
     list_sessions,
     load_session,
     new_session,
+    read_asset,
     relocate_session,
     save_session,
     session_endpoint,
@@ -307,6 +309,20 @@ BAD_MESSAGES: dict[str, dict[str, object]] = {
         "role": "assistant",
         "content": "",
         "tool_calls": [{"id": "1", "function": {"name": 1, "arguments": "{}"}}],
+    },
+    "user-parts-empty": {"role": "user", "content": []},
+    "user-part-text-not-text": {"role": "user", "content": [{"type": "text", "text": 5}]},
+    "user-part-inline-data-url": {
+        "role": "user",
+        "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
+    },
+    "user-part-asset-traversal": {
+        "role": "user",
+        "content": [{"type": "image", "asset": "../../etc/passwd", "name": "x.png"}],
+    },
+    "user-part-asset-no-name": {
+        "role": "user",
+        "content": [{"type": "image", "asset": "a" * 64 + ".png"}],
     },
 }
 for _kind, _message in BAD_MESSAGES.items():
@@ -733,6 +749,20 @@ def test_fork_keeps_an_independent_compaction_archive(tmp_path: Path) -> None:
     assert original.compactions[0]["messages"][0]["content"] == "compacted away"
 
 
+def test_fork_stores_the_images_its_messages_reference(tmp_path: Path) -> None:
+    image = ImageAttachment("cat.png", "png", b"\x89PNG\r\n\x1a\n" + b"\x01" * 16)
+    original = new_session("m", endpoint="https://e.test")
+    original.messages.append({"role": "user", "content": user_content("look", [image])})
+    original.assets[image.asset] = image.data
+    save_session(tmp_path, original)
+    reloaded = load_session(next((tmp_path / "m").glob(f"{original.id}.json")))
+    fork = fork_session(reloaded, tmp_path)
+    save_session(tmp_path, fork)
+    assert (tmp_path / "m" / f"{fork.id}.assets" / image.asset).read_bytes() == image.data
+    delete_session(tmp_path, reloaded)
+    assert read_asset(tmp_path, load_session(tmp_path / "m" / f"{fork.id}.json"), image.asset)
+
+
 def test_fork_of_a_maximum_length_name_stays_loadable(tmp_path: Path) -> None:
     original = _saved_in(tmp_path, "m", "q", cwd=None)
     original.name = "n" * MAX_SESSION_NAME
@@ -764,3 +794,113 @@ def test_save_without_touch_keeps_updated_at(tmp_path: Path) -> None:
     save_session(tmp_path, session, touch=False)
     assert session.updated_at == "2025-01-01T00:00:00"
     assert load_session(tmp_path / "m" / "20250101-000000.json").updated_at == session.updated_at
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x01" * 32
+
+
+def _session_with_image(model: str = "m", text: str = "What is this?") -> tuple[Session, str]:
+    image = ImageAttachment("cat.png", "png", PNG)
+    session = new_session(model)
+    session.messages.append({"role": "user", "content": user_content(text, [image])})
+    session.messages.append({"role": "assistant", "content": "A cat."})
+    session.assets[image.asset] = image.data
+    return session, image.asset
+
+
+def test_image_session_round_trips_with_assets_and_no_base64(tmp_path: Path) -> None:
+    session, asset = _session_with_image()
+    save_session(tmp_path, session)
+    path = tmp_path / "m" / f"{session.id}.json"
+    raw = path.read_text()
+    assert "base64" not in raw and "data:" not in raw
+    assert (tmp_path / "m" / f"{session.id}.assets" / asset).read_bytes() == PNG
+    loaded = load_session(path)
+    assert loaded.messages == session.messages
+    assert loaded.assets == {}
+    assert read_asset(tmp_path, loaded, asset) == PNG
+    assert [s.id for s in list_all_sessions(tmp_path)] == [session.id]
+
+
+def test_title_and_count_use_the_text_part(tmp_path: Path) -> None:
+    session, _ = _session_with_image(text="Describe\nthe picture")
+    assert session.title == "Describe the picture"
+    assert session.message_count == 1
+    only_image, _ = _session_with_image(text="")
+    assert only_image.title == "[image: cat.png]"
+
+
+def test_text_only_sessions_still_load(tmp_path: Path) -> None:
+    directory = tmp_path / "m"
+    directory.mkdir()
+    path = directory / "20260101-000000.json"
+    path.write_text(
+        json.dumps(
+            {"id": "20260101-000000", "model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    )
+    loaded = load_session(path)
+    assert loaded.title == "hi" and loaded.message_count == 1
+
+
+def test_a_tampered_or_missing_asset_is_not_read(tmp_path: Path) -> None:
+    session, asset = _session_with_image()
+    save_session(tmp_path, session)
+    loaded = load_session(tmp_path / "m" / f"{session.id}.json")
+    asset_path = tmp_path / "m" / f"{session.id}.assets" / asset
+    asset_path.write_bytes(PNG + b"tampered")
+    with pytest.raises(ValueError, match="does not match"):
+        read_asset(tmp_path, loaded, asset)
+    asset_path.unlink()
+    with pytest.raises(OSError):
+        read_asset(tmp_path, loaded, asset)
+    with pytest.raises(ValueError, match="Invalid image asset"):
+        read_asset(tmp_path, loaded, "../m.json")
+
+
+def test_symlinked_asset_is_refused(tmp_path: Path) -> None:
+    session, asset = _session_with_image()
+    save_session(tmp_path, session)
+    loaded = load_session(tmp_path / "m" / f"{session.id}.json")
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(PNG)
+    asset_path = tmp_path / "m" / f"{session.id}.assets" / asset
+    asset_path.unlink()
+    asset_path.symlink_to(secret)
+    with pytest.raises(ValueError, match="outside"):
+        read_asset(tmp_path, loaded, asset)
+
+
+def test_relocating_an_image_session_moves_its_assets(tmp_path: Path) -> None:
+    session, asset = _session_with_image("m1")
+    save_session(tmp_path, session)
+    reloaded = load_session(tmp_path / "m1" / f"{session.id}.json")
+    relocate_session(tmp_path, reloaded, "m2")
+    assert not (tmp_path / "m1" / f"{session.id}.json").exists()
+    assert not (tmp_path / "m1" / f"{session.id}.assets").exists()
+    assert (tmp_path / "m2" / f"{session.id}.assets" / asset).read_bytes() == PNG
+    moved = load_session(tmp_path / "m2" / f"{session.id}.json")
+    assert read_asset(tmp_path, moved, asset) == PNG
+
+
+def test_failed_relocation_keeps_the_old_assets_and_leaves_no_new_ones(tmp_path: Path) -> None:
+    session, asset = _session_with_image("m1")
+    save_session(tmp_path, session)
+    reloaded = load_session(tmp_path / "m1" / f"{session.id}.json")
+
+    def fail_after_assets(directory: Path, target: Session) -> None:
+        save_session(directory, target)
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        relocate_session(tmp_path, reloaded, "m2", save_fn=fail_after_assets)
+    assert reloaded.model == "m1"
+    assert (tmp_path / "m1" / f"{session.id}.assets" / asset).read_bytes() == PNG
+    assert not (tmp_path / "m2" / f"{session.id}.assets").exists()
+
+
+def test_deleting_an_image_session_removes_its_assets(tmp_path: Path) -> None:
+    session, _ = _session_with_image()
+    save_session(tmp_path, session)
+    assert delete_session(tmp_path, session) is True
+    assert list((tmp_path / "m").iterdir()) == []

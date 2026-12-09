@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from drove.sessions import Session, new_session, save_session, session_endpoint
+from drove.chat_images import payload_messages, referenced_assets
+from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.tool_policy import (
     Grant,
     PolicyContext,
@@ -176,10 +177,19 @@ class _Agent:
     async def _stream(self) -> dict[int, dict[str, str]]:
         tool_calls: dict[int, dict[str, str]] = {}
         usage: dict[str, int] = {}
+        messages: list[dict[str, Any]] = self.history
+        if referenced_assets(messages):
+            # A resumed session's images are references to files beside it; send their data.
+            session, sessions_dir = self.session, self.run.sessions_dir
+            messages = await asyncio.to_thread(
+                payload_messages,
+                messages,
+                lambda asset: read_asset(sessions_dir, session, asset),
+            )
         stream = stream_chat_events(
             base_url=self.run.base_url,
             model=self.run.model,
-            messages=self.history,
+            messages=messages,
             api_key=self.run.api_key,
         )
         async with aclosing(stream) as events:

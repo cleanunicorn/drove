@@ -53,7 +53,7 @@ async def test_up_in_empty_composer_shows_the_last_sent_message(tmp_path, monkey
         set_draft(field, "hello there")
         await pilot.press("enter")
         await pilot.pause()
-        start.assert_called_once_with("hello there")
+        start.assert_called_once_with("hello there", ())  # no images attached
         assert field.text == ""
         await pilot.press("up")
         assert field.text == "hello there"

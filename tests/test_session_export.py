@@ -141,3 +141,19 @@ def test_write_export_refuses_to_overwrite_unless_forced(tmp_path: Path) -> None
     assert target.read_text() == "first"
     write_export(target, "second", force=True)
     assert target.read_text() == "second"
+
+
+def test_image_messages_export_their_text_and_image_placeholders() -> None:
+    session = Session("m", "20261209-101500-000000-abcdef12", [])
+    session.messages.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is this?"},
+                {"type": "image", "asset": "a" * 64 + ".png", "name": "cat.png"},
+            ],
+        }
+    )
+    assert "What is this?\n[image: cat.png]" in export_markdown(session)
+    page = export_html(session)
+    assert "What is this?\n[image: cat.png]" in page and "'type'" not in page

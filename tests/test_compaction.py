@@ -214,3 +214,20 @@ def test_malformed_compactions_are_rejected(tmp_path: Path, compactions):
     )
     with pytest.raises(ValueError):
         load_session(path)
+
+
+def test_summary_transcript_shows_image_messages_as_text() -> None:
+    image = {"type": "image", "asset": "a" * 64 + ".png", "name": "cat.png"}
+    history = [
+        {"role": "user", "content": [{"type": "text", "text": "Look"}, image]},
+        {"role": "assistant", "content": "A cat."},
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": "b"},
+        {"role": "user", "content": "three"},
+        {"role": "assistant", "content": "c"},
+    ]
+    span = summary_span(history)
+    assert span is not None
+    transcript = summary_request(history, span)[-1]["content"]
+    assert "User:\nLook\n[image: cat.png]" in transcript
+    assert "'type'" not in transcript

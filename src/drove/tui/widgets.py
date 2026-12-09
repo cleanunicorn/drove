@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from textual import events
@@ -12,10 +13,12 @@ from textual.binding import Binding
 from textual.containers import ScrollableContainer, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
+from textual.message import Message as TextualMessage
 from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Label, Markdown, Static, TextArea
 from textual.widgets.markdown import MarkdownStream
 
+from drove.chat_images import ImageAttachment, dropped_image_paths
 from drove.tui.modals import CodePicker
 from drove.tui.previews import (
     TOOL_DENIED,
@@ -53,6 +56,22 @@ class ChatInput(TextArea):
 
     class NewlineInserted(TextArea.Changed):
         pass
+
+    class ImagesPasted(TextualMessage):
+        """A paste named only image files, as terminals paste dropped files."""
+
+        def __init__(self, paths: list[Path]) -> None:
+            super().__init__()
+            self.paths = paths
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        # Textual runs _on_paste for every class in the MRO; prevent_default skips
+        # TextArea's, which would otherwise insert the paths as text.
+        paths = dropped_image_paths(event.text, Path.cwd())
+        if paths:
+            self.post_message(self.ImagesPasted(paths))
+            event.prevent_default()
+            event.stop()
 
     def _on_key(self, event: events.Key) -> None:  # type: ignore[override]
         if event.key == "shift+enter":
@@ -512,6 +531,24 @@ class Transcript(ScrollableContainer):
     FOCUS_ON_CLICK = False
 
 
+class AttachmentChip(Button):
+    """One pending image in the composer strip; Enter, Delete or a click removes it."""
+
+    BINDINGS = [
+        Binding("delete", "press", "Remove", show=False),
+        Binding("backspace", "press", "Remove", show=False),
+    ]
+
+    def __init__(self, attachment_id: int, name: str) -> None:
+        super().__init__(
+            Content(f"▣ {name} ×"),
+            id=f"remove-image-{attachment_id}",
+            compact=True,
+            tooltip=f"Remove {name} · Delete",
+            classes="attachment-chip",
+        )
+
+
 class QueuedMessage(Static):
     def __init__(self, prompt_id: int, text: str) -> None:
         super().__init__(classes="message queued")
@@ -530,3 +567,4 @@ class QueuedPrompt:
     text: str
     bubble: QueuedMessage
     typed: str = ""  # what the user typed (``//`` escape kept); restored when taken back
+    images: tuple[ImageAttachment, ...] = field(default=())

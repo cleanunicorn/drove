@@ -244,3 +244,22 @@ def test_write_new_falls_back_to_exclusive_create_without_hard_links(tmp_path: P
             write_text_new(target, "again")
     assert target.read_text() == "hello"
     assert [p.name for p in tmp_path.iterdir()] == ["export.md"]
+
+
+def test_writes_bytes_privately_and_leaves_only_the_target(tmp_path: Path, umask_022: None) -> None:
+    target = tmp_path / "image.png"
+    target.write_bytes(b"old")
+    write_bytes_atomic(target, b"\x89PNG\r\n\x1a\n")
+    assert target.read_bytes() == b"\x89PNG\r\n\x1a\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert [path.name for path in tmp_path.iterdir()] == ["image.png"]
+
+
+def test_failed_bytes_replace_leaves_no_temp_and_keeps_the_target(tmp_path: Path) -> None:
+    target = tmp_path / "image.png"
+    target.write_bytes(b"old")
+    with patch("drove.atomic_write.os.replace", side_effect=OSError("boom")):
+        with pytest.raises(OSError):
+            write_bytes_atomic(target, b"new")
+    assert target.read_bytes() == b"old"
+    assert [path.name for path in tmp_path.iterdir()] == ["image.png"]

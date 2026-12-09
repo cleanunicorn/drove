@@ -262,8 +262,10 @@ async def test_speech_can_outlast_the_regular_upstream_timeout(
     app = create_app(config)
     # Use the current config, as a running proxy does after a config reload.
     app.state.config = config.model_copy(update={"speech_timeout_seconds": 2})
-    # Scale the ordinary 300-second timeout down to keep this network test fast.
-    app.state.client.timeout = httpx.Timeout(0.05)
+    # Scale the ordinary 300-second read timeout down to keep this network test fast.
+    # Only the read timeout is under test: connecting, writing and pooling get room,
+    # so a slow CI runner cannot fail with ConnectTimeout instead of ReadTimeout.
+    app.state.client.timeout = httpx.Timeout(5, read=0.05)
     requests: list[httpx.Request] = []
 
     async def capture(request: httpx.Request) -> None:
@@ -315,10 +317,10 @@ async def test_speech_can_outlast_the_regular_upstream_timeout(
             release.assert_called_once_with("kitten", ensure.return_value)
         assert response.status_code == status
         assert requests[0].extensions["timeout"] == {
-            "connect": 0.05,
+            "connect": 5,
             "read": 2 if endpoint == "audio/speech" else 0.05,
-            "write": 0.05,
-            "pool": 0.05,
+            "write": 5,
+            "pool": 5,
         }
         if status == 200:
             assert response.content == audio

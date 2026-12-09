@@ -18,6 +18,17 @@
 
 - Redesigned `README.md` to lead with concise installation and quickstart steps, followed by a structured overview of drove's backends, lifecycle management, terminal chat, model management, and integrations.
 
+## v0.25.0 (2026-12-09)
+
+### Changed
+
+- In `drove chat`, pressing Enter on a slash-command suggestion, or clicking it,
+  now runs the highlighted command right away instead of needing Tab and then
+  Enter. Commands that need an argument (`/rename`, and custom commands that use
+  `$ARGUMENTS`) are filled in so you can type it, `/clear`, `/new` and `/undo`
+  run only once their full name is in the box, so a short prefix can't discard
+  work, and Tab still fills in any command to add arguments.
+
 ## v0.24.0 (2026-12-09)
 
 ### Changed

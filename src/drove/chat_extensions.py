@@ -237,6 +237,12 @@ def expand_command(command: CustomCommand, arguments: str) -> str | None:
     return body.strip() or None
 
 
+def takes_arguments(command: CustomCommand) -> bool:
+    """Whether the command's text, re-read now, uses ``$ARGUMENTS``."""
+    text = _read(command.path, COMMAND_LIMIT, command.within)
+    return text is not None and ARGUMENTS in parse_front_matter(text)[1]
+
+
 def skill_message(skill: Skill, arguments: str) -> str:
     """The user message ``/<skill> [args]`` sends."""
     message = (

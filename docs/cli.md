@@ -531,6 +531,25 @@ selections also copy exactly the text highlighted by the chat interface. Selecti
 extending outside the transcript are ignored. Plain clicks and composer selections
 do not automatically copy.
 
+**Ctrl+F** opens a one-row find bar above the activity row. Typing searches the
+conversation case-insensitively — your messages, replies, reasoning, notes and errors,
+and each tool call's name, arguments, diff and result — and jumps to the newest match.
+Each matching part (a message's text, its reasoning, or one tool call) counts once,
+and the counter shows `i/n` in conversation order, or **no matches**. **Enter** or
+**F3** moves to the next older match and **Shift+Enter** or **Shift+F3** to the next
+newer one, wrapping at either end; Shift+Enter needs a terminal that reports it, so
+Shift+F3 is the portable choice. The view scrolls to the match and tints its message;
+folded reasoning or tool output containing the match is unfolded and stays open. **Esc**
+closes the bar and returns focus to the input with your draft intact — while a reply
+is streaming, that first Esc only closes find, and the next one stops the reply. Esc
+closes an open bar even after a click or Tab has moved focus back to the input.
+Ctrl+F again keeps the last query, selected so typing replaces it.
+
+**Alt+↑** and **Alt+↓** scroll the previous or next message you sent to the top of
+the view, relative to what is currently shown; Alt+↓ past your last message returns
+to the newest content. They work from the input without moving focus, so plain ↑/↓
+still move the cursor in a multi-line draft.
+
 Copying sends an OSC52 clipboard request to the terminal. The terminal must support
 and allow clipboard writes; macOS Terminal does not. For explicit copy actions, the
 confirmation means the request was sent, not that the operating-system clipboard

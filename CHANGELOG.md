@@ -50,6 +50,13 @@
   approval are denied and reported on stderr unless `allowed_tools` grants them
   or `--dangerously-skip-permissions` is set. Exit codes: 0 success, 1 error,
   2 could not start, 130 interrupted.
+- Added find in conversation to `drove chat`: **Ctrl+F** opens a one-row find bar
+  that searches your messages, replies, reasoning, and tool arguments and results,
+  shows `i/n` matches, scrolls to and highlights each one (unfolding reasoning or
+  tool output that contains it), and steps older with Enter/F3 and newer with
+  Shift+Enter/Shift+F3. Esc closes it and returns to your draft unchanged.
+- Added **Alt+↑** / **Alt+↓** in `drove chat` to jump to the previous or next
+  message you sent.
 
 ## v0.21.0 (2026-12-08)
 

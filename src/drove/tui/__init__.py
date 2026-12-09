@@ -11,6 +11,7 @@ from drove.sessions import save_session
 from drove.tools import execute_tool
 from drove.tui.app import ChatApp, ChatTurn
 from drove.tui.approval import InlineToolApproval, ToolConfirmationModal
+from drove.tui.find import FindBar, FindInput, FindMatch, find_matches
 from drove.tui.modals import (
     ChatDetails,
     CodePicker,
@@ -61,6 +62,9 @@ __all__ = [
     "ChatTurn",
     "CodePicker",
     "HistorySearch",
+    "FindBar",
+    "FindInput",
+    "FindMatch",
     "InlineToolApproval",
     "LegacySessionConfirmation",
     "Message",
@@ -90,6 +94,7 @@ __all__ = [
     "execute_tool",
     "fetch_context_length",
     "fetch_models_async",
+    "find_matches",
     "format_tool_body",
     "format_tool_target",
     "httpx",

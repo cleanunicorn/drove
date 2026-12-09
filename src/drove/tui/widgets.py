@@ -227,6 +227,16 @@ class ToolCallEntry(Vertical):
         self.expanded = False
         self.remove_class("-open")
 
+    def search_text(self) -> str:
+        """The raw text find searches: tool name, arguments, diff, and result."""
+        diff = self.diff[1] if self.diff is not None else ""
+        return "\n".join((self.tool_name, self.arguments, diff, self.result or ""))
+
+    def unfold(self) -> None:
+        """Unfold the arguments and result, as find does when a match is inside them."""
+        if self.is_mounted:
+            self.query_one(Collapsible).collapsed = False
+
     def ready(self) -> None:
         """The model finished writing the call: it now waits for approval and its turn."""
         self._refresh_body()
@@ -302,6 +312,28 @@ class Message(Static, can_focus=True):
         self._has_thinking_widget = False
         self._markdown_stream: MarkdownStream | None = None
         self.add_class("message", role)
+
+    @property
+    def role(self) -> str:
+        return self._role
+
+    @property
+    def source_text(self) -> str:
+        """The message's original text (Markdown source for replies)."""
+        return self._content
+
+    @property
+    def thinking(self) -> str:
+        return self._thinking
+
+    def reveal_thinking(self) -> Collapsible | None:
+        """Unfold the reasoning section, returning it, as find does for a match inside it."""
+        try:
+            section = self.query_one(".thinking-section", Collapsible)
+        except NoMatches:
+            return None
+        section.collapsed = False
+        return section
 
     def _heading_text(self) -> str:
         if self._role == "user":

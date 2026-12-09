@@ -82,6 +82,7 @@ from drove.tui.approval import (
     _ALLOW_CHOICES,
     _SCOPED_CHOICES,
 )
+from drove.tui.find import FindBar
 from drove.tui.modals import ChatDetails, HistorySearch, LegacySessionConfirmation, SessionPicker
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
 from drove.tui.previews import (
@@ -153,6 +154,10 @@ class ChatApp(App[None]):
         Binding("ctrl+q", "quit", "Quit", priority=True, show=False),
         Binding("escape", "stop_generation", "Stop"),
         Binding("ctrl+o", "toggle_tool_output", "Tool output", show=False),
+        # Priority: the composer's TextArea binds Ctrl+F to delete-word-right.
+        Binding("ctrl+f", "find", "Find", priority=True, show=False),
+        Binding("alt+up", "jump_user_message(-1)", "Previous prompt", show=False),
+        Binding("alt+down", "jump_user_message(1)", "Next prompt", show=False),
     ]
 
     is_generating: reactive[bool] = reactive(False)
@@ -310,6 +315,7 @@ class ChatApp(App[None]):
                         yield Button("/sessions", id="welcome-sessions", compact=True)
                         yield Button("/help", id="welcome-help", compact=True)
             yield Transcript(id="messages")
+        yield FindBar()
         yield Vertical(id="approval-slot")
         with Horizontal(id="status-bar"):
             yield Label("", id="activity-label", markup=False)
@@ -333,6 +339,39 @@ class ChatApp(App[None]):
             self._focus_default_target()
 
         self.push_screen(ChatDetails(self._details_text()), focus_input)
+
+    # ── Find and prompt navigation ────────────────────────────────────────────
+
+    def action_find(self) -> None:
+        self._hide_autocomplete()
+        self.query_one(FindBar).open()
+
+    def _find_open(self) -> bool:
+        try:
+            return self.query_one(FindBar).is_open
+        except NoMatches:
+            return False
+
+    def on_find_bar_closed(self, event: FindBar.Closed) -> None:
+        self._focus_default_target()
+
+    def action_jump_user_message(self, direction: int) -> None:
+        """Scroll the previous (-1) or next (+1) prompt you sent to the top of the view."""
+        transcript = self.query_one(Transcript)
+        top = round(transcript.scroll_y)
+        prompts = [
+            (child.virtual_region.y, child)
+            for child in transcript.children
+            if isinstance(child, Message) and child.role == "user"
+        ]
+        if direction < 0:
+            target = next((m for y, m in reversed(prompts) if y < top), None)
+        else:
+            target = next((m for y, m in prompts if y > top), None)
+        if target is not None:
+            transcript.scroll_to_widget(target, animate=False, top=True, immediate=True)
+        elif direction > 0:
+            transcript.anchor()
 
     def _focus_default_target(self) -> None:
         if self._active_approval is not None and self._active_approval.is_mounted:
@@ -702,6 +741,8 @@ class ChatApp(App[None]):
                 "Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
                 "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
+                "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
+                "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
                 "Start with // to send literal text beginning with /"
             )
 
@@ -1202,8 +1243,10 @@ class ChatApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "quit" and isinstance(self.screen, ModelPicker):
             return False
-        if action == "stop_generation" and not self.is_generating:
+        if action == "stop_generation" and not self.is_generating and not self._find_open():
             return None
+        if action in {"find", "jump_user_message"} and self.screen is not self.screen_stack[0]:
+            return False
         return super().check_action(action, parameters)
 
     async def action_quit(self) -> None:
@@ -1229,6 +1272,10 @@ class ChatApp(App[None]):
             self._queue_paused = True
             task.cancel()
             self._update_status()
+            return
+        if self._find_open():
+            # Focus left the find bar (a click or Tab): Esc still closes it first.
+            self.query_one(FindBar).close()
             return
         turn = self._turn
         if turn is None or turn.stop_requested:

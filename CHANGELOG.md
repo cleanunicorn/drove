@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.25.0 (2026-12-09)
+
 ### Changed
 
 - In `drove chat`, pressing Enter on a slash-command suggestion, or clicking it,

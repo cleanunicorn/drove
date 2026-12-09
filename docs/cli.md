@@ -283,7 +283,7 @@ What each backend does with these fields:
 In `drove chat`, **Esc stops the current reply** and returns focus to the input.
 The partial text and thinking stay visible, are saved to the session, and show a
 **Stopped** marker when resumed. Esc while idle does not quit; use **Ctrl+C** or
-**Ctrl+Q** to quit. Esc closes slash-command suggestions when idle.
+**Ctrl+Q** to quit. Esc closes slash-command and file suggestions when idle.
 
 A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
 when it finishes or fails, so you can switch windows while a local model works. A
@@ -591,6 +591,45 @@ started cannot be undone: Ctrl+C waits for it to finish (stderr says so), keeps 
 real result, and runs no further calls or model requests. An interrupted or failed
 run still saves what it has, with every tool call given a result, so `-r` can
 continue it.
+
+### File mentions and shell commands
+
+Type `@` at the start of the draft or after a space to pick a file from the
+working directory. The list narrows as you type (file-name matches first, then
+path matches, then scattered letters); **↑/↓** move, **Tab** or **Enter** insert
+the highlighted file's relative path in place of `@query`, and **Esc** closes
+the list. Only the path is inserted, not the file's content: the model opens it
+with `read_file` when it needs it, which keeps the context small. Inside a git
+repository the list follows git (tracked files plus untracked ones that
+`.gitignore` does not exclude); elsewhere it walks the directory, skipping hidden
+entries and dependency, cache and build directories (`node_modules`, `venv`,
+`__pycache__`, `build`, `dist`, `target`). It offers at most 5,000 files.
+
+Start a message with `!` to run the rest as a shell command, such as
+`!git status` or `!make test`. It runs at once, without an approval prompt, with
+**your** permissions: `/bin/sh -c` in the chat's working directory (the shell
+tool's runner, not your login shell, so aliases and shell-specific syntax are
+unavailable), with stdin read from `/dev/null`. The transcript shows the command
+and its output as it arrives; **Esc** stops it and kills everything it started.
+It is stopped after 600 seconds. The command line, its exit status and its
+output (stdout and stderr interleaved, capped at 60 KiB per command and 64 KiB
+together) are added in front of your **next message**, not sent on their own;
+the status row counts outputs waiting to go. Failed and timed-out commands are
+shared too; a command you stop with Esc is not. `/new`, `/clear`, a new-chat
+model switch and loading another conversation discard outputs not yet sent.
+
+- `!!cmd` runs the command and only shows its output: nothing is sent to the
+  model.
+- `\!` sends a literal leading `!`: `\!important` sends `!important`.
+- Commands cannot start while a reply is generating, and one runs at a time.
+  Messages you send while a command runs are queued until it finishes, so they
+  carry its output; stopping the command pauses them, like stopping a reply.
+  `/new`, `/clear`, `/sessions` and `/model` wait for it.
+
+Shared output becomes part of the conversation: it is saved in the session (a
+resumed conversation shows it in that message) and sent to the chat endpoint,
+which may be a remote server. Use `!!` for output you do not want to leave your
+machine.
 
 ## Chat presentation and copying
 

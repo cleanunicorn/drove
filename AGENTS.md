@@ -360,8 +360,10 @@ src/drove/
                        previews/diffs, modals, find bar (find.py), SSE stream
                        client, styles, notify.py long-turn bell/desktop
                        notifications)
-  sessions.py, tools.py, stats.py Chat session persistence, tool execution,
-                       token/process metrics
+  sessions.py, tools.py, stats.py Chat session persistence, tool execution
+                       (and the user's own `!cmd` runs), token/process metrics
+  file_mentions.py     drove chat `@file` picker: lists the working directory's files
+                       (git-aware, bounded walk otherwise) and fuzzy-matches them
   compaction.py        drove chat context compaction: /compact summary span (never
                        splits a tool call from its results), summary request,
                        /compact tools stubs; pure history rewriting, no I/O

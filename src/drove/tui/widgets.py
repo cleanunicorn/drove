@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,7 @@ from drove.tui.previews import (
     TOOL_DENIED,
     _markdown_parser,
     _preview_arguments,
+    _truncate,
     format_tool_body,
     format_tool_target,
     summarize_result,
@@ -284,6 +286,42 @@ class ToolCallEntry(Vertical):
         self.remove_class("-streaming", "-cut")
         self._refresh_body()
         self._set_state(state)
+
+
+class ShellCommandEntry(ToolCallEntry):
+    """A command the user ran with ``!cmd``: its live output, then its result and exit state.
+
+    Unlike a model's tool call it starts running at once and keeps the last lines of its
+    output in view after it ends. *shared* says whether it goes with the next message.
+    """
+
+    def __init__(self, command: str, *, shared: bool) -> None:
+        super().__init__("shell_execute", json.dumps({"command": command}))
+        self.command = command
+        self.shared = shared
+        self.output = ""
+        self.add_class("shell-command")
+
+    def _title_text(self) -> str:
+        target = format_tool_target(self.tool_name, self.arguments)
+        note = "" if self.shared else " · not shared"
+        if self.state in {"pending", "running"}:
+            return f"⟳ {target} · running {self.elapsed()}s{note}"
+        if self.state == "stopped":
+            return f"⊘ {target} · stopped{note}"
+        mark = "✓" if self.state == "done" else "✗"
+        return f"{mark} {target} → {_truncate(self.result or '', 80)}{note}"
+
+    def _body_text(self) -> str:
+        return self.output or "(no output)"
+
+    def finish_command(self, summary: str, output: str, tail: str | None, state: str) -> None:
+        """End the run: *summary* goes in the title, the full *output* in the expandable
+        body, and *tail*, its last lines, stays in view."""
+        self.output = output
+        self.finish(summary, state)
+        if tail:
+            self.show_output(tail)
 
 
 class Message(Static, can_focus=True):

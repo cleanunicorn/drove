@@ -71,6 +71,20 @@
   `/diff all` since the conversation started. Ignored files, files over 1 MB and
   regenerable folders such as `node_modules` are skipped; snapshots are off in
   the home directory, and can be turned off with `snapshots = false`.
+- Added `@` file mentions to `drove chat`: typing `@` opens a fuzzy picker of
+  the working directory's files (respecting `.gitignore` in git repositories),
+  and choosing one inserts its relative path for the model to read.
+- Added `!cmd` shell passthrough to `drove chat`: `!git status` runs the
+  command in the working directory without an approval prompt, streams its
+  output into the transcript, and sends the command and its capped output with
+  your next message. `!!cmd` runs without sharing, Esc stops a running command,
+  and `\!` sends a literal `!`.
+
+### Fixed
+
+- Shell commands run by `drove chat` (the `shell_execute` tool) no longer
+  inherit the chat's terminal as stdin, so a command that waits for input ends
+  instead of competing with the chat for keystrokes.
 
 ## v0.21.0 (2026-12-08)
 

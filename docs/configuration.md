@@ -79,6 +79,8 @@ not the example budget in the next section.
 | `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Chat controls](cli.md#chat-controls) |
 | `tui_theme` | `textual-dark` | TUI theme |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
+| `tui_thinking_display` | `fold` | How chat shows thinking: `show`, `fold` (one line) or `hide`; set with `/thinking show\|fold\|hide` |
+| `tui_reasoning` | `{}` | Per-model chat reasoning choices saved by `/effort` and `/thinking`, e.g. `[tui_reasoning."qwen3"]` with `effort = "high"` and `thinking = false` — see [Reasoning controls](cli.md#reasoning-controls) |
 | `llama_server.n_gpu_layers` | `-1` | Default GPU layer offload |
 | `llama_server.threads` | unset | Default backend thread count |
 | `llama_server.flash_attn` | unset | Default Flash Attention mode (`on`, `off`, `auto`) |

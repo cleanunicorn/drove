@@ -13,6 +13,7 @@ from drove.config import (
     load_config,
     parse_size,
     resolve_config_path,
+    save_chat_reasoning,
     save_tui_completed_hints,
     set_config_value,
 )
@@ -200,6 +201,38 @@ def test_saving_tip_progress_keeps_env_overrides_out_of_file(
     )
     monkeypatch.delenv("DROVE_LISTEN_PORT")
     assert load_config(cfg_file).tui_completed_hints == ["commands", "send"]
+
+
+def test_saving_chat_reasoning_updates_one_model_and_keeps_env_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[tui_reasoning."org/a.gguf"]\neffort = "low"\n')
+    monkeypatch.setenv("DROVE_TUI_REASONING", '{"env-model": {"effort": "high"}}')
+    save_chat_reasoning("b", "medium", False, cfg_file)
+    data = tomllib.loads(cfg_file.read_text())
+    assert data["tui_reasoning"] == {
+        "org/a.gguf": {"effort": "low"},
+        "b": {"effort": "medium", "thinking": False},
+    }
+    save_chat_reasoning("org/a.gguf", None, True, cfg_file)
+    monkeypatch.delenv("DROVE_TUI_REASONING")
+    assert load_config(cfg_file).tui_reasoning == {"b": {"effort": "medium", "thinking": False}}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'tui_thinking_display = "collapsed"\n',
+        '[tui_reasoning.m]\neffort = "extreme"\n',
+        "[tui_reasoning.m]\nthinking = 3\n",
+    ],
+)
+def test_invalid_chat_reasoning_values_are_rejected(tmp_path: Path, text: str) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(text)
+    with pytest.raises(ConfigError):
+        load_config(cfg_file)
 
 
 def test_saving_tip_progress_creates_minimal_file(tmp_path: Path) -> None:

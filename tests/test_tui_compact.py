@@ -1,0 +1,395 @@
+"""/compact and auto-compaction in the chat TUI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from drove.compaction import TOOL_OUTPUT_DROPPED
+from drove.sessions import load_session, new_session
+from drove.tui import ChatApp, ChatInput, Message
+
+ENDPOINT = "http://localhost:8080"
+
+
+def tool_turn(n: int) -> list[dict]:
+    call = {"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+    return [
+        {"role": "user", "content": f"question {n}"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": f"c{n}", "content": f"output {n} " + "x" * 2000},
+        {"role": "assistant", "content": f"answer {n}"},
+    ]
+
+
+def resumed_app(tmp_path: Path, turns: int = 4, config_path: Path | None = None) -> ChatApp:
+    session = new_session("m", "be brief", endpoint=ENDPOINT)
+    for n in range(1, turns + 1):
+        session.messages += tool_turn(n)
+    return ChatApp(ENDPOINT, "m", tmp_path, config_path, resume_session=session)
+
+
+def summaries(*texts: str, usage: dict | None = None):
+    pending = list(texts)
+    requests: list[list[dict]] = []
+
+    async def stream(messages):
+        requests.append(messages)
+        yield {"kind": "thinking", "chunk": "hmm"}
+        yield {"kind": "content", "chunk": pending.pop(0)}
+        if usage is not None:
+            yield {"kind": "usage", "usage": usage}
+
+    stream.requests = requests  # type: ignore[attr-defined]
+    return stream
+
+
+def recording_chat(*usages: dict | None):
+    pending = list(usages) or [None]
+    requests: list[list[dict]] = []
+
+    async def stream(messages):
+        requests.append([dict(m) for m in messages])
+        yield {"kind": "content", "chunk": "ok"}
+        usage = pending.pop(0) if len(pending) > 1 else pending[0]
+        if usage is not None:
+            yield {"kind": "usage", "usage": usage}
+
+    stream.requests = requests  # type: ignore[attr-defined]
+    return stream
+
+
+async def wait_idle(app: ChatApp, pilot) -> None:
+    await pilot.pause()
+    async with asyncio.timeout(3):
+        while app.is_generating:
+            await pilot.pause()
+    await pilot.pause()
+
+
+async def replayed(app: ChatApp, pilot) -> None:
+    """Wait until a resumed conversation is on screen (replay runs after the first refresh)."""
+    async with asyncio.timeout(3):
+        while not any(m._role == "assistant" for m in app.query(Message)):
+            await pilot.pause()
+    await pilot.pause()
+
+
+async def command(app: ChatApp, pilot, text: str) -> None:
+    field = app.query_one(ChatInput)
+    field.load_text(text)
+    await pilot.press("enter")
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await wait_idle(app, pilot)
+
+
+def last_note(app: ChatApp) -> str:
+    return app.query(Message).last()._content
+
+
+def size(messages: list[dict]) -> int:
+    return len(json.dumps(messages))
+
+
+async def test_compact_rewrites_history_and_shrinks_the_next_request(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    summary = summaries("the gist", usage={"prompt_tokens": 5200, "completion_tokens": 200})
+    chat = recording_chat()
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    original = [dict(m) for m in app._history]
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        app._last_usage = {"prompt_tokens": 9000, "completion_tokens": 1000}
+        await command(app, pilot, "/compact")
+        note = last_note(app)
+        assert note.startswith("Compacted 8 earlier messages into a summary · ~")
+        # Scaled from the last reported use (10k) by the share of request text removed.
+        saved = float(note.split("~")[1].split("k tokens saved")[0]) * 1000
+        assert 3000 < saved < 10_000
+        assert note.endswith("; the saved session keeps the originals.")
+        assert app._history[0] == {"role": "system", "content": "be brief", "summary": "the gist"}
+        assert [m["content"] for m in app._history if m["role"] == "user"] == [
+            "question 3",
+            "question 4",
+        ]
+        # The summary request carried the older turns, not the kept ones, and no tools.
+        sent = summary.requests[0][1]["content"]
+        assert "question 1" in sent and "question 3" not in sent
+
+        await command(app, pilot, "continue")
+        request = chat.requests[0]
+        assert request[-1] == {"role": "user", "content": "continue"}
+        assert size(request) < size([*original, request[-1]])
+
+    saved = load_session(next(tmp_path.rglob("*.json")))
+    assert saved.messages[0]["summary"] == "the gist"
+    [record] = saved.compactions
+    assert record["kind"] == "summary" and record["summary"] == "the gist"
+    assert record["messages"] == original[1:9]
+    assert saved.title == "question 1"
+
+
+async def test_compact_twice_keeps_one_summary_and_both_archives(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path, turns=6)
+    summary = summaries("FIRST", "SECOND")
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/compact")
+        app._history += tool_turn(7) + tool_turn(8)
+        await command(app, pilot, "/compact")
+        assert "FIRST" in summary.requests[1][1]["content"]
+        assert app._history[0]["summary"] == "SECOND"
+        assert [m["role"] for m in app._history].count("system") == 1
+    saved = load_session(next(tmp_path.rglob("*.json")))
+    assert [r["summary"] for r in saved.compactions] == ["FIRST", "SECOND"]
+    archived_users = [
+        m["content"] for r in saved.compactions for m in r["messages"] if m["role"] == "user"
+    ]
+    assert archived_users == [f"question {n}" for n in range(1, 7)]
+
+
+async def test_compacted_session_reloads_with_a_marker(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/compact")
+    saved = load_session(next(tmp_path.rglob("*.json")))
+    again = ChatApp(ENDPOINT, "m", tmp_path, None, resume_session=saved)
+    async with again.run_test() as pilot:
+        await pilot.pause()
+        notes = [m._content for m in again.query(Message) if m._role == "system-note"]
+        assert notes[0] == "Earlier turns were compacted into a summary."
+        assert again._history == saved.messages
+
+
+async def test_compact_tools_stubs_old_output_without_a_request(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+
+    async def never(messages):
+        raise AssertionError("no summary request expected")
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_summary", never)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/compact tools")
+        assert last_note(app) == (
+            "Dropped 2 older tool outputs from context; the saved session keeps them."
+        )
+        outputs = [m["content"] for m in app._history if m["role"] == "tool"]
+        assert outputs[:2] == [TOOL_OUTPUT_DROPPED] * 2
+        assert outputs[2].startswith("output 3")
+    saved = load_session(next(tmp_path.rglob("*.json")))
+    assert saved.compactions[0]["kind"] == "tools"
+    assert [m["tool_call_id"] for m in saved.compactions[0]["messages"]] == ["c1", "c2"]
+
+
+async def test_compact_with_nothing_older_leaves_history(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path, turns=1)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        before = list(app._history)
+        await command(app, pilot, "/compact")
+        assert "Nothing to compact yet" in last_note(app)
+        assert app._history == before
+
+
+async def test_compact_is_refused_while_a_reply_is_generating(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(messages):
+        started.set()
+        await release.wait()
+        yield {"kind": "content", "chunk": "done"}
+
+    async def never(messages):
+        raise AssertionError("no summary request expected")
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_chat", slow)
+    monkeypatch.setattr(app, "_stream_summary", never)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        app._start_turn("question 5")
+        await asyncio.wait_for(started.wait(), 2)
+        before = list(app._history)
+        await app._dispatch_command("/compact")
+        assert "Stop the reply" in last_note(app)
+        assert app._history == before
+        assert app._session.compactions == []
+        release.set()
+        await wait_idle(app, pilot)
+
+
+async def test_escape_stops_compaction_and_keeps_history(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def hang(messages):
+        try:
+            started.set()
+            await asyncio.Event().wait()
+            yield {}
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(app, "_stream_summary", hang)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        before = list(app._history)
+        app.query_one(ChatInput).load_text("/compact")
+        await pilot.press("enter")
+        await asyncio.wait_for(started.wait(), 2)
+        assert app.is_generating
+        assert app.query_one("#activity-label").render().plain == "Compacting…"
+        await app._dispatch_command("/new")
+        assert app._history == before  # session changes wait for the compaction
+        await pilot.press("escape")
+        await asyncio.wait_for(closed.wait(), 2)
+        await wait_idle(app, pilot)
+        assert "Compaction stopped" in last_note(app)
+        assert app._history == before
+        assert app._session.compactions == []
+
+
+async def test_failed_summary_leaves_history(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+
+    async def fail(messages):
+        raise RuntimeError("Request failed (HTTP 500).")
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_summary", fail)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        before = list(app._history)
+        await command(app, pilot, "/compact")
+        last = app.query(Message).last()
+        assert last._role == "error" and "Could not compact" in last._content
+        assert app._history == before
+        assert app._session.compactions == []
+
+
+def config_file(tmp_path: Path, enabled: bool) -> Path:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f"tui_auto_compact = {'true' if enabled else 'false'}\n"
+        "tui_auto_compact_threshold = 0.8\n"
+        'tui_completed_hints = ["send", "newline", "commands", "details", "stop"]\n'
+    )
+    return path
+
+
+@pytest.mark.parametrize(
+    ("enabled", "used", "length", "compacts"),
+    [
+        (True, 790, 1000, False),
+        (True, 800, 1000, True),
+        (True, 950, None, False),
+        (False, 950, 1000, False),
+    ],
+)
+async def test_auto_compaction_only_past_the_threshold_when_enabled(
+    tmp_path, monkeypatch, enabled, used, length, compacts
+):
+    async def lookup(base_url, api_key, model):
+        return length
+
+    monkeypatch.setattr("drove.tui.fetch_context_length", lookup)
+    sessions = tmp_path / "sessions"
+    app = resumed_app(sessions, config_path=config_file(tmp_path, enabled))
+    summary = summaries("gist")
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    monkeypatch.setattr(
+        app, "_stream_chat", recording_chat({"prompt_tokens": used - 10, "completion_tokens": 10})
+    )
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await pilot.pause()
+        await command(app, pilot, "question 5")
+        assert bool(summary.requests) is compacts
+        assert ("summary" in app._history[0]) is compacts
+        if compacts:
+            assert "Auto-compacted" in last_note(app)
+            assert app._history[-1]["content"] == "ok"
+            assert app._last_usage == {}
+
+
+async def test_auto_compaction_then_sends_queued_prompt(tmp_path, monkeypatch):
+    async def lookup(base_url, api_key, model):
+        return 1000
+
+    monkeypatch.setattr("drove.tui.fetch_context_length", lookup)
+    app = resumed_app(tmp_path / "sessions", config_path=config_file(tmp_path, True))
+    monkeypatch.setattr(app, "_stream_summary", summaries("gist", "gist 2"))
+    chat = recording_chat({"prompt_tokens": 900, "completion_tokens": 10})
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await pilot.pause()
+        app._start_turn("question 5")
+        app._enqueue("question 6")
+        async with asyncio.timeout(3):
+            while len(chat.requests) < 2 or app.is_generating:
+                await pilot.pause()
+        second = chat.requests[1]
+        assert "summary" in second[0]
+        assert second[-1] == {"role": "user", "content": "question 6"}
+
+
+async def test_summary_request_goes_to_the_active_model_without_tools(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    payloads: list[dict] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        chunk = {"choices": [{"delta": {"content": "server gist"}}]}
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/compact")
+        [payload] = payloads
+        assert payload["model"] == "m"
+        assert "tools" not in payload
+        assert app._history[0]["summary"] == "server gist"
+
+
+async def test_quit_during_compaction_exits_without_compacting(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    started = asyncio.Event()
+
+    async def hang(messages):
+        started.set()
+        await asyncio.Event().wait()
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_summary", hang)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        before = list(app._history)
+        app.query_one(ChatInput).load_text("/compact")
+        await pilot.press("enter")
+        await asyncio.wait_for(started.wait(), 2)
+        await app.action_quit()
+        async with asyncio.timeout(3):
+            while app.is_running:
+                await pilot.pause()
+        assert app._history == before
+        assert app._session.compactions == []

@@ -145,6 +145,11 @@ class Config(BaseSettings):
     llama_server_host: str = "127.0.0.1"
     tui_theme: str = "textual-dark"
     tui_completed_hints: list[ChatHint] = []
+    # drove chat: summarise older turns after a reply once the reported context use
+    # reaches this fraction of the model's context length. Off by default; needs an
+    # endpoint that reports both token usage and the context length.
+    tui_auto_compact: bool = False
+    tui_auto_compact_threshold: float = Field(default=0.8, gt=0, le=1)
 
     # A factory, not an instance: DROVE_LLAMA_* is then read (and can fail) in
     # load_config() rather than at import time.
@@ -364,6 +369,8 @@ def write_default_config(
         "llama_server_host": defaults.llama_server_host,
         "tui_theme": defaults.tui_theme,
         "tui_completed_hints": defaults.tui_completed_hints,
+        "tui_auto_compact": defaults.tui_auto_compact,
+        "tui_auto_compact_threshold": defaults.tui_auto_compact_threshold,
         "llama_server": {
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },

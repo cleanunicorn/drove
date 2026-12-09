@@ -360,6 +360,9 @@ src/drove/
                        previews/diffs, modals, SSE stream client, styles)
   sessions.py, tools.py, stats.py Chat session persistence, tool execution,
                        token/process metrics
+  compaction.py        drove chat context compaction: /compact summary span (never
+                       splits a tool call from its results), summary request,
+                       /compact tools stubs; pure history rewriting, no I/O
   tool_policy.py       Chat tool approvals (cwd/remote reads, scoped grants,
                        exact-command shell grants, per-call writes) and the 64 KiB tool output cap,
                        testable without the TUI

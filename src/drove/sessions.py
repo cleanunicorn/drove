@@ -28,6 +28,7 @@ _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # Every role drove has ever saved; chat replay renders user/assistant and
 # turns the role into a CSS class, so any other string would crash it.
 _MESSAGE_ROLES = frozenset({"system", "user", "assistant", "tool"})
+_COMPACTION_KINDS = frozenset({"summary", "tools"})
 
 Warn = Callable[[str], None]
 
@@ -58,20 +59,31 @@ class Session:
         created_at: str | None = None,
         updated_at: str | None = None,
         endpoint: str | None = None,
+        compactions: list[dict[str, Any]] | None = None,
     ) -> None:
         self.model = model
         self.id = session_id
         self.messages = messages
+        # One record per /compact: {"kind", "at", "messages"[, "summary"]}, oldest first.
+        # "messages" holds the originals the compaction removed from (or stubbed in) the
+        # live history, so the full conversation stays on disk.
+        self.compactions = compactions if compactions is not None else []
         self.system_prompt = system_prompt
         self.endpoint = session_endpoint(endpoint) if endpoint is not None else None
         now = datetime.now().isoformat(timespec="seconds")
         self.created_at = created_at or now
         self.updated_at = updated_at or now
 
+    def _all_messages(self) -> Iterator[dict[str, Any]]:
+        """Archived then live messages: compactions archive the oldest turns first."""
+        for record in self.compactions:
+            yield from record["messages"]
+        yield from self.messages
+
     @property
     def title(self) -> str:
         """First user message, truncated, as a human-readable title."""
-        for m in self.messages:
+        for m in self._all_messages():
             if m["role"] == "user":
                 text: str = m["content"].replace("\n", " ").strip()
                 return text[:60] + ("…" if len(text) > 60 else "")
@@ -79,10 +91,10 @@ class Session:
 
     @property
     def message_count(self) -> int:
-        return sum(1 for m in self.messages if m["role"] == "user")
+        return sum(1 for m in self._all_messages() if m["role"] == "user")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "id": self.id,
             "model": self.model,
             "created_at": self.created_at,
@@ -92,6 +104,13 @@ class Session:
             # Tool results are capped here too, so a saved session never holds a larger one.
             "messages": cap_tool_messages(self.messages),
         }
+        # Written only once a compaction happens, so other session files keep their bytes.
+        if self.compactions:
+            data["compactions"] = [
+                {**record, "messages": cap_tool_messages(record["messages"])}
+                for record in self.compactions
+            ]
+        return data
 
 
 def new_session(
@@ -174,6 +193,7 @@ def _check_message(message: Any) -> None:
     _optional_str(message, "content")
     _optional_str(message, "thinking")
     _optional_str(message, "model")
+    _optional_str(message, "summary")
     tool_calls = message.get("tool_calls", [])
     if not isinstance(tool_calls, list):
         raise ValueError("'tool_calls' must be a list")
@@ -189,6 +209,18 @@ def _check_message(message: Any) -> None:
                 raise ValueError(f"tool call '{key}' must be a string")
 
 
+def _check_compaction(record: Any) -> None:
+    if not isinstance(record, dict) or record.get("kind") not in _COMPACTION_KINDS:
+        raise ValueError(f"each compaction needs a 'kind' from {sorted(_COMPACTION_KINDS)}")
+    _optional_str(record, "at")
+    _optional_str(record, "summary")
+    messages = record.get("messages")
+    if not isinstance(messages, list):
+        raise ValueError("each compaction needs a 'messages' list")
+    for message in messages:
+        _check_message(message)
+
+
 def load_session(path: Path) -> Session:
     """Load one session file; raise ``ValueError`` or ``OSError`` if it is unusable."""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -202,6 +234,12 @@ def load_session(path: Path) -> Session:
         raise ValueError("'messages' must be a list")
     for message in messages:
         _check_message(message)
+    # Sessions saved before compaction existed have no "compactions" key.
+    compactions = data.get("compactions", [])
+    if not isinstance(compactions, list):
+        raise ValueError("'compactions' must be a list")
+    for record in compactions:
+        _check_compaction(record)
     return Session(
         model=model,
         session_id=session_id,
@@ -210,6 +248,7 @@ def load_session(path: Path) -> Session:
         created_at=_optional_str(data, "created_at"),
         updated_at=_optional_str(data, "updated_at"),
         endpoint=_optional_str(data, "endpoint"),
+        compactions=compactions,
     )
 
 

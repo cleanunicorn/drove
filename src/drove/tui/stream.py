@@ -8,10 +8,12 @@ from typing import Any
 
 import httpx
 
+from drove.compaction import outgoing_message
 from drove.tools import TOOL_DEFINITIONS
 
-# UI-only metadata recorded on saved assistant messages; never forwarded to the endpoint.
-_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model"})
+# UI-only metadata recorded on saved messages; never forwarded to the endpoint.
+# A compaction summary is joined into its message's content by outgoing_message().
+_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary"})
 
 
 def _http_error(status: int, body: bytes) -> str:
@@ -58,17 +60,23 @@ async def stream_chat_events(
     messages: list[dict[str, Any]],
     api_key: str | None = None,
     client_factory: Any = None,
+    tools: bool = True,
 ) -> AsyncGenerator[dict[str, Any]]:
-    """Yield event dicts: ``{kind: "thinking" | "content" | "tool_call" | "usage", ...}``."""
-    payload = {
+    """Yield event dicts: ``{kind: "thinking" | "content" | "tool_call" | "usage", ...}``.
+
+    *tools* False omits the tool definitions (used for compaction summaries).
+    """
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [
-            {k: v for k, v in msg.items() if k not in _LOCAL_MESSAGE_KEYS} for msg in messages
+            {k: v for k, v in outgoing_message(msg).items() if k not in _LOCAL_MESSAGE_KEYS}
+            for msg in messages
         ],
         "stream": True,
         "stream_options": {"include_usage": True},
-        "tools": TOOL_DEFINITIONS,
     }
+    if tools:
+        payload["tools"] = TOOL_DEFINITIONS
     headers: dict[str, str] = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"

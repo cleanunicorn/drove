@@ -1,0 +1,216 @@
+"""Compaction: which turns are summarised, tool pairing, payloads and saved archives."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from drove.compaction import (
+    SUMMARY_HEADER,
+    TOOL_OUTPUT_DROPPED,
+    TOOL_RESULT_PREVIEW,
+    apply_summary,
+    drop_tool_outputs,
+    outgoing_message,
+    summary_request,
+    summary_span,
+)
+from drove.sessions import list_all_sessions, load_session, new_session, save_session
+from drove.tui.stream import stream_chat_events
+
+
+def tool_turn(n: int, output: str = "x" * 100) -> list[dict]:
+    """One user turn in which the assistant calls a tool and then answers."""
+    call = {"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+    return [
+        {"role": "user", "content": f"question {n}"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": f"c{n}", "content": output},
+        {"role": "assistant", "content": f"answer {n}"},
+    ]
+
+
+def conversation(turns: int, system: str | None = "be brief") -> list[dict]:
+    history = [{"role": "system", "content": system}] if system else []
+    for n in range(1, turns + 1):
+        history += tool_turn(n)
+    return history
+
+
+def assert_paired(history: list[dict]) -> None:
+    """Every tool result follows the assistant message that called it, and vice versa."""
+    open_calls: set[str] = set()
+    for message in history:
+        if message["role"] == "assistant":
+            assert not open_calls, "a tool call lost its result"
+            open_calls = {call["id"] for call in message.get("tool_calls", [])}
+        elif message["role"] == "tool":
+            assert message["tool_call_id"] in open_calls, "a tool result lost its call"
+            open_calls.discard(message["tool_call_id"])
+        else:
+            assert not open_calls, "a tool call lost its result"
+    assert not open_calls
+
+
+def test_span_keeps_system_and_the_latest_two_turns():
+    history = conversation(4)
+    span = summary_span(history)
+    assert span == slice(1, 9)
+    kept = history[span.stop :]
+    assert [m["content"] for m in kept if m["role"] == "user"] == ["question 3", "question 4"]
+
+
+def test_span_keeps_one_turn_when_short_and_none_when_single():
+    assert summary_span(conversation(2)) == slice(1, 5)
+    assert summary_span(conversation(1)) is None
+    assert summary_span([{"role": "system", "content": "s"}]) is None
+    assert summary_span(conversation(3, system=None)) == slice(0, 4)
+
+
+def test_summary_preserves_tool_pairing_and_archives_originals():
+    history = conversation(5)
+    span = summary_span(history)
+    assert span is not None
+    result = apply_summary(history, span, "the gist")
+    assert result.history[0] == {"role": "system", "content": "be brief", "summary": "the gist"}
+    assert result.history[1:] == history[span.stop :]
+    assert result.archived == history[1 : span.stop]
+    assert_paired(result.history)
+    assert_paired(result.archived)
+
+
+def test_summary_without_a_system_prompt_adds_one_leading_system_message():
+    history = conversation(3, system=None)
+    span = summary_span(history)
+    assert span is not None
+    result = apply_summary(history, span, "gist")
+    assert result.history[0] == {"role": "system", "content": "", "summary": "gist"}
+    assert [m["role"] for m in result.history].count("system") == 1
+    assert outgoing_message(result.history[0])["content"] == f"{SUMMARY_HEADER}\ngist"
+
+
+def test_second_compaction_replaces_the_summary_and_feeds_the_old_one_in():
+    history = conversation(4)
+    first = apply_summary(history, summary_span(history), "FIRST")
+    grown = first.history + tool_turn(5) + tool_turn(6)
+    span = summary_span(grown)
+    request = summary_request(grown, span)
+    assert "FIRST" in request[1]["content"]
+    second = apply_summary(grown, span, "SECOND")
+    head = second.history[0]
+    assert head == {"role": "system", "content": "be brief", "summary": "SECOND"}
+    sent = outgoing_message(head)["content"]
+    assert sent == f"be brief\n\n{SUMMARY_HEADER}\nSECOND"
+    assert "FIRST" not in sent
+
+
+def test_summary_request_clips_long_tool_output_and_has_no_tools():
+    history = conversation(1) + tool_turn(2, output="y" * 50_000) + tool_turn(3) + tool_turn(4)
+    request = summary_request(history, summary_span(history))
+    assert [m["role"] for m in request] == ["system", "user"]
+    assert "question 1" in request[1]["content"] and "question 3" not in request[1]["content"]
+    assert len(request[1]["content"]) < TOOL_RESULT_PREVIEW + 2000
+    assert "more characters" in request[1]["content"]
+
+
+def test_drop_tool_outputs_keeps_latest_results_and_pairs():
+    history = conversation(4)
+    result = drop_tool_outputs(history)
+    tools = [m for m in result.history if m["role"] == "tool"]
+    assert [m["content"] for m in tools] == [TOOL_OUTPUT_DROPPED] * 2 + ["x" * 100] * 2
+    assert [m["tool_call_id"] for m in result.archived] == ["c1", "c2"]
+    assert len(result.history) == len(history)
+    assert_paired(result.history)
+    # Already-stubbed results are not archived twice.
+    assert drop_tool_outputs(result.history).archived == []
+
+
+def test_drop_tool_outputs_works_inside_one_long_turn():
+    history = [{"role": "user", "content": "do it"}]
+    for n in range(4):
+        history += tool_turn(n)[1:3]
+    result = drop_tool_outputs(history)
+    assert len(result.archived) == 2
+
+
+async def test_request_payload_joins_summary_and_strips_local_keys():
+    seen: list[dict] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    real = httpx.AsyncClient
+    messages = [
+        {"role": "system", "content": "be brief", "summary": "gist"},
+        {"role": "user", "content": "hi"},
+    ]
+    for tools in (True, False):
+        async for _ in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=messages,
+            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+            tools=tools,
+        ):
+            pass
+    with_tools, without_tools = seen
+    assert with_tools["messages"][0] == {
+        "role": "system",
+        "content": f"be brief\n\n{SUMMARY_HEADER}\ngist",
+    }
+    assert "tools" in with_tools and "tools" not in without_tools
+    assert messages[0]["content"] == "be brief"
+
+
+def test_session_round_trip_keeps_compacted_originals(tmp_path: Path):
+    session = new_session("m", "be brief", endpoint="http://localhost:8080")
+    history = conversation(3)
+    result = apply_summary(history, summary_span(history), "gist")
+    session.messages = result.history
+    session.compactions.append(
+        {
+            "kind": "summary",
+            "at": "2026-01-01T00:00:00",
+            "summary": "gist",
+            "messages": result.archived,
+        }
+    )
+    save_session(tmp_path, session)
+    [loaded] = list_all_sessions(tmp_path)
+    assert loaded.messages == result.history
+    assert loaded.compactions[0]["messages"] == history[1:5]
+    assert loaded.title == "question 1"
+    assert loaded.message_count == 3
+
+
+def test_old_session_files_without_compactions_still_load(tmp_path: Path):
+    path = tmp_path / "old.json"
+    path.write_text(
+        json.dumps({"id": "old", "model": "m", "messages": [{"role": "user", "content": "hi"}]})
+    )
+    session = load_session(path)
+    assert session.compactions == []
+    assert "compactions" not in session.to_dict()
+
+
+@pytest.mark.parametrize(
+    "compactions",
+    [
+        {},
+        [{"kind": "other", "messages": []}],
+        [{"kind": "summary"}],
+        [{"kind": "tools", "messages": [{"role": "nobody"}]}],
+        [{"kind": "summary", "messages": [], "summary": 3}],
+    ],
+)
+def test_malformed_compactions_are_rejected(tmp_path: Path, compactions):
+    path = tmp_path / "bad.json"
+    path.write_text(
+        json.dumps({"id": "bad", "model": "m", "messages": [], "compactions": compactions})
+    )
+    with pytest.raises(ValueError):
+        load_session(path)

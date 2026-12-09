@@ -21,6 +21,8 @@ from drove.tui import ChatApp, ChatInput, Message
         "/theme two names",
         "/theme does-not-exist",
         "/tips invalid",
+        "/compact everything",
+        "/compact tools now",
     ],
 )
 async def test_invalid_command_keeps_draft_and_current_conversation(tmp_path, monkeypatch, draft):

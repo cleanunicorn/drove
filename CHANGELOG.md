@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.22.0 (2026-12-09)
+
 ### Added
 
 - Added `/compact` to `drove chat`: it replaces older turns with a summary

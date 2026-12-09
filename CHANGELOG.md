@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.24.0 (2026-12-09)
+
 ### Changed
 
 - When a model fails to start, the error that reaches `drove chat` and other

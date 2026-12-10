@@ -555,7 +555,9 @@ class Transcript(ScrollableContainer):
     def following(self) -> bool:
         """Whether new output keeps the view pinned to the end."""
         if self.is_anchored:
-            return not self._anchor_released
+            # Textual's private release flag (a user scroll sets it); read defensively so
+            # a Textual upgrade that renames it degrades to "anchored means following".
+            return not getattr(self, "_anchor_released", False)
         return self.scroll_y >= self.max_scroll_y
 
     def follow(self) -> None:

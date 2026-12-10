@@ -58,7 +58,7 @@ ChatApp.pane-on #ctx-meter.visible { display: none; }
 #side-pane .pane-heading:first-of-type { margin-top: 0; }
 #pane-gauge { color: $text-accent; }
 #pane-gauge.-warn { color: $text-warning; text-style: bold; }
-#pane-context, #pane-reply, #pane-notes { color: $text-muted; }
+#pane-context, #pane-reply { color: $text-muted; }
 #pane-notes { margin-top: 1; color: $text-warning; }
 #messages {
     height: 1fr;

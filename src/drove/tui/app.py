@@ -263,6 +263,11 @@ def _command_row(cmd: str, desc: str) -> tuple[str, str, str]:
     return cmd, "", desc
 
 
+def _command_usage_cells(cmd: str, args: str) -> int:
+    """Cells "/cmd ARGS" takes in the menu, including the space before ARGS."""
+    return cell_len(cmd) + (cell_len(args) + 1 if args else 0)
+
+
 def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int) -> Text:
     """One menu row: the typed part underlined, arguments italic, the description dimmed.
 
@@ -274,7 +279,7 @@ def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int) -> T
     row.append(cmd[matched:], style="bold")
     if args:
         row.append(f" {args}", style="italic")
-    row.append(" " * max(2, width - len(cmd) - (len(args) + 1 if args else 0) + 2))
+    row.append(" " * max(2, width - _command_usage_cells(cmd, args) + 2))
     row.append(desc, style="dim")
     return row
 
@@ -2214,7 +2219,8 @@ class ChatApp(App[None]):
             return
         self._autocomplete_mode = "command"
         rows = [_command_row(cmd, desc) for cmd, desc in matches]
-        width = max(12, min(COMMAND_COLUMN_MAX, max(len(cmd) + len(args) for cmd, args, _ in rows)))
+        longest = max(_command_usage_cells(cmd, args) for cmd, args, _ in rows)
+        width = max(12, min(COMMAND_COLUMN_MAX, longest))
         for cmd, args, desc in rows:
             ac.add_option(Option(_command_prompt(cmd, args, desc, typed, width), id=cmd))
         # A fully typed command stays highlighted, so Enter runs what was typed.

@@ -893,3 +893,26 @@ async def test_a_long_activity_never_pushes_the_follow_button_off_screen(tmp_pat
         follow = app.query_one("#follow-output")
         assert follow.region.width > 0
         assert app.screen.region.contains_region(follow.region)
+
+
+def test_slash_menu_descriptions_share_one_column():
+    from drove.tui.app import (
+        COMMAND_COLUMN_MAX,
+        _command_prompt,
+        _command_row,
+        _command_usage_cells,
+    )
+
+    commands = {
+        "/autocompact": "/autocompact [on|off|N%] — summarise older turns",
+        "/new": "Start a new conversation",
+        "/diff": "/diff [all] — file changes",
+    }
+    rows = [_command_row(cmd, desc) for cmd, desc in commands.items()]
+    longest = max(_command_usage_cells(cmd, args) for cmd, args, _ in rows)
+    width = max(12, min(COMMAND_COLUMN_MAX, longest))
+    starts = {
+        len(_command_prompt(cmd, args, desc, "", width).plain) - len(desc)
+        for cmd, args, desc in rows
+    }
+    assert len(starts) == 1  # the longest row with arguments lines up with the rest

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed models failing to start with "spec_ngram_size_n requires a supported
+  n-gram spec_type" when their sidecar sets a different `spec_type` (such as
+  `ngram-cache` or `none`) than `_global.toml`. The n-gram sizes set for the
+  global `spec_type` no longer carry over to a model that switches type, and
+  `drove models config` no longer lists them for that model.
+- Fixed `flash_attn` accepting values llama-server rejects: `drove models config
+  … flash_attn` now refuses anything but `on`, `off` or `auto`, `true`/`false`
+  written in a TOML file are passed as `on`/`off`, and a model whose config still
+  holds another value (such as `none`) fails with a message naming the fix
+  instead of stopping the loaded model and then crashing llama-server.
+
 ## v0.31.0 (2026-12-10)
 
 ### Changed

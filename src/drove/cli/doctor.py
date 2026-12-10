@@ -475,7 +475,7 @@ def _tune_model(
         global_cfg = _load_global_cfg_or_exit(conf.models_dir)
         try:
             current_cfg = load_model_config(primary)
-            effective_cfg = global_cfg.model_copy(update=current_cfg.to_dict())
+            effective_cfg = global_cfg.layered(current_cfg.to_dict())
             backend = detect_backend(primary, effective_cfg)
         except (ValueError, OSError) as exc:
             error(
@@ -928,7 +928,7 @@ def _tune_all_models(
     for entry in entries:
         try:
             cfg = load_model_config(entry.primary)
-            effective_cfg = global_cfg.model_copy(update=cfg.to_dict())
+            effective_cfg = global_cfg.layered(cfg.to_dict())
             backend = detect_backend(entry.primary, effective_cfg)
         except (ValueError, OSError) as exc:
             warning(f"Skipping '{entry.name}': invalid model configuration ({exc}).")

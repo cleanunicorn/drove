@@ -288,8 +288,10 @@ Typing `/` lists built-in and custom commands and skills. Up/Down choose one and
 so you can type it, and `/clear`, `/new` and `/undo` are filled in so a second
 Enter confirms them; typed in full, any of these runs as typed. **Tab** fills in
 any command so you can add arguments. Each row shows the command once, with the part
-you typed underlined, its arguments in italics, and a dimmed description; while the
-list is open the guidance row names its keys instead of showing a tip.
+you typed underlined, its arguments in italics, and a dimmed description. Rows stay
+on one line, ending a description that doesn't fit with `…`; the highlighted command
+shows its whole description, continuing in the description column. While the list
+is open the guidance row names its keys instead of showing a tip.
 
 `/fix-issue 42` then sends `Fix issue #42: reproduce it …`. The file is read
 again each time you use the command (up to 64 KiB), so edits apply without
@@ -359,7 +361,7 @@ the raw count instead, such as `ctx 3.2k`; when the reply reported no token usag
 the meter is hidden. It resets on `/new`, `/clear`, a model switch, a session
 resume, a [compaction](#compacting-the-context), and a stopped or failed reply, and returns with the next reply.
 
-On terminals at least 120 columns wide, **F2** or `/pane` toggles a side pane on the
+On terminals at least 120 columns wide, **F2**, the **`pane`** header button, or `/pane` toggles a side pane on the
 right (`/pane on` and `/pane off` set it directly). It shows the context as a labelled
 gauge, filled to an eighth of a cell with the percentage and `used / total` tokens
 beside it, plus the auto-compaction setting, the model and reasoning choice, the

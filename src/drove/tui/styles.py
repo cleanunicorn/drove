@@ -42,6 +42,9 @@ ChatApp { background: $background; }
 #body { height: 1fr; }
 #conversation { height: 1fr; width: 1fr; }
 /* Side pane (F2, /pane): read-only facts beside the transcript on wide terminals. */
+#toggle-pane { display: none; }
+ChatApp.wide #toggle-pane { display: block; }
+ChatApp.pane-on #toggle-pane { color: $text-accent; text-style: bold; }
 #side-pane {
     display: none;
     width: 34;
@@ -310,6 +313,8 @@ ProjectContextPrompt .message {
     margin: 0 1;
     background: $surface;
     border-left: solid $accent;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 #autocomplete.visible { display: block; }
 

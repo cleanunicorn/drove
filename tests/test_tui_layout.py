@@ -911,8 +911,45 @@ def test_slash_menu_descriptions_share_one_column():
     rows = [_command_row(cmd, desc) for cmd, desc in commands.items()]
     longest = max(_command_usage_cells(cmd, args) for cmd, args, _ in rows)
     width = max(12, min(COMMAND_COLUMN_MAX, longest))
+    prompts = [_command_prompt(cmd, args, desc, "", width) for cmd, args, desc in rows]
     starts = {
-        len(_command_prompt(cmd, args, desc, "", width).plain) - len(desc)
-        for cmd, args, desc in rows
+        len(prompt.plain) - len(desc) for prompt, (_, _, desc) in zip(prompts, rows, strict=True)
     }
     assert len(starts) == 1  # the longest row with arguments lines up with the rest
+    assert all(prompt.no_wrap and prompt.overflow == "ellipsis" for prompt in prompts)
+
+
+def test_a_wrapped_slash_menu_description_stays_in_its_column():
+    from drove.tui.app import _command_description_start, _command_prompt
+
+    desc = "Summarise the older turns of this conversation into one short note"
+    prompt = _command_prompt("/compact", "[tools]", desc, "", 16, wrap=24)
+    first, *rest = prompt.plain.split("\n")
+    start = _command_description_start("/compact", "[tools]", 16)
+    assert first.startswith("/compact [tools]") and len(first) - start <= 24
+    assert rest and all(line[:start].isspace() and len(line) - start <= 24 for line in rest)
+    words = " ".join(line[start:] for line in [first, *rest]).split()
+    assert words == desc.split()  # nothing lost, nothing cut
+
+
+async def test_the_highlighted_slash_command_shows_its_whole_description(tmp_path):
+    long = "Do something useful with a description far too long for one line of the menu"
+    app = chat(tmp_path)
+    async with app.run_test(size=(70, 30)) as pilot:
+        await pilot.pause()
+        app._show_autocomplete([("/one", long), ("/two", long)], "/")
+        await pilot.pause()
+        await pilot.pause()
+        options = app.query_one("#autocomplete", OptionList)
+
+        def lines(index: int) -> list[str]:
+            return options.get_option_at_index(index).prompt.plain.split("\n")
+
+        assert len(lines(0)) > 1  # highlighted: the whole description, wrapped
+        assert " ".join(" ".join(lines(0)).split()[1:]) == long
+        assert len(lines(1)) == 1  # the rest stay one line, cut with an ellipsis
+        await pilot.press("down")
+        await pilot.pause()
+        assert options.highlighted == 1
+        assert len(lines(0)) == 1
+        assert len(lines(1)) > 1

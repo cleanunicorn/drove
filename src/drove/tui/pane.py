@@ -98,6 +98,9 @@ class SidePane(VerticalScroll, can_focus=False):
         elif used is not None:
             gauge.display = False
             context = f"{_tokens(used)} tokens · size unknown"
+        elif total:
+            gauge.display = False
+            context = f"Not reported yet\nWindow {_tokens(total)} tokens"
         else:
             gauge.display = False
             context = "Not reported yet"

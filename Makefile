@@ -9,6 +9,8 @@ LAUNCHD_LABEL := dev.drove.server
 LAUNCHD_PLIST := $(HOME)/Library/LaunchAgents/$(LAUNCHD_LABEL).plist
 LAUNCHD_LOG := $(HOME)/Library/Logs/drove/server.log
 
+# DROVE_PYTHON and DROVE_EXTRAS are mirrored by drove upgrade's defaults
+# (src/drove/cli/upgrade.py); tests/test_cli_upgrade.py keeps them in sync.
 DROVE_PYTHON ?= 3.14
 # Extras installed by default: speech-to-text + Apple Silicon MLX (the mlx
 # extra uses a darwin/arm64 environment marker, so Linux skips it automatically).

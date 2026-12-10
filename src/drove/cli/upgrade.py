@@ -1,0 +1,589 @@
+"""``drove upgrade`` — update the installed drove uv tool."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _package_version
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import url2pathname
+
+import typer
+from rich.text import Text
+
+from drove.cli.output import console, error, info, success, warning
+from drove.launchd import LAUNCHD_LABEL, default_plist_path
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_REPO_URL = "https://github.com/cleanunicorn/drove.git"
+# Mirror the Makefile's DROVE_PYTHON and DROVE_EXTRAS so `drove upgrade` without a
+# receipt installs what `make install` would; tests/test_cli_upgrade.py checks they match.
+DEFAULT_PYTHON = "3.14"
+DEFAULT_EXTRAS: tuple[str, ...] = ("asr", "mlx")
+
+_URL_PREFIXES = ("git+", "https://", "http://", "ssh://", "file://", "git@")
+# uv lists the removed (``- drove==…``) and installed (``+ drove==…``) packages;
+# only the ``+`` line names the revision that is now installed.
+_INSTALLED_REV_RE = re.compile(
+    r"^\s*\+\s*drove==\S+\s+\(from git\+[^)]*@([0-9a-f]{7,40})\)", re.MULTILINE
+)
+
+
+@dataclass(frozen=True)
+class ToolReceipt:
+    """Parsed metadata from ``uv-receipt.toml`` for an installed ``drove`` tool."""
+
+    receipt_path: Path
+    python: str | None = None
+    extras: tuple[str, ...] = ()
+    git_url: str | None = None
+    directory: str | None = None
+    editable: str | None = None
+    with_requirements: tuple[str, ...] = ()
+    with_editables: tuple[str, ...] = ()
+    install_path: Path | None = None
+
+
+def _find_uv() -> str | None:
+    """Locate the ``uv`` executable on PATH or alongside ``drove``."""
+    found = shutil.which("uv")
+    if found:
+        return found
+
+    candidates: list[Path] = []
+    if sys.argv and sys.argv[0]:
+        try:
+            candidates.append(Path(sys.argv[0]).resolve().parent / "uv")
+        except OSError:
+            pass
+    candidates.append(Path.home() / ".local" / "bin" / "uv")
+
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _find_receipt_path(uv_bin: str) -> Path | None:
+    """Find ``uv-receipt.toml`` for the active or installed ``drove`` tool."""
+    in_prefix = Path(sys.prefix) / "uv-receipt.toml"
+    if in_prefix.is_file():
+        return in_prefix
+
+    try:
+        proc = subprocess.run(
+            [uv_bin, "tool", "dir"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        proc = None
+
+    if proc is not None and proc.returncode == 0:
+        tool_dir = proc.stdout.strip()
+        if tool_dir:
+            candidate = Path(tool_dir) / "drove" / "uv-receipt.toml"
+            if candidate.is_file():
+                return candidate
+
+    fallback = Path.home() / ".local" / "share" / "uv" / "tools" / "drove" / "uv-receipt.toml"
+    if fallback.is_file():
+        return fallback
+    return None
+
+
+def _git_receipt_to_pep508_url(raw_git: str) -> str:
+    """Convert a ``uv-receipt.toml`` ``git`` URL (with optional ``?rev=``) to PEP 508."""
+    parts = urlsplit(raw_git)
+    base = parts._replace(query="", fragment="").geturl()
+    params = parse_qs(parts.query)
+    for key in ("rev", "tag", "branch"):
+        values = params.get(key)
+        if values and values[0]:
+            return f"{base}@{values[0]}"
+    return base
+
+
+def _receipt_extras(item: dict[str, Any]) -> list[str]:
+    raw_extras = item.get("extras")
+    if not isinstance(raw_extras, list):
+        return []
+    return [e.strip() for e in raw_extras if isinstance(e, str) and e.strip()]
+
+
+def _format_with_editable(item: dict[str, Any]) -> str | None:
+    """Rebuild a ``--with-editable`` path (with extras) from an editable receipt entry."""
+    path = item.get("editable")
+    if not isinstance(path, str) or not path.strip():
+        return None
+    extras = _receipt_extras(item)
+    return f"{path.strip()}[{','.join(extras)}]" if extras else path.strip()
+
+
+def _format_with_requirement(item: dict[str, Any]) -> str | None:
+    """Rebuild a ``--with`` requirement string from a non-drove receipt entry."""
+    name = item.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    extras = _receipt_extras(item)
+    base = f"{name}[{','.join(extras)}]" if extras else name
+
+    git_val = item.get("git")
+    if isinstance(git_val, str) and git_val:
+        return f"{base} @ git+{_git_receipt_to_pep508_url(git_val)}"
+
+    url_val = item.get("url")
+    if isinstance(url_val, str) and url_val:
+        return f"{base} @ {url_val}"
+
+    dir_val = item.get("directory")
+    if isinstance(dir_val, str) and dir_val:
+        return f"{base} @ {Path(dir_val).expanduser().resolve().as_uri()}"
+
+    specifier = item.get("specifier")
+    if isinstance(specifier, str) and specifier:
+        return f"{base}{specifier}"
+
+    return base
+
+
+def _parse_receipt(receipt_path: Path) -> ToolReceipt | None:
+    """Parse ``uv-receipt.toml``, returning ``None`` if unreadable or malformed."""
+    try:
+        data = tomllib.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        logger.debug("Could not parse uv receipt at %s: %s", receipt_path, exc)
+        return None
+
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return None
+
+    raw_python = tool.get("python")
+    python = raw_python.strip() if isinstance(raw_python, str) and raw_python.strip() else None
+
+    extras: tuple[str, ...] = ()
+    git_url: str | None = None
+    directory: str | None = None
+    editable: str | None = None
+    with_reqs: list[str] = []
+    with_editables: list[str] = []
+    found_drove = False
+
+    raw_reqs = tool.get("requirements")
+    if isinstance(raw_reqs, list):
+        for item in raw_reqs:
+            if not isinstance(item, dict):
+                continue
+            if item.get("name") == "drove" and not found_drove:
+                found_drove = True
+                raw_extras = item.get("extras")
+                if isinstance(raw_extras, list):
+                    extras = tuple(
+                        e.strip() for e in raw_extras if isinstance(e, str) and e.strip()
+                    )
+                if isinstance(item.get("git"), str) and item["git"].strip():
+                    git_url = item["git"].strip()
+                if isinstance(item.get("directory"), str) and item["directory"].strip():
+                    directory = item["directory"].strip()
+                if isinstance(item.get("editable"), str) and item["editable"].strip():
+                    editable = item["editable"].strip()
+            elif (editable_path := _format_with_editable(item)) is not None:
+                with_editables.append(editable_path)
+            else:
+                formatted = _format_with_requirement(item)
+                if formatted:
+                    with_reqs.append(formatted)
+
+    if not found_drove:
+        return None
+
+    install_path: Path | None = None
+    raw_entrypoints = tool.get("entrypoints")
+    if isinstance(raw_entrypoints, list):
+        for entry in raw_entrypoints:
+            if isinstance(entry, dict) and entry.get("name") == "drove":
+                raw_path = entry.get("install-path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    install_path = Path(raw_path.strip())
+                    break
+
+    return ToolReceipt(
+        receipt_path=receipt_path,
+        python=python,
+        extras=extras,
+        git_url=git_url,
+        directory=directory,
+        editable=editable,
+        with_requirements=tuple(with_reqs),
+        with_editables=tuple(with_editables),
+        install_path=install_path,
+    )
+
+
+def _parse_extras_option(raw: str) -> tuple[str, ...]:
+    """Normalize a comma-separated ``--extras`` option value."""
+    seen: list[str] = []
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return tuple(seen)
+
+
+def _normalize_git_url(raw_url: str) -> str:
+    """Normalize ``git+...`` and SCP-style ``git@host:path`` URLs for PEP 508."""
+    url = raw_url[4:] if raw_url.startswith("git+") else raw_url
+    if url.startswith("git@"):
+        host_and_path = url[4:]
+        if ":" not in host_and_path:
+            raise ValueError(f"Invalid SSH Git URL: {raw_url}")
+        host, path = host_and_path.split(":", 1)
+        if not host or not path:
+            raise ValueError(f"Invalid SSH Git URL: {raw_url}")
+        url = f"ssh://git@{host}/{path.lstrip('/')}"
+    return url
+
+
+def _file_url_exists(url: str) -> bool:
+    """Return True if a ``file://`` URL still points to an existing local path."""
+    parsed = urlsplit(url)
+    local_path = Path(url2pathname(parsed.path))
+    return local_path.exists()
+
+
+def _build_package_spec(
+    repo: str | None,
+    *,
+    receipt: ToolReceipt | None,
+    extras: tuple[str, ...],
+    ref: str | None,
+) -> tuple[str, str, bool]:
+    """Build ``(package_spec, display_source, needs_git)`` for ``uv tool install``."""
+    cleaned_ref: str | None = None
+    if ref is not None:
+        cleaned_ref = ref.strip()
+        if not cleaned_ref:
+            raise ValueError("--ref cannot be empty.")
+
+    pkg_name = f"drove[{','.join(extras)}]" if extras else "drove"
+
+    if repo is not None:
+        raw_repo = repo.strip()
+        if not raw_repo:
+            raise ValueError("--repo cannot be empty.")
+        if raw_repo.startswith(_URL_PREFIXES):
+            url = _normalize_git_url(raw_repo)
+            parsed = urlsplit(url)
+            url = parsed._replace(query="", fragment="").geturl()
+            if cleaned_ref and "@" in parsed.path:
+                raise ValueError(
+                    "Repository URL already includes a '@ref'; omit --ref or pass a base URL."
+                )
+            target_url = f"{url}@{cleaned_ref}" if cleaned_ref else url
+            return f"{pkg_name} @ git+{target_url}", target_url, True
+
+        local_dir = Path(raw_repo).expanduser()
+        if not local_dir.is_dir():
+            raise ValueError(f"Repository directory not found: {local_dir}")
+        resolved = local_dir.resolve()
+        if cleaned_ref:
+            target_url = f"{resolved.as_uri()}@{cleaned_ref}"
+            return f"{pkg_name} @ git+{target_url}", f"{resolved}@{cleaned_ref}", True
+        spec = f"{resolved}[{','.join(extras)}]" if extras else str(resolved)
+        return spec, str(resolved), False
+
+    base_url = DEFAULT_REPO_URL
+    if receipt is not None and receipt.git_url:
+        candidate = urlsplit(receipt.git_url)._replace(query="", fragment="").geturl()
+        if not candidate.startswith("file://") or _file_url_exists(candidate):
+            base_url = candidate
+
+    target_url = f"{base_url}@{cleaned_ref}" if cleaned_ref else base_url
+    return f"{pkg_name} @ git+{target_url}", target_url, True
+
+
+def _current_version() -> str | None:
+    try:
+        return _package_version("drove")
+    except PackageNotFoundError:
+        return None
+
+
+def _probe_installed_version(uv_bin: str, previous_receipt: ToolReceipt | None) -> str | None:
+    """Run ``drove --version`` on the newly installed tool binary."""
+    receipt_path = _find_receipt_path(uv_bin)
+    new_receipt = _parse_receipt(receipt_path) if receipt_path else None
+
+    candidates: list[Path] = []
+    if new_receipt and new_receipt.install_path:
+        candidates.append(new_receipt.install_path)
+    if receipt_path:
+        candidates.append(receipt_path.parent / "bin" / "drove")
+    if previous_receipt and previous_receipt.install_path:
+        candidates.append(previous_receipt.install_path)
+    which_drove = shutil.which("drove")
+    if which_drove:
+        candidates.append(Path(which_drove))
+
+    for binary in candidates:
+        if not binary.is_file():
+            continue
+        try:
+            proc = subprocess.run(
+                [str(binary), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except OSError, subprocess.TimeoutExpired:
+            continue
+        if proc.returncode == 0:
+            line = proc.stdout.strip().splitlines()
+            if line:
+                first = line[0].strip()
+                return first.removeprefix("drove ").strip() or None
+    return None
+
+
+def _extract_installed_revision(stderr: str) -> str | None:
+    """Extract the 7-char short commit hash from uv's install output when present."""
+    match = _INSTALLED_REV_RE.search(stderr)
+    if match:
+        return match.group(1)[:7]
+    return None
+
+
+def _run_streaming(cmd: list[str]) -> tuple[int, str]:
+    """Run ``cmd``, echoing each output line to stderr as it arrives; return code and output."""
+    out = console(stderr=True)
+    captured: list[str] = []
+    with subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    ) as proc:
+        for line in proc.stdout or ():
+            captured.append(line)
+            if line.strip():
+                out.print(Text("  " + line.rstrip(), style="dim"), soft_wrap=True)
+    return proc.returncode, "".join(captured)
+
+
+def _summarize_uv_failure(output: str) -> str:
+    """Pick a concise, single-screen failure explanation from uv output."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return "no error output captured."
+    error_lines = [line for line in lines if line.lower().startswith(("error:", "caused by:"))]
+    chosen = error_lines[:3] if error_lines else lines[-3:]
+    return " ".join(chosen)
+
+
+def _restart_hint(home: Path | None = None) -> str:
+    """Return an actionable server restart hint tailored to any installed user service."""
+    base = home if home is not None else Path.home()
+    systemd_unit = base / ".config" / "systemd" / "user" / "drove.service"
+    if systemd_unit.is_file():
+        return (
+            "Restart the background service to use the updated binary: "
+            "systemctl --user restart drove.service"
+        )
+    if default_plist_path(base).is_file():
+        return (
+            "Restart the background service to use the updated binary: "
+            f"launchctl kickstart -k gui/$(id -u)/{LAUNCHD_LABEL}"
+        )
+    return "Restart any running drove server to use the updated binary."
+
+
+def upgrade(
+    ref: Annotated[
+        str | None,
+        typer.Option(
+            "--ref",
+            help="Git branch, tag, or commit to install (default: latest main).",
+        ),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option(
+            "--repo",
+            help="Git repository URL or local checkout directory to install from.",
+        ),
+    ] = None,
+    extras: Annotated[
+        str | None,
+        typer.Option(
+            "--extras",
+            help=(
+                "Comma-separated package extras to install "
+                "(default: preserve installed extras, or 'asr,mlx'; pass '' for none)."
+            ),
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            "-f",
+            help="Replace an editable development install with a standalone tool install.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            "-n",
+            help="Print the uv upgrade command without running it.",
+        ),
+    ] = False,
+) -> None:
+    """Upgrade the installed drove tool to the latest main branch on GitHub.
+
+    Reinstalls drove with uv, keeping the installed extras (such as asr and mlx),
+    Python version, and any extra --with packages recorded in uv's tool receipt.
+    A copy installed from a local checkout (make install) is replaced by the
+    GitHub version; pass --repo to install from a checkout instead.
+
+    Examples:
+
+        drove upgrade
+
+        drove upgrade --ref v0.28.0
+
+        drove upgrade --dry-run
+    """
+    uv_bin = _find_uv()
+    if uv_bin is None:
+        error(
+            "uv was not found on PATH.",
+            next_step="Install uv from https://docs.astral.sh/uv/ and re-run drove upgrade.",
+        )
+        raise typer.Exit(1)
+
+    receipt_path = _find_receipt_path(uv_bin)
+    receipt = _parse_receipt(receipt_path) if receipt_path else None
+
+    if receipt is not None and receipt.editable is not None and repo is None and not force:
+        error(
+            f"drove is installed in editable mode from {receipt.editable}.",
+            next_step=(
+                "Update that checkout with git pull, or run drove upgrade --force "
+                "to replace it with a standalone install."
+            ),
+        )
+        raise typer.Exit(1)
+
+    if extras is not None:
+        selected_extras = _parse_extras_option(extras)
+    elif receipt is not None:
+        selected_extras = receipt.extras
+    else:
+        selected_extras = DEFAULT_EXTRAS
+
+    python_version = (receipt.python if receipt and receipt.python else None) or DEFAULT_PYTHON
+
+    try:
+        package_spec, display_source, needs_git = _build_package_spec(
+            repo,
+            receipt=receipt,
+            extras=selected_extras,
+            ref=ref,
+        )
+    except ValueError as exc:
+        error(
+            str(exc),
+            next_step="Check --repo and --ref (for example: drove upgrade --ref v0.28.0).",
+        )
+        raise typer.Exit(2) from None
+
+    if repo is None and receipt is not None and receipt.directory is not None:
+        warning(
+            f"drove was installed from the local checkout {receipt.directory}; "
+            "installing from GitHub instead (pass --repo to keep using a checkout)."
+        )
+    elif receipt is None:
+        warning(
+            "No uv tool install of drove was found; installing drove as a new uv tool.",
+            next_step="Remove any pip or pipx copy of drove so the uv tool is the one on PATH.",
+        )
+
+    if needs_git and not dry_run and shutil.which("git") is None:
+        error(
+            "git was not found on PATH.",
+            next_step="Install git and re-run drove upgrade.",
+        )
+        raise typer.Exit(1)
+
+    cmd: list[str] = [
+        uv_bin,
+        "tool",
+        "install",
+        "--force",
+        "--upgrade",
+        "--reinstall-package",
+        "drove",
+        "--python",
+        python_version,
+    ]
+    if receipt is not None:
+        for extra_req in receipt.with_requirements:
+            cmd.extend(["--with", extra_req])
+        for editable_path in receipt.with_editables:
+            cmd.extend(["--with-editable", editable_path])
+    cmd.append(package_spec)
+
+    if dry_run:
+        typer.echo(shlex.join(cmd))
+        return
+
+    previous_version = _current_version()
+    info(f"Upgrading drove from {display_source} ...")
+    logger.debug("Running upgrade command: %s", shlex.join(cmd))
+
+    try:
+        returncode, output = _run_streaming(cmd)
+    except OSError as exc:
+        error(
+            f"Could not run uv: {exc}",
+            next_step="Verify your uv installation and permissions, then retry.",
+        )
+        raise typer.Exit(1) from exc
+
+    if returncode != 0:
+        summary = _summarize_uv_failure(output)
+        error(
+            f"Upgrade failed (uv exited with {returncode}): {summary}",
+            next_step="Check your network connection and the repository or ref, then retry.",
+        )
+        raise typer.Exit(1)
+
+    new_version = _probe_installed_version(uv_bin, receipt)
+    short_rev = _extract_installed_revision(output)
+    rev_suffix = f" ({short_rev})" if short_rev else ""
+
+    if previous_version and new_version and previous_version != new_version:
+        message = f"Upgraded drove from {previous_version} to {new_version}{rev_suffix}."
+    elif new_version:
+        message = f"Updated drove to {new_version}{rev_suffix}."
+    else:
+        message = f"Updated drove from {display_source}{rev_suffix}."
+
+    success(message, next_step=_restart_hint())

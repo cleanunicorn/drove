@@ -519,7 +519,8 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `drove chat -p`), `test_session_export.py`, `test_cli_sessions.py` and
   `test_tui_sessions.py` (continue, rename, fork, export, picker directory
   filter), `test_tui_clipboard.py` (native OS + OSC52 chat clipboard),
-  `test_tui_follow.py` (transcript follow mode and the new-output indicator), plus
+  `test_tui_follow.py` (transcript follow mode and the new-output indicator),
+  `test_tui_activity.py` (reply phases, elapsed time, stall and cold-start reporting), plus
   `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).
   the bar).

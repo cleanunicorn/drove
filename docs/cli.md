@@ -146,7 +146,11 @@ leaves the active model unchanged.
 
 Use `/sessions` to search and resume saved conversations across all models for the
 current endpoint (filter by name, message preview, model name, directory, or date;
-press **Ctrl+R** to rename and **Ctrl+X** to delete a saved conversation). Resuming a
+press **Ctrl+R** to rename and **Ctrl+X** to delete a saved conversation). Deleting
+removes the file for good, so the first Ctrl+X names the conversation in the hint row
+and a second Ctrl+X on the same row deletes it; Esc, moving to another row, or changing
+the filter takes the question back. The conversation title comes right after the date,
+and the Model column omits the provider path (the filter still matches it). Resuming a
 conversation from another model switches the active model automatically. The
 picker opens on conversations started in the current directory, plus older ones
 saved before drove recorded directories; press **Ctrl+T** to show all directories,
@@ -282,7 +286,9 @@ Typing `/` lists built-in and custom commands and skills. Up/Down choose one and
 (`/rename`, or a custom command whose text uses `$ARGUMENTS`) is filled in instead
 so you can type it, and `/clear`, `/new` and `/undo` are filled in so a second
 Enter confirms them; typed in full, any of these runs as typed. **Tab** fills in
-any command so you can add arguments.
+any command so you can add arguments. Each row shows the command once, with the part
+you typed underlined, its arguments in italics, and a dimmed description; while the
+list is open the guidance row names its keys instead of showing a tip.
 
 `/fix-issue 42` then sends `Fix issue #42: reproduce it …`. The file is read
 again each time you use the command (up to 64 KiB), so edits apply without
@@ -316,11 +322,20 @@ new files.
 Chat keeps the toolbar and composer to one row each, with a single line separating
 input from the conversation. Messages use a narrow role marker and minimal padding.
 The **Info** button (or `/info`) opens model, endpoint, session, timing and context
-details on demand. Token counts appear only when the endpoint reports usage; unknown
+details on demand, grouped under **Model**, **Conversation**, **Context** and **Last
+reply** in a dialog sized to its content. Token counts appear only when the endpoint reports usage; unknown
 counts are labeled **Not reported**. Reply speed is received chunks/s, not tokens/s.
 The activity row appears only while replying, running a tool, stopping, or managing
 queued messages; while the model writes a tool call it names that tool, and while a
-tool runs it names the tool and its elapsed seconds.
+tool runs it names the tool and its elapsed seconds. A reply moves through **Waiting
+for the first token…** (or **Cold start: loading the model…** when the endpoint's
+model list reported the model as not loaded), **Thinking…** and **Replying…**, with
+the seconds since you sent it. The small marker before the phase advances once per
+streamed event, not on a timer, so it stops when data stops; after 5 seconds without
+data the row adds `· no data Ns`. With `TEXTUAL_ANIMATIONS=none` the marker stays
+still. Chat shows no percentage bars for these waits: neither the endpoint nor the
+model reports how far a load or a reply has progressed, and the context meter is the
+only measured fraction.
 
 The transcript follows new output only while you are at its end. Scroll back during a
 reply and the view stays where you put it; the activity row shows **↓ new output**

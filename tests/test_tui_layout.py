@@ -832,3 +832,64 @@ async def test_stopped_state_survives_a_truncated_heading(tmp_path):
     bubble = Message("assistant", "partial", stopped=True, model=long_model)
     # The state leads, so cutting a long model id at the end never hides it.
     assert bubble._heading_text().startswith("● Stopped · org/")
+
+
+async def test_slash_menu_shows_usage_once_and_names_its_keys(tmp_path):
+    app = chat(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        tip = app.query_one("#guidance-label", Label).render().plain
+        app.query_one(ChatInput).insert("/th")
+        await pilot.pause()
+        options = app.query_one("#autocomplete", OptionList)
+        prompt = options.get_option_at_index(0).prompt
+        assert options.get_option_at_index(0).id == "/thinking"
+        # The name appears once, its arguments beside it, then what it does.
+        assert prompt.plain.startswith("/thinking [on|off|show|fold|hide]")
+        assert prompt.plain.count("/thinking") == 1
+        assert prompt.plain.rstrip().endswith("model thinking and how it shows")
+        styles = {str(span.style) for span in prompt.spans}
+        assert "bold underline" in styles  # the typed "/th"
+        assert "dim" in styles
+        # Enter and Tab act on the menu now: the guidance row says so.
+        legend = app.query_one("#guidance-label", Label).render().plain
+        assert legend == "↑↓ choose · Enter run · Tab fill in · Esc close"
+        assert not app.query_one("#dismiss-tip").display
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.query_one("#guidance-label", Label).render().plain == tip
+
+
+async def test_info_groups_details_and_fits_its_content(tmp_path):
+    app = chat(tmp_path)
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.click("#chat-details")
+        await pilot.pause()
+        text = app.screen.query_one("#details-content", Label).render().plain
+        headings = [line for line in text.splitlines() if line.startswith("── ")]
+        assert headings == [
+            "── Model ──",
+            "── Conversation ──",
+            "── Context ──",
+            "── Last reply ──",
+        ]
+        # Tall enough to show everything without scrolling on a 50-row terminal.
+        scroll = app.screen.query_one("#details-scroll")
+        assert scroll.max_scroll_y == 0
+        assert app.screen.region.contains_region(app.screen.query_one("#close-details").region)
+
+
+@pytest.mark.parametrize("width", [40, 80])
+async def test_a_long_activity_never_pushes_the_follow_button_off_screen(tmp_path, width):
+    app = chat(tmp_path)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await pilot.pause()
+        app.query_one("#status-bar").add_class("visible")
+        app.query_one("#activity-label", Label).update(
+            "Running pytest tests/test_proxy.py -k 'restart and health' -x --tb=short… 12s"
+        )
+        app.query_one("#follow-output").add_class("visible")
+        await pilot.pause()
+        await pilot.pause()
+        follow = app.query_one("#follow-output")
+        assert follow.region.width > 0
+        assert app.screen.region.contains_region(follow.region)

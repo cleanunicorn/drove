@@ -12,6 +12,12 @@ def _offline_context_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("drove.tui.fetch_context_length", unknown)
 
+    async def not_reported(base_url: str, api_key: str | None, model: str) -> None:
+        return None
+
+    # Turn start asks whether the model is loaded (cold start); a real drove may be on :8080.
+    monkeypatch.setattr("drove.tui.fetch_model_loaded", not_reported)
+
 
 @pytest.fixture(autouse=True)
 def _config_in_tmp(

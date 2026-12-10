@@ -102,6 +102,9 @@ class SessionPicker(ModalScreen[Session | None]):
         self._cwd = cwd
         self._all_directories = cwd is None
         self.renamed: dict[tuple[str, str], str | None] = {}
+        # (model, id) of the conversation the first Ctrl+X asked about; a second Ctrl+X
+        # on the same row deletes it. Any move, filter or scope change disarms it.
+        self._pending_delete: tuple[str, str] | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="session-dialog"):
@@ -121,7 +124,8 @@ class SessionPicker(ModalScreen[Session | None]):
     def _show_columns(self) -> None:
         table = self.query_one("#session-table", DataTable)
         table.clear(columns=True)
-        table.add_columns("Updated", "Model", "Turns", "Conversation")
+        # The title is what people scan for: it comes right after the date.
+        table.add_columns("Updated", "Conversation", "Model", "Turns")
         if self._all_directories:
             table.add_column("Directory")
         scope = "all directories" if self._all_directories else "this directory"
@@ -137,6 +141,7 @@ class SessionPicker(ModalScreen[Session | None]):
 
     def _filter(self, query: str) -> None:
         needle = query.strip().casefold()
+        self._pending_delete = None
         table = self.query_one("#session-table", DataTable)
         prev_key: tuple[str, str] | None = None
         if 0 <= table.cursor_row < len(self._visible):
@@ -159,11 +164,13 @@ class SessionPicker(ModalScreen[Session | None]):
         table.clear()
         for s in self._visible:
             date = s.updated_at[:16].replace("T", " ")
-            model_label = f"● {s.model}" if s.model == self._current_model else s.model
+            # The provider path costs the title its room; the filter still matches it.
+            short = s.model.rsplit("/", 1)[-1]
+            model_label = f"● {short}" if s.model == self._current_model else short
             title = s.title
             if s.endpoint is None:
                 title = f"{title} [legacy]"
-            row: list[Text | str] = [date, Text(model_label), str(s.message_count), Text(title)]
+            row: list[Text | str] = [date, Text(title), Text(model_label), str(s.message_count)]
             if self._all_directories:
                 row.append(Text(_short_dir(s.cwd)))
             table.add_row(*row)
@@ -177,6 +184,14 @@ class SessionPicker(ModalScreen[Session | None]):
         self._update_hint()
 
     def _update_hint(self) -> None:
+        pending = self._pending_target()
+        if pending is not None:
+            # The action leads: a narrow dialog cuts the end of the hint, not the keys.
+            text = f"Ctrl+X again deletes the file · Esc keeps it · “{pending.title}”"
+            self.query_one("#session-hint", Label).update(text)
+            self.query_one("#session-hint", Label).add_class("-confirm")
+            return
+        self.query_one("#session-hint", Label).remove_class("-confirm")
         scope = ""
         if self._cwd is not None:
             scope = "Ctrl+T this dir · " if self._all_directories else "Ctrl+T all dirs · "
@@ -189,6 +204,17 @@ class SessionPicker(ModalScreen[Session | None]):
         else:
             text = "No matching conversations · Esc cancel"
         self.query_one("#session-hint", Label).update(text)
+
+    def _pending_target(self) -> Session | None:
+        target = self._selected()
+        if target is None or self._pending_delete != (target.model, target.id):
+            return None
+        return target
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if self._pending_delete is not None and self._pending_target() is None:
+            self._pending_delete = None
+            self._update_hint()
 
     def _selected(self) -> Session | None:
         idx = self.query_one("#session-table", DataTable).cursor_row
@@ -212,6 +238,11 @@ class SessionPicker(ModalScreen[Session | None]):
             self.dismiss(self._visible[idx])
 
     def action_dismiss_none(self) -> None:
+        if self._pending_delete is not None:
+            # Esc first takes back an armed delete; the next Esc closes the picker.
+            self._pending_delete = None
+            self._update_hint()
+            return
         self.dismiss(None)
 
     def action_select(self) -> None:
@@ -250,6 +281,12 @@ class SessionPicker(ModalScreen[Session | None]):
         if target.id == self._active_session_id and target.model == self._current_model:
             self.notify("Cannot delete the currently open conversation.", severity="warning")
             return
+        if self._pending_delete != (target.model, target.id):
+            # Deleting removes the file for good: name the target and ask once more.
+            self._pending_delete = (target.model, target.id)
+            self._update_hint()
+            return
+        self._pending_delete = None
         try:
             delete_session(self._sessions_dir, target)
         except OSError, ValueError:

@@ -393,7 +393,7 @@ async def test_allow_always_save_failure_warns_and_keeps_the_session_grant(tmp_p
         ("The approval could not be saved to config; it applies to this session.", "warning")
     ]
     # The toast fades; Info keeps the warning for the rest of the run.
-    assert "Warnings this run:" in app._details_text()
+    assert "── Warnings this run ──" in app._details_text()
     assert "The approval could not be saved to config" in app._details_text()
     # The session grant still holds: the same read does not ask again.
     assert await app._tool_allowed("read_file", target)

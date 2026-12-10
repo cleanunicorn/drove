@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import threading
+import time
 from collections import deque
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
@@ -236,6 +237,57 @@ def _parse_auto_compact_arg(arg: str) -> tuple[bool | None, float | None] | None
     return None
 
 
+#: Pulse frames: one step per streamed event, so a stalled stream stops moving.
+PULSE_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+#: Shown before the first event: nothing has arrived yet.
+PULSE_IDLE = "○"
+#: Seconds without a streamed event before the activity row says so.
+QUIET_AFTER_SECONDS = 5
+
+
+#: The slash menu's command column never grows past this many cells.
+COMMAND_COLUMN_MAX = 24
+#: Key legend shown in the guidance row while the autocomplete menu is open.
+AUTOCOMPLETE_KEYS = {
+    "command": "↑↓ choose · Enter run · Tab fill in · Esc close",
+    "file": "↑↓ choose · Enter or Tab insert · Esc close",
+}
+
+
+def _command_row(cmd: str, desc: str) -> tuple[str, str, str]:
+    """Split "/cmd ARGS — what it does" into (cmd, ARGS, what it does)."""
+    usage, sep, rest = desc.partition(" — ")
+    if sep and (usage == cmd or usage.startswith(f"{cmd} ")):
+        return cmd, usage[len(cmd) :].strip(), rest
+    return cmd, "", desc
+
+
+def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int) -> Text:
+    """One menu row: the typed part underlined, arguments italic, the description dimmed.
+
+    Built from Text pieces, never markup: custom command descriptions come from files.
+    """
+    matched = len(typed) if typed and cmd.startswith(typed) else 0
+    row = Text()
+    row.append(cmd[:matched], style="bold underline")
+    row.append(cmd[matched:], style="bold")
+    if args:
+        row.append(f" {args}", style="italic")
+    row.append(" " * max(2, width - len(cmd) - (len(args) + 1 if args else 0) + 2))
+    row.append(desc, style="dim")
+    return row
+
+
+def _phase_text(turn: ChatTurn) -> str:
+    if turn.phase == "thinking":
+        return "Thinking…"
+    if turn.phase == "replying":
+        return "Replying…"
+    if turn.cold:
+        return "Cold start: loading the model…"
+    return "Waiting for the first token…"
+
+
 def _format_threshold(threshold: float) -> str:
     return f"{threshold * 100:g}%"
 
@@ -262,6 +314,15 @@ class ChatTurn:
     # The user message that started this turn; its file snapshot id is stored on it.
     user_message: dict[str, Any] | None = None
     snapshot_task: asyncio.Task[tuple[str | None, str | None]] | None = None
+    # What the activity row reports: "waiting" until the first streamed event, then
+    # "thinking" or "replying"; cold when the endpoint said the model was not loaded.
+    phase: str = "waiting"
+    cold: bool = False
+    last_event_at: float | None = None
+    # When the turn was created, on the plain clock, for the activity row's elapsed time.
+    created_at: float = field(default_factory=time.monotonic)
+    # Advances once per streamed event, so the pulse moves only when data arrives.
+    pulse: int = 0
 
 
 @dataclass
@@ -367,6 +428,8 @@ class ChatApp(App[None]):
         self._tool_seconds = 0
         # Ctrl+O: tool entries open with full output, for the whole app run.
         self._tool_output_expanded = False
+        # The turn whose phase the activity row shows (pulse and elapsed beside it).
+        self._activity_phase: ChatTurn | None = None
         # Warnings shown as toasts, kept so Info can show them after the toast fades.
         self._warnings: deque[str] = deque(maxlen=WARNINGS_KEPT)
         self._completed_hints: set[ChatHint] = set()
@@ -506,7 +569,9 @@ class ChatApp(App[None]):
         yield FindBar()
         yield Vertical(id="approval-slot")
         with Horizontal(id="status-bar"):
+            yield Label("", id="activity-pulse", markup=False)
             yield Label("", id="activity-label", markup=False)
+            yield Label("", id="activity-elapsed", markup=False)
             yield Label("", id="status-label", markup=False)
             yield Button(
                 "↓ new output",
@@ -681,6 +746,8 @@ class ChatApp(App[None]):
         self.title = "drove chat"
         self.watch(self.query_one(Transcript), "new_below", self._on_new_below, init=False)
         self._tool_timer = self.set_interval(0.1, self._tick_tool, pause=True)
+        # Elapsed seconds tick on the clock; only the two small labels are touched.
+        self.set_interval(1, self._update_activity_meta)
         self.run_worker(self._refresh_context_length(), exit_on_error=False)
         self._update_status()
         self.query_one("#user-input", ChatInput).focus()
@@ -2044,6 +2111,7 @@ class ChatApp(App[None]):
         ac.add_options(Option(Content(path), id=path) for path in paths)
         ac.highlighted = 0
         ac.add_class("visible")
+        self._update_guidance()
 
     def _insert_mention(self, path: str | None) -> None:
         mention = self._current_mention()
@@ -2064,12 +2132,14 @@ class ChatApp(App[None]):
             self._hide_autocomplete()
             return
         self._autocomplete_mode = "command"
-        for cmd, desc in matches:
-            # Text, not markup: custom descriptions come from files.
-            ac.add_option(Option(Text(f"{cmd:<12}  {desc}"), id=cmd))
+        rows = [_command_row(cmd, desc) for cmd, desc in matches]
+        width = max(12, min(COMMAND_COLUMN_MAX, max(len(cmd) + len(args) for cmd, args, _ in rows)))
+        for cmd, args, desc in rows:
+            ac.add_option(Option(_command_prompt(cmd, args, desc, typed, width), id=cmd))
         # A fully typed command stays highlighted, so Enter runs what was typed.
         ac.highlighted = next((i for i, (cmd, _) in enumerate(matches) if cmd == typed), 0)
         ac.add_class("visible")
+        self._update_guidance()
 
     def _autocomplete_visible(self) -> bool:
         return self.query_one("#autocomplete", OptionList).has_class("visible")
@@ -2077,6 +2147,7 @@ class ChatApp(App[None]):
     def _hide_autocomplete(self) -> None:
         ac = self.query_one("#autocomplete", OptionList)
         ac.remove_class("visible")
+        self._update_guidance()
 
     def _highlighted_option(self) -> str | None:
         ac = self.query_one("#autocomplete", OptionList)
@@ -2805,6 +2876,7 @@ class ChatApp(App[None]):
             )
         t_start = float(_tui.time.monotonic())
         turn.started_at = t_start
+        self.run_worker(self._probe_cold_start(turn), exit_on_error=False)
         t_first: float | None = None
         chunk_count = 0
         successful = False
@@ -2838,12 +2910,14 @@ class ChatApp(App[None]):
                                 )
                                 await turn.bubble.append_thinking(event["chunk"])
                                 self.query_one(Transcript).note_output()
+                                self._mark_event(turn, "thinking")
                             elif event["kind"] == "content":
                                 chunk_count += 1
                                 turn.record["content"] += event["chunk"]
                                 turn.bubble.finish_thinking()
                                 await turn.bubble.append_text(event["chunk"])
                                 self.query_one(Transcript).note_output()
+                                self._mark_event(turn, "replying")
                             elif event["kind"] == "tool_call":
                                 tc = tool_calls.setdefault(
                                     event["index"],
@@ -2857,6 +2931,7 @@ class ChatApp(App[None]):
                                     if event.get(key):
                                         tc[key] = event[key]
                                 tc["arguments"] += event.get("arguments", "")
+                                self._mark_event(turn, "replying")
                                 await self._show_preparing(turn, entries, event["index"], tc)
                             self._scroll_to_bottom()
                 except BaseException:
@@ -3210,6 +3285,18 @@ class ChatApp(App[None]):
         )
 
     def _update_guidance(self) -> None:
+        try:
+            ac = self.query_one("#autocomplete", OptionList)
+        except NoMatches:
+            return
+        if ac.has_class("visible"):
+            # While the menu is open, Enter and Tab act on it: name its keys, not a tip.
+            legend = AUTOCOMPLETE_KEYS[self._autocomplete_mode]
+            self.query_one("#guidance").display = True
+            self.query_one("#guidance-label", Label).update(legend)
+            self.query_one("#dismiss-tip").display = False
+            return
+        self.query_one("#dismiss-tip").display = True
         hint = self._next_hint()
         self.query_one("#guidance").display = hint is not None
         self.query_one("#guidance-label", Label).update(self._HINTS[hint] if hint else "")
@@ -3260,28 +3347,37 @@ class ChatApp(App[None]):
             if self._auto_compact
             else "off (/autocompact)"
         )
-        return (
-            f"Model: {self._model}\nEndpoint: {self._base_url}\n"
-            f"Conversation: {self._session.title}\n"
-            f"Session: {self._session.id}\n"
+        model = [
+            f"Model: {self._model}",
+            f"Endpoint: {self._base_url}",
             f"Reasoning effort: {effort or 'Not set'}"
-            f"{' (not sent while thinking is off)' if effort and not thinking else ''}\n"
-            f"Thinking: {thinking_state} · display {self._thinking_display}\n"
-            f"Context: {context}\n"
-            f"Context messages: {len(self._history)}\n"
-            f"Auto-compaction: {auto_compact}\n"
-            f"{self._project_details()}\n"
-            f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}\n"
-            "Last completion tokens: "
-            f"{completion if completion is not None else 'Not reported'}\n"
-            f"Last reply speed: {speed}\nTime to first token: {ttft}\n"
-            f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}"
-            + (
-                "\n\nWarnings this run:\n" + "\n".join(f"  {w}" for w in self._warnings)
-                if self._warnings
-                else ""
-            )
-        )
+            + (" (not sent while thinking is off)" if effort and not thinking else ""),
+            f"Thinking: {thinking_state} · display {self._thinking_display}",
+        ]
+        conversation = [
+            f"Conversation: {self._session.title}",
+            f"Session: {self._session.id}",
+            f"Context messages: {len(self._history)}",
+            self._project_details(),
+            f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}",
+        ]
+        context_lines = [f"Context: {context}", f"Auto-compaction: {auto_compact}"]
+        last_reply = [
+            f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}",
+            f"Last completion tokens: {completion if completion is not None else 'Not reported'}",
+            f"Last reply speed: {speed}",
+            f"Time to first token: {ttft}",
+        ]
+        sections = [
+            ("Model", model),
+            ("Conversation", conversation),
+            ("Context", context_lines),
+            ("Last reply", last_reply),
+        ]
+        if self._warnings:
+            sections.append(("Warnings this run", list(self._warnings)))
+        # Plain text with labelled separators: the dialog renders it literally, unstyled.
+        return "\n\n".join(f"── {title} ──\n" + "\n".join(lines) for title, lines in sections)
 
     def _update_context_meter(self) -> None:
         meter = self.query_one("#ctx-meter", Label)
@@ -3329,6 +3425,10 @@ class ChatApp(App[None]):
             "empty",
         )
         activity = "Replying…" if self.is_generating else ""
+        # The turn's own phase, while nothing more specific (a tool, an approval) applies.
+        phase_text = ""
+        if self.is_generating and self._turn is not None:
+            phase_text = activity = _phase_text(self._turn)
         if self._compaction_task is not None:
             activity = "Stopping…" if self._compaction_stopped else "Compacting…"
         preparing = self._turn.preparing if self._turn is not None else []
@@ -3349,6 +3449,8 @@ class ChatApp(App[None]):
         elif self._queue_paused and self._queue:
             activity = "Queue paused"
         self.query_one("#activity-label", Label).update(activity)
+        self._activity_phase = self._turn if phase_text and activity == phase_text else None
+        self._update_activity_meta()
         parts = ["Allow all tools · this conversation"] if self._allow_all else []
         if self._shell_context:
             count = len(self._shell_context)
@@ -3377,6 +3479,58 @@ class ChatApp(App[None]):
         if isinstance(self.screen, ChatDetails):
             self.screen.query_one("#details-content", Label).update(self._details_text())
         self._update_guidance()
+
+    async def _probe_cold_start(self, turn: ChatTurn) -> None:
+        """Ask the catalog whether the model is loaded; not loaded means a cold start."""
+        import drove.tui as _tui
+
+        loaded = await _tui.fetch_model_loaded(
+            self._base_url, self._api_key, turn.model or self._model
+        )
+        # A late answer for an earlier turn, or after the first token, changes nothing.
+        if loaded is False and self._turn is turn and turn.phase == "waiting":
+            turn.cold = True
+            self._update_status()
+
+    def _mark_event(self, turn: ChatTurn, phase: str) -> None:
+        # The plain clock, not drove.tui.time: tests script that one call by call.
+        turn.last_event_at = time.monotonic()
+        turn.pulse += 1
+        if turn.phase != phase:
+            turn.phase = phase
+            self._update_status()
+        else:
+            self._update_activity_meta()
+
+    def _update_activity_meta(self) -> None:
+        """Pulse glyph and elapsed seconds beside the turn's phase; empty otherwise."""
+        try:
+            pulse = self.query_one("#activity-pulse", Label)
+            elapsed = self.query_one("#activity-elapsed", Label)
+        except NoMatches:
+            return
+        turn = self._activity_phase
+        glyph = text = ""
+        if turn is not None and turn is self._turn:
+            now = time.monotonic()
+            text = f"{int(now - turn.created_at)}s"
+            if turn.phase == "waiting":
+                glyph = PULSE_IDLE
+            elif self.animation_level == "none":
+                glyph = PULSE_FRAMES[0]
+            else:
+                glyph = PULSE_FRAMES[turn.pulse % len(PULSE_FRAMES)]
+            if turn.last_event_at is not None:
+                quiet = int(now - turn.last_event_at)
+                if quiet >= QUIET_AFTER_SECONDS:
+                    # A stalled stream must not look busy: say how long nothing arrived.
+                    text += f" · no data {quiet}s"
+        if str(pulse.render()) != glyph:
+            pulse.update(glyph)
+        if str(elapsed.render()) != text:
+            elapsed.update(text)
+        pulse.display = bool(glyph)
+        elapsed.display = bool(text)
 
     def _scroll_to_bottom(self, force: bool = False, output: bool = True) -> None:
         """Keep a following transcript at the end; *output* marks newly appended content."""

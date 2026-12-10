@@ -318,7 +318,17 @@ ProjectContextPrompt .message {
     color: $text-muted;
 }
 #status-bar.visible { display: block; }
-#activity-label { width: auto; margin-right: 1; color: $text-accent; }
+#activity-pulse { width: 2; color: $text-accent; }
+/* Capped so a long command never pushes the follow button off the row. */
+#activity-label {
+    width: auto;
+    max-width: 60%;
+    margin-right: 1;
+    color: $text-accent;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#activity-elapsed { width: auto; margin-right: 2; color: $text-muted; }
 #status-label { width: 1fr; text-overflow: ellipsis; text-wrap: nowrap; }
 /* Follow state: shown only while new output arrives below a scrolled-back view. */
 #follow-output {
@@ -416,14 +426,16 @@ LegacySessionConfirmation, ToolConfirmationModal {
 #details-dialog {
     width: 90%;
     max-width: 76;
-    height: 15;
+    height: auto;
     max-height: 85%;
     background: $surface;
     border: round $panel;
     padding: 0 1;
 }
 #details-title { text-style: bold; color: $text-accent; }
-#details-scroll { height: 1fr; overflow-x: hidden; }
+/* Sized to its content, scrolling only past what the screen can show; 55vh leaves the
+   title and Close inside the dialog's 85% even on a 16-row terminal. */
+#details-scroll { height: auto; max-height: 55vh; overflow-x: hidden; }
 #details-content { width: 100%; }
 #close-details { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
 
@@ -473,6 +485,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
     height: 2;
 }
 #session-table { height: 1fr; }
+#session-hint.-confirm { color: $text-warning; text-style: bold; }
 #session-hint {
     width: 100%;
     color: $text-muted;

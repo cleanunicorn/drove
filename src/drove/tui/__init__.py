@@ -6,7 +6,7 @@ import time
 
 import httpx
 
-from drove.chat_models import fetch_context_length, fetch_models_async
+from drove.chat_models import fetch_context_length, fetch_model_loaded, fetch_models_async
 from drove.file_mentions import list_files
 from drove.sessions import save_session
 from drove.tools import execute_tool, run_user_command
@@ -101,6 +101,7 @@ __all__ = [
     "compute_write_diff",
     "execute_tool",
     "fetch_context_length",
+    "fetch_model_loaded",
     "fetch_models_async",
     "find_matches",
     "format_tool_body",

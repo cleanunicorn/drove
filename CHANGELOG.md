@@ -8,6 +8,12 @@
   your place instead of following silently, the activity row says when more
   output arrived below, and a click or **Ctrl+End** jumps back and follows it.
 - Added **F1** to open the `drove chat` command and shortcut help.
+- Added reply phases to the `drove chat` activity row: waiting for the first
+  token (or a cold start when the model was not loaded), thinking and replying,
+  with elapsed seconds, a marker that advances only as data arrives, and
+  `· no data Ns` when the stream stalls.
+- Added a confirmation to deleting a saved conversation in `/sessions`: the
+  first Ctrl+X names the conversation, a second one on the same row deletes it.
 
 ### Changed
 
@@ -24,6 +30,13 @@
   run** in Info, so they can be read after the notification fades.
 - A stopped reply's heading now reads `● Stopped · model`, so a long model name
   can no longer hide that the reply was stopped.
+- The `drove chat` slash menu now shows each command once, underlines what you
+  typed, dims descriptions, and replaces the tip row with the menu's keys while
+  it is open.
+- `drove chat` Info is grouped into Model, Conversation, Context and Last reply
+  sections and sized to its content instead of a fixed height.
+- `/sessions` lists the conversation title right after the date and omits the
+  provider path from the Model column, so titles stay readable.
 
 ### Fixed
 

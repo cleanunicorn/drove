@@ -24,6 +24,7 @@ from drove.chat_images import (
     referenced_assets,
     sniff_image,
 )
+from drove.compaction import RESTATED
 from drove.model_store import is_within, validate_model_name
 from drove.project_context import compose_system_prompt
 from drove.tool_policy import cap_tool_messages
@@ -105,8 +106,8 @@ class Session:
         archived one and is skipped, so titles and counts see each message once.
         """
         for record in self.compactions:
-            yield from (m for m in record["messages"] if not m.get("restated"))
-        yield from (m for m in self.messages if not m.get("restated"))
+            yield from (m for m in record["messages"] if not m.get(RESTATED))
+        yield from (m for m in self.messages if not m.get(RESTATED))
 
     @property
     def title(self) -> str:

@@ -58,6 +58,7 @@ from drove.chat_images import (
 )
 from drove.chat_models import CatalogError
 from drove.compaction import (
+    RESTATED,
     CompactionKind,
     apply_summary,
     drop_tool_outputs,
@@ -1831,7 +1832,7 @@ class ChatApp(App[None]):
         if missing:
             files += f"\nImages no longer available: {', '.join(missing)}."
         rewound = "your last message" if count == 1 else f"your last {count} messages"
-        if message.get("restated"):
+        if message.get(RESTATED):
             files += "\nThe compaction summary still describes work done before it."
         await self._show_note(f"Rewound {rewound}; the message is back in the composer.\n{files}")
 

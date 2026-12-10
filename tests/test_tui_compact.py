@@ -682,3 +682,28 @@ async def test_empty_mid_turn_summary_continues_without_compacting(tmp_path, mon
         assert any(
             "empty summary" in m._content for m in app.query(Message) if m._role == "system-note"
         )
+
+
+async def test_quit_during_mid_turn_compaction_exits(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+    started = asyncio.Event()
+
+    async def hang(messages, model=None):
+        started.set()
+        await asyncio.Event().wait()
+        yield {}
+
+    chat = tool_calling_chat(("t1", usage(900)), (None, usage(300)))
+    monkeypatch.setattr(app, "_stream_summary", hang)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        app.query_one(ChatInput).load_text("do the task")
+        await pilot.press("enter")
+        await asyncio.wait_for(started.wait(), 2)
+        await app.action_quit()
+        async with asyncio.timeout(3):
+            while app.is_running:
+                await pilot.pause()
+        assert len(chat.requests) == 1
+        assert app._session.compactions == []

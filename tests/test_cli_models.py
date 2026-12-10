@@ -1188,3 +1188,6 @@ def test_config_display_drops_ngram_sizes_a_sidecar_spec_type_supersedes() -> No
     ]
     same = [layers[0], ("m.toml", {"spec_type": "ngram-mod"})]
     assert _drop_superseded_ngram_sizes(same) == same
+    # A raw --spec-type in extra_args does not change which flag the sizes map to.
+    raw = [layers[0], ("extra_args", {"spec_type": "ngram-cache"})]
+    assert _drop_superseded_ngram_sizes(raw) == raw

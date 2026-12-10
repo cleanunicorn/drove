@@ -65,6 +65,9 @@ _NGRAM_FLAGS = {
 _NGRAM_FLAGS["ngram-mod"] = {"spec_ngram_size_n": "--spec-ngram-mod-n-match"}
 _NGRAM_KEYS = ("spec_ngram_size_n", "spec_ngram_size_m")
 
+#: Values llama-server accepts for ``--flash-attn``.
+_FLASH_ATTN_VALUES = ("on", "off", "auto")
+
 SpecType = Literal[
     "none",
     "draft-simple",
@@ -80,8 +83,6 @@ SpecType = Literal[
     "ngram-mod",
     "ngram-cache",
 ]
-#: Values llama-server accepts for ``--flash-attn``.
-_FLASH_ATTN_VALUES = ("on", "off", "auto")
 _VALID_SPEC_TYPES = frozenset(get_args(SpecType))
 _MLX_ALLOWED_SPEC_TYPES = frozenset({"none", "draft-simple"})
 #: Draft types that run a separate draft GGUF (``model_draft``). ``draft-mtp`` is

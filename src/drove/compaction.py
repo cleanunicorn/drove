@@ -34,6 +34,10 @@ KEEP_TOOL_RESULTS = 2
 # nearly full does not overflow again while being summarised.
 TOOL_RESULT_PREVIEW = 2000
 TOOL_ARGUMENTS_PREVIEW = 500
+# Characters per token used to estimate tool output the endpoint has not counted yet.
+CHARS_PER_TOKEN = 4
+# A mid-turn summary must replace at least this share of the history's characters.
+MIN_SUMMARY_SHARE = 0.25
 
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
@@ -128,22 +132,89 @@ class TurnCut:
     carried: int
 
 
-def turn_summary_span(history: list[dict[str, Any]]) -> TurnCut | None:
+def turn_summary_span(history: list[dict[str, Any]], *, keep_latest: bool = True) -> TurnCut | None:
     """The messages a summary inside a running turn replaces, or None.
 
-    The latest assistant message (its tool calls and their results) is kept; the
-    latest user message before it is carried after the summary. None when that would
-    replace nothing but the user message itself.
+    With *keep_latest*, the turn's latest assistant message (its tool calls and their
+    results) is kept; otherwise, and before the turn's first reply, everything after
+    the user message is summarised too. The latest user message is carried after the
+    summary. None when that would replace nothing but the user message itself.
     """
     start = _start(history)
-    steps = [i for i in range(start, len(history)) if history[i].get("role") == "assistant"]
-    if not steps:
+    users = [i for i in range(start, len(history)) if history[i].get("role") == "user"]
+    if not users:
         return None
-    cut = steps[-1]
-    users = [i for i in range(start, cut) if history[i].get("role") == "user"]
-    if not users or cut - start < 2:
+    steps = [i for i in range(users[-1], len(history)) if history[i].get("role") == "assistant"]
+    cut = steps[-1] if steps and keep_latest else len(history)
+    if cut - start < 2:
         return None
     return TurnCut(slice(start, cut), users[-1])
+
+
+def revert_compaction(
+    history: list[dict[str, Any]], record: dict[str, Any], previous_summary: str | None
+) -> list[dict[str, Any]]:
+    """*history* as it was before the compaction *record* (the latest one) rewrote it.
+
+    A summary's archived messages go back after the leading system message, whose
+    summary becomes *previous_summary* (the one before it, if any); a carried
+    ``restated`` copy is dropped, since its original is among them. Stubbed tool
+    results get their output back.
+    """
+    archived: list[dict[str, Any]] = record["messages"]
+    if record.get("kind") == "tools":
+        originals = {m.get("tool_call_id"): m for m in archived}
+        return [
+            originals.get(m.get("tool_call_id"), m)
+            if m.get("role") == "tool" and m.get("content") == TOOL_OUTPUT_DROPPED
+            else m
+            for m in history
+        ]
+    head, rest = history[0], history[1:]
+    if rest and rest[0].get(RESTATED):
+        rest = rest[1:]
+    base = {key: value for key, value in head.items() if key != "summary"}
+    if previous_summary is not None:
+        restored = [{**base, "summary": previous_summary}]
+    elif base == {"role": "system", "content": ""}:
+        restored = []  # apply_summary added this head to a history without a system message
+    else:
+        restored = [base]
+    return [*restored, *archived, *rest]
+
+
+def pending_tokens(history: list[dict[str, Any]]) -> int:
+    """Estimated tokens of the tool results after the latest assistant message.
+
+    They were appended after the endpoint last reported usage, so it has not counted
+    them; about four characters make a token.
+    """
+    pending = 0
+    for message in reversed(history):
+        if message.get("role") != "tool":
+            break
+        pending += len(content_text(message.get("content")))
+    return pending // CHARS_PER_TOKEN
+
+
+def past_threshold(used: int | None, pending: int, total: int | None, threshold: float) -> bool:
+    """Whether *used* plus *pending* tokens reach *threshold* of a *total* context."""
+    if used is None or total is None or total <= 0:
+        return False
+    return used + pending >= threshold * total
+
+
+def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
+    """Whether ``history[span]`` holds enough of the text for a mid-turn summary to pay.
+
+    When the kept tool call dominates, summarising after every call gains little.
+    """
+
+    def chars(messages: list[dict[str, Any]]) -> int:
+        return len(json.dumps(messages, ensure_ascii=False))
+
+    total = chars(history)
+    return total > 0 and chars(history[span]) >= MIN_SUMMARY_SHARE * total
 
 
 def _clip(text: str, limit: int) -> str:

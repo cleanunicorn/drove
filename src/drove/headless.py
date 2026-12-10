@@ -5,6 +5,10 @@ errors) to stderr, or, with ``--json``, one JSON event per line on stdout. A too
 that the TUI would ask about is denied, because nobody can answer: only saved
 ``allowed_tools`` grants or ``--dangerously-skip-permissions`` let it run. Every run is
 saved as a normal chat session, so ``-r`` continues it in the TUI or headlessly.
+
+With auto-compaction on (``tui_auto_compact``, shared with the TUI), the run compacts
+its history as the TUI does inside a reply: past the threshold after a round of tool
+calls, and once when the endpoint rejects a request as longer than the context.
 """
 
 from __future__ import annotations
@@ -14,10 +18,20 @@ import json
 import sys
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
 from drove.chat_images import payload_messages, referenced_assets
+from drove.chat_models import fetch_context_length
+from drove.compaction import (
+    apply_summary,
+    past_threshold,
+    pending_tokens,
+    summary_request,
+    turn_summary_span,
+    worth_summarising,
+)
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.tool_policy import (
     Grant,
@@ -30,7 +44,8 @@ from drove.tool_policy import (
     read_roots,
 )
 from drove.tools import OriginApproval, ToolContext, ToolFailure, execute_tool
-from drove.tui.stream import _chat_error, stream_chat_events
+from drove.tui.previews import _context_used
+from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
 
 #: Version of the ``--json`` event stream, sent in the first (``session``) event.
 SCHEMA_VERSION = 1
@@ -63,6 +78,8 @@ class HeadlessRun:
     grants: frozenset[Grant] = frozenset()
     skip_permissions: bool = False
     json_output: bool = False
+    auto_compact: bool = False
+    auto_compact_threshold: float = 0.8
     cwd: Path = field(default_factory=lambda: Path.cwd().resolve())
 
 
@@ -144,11 +161,18 @@ class _Agent:
         self.committed = False
         self.reply = ""
         self.usage: dict[str, int] = {}
+        # The latest reply's usage, for the auto-compaction threshold.
+        self.last_usage: dict[str, int] = {}
+        self.context_length: int | None = None
+        # A failed or empty summary turns auto-compaction off for the rest of the run.
+        self.compact_failed = False
         self.interrupted = False
 
     def _new_record(self) -> None:
         self.record = {"role": "assistant", "content": ""}
-        if any("model" in msg for msg in self.history):
+        # Compacted replies count too: a summary may have replaced every labelled one.
+        archived = (m for r in self.session.compactions for m in r["messages"])
+        if any("model" in msg for msg in [*self.history, *archived]):
             self.record["model"] = self.run.model
         self.committed = False
 
@@ -211,6 +235,7 @@ class _Agent:
                         if event.get(key):
                             call[key] = event[key]
                     call["arguments"] += event.get("arguments", "")
+        self.last_usage = usage
         if usage:
             for key, value in usage.items():
                 self.usage[key] = self.usage.get(key, 0) + value
@@ -264,11 +289,75 @@ class _Agent:
         self.out.event("tool_end", id=call["id"], name=name, status=status)
         return str(result), status
 
+    async def _compact(self, *, forced: bool = False) -> bool:
+        """Summarise all but the latest tool call, carrying the task; True if it did.
+
+        *forced* (the endpoint rejected the request as too long) summarises the latest
+        call too, for the most room, and never skips; otherwise it is skipped when that
+        would free too little to matter.
+        """
+        cut = turn_summary_span(self.history, keep_latest=not forced)
+        if cut is None or not (forced or worth_summarising(self.history, cut.span)):
+            return False
+        self.out.progress("compacting the conversation")
+        chunks: list[str] = []
+        try:
+            stream = stream_chat_events(
+                base_url=self.run.base_url,
+                model=self.run.model,
+                messages=summary_request(self.history, cut.span),
+                api_key=self.run.api_key,
+                tools=False,
+            )
+            async with aclosing(stream) as events:
+                async for event in events:
+                    if event["kind"] == "content":
+                        chunks.append(event["chunk"])
+        except Exception as exc:
+            reason = f"Could not compact: {_chat_error(exc, self.run.base_url)}"
+            return self._compact_failed(reason)
+        summary = "".join(chunks).strip()
+        if not summary:
+            return self._compact_failed("The model returned an empty summary.")
+        result = apply_summary(self.history, cut.span, summary, cut.carried)
+        self.history = result.history
+        self.session.compactions.append(
+            {
+                "kind": "summary",
+                "at": datetime.now().isoformat(timespec="seconds"),
+                "summary": summary,
+                "messages": result.archived,
+            }
+        )
+        self.last_usage = {}
+        count = len(result.archived)
+        self.out.progress(f"compacted {count} messages into a summary")
+        self.out.event("compaction", messages=count)
+        return True
+
+    def _compact_failed(self, reason: str) -> bool:
+        self.out.note(f"{reason} Auto-compaction is off for the rest of this run.")
+        self.compact_failed = True
+        return False
+
+    async def _reply(self) -> dict[int, dict[str, str]]:
+        """Stream one reply; a request rejected as too long is compacted and resent once."""
+        try:
+            return await self._stream()
+        except ContextOverflowError:
+            if not self.run.auto_compact or not await self._compact(forced=True):
+                raise
+        return await self._stream()
+
     async def turn(self) -> None:
+        if self.run.auto_compact:
+            self.context_length = await fetch_context_length(
+                self.run.base_url, self.run.api_key, self.run.model
+            )
         self.history.append({"role": "user", "content": self.run.task})
         while True:
             self._new_record()
-            tool_calls = await self._stream()
+            tool_calls = await self._reply()
             if not tool_calls:
                 self._commit()
                 self.reply = self.record["content"]
@@ -292,6 +381,17 @@ class _Agent:
                 if self.interrupted:
                     raise asyncio.CancelledError
             self.save()
+            if (
+                self.run.auto_compact
+                and not self.compact_failed
+                and past_threshold(
+                    _context_used(self.last_usage),
+                    pending_tokens(self.history),
+                    self.context_length,
+                    self.run.auto_compact_threshold,
+                )
+            ):
+                await self._compact()
 
 
 async def run_headless(

@@ -774,10 +774,18 @@ checked at two points:
   summary stops the reply.
 - **After a reply** whose reported usage reaches the threshold, chat runs `/compact`
   before sending any queued message.
+- **When the endpoint rejects a request as longer than the context**, chat summarises
+  everything up to your message for this turn, including the latest tool results, and
+  sends the request once more. If that cannot help (nothing to summarise, a failed
+  summary, or the resend is rejected too), the reply fails with the endpoint's error.
 
-It needs an endpoint that reports both token usage and the context length; otherwise it
-does nothing. `/undo` cannot rewind past a compaction: a message repeated after a mid-reply
-summary can be undone, but the summary still describes the work done before it.
+The threshold checks need an endpoint that reports both token usage and the context
+length; otherwise they do nothing. The same setting applies to
+[headless chat](#headless-chat), which compacts during its run in the same way.
+
+`/undo` reaches messages a summary replaced: undoing one undoes the compactions made
+since it, newest first, so the conversation and its saved session return to how they
+were just before that message, with files restored as usual.
 
 ## Headless chat
 
@@ -816,7 +824,9 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   `session_id`, `model`, `endpoint`, `cwd`, `resumed` and `skip_permissions`. Then
   come `text` and `thinking` events (`delta`), `tool_start` (`id`, `name`,
   `arguments`), `tool_end` (`id`, `name`, `status`: `done`, `failed` or `denied`),
-  and `usage` (token counts per model request, when the endpoint reports them). The
+  `compaction` (`messages`: how many messages a summary replaced; see
+  [auto-compaction](#compacting-the-context), which `-p` follows too), and `usage`
+  (token counts per model request, when the endpoint reports them). The
   last event is always `result`: `status` (`success`, `error` or `interrupted`),
   `reply`, `session_id`, total `usage`, `error` and `exit_code`. `schema` changes only
   when an existing field changes meaning; new event types and fields may be added.

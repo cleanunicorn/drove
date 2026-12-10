@@ -13,6 +13,7 @@ from drove.compaction import TOOL_OUTPUT_DROPPED
 from drove.config import read_config_file
 from drove.sessions import load_session, new_session
 from drove.tui import ChatApp, ChatInput, Message
+from drove.tui.stream import ContextOverflowError
 
 ENDPOINT = "http://localhost:8080"
 
@@ -261,6 +262,7 @@ async def test_escape_stops_compaction_and_keeps_history(tmp_path, monkeypatch):
         assert "Compaction stopped" in last_note(app)
         assert app._history == before
         assert app._session.compactions == []
+        assert "stop" in app._completed_hints
 
 
 async def test_failed_summary_leaves_history(tmp_path, monkeypatch):
@@ -620,31 +622,150 @@ async def test_escape_during_mid_turn_compaction_stops_the_reply(tmp_path, monke
         assert any("Compaction stopped" in n for n in notes)
 
 
-async def test_undo_after_compact_says_the_turns_were_compacted(tmp_path, monkeypatch):
+async def test_undo_after_compact_brings_the_compacted_turn_back(tmp_path, monkeypatch):
     app = resumed_app(tmp_path)
     monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
+    original = [dict(m) for m in app._history]
     async with app.run_test() as pilot:
         await replayed(app, pilot)
         await command(app, pilot, "/compact")
         await command(app, pilot, "/undo")
-        assert last_note(app) == (
-            "Nothing to undo: earlier messages were compacted into a summary."
-        )
-        assert len(app._history) == 1
+        assert "Rewound your last message" in last_note(app)
+        assert app.query_one(ChatInput).text == "question 4"
+        # The compaction is undone and the conversation ends before the rewound message.
+        assert app._history == original[:13]
+        assert app._session.compactions == []
+    saved = load_session(next(tmp_path.rglob("*.json")))
+    assert saved.compactions == [] and saved.messages == original[:13]
 
 
-async def test_undo_of_a_restated_message_mentions_the_summary(tmp_path, monkeypatch):
+async def test_undo_past_two_compactions_keeps_the_earlier_one(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_summary", summaries("FIRST", "SECOND"))
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/compact")
+        app._history += tool_turn(5) + tool_turn(6)
+        await command(app, pilot, "/compact")
+        await command(app, pilot, "/undo")
+        assert app.query_one(ChatInput).text == "question 6"
+        assert app._history[0]["summary"] == "FIRST"
+        assert [m["content"] for m in app._history if m["role"] == "user"] == ["question 5"]
+        assert [r["summary"] for r in app._session.compactions] == ["FIRST"]
+
+
+async def test_undo_of_a_mid_reply_compacted_message_restores_the_original(tmp_path, monkeypatch):
     app = auto_app(tmp_path, monkeypatch)
     monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
     monkeypatch.setattr(
         app, "_stream_chat", tool_calling_chat(("t1", usage(900)), (None, usage(300)))
     )
+    original = [dict(m) for m in app._history]
     async with app.run_test() as pilot:
         await replayed(app, pilot)
         await command(app, pilot, "do the task")
+        assert app._history[1].get("restated")
         await command(app, pilot, "/undo")
-        assert "The compaction summary still describes work done before it." in last_note(app)
-        assert app._history == [{"role": "system", "content": "be brief", "summary": "gist"}]
+        assert app.query_one(ChatInput).text == "do the task"
+        assert app._history == original
+        assert app._session.compactions == []
+
+
+async def test_undo_counts_compacted_messages(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/compact")
+        await command(app, pilot, "/undo 5")
+        assert last_note(app) == "Only 4 message(s) in this conversation to undo."
+
+
+async def test_overflowing_request_is_compacted_and_resent(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+    summary = summaries("gist")
+    requests: list[list[dict]] = []
+
+    async def chat(messages, model=None):
+        requests.append([dict(m) for m in messages])
+        if len(requests) == 1:
+            raise ContextOverflowError("Request failed (HTTP 400): too long.")
+        yield {"kind": "content", "chunk": "done"}
+        yield {"kind": "usage", "usage": usage(200)}
+
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "do the task")
+        assert len(summary.requests) == 1
+        assert [m["role"] for m in requests[1]] == ["system", "user"]
+        assert requests[1][1]["content"] == "do the task"
+        assert app._history[-1]["content"] == "done"
+        assert not [m for m in app.query(Message) if m._role == "error"]
+        # The rejected attempt's empty reply bubble is gone.
+        assert [m._content for m in app.query(Message) if m._role == "assistant"][-1] == "done"
+
+
+async def test_overflow_after_a_tool_call_summarises_that_call_too(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+    summary = summaries("gist")
+    requests: list[list[dict]] = []
+
+    async def chat(messages, model=None):
+        requests.append([dict(m) for m in messages])
+        if len(requests) == 1:
+            yield {"kind": "tool_call", "index": 0, "id": "t1", "name": "read_file"}
+            yield {"kind": "usage", "usage": usage(100)}
+            return
+        if len(requests) == 2:
+            raise ContextOverflowError("Request failed (HTTP 400): too long.")
+        yield {"kind": "content", "chunk": "done"}
+
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "do the task")
+        assert "r" * 100 in summary.requests[0][1]["content"]
+        assert [m["role"] for m in requests[2]] == ["system", "user"]
+        assert app._history[-1]["content"] == "done"
+
+
+@pytest.mark.parametrize("auto", [True, False])
+async def test_overflow_fails_the_reply_when_it_cannot_be_compacted(tmp_path, monkeypatch, auto):
+    app = auto_app(tmp_path, monkeypatch)
+    app_summary = summaries("gist")
+    requests: list[list[dict]] = []
+
+    async def chat(messages, model=None):
+        requests.append(messages)
+        raise ContextOverflowError("Request failed (HTTP 400): too long.")
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_summary", app_summary)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        app._auto_compact = auto
+        await command(app, pilot, "do the task")
+        # Auto-compaction on: one summary and one resend, then the error stands.
+        assert len(requests) == (2 if auto else 1)
+        assert len(app_summary.requests) == (1 if auto else 0)
+        [error] = [m for m in app.query(Message) if m._role == "error"]
+        assert "too long" in error._content
+
+
+async def test_saved_estimate_counts_pending_tool_output(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        app._last_usage = {"prompt_tokens": 1000, "completion_tokens": 0}
+        before = app._estimate_saved_tokens([app._history[0]])
+        app._history.append({"role": "tool", "tool_call_id": "x", "content": "r" * 4000})
+        after = app._estimate_saved_tokens([app._history[0]])
+        assert before is not None and after is not None
+        assert after > before + 900
 
 
 async def test_mid_turn_compaction_is_skipped_when_the_kept_call_dominates(tmp_path, monkeypatch):

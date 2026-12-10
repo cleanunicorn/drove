@@ -16,13 +16,17 @@ from drove.compaction import (
     apply_summary,
     drop_tool_outputs,
     outgoing_message,
+    past_threshold,
+    pending_tokens,
+    revert_compaction,
     summary_request,
     summary_span,
     turn_summary_span,
+    worth_summarising,
 )
 from drove.session_export import full_conversation
 from drove.sessions import list_all_sessions, load_session, new_session, save_session
-from drove.tui.stream import stream_chat_events
+from drove.tui.stream import ContextOverflowError, stream_chat_events
 
 
 def tool_turn(n: int, output: str = "x" * 100) -> list[dict]:
@@ -359,3 +363,116 @@ def test_summary_transcript_shows_image_messages_as_text() -> None:
     transcript = summary_request(history, span)[-1]["content"]
     assert "User:\nLook\n[image: cat.png]" in transcript
     assert "'type'" not in transcript
+
+
+def test_turn_span_before_the_first_reply_summarises_up_to_the_user_message():
+    history = conversation(2) + [{"role": "user", "content": "next"}]
+    cut = turn_summary_span(history)
+    assert cut is not None and cut.span == slice(1, 10) and cut.carried == 9
+    result = apply_summary(history, cut.span, "gist", cut.carried)
+    assert [m["role"] for m in result.history] == ["system", "user"]
+
+
+def test_turn_span_without_keep_latest_summarises_the_latest_call_too():
+    history = conversation(1) + running_turn(2)
+    cut = turn_summary_span(history, keep_latest=False)
+    assert cut is not None and cut.span == slice(1, len(history)) and cut.carried == 5
+    result = apply_summary(history, cut.span, "gist", cut.carried)
+    assert [m["role"] for m in result.history] == ["system", "user"]
+    assert turn_summary_span(running_turn(0), keep_latest=False) is None
+
+
+def summary_record(result, summary: str) -> dict:
+    return {"kind": "summary", "summary": summary, "messages": result.archived}
+
+
+def test_revert_undoes_a_whole_history_summary():
+    history = conversation(3)
+    result = apply_summary(history, summary_span(history), "gist")
+    assert revert_compaction(result.history, summary_record(result, "gist"), None) == history
+
+
+def test_revert_without_a_system_message_drops_the_added_head():
+    history = conversation(2, system=None)
+    result = apply_summary(history, summary_span(history), "gist")
+    assert revert_compaction(result.history, summary_record(result, "gist"), None) == history
+
+
+def test_revert_chained_mid_turn_summaries_restores_each_step():
+    history = conversation(1) + running_turn(3)
+    first_cut = turn_summary_span(history)
+    first = apply_summary(history, first_cut.span, "FIRST", first_cut.carried)
+    grown = first.history + tool_turn(7)[1:3]
+    second_cut = turn_summary_span(grown)
+    second = apply_summary(grown, second_cut.span, "SECOND", second_cut.carried)
+    back = revert_compaction(second.history, summary_record(second, "SECOND"), "FIRST")
+    assert back == grown
+    assert revert_compaction(back, summary_record(first, "FIRST"), None) == (
+        history + tool_turn(7)[1:3]
+    )
+
+
+def test_revert_restores_stubbed_tool_output():
+    history = conversation(4)
+    result = drop_tool_outputs(history)
+    record = {"kind": "tools", "messages": result.archived}
+    assert revert_compaction(result.history, record, None) == history
+
+
+def test_threshold_counts_pending_tool_output():
+    history = running_turn(1, output="r" * 400)
+    assert pending_tokens(history) == 100
+    assert pending_tokens(conversation(1)) == 0
+    assert past_threshold(700, 100, 1000, 0.8) is True
+    assert past_threshold(690, 100, 1000, 0.8) is False
+    assert past_threshold(None, 900, 1000, 0.8) is False
+    assert past_threshold(900, 0, None, 0.8) is False
+
+
+def test_worth_summarising_needs_a_quarter_of_the_text():
+    history = conversation(1) + running_turn(2, output="r" * 100)
+    cut = turn_summary_span(history)
+    assert worth_summarising(history, cut.span)
+    history[-1] = {**history[-1], "content": "r" * 50_000}
+    assert not worth_summarising(history, cut.span)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": {"code": 400, "type": "exceed_context_size_error", "message": "x"}},
+        {"error": {"code": "context_length_exceeded", "message": "x"}},
+        {"error": {"message": "This model's maximum context length is 8192 tokens"}},
+    ],
+)
+async def test_context_overflow_is_its_own_error(body):
+    real = httpx.AsyncClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json=body)
+
+    with pytest.raises(ContextOverflowError, match="HTTP 400"):
+        async for _ in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+        ):
+            pass
+
+
+async def test_other_http_errors_are_not_context_overflow():
+    real = httpx.AsyncClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "bad request"}})
+
+    with pytest.raises(RuntimeError) as raised:
+        async for _ in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+        ):
+            pass
+    assert not isinstance(raised.value, ContextOverflowError)

@@ -18,6 +18,30 @@ from drove.tools import TOOL_DEFINITIONS
 _LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed", RESTATED})
 
 
+class ContextOverflowError(RuntimeError):
+    """The endpoint rejected the request because it does not fit the model's context."""
+
+
+# Error markers for a request longer than the context: llama-server's error type and
+# message, and the OpenAI-compatible error code and message.
+_OVERFLOW_TYPES = frozenset({"exceed_context_size_error", "context_length_exceeded"})
+_OVERFLOW_PHRASES = ("exceeds the available context size", "maximum context length")
+
+
+def _is_context_overflow(body: bytes) -> bool:
+    try:
+        data = json.loads(body)
+    except ValueError, UnicodeDecodeError:
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return False
+    if error.get("type") in _OVERFLOW_TYPES or error.get("code") in _OVERFLOW_TYPES:
+        return True
+    message = error.get("message")
+    return isinstance(message, str) and any(p in message.lower() for p in _OVERFLOW_PHRASES)
+
+
 # Proxy details that start this way already end with the next step to take.
 _SELF_EXPLAINED = ("Model '", "invalid model config for ")
 
@@ -102,7 +126,10 @@ async def stream_chat_events(
         ) as resp:
             if resp.status_code != 200:
                 body = await resp.aread()
-                raise RuntimeError(_http_error(resp.status_code, body))
+                message = _http_error(resp.status_code, body)
+                if _is_context_overflow(body):
+                    raise ContextOverflowError(message)
+                raise RuntimeError(message)
             async for line in resp.aiter_lines():
                 if not line.startswith("data:"):
                     continue

@@ -396,7 +396,8 @@ src/drove/
                        git root), composed into the single system message
   headless.py          `drove chat -p TASK`: the non-TUI tool loop (stream, policy
                        decisions with no prompts — asking means denied — tool
-                       execution, session save), plain or `--json` event output
+                       execution, auto-compaction, session save), plain or
+                       `--json` event output
   snapshots.py         Per-turn file snapshots of the chat's working directory in a
                        private git repo (explicit GIT_DIR/WORK_TREE/INDEX_FILE; the
                        user's repo is only read) behind chat /undo and /diff

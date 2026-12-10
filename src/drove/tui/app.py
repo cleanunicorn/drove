@@ -63,9 +63,13 @@ from drove.compaction import (
     apply_summary,
     drop_tool_outputs,
     outgoing_message,
+    past_threshold,
+    pending_tokens,
+    revert_compaction,
     summary_request,
     summary_span,
     turn_summary_span,
+    worth_summarising,
 )
 from drove.config import (
     ChatHint,
@@ -156,7 +160,7 @@ from drove.tui.previews import (
     _context_used,
     compute_write_diff,
 )
-from drove.tui.stream import _chat_error, stream_chat_events
+from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
 from drove.tui.styles import CSS
 from drove.tui.widgets import (
     AttachmentChip,
@@ -315,29 +319,6 @@ def _phase_text(turn: ChatTurn) -> str:
 
 
 _IN_TURN_COMPACT_OFF = "Auto-compaction is off for the rest of this reply."
-# Characters per token used to estimate tool output not yet counted by the endpoint.
-_CHARS_PER_TOKEN = 4
-# A mid-turn summary must replace at least this share of the history's characters;
-# otherwise the kept tool call dominates and summarising after every call gains little.
-_MIN_SUMMARY_SHARE = 0.25
-
-
-def _pending_tokens(history: list[dict[str, Any]]) -> int:
-    """Estimated tokens of the tool results after the latest assistant message."""
-    pending = 0
-    for message in reversed(history):
-        if message.get("role") != "tool":
-            break
-        pending += len(content_text(message.get("content")))
-    return pending // _CHARS_PER_TOKEN
-
-
-def _worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
-    def chars(messages: list[dict[str, Any]]) -> int:
-        return len(json.dumps(messages, ensure_ascii=False))
-
-    total = chars(history)
-    return total > 0 and chars(history[span]) >= _MIN_SUMMARY_SHARE * total
 
 
 def _format_threshold(threshold: float) -> str:
@@ -1772,20 +1753,32 @@ class ChatApp(App[None]):
         if self.is_generating:
             await self._show_note("Stop the reply and wait for any running tool before /undo.")
             return
-        users = self._user_indexes()
-        if not users:
-            compacted = self._history and "summary" in self._history[0]
-            await self._show_note(
-                "Nothing to undo: earlier messages were compacted into a summary."
-                if compacted
-                else "Nothing to undo yet."
-            )
+        # Live messages plus those compactions archived (a restated copy counts once).
+        available = sum(
+            1
+            for msg in [
+                *(m for r in self._session.compactions for m in r["messages"]),
+                *self._history,
+            ]
+            if msg["role"] == "user" and not msg.get(RESTATED)
+        )
+        if not available:
+            await self._show_note("Nothing to undo yet.")
             return
-        if count > len(users):
-            await self._show_note(f"Only {len(users)} message(s) in this conversation to undo.")
+        if count > available:
+            await self._show_note(f"Only {available} message(s) in this conversation to undo.")
             return
+        # A message a summary replaced comes back first: compactions are undone, newest
+        # first, until it is live again (not a restated copy).
+        history, compactions = list(self._history), list(self._session.compactions)
+        users = [i for i, msg in enumerate(history) if msg["role"] == "user"]
+        while compactions and (count > len(users) or history[users[-count]].get(RESTATED)):
+            record = compactions.pop()
+            previous = next((r["summary"] for r in reversed(compactions) if "summary" in r), None)
+            history = revert_compaction(history, record, previous)
+            users = [i for i, msg in enumerate(history) if msg["role"] == "user"]
         index = users[-count]
-        message = self._history[index]
+        message = history[index]
         snapshot_id = message.get("snapshot")
         files = self._snapshot_off_reason()
         if files is None and not is_snapshot_id(snapshot_id):
@@ -1803,8 +1796,9 @@ class ChatApp(App[None]):
                 files = _restore_summary(result)
         else:
             files += " Files were not changed."
-        self._history = self._history[:index]
+        self._history = history[:index]
         self._session.messages = self._history
+        self._session.compactions = compactions
         try:
             _tui.save_session(self._sessions_dir, self._session)
         except (OSError, ValueError) as error:
@@ -1832,8 +1826,6 @@ class ChatApp(App[None]):
         if missing:
             files += f"\nImages no longer available: {', '.join(missing)}."
         rewound = "your last message" if count == 1 else f"your last {count} messages"
-        if message.get(RESTATED):
-            files += "\nThe compaction summary still describes work done before it."
         await self._show_note(f"Rewound {rewound}; the message is back in the composer.\n{files}")
 
     async def _show_diff(self, *, everything: bool) -> None:
@@ -2558,6 +2550,7 @@ class ChatApp(App[None]):
         self._hide_autocomplete()
         task = self._compaction_task
         if task is not None and not task.done():
+            self._learn_hint("stop")
             self._compaction_stopped = True
             self._queue_paused = True
             task.cancel()
@@ -3084,6 +3077,8 @@ class ChatApp(App[None]):
         t_first: float | None = None
         chunk_count = 0
         successful = False
+        # A request the endpoint rejects as too long is compacted and resent once.
+        overflow_retried = False
         try:
             shown = content_text(user_content(turn.text, turn.images))
             await self.query_one("#messages").mount(Message("user", shown))
@@ -3100,6 +3095,7 @@ class ChatApp(App[None]):
                 tool_calls: dict[int, dict[str, str]] = {}
                 entries: dict[int, ToolCallEntry] = {}
                 usage: dict[str, int] = {}
+                overflow: ContextOverflowError | None = None
                 try:
                     async with aclosing(self._stream_chat(turn.history)) as stream:
                         async for event in stream:
@@ -3138,6 +3134,11 @@ class ChatApp(App[None]):
                                 self._mark_event(turn, "replying")
                                 await self._show_preparing(turn, entries, event["index"], tc)
                             self._scroll_to_bottom()
+                except ContextOverflowError as error:
+                    # Rejected before any output: compact and resend, once per request.
+                    if overflow_retried or not self._auto_compact:
+                        raise
+                    overflow = error
                 except BaseException:
                     self._drop_preparing(turn)
                     raise
@@ -3145,6 +3146,15 @@ class ChatApp(App[None]):
                     await turn.bubble.finish_text()
                     if turn.tool_entry is None:
                         self._tool_timer.pause()
+                if overflow is not None:
+                    overflow_retried = True
+                    await turn.bubble.remove()
+                    if not await self._compact_in_turn(turn, forced=True):
+                        if turn.stop_requested:
+                            break
+                        raise overflow
+                    continue
+                overflow_retried = False
                 self._last_usage = usage
                 self._update_status()
                 turn.bubble.finish_thinking()
@@ -3193,7 +3203,7 @@ class ChatApp(App[None]):
                 turn.record = self._new_turn_record(turn.model or self._model)
                 turn.committed = False
                 if not turn.auto_compact_failed and self._should_auto_compact(
-                    pending=_pending_tokens(turn.history)
+                    pending=pending_tokens(turn.history)
                 ):
                     await self._compact_in_turn(turn)
                     if turn.stop_requested:
@@ -3350,14 +3360,11 @@ class ChatApp(App[None]):
         *pending* estimates tool results appended since that report, which the next
         request will carry too.
         """
-        used = _context_used(self._last_usage)
-        total = self._context_length
-        return (
-            self._auto_compact
-            and used is not None
-            and total is not None
-            and total > 0
-            and used + pending >= self._auto_compact_threshold * total
+        return self._auto_compact and past_threshold(
+            _context_used(self._last_usage),
+            pending,
+            self._context_length,
+            self._auto_compact_threshold,
         )
 
     async def _collect_summary(self, request: list[dict[str, Any]], model: str | None) -> str:
@@ -3468,16 +3475,18 @@ class ChatApp(App[None]):
         )
         return True
 
-    async def _compact_in_turn(self, turn: ChatTurn) -> None:
-        """Summarise a running turn's history before its next request.
+    async def _compact_in_turn(self, turn: ChatTurn, *, forced: bool = False) -> bool:
+        """Summarise a running turn's history before its next request; True if it did.
 
         Everything but the latest tool call and its results is summarised, and the
-        turn's user message is carried after the summary. Skipped when that would
-        free too little to matter; a stop during the summary stops the turn.
+        turn's user message is carried after the summary. *forced* (the endpoint
+        rejected the request as too long) summarises the latest call too, for the
+        most room, and never skips; otherwise it is skipped when that would free too
+        little to matter. A stop during the summary stops the turn.
         """
-        cut = turn_summary_span(turn.history)
-        if cut is None or not _worth_summarising(turn.history, cut.span):
-            return
+        cut = turn_summary_span(turn.history, keep_latest=not forced)
+        if cut is None or not (forced or worth_summarising(turn.history, cut.span)):
+            return False
         summary = await self._request_summary(
             turn.history, cut.span, turn.model or self._model, in_turn=True
         )
@@ -3487,7 +3496,7 @@ class ChatApp(App[None]):
                 turn.stop_requested = True
             else:
                 turn.auto_compact_failed = True
-            return
+            return False
         compaction = apply_summary(turn.history, cut.span, summary, cut.carried)
         # The carried copy now stands for the turn's message (its snapshot id included).
         turn.user_message = compaction.history[1]
@@ -3500,6 +3509,7 @@ class ChatApp(App[None]):
             f"Auto-compacted {count} messages into a summary mid-reply",
             "the saved session keeps the originals",
         )
+        return True
 
     def _estimate_saved_tokens(self, new_history: list[dict[str, Any]]) -> int | None:
         """Approximate tokens a compaction removed, or None when usage was not reported.
@@ -3510,6 +3520,8 @@ class ChatApp(App[None]):
         used = _context_used(self._last_usage)
         if used is None:
             return None
+        # Tool results appended since that report are in the history too.
+        used += pending_tokens(self._history)
 
         def chars(history: list[dict[str, Any]]) -> int:
             return len(json.dumps([outgoing_message(m) for m in history], ensure_ascii=False))

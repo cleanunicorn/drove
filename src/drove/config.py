@@ -161,9 +161,10 @@ class Config(BaseSettings):
     llama_server_host: str = "127.0.0.1"
     tui_theme: str = "textual-dark"
     tui_completed_hints: list[ChatHint] = []
-    # drove chat: summarise older turns after a reply once the reported context use
-    # reaches this fraction of the model's context length. Off by default; needs an
-    # endpoint that reports both token usage and the context length.
+    # drove chat: summarise the conversation automatically (including mid-turn between
+    # tool calls) once the reported context use reaches this fraction of the model's
+    # context length. Off by default; needs an endpoint that reports both token usage
+    # and the context length.
     tui_auto_compact: bool = False
     tui_auto_compact_threshold: float = Field(default=0.8, gt=0, le=1)
     # drove chat: start each conversation with cwd, git root, OS and date.

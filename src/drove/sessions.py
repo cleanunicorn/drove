@@ -118,7 +118,7 @@ class Session:
         Image-only messages fall back to their ``[image: name]`` placeholders.
         """
         for m in self._all_messages():
-            if m["role"] == "user":
+            if m["role"] == "user" and not m.get("synthetic"):
                 content = m["content"]
                 raw = content_text(content, images=False) or content_text(content)
                 text = raw.replace("\n", " ").strip()
@@ -127,7 +127,9 @@ class Session:
 
     @property
     def message_count(self) -> int:
-        return sum(1 for m in self._all_messages() if m["role"] == "user")
+        return sum(
+            1 for m in self._all_messages() if m["role"] == "user" and not m.get("synthetic")
+        )
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {

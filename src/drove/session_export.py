@@ -114,6 +114,8 @@ def full_conversation(session: Session) -> list[dict[str, Any]]:
     }
     restored = []
     for message in [*head, *archived, *live[len(head) :]]:
+        if message.get("synthetic"):
+            continue
         original = originals.get(message.get("tool_call_id"))
         stubbed = message.get("role") == "tool" and message.get("content") == TOOL_OUTPUT_DROPPED
         restored.append(original if stubbed and original is not None else message)

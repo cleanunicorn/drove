@@ -735,10 +735,9 @@ The whole conversation is sent with every request, so a long chat, and tool outp
 in particular, eventually fills the model's context. Two commands shrink it without
 starting over:
 
-- **`/compact`** asks the current model to summarise every turn except the latest
-  two (only the latest in a two-turn chat), then sends that summary in place of those turns,
-  appended to the system prompt. The system prompt and the kept turns are sent
-  verbatim, so a tool call always stays with its result. A note in the transcript says
+- **`/compact`** asks the current model to summarise the full conversation
+  history, then sends that summary in place of the compacted messages,
+  appended to the system prompt. A note in the transcript says
   how many messages were compacted and, when the last reply reported token usage, an
   estimate of the tokens saved (that usage scaled by the share of the request text
   removed; the meter shows real counts again after the next reply). Compacting again replaces the summary with a new one
@@ -761,12 +760,12 @@ To compact automatically, run **`/autocompact on`** (or `/autocompact on 75%` to
 and set the threshold at once; `/autocompact off` disables it, `/autocompact 0.8` or
 `/autocompact 80%` changes the threshold, and `/autocompact` with no arguments shows the
 current setting). The choice is saved to `tui_auto_compact` and
-`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). After
-each reply whose reported usage reaches that fraction of the model's context length, chat
-runs `/compact` before sending any queued message. It needs an endpoint that reports both
-token usage and the context length; otherwise it does nothing. It runs between
-replies, so a single turn whose tool calls overflow the context is not rescued; use
-`/compact tools` and continue.
+`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). Whenever
+reported token usage (including newly appended tool outputs) reaches that fraction of the
+model's context length, chat summarises the full history—both mid-turn between tool calls
+(resuming the in-progress task from the summary) and after a reply completes before
+sending any queued message. It needs an endpoint that reports both token usage and the
+context length; otherwise it does nothing.
 
 ## Headless chat
 

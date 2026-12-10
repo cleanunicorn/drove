@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `drove chat` summary compaction (`/compact` and `/autocompact`) to
+  summarise the full conversation history instead of leaving the latest turns
+  uncompacted, and enabled auto-compaction to trigger mid-turn between tool
+  calls (accounting for newly appended tool outputs) and continue the task from
+  the summary.
+
 ## v0.32.0 (2026-12-10)
 
 ### Added

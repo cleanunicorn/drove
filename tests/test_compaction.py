@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from drove.compaction import (
+    CONTINUATION_PROMPT,
     SUMMARY_HEADER,
     TOOL_OUTPUT_DROPPED,
     TOOL_RESULT_PREVIEW,
@@ -18,6 +19,7 @@ from drove.compaction import (
     summary_request,
     summary_span,
 )
+from drove.session_export import full_conversation
 from drove.sessions import list_all_sessions, load_session, new_session, save_session
 from drove.tui.stream import stream_chat_events
 
@@ -55,31 +57,60 @@ def assert_paired(history: list[dict]) -> None:
     assert not open_calls
 
 
-def test_span_keeps_system_and_the_latest_two_turns():
+def test_span_covers_full_non_system_history():
     history = conversation(4)
     span = summary_span(history)
-    assert span == slice(1, 9)
-    kept = history[span.stop :]
-    assert [m["content"] for m in kept if m["role"] == "user"] == ["question 3", "question 4"]
+    assert span == slice(1, len(history))
+    assert summary_span(conversation(2)) == slice(1, 9)
+    assert summary_span(conversation(1)) == slice(1, 5)
+    assert summary_span(conversation(3, system=None)) == slice(0, 12)
 
 
-def test_span_keeps_one_turn_when_short_and_none_when_single():
-    assert summary_span(conversation(2)) == slice(1, 5)
-    assert summary_span(conversation(1)) is None
+def test_span_is_none_when_nothing_to_compact():
+    assert summary_span([]) is None
     assert summary_span([{"role": "system", "content": "s"}]) is None
-    assert summary_span(conversation(3, system=None)) == slice(0, 4)
+    assert (
+        summary_span(
+            [
+                {"role": "system", "content": "s", "summary": "gist"},
+                {"role": "user", "content": CONTINUATION_PROMPT, "synthetic": True},
+            ]
+        )
+        is None
+    )
 
 
-def test_summary_preserves_tool_pairing_and_archives_originals():
+def test_summary_compacts_full_history_and_archives_originals():
     history = conversation(5)
     span = summary_span(history)
     assert span is not None
     result = apply_summary(history, span, "the gist")
-    assert result.history[0] == {"role": "system", "content": "be brief", "summary": "the gist"}
-    assert result.history[1:] == history[span.stop :]
-    assert result.archived == history[1 : span.stop]
+    assert result.history == [{"role": "system", "content": "be brief", "summary": "the gist"}]
+    assert result.archived == history[1:]
     assert_paired(result.history)
     assert_paired(result.archived)
+
+
+def test_mid_turn_summary_adds_synthetic_continuation_and_skips_it_later():
+    history = conversation(1)
+    span = summary_span(history)
+    assert span is not None
+    first = apply_summary(history, span, "FIRST", continue_turn=True)
+    assert first.history == [
+        {"role": "system", "content": "be brief", "summary": "FIRST"},
+        {"role": "user", "content": CONTINUATION_PROMPT, "synthetic": True},
+    ]
+    assert first.archived == history[1:]
+
+    grown = first.history + [{"role": "assistant", "content": "continued answer"}]
+    span2 = summary_span(grown)
+    assert span2 is not None
+    request = summary_request(grown, span2)
+    assert "FIRST" in request[1]["content"]
+    assert CONTINUATION_PROMPT not in request[1]["content"]
+    assert "continued answer" in request[1]["content"]
+    second = apply_summary(grown, span2, "SECOND")
+    assert second.archived == [{"role": "assistant", "content": "continued answer"}]
 
 
 def test_summary_without_a_system_prompt_adds_one_leading_system_message():
@@ -109,10 +140,12 @@ def test_second_compaction_replaces_the_summary_and_feeds_the_old_one_in():
 
 def test_summary_request_clips_long_tool_output_and_has_no_tools():
     history = conversation(1) + tool_turn(2, output="y" * 50_000) + tool_turn(3) + tool_turn(4)
-    request = summary_request(history, summary_span(history))
+    span = summary_span(history)
+    assert span is not None
+    request = summary_request(history, span)
     assert [m["role"] for m in request] == ["system", "user"]
-    assert "question 1" in request[1]["content"] and "question 3" not in request[1]["content"]
-    assert len(request[1]["content"]) < TOOL_RESULT_PREVIEW + 2000
+    assert "question 1" in request[1]["content"] and "question 4" in request[1]["content"]
+    assert len(request[1]["content"]) < TOOL_RESULT_PREVIEW + 3000
     assert "more characters" in request[1]["content"]
 
 
@@ -146,7 +179,7 @@ async def test_request_payload_joins_summary_and_strips_local_keys():
     real = httpx.AsyncClient
     messages = [
         {"role": "system", "content": "be brief", "summary": "gist"},
-        {"role": "user", "content": "hi"},
+        {"role": "user", "content": "hi", "synthetic": True},
     ]
     for tools in (True, False):
         async for _ in stream_chat_events(
@@ -162,6 +195,7 @@ async def test_request_payload_joins_summary_and_strips_local_keys():
         "role": "system",
         "content": f"be brief\n\n{SUMMARY_HEADER}\ngist",
     }
+    assert with_tools["messages"][1] == {"role": "user", "content": "hi"}
     assert "tools" in with_tools and "tools" not in without_tools
     assert messages[0]["content"] == "be brief"
 
@@ -238,7 +272,9 @@ async def test_request_payload_repairs_a_malformed_earlier_tool_call():
 def test_session_round_trip_keeps_compacted_originals(tmp_path: Path):
     session = new_session("m", "be brief", endpoint="http://localhost:8080")
     history = conversation(3)
-    result = apply_summary(history, summary_span(history), "gist")
+    span = summary_span(history)
+    assert span is not None
+    result = apply_summary(history, span, "gist", continue_turn=True)
     session.messages = result.history
     session.compactions.append(
         {
@@ -251,9 +287,16 @@ def test_session_round_trip_keeps_compacted_originals(tmp_path: Path):
     save_session(tmp_path, session)
     [loaded] = list_all_sessions(tmp_path)
     assert loaded.messages == result.history
-    assert loaded.compactions[0]["messages"] == history[1:5]
+    assert loaded.compactions[0]["messages"] == history[1:]
     assert loaded.title == "question 1"
     assert loaded.message_count == 3
+    restored = full_conversation(loaded)
+    assert not any(m.get("synthetic") for m in restored)
+    assert [m["content"] for m in restored if m["role"] == "user"] == [
+        "question 1",
+        "question 2",
+        "question 3",
+    ]
 
 
 def test_old_session_files_without_compactions_still_load(tmp_path: Path):

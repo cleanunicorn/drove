@@ -26,6 +26,8 @@ PERMISSIONS_OFF_TOOLTIP = (
 CONTEXT_METER_CELLS = 10
 #: Fill fraction from which the context meter is shown as nearly full.
 CONTEXT_WARN_FRACTION = 0.8
+#: Recent warning toasts kept for the Info panel.
+WARNINGS_KEPT = 20
 #: Most recent tool output kept for the live preview; the model always gets all of it.
 TOOL_OUTPUT_TAIL_CHARS = 4096
 #: Lines of that tail shown under a running tool.

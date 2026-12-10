@@ -12,15 +12,15 @@ ChatApp { background: $background; }
 }
 #brand {
     width: 1fr;
-    color: $accent;
+    color: $text-accent;
     text-style: bold;
     text-wrap: nowrap;
     text-overflow: ellipsis;
 }
 #ctx-meter { display: none; width: auto; margin-left: 1; color: $text-muted; }
 #ctx-meter.visible { display: block; }
-#ctx-meter.warn { color: $warning; }
-#permissions-off { width: auto; margin-left: 1; color: $warning; text-style: bold; }
+#ctx-meter.warn { color: $text-warning; }
+#permissions-off { width: auto; margin-left: 1; color: $text-warning; text-style: bold; }
 #chat-header Button {
     width: auto;
     min-width: 0;
@@ -33,8 +33,10 @@ ChatApp { background: $background; }
 }
 #chat-header Button:hover, #chat-header Button:focus {
     background: $surface;
-    color: $accent;
+    color: $text-accent;
 }
+/* Focus must survive NO_COLOR (monochrome): add a text style, not only a hue. */
+#chat-header Button:focus, #welcome-actions Button:focus { text-style: bold underline; }
 
 /* ── Conversation & CLI-native welcome ───────────────────────────────────── */
 #conversation { height: 1fr; }
@@ -49,7 +51,7 @@ ChatApp { background: $background; }
 #welcome { display: none; height: 1fr; align: left bottom; padding: 1 2; }
 #conversation.empty #welcome { display: block; }
 #welcome-content { width: 100%; max-width: 76; height: auto; }
-#welcome-title { text-style: bold; color: $accent; }
+#welcome-title { text-style: bold; color: $text-accent; }
 #welcome-meta { color: $text-muted; width: 100%; text-wrap: nowrap; text-overflow: ellipsis; }
 #welcome-description { color: $text-muted; margin-bottom: 1; width: 100%; }
 #welcome-actions { height: auto; }
@@ -65,7 +67,7 @@ ChatApp { background: $background; }
 }
 #welcome-actions Button:hover, #welcome-actions Button:focus {
     background: $surface;
-    color: $accent;
+    color: $text-accent;
 }
 
 /* ── Minimalist CLI-native transcript items ──────────────────────────────── */
@@ -79,17 +81,21 @@ ChatApp { background: $background; }
 .message:focus {
     background: $surface;
 }
+.message:focus > .message-header { text-style: bold reverse; }
 .message-header {
     text-style: bold;
     margin: 0;
+    width: 100%;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
-.user .message-header { color: $accent; }
-.assistant .message-header { color: $success; }
+.user .message-header { color: $text-accent; }
+.assistant .message-header { color: $text-success; }
 .error {
     padding: 0 0 0 1;
     border-left: solid $error;
 }
-.error .message-header { color: $error; }
+.error .message-header { color: $text-error; }
 .system-note {
     margin: 0 0 1 0;
     padding: 0 0 0 1;
@@ -104,10 +110,10 @@ ChatApp { background: $background; }
     height: 1;
     border: none;
     background: transparent;
-    color: $warning;
+    color: $text-warning;
     padding: 0;
 }
-.queued Button:hover, #resume-queue:hover { color: $accent; background: $surface; }
+.queued Button:hover, #resume-queue:hover { color: $text-accent; background: $surface; }
 #resume-queue { display: none; margin: 0 0 0 2; }
 #resume-queue.visible { display: block; }
 
@@ -119,7 +125,7 @@ ChatApp { background: $background; }
 .message-body MarkdownListItem MarkdownParagraph { margin: 0; }
 .message-body MarkdownHeader { margin: 1 0 0 0; }
 .message-body MarkdownFence > Label { padding: 0 1; }
-.error .message-body { color: $error; padding: 0; }
+.error .message-body { color: $text-error; padding: 0; }
 .system-note .message-body { color: $text-muted; padding: 0; }
 
 /* ── Thinking & tool call blocks ─────────────────────────────────────────── */
@@ -140,11 +146,13 @@ ChatApp { background: $background; }
 .tool-call { height: auto; }
 .shell-command { margin: 0 0 1 0; }
 .tool-call CollapsibleTitle { padding: 0; color: $text-muted; }
-.tool-call.-preparing CollapsibleTitle, .tool-call.-running CollapsibleTitle { color: $accent; }
-.tool-call.-pending CollapsibleTitle { color: $warning; }
-.tool-call.-done CollapsibleTitle { color: $success; }
-.tool-call.-failed CollapsibleTitle { color: $error; }
-.tool-call.-denied CollapsibleTitle, .tool-call.-stopped CollapsibleTitle { color: $warning; }
+.tool-call.-preparing CollapsibleTitle, .tool-call.-running CollapsibleTitle {
+    color: $text-accent;
+}
+.tool-call.-pending CollapsibleTitle { color: $text-warning; }
+.tool-call.-done CollapsibleTitle { color: $text-success; }
+.tool-call.-failed CollapsibleTitle { color: $text-error; }
+.tool-call.-denied CollapsibleTitle, .tool-call.-stopped CollapsibleTitle { color: $text-warning; }
 .tool-call-section Label {
     color: $text-muted;
     width: 1fr;
@@ -183,7 +191,7 @@ InlineToolApproval:focus {
     background: $surface;
 }
 #approval-header {
-    color: $warning;
+    color: $text-warning;
     text-style: bold;
     width: 100%;
     text-wrap: nowrap;
@@ -194,7 +202,7 @@ InlineToolApproval .message {
     padding: 0;
 }
 #tool-reason {
-    color: $warning;
+    color: $text-warning;
     padding: 0 0 0 1;
     border-left: solid $warning;
 }
@@ -229,12 +237,13 @@ InlineToolApproval .message {
     background: $panel;
     color: $text;
 }
-#approval-actions Button#allow-once { color: $success; text-style: bold; }
-#approval-actions Button#deny-once { color: $error; }
+#approval-actions Button#allow-once { color: $text-success; text-style: bold; }
+#approval-actions Button#deny-once { color: $text-error; }
 #approval-actions Button:hover, #approval-actions Button:focus {
     background: $boost;
-    color: $accent;
+    color: $text-accent;
 }
+#approval-actions Button:focus { text-style: bold underline; }
 
 ProjectContextPrompt {
     height: auto;
@@ -245,7 +254,7 @@ ProjectContextPrompt .message {
     padding: 0;
 }
 #project-context-header {
-    color: $warning;
+    color: $text-warning;
     text-style: bold;
     width: 100%;
     text-wrap: nowrap;
@@ -266,11 +275,12 @@ ProjectContextPrompt .message {
     background: $panel;
     color: $text;
 }
-#project-context-actions Button#load-once { color: $success; text-style: bold; }
+#project-context-actions Button#load-once { color: $text-success; text-style: bold; }
 #project-context-actions Button:hover, #project-context-actions Button:focus {
     background: $boost;
-    color: $accent;
+    color: $text-accent;
 }
+#project-context-actions Button:focus { text-style: bold underline; }
 
 /* ── Autocomplete, status, CLI composer, and single-line guidance ────────── */
 #autocomplete {
@@ -289,7 +299,7 @@ ProjectContextPrompt .message {
     padding: 0 1;
 }
 #find-bar.visible { display: block; }
-#find-glyph { width: auto; color: $accent; }
+#find-glyph { width: auto; color: $text-accent; }
 #find-input {
     width: 1fr;
     height: 1;
@@ -298,7 +308,7 @@ ProjectContextPrompt .message {
     background: $background;
 }
 #find-count { width: auto; margin-left: 1; color: $text-muted; }
-#find-count.-empty { color: $warning; }
+#find-count.-empty { color: $text-warning; }
 .message.find-current { background: $warning 15%; }
 
 #status-bar {
@@ -308,8 +318,23 @@ ProjectContextPrompt .message {
     color: $text-muted;
 }
 #status-bar.visible { display: block; }
-#activity-label { width: auto; margin-right: 1; color: $accent; }
+#activity-label { width: auto; margin-right: 1; color: $text-accent; }
 #status-label { width: 1fr; text-overflow: ellipsis; text-wrap: nowrap; }
+/* Follow state: shown only while new output arrives below a scrolled-back view. */
+#follow-output {
+    display: none;
+    width: auto;
+    min-width: 0;
+    height: 1;
+    border: none;
+    background: transparent;
+    color: $text-accent;
+    text-style: bold;
+    padding: 0;
+    margin-left: 1;
+}
+#follow-output.visible { display: block; }
+#follow-output:hover, #follow-output:focus { background: $surface; text-style: bold underline; }
 
 #input-bar { height: auto; padding: 0 1; }
 #attachments { height: 1; display: none; }
@@ -319,7 +344,7 @@ ProjectContextPrompt .message {
     height: 1;
     border: none;
     background: transparent;
-    color: $accent;
+    color: $text-accent;
     padding: 0;
     margin: 0 1 0 0;
 }
@@ -333,10 +358,10 @@ ProjectContextPrompt .message {
 #prompt-glyph {
     width: 2;
     height: 1;
-    color: $accent;
-    text-style: bold;
+    color: $text-muted;
 }
-#composer.generating #prompt-glyph { color: $warning; }
+#composer:focus-within #prompt-glyph { color: $text-accent; text-style: bold; }
+#composer.generating #prompt-glyph { color: $text-warning; text-style: bold; }
 #user-input {
     width: 1fr;
     height: auto;
@@ -355,8 +380,10 @@ ProjectContextPrompt .message {
     padding: 0;
 }
 #send-message { color: $text-muted; }
-#send-message:hover, #send-message:focus { color: $accent; }
-#stop-reply { display: none; color: $error; text-style: bold; }
+#send-message:hover, #send-message:focus { color: $text-accent; }
+#send-message:focus, #stop-reply:focus, #dismiss-tip:focus, .attachment-chip:focus,
+#resume-queue:focus { text-style: bold underline; }
+#stop-reply { display: none; color: $text-error; text-style: bold; }
 #composer.generating #send-message { display: none; }
 #composer.generating #stop-reply { display: block; }
 
@@ -395,7 +422,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
     border: round $panel;
     padding: 0 1;
 }
-#details-title { text-style: bold; color: $accent; }
+#details-title { text-style: bold; color: $text-accent; }
 #details-scroll { height: 1fr; overflow-x: hidden; }
 #details-content { width: 100%; }
 #close-details { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
@@ -408,7 +435,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
     border: round $panel;
     padding: 0 1;
 }
-#diff-title { text-style: bold; color: $accent; }
+#diff-title { text-style: bold; color: $text-accent; }
 #diff-scroll { height: 1fr; }
 #diff-content { width: auto; min-width: 100%; }
 #close-diff { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
@@ -421,7 +448,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
     border: round $accent;
     padding: 0 1;
 }
-#code-title { text-style: bold; color: $accent; }
+#code-title { text-style: bold; color: $text-accent; }
 #code-table { height: 1fr; }
 #code-hint { color: $text-muted; }
 
@@ -436,7 +463,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
 }
 #session-dialog Label.title {
     text-style: bold;
-    color: $accent;
+    color: $text-accent;
 }
 #session-search {
     border: none;
@@ -462,7 +489,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
     border: round $accent;
     padding: 0 1;
 }
-#rename-session-dialog .title { height: 1; text-style: bold; color: $accent; }
+#rename-session-dialog .title { height: 1; text-style: bold; color: $text-accent; }
 #rename-session-input { border: none; background: $panel; padding: 0; height: 1; }
 #rename-session-hint { color: $text-muted; height: 1; }
 
@@ -494,7 +521,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
     border: round $accent;
     padding: 0 1;
 }
-#legacy-session-dialog .title { height: 1; text-style: bold; color: $accent; }
+#legacy-session-dialog .title { height: 1; text-style: bold; color: $text-accent; }
 #legacy-session-explanation { height: 1fr; }
 #legacy-session-actions { height: 1; }
 #legacy-session-actions Button {

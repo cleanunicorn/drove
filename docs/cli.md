@@ -322,9 +322,19 @@ The activity row appears only while replying, running a tool, stopping, or manag
 queued messages; while the model writes a tool call it names that tool, and while a
 tool runs it names the tool and its elapsed seconds.
 
+The transcript follows new output only while you are at its end. Scroll back during a
+reply and the view stays where you put it; the activity row shows **↓ new output**
+as more arrives below. Click it or press **Ctrl+End** to jump to the newest output and
+follow it again; scrolling back to the end yourself resumes following too.
+
+Warnings shown as brief notifications (a session or approval that could not be
+saved, for example) are also kept under **Warnings this run** in Info, so they can
+be read after the notification fades.
+
 After each reply, a thin bar at the top right of the header shows how full the
 model's context is. Hover it for `used / total` tokens; Info shows the same with a
-percentage. The bar turns to the warning colour from 80%. When the endpoint does not
+percentage. From 80% the bar turns to the warning colour and also shows the
+percentage, such as `▰▰▰▰▰▰▰▰▱▱ 82%`, so the warning does not rely on colour. When the endpoint does not
 report the model's context size (`context_length` on `/v1/models`), the header shows
 the raw count instead, such as `ctx 3.2k`; when the reply reported no token usage,
 the meter is hidden. It resets on `/new`, `/clear`, a model switch, a session
@@ -336,10 +346,20 @@ The **×** button dismisses a tip without changing your draft. Progress is saved
 the active configuration and remembered across conversations and launches; with
 no configuration path, it is remembered for the current run. Once the relevant tips
 are complete, the guidance row disappears and the conversation gains that space.
-Use `/tips` to restart guidance, `/tips off` to hide all tips, and `/help` for the
-full command and shortcut reference. Narrow terminals keep **`info`** and **`+new`**
-visible alongside the header model label; `/model` and `/sessions` remain available
-when their **`model`** and **`sessions`** buttons are hidden.
+Tips wait while a tool approval or project-instructions question is open: that
+question's buttons name its keys, and Esc answers it instead of stopping the reply.
+Use `/tips` to restart guidance, `/tips off` to hide all tips, and `/help` (or
+**F1**) for the full command and shortcut reference. Narrow terminals keep **`info`**
+and **`+new`** visible alongside the header model label; `/model` and `/sessions`
+remain available when their **`model`** and **`sessions`** buttons are hidden. When
+the header cannot fit `drove · provider/model`, it drops the `drove ·` prefix and the
+provider path first, so the model name and quantization stay readable.
+
+Keyboard focus is marked without relying on colour, so it stays visible with
+`NO_COLOR` set: a focused message shows its role heading in reverse video, and
+focused buttons are bold and underlined. Text in the accent, success, warning and
+error colours uses the theme's contrast-adjusted text variants, which keeps headings
+readable on light themes.
 
 ### Reasoning controls
 

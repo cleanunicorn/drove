@@ -712,3 +712,108 @@ async def test_expanded_reasoning_selection_copies(tmp_path, monkeypatch):
         await drag_content(pilot, assistant.query_one(f"#thinking-{id(assistant)}"), (0, 0), (9, 0))
         assert app.screen.get_selected_text() == "Reasoning"
         copied.assert_called_once_with("Reasoning")
+
+
+# ── TUI design rules: priority, contextual guidance, monochrome, contrast ──────
+
+
+LONG_MODEL = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M"
+
+
+@pytest.mark.parametrize(("width", "compact"), [(44, True), (80, True), (140, False)])
+async def test_header_keeps_the_model_name_before_the_brand_prefix(tmp_path, width, compact):
+    app = ChatApp("http://localhost:8080", LONG_MODEL, tmp_path, None)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await pilot.pause()
+        brand = app.query_one("#brand", Label).render().plain
+        if compact:
+            # Not enough room: the "drove" prefix and provider path go first.
+            assert app.has_class("compact")
+            assert not brand.startswith("drove")
+            assert brand.startswith("Qwen3-Coder")
+        else:
+            assert brand == f"drove · {LONG_MODEL}"
+        for selector in ("#new-chat", "#chat-details"):
+            assert app.screen.region.contains_region(app.query_one(selector).region)
+
+
+async def test_header_widens_back_to_the_full_brand_on_resize(tmp_path):
+    app = ChatApp("http://localhost:8080", LONG_MODEL, tmp_path, None)
+    async with app.run_test(size=(60, 24)) as pilot:
+        await pilot.pause()
+        assert app.has_class("compact")
+        await pilot.resize_terminal(140, 24)
+        await pilot.pause()
+        await pilot.pause()
+        assert not app.has_class("compact")
+        assert app.query_one("#brand", Label).render().plain == f"drove · {LONG_MODEL}"
+
+
+async def test_tips_wait_while_an_approval_owns_enter_and_escape(tmp_path):
+    app = chat(tmp_path)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app._next_hint() == "send"
+        app._active_approval = InlineToolApproval("shell_execute", '{"command": "ls"}')
+        assert app._next_hint() is None
+        app._active_approval = None
+        app._completed_hints.update({"send", "newline", "commands", "details"})
+        app.is_generating = True
+        app._update_guidance()
+        assert app._next_hint() == "stop"
+        # Esc denies the pending call, so teaching "Esc stops the reply" would mislead.
+        app._active_approval = InlineToolApproval("shell_execute", '{"command": "ls"}')
+        app._update_guidance()
+        assert app._next_hint() is None
+        assert not app.query_one("#guidance").display
+        app._active_approval = None
+        app.is_generating = False
+
+
+async def test_f1_opens_help(tmp_path):
+    app = chat(tmp_path)
+    async with app.run_test() as pilot:
+        await pilot.press("f1")
+        await wait_for_messages(pilot, app, 1)
+        help_text = app.query_one(Message)._content
+        assert "Available commands" in help_text
+        assert "Ctrl+End" in help_text and "F1" in help_text
+
+
+async def test_focused_message_is_marked_without_relying_on_colour(tmp_path):
+    app = resumed_chat(tmp_path)
+    async with app.run_test() as pilot:
+        bubbles = await wait_for_messages(pilot, app, len(TRANSCRIPT))
+        bubbles[0].focus()
+        await pilot.pause()
+        header = bubbles[0].query_one(".message-header", Label)
+        # Reverse video survives NO_COLOR's monochrome filter; a tinted background may not.
+        assert header.styles.text_style.reverse
+        other = bubbles[1].query_one(".message-header", Label)
+        assert not other.styles.text_style.reverse
+
+
+def _contrast(a, b) -> float:
+    def channel(value: int) -> float:
+        v = value / 255
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+    def luminance(color) -> float:
+        return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+
+    high, low = sorted([luminance(a), luminance(b)], reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+@pytest.mark.parametrize("theme", ["textual-dark", "textual-light"])
+async def test_role_headings_stay_readable_on_both_themes(tmp_path, theme):
+    app = ChatApp("http://localhost:8080", "a", tmp_path, None, theme=theme, resume_session=None)
+    async with app.run_test() as pilot:
+        await pilot.press("f1")
+        await wait_for_messages(pilot, app, 1)
+        app.query_one(ChatInput).insert("hi")
+        background = app.screen.styles.background
+        for selector in ("#brand", "#prompt-glyph"):
+            color = app.query_one(selector).styles.color
+            # Raw $accent on textual-light is 1.5:1; the text-* variants clear 3:1.
+            assert _contrast(color, background) >= 3, (theme, selector)

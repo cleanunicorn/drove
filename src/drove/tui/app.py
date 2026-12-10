@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakSet
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
@@ -142,6 +143,7 @@ from drove.tui.previews import (
     PERMISSIONS_OFF_TOOLTIP,
     TOOL_DENIED,
     TOOL_OUTPUT_LINES,
+    WARNINGS_KEPT,
     ToolOutputTail,
     _compact_tokens,
     _context_used,
@@ -151,6 +153,7 @@ from drove.tui.stream import _chat_error, stream_chat_events
 from drove.tui.styles import CSS
 from drove.tui.widgets import (
     AttachmentChip,
+    BrandLabel,
     ChatInput,
     Message,
     QueuedMessage,
@@ -306,6 +309,9 @@ class ChatApp(App[None]):
         Binding("ctrl+f", "find", "Find", priority=True, show=False),
         Binding("alt+up", "jump_user_message(-1)", "Previous prompt", show=False),
         Binding("alt+down", "jump_user_message(1)", "Next prompt", show=False),
+        # Priority: the composer's TextArea would take Ctrl+End to its own last line.
+        Binding("ctrl+end", "follow_output", "Follow output", priority=True, show=False),
+        Binding("f1", "help", "Help", show=False),
     ]
 
     is_generating: reactive[bool] = reactive(False)
@@ -361,6 +367,8 @@ class ChatApp(App[None]):
         self._tool_seconds = 0
         # Ctrl+O: tool entries open with full output, for the whole app run.
         self._tool_output_expanded = False
+        # Warnings shown as toasts, kept so Info can show them after the toast fades.
+        self._warnings: deque[str] = deque(maxlen=WARNINGS_KEPT)
         self._completed_hints: set[ChatHint] = set()
         self._hint_save_failed = False
         self._selection_screens: WeakSet[Screen[Any]] = WeakSet()
@@ -457,7 +465,7 @@ class ChatApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
-            brand = Label(self._brand_text(), id="brand", markup=False)
+            brand = BrandLabel(self._brand_text(), id="brand", markup=False)
             brand.tooltip = self._brand_tooltip()
             yield brand
             if self._skip_permissions:
@@ -500,6 +508,12 @@ class ChatApp(App[None]):
         with Horizontal(id="status-bar"):
             yield Label("", id="activity-label", markup=False)
             yield Label("", id="status-label", markup=False)
+            yield Button(
+                "↓ new output",
+                id="follow-output",
+                compact=True,
+                tooltip="Jump to the newest output and follow it · Ctrl+End",
+            )
         yield OptionList(id="autocomplete")
         with Vertical(id="input-bar"):
             yield Button("▸ resume queued", id="resume-queue", compact=True)
@@ -553,6 +567,17 @@ class ChatApp(App[None]):
             transcript.scroll_to_widget(target, animate=False, top=True, immediate=True)
         elif direction > 0:
             transcript.anchor()
+
+    def action_follow_output(self) -> None:
+        """Scroll to the newest output and keep following it."""
+        self.query_one(Transcript).follow()
+
+    def action_help(self) -> None:
+        self.run_worker(self._dispatch_command("/help"))
+
+    def _on_new_below(self, new_below: bool) -> None:
+        self.query_one("#follow-output", Button).set_class(new_below, "visible")
+        self._update_status()
 
     def _focus_default_target(self) -> None:
         if self._active_approval is not None and self._active_approval.is_mounted:
@@ -646,10 +671,15 @@ class ChatApp(App[None]):
             )
         self.set_class(event.size.height < 24, "short")
 
+    def on_brand_label_resized(self, event: BrandLabel.Resized) -> None:
+        # The brand's room is known only after layout; refit its text to it.
+        self._update_status()
+
     def on_mount(self) -> None:
         self._subscribe_screen_selection(self.screen)
         self.screen_change_signal.subscribe(self, self._subscribe_screen_selection, immediate=True)
         self.title = "drove chat"
+        self.watch(self.query_one(Transcript), "new_below", self._on_new_below, init=False)
         self._tool_timer = self.set_interval(0.1, self._tick_tool, pause=True)
         self.run_worker(self._refresh_context_length(), exit_on_error=False)
         self._update_status()
@@ -710,9 +740,7 @@ class ChatApp(App[None]):
                         project.root, "always" if load else "never", self._config_path
                     )
                 except Exception:
-                    self.notify(
-                        "Could not save this choice to the config file.", severity="warning"
-                    )
+                    self._warn("Could not save this choice to the config file.")
         if not self._has_turns():
             content = compose_system_prompt(self._system_prompt, self._context_text())
             self._history = [{"role": "system", "content": content}] if content else []
@@ -1010,11 +1038,12 @@ class ChatApp(App[None]):
                 "Project instructions: y load · n/Esc skip · a always here · x never here\n"
                 "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
                 "↑ in an empty composer takes back the last queued message\n"
-                "Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
+                "F1 this help · Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
                 "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
                 "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
                 "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
+                "Ctrl+End jump to the newest output and keep following it\n"
                 "Paste or drop an image file to attach it · Delete removes a focused image\n"
                 "/ lists commands: Enter or a click runs one · Tab fills it in to add arguments\n"
                 "Start with // to send literal text beginning with /\n"
@@ -1195,6 +1224,8 @@ class ChatApp(App[None]):
 
     def _brand_text(self) -> str:
         summary = self._reasoning_summary()
+        if self.has_class("compact"):
+            return self._model.rsplit("/", 1)[-1] + (f" · {summary}" if summary else "")
         return f"drove · {self._model}" + (f" · {summary}" if summary else "")
 
     def _brand_tooltip(self) -> str:
@@ -1554,7 +1585,7 @@ class ChatApp(App[None]):
         try:
             _tui.save_session(self._sessions_dir, self._session)
         except (OSError, ValueError) as error:
-            self.notify(f"Could not save the session: {error}", severity="warning")
+            self._warn(f"Could not save the session: {error}")
         await self.query_one("#messages").remove_children()
         await self._replay_history()
         content = message["content"]
@@ -2126,9 +2157,7 @@ class ChatApp(App[None]):
         except OSError:
             if not self._history_save_failed:
                 self._history_save_failed = True
-                self.notify(
-                    f"Could not save input history to {self._history_file}.", severity="warning"
-                )
+                self._warn(f"Could not save input history to {self._history_file}.")
 
     def _show_in_composer(self, text: str, *, cursor_on_first_line: bool = False) -> None:
         textarea = self.query_one("#user-input", ChatInput)
@@ -2310,6 +2339,10 @@ class ChatApp(App[None]):
         if button_id == "chat-details":
             event.stop()
             self.action_show_details()
+        elif button_id == "follow-output":
+            event.stop()
+            self.action_follow_output()
+            self._focus_default_target()
         elif button_id == "dismiss-tip":
             event.stop()
             hint = self._next_hint()
@@ -2714,9 +2747,8 @@ class ChatApp(App[None]):
 
                     add_allowed_tool(grant.token(), self._config_path)
                 except Exception:
-                    self.notify(
-                        "The approval could not be saved to config; it applies to this session.",
-                        severity="warning",
+                    self._warn(
+                        "The approval could not be saved to config; it applies to this session."
                     )
         return True
 
@@ -3157,6 +3189,10 @@ class ChatApp(App[None]):
     }
 
     def _next_hint(self) -> ChatHint | None:
+        if self._active_approval is not None or self._project_prompt is not None:
+            # The open question owns Enter and Esc (Esc denies or skips), and its buttons
+            # name their keys: a tip about sending or stopping would mislead.
+            return None
         if self.is_generating and "stop" not in self._completed_hints:
             return "stop"
         return next(
@@ -3175,6 +3211,11 @@ class ChatApp(App[None]):
         self._save_hint_progress()
         self._update_guidance()
 
+    def _warn(self, text: str) -> None:
+        """Toast a warning and keep it for Info, so it outlives the toast."""
+        self._warnings.append(f"{datetime.now():%H:%M} {text}")
+        self.notify(text, severity="warning")
+
     def _save_hint_progress(self) -> None:
         if self._config_path is None:
             return
@@ -3182,10 +3223,7 @@ class ChatApp(App[None]):
             save_tui_completed_hints(list(self._completed_hints), self._config_path)
         except OSError, ValueError:
             if not self._hint_save_failed:
-                self.notify(
-                    "Tip progress could not be saved; remembered for this run only.",
-                    severity="warning",
-                )
+                self._warn("Tip progress could not be saved; remembered for this run only.")
                 self._hint_save_failed = True
 
     def _details_text(self) -> str:
@@ -3228,6 +3266,11 @@ class ChatApp(App[None]):
             f"{completion if completion is not None else 'Not reported'}\n"
             f"Last reply speed: {speed}\nTime to first token: {ttft}\n"
             f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}"
+            + (
+                "\n\nWarnings this run:\n" + "\n".join(f"  {w}" for w in self._warnings)
+                if self._warnings
+                else ""
+            )
         )
 
     def _update_context_meter(self) -> None:
@@ -3245,7 +3288,9 @@ class ChatApp(App[None]):
             return
         fraction = used / total
         filled = min(CONTEXT_METER_CELLS, round(fraction * CONTEXT_METER_CELLS))
-        meter.update("▰" * filled + "▱" * (CONTEXT_METER_CELLS - filled))
+        bar = "▰" * filled + "▱" * (CONTEXT_METER_CELLS - filled)
+        # The bar's shape carries the level; near full, say so in text too, not only in hue.
+        meter.update(f"{bar} {fraction:.0%}" if fraction >= CONTEXT_WARN_FRACTION else bar)
         meter.tooltip = f"{used:,} / {total:,} tokens"
         meter.set_class(fraction >= CONTEXT_WARN_FRACTION, "warn")
 
@@ -3254,6 +3299,14 @@ class ChatApp(App[None]):
             brand = self.query_one("#brand", Label)
         except NoMatches:
             return
+        # When the full brand would be cut off, drop the "drove" prefix and the provider
+        # path (and shorten the context meter) before truncating the model name itself.
+        full = f"drove · {self._model}"
+        summary = self._reasoning_summary()
+        if summary:
+            full += f" · {summary}"
+        room = brand.content_size.width
+        self.set_class(room > 0 and cell_len(full) > room, "compact")
         brand.update(self._brand_text())
         brand.tooltip = self._brand_tooltip()
         for meta in self.query("#welcome-meta"):
@@ -3304,7 +3357,8 @@ class ChatApp(App[None]):
             bool(self._queue) and not self.is_generating, "visible"
         )
         self.query_one("#status-label", Label).update("  ·  ".join(parts))
-        self.query_one("#status-bar").set_class(bool(activity or parts), "visible")
+        new_below = self.query_one(Transcript).new_below
+        self.query_one("#status-bar").set_class(bool(activity or parts or new_below), "visible")
         self._update_context_meter()
         if isinstance(self.screen, ChatDetails):
             self.screen.query_one("#details-content", Label).update(self._details_text())

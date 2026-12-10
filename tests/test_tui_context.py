@@ -103,7 +103,9 @@ async def test_near_full_context_is_marked_and_overflow_keeps_real_counts(
     async with app.run_test() as pilot:
         await reply(app, pilot)
         assert meter(app).has_class("warn") is warn
-        assert meter(app).render().plain == "▰" * filled + "▱" * (10 - filled)
+        bar = "▰" * filled + "▱" * (10 - filled)
+        # Near full, the warning is spelled out, not carried by colour alone.
+        assert meter(app).render().plain == (f"{bar} {used / 1000:.0%}" if warn else bar)
         assert meter(app).tooltip == f"{used:,} / 1,000 tokens"
         assert f"({used / 1000:.0%})" in app._details_text()
 

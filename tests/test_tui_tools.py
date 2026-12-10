@@ -392,6 +392,9 @@ async def test_allow_always_save_failure_warns_and_keeps_the_session_grant(tmp_p
     assert notes == [
         ("The approval could not be saved to config; it applies to this session.", "warning")
     ]
+    # The toast fades; Info keeps the warning for the rest of the run.
+    assert "Warnings this run:" in app._details_text()
+    assert "The approval could not be saved to config" in app._details_text()
     # The session grant still holds: the same read does not ask again.
     assert await app._tool_allowed("read_file", target)
 
@@ -1047,10 +1050,11 @@ async def test_skip_permissions_indicator_stays_in_the_header(tmp_path, monkeypa
     app, _, _ = policy_app(tmp_path, monkeypatch, skip_permissions=True)
     async with app.run_test(size=(width, 24)) as pilot:
         # Check the worst case: context use is known and the meter is visible.
-        meter = app.query_one("#ctx-meter", Label)
-        meter.update("▰" * 5 + "▱" * 5)
-        meter.add_class("visible")
+        app._last_usage = {"prompt_tokens": 500, "completion_tokens": 0}
+        app._context_length = 1000
+        app._update_status()
         await pilot.pause()
+        assert app.query_one("#ctx-meter", Label).render().plain == "▰" * 5 + "▱" * 5
         badge = app.query_one("#chat-header #permissions-off", Label)
         assert badge.render().plain == (
             PERMISSIONS_OFF_SHORT_LABEL

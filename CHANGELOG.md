@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Reworked `drove chat` around terminal UI design rules: scrolling back during a
+  reply now keeps your place and shows **↓ new output** (Ctrl+End or a click
+  follows again) instead of following silently; the header drops its `drove ·`
+  prefix and provider path before cutting off the model name on narrow
+  terminals; the near-full context meter states its percentage instead of
+  relying on colour; focused messages and buttons stay marked with `NO_COLOR`;
+  coloured headings and labels use contrast-safe theme colours, so they are
+  readable on light themes; warning notifications are kept in Info; F1 opens
+  help; and tips such as "Esc stops the current reply" no longer show while a
+  tool approval, where Esc denies the call, is waiting for an answer.
+
 ## v0.30.0 (2026-12-10)
 
 ### Added

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.31.1 (2026-12-10)
+
 ### Fixed
 
 - Fixed models failing to start with "spec_ngram_size_n requires a supported

@@ -1172,9 +1172,9 @@ class ServerManager:
 
         base_cfg = ModelConfig(**{**hw_defaults, **llama_overrides})
         # Layer on global model config from _global.toml in models dir
-        merged = base_cfg.model_copy(update=global_dict)
+        merged = base_cfg.layered(global_dict)
         # Model-specific overrides take precedence
-        merged = merged.model_copy(update=model_dict)
+        merged = merged.layered(model_dict)
 
         # Resolve relative and ~-prefixed mmproj and ple paths inside models_dir
         if merged.mmproj:
@@ -1256,8 +1256,8 @@ class ServerManager:
         return args
 
     def _effective_model_config(self, model_path: Path) -> ModelConfig:
-        return load_global_model_config(self._config.models_dir).model_copy(
-            update=load_model_config(model_path).to_dict()
+        return load_global_model_config(self._config.models_dir).layered(
+            load_model_config(model_path).to_dict()
         )
 
     def _build_tts_command(

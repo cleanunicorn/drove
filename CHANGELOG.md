@@ -14,6 +14,17 @@
   wide terminal instead of staying capped at 76–104 columns, and showed longer
   code-block previews.
 
+### Fixed
+
+- Fixed models failing to start with "spec_ngram_size_n requires a supported
+  n-gram spec_type" when their sidecar sets a different `spec_type` (such as
+  `ngram-cache` or `none`) than `_global.toml`. The n-gram sizes set for the
+  global `spec_type` no longer carry over to a model that switches type, and
+  `drove models config` no longer lists them for that model.
+- Fixed `flash_attn` accepting values llama-server rejects: `drove models config
+  … flash_attn` now refuses anything but `on`, `off` or `auto`, and `true`/`false`
+  written in a TOML file are passed as `on`/`off`.
+
 ## v0.30.0 (2026-12-10)
 
 ### Added

@@ -80,6 +80,8 @@ SpecType = Literal[
     "ngram-mod",
     "ngram-cache",
 ]
+#: Values llama-server accepts for ``--flash-attn``.
+_FLASH_ATTN_VALUES = ("on", "off", "auto")
 _VALID_SPEC_TYPES = frozenset(get_args(SpecType))
 _MLX_ALLOWED_SPEC_TYPES = frozenset({"none", "draft-simple"})
 #: Draft types that run a separate draft GGUF (``model_draft``). ``draft-mtp`` is
@@ -235,7 +237,7 @@ class ModelConfig(BaseModel):
             return None
         if isinstance(v, bool):
             return "on" if v else "off"
-        return str(v)
+        return _normalize_on_off(str(v))
 
     # Rope scaling
     rope_freq_base: float | None = None
@@ -449,6 +451,33 @@ class ModelConfig(BaseModel):
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(exclude_none=True)
 
+    def layered(self, update: Mapping[str, Any]) -> ModelConfig:
+        """Return this config with a higher-priority layer's *update* applied on top.
+
+        Like ``model_copy(update=...)``, except that n-gram sizes set alongside a
+        ``spec_type`` this layer replaces are dropped (see
+        :func:`superseded_ngram_keys`).
+        """
+        stale = superseded_ngram_keys(self.to_dict(), update)
+        return self.model_copy(update={**dict.fromkeys(stale), **update})
+
+
+def superseded_ngram_keys(lower: Mapping[str, Any], upper: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the n-gram size keys of *lower* that *upper* makes stale.
+
+    ``spec_ngram_size_n``/``_m`` belong to the ``spec_type`` they were set with
+    (``--spec-ngram-mod-n-match`` for ngram-mod, ``--spec-ngram-simple-size-n``
+    for ngram-simple, none for ngram-cache). When a higher layer such as a model
+    sidecar switches ``spec_type`` without setting its own sizes, the sizes
+    inherited from ``_global.toml`` would map to the wrong flag or none at all, so
+    they do not carry over. Sizes from a layer that sets no ``spec_type`` are
+    defaults for whichever type a higher layer picks, and are kept.
+    """
+    lower_type = lower.get("spec_type")
+    if "spec_type" not in upper or lower_type is None or upper["spec_type"] == lower_type:
+        return ()
+    return tuple(key for key in _NGRAM_KEYS if key not in upper and lower.get(key) is not None)
+
 
 # Safe-token shape for values handed to the ASR worker's command line.
 # Not a whitelist: onnx-asr supports more model types than drove's known-repo
@@ -492,6 +521,13 @@ def _coerce_config_value(key: str, value: str) -> Any:
         raise ValueError(f"Unknown config key '{key}'. Valid keys: {valid}")
 
     _validate_drove_key(key, value)
+    if key == "flash_attn":
+        normalized = _normalize_on_off(value)
+        if normalized not in _FLASH_ATTN_VALUES:
+            raise ValueError(
+                f"Invalid flash_attn '{value}'. Valid values: {', '.join(_FLASH_ATTN_VALUES)}."
+            )
+        return normalized
     if key.startswith(("tts_", "spec_")) or key in {
         "asr_device",
         "mlx_kv_bits",

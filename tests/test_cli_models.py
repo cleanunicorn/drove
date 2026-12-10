@@ -1173,3 +1173,18 @@ def test_retry_after_all_gguf_variants_keeps_the_picker() -> None:
     assert "--yes" not in command
     one = DownloadPlan("org/repo", {"m-Q4_K_M.gguf": 4}, "org/repo:Q4_K_M", False)
     assert "--yes" in _download_retry_command(one, "Q4_K_M", None, None)
+
+
+def test_config_display_drops_ngram_sizes_a_sidecar_spec_type_supersedes() -> None:
+    from drove.cli.models import _drop_superseded_ngram_sizes
+
+    layers: list[tuple[str, dict[str, object]]] = [
+        ("_global.toml", {"spec_type": "ngram-mod", "spec_ngram_size_n": 12, "draft_max": 16}),
+        ("m.toml", {"spec_type": "ngram-cache"}),
+    ]
+    assert _drop_superseded_ngram_sizes(layers) == [
+        ("_global.toml", {"spec_type": "ngram-mod", "draft_max": 16}),
+        ("m.toml", {"spec_type": "ngram-cache"}),
+    ]
+    same = [layers[0], ("m.toml", {"spec_type": "ngram-mod"})]
+    assert _drop_superseded_ngram_sizes(same) == same

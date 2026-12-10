@@ -463,6 +463,10 @@ async def test_cross_model_session_browser_searches_resumes_and_deletes(
         assert [s.id for s in picker._visible] == [s_alpha.id]
         await pilot.press("ctrl+x")
         await pilot.pause()
+        # Deleting is permanent: the first Ctrl+X only names the target.
+        assert len(list_sessions(tmp_path, "org/alpha:Q4_K_M")) == 1
+        await pilot.press("ctrl+x")
+        await pilot.pause()
         assert list_sessions(tmp_path, "org/alpha:Q4_K_M") == []
 
         search.value = "beta"
@@ -528,7 +532,7 @@ async def test_session_picker_allows_deleting_same_id_under_another_model_and_re
         assert isinstance(picker, SessionPicker)
         picker.query_one("#session-search", Input).value = "m2"
         await pilot.pause()
-        await pilot.press("ctrl+x")
+        await pilot.press("ctrl+x", "ctrl+x")
         await pilot.pause()
         assert list_sessions(tmp_path, "m2") == []
         assert len(list_sessions(tmp_path, "m1")) == 1

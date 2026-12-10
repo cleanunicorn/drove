@@ -178,6 +178,9 @@ class Config(BaseSettings):
     chat_notify_after_seconds: int = Field(default=30, gt=0)
     # How drove chat shows a reply's thinking: in full, folded to one line, or hidden.
     tui_thinking_display: ThinkingDisplay = "fold"
+    # drove chat's side pane (F2, /pane): context gauge and live facts, shown only on
+    # terminals at least 120 columns wide.
+    tui_side_pane: bool = False
     # Per-model chat reasoning choices (/effort, /thinking), keyed by model name.
     tui_reasoning: dict[str, ChatReasoning] = {}
     # drove chat snapshots its working directory before each user message so /undo
@@ -469,6 +472,7 @@ def write_default_config(
         "chat_notify": defaults.chat_notify,
         "chat_notify_after_seconds": defaults.chat_notify_after_seconds,
         "tui_thinking_display": defaults.tui_thinking_display,
+        "tui_side_pane": defaults.tui_side_pane,
         "tui_reasoning": defaults.tui_reasoning,
         "snapshots": defaults.snapshots,
         "snapshots_dir": str(defaults.snapshots_dir),

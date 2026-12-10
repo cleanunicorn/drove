@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import textwrap
 import threading
+import time
 from collections import deque
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
@@ -15,17 +17,19 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakSet
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
 from textual.geometry import Offset
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
+from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Button, Input, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
@@ -133,6 +137,7 @@ from drove.tui.modals import (
     ThemePicker,
 )
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
+from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
     CONTEXT_WARN_FRACTION,
@@ -143,6 +148,7 @@ from drove.tui.previews import (
     PERMISSIONS_OFF_TOOLTIP,
     TOOL_DENIED,
     TOOL_OUTPUT_LINES,
+    WARNINGS_KEPT,
     ToolOutputTail,
     _compact_tokens,
     _context_used,
@@ -152,6 +158,7 @@ from drove.tui.stream import _chat_error, stream_chat_events
 from drove.tui.styles import CSS
 from drove.tui.widgets import (
     AttachmentChip,
+    BrandLabel,
     ChatInput,
     Message,
     QueuedMessage,
@@ -234,6 +241,77 @@ def _parse_auto_compact_arg(arg: str) -> tuple[bool | None, float | None] | None
     return None
 
 
+#: Pulse frames: one step per streamed event, so a stalled stream stops moving.
+PULSE_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+#: Shown before the first event: nothing has arrived yet.
+PULSE_IDLE = "○"
+#: Seconds without a streamed event before the activity row says so.
+QUIET_AFTER_SECONDS = 5
+#: A model that produced tokens this recently is not probed for a cold start.
+COLD_PROBE_AFTER_SECONDS = 60
+
+
+#: The slash menu's command column never grows past this many cells.
+COMMAND_COLUMN_MAX = 24
+#: Key legend shown in the guidance row while the autocomplete menu is open.
+AUTOCOMPLETE_KEYS = {
+    "command": "↑↓ choose · Enter run · Tab fill in · Esc close",
+    "file": "↑↓ choose · Enter or Tab insert · Esc close",
+}
+
+
+def _command_row(cmd: str, desc: str) -> tuple[str, str, str]:
+    """Split "/cmd ARGS — what it does" into (cmd, ARGS, what it does)."""
+    usage, sep, rest = desc.partition(" — ")
+    if sep and (usage == cmd or usage.startswith(f"{cmd} ")):
+        return cmd, usage[len(cmd) :].strip(), rest
+    return cmd, "", desc
+
+
+def _command_usage_cells(cmd: str, args: str) -> int:
+    """Cells "/cmd ARGS" takes in the menu, including the space before ARGS."""
+    return cell_len(cmd) + (cell_len(args) + 1 if args else 0)
+
+
+def _command_description_start(cmd: str, args: str, width: int) -> int:
+    """Cells before a menu row's description: "/cmd ARGS", then at least a two-cell gap."""
+    usage = _command_usage_cells(cmd, args)
+    return usage + max(2, width - usage + 2)
+
+
+def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int, wrap: int = 0) -> Text:
+    """One menu row: the typed part underlined, arguments italic, the description dimmed.
+
+    Rows stay on one line, cut with an ellipsis, so a long description never wraps under
+    the command column. With *wrap* (the description column's width, for the highlighted
+    row) a longer description continues on lines indented to that column instead.
+    Built from Text pieces, never markup: custom command descriptions come from files.
+    """
+    matched = len(typed) if typed and cmd.startswith(typed) else 0
+    row = Text(no_wrap=True, overflow="ellipsis")
+    row.append(cmd[:matched], style="bold underline")
+    row.append(cmd[matched:], style="bold")
+    if args:
+        row.append(f" {args}", style="italic")
+    start = _command_description_start(cmd, args, width)
+    row.append(" " * (start - _command_usage_cells(cmd, args)))
+    lines = textwrap.wrap(desc, wrap) if wrap > 0 and cell_len(desc) > wrap else [desc]
+    row.append(("\n" + " " * start).join(lines), style="dim")
+    return row
+
+
+def _phase_text(turn: ChatTurn) -> str:
+    if turn.phase == "thinking":
+        return "Thinking…"
+    if turn.phase == "replying":
+        return "Replying…"
+    if turn.phase == "waiting_after_tool":
+        return "Waiting for model after tool…"
+    if turn.cold:
+        return "Cold start: loading the model…"
+    return "Waiting for the first token…"
+
+
 def _format_threshold(threshold: float) -> str:
     return f"{threshold * 100:g}%"
 
@@ -260,6 +338,15 @@ class ChatTurn:
     # The user message that started this turn; its file snapshot id is stored on it.
     user_message: dict[str, Any] | None = None
     snapshot_task: asyncio.Task[tuple[str | None, str | None]] | None = None
+    # What the activity row reports: "waiting" until the first streamed event, then
+    # "thinking" or "replying"; cold when the endpoint said the model was not loaded.
+    phase: str = "waiting"
+    cold: bool = False
+    last_event_at: float | None = None
+    # When the turn was created, on the plain clock, for the activity row's elapsed time.
+    created_at: float = field(default_factory=time.monotonic)
+    # Advances once per streamed event, so the pulse moves only when data arrives.
+    pulse: int = 0
 
 
 @dataclass
@@ -307,6 +394,10 @@ class ChatApp(App[None]):
         Binding("ctrl+f", "find", "Find", priority=True, show=False),
         Binding("alt+up", "jump_user_message(-1)", "Previous prompt", show=False),
         Binding("alt+down", "jump_user_message(1)", "Next prompt", show=False),
+        # Priority: the composer's TextArea would take Ctrl+End to its own last line.
+        Binding("ctrl+end", "follow_output", "Follow output", priority=True, show=False),
+        Binding("f1", "help", "Help", show=False),
+        Binding("f2", "toggle_pane", "Side pane", show=False),
     ]
 
     is_generating: reactive[bool] = reactive(False)
@@ -362,6 +453,14 @@ class ChatApp(App[None]):
         self._tool_seconds = 0
         # Ctrl+O: tool entries open with full output, for the whole app run.
         self._tool_output_expanded = False
+        # The turn whose phase the activity row shows (pulse and elapsed beside it).
+        self._activity_phase: ChatTurn | None = None
+        # Ticks the elapsed seconds; paused whenever no reply phase is shown.
+        self._activity_timer: Timer | None = None
+        # Per model: when it last produced a token. A recent one cannot be a cold start.
+        self._model_warm_at: dict[str, float] = {}
+        # Warnings shown as toasts, kept so Info can show them after the toast fades.
+        self._warnings: deque[str] = deque(maxlen=WARNINGS_KEPT)
         self._completed_hints: set[ChatHint] = set()
         self._hint_save_failed = False
         self._selection_screens: WeakSet[Screen[Any]] = WeakSet()
@@ -374,6 +473,10 @@ class ChatApp(App[None]):
         # (picker, session load) needs no separate restore step.
         self._reasoning: dict[str, ChatReasoning] = {}
         self._thinking_display: ThinkingDisplay = "fold"
+        # Side pane wanted (F2, /pane); shown only on terminals at least PANE_MIN_WIDTH wide.
+        self._pane_wanted = False
+        self._last_reply_at: datetime | None = None
+        self._last_reply_outcome = "Ended"  # or Stopped / Failed, for the side pane
         if config_path is not None:
             try:
                 config = load_config(config_path)
@@ -385,6 +488,7 @@ class ChatApp(App[None]):
                 self._auto_compact_threshold = config.tui_auto_compact_threshold
                 self._reasoning = dict(config.tui_reasoning)
                 self._thinking_display = config.tui_thinking_display
+                self._pane_wanted = config.tui_side_pane
         self.theme = theme
         self._session_allowed_tools: set[str] = set()
         self._conversation_rules: frozenset[Grant] | None = None
@@ -415,6 +519,11 @@ class ChatApp(App[None]):
         self._shell_context: list[str] = []
         # Autocomplete shows slash commands or, after an @, the working directory's files
         self._autocomplete_mode = "command"
+        # The open slash menu's rows (cmd, args, description), column width and typed prefix
+        self._command_rows: list[tuple[str, str, str]] = []
+        self._command_width = 0
+        self._command_typed = ""
+        self._expanded_command: int | None = None
         self._mentioning = False
         self._files: list[str] | None = None
         self._files_loading = False
@@ -458,7 +567,7 @@ class ChatApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
-            brand = Label(self._brand_text(), id="brand", markup=False)
+            brand = BrandLabel(self._brand_text(), id="brand", markup=False)
             brand.tooltip = self._brand_tooltip()
             yield brand
             if self._skip_permissions:
@@ -476,31 +585,42 @@ class ChatApp(App[None]):
             yield Button(
                 "info", id="chat-details", compact=True, tooltip="Connection and reply details"
             )
+            yield Button("pane", id="toggle-pane", compact=True, tooltip="Side pane · F2")
             yield Label("", id="ctx-meter", markup=False)
-        with Vertical(id="conversation", classes="empty"):
-            with Vertical(id="welcome"):
-                with Vertical(id="welcome-content"):
-                    yield Label("drove chat", id="welcome-title", markup=False)
-                    yield Label(
-                        f"{self._model}  ·  {self._short_cwd()}",
-                        id="welcome-meta",
-                        markup=False,
-                    )
-                    yield Label(
-                        "Ask a question, edit files, or run commands.",
-                        id="welcome-description",
-                        markup=False,
-                    )
-                    with Horizontal(id="welcome-actions"):
-                        yield Button("/model", id="welcome-model", compact=True)
-                        yield Button("/sessions", id="welcome-sessions", compact=True)
-                        yield Button("/help", id="welcome-help", compact=True)
-            yield Transcript(id="messages")
+        with Horizontal(id="body"):
+            with Vertical(id="conversation", classes="empty"):
+                with Vertical(id="welcome"):
+                    with Vertical(id="welcome-content"):
+                        yield Label("drove chat", id="welcome-title", markup=False)
+                        yield Label(
+                            f"{self._model}  ·  {self._short_cwd()}",
+                            id="welcome-meta",
+                            markup=False,
+                        )
+                        yield Label(
+                            "Ask a question, edit files, or run commands.",
+                            id="welcome-description",
+                            markup=False,
+                        )
+                        with Horizontal(id="welcome-actions"):
+                            yield Button("/model", id="welcome-model", compact=True)
+                            yield Button("/sessions", id="welcome-sessions", compact=True)
+                            yield Button("/help", id="welcome-help", compact=True)
+                yield Transcript(id="messages")
+            yield SidePane(id="side-pane")
         yield FindBar()
         yield Vertical(id="approval-slot")
         with Horizontal(id="status-bar"):
+            yield Label("", id="activity-pulse", markup=False)
             yield Label("", id="activity-label", markup=False)
+            yield Label("", id="activity-elapsed", markup=False)
             yield Label("", id="status-label", markup=False)
+            yield Button(
+                "↓ new output",
+                id="follow-output",
+                compact=True,
+                tooltip="Jump to the newest output and follow it · Ctrl+End",
+            )
         yield OptionList(id="autocomplete")
         with Vertical(id="input-bar"):
             yield Button("▸ resume queued", id="resume-queue", compact=True)
@@ -553,7 +673,86 @@ class ChatApp(App[None]):
         if target is not None:
             transcript.scroll_to_widget(target, animate=False, top=True, immediate=True)
         elif direction > 0:
-            transcript.anchor()
+            transcript.follow()
+
+    def action_follow_output(self) -> None:
+        """Scroll to the newest output and keep following it."""
+        self.query_one(Transcript).follow()
+
+    def action_toggle_pane(self) -> None:
+        self._set_pane(not self._pane_wanted)
+
+    def _set_pane(self, wanted: bool) -> None:
+        """Want the side pane or not, remembered; it shows only on wide terminals."""
+        changed = wanted != self._pane_wanted
+        self._pane_wanted = wanted
+        self._apply_pane(self.size.width)
+        # Only a change is written: /pane on with the pane already on leaves the file alone.
+        warning = self._save_config_value("tui_side_pane", wanted) if changed else None
+        if wanted and self.size.width < PANE_MIN_WIDTH:
+            # A toast, not a transcript note: it can't land inside a streaming reply.
+            self.notify(
+                f"Side pane on: it appears at {PANE_MIN_WIDTH}+ columns "
+                f"(this terminal has {self.size.width}). F2 or /pane off hides it."
+            )
+        if warning is not None and self._config_path is not None:
+            self._warn(f"Side pane choice not saved. {warning}")
+
+    def _apply_pane(self, width: int) -> None:
+        # A wanted pane hides below the width and comes back, unchanged, once there is room.
+        wide = width >= PANE_MIN_WIDTH
+        shown = self._pane_wanted and wide
+        self.set_class(wide, "wide")
+        self.set_class(shown, "pane-on")
+        if shown:
+            self._update_pane()
+
+    def _update_pane(self) -> None:
+        if not self.has_class("pane-on"):
+            return
+        try:
+            pane = self.query_one(SidePane)
+        except NoMatches:
+            return
+        reasoning = self._reasoning_summary()
+        pane.show(
+            PaneState(
+                model=self._model,
+                reasoning=reasoning,
+                context_used=_context_used(self._last_usage),
+                context_total=self._context_length,
+                auto_compact=(
+                    f"at {_format_threshold(self._auto_compact_threshold)}"
+                    if self._auto_compact
+                    else "off"
+                ),
+                title=self._session.title if self._has_turns() else "",
+                messages=sum(1 for m in self._history if m.get("role") in {"user", "assistant"}),
+                queued=len(self._queue),
+                allow_all=self._allow_all,
+                last_reply_at=(
+                    f"{self._last_reply_outcome} {self._last_reply_at:%H:%M:%S}"
+                    if self._last_reply_at is not None
+                    else None
+                ),
+                ttft=f"{self._last_ttft:.2f}s" if self._last_ttft is not None else None,
+                speed=(
+                    f"{self._last_speed:.1f} chunks/s received"
+                    if self._last_speed is not None
+                    else None
+                ),
+                prompt_tokens=self._last_usage.get("prompt_tokens"),
+                completion_tokens=self._last_usage.get("completion_tokens"),
+                warnings=len(self._warnings),
+            )
+        )
+
+    def action_help(self) -> None:
+        self.run_worker(self._dispatch_command("/help"))
+
+    def _on_new_below(self, new_below: bool) -> None:
+        self.query_one("#follow-output", Button).set_class(new_below, "visible")
+        self._update_status()
 
     def _focus_default_target(self) -> None:
         if self._active_approval is not None and self._active_approval.is_mounted:
@@ -646,12 +845,20 @@ class ChatApp(App[None]):
                 else PERMISSIONS_OFF_LABEL
             )
         self.set_class(event.size.height < 24, "short")
+        self._apply_pane(event.size.width)
+
+    def on_brand_label_resized(self, event: BrandLabel.Resized) -> None:
+        # The brand's room is known only after layout; refit its text to it.
+        self._update_status()
 
     def on_mount(self) -> None:
         self._subscribe_screen_selection(self.screen)
         self.screen_change_signal.subscribe(self, self._subscribe_screen_selection, immediate=True)
         self.title = "drove chat"
+        self.watch(self.query_one(Transcript), "new_below", self._on_new_below, init=False)
         self._tool_timer = self.set_interval(0.1, self._tick_tool, pause=True)
+        # Elapsed seconds tick on the clock; only the two small labels are touched.
+        self._activity_timer = self.set_interval(1, self._update_activity_meta, pause=True)
         self.run_worker(self._refresh_context_length(), exit_on_error=False)
         self._update_status()
         self.query_one("#user-input", ChatInput).focus()
@@ -711,9 +918,7 @@ class ChatApp(App[None]):
                         project.root, "always" if load else "never", self._config_path
                     )
                 except Exception:
-                    self.notify(
-                        "Could not save this choice to the config file.", severity="warning"
-                    )
+                    self._warn("Could not save this choice to the config file.")
         if not self._has_turns():
             content = compose_system_prompt(self._system_prompt, self._context_text())
             self._history = [{"role": "system", "content": content}] if content else []
@@ -832,6 +1037,7 @@ class ChatApp(App[None]):
         "/skills": "List skills the model can use",
         "/undo": "/undo [N] — restore files and rewind the last N messages",
         "/diff": "/diff [all] — file changes since your last message (or session start)",
+        "/pane": "/pane [on|off] — side pane with the context gauge (F2; wide terminals)",
     }
 
     # Built-ins that do nothing useful without an argument: Enter on a partly typed one
@@ -906,6 +1112,7 @@ class ChatApp(App[None]):
             "/thinking",
             "/undo",
             "/diff",
+            "/pane",
             "/rename",
             "/export",
             "/image",
@@ -926,6 +1133,8 @@ class ChatApp(App[None]):
             return "Use /tips to restart guidance or /tips off to hide it."
         if cmd == "/undo" and arg and not (arg.isdigit() and int(arg) > 0):
             return "Use /undo to rewind your last message, or /undo N for the last N."
+        if cmd == "/pane" and arg not in {"", "on", "off"}:
+            return "Use /pane to toggle the side pane, or /pane on or /pane off."
         if cmd == "/diff" and arg not in {"", "all"}:
             return "Use /diff for changes since your last message, or /diff all for the session."
         if cmd == "/rename":
@@ -994,6 +1203,8 @@ class ChatApp(App[None]):
             await self._undo(int(arg) if arg else 1)
         elif cmd == "/diff":
             await self._show_diff(everything=arg == "all")
+        elif cmd == "/pane":
+            self._set_pane(not self._pane_wanted if not arg else arg == "on")
         elif cmd == "/tips":
             self._completed_hints = set(self._HINTS) if arg == "off" else set()
             self._save_hint_progress()
@@ -1011,11 +1222,13 @@ class ChatApp(App[None]):
                 "Project instructions: y load · n/Esc skip · a always here · x never here\n"
                 "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
                 "↑ in an empty composer takes back the last queued message\n"
-                "Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
+                "F1 this help · F2 side pane (wide terminals) · Ctrl+C / Ctrl+Q quit\n"
+                "Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
                 "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
                 "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
                 "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
+                "Ctrl+End jump to the newest output and keep following it\n"
                 "Paste or drop an image file to attach it · Delete removes a focused image\n"
                 "/ lists commands: Enter or a click runs one · Tab fills it in to add arguments\n"
                 "Start with // to send literal text beginning with /\n"
@@ -1038,6 +1251,8 @@ class ChatApp(App[None]):
 
         elif cmd in ("/clear", "/new"):
             await self.query_one("#messages").remove_children()
+            # A fresh transcript follows its newest output again.
+            self.query_one(Transcript).follow()
             self._session = new_session(
                 self._model,
                 self._system_prompt,
@@ -1049,7 +1264,7 @@ class ChatApp(App[None]):
             self._shell_context.clear()
             self._clear_queue()
             self._reset_permissions()
-            self._last_speed = self._last_ttft = None
+            self._last_speed = self._last_ttft = self._last_reply_at = None
             self._last_usage = {}
             self._update_status()
             await self._maybe_ask_project_context()
@@ -1192,6 +1407,8 @@ class ChatApp(App[None]):
 
     def _brand_text(self) -> str:
         summary = self._reasoning_summary()
+        if self.has_class("compact"):
+            return self._model.rsplit("/", 1)[-1] + (f" · {summary}" if summary else "")
         return f"drove · {self._model}" + (f" · {summary}" if summary else "")
 
     def _brand_tooltip(self) -> str:
@@ -1445,6 +1662,8 @@ class ChatApp(App[None]):
                 self._history = list(self._session.messages)
                 self._shell_context.clear()
                 await self.query_one("#messages").remove_children()
+                # A fresh transcript follows its newest output again.
+                self.query_one(Transcript).follow()
                 await self._maybe_ask_project_context()
             else:
                 try:
@@ -1472,7 +1691,7 @@ class ChatApp(App[None]):
                 (model.context_length for model in models if model.id == selected), None
             )
             self._reset_permissions()
-            self._last_speed = self._last_ttft = None
+            self._last_speed = self._last_ttft = self._last_reply_at = None
             self._last_usage = {}
             self._update_status()
             self.query_one("#user-input", ChatInput).focus()
@@ -1551,8 +1770,10 @@ class ChatApp(App[None]):
         try:
             _tui.save_session(self._sessions_dir, self._session)
         except (OSError, ValueError) as error:
-            self.notify(f"Could not save the session: {error}", severity="warning")
+            self._warn(f"Could not save the session: {error}")
         await self.query_one("#messages").remove_children()
+        # A fresh transcript follows its newest output again.
+        self.query_one(Transcript).follow()
         await self._replay_history()
         content = message["content"]
         typed = message.get("typed")
@@ -1627,12 +1848,14 @@ class ChatApp(App[None]):
         self._reset_permissions()
         self._history = cap_tool_messages(session.messages)
         self._shell_context.clear()
-        self._last_speed = self._last_ttft = None
+        self._last_speed = self._last_ttft = self._last_reply_at = None
         self._last_usage = {}
         if model_changed:
             self._context_length = None
             self.run_worker(self._refresh_context_length(), exit_on_error=False)
         await self.query_one("#messages").remove_children()
+        # A fresh transcript follows its newest output again.
+        self.query_one(Transcript).follow()
         self._clear_queue()
         self._update_status()
         await self._replay_history()
@@ -2010,6 +2233,7 @@ class ChatApp(App[None]):
         ac.add_options(Option(Content(path), id=path) for path in paths)
         ac.highlighted = 0
         ac.add_class("visible")
+        self._update_guidance()
 
     def _insert_mention(self, path: str | None) -> None:
         mention = self._current_mention()
@@ -2030,12 +2254,46 @@ class ChatApp(App[None]):
             self._hide_autocomplete()
             return
         self._autocomplete_mode = "command"
-        for cmd, desc in matches:
-            # Text, not markup: custom descriptions come from files.
-            ac.add_option(Option(Text(f"{cmd:<12}  {desc}"), id=cmd))
+        rows = [_command_row(cmd, desc) for cmd, desc in matches]
+        longest = max(_command_usage_cells(cmd, args) for cmd, args, _ in rows)
+        width = max(12, min(COMMAND_COLUMN_MAX, longest))
+        self._command_rows, self._command_width, self._command_typed = rows, width, typed
+        self._expanded_command = None
+        for cmd, args, desc in rows:
+            ac.add_option(Option(_command_prompt(cmd, args, desc, typed, width), id=cmd))
         # A fully typed command stays highlighted, so Enter runs what was typed.
         ac.highlighted = next((i for i, (cmd, _) in enumerate(matches) if cmd == typed), 0)
         ac.add_class("visible")
+        self._update_guidance()
+        # The menu's width is known only once it is laid out.
+        self.call_after_refresh(self._expand_highlighted_command)
+
+    def _expand_highlighted_command(self) -> None:
+        """Show the highlighted command's whole description; collapse the one before."""
+        ac = self.query_one("#autocomplete", OptionList)
+        if self._autocomplete_mode != "command" or ac.option_count != len(self._command_rows):
+            return
+        index = ac.highlighted
+        previous = self._expanded_command
+        if previous is not None and previous != index and previous < ac.option_count:
+            cmd, args, desc = self._command_rows[previous]
+            prompt = _command_prompt(cmd, args, desc, self._command_typed, self._command_width)
+            ac.replace_option_prompt_at_index(previous, prompt)
+        self._expanded_command = None
+        available = ac.scrollable_content_region.width
+        if index is None or available <= 0:
+            return
+        cmd, args, desc = self._command_rows[index]
+        wrap = available - _command_description_start(cmd, args, self._command_width)
+        if wrap < 12 or cell_len(desc) <= wrap:
+            return  # it fits, or too little room to be worth wrapping
+        prompt = _command_prompt(cmd, args, desc, self._command_typed, self._command_width, wrap)
+        ac.replace_option_prompt_at_index(index, prompt)
+        self._expanded_command = index
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id == "autocomplete" and self._autocomplete_mode == "command":
+            self._expand_highlighted_command()
 
     def _autocomplete_visible(self) -> bool:
         return self.query_one("#autocomplete", OptionList).has_class("visible")
@@ -2043,6 +2301,7 @@ class ChatApp(App[None]):
     def _hide_autocomplete(self) -> None:
         ac = self.query_one("#autocomplete", OptionList)
         ac.remove_class("visible")
+        self._update_guidance()
 
     def _highlighted_option(self) -> str | None:
         ac = self.query_one("#autocomplete", OptionList)
@@ -2111,8 +2370,7 @@ class ChatApp(App[None]):
             event.prevent_default()
             event.stop()
         elif event.key == "escape":
-            if self.is_generating or self._shell_run is not None:
-                self.action_stop_generation()
+            # Like find: the first Esc only closes the menu, the next one stops a reply.
             self._hide_autocomplete()
             event.prevent_default()
             event.stop()
@@ -2131,9 +2389,7 @@ class ChatApp(App[None]):
         except OSError:
             if not self._history_save_failed:
                 self._history_save_failed = True
-                self.notify(
-                    f"Could not save input history to {self._history_file}.", severity="warning"
-                )
+                self._warn(f"Could not save input history to {self._history_file}.")
 
     def _show_in_composer(self, text: str, *, cursor_on_first_line: bool = False) -> None:
         textarea = self.query_one("#user-input", ChatInput)
@@ -2235,7 +2491,9 @@ class ChatApp(App[None]):
             and self._shell_run is None
         ):
             return None
-        if action in {"find", "jump_user_message"} and self.screen is not self.screen_stack[0]:
+        if action in {"find", "jump_user_message", "follow_output"} and (
+            self.screen is not self.screen_stack[0]
+        ):
             return False
         return super().check_action(action, parameters)
 
@@ -2254,7 +2512,7 @@ class ChatApp(App[None]):
         for entry in self.query(ToolCallEntry):
             entry.set_expanded(self._tool_output_expanded)
         # Focus stays where it was; a transcript following the reply keeps following it.
-        self.call_after_refresh(self._scroll_to_bottom)
+        self.call_after_refresh(self._scroll_to_bottom, output=False)
 
     def action_stop_generation(self) -> None:
         self._hide_autocomplete()
@@ -2315,6 +2573,14 @@ class ChatApp(App[None]):
         if button_id == "chat-details":
             event.stop()
             self.action_show_details()
+        elif button_id == "toggle-pane":
+            event.stop()
+            self.action_toggle_pane()
+            self._focus_default_target()
+        elif button_id == "follow-output":
+            event.stop()
+            self.action_follow_output()
+            self._focus_default_target()
         elif button_id == "dismiss-tip":
             event.stop()
             hint = self._next_hint()
@@ -2719,9 +2985,8 @@ class ChatApp(App[None]):
 
                     add_allowed_tool(grant.token(), self._config_path)
                 except Exception:
-                    self.notify(
-                        "The approval could not be saved to config; it applies to this session.",
-                        severity="warning",
+                    self._warn(
+                        "The approval could not be saved to config; it applies to this session."
                     )
         return True
 
@@ -2770,6 +3035,10 @@ class ChatApp(App[None]):
             )
         t_start = float(_tui.time.monotonic())
         turn.started_at = t_start
+        warm_at = self._model_warm_at.get(turn.model or self._model)
+        if warm_at is None or time.monotonic() - warm_at >= COLD_PROBE_AFTER_SECONDS:
+            # Ask only after a quiet spell: a model that just answered is still loaded.
+            self.run_worker(self._probe_cold_start(turn), exit_on_error=False)
         t_first: float | None = None
         chunk_count = 0
         successful = False
@@ -2802,11 +3071,15 @@ class ChatApp(App[None]):
                                     turn.record.get("thinking", "") + event["chunk"]
                                 )
                                 await turn.bubble.append_thinking(event["chunk"])
+                                self.query_one(Transcript).note_output()
+                                self._mark_event(turn, "thinking")
                             elif event["kind"] == "content":
                                 chunk_count += 1
                                 turn.record["content"] += event["chunk"]
                                 turn.bubble.finish_thinking()
                                 await turn.bubble.append_text(event["chunk"])
+                                self.query_one(Transcript).note_output()
+                                self._mark_event(turn, "replying")
                             elif event["kind"] == "tool_call":
                                 tc = tool_calls.setdefault(
                                     event["index"],
@@ -2820,6 +3093,7 @@ class ChatApp(App[None]):
                                     if event.get(key):
                                         tc[key] = event[key]
                                 tc["arguments"] += event.get("arguments", "")
+                                self._mark_event(turn, "replying")
                                 await self._show_preparing(turn, entries, event["index"], tc)
                             self._scroll_to_bottom()
                 except BaseException:
@@ -2871,6 +3145,9 @@ class ChatApp(App[None]):
                     self._drop_preparing(turn)
                 if turn.stop_requested:
                     break
+                turn.phase = "waiting_after_tool"
+                turn.last_event_at = time.monotonic()
+                self._update_status()
                 turn.record = self._new_turn_record(turn.model or self._model)
                 turn.committed = False
         except asyncio.CancelledError:
@@ -2921,6 +3198,12 @@ class ChatApp(App[None]):
                 t_end = float(_tui.time.monotonic())
                 elapsed = t_end - t_first if t_first is not None else 0
                 self._last_ttft = t_first - t_start if t_first is not None else None
+                self._last_reply_at = datetime.now()
+                if t_first is not None:
+                    self._model_warm_at[turn.model or self._model] = time.monotonic()
+                self._last_reply_outcome = (
+                    "Stopped" if turn.stop_requested else "Ended" if successful else "Failed"
+                )
                 self._last_speed = chunk_count / elapsed if elapsed > 0 else None
                 if self._turn is turn:
                     self._turn = None
@@ -3162,6 +3445,10 @@ class ChatApp(App[None]):
     }
 
     def _next_hint(self) -> ChatHint | None:
+        if self._active_approval is not None or self._project_prompt is not None:
+            # The open question owns Enter and Esc (Esc denies or skips), and its buttons
+            # name their keys: a tip about sending or stopping would mislead.
+            return None
         if self.is_generating and "stop" not in self._completed_hints:
             return "stop"
         return next(
@@ -3169,6 +3456,18 @@ class ChatApp(App[None]):
         )
 
     def _update_guidance(self) -> None:
+        try:
+            ac = self.query_one("#autocomplete", OptionList)
+        except NoMatches:
+            return
+        if ac.has_class("visible"):
+            # While the menu is open, Enter and Tab act on it: name its keys, not a tip.
+            legend = AUTOCOMPLETE_KEYS[self._autocomplete_mode]
+            self.query_one("#guidance").display = True
+            self.query_one("#guidance-label", Label).update(legend)
+            self.query_one("#dismiss-tip").display = False
+            return
+        self.query_one("#dismiss-tip").display = True
         hint = self._next_hint()
         self.query_one("#guidance").display = hint is not None
         self.query_one("#guidance-label", Label).update(self._HINTS[hint] if hint else "")
@@ -3180,6 +3479,18 @@ class ChatApp(App[None]):
         self._save_hint_progress()
         self._update_guidance()
 
+    def _warn(self, text: str) -> None:
+        """Toast a warning and keep it for Info, so it outlives the toast."""
+        self._warnings.append(f"{datetime.now():%H:%M} {text}")
+        self.notify(text, severity="warning")
+        self._update_pane()
+        self._refresh_details()
+
+    def _refresh_details(self) -> None:
+        """Redraw an open Info dialog; safe before the first screen is mounted."""
+        if self.screen_stack and isinstance(self.screen, ChatDetails):
+            self.screen.query_one("#details-content", Label).update(self._details_text())
+
     def _save_hint_progress(self) -> None:
         if self._config_path is None:
             return
@@ -3187,10 +3498,7 @@ class ChatApp(App[None]):
             save_tui_completed_hints(list(self._completed_hints), self._config_path)
         except OSError, ValueError:
             if not self._hint_save_failed:
-                self.notify(
-                    "Tip progress could not be saved; remembered for this run only.",
-                    severity="warning",
-                )
+                self._warn("Tip progress could not be saved; remembered for this run only.")
                 self._hint_save_failed = True
 
     def _details_text(self) -> str:
@@ -3217,23 +3525,37 @@ class ChatApp(App[None]):
             if self._auto_compact
             else "off (/autocompact)"
         )
-        return (
-            f"Model: {self._model}\nEndpoint: {self._base_url}\n"
-            f"Conversation: {self._session.title}\n"
-            f"Session: {self._session.id}\n"
+        model = [
+            f"Model: {self._model}",
+            f"Endpoint: {self._base_url}",
             f"Reasoning effort: {effort or 'Not set'}"
-            f"{' (not sent while thinking is off)' if effort and not thinking else ''}\n"
-            f"Thinking: {thinking_state} · display {self._thinking_display}\n"
-            f"Context: {context}\n"
-            f"Context messages: {len(self._history)}\n"
-            f"Auto-compaction: {auto_compact}\n"
-            f"{self._project_details()}\n"
-            f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}\n"
-            "Last completion tokens: "
-            f"{completion if completion is not None else 'Not reported'}\n"
-            f"Last reply speed: {speed}\nTime to first token: {ttft}\n"
-            f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}"
-        )
+            + (" (not sent while thinking is off)" if effort and not thinking else ""),
+            f"Thinking: {thinking_state} · display {self._thinking_display}",
+        ]
+        conversation = [
+            f"Conversation: {self._session.title}",
+            f"Session: {self._session.id}",
+            f"Context messages: {len(self._history)}",
+            self._project_details(),
+            f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}",
+        ]
+        context_lines = [f"Context: {context}", f"Auto-compaction: {auto_compact}"]
+        last_reply = [
+            f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}",
+            f"Last completion tokens: {completion if completion is not None else 'Not reported'}",
+            f"Last reply speed: {speed}",
+            f"Time to first token: {ttft}",
+        ]
+        sections = [
+            ("Model", model),
+            ("Conversation", conversation),
+            ("Context", context_lines),
+            ("Last reply", last_reply),
+        ]
+        if self._warnings:
+            sections.append(("Warnings this run", list(self._warnings)))
+        # Plain text with labelled separators: the dialog renders it literally, unstyled.
+        return "\n\n".join(f"── {title} ──\n" + "\n".join(lines) for title, lines in sections)
 
     def _update_context_meter(self) -> None:
         meter = self.query_one("#ctx-meter", Label)
@@ -3250,7 +3572,9 @@ class ChatApp(App[None]):
             return
         fraction = used / total
         filled = min(CONTEXT_METER_CELLS, round(fraction * CONTEXT_METER_CELLS))
-        meter.update("▰" * filled + "▱" * (CONTEXT_METER_CELLS - filled))
+        bar = "▰" * filled + "▱" * (CONTEXT_METER_CELLS - filled)
+        # The bar's shape carries the level; near full, say so in text too, not only in hue.
+        meter.update(f"{bar} {fraction:.0%}" if fraction >= CONTEXT_WARN_FRACTION else bar)
         meter.tooltip = f"{used:,} / {total:,} tokens"
         meter.set_class(fraction >= CONTEXT_WARN_FRACTION, "warn")
 
@@ -3259,6 +3583,14 @@ class ChatApp(App[None]):
             brand = self.query_one("#brand", Label)
         except NoMatches:
             return
+        # When the full brand would be cut off, drop the "drove" prefix and the provider
+        # path (and shorten the context meter) before truncating the model name itself.
+        full = f"drove · {self._model}"
+        summary = self._reasoning_summary()
+        if summary:
+            full += f" · {summary}"
+        room = brand.content_size.width
+        self.set_class(room > 0 and cell_len(full) > room, "compact")
         brand.update(self._brand_text())
         brand.tooltip = self._brand_tooltip()
         for meta in self.query("#welcome-meta"):
@@ -3271,6 +3603,10 @@ class ChatApp(App[None]):
             "empty",
         )
         activity = "Replying…" if self.is_generating else ""
+        # The turn's own phase, while nothing more specific (a tool, an approval) applies.
+        phase_text = ""
+        if self.is_generating and self._turn is not None:
+            phase_text = activity = _phase_text(self._turn)
         if self._compaction_task is not None:
             activity = "Stopping…" if self._compaction_stopped else "Compacting…"
         preparing = self._turn.preparing if self._turn is not None else []
@@ -3291,6 +3627,13 @@ class ChatApp(App[None]):
         elif self._queue_paused and self._queue:
             activity = "Queue paused"
         self.query_one("#activity-label", Label).update(activity)
+        self._activity_phase = self._turn if phase_text and activity == phase_text else None
+        if self._activity_timer is not None:
+            if self._activity_phase is None:
+                self._activity_timer.pause()
+            else:
+                self._activity_timer.resume()
+        self._update_activity_meta()
         parts = ["Allow all tools · this conversation"] if self._allow_all else []
         if self._shell_context:
             count = len(self._shell_context)
@@ -3309,13 +3652,73 @@ class ChatApp(App[None]):
             bool(self._queue) and not self.is_generating, "visible"
         )
         self.query_one("#status-label", Label).update("  ·  ".join(parts))
-        self.query_one("#status-bar").set_class(bool(activity or parts), "visible")
+        transcript = self.query_one(Transcript)
+        if transcript.new_below and transcript.following:
+            # Emptied (/new, /clear, a loaded session) or shrunk back to the end.
+            transcript.new_below = False
+        new_below = transcript.new_below
+        self.query_one("#status-bar").set_class(bool(activity or parts or new_below), "visible")
         self._update_context_meter()
-        if isinstance(self.screen, ChatDetails):
-            self.screen.query_one("#details-content", Label).update(self._details_text())
+        self._refresh_details()
+        self._update_pane()
         self._update_guidance()
 
-    def _scroll_to_bottom(self, force: bool = False) -> None:
-        container = self.query_one("#messages", ScrollableContainer)
+    async def _probe_cold_start(self, turn: ChatTurn) -> None:
+        """Ask the catalog whether the model is loaded; not loaded means a cold start."""
+        import drove.tui as _tui
+
+        loaded = await _tui.fetch_model_loaded(
+            self._base_url, self._api_key, turn.model or self._model
+        )
+        # A late answer for an earlier turn, or after the first token, changes nothing.
+        if loaded is False and self._turn is turn and turn.phase == "waiting":
+            turn.cold = True
+            self._update_status()
+
+    def _mark_event(self, turn: ChatTurn, phase: str) -> None:
+        # The plain clock, not drove.tui.time: tests script that one call by call.
+        turn.last_event_at = time.monotonic()
+        turn.pulse += 1
+        if turn.phase != phase:
+            turn.phase = phase
+            self._update_status()
+        else:
+            self._update_activity_meta()
+
+    def _update_activity_meta(self) -> None:
+        """Pulse glyph and elapsed seconds beside the turn's phase; empty otherwise."""
+        try:
+            pulse = self.query_one("#activity-pulse", Label)
+            elapsed = self.query_one("#activity-elapsed", Label)
+        except NoMatches:
+            return
+        turn = self._activity_phase
+        glyph = text = ""
+        if turn is not None and turn is self._turn:
+            now = time.monotonic()
+            text = f"{int(now - turn.created_at)}s"
+            if turn.phase in {"waiting", "waiting_after_tool"}:
+                glyph = PULSE_IDLE
+            elif self.animation_level == "none":
+                glyph = PULSE_FRAMES[0]
+            else:
+                glyph = PULSE_FRAMES[turn.pulse % len(PULSE_FRAMES)]
+            if turn.last_event_at is not None:
+                quiet = int(now - turn.last_event_at)
+                if quiet >= QUIET_AFTER_SECONDS:
+                    # A stalled stream must not look busy: say how long nothing arrived.
+                    text += f" · no data {quiet}s"
+        if str(pulse.render()) != glyph:
+            pulse.update(glyph)
+        if str(elapsed.render()) != text:
+            elapsed.update(text)
+        pulse.display = bool(glyph)
+        elapsed.display = bool(text)
+
+    def _scroll_to_bottom(self, force: bool = False, output: bool = True) -> None:
+        """Keep a following transcript at the end; *output* marks newly appended content."""
+        container = self.query_one(Transcript)
         if force or (not container.is_anchored and container.scroll_y >= container.max_scroll_y):
             container.anchor()
+        if output:
+            container.note_output()

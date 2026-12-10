@@ -82,6 +82,7 @@ not the example budget in the next section.
 | `snapshots` | `true` | Snapshot the chat's working directory before each message for `/undo` and `/diff` — see [Undo file changes](cli.md#undo-file-changes-undo-and-diff) |
 | `snapshots_dir` | `~/.local/share/drove/snapshots` | Private snapshot repositories, one per working directory |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
+| `tui_side_pane` | `false` | Show `drove chat`'s side pane (context gauge, model, conversation, last reply) on terminals 120+ columns wide; toggle with **F2** or `/pane on\|off` |
 | `tui_auto_compact` | `false` | Summarise older chat turns automatically once the context passes the threshold; set with `/autocompact on\|off` — see [Compacting the context](cli.md#compacting-the-context) |
 | `tui_auto_compact_threshold` | `0.8` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction; set with `/autocompact 0.8` or `/autocompact 80%` |
 | `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |

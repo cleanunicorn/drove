@@ -2,6 +2,61 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added **↓ new output** to `drove chat`: scrolling back during a reply now keeps
+  your place instead of following silently, the activity row says when more
+  output arrived below, and a click or **Ctrl+End** jumps back and follows it.
+- Added **F1** to open the `drove chat` command and shortcut help.
+- Added reply phases to the `drove chat` activity row: waiting for the first
+  token (or a cold start when the model was not loaded), thinking and replying,
+  with elapsed seconds, a marker that advances only as data arrives, and
+  `· no data Ns` when the stream stalls.
+- Added a confirmation to deleting a saved conversation in `/sessions`: the
+  first Ctrl+X names the conversation, a second one on the same row deletes it.
+- Added a side pane to `drove chat` on terminals 120+ columns wide, toggled with
+  **F2**, the wide-terminal **pane** header button, or `/pane` and remembered
+  across launches: a labelled context gauge with its percentage and token counts
+  (or the known window size before the first reply), plus the model,
+  conversation and last reply.
+
+### Changed
+
+- `drove chat` headers now drop the `drove ·` prefix and the provider path
+  before cutting off the model name when the terminal is narrow.
+- The `drove chat` context meter now shows its percentage from 80% full, so the
+  warning no longer relies on colour alone.
+- Focused messages (reverse-video heading) and focused buttons (bold underline)
+  in `drove chat` stay visible with `NO_COLOR` set.
+- Coloured headings and labels in `drove chat` now use the theme's
+  higher-contrast text colours; on the light theme the accent text rose from
+  1.5:1 to 3.3:1 against the background.
+- Warning notifications in `drove chat` are now also kept under **Warnings this
+  run** in Info, so they can be read after the notification fades.
+- A stopped reply's heading now reads `● Stopped · model`, so a long model name
+  can no longer hide that the reply was stopped.
+- The `drove chat` slash menu now shows each command once, underlines what you
+  typed, dims descriptions, and replaces the tip row with the menu's keys while
+  it is open. Rows stay on one line, cutting a long description short, and the
+  highlighted command shows its whole description in the description column.
+- `drove chat` Info is grouped into Model, Conversation, Context and Last reply
+  sections and sized to its content instead of a fixed height.
+- `/sessions` lists the conversation title right after the date and omits the
+  provider path from the Model column, so titles stay readable.
+
+### Fixed
+
+- Updated chat activity after a tool returns so time spent running the tool no longer
+  appears as a stalled model reply.
+- Kept the conversation name and delete shortcut visible on separate lines in narrow
+  session pickers, and cleared confirmation after opening Rename or a failed deletion.
+- Preserved the transcript reading position when pressing Ctrl+End inside a dialog.
+
+- `drove chat` no longer shows tips such as "Esc stops the current reply" while
+  a tool approval is waiting, where Esc denies the call instead.
+- Esc with slash-command or file suggestions open during a `drove chat` reply
+  now only closes the suggestions; the next Esc stops the reply, as with find.
+
 ## v0.31.1 (2026-12-10)
 
 ### Fixed

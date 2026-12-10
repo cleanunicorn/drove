@@ -75,12 +75,13 @@ async def test_meter_is_a_bar_with_exact_counts_in_tooltip_and_info(tmp_path, mo
         assert meter(app).region.right == header.content_region.right
 
 
-@pytest.mark.parametrize("size", [(44, 20), (80, 24)])
+@pytest.mark.parametrize("used", [500, 1300])  # 1300: the widest meter, "▰…▰ 130%"
+@pytest.mark.parametrize("size", [(40, 20), (44, 20), (80, 24)])
 @pytest.mark.parametrize("theme", ["textual-dark", "textual-light"])
-async def test_meter_fits_beside_the_header_controls(tmp_path, monkeypatch, size, theme):
+async def test_meter_fits_beside_the_header_controls(tmp_path, monkeypatch, size, theme, used):
     known_size(monkeypatch, 1000)
     app = ChatApp("http://localhost:8080", "test-model", tmp_path, None, theme=theme)
-    monkeypatch.setattr(app, "_stream_chat", replies(usage(500, 0)))
+    monkeypatch.setattr(app, "_stream_chat", replies(usage(used, 0)))
     async with app.run_test(size=size) as pilot:
         await reply(app, pilot)
         for selector in ("#ctx-meter", "#chat-details", "#new-chat"):
@@ -103,7 +104,9 @@ async def test_near_full_context_is_marked_and_overflow_keeps_real_counts(
     async with app.run_test() as pilot:
         await reply(app, pilot)
         assert meter(app).has_class("warn") is warn
-        assert meter(app).render().plain == "▰" * filled + "▱" * (10 - filled)
+        bar = "▰" * filled + "▱" * (10 - filled)
+        # Near full, the warning is spelled out, not carried by colour alone.
+        assert meter(app).render().plain == (f"{bar} {used / 1000:.0%}" if warn else bar)
         assert meter(app).tooltip == f"{used:,} / 1,000 tokens"
         assert f"({used / 1000:.0%})" in app._details_text()
 

@@ -213,6 +213,11 @@ async def test_escape_autocomplete_and_session_picker(tmp_path, monkeypatch):
         await asyncio.wait_for(ready.wait(), 2)
         app.query_one(ChatInput).insert("/th")
         await pilot.pause()
+        # The first Esc only closes the menu; the reply keeps streaming.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.query_one("#autocomplete").has_class("visible")
+        assert app.is_generating and not app._turn.stop_requested
         await pilot.press("escape")
         await wait_idle(app, pilot)
         assert app._history[-1]["stopped"]

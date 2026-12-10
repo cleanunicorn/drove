@@ -334,8 +334,9 @@ the seconds since you sent it. The small marker before the phase advances once p
 streamed event, not on a timer, so it stops when data stops; after 5 seconds without
 data the row adds `· no data Ns`. With `TEXTUAL_ANIMATIONS=none` the marker stays
 still. Chat shows no percentage bars for these waits: neither the endpoint nor the
-model reports how far a load or a reply has progressed, and the context meter is the
-only measured fraction.
+model reports how far a load or a reply has progressed. The context meter is the one
+measured fraction, so it is the one gauge: compact in the header, in full in the side
+pane.
 
 The transcript follows new output only while you are at its end. Scroll back during a
 reply and the view stays where you put it; the activity row shows **↓ new output**
@@ -354,6 +355,17 @@ report the model's context size (`context_length` on `/v1/models`), the header s
 the raw count instead, such as `ctx 3.2k`; when the reply reported no token usage,
 the meter is hidden. It resets on `/new`, `/clear`, a model switch, a session
 resume, a [compaction](#compacting-the-context), and a stopped or failed reply, and returns with the next reply.
+
+On terminals at least 120 columns wide, **F2** or `/pane` toggles a side pane on the
+right (`/pane on` and `/pane off` set it directly). It shows the context as a labelled
+gauge, filled to an eighth of a cell with the percentage and `used / total` tokens
+beside it, plus the auto-compaction setting, the model and reasoning choice, the
+conversation's title, message count, queued messages and Allow all state, the last
+reply's end time, first-token time, speed and token counts, and how many warnings Info
+holds. While the pane is open the header meter steps aside. The pane never takes
+focus, so typing stays in the composer. On a narrower terminal the choice is kept and
+the pane appears once the window is wide enough; the choice is saved as
+`tui_side_pane`.
 
 One compact tip teaches a single action at a time. Sending, inserting a newline,
 using commands, opening Info, or stopping a reply retires the corresponding tip.
@@ -595,7 +607,7 @@ To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
+`/tips`, `/pane`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
 `/image` take no arguments; `/new implementation plan` is rejected without changing
 the conversation.
 

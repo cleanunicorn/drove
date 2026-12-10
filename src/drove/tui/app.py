@@ -134,6 +134,7 @@ from drove.tui.modals import (
     SessionPicker,
 )
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
+from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
     CONTEXT_WARN_FRACTION,
@@ -373,6 +374,7 @@ class ChatApp(App[None]):
         # Priority: the composer's TextArea would take Ctrl+End to its own last line.
         Binding("ctrl+end", "follow_output", "Follow output", priority=True, show=False),
         Binding("f1", "help", "Help", show=False),
+        Binding("f2", "toggle_pane", "Side pane", show=False),
     ]
 
     is_generating: reactive[bool] = reactive(False)
@@ -444,6 +446,9 @@ class ChatApp(App[None]):
         # (picker, session load) needs no separate restore step.
         self._reasoning: dict[str, ChatReasoning] = {}
         self._thinking_display: ThinkingDisplay = "fold"
+        # Side pane wanted (F2, /pane); shown only on terminals at least PANE_MIN_WIDTH wide.
+        self._pane_wanted = False
+        self._last_reply_at: datetime | None = None
         if config_path is not None:
             try:
                 config = load_config(config_path)
@@ -455,6 +460,7 @@ class ChatApp(App[None]):
                 self._auto_compact_threshold = config.tui_auto_compact_threshold
                 self._reasoning = dict(config.tui_reasoning)
                 self._thinking_display = config.tui_thinking_display
+                self._pane_wanted = config.tui_side_pane
         self.theme = theme
         self._session_allowed_tools: set[str] = set()
         self._conversation_rules: frozenset[Grant] | None = None
@@ -547,25 +553,27 @@ class ChatApp(App[None]):
                 "info", id="chat-details", compact=True, tooltip="Connection and reply details"
             )
             yield Label("", id="ctx-meter", markup=False)
-        with Vertical(id="conversation", classes="empty"):
-            with Vertical(id="welcome"):
-                with Vertical(id="welcome-content"):
-                    yield Label("drove chat", id="welcome-title", markup=False)
-                    yield Label(
-                        f"{self._model}  ·  {self._short_cwd()}",
-                        id="welcome-meta",
-                        markup=False,
-                    )
-                    yield Label(
-                        "Ask a question, edit files, or run commands.",
-                        id="welcome-description",
-                        markup=False,
-                    )
-                    with Horizontal(id="welcome-actions"):
-                        yield Button("/model", id="welcome-model", compact=True)
-                        yield Button("/sessions", id="welcome-sessions", compact=True)
-                        yield Button("/help", id="welcome-help", compact=True)
-            yield Transcript(id="messages")
+        with Horizontal(id="body"):
+            with Vertical(id="conversation", classes="empty"):
+                with Vertical(id="welcome"):
+                    with Vertical(id="welcome-content"):
+                        yield Label("drove chat", id="welcome-title", markup=False)
+                        yield Label(
+                            f"{self._model}  ·  {self._short_cwd()}",
+                            id="welcome-meta",
+                            markup=False,
+                        )
+                        yield Label(
+                            "Ask a question, edit files, or run commands.",
+                            id="welcome-description",
+                            markup=False,
+                        )
+                        with Horizontal(id="welcome-actions"):
+                            yield Button("/model", id="welcome-model", compact=True)
+                            yield Button("/sessions", id="welcome-sessions", compact=True)
+                            yield Button("/help", id="welcome-help", compact=True)
+                yield Transcript(id="messages")
+            yield SidePane(id="side-pane")
         yield FindBar()
         yield Vertical(id="approval-slot")
         with Horizontal(id="status-bar"):
@@ -636,6 +644,67 @@ class ChatApp(App[None]):
     def action_follow_output(self) -> None:
         """Scroll to the newest output and keep following it."""
         self.query_one(Transcript).follow()
+
+    def action_toggle_pane(self) -> None:
+        self.run_worker(self._set_pane(not self._pane_wanted))
+
+    async def _set_pane(self, wanted: bool) -> None:
+        """Want the side pane or not, remembered; it shows only on wide terminals."""
+        self._pane_wanted = wanted
+        self._apply_pane(self.size.width)
+        warning = self._save_config_value("tui_side_pane", wanted)
+        if wanted and self.size.width < PANE_MIN_WIDTH:
+            await self._show_note(
+                f"Side pane on: it appears at {PANE_MIN_WIDTH}+ columns "
+                f"(this terminal has {self.size.width}). F2 or /pane off hides it."
+            )
+        if warning is not None and self._config_path is not None:
+            self._warn(f"Side pane choice not saved. {warning}")
+
+    def _apply_pane(self, width: int) -> None:
+        # A wanted pane hides below the width and comes back, unchanged, once there is room.
+        shown = self._pane_wanted and width >= PANE_MIN_WIDTH
+        self.set_class(shown, "pane-on")
+        if shown:
+            self._update_pane()
+
+    def _update_pane(self) -> None:
+        if not self.has_class("pane-on"):
+            return
+        try:
+            pane = self.query_one(SidePane)
+        except NoMatches:
+            return
+        reasoning = self._reasoning_summary()
+        pane.show(
+            PaneState(
+                model=self._model,
+                reasoning=reasoning,
+                context_used=_context_used(self._last_usage),
+                context_total=self._context_length,
+                auto_compact=(
+                    f"at {_format_threshold(self._auto_compact_threshold)}"
+                    if self._auto_compact
+                    else "off"
+                ),
+                title=self._session.title if self._has_turns() else "",
+                messages=sum(1 for m in self._history if m.get("role") in {"user", "assistant"}),
+                queued=len(self._queue),
+                allow_all=self._allow_all,
+                last_reply_at=(
+                    f"{self._last_reply_at:%H:%M:%S}" if self._last_reply_at is not None else None
+                ),
+                ttft=f"{self._last_ttft:.2f}s" if self._last_ttft is not None else None,
+                speed=(
+                    f"{self._last_speed:.1f} chunks/s received"
+                    if self._last_speed is not None
+                    else None
+                ),
+                prompt_tokens=self._last_usage.get("prompt_tokens"),
+                completion_tokens=self._last_usage.get("completion_tokens"),
+                warnings=len(self._warnings),
+            )
+        )
 
     def action_help(self) -> None:
         self.run_worker(self._dispatch_command("/help"))
@@ -735,6 +804,7 @@ class ChatApp(App[None]):
                 else PERMISSIONS_OFF_LABEL
             )
         self.set_class(event.size.height < 24, "short")
+        self._apply_pane(event.size.width)
 
     def on_brand_label_resized(self, event: BrandLabel.Resized) -> None:
         # The brand's room is known only after layout; refit its text to it.
@@ -926,6 +996,7 @@ class ChatApp(App[None]):
         "/skills": "List skills the model can use",
         "/undo": "/undo [N] — restore files and rewind the last N messages",
         "/diff": "/diff [all] — file changes since your last message (or session start)",
+        "/pane": "/pane [on|off] — side pane with the context gauge (F2; wide terminals)",
     }
 
     # Built-ins that do nothing useful without an argument: Enter on a partly typed one
@@ -1000,6 +1071,7 @@ class ChatApp(App[None]):
             "/thinking",
             "/undo",
             "/diff",
+            "/pane",
             "/rename",
             "/export",
             "/image",
@@ -1020,6 +1092,8 @@ class ChatApp(App[None]):
             return "Use /tips to restart guidance or /tips off to hide it."
         if cmd == "/undo" and arg and not (arg.isdigit() and int(arg) > 0):
             return "Use /undo to rewind your last message, or /undo N for the last N."
+        if cmd == "/pane" and arg not in {"", "on", "off"}:
+            return "Use /pane to toggle the side pane, or /pane on or /pane off."
         if cmd == "/diff" and arg not in {"", "all"}:
             return "Use /diff for changes since your last message, or /diff all for the session."
         if cmd == "/rename":
@@ -1088,6 +1162,8 @@ class ChatApp(App[None]):
             await self._undo(int(arg) if arg else 1)
         elif cmd == "/diff":
             await self._show_diff(everything=arg == "all")
+        elif cmd == "/pane":
+            await self._set_pane(not self._pane_wanted if not arg else arg == "on")
         elif cmd == "/tips":
             self._completed_hints = set(self._HINTS) if arg == "off" else set()
             self._save_hint_progress()
@@ -1105,7 +1181,8 @@ class ChatApp(App[None]):
                 "Project instructions: y load · n/Esc skip · a always here · x never here\n"
                 "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
                 "↑ in an empty composer takes back the last queued message\n"
-                "F1 this help · Ctrl+C / Ctrl+Q quit · Tab focus messages and controls\n"
+                "F1 this help · F2 side pane (wide terminals) · Ctrl+C / Ctrl+Q quit\n"
+                "Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
                 "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
                 "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
@@ -3033,6 +3110,7 @@ class ChatApp(App[None]):
                 t_end = float(_tui.time.monotonic())
                 elapsed = t_end - t_first if t_first is not None else 0
                 self._last_ttft = t_first - t_start if t_first is not None else None
+                self._last_reply_at = datetime.now()
                 self._last_speed = chunk_count / elapsed if elapsed > 0 else None
                 if self._turn is turn:
                     self._turn = None
@@ -3478,6 +3556,7 @@ class ChatApp(App[None]):
         self._update_context_meter()
         if isinstance(self.screen, ChatDetails):
             self.screen.query_one("#details-content", Label).update(self._details_text())
+        self._update_pane()
         self._update_guidance()
 
     async def _probe_cold_start(self, turn: ChatTurn) -> None:

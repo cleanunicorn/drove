@@ -38,8 +38,28 @@ ChatApp { background: $background; }
 /* Focus must survive NO_COLOR (monochrome): add a text style, not only a hue. */
 #chat-header Button:focus, #welcome-actions Button:focus { text-style: bold underline; }
 
-/* ── Conversation & CLI-native welcome ───────────────────────────────────── */
-#conversation { height: 1fr; }
+/* ── Conversation, side pane & CLI-native welcome ─────────────────────────── */
+#body { height: 1fr; }
+#conversation { height: 1fr; width: 1fr; }
+/* Side pane (F2, /pane): read-only facts beside the transcript on wide terminals. */
+#side-pane {
+    display: none;
+    width: 34;
+    height: 1fr;
+    padding: 0 1;
+    border-left: solid $panel;
+    scrollbar-size: 1 1;
+}
+ChatApp.pane-on #side-pane { display: block; }
+/* The pane's labelled gauge replaces the header's small meter while it shows. */
+ChatApp.pane-on #ctx-meter.visible { display: none; }
+#side-pane Label { width: 100%; color: $text; }
+#side-pane .pane-heading { color: $text-muted; margin-top: 1; }
+#side-pane .pane-heading:first-of-type { margin-top: 0; }
+#pane-gauge { color: $text-accent; }
+#pane-gauge.-warn { color: $text-warning; text-style: bold; }
+#pane-context, #pane-reply, #pane-notes { color: $text-muted; }
+#pane-notes { margin-top: 1; color: $text-warning; }
 #messages {
     height: 1fr;
     padding: 0 1;

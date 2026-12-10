@@ -12,9 +12,10 @@ from drove.compaction import outgoing_message
 from drove.tools import TOOL_DEFINITIONS
 
 # UI-only metadata recorded on saved messages (assistant model/stopped, user file
-# snapshot id); never forwarded to the endpoint. A compaction summary is joined into
+# snapshot id, the restated mark on a user message carried past a mid-turn summary);
+# never forwarded to the endpoint. A compaction summary is joined into
 # its message's content by outgoing_message().
-_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed"})
+_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed", "restated"})
 
 
 # Proxy details that start this way already end with the next step to take.

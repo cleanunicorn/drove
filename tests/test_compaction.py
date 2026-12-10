@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from drove.compaction import (
+    RESTATED,
     SUMMARY_HEADER,
     TOOL_OUTPUT_DROPPED,
     TOOL_RESULT_PREVIEW,
@@ -17,7 +18,9 @@ from drove.compaction import (
     outgoing_message,
     summary_request,
     summary_span,
+    turn_summary_span,
 )
+from drove.session_export import full_conversation
 from drove.sessions import list_all_sessions, load_session, new_session, save_session
 from drove.tui.stream import stream_chat_events
 
@@ -55,31 +58,87 @@ def assert_paired(history: list[dict]) -> None:
     assert not open_calls
 
 
-def test_span_keeps_system_and_the_latest_two_turns():
-    history = conversation(4)
-    span = summary_span(history)
-    assert span == slice(1, 9)
-    kept = history[span.stop :]
-    assert [m["content"] for m in kept if m["role"] == "user"] == ["question 3", "question 4"]
-
-
-def test_span_keeps_one_turn_when_short_and_none_when_single():
-    assert summary_span(conversation(2)) == slice(1, 5)
-    assert summary_span(conversation(1)) is None
+def test_span_covers_the_whole_conversation_after_the_system_message():
+    assert summary_span(conversation(4)) == slice(1, 17)
+    # A single turn is compacted too: between turns nothing needs to stay verbatim.
+    assert summary_span(conversation(1)) == slice(1, 5)
+    assert summary_span(conversation(3, system=None)) == slice(0, 12)
     assert summary_span([{"role": "system", "content": "s"}]) is None
-    assert summary_span(conversation(3, system=None)) == slice(0, 4)
+    assert summary_span([]) is None
 
 
-def test_summary_preserves_tool_pairing_and_archives_originals():
+def test_summary_replaces_the_whole_history_and_archives_originals():
     history = conversation(5)
     span = summary_span(history)
     assert span is not None
     result = apply_summary(history, span, "the gist")
-    assert result.history[0] == {"role": "system", "content": "be brief", "summary": "the gist"}
-    assert result.history[1:] == history[span.stop :]
-    assert result.archived == history[1 : span.stop]
-    assert_paired(result.history)
+    assert result.history == [{"role": "system", "content": "be brief", "summary": "the gist"}]
+    assert result.archived == history[1:]
     assert_paired(result.archived)
+
+
+def running_turn(steps: int, output: str = "x" * 100) -> list[dict]:
+    """A user message and *steps* tool calls with their results, still in progress."""
+    history: list[dict] = [{"role": "user", "content": "do the task", "snapshot": "s" * 40}]
+    for n in range(steps):
+        history += tool_turn(n, output)[1:3]
+    return history
+
+
+def test_turn_span_keeps_the_latest_call_and_carries_the_user_message():
+    history = conversation(2) + running_turn(3)
+    cut = turn_summary_span(history)
+    assert cut is not None
+    assert cut.carried == 9
+    assert cut.span == slice(1, len(history) - 2)
+    result = apply_summary(history, cut.span, "gist", cut.carried)
+    head, carried, *rest = result.history
+    assert head["summary"] == "gist"
+    assert carried == {**history[9], RESTATED: True}
+    assert rest == history[-2:]
+    assert [m["role"] for m in result.history] == ["system", "user", "assistant", "tool"]
+    assert_paired(result.history)
+    assert result.archived == history[1:-2]
+
+
+def test_turn_span_needs_something_besides_the_user_message():
+    assert turn_summary_span(running_turn(1)) is None
+    assert turn_summary_span([{"role": "system", "content": "s"}, *running_turn(1)]) is None
+    assert turn_summary_span([{"role": "user", "content": "hi"}]) is None
+    cut = turn_summary_span(running_turn(2))
+    assert cut is not None and cut.span == slice(0, 3) and cut.carried == 0
+
+
+def test_two_compactions_in_one_turn_export_the_user_message_once(tmp_path: Path):
+    session = new_session("m", "be brief", endpoint="http://localhost:8080")
+    history = conversation(1) + running_turn(3)
+    original = list(history)
+    for summary in ("FIRST", "SECOND"):
+        cut = turn_summary_span(history)
+        assert cut is not None
+        request = summary_request(history, cut.span)
+        if summary == "SECOND":
+            assert "FIRST" in request[1]["content"]
+            assert "do the task" in request[1]["content"]
+        result = apply_summary(history, cut.span, summary, cut.carried)
+        session.compactions.append(
+            {"kind": "summary", "summary": summary, "messages": result.archived}
+        )
+        history = result.history + tool_turn(9 + len(session.compactions))[1:3]
+    session.messages = history
+    save_session(tmp_path, session)
+    [loaded] = list_all_sessions(tmp_path)
+    assert [m["content"] for m in loaded.messages if m["role"] == "user"] == ["do the task"]
+    assert loaded.messages[1][RESTATED] is True
+    assert loaded.message_count == 2
+    assert loaded.title == "question 1"
+    exported = full_conversation(loaded)
+    assert [m.get("content") for m in exported if m["role"] == "user"] == [
+        "question 1",
+        "do the task",
+    ]
+    # Originals come back in their place, behind the live head (which carries the summary).
+    assert exported[1 : len(original)] == original[1:]
 
 
 def test_summary_without_a_system_prompt_adds_one_leading_system_message():
@@ -108,10 +167,10 @@ def test_second_compaction_replaces_the_summary_and_feeds_the_old_one_in():
 
 
 def test_summary_request_clips_long_tool_output_and_has_no_tools():
-    history = conversation(1) + tool_turn(2, output="y" * 50_000) + tool_turn(3) + tool_turn(4)
+    history = conversation(1) + tool_turn(2, output="y" * 50_000)
     request = summary_request(history, summary_span(history))
     assert [m["role"] for m in request] == ["system", "user"]
-    assert "question 1" in request[1]["content"] and "question 3" not in request[1]["content"]
+    assert "question 1" in request[1]["content"] and "question 2" in request[1]["content"]
     assert len(request[1]["content"]) < TOOL_RESULT_PREVIEW + 2000
     assert "more characters" in request[1]["content"]
 
@@ -251,7 +310,7 @@ def test_session_round_trip_keeps_compacted_originals(tmp_path: Path):
     save_session(tmp_path, session)
     [loaded] = list_all_sessions(tmp_path)
     assert loaded.messages == result.history
-    assert loaded.compactions[0]["messages"] == history[1:5]
+    assert loaded.compactions[0]["messages"] == history[1:]
     assert loaded.title == "question 1"
     assert loaded.message_count == 3
 

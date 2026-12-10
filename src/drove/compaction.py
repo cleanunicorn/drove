@@ -1,12 +1,18 @@
 """Context-window compaction for drove chat: pure history rewriting, no I/O.
 
-A summary compaction replaces the older turns of a conversation with a
-model-written summary. The summary lives in its own ``summary`` field on the
-leading system message, beside that message's own ``content``;
-:func:`outgoing_message` joins the two only when a request is sent, because the
-one position every chat template accepts for extra instructions is a single
-leading system message. The latest turns stay verbatim, and turns are cut only
-at user messages, so an assistant tool call is never separated from its results.
+A summary compaction replaces the conversation with a model-written summary. The
+summary lives in its own ``summary`` field on the leading system message, beside
+that message's own ``content``; :func:`outgoing_message` joins the two only when a
+request is sent, because the one position every chat template accepts for extra
+instructions is a single leading system message.
+
+Between turns the whole conversation is summarised (:func:`summary_span`). Inside a
+turn that is still calling tools (:func:`turn_summary_span`) everything is
+summarised except the latest assistant tool call and its results, which the model
+needs verbatim to take its next step; the turn's user message is carried after the
+summary as a copy marked ``restated``, because chat templates expect a user message
+before the assistant's. The cut always falls before an assistant or user message,
+so a tool call is never separated from its results.
 
 A tool compaction keeps every message but replaces the content of older tool
 results with a short stub, which keeps each call paired with its result.
@@ -22,8 +28,6 @@ from drove.chat_images import content_text
 
 CompactionKind = Literal["summary", "tools"]
 
-# User turns kept verbatim by a summary compaction (fewer when the chat is shorter).
-KEEP_TURNS = 2
 # Most recent tool results kept verbatim by a tool compaction.
 KEEP_TOOL_RESULTS = 2
 # Per-item character budget in the summary request, so a context that is already
@@ -33,13 +37,16 @@ TOOL_ARGUMENTS_PREVIEW = 500
 
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
+# Marks the copy of a turn's user message carried after a mid-turn summary; the
+# original is archived, so exports and replays of the full conversation skip it.
+RESTATED = "restated"
 SUMMARY_INSTRUCTIONS = (
-    "You compress chat transcripts. Summarise the conversation you are given so the "
-    "assistant can continue it without the original messages. Keep the user's goals "
-    "and constraints, decisions made, facts learned, file paths, commands, code "
-    "identifiers, errors, and any open tasks or next steps. Omit pleasantries and "
-    "anything superseded. Write concise Markdown, under 400 words, and reply with "
-    "the summary only."
+    "You compress chat transcripts. The summary you write replaces the whole "
+    "conversation: the assistant continues from it alone, possibly in the middle of a "
+    "task. Keep the user's goals and constraints, decisions made, facts learned, file "
+    "paths, commands, code identifiers, errors, what has been done so far, and the "
+    "open tasks and next step. Omit pleasantries and anything superseded. Write "
+    "concise Markdown, under 800 words, and reply with the summary only."
 )
 
 
@@ -103,22 +110,40 @@ def outgoing_message(message: dict[str, Any]) -> dict[str, Any]:
     return {**message, "content": f"{base}\n\n{block}" if base else block}
 
 
-def _user_indices(history: list[dict[str, Any]]) -> list[int]:
-    return [i for i, message in enumerate(history) if message.get("role") == "user"]
+def _start(history: list[dict[str, Any]]) -> int:
+    return 1 if history and history[0].get("role") == "system" else 0
 
 
-def summary_span(history: list[dict[str, Any]], keep_turns: int = KEEP_TURNS) -> slice | None:
-    """The messages a summary compaction replaces, or None when there is nothing older.
+def summary_span(history: list[dict[str, Any]]) -> slice | None:
+    """Everything after the leading system message, or None when there is nothing."""
+    start = _start(history)
+    return slice(start, len(history)) if len(history) > start else None
 
-    The latest *keep_turns* user turns (at least one, and always fewer than all of
-    them) and the leading system message are kept.
+
+@dataclass(frozen=True)
+class TurnCut:
+    """What a mid-turn summary replaces, and the turn's user message it carries after it."""
+
+    span: slice
+    carried: int
+
+
+def turn_summary_span(history: list[dict[str, Any]]) -> TurnCut | None:
+    """The messages a summary inside a running turn replaces, or None.
+
+    The latest assistant message (its tool calls and their results) is kept; the
+    latest user message before it is carried after the summary. None when that would
+    replace nothing but the user message itself.
     """
-    start = 1 if history and history[0].get("role") == "system" else 0
-    users = [i for i in _user_indices(history) if i >= start]
-    if len(users) < 2:
+    start = _start(history)
+    steps = [i for i in range(start, len(history)) if history[i].get("role") == "assistant"]
+    if not steps:
         return None
-    keep = max(1, min(keep_turns, len(users) - 1))
-    return slice(start, users[-keep])
+    cut = steps[-1]
+    users = [i for i in range(start, cut) if history[i].get("role") == "user"]
+    if not users or cut - start < 2:
+        return None
+    return TurnCut(slice(start, cut), users[-1])
 
 
 def _clip(text: str, limit: int) -> str:
@@ -162,17 +187,21 @@ def summary_request(history: list[dict[str, Any]], span: slice) -> list[dict[str
     ]
 
 
-def apply_summary(history: list[dict[str, Any]], span: slice, summary: str) -> Compaction:
+def apply_summary(
+    history: list[dict[str, Any]], span: slice, summary: str, carried: int | None = None
+) -> Compaction:
     """Replace ``history[span]`` with *summary* on the leading system message.
 
     A later compaction replaces an earlier summary (whose text the request already
     carried) rather than nesting it; the system message's own content is unchanged.
+    With *carried*, a copy of that message (marked ``restated``) follows the summary.
     """
     if span.start == 1:
         head = {**history[0], "summary": summary}
     else:
         head = {"role": "system", "content": "", "summary": summary}
-    return Compaction([head, *history[span.stop :]], list(history[span]))
+    kept = [{**history[carried], RESTATED: True}] if carried is not None else []
+    return Compaction([head, *kept, *history[span.stop :]], list(history[span]))
 
 
 def drop_tool_outputs(

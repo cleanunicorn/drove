@@ -735,10 +735,9 @@ The whole conversation is sent with every request, so a long chat, and tool outp
 in particular, eventually fills the model's context. Two commands shrink it without
 starting over:
 
-- **`/compact`** asks the current model to summarise every turn except the latest
-  two (only the latest in a two-turn chat), then sends that summary in place of those turns,
-  appended to the system prompt. The system prompt and the kept turns are sent
-  verbatim, so a tool call always stays with its result. A note in the transcript says
+- **`/compact`** asks the current model to summarise the whole conversation, then
+  sends that summary in place of it, appended to the system prompt; the conversation
+  carries on from the summary. Only the system prompt is sent verbatim. A note in the transcript says
   how many messages were compacted and, when the last reply reported token usage, an
   estimate of the tokens saved (that usage scaled by the share of the request text
   removed; the meter shows real counts again after the next reply). Compacting again replaces the summary with a new one
@@ -761,12 +760,24 @@ To compact automatically, run **`/autocompact on`** (or `/autocompact on 75%` to
 and set the threshold at once; `/autocompact off` disables it, `/autocompact 0.8` or
 `/autocompact 80%` changes the threshold, and `/autocompact` with no arguments shows the
 current setting). The choice is saved to `tui_auto_compact` and
-`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). After
-each reply whose reported usage reaches that fraction of the model's context length, chat
-runs `/compact` before sending any queued message. It needs an endpoint that reports both
-token usage and the context length; otherwise it does nothing. It runs between
-replies, so a single turn whose tool calls overflow the context is not rescued; use
-`/compact tools` and continue.
+`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). It is
+checked at two points:
+
+- **During a reply**, after each round of tool calls: when the last reported usage plus
+  an estimate of the new tool output (about four characters per token) reaches that
+  fraction of the model's context length, chat summarises everything except the latest
+  tool call and its results, then continues the reply. Your message for this turn is
+  repeated after the summary, so the model keeps the task in view, and the latest tool
+  results stay verbatim. It is skipped when the summary would replace less than a quarter
+  of the conversation's text. If the summary fails or comes back empty, the reply carries
+  on uncompacted and auto-compaction stays off until the reply ends. Esc during the
+  summary stops the reply.
+- **After a reply** whose reported usage reaches the threshold, chat runs `/compact`
+  before sending any queued message.
+
+It needs an endpoint that reports both token usage and the context length; otherwise it
+does nothing. `/undo` cannot rewind past a compaction: a message repeated after a mid-reply
+summary can be undone, but the summary still describes the work done before it.
 
 ## Headless chat
 

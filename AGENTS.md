@@ -378,9 +378,10 @@ src/drove/
                        `!cmd` runs), token/process metrics
   file_mentions.py     drove chat `@file` picker: lists the working directory's files
                        (git-aware, bounded walk otherwise) and fuzzy-matches them
-  compaction.py        drove chat context compaction: /compact summary span (never
-                       splits a tool call from its results), summary request,
-                       /compact tools stubs; pure history rewriting, no I/O
+  compaction.py        drove chat context compaction: whole-history and mid-turn
+                       summary spans (never split a tool call from its results),
+                       summary request, /compact tools stubs; pure history
+                       rewriting, no I/O
   input_history.py     drove chat sent-message history (↑/↓, Ctrl+R): capped,
                        deduplicated JSON file written atomically, tolerant reads
   session_export.py    Session transcripts as Markdown or self-contained HTML,

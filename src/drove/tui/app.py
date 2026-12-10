@@ -64,6 +64,7 @@ from drove.compaction import (
     outgoing_message,
     summary_request,
     summary_span,
+    turn_summary_span,
 )
 from drove.config import (
     ChatHint,
@@ -312,6 +313,32 @@ def _phase_text(turn: ChatTurn) -> str:
     return "Waiting for the first token…"
 
 
+_IN_TURN_COMPACT_OFF = "Auto-compaction is off for the rest of this reply."
+# Characters per token used to estimate tool output not yet counted by the endpoint.
+_CHARS_PER_TOKEN = 4
+# A mid-turn summary must replace at least this share of the history's characters;
+# otherwise the kept tool call dominates and summarising after every call gains little.
+_MIN_SUMMARY_SHARE = 0.25
+
+
+def _pending_tokens(history: list[dict[str, Any]]) -> int:
+    """Estimated tokens of the tool results after the latest assistant message."""
+    pending = 0
+    for message in reversed(history):
+        if message.get("role") != "tool":
+            break
+        pending += len(content_text(message.get("content")))
+    return pending // _CHARS_PER_TOKEN
+
+
+def _worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
+    def chars(messages: list[dict[str, Any]]) -> int:
+        return len(json.dumps(messages, ensure_ascii=False))
+
+    total = chars(history)
+    return total > 0 and chars(history[span]) >= _MIN_SUMMARY_SHARE * total
+
+
 def _format_threshold(threshold: float) -> str:
     return f"{threshold * 100:g}%"
 
@@ -343,6 +370,9 @@ class ChatTurn:
     phase: str = "waiting"
     cold: bool = False
     last_event_at: float | None = None
+    # A failed or empty mid-turn summary turns auto-compaction off for the rest of the
+    # turn, so it is not requested again after every tool call.
+    auto_compact_failed: bool = False
     # When the turn was created, on the plain clock, for the activity row's elapsed time.
     created_at: float = field(default_factory=time.monotonic)
     # Advances once per streamed event, so the pulse moves only when data arrives.
@@ -1741,7 +1771,12 @@ class ChatApp(App[None]):
             return
         users = self._user_indexes()
         if not users:
-            await self._show_note("Nothing to undo yet.")
+            compacted = self._history and "summary" in self._history[0]
+            await self._show_note(
+                "Nothing to undo: earlier messages were compacted into a summary."
+                if compacted
+                else "Nothing to undo yet."
+            )
             return
         if count > len(users):
             await self._show_note(f"Only {len(users)} message(s) in this conversation to undo.")
@@ -1794,6 +1829,8 @@ class ChatApp(App[None]):
         if missing:
             files += f"\nImages no longer available: {', '.join(missing)}."
         rewound = "your last message" if count == 1 else f"your last {count} messages"
+        if message.get("restated"):
+            files += "\nThe compaction summary still describes work done before it."
         await self._show_note(f"Rewound {rewound}; the message is back in the composer.\n{files}")
 
     async def _show_diff(self, *, everything: bool) -> None:
@@ -3150,6 +3187,12 @@ class ChatApp(App[None]):
                 self._update_status()
                 turn.record = self._new_turn_record(turn.model or self._model)
                 turn.committed = False
+                if not turn.auto_compact_failed and self._should_auto_compact(
+                    pending=_pending_tokens(turn.history)
+                ):
+                    await self._compact_in_turn(turn)
+                    if turn.stop_requested:
+                        break
         except asyncio.CancelledError:
             turn.stop_requested = True
         except Exception as error:
@@ -3275,13 +3318,18 @@ class ChatApp(App[None]):
     async def _stream_summary(
         self,
         messages: list[dict[str, Any]],
+        model: str | None = None,
     ) -> AsyncGenerator[dict[str, Any]]:
-        """Stream a compaction summary from the active model, without tool definitions."""
+        """Stream a compaction summary without tool definitions.
+
+        *model* is the running turn's model inside a turn (asking another model could
+        evict the loaded one); the active model otherwise.
+        """
         import drove.tui as _tui
 
         async for event in stream_chat_events(
             base_url=self._base_url,
-            model=self._model,
+            model=model or self._model,
             messages=messages,
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
@@ -3291,7 +3339,12 @@ class ChatApp(App[None]):
 
     # ── Compaction ──────────────────────────────────────────────────────────────
 
-    def _should_auto_compact(self) -> bool:
+    def _should_auto_compact(self, pending: int = 0) -> bool:
+        """Whether the last reported context use, plus *pending* tokens, passes the threshold.
+
+        *pending* estimates tool results appended since that report, which the next
+        request will carry too.
+        """
         used = _context_used(self._last_usage)
         total = self._context_length
         return (
@@ -3299,23 +3352,68 @@ class ChatApp(App[None]):
             and used is not None
             and total is not None
             and total > 0
-            and used >= self._auto_compact_threshold * total
+            and used + pending >= self._auto_compact_threshold * total
         )
 
-    async def _collect_summary(self, request: list[dict[str, Any]]) -> str:
+    async def _collect_summary(self, request: list[dict[str, Any]], model: str | None) -> str:
         chunks: list[str] = []
-        async with aclosing(self._stream_summary(request)) as stream:
+        async with aclosing(self._stream_summary(request, model)) as stream:
             async for event in stream:
                 if event["kind"] == "content":
                     chunks.append(event["chunk"])
         return "".join(chunks).strip()
 
-    async def _compact(self, kind: CompactionKind, *, auto: bool = False) -> bool:
-        """Compact the live history; return True when it changed.
+    async def _request_summary(
+        self,
+        history: list[dict[str, Any]],
+        span: slice,
+        model: str | None = None,
+        *,
+        in_turn: bool = False,
+    ) -> str | None:
+        """The model's summary of ``history[span]``, or None when it failed or was stopped.
 
-        A summary asks the active model for a summary of every turn but the latest
-        ones; ``tools`` stubs older tool results without a request. The replaced
-        messages are archived in the session, so the saved file keeps them.
+        Esc cancels the request (``_compaction_stopped`` then tells why). A failure
+        between turns pauses queued messages; inside a turn the reply carries on.
+        """
+        self._compaction_stopped = False
+        task = asyncio.create_task(self._collect_summary(summary_request(history, span), model))
+        self._compaction_task = task
+        self._update_status()
+        try:
+            summary = await task
+        except asyncio.CancelledError:
+            task.cancel()
+            if not self._compaction_stopped:
+                raise
+            await self._show_note("Compaction stopped; the conversation is unchanged.")
+            return None
+        except Exception as error:
+            reason = f"Could not compact: {_chat_error(error, self._base_url)}"
+            if in_turn:
+                await self._show_note(f"{reason}\n{_IN_TURN_COMPACT_OFF}")
+            else:
+                self._queue_paused = True
+                await self.query_one("#messages").mount(Message("error", reason))
+            return None
+        finally:
+            self._compaction_task = None
+        if not summary:
+            empty = "The model returned an empty summary; nothing was compacted."
+            if in_turn:
+                empty += f"\n{_IN_TURN_COMPACT_OFF}"
+            else:
+                self._queue_paused = True
+            await self._show_note(empty)
+            return None
+        return summary
+
+    async def _compact(self, kind: CompactionKind, *, auto: bool = False) -> bool:
+        """Compact the live history between replies; return True when it changed.
+
+        A summary asks the active model for a summary of the whole conversation;
+        ``tools`` stubs older tool results without a request. The replaced messages
+        are archived in the session, so the saved file keeps them.
         """
         if self.is_generating:
             await self._show_note("Stop the reply before compacting the conversation.")
@@ -3339,37 +3437,19 @@ class ChatApp(App[None]):
         span = summary_span(self._history)
         if span is None:
             if not auto:
-                await self._show_note("Nothing to compact yet: the latest turns are kept.")
+                await self._show_note("Nothing to compact yet.")
             return False
         # Claim the busy state before the first await, so no turn, session change or
         # second compaction can start while the summary is requested.
         self.is_generating = True
-        self._compaction_stopped = False
-        task = asyncio.create_task(self._collect_summary(summary_request(self._history, span)))
-        self._compaction_task = task
-        self._update_status()
         try:
-            summary = await task
-        except asyncio.CancelledError:
-            if not self._compaction_stopped:
-                raise
-            await self._show_note("Compaction stopped; the conversation is unchanged.")
-            return False
-        except Exception as error:
-            self._queue_paused = True
-            await self.query_one("#messages").mount(
-                Message("error", f"Could not compact: {_chat_error(error, self._base_url)}")
-            )
-            return False
+            summary = await self._request_summary(self._history, span)
         finally:
-            self._compaction_task = None
             self.is_generating = False
             self._update_status()
             if self._quit_requested:
                 self.exit()
-        if not summary:
-            self._queue_paused = True
-            await self._show_note("The model returned an empty summary; nothing was compacted.")
+        if summary is None:
             return False
         compaction = apply_summary(self._history, span, summary)
         count = len(compaction.archived)
@@ -3378,10 +3458,43 @@ class ChatApp(App[None]):
             compaction.history,
             compaction.archived,
             summary,
-            f"{'Auto-compacted' if auto else 'Compacted'} {count} earlier messages into a summary",
+            f"{'Auto-compacted' if auto else 'Compacted'} {count} messages into a summary",
             "the saved session keeps the originals",
         )
         return True
+
+    async def _compact_in_turn(self, turn: ChatTurn) -> None:
+        """Summarise a running turn's history before its next request.
+
+        Everything but the latest tool call and its results is summarised, and the
+        turn's user message is carried after the summary. Skipped when that would
+        free too little to matter; a stop during the summary stops the turn.
+        """
+        cut = turn_summary_span(turn.history)
+        if cut is None or not _worth_summarising(turn.history, cut.span):
+            return
+        summary = await self._request_summary(
+            turn.history, cut.span, turn.model or self._model, in_turn=True
+        )
+        self._update_status()
+        if summary is None:
+            if self._compaction_stopped:
+                turn.stop_requested = True
+            else:
+                turn.auto_compact_failed = True
+            return
+        compaction = apply_summary(turn.history, cut.span, summary, cut.carried)
+        # The carried copy now stands for the turn's message (its snapshot id included).
+        turn.user_message = compaction.history[1]
+        count = len(compaction.archived)
+        await self._commit_compaction(
+            "summary",
+            compaction.history,
+            compaction.archived,
+            summary,
+            f"Auto-compacted {count} messages into a summary mid-reply",
+            "the saved session keeps the originals",
+        )
 
     def _estimate_saved_tokens(self, new_history: list[dict[str, Any]]) -> int | None:
         """Approximate tokens a compaction removed, or None when usage was not reported.
@@ -3423,8 +3536,9 @@ class ChatApp(App[None]):
         }
         if summary is not None:
             record["summary"] = summary
-        self._history = history
-        self._session.messages = list(history)
+        # In place: a running turn appends to this same list.
+        self._history[:] = history
+        self._session.messages = self._history
         self._session.compactions.append(record)
         # Usage described the old history; the meter returns with the next reply.
         self._last_usage = {}

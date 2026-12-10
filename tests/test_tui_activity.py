@@ -87,7 +87,7 @@ async def test_elapsed_time_counts_and_a_stalled_stream_says_so(tmp_path):
         assert turn is not None and turn.last_event_at is not None
         turn.created_at -= 42
         turn.last_event_at -= QUIET_AFTER_SECONDS + 1
-        await until(pilot, lambda: text(app, "#activity-elapsed").startswith("4"))
+        app._update_activity_meta()  # what the next 1 s tick does, without racing it
         assert text(app, "#activity-elapsed") == f"42s · no data {QUIET_AFTER_SECONDS + 1}s"
         steps[1].set()
         await until(pilot, lambda: text(app, "#activity-label") == "Replying…")
@@ -147,3 +147,61 @@ async def test_reduced_motion_keeps_the_pulse_still(tmp_path):
         await pilot.pause()
         assert text(app, "#activity-pulse") == PULSE_FRAMES[0]
         await finish(app, pilot, hold, steps)
+
+
+async def test_the_elapsed_timer_runs_only_while_a_phase_is_shown(tmp_path):
+    app, steps, hold = app_with_stream(tmp_path)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        timer = app._activity_timer
+        assert timer is not None
+        state: list[str] = []
+        pause, resume = timer.pause, timer.resume
+
+        def paused() -> None:
+            state.append("paused")
+            pause()
+
+        def resumed() -> None:
+            state.append("running")
+            resume()
+
+        timer.pause, timer.resume = paused, resumed  # type: ignore[method-assign]
+        app._update_status()
+        assert state[-1] == "paused"  # idle: nothing to count
+        app._start_turn("Hello")
+        await until(pilot, lambda: app.is_generating)
+        await pilot.pause()
+        assert state[-1] == "running"
+        await finish(app, pilot, hold, steps)
+        await pilot.pause()
+        assert state[-1] == "paused"
+
+
+async def test_a_model_that_just_answered_is_not_probed_again(tmp_path, monkeypatch):
+    probes: list[str] = []
+
+    async def loaded(base_url, api_key, model):
+        probes.append(model)
+        return True
+
+    monkeypatch.setattr("drove.tui.fetch_model_loaded", loaded)
+    app = ChatApp("http://localhost:8080", "m", tmp_path, None)
+
+    async def stream(messages):
+        yield {"kind": "content", "chunk": "ok"}
+
+    app._stream_chat = stream  # type: ignore[method-assign]
+    async with app.run_test() as pilot:
+        for _ in range(2):
+            app._start_turn("Hello")
+            await until(pilot, lambda: app.is_generating)
+            await until(pilot, lambda: not app.is_generating)
+        assert probes == ["m"]
+        # After a quiet spell the model may have been unloaded: ask again.
+        app._model_warm_at["m"] -= 61
+        app._start_turn("Hello")
+        await until(pilot, lambda: app.is_generating)
+        await until(pilot, lambda: not app.is_generating)
+        await pilot.pause()
+        assert probes == ["m", "m"]

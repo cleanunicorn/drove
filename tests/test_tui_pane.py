@@ -228,3 +228,23 @@ async def test_gauge_without_a_known_size_says_so(tmp_path, used, total, expecte
         await settle(pilot)
         assert text(app, "#pane-context").startswith(expected)
         assert not app.query_one("#pane-gauge").display
+
+
+async def test_repeating_the_current_choice_does_not_rewrite_the_config(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.toml"
+    app = chat_app(tmp_path, config_path)
+    writes: list[tuple[str, object]] = []
+    real = app._save_config_value
+
+    def record(key, value):
+        writes.append((key, value))
+        return real(key, value)
+
+    monkeypatch.setattr(app, "_save_config_value", record)
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        await app._dispatch_command("/pane on")
+        await app._dispatch_command("/pane off")
+        await app._dispatch_command("/pane off")
+    assert writes == [("tui_side_pane", True), ("tui_side_pane", False)]

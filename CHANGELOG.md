@@ -45,6 +45,8 @@
 
 - `drove chat` no longer shows tips such as "Esc stops the current reply" while
   a tool approval is waiting, where Esc denies the call instead.
+- Esc with slash-command or file suggestions open during a `drove chat` reply
+  now only closes the suggestions; the next Esc stops the reply, as with find.
 
 ## v0.30.0 (2026-12-10)
 

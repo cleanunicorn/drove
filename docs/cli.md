@@ -329,7 +329,8 @@ The activity row appears only while replying, running a tool, stopping, or manag
 queued messages; while the model writes a tool call it names that tool, and while a
 tool runs it names the tool and its elapsed seconds. A reply moves through **Waiting
 for the first token…** (or **Cold start: loading the model…** when the endpoint's
-model list reported the model as not loaded), **Thinking…** and **Replying…**, with
+model list reported the model as not loaded; chat asks only when that model has not
+answered in the last minute), **Thinking…** and **Replying…**, with
 the seconds since you sent it. The small marker before the phase advances once per
 streamed event, not on a timer, so it stops when data stops; after 5 seconds without
 data the row adds `· no data Ns`. With `TEXTUAL_ANIMATIONS=none` the marker stays
@@ -431,7 +432,8 @@ What each backend does with these fields:
 In `drove chat`, **Esc stops the current reply** and returns focus to the input.
 The partial text and thinking stay visible, are saved to the session, and show a
 **Stopped** marker when resumed. Esc while idle does not quit; use **Ctrl+C** or
-**Ctrl+Q** to quit. Esc closes slash-command and file suggestions when idle.
+**Ctrl+Q** to quit. Esc closes slash-command and file suggestions; while a reply
+streams, that first Esc only closes them and the next one stops the reply.
 
 A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
 when it finishes or fails, so you can switch windows while a local model works. A

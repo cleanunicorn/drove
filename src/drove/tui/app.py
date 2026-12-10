@@ -28,6 +28,7 @@ from textual.errors import NoWidget
 from textual.geometry import Offset
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
+from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Button, Input, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
@@ -244,6 +245,8 @@ PULSE_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 PULSE_IDLE = "○"
 #: Seconds without a streamed event before the activity row says so.
 QUIET_AFTER_SECONDS = 5
+#: A model that produced tokens this recently is not probed for a cold start.
+COLD_PROBE_AFTER_SECONDS = 60
 
 
 #: The slash menu's command column never grows past this many cells.
@@ -437,6 +440,10 @@ class ChatApp(App[None]):
         self._tool_output_expanded = False
         # The turn whose phase the activity row shows (pulse and elapsed beside it).
         self._activity_phase: ChatTurn | None = None
+        # Ticks the elapsed seconds; paused whenever no reply phase is shown.
+        self._activity_timer: Timer | None = None
+        # Per model: when it last produced a token. A recent one cannot be a cold start.
+        self._model_warm_at: dict[str, float] = {}
         # Warnings shown as toasts, kept so Info can show them after the toast fades.
         self._warnings: deque[str] = deque(maxlen=WARNINGS_KEPT)
         self._completed_hints: set[ChatHint] = set()
@@ -656,9 +663,11 @@ class ChatApp(App[None]):
 
     def _set_pane(self, wanted: bool) -> None:
         """Want the side pane or not, remembered; it shows only on wide terminals."""
+        changed = wanted != self._pane_wanted
         self._pane_wanted = wanted
         self._apply_pane(self.size.width)
-        warning = self._save_config_value("tui_side_pane", wanted)
+        # Only a change is written: /pane on with the pane already on leaves the file alone.
+        warning = self._save_config_value("tui_side_pane", wanted) if changed else None
         if wanted and self.size.width < PANE_MIN_WIDTH:
             # A toast, not a transcript note: it can't land inside a streaming reply.
             self.notify(
@@ -826,7 +835,7 @@ class ChatApp(App[None]):
         self.watch(self.query_one(Transcript), "new_below", self._on_new_below, init=False)
         self._tool_timer = self.set_interval(0.1, self._tick_tool, pause=True)
         # Elapsed seconds tick on the clock; only the two small labels are touched.
-        self.set_interval(1, self._update_activity_meta)
+        self._activity_timer = self.set_interval(1, self._update_activity_meta, pause=True)
         self.run_worker(self._refresh_context_length(), exit_on_error=False)
         self._update_status()
         self.query_one("#user-input", ChatInput).focus()
@@ -2303,8 +2312,7 @@ class ChatApp(App[None]):
             event.prevent_default()
             event.stop()
         elif event.key == "escape":
-            if self.is_generating or self._shell_run is not None:
-                self.action_stop_generation()
+            # Like find: the first Esc only closes the menu, the next one stops a reply.
             self._hide_autocomplete()
             event.prevent_default()
             event.stop()
@@ -2963,7 +2971,10 @@ class ChatApp(App[None]):
             )
         t_start = float(_tui.time.monotonic())
         turn.started_at = t_start
-        self.run_worker(self._probe_cold_start(turn), exit_on_error=False)
+        warm_at = self._model_warm_at.get(turn.model or self._model)
+        if warm_at is None or time.monotonic() - warm_at >= COLD_PROBE_AFTER_SECONDS:
+            # Ask only after a quiet spell: a model that just answered is still loaded.
+            self.run_worker(self._probe_cold_start(turn), exit_on_error=False)
         t_first: float | None = None
         chunk_count = 0
         successful = False
@@ -3121,6 +3132,8 @@ class ChatApp(App[None]):
                 elapsed = t_end - t_first if t_first is not None else 0
                 self._last_ttft = t_first - t_start if t_first is not None else None
                 self._last_reply_at = datetime.now()
+                if t_first is not None:
+                    self._model_warm_at[turn.model or self._model] = time.monotonic()
                 self._last_reply_outcome = (
                     "Stopped" if turn.stop_requested else "Ended" if successful else "Failed"
                 )
@@ -3541,6 +3554,11 @@ class ChatApp(App[None]):
             activity = "Queue paused"
         self.query_one("#activity-label", Label).update(activity)
         self._activity_phase = self._turn if phase_text and activity == phase_text else None
+        if self._activity_timer is not None:
+            if self._activity_phase is None:
+                self._activity_timer.pause()
+            else:
+                self._activity_timer.resume()
         self._update_activity_meta()
         parts = ["Allow all tools · this conversation"] if self._allow_all else []
         if self._shell_context:

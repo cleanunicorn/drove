@@ -204,3 +204,24 @@ async def test_new_conversation_clears_the_indicator(tmp_path):
         await pilot.pause(0.2)
         assert not transcript.new_below
         assert not app.query_one("#follow-output").has_class("visible")
+
+
+async def test_alt_down_past_last_prompt_resumes_following(tmp_path):
+    app, more, hold = streaming_app(tmp_path)
+    async with app.run_test(size=(80, 20)) as pilot:
+        transcript = app.query_one(Transcript)
+        app._start_turn("Next question")
+        await until(pilot, lambda: app.is_generating)
+        await scroll_back(app, pilot)
+        more.set()
+        await until(pilot, lambda: transcript.new_below)
+
+        for _ in range(20):
+            await pilot.press("alt+down")
+            await pilot.pause()
+            if transcript.following and not transcript.new_below:
+                break
+        assert transcript.following
+        assert not transcript.new_below
+        assert not app.query_one("#follow-output").has_class("visible")
+        await finish(app, pilot, hold)

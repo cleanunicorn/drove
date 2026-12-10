@@ -15,8 +15,10 @@
 - Added a confirmation to deleting a saved conversation in `/sessions`: the
   first Ctrl+X names the conversation, a second one on the same row deletes it.
 - Added a side pane to `drove chat` on terminals 120+ columns wide, toggled with
-  **F2** or `/pane` and remembered across launches: a labelled context gauge with
-  its percentage and token counts, plus the model, conversation and last reply.
+  **F2**, the wide-terminal **pane** header button, or `/pane` and remembered
+  across launches: a labelled context gauge with its percentage and token counts
+  (or the known window size before the first reply), plus the model,
+  conversation and last reply.
 
 ### Changed
 

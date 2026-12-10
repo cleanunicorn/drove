@@ -911,8 +911,9 @@ def test_slash_menu_descriptions_share_one_column():
     rows = [_command_row(cmd, desc) for cmd, desc in commands.items()]
     longest = max(_command_usage_cells(cmd, args) for cmd, args, _ in rows)
     width = max(12, min(COMMAND_COLUMN_MAX, longest))
+    prompts = [_command_prompt(cmd, args, desc, "", width) for cmd, args, desc in rows]
     starts = {
-        len(_command_prompt(cmd, args, desc, "", width).plain) - len(desc)
-        for cmd, args, desc in rows
+        len(prompt.plain) - len(desc) for prompt, (_, _, desc) in zip(prompts, rows, strict=True)
     }
     assert len(starts) == 1  # the longest row with arguments lines up with the rest
+    assert all(prompt.no_wrap and prompt.overflow == "ellipsis" for prompt in prompts)

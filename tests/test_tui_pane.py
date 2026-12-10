@@ -150,7 +150,7 @@ async def test_gauge_states_unknown_and_warning(tmp_path, monkeypatch):
         await settle(pilot)
         await app._dispatch_command("/pane on")
         await settle(pilot)
-        assert text(app, "#pane-context").startswith("Not reported yet")
+        assert text(app, "#pane-context").startswith("Not reported yet\nWindow 1,000 tokens")
         assert not app.query_one("#pane-gauge").display
         assert text(app, "#pane-reply") == "None yet"
 
@@ -248,3 +248,35 @@ async def test_repeating_the_current_choice_does_not_rewrite_the_config(tmp_path
         await app._dispatch_command("/pane off")
         await app._dispatch_command("/pane off")
     assert writes == [("tui_side_pane", True), ("tui_side_pane", False)]
+
+
+async def test_header_pane_button_shows_only_on_wide_terminals_and_keeps_composer_focus(tmp_path):
+    app = chat_app(tmp_path)
+    async with app.run_test(size=NARROW) as pilot:
+        await settle(pilot)
+        btn = app.query_one("#toggle-pane")
+        assert not btn.display
+        await pilot.resize_terminal(*WIDE)
+        await settle(pilot)
+        assert btn.display
+        assert await pilot.click("#toggle-pane")
+        await settle(pilot)
+        assert pane(app).display
+        assert isinstance(app.focused, TextArea)
+        assert await pilot.click("#toggle-pane")
+        await settle(pilot)
+        assert not pane(app).display
+        assert isinstance(app.focused, TextArea)
+
+
+async def test_warning_immediately_updates_open_side_pane(tmp_path):
+    app = chat_app(tmp_path)
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        await settle(pilot)
+        assert not app.query_one("#pane-notes").display
+        app._warn("Could not save input history.")
+        await settle(pilot)
+        assert app.query_one("#pane-notes").display
+        assert text(app, "#pane-notes") == "1 warning · see Info"

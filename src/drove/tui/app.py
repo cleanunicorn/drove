@@ -278,7 +278,8 @@ def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int) -> T
     Built from Text pieces, never markup: custom command descriptions come from files.
     """
     matched = len(typed) if typed and cmd.startswith(typed) else 0
-    row = Text()
+    # Single-line with ellipsis so long descriptions never wrap under the command column.
+    row = Text(no_wrap=True, overflow="ellipsis")
     row.append(cmd[:matched], style="bold underline")
     row.append(cmd[matched:], style="bold")
     if args:
@@ -568,6 +569,7 @@ class ChatApp(App[None]):
             yield Button(
                 "info", id="chat-details", compact=True, tooltip="Connection and reply details"
             )
+            yield Button("pane", id="toggle-pane", compact=True, tooltip="Side pane · F2")
             yield Label("", id="ctx-meter", markup=False)
         with Horizontal(id="body"):
             with Vertical(id="conversation", classes="empty"):
@@ -655,7 +657,7 @@ class ChatApp(App[None]):
         if target is not None:
             transcript.scroll_to_widget(target, animate=False, top=True, immediate=True)
         elif direction > 0:
-            transcript.anchor()
+            transcript.follow()
 
     def action_follow_output(self) -> None:
         """Scroll to the newest output and keep following it."""
@@ -682,7 +684,9 @@ class ChatApp(App[None]):
 
     def _apply_pane(self, width: int) -> None:
         # A wanted pane hides below the width and comes back, unchanged, once there is room.
-        shown = self._pane_wanted and width >= PANE_MIN_WIDTH
+        wide = width >= PANE_MIN_WIDTH
+        shown = self._pane_wanted and wide
+        self.set_class(wide, "wide")
         self.set_class(shown, "pane-on")
         if shown:
             self._update_pane()
@@ -2522,6 +2526,10 @@ class ChatApp(App[None]):
         if button_id == "chat-details":
             event.stop()
             self.action_show_details()
+        elif button_id == "toggle-pane":
+            event.stop()
+            self.action_toggle_pane()
+            self._focus_default_target()
         elif button_id == "follow-output":
             event.stop()
             self.action_follow_output()
@@ -3428,6 +3436,9 @@ class ChatApp(App[None]):
         """Toast a warning and keep it for Info, so it outlives the toast."""
         self._warnings.append(f"{datetime.now():%H:%M} {text}")
         self.notify(text, severity="warning")
+        self._update_pane()
+        if self.screen_stack and isinstance(self.screen, ChatDetails):
+            self.screen.query_one("#details-content", Label).update(self._details_text())
 
     def _save_hint_progress(self) -> None:
         if self._config_path is None:

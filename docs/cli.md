@@ -359,7 +359,7 @@ the raw count instead, such as `ctx 3.2k`; when the reply reported no token usag
 the meter is hidden. It resets on `/new`, `/clear`, a model switch, a session
 resume, a [compaction](#compacting-the-context), and a stopped or failed reply, and returns with the next reply.
 
-On terminals at least 120 columns wide, **F2** or `/pane` toggles a side pane on the
+On terminals at least 120 columns wide, **F2**, the **`pane`** header button, or `/pane` toggles a side pane on the
 right (`/pane on` and `/pane off` set it directly). It shows the context as a labelled
 gauge, filled to an eighth of a cell with the percentage and `used / total` tokens
 beside it, plus the auto-compaction setting, the model and reasoning choice, the

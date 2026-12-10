@@ -7,6 +7,28 @@
 - Fixed the PR Title check, which GitHub had stopped starting on every pull
   request because it ran on `pull_request_target`; Conventional Commits PR
   titles are validated again before merge.
+## v0.31.0 (2026-12-10)
+
+### Changed
+
+- Changed `/theme` in `drove chat` to open a theme picker that previews each
+  highlighted theme live on the chat as you move with ↑/↓; Enter applies and saves
+  it, Esc restores the original theme.
+- Widened `drove chat` dialogs (sessions, sent-message history, code blocks, diffs,
+  details, tool approval, permissions and the model picker) so they use more of a
+  wide terminal instead of staying capped at 76–104 columns, and showed longer
+  code-block previews.
+
+## v0.30.0 (2026-12-10)
+
+### Added
+
+- Added `drove upgrade`, which updates the installed drove tool to the latest
+  `main` on GitHub (or a `--ref` tag, branch, or commit, or a `--repo` checkout)
+  while keeping its extras, Python version, and extra packages (editable ones
+  included), showing uv's progress as it installs, then reports the new
+  version and how to restart a running server. `--dry-run` prints the
+  uv command; editable installs are left alone unless `--force` is passed.
 
 ## v0.29.0 (2026-12-09)
 

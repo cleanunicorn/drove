@@ -36,7 +36,7 @@ Client → FastAPI proxy (drove port)
 - [`atomic_write.py`](../src/drove/atomic_write.py) — the one atomic file writer (exclusive temp file beside the target, then rename) behind chat sessions, download records and agent configs
 - [`snapshots.py`](../src/drove/snapshots.py) — per-turn snapshots of the chat's working directory in a private git repository under `snapshots_dir`, behind chat `/undo` and `/diff`; the user's own repository is only read
 - [`tui/`](../src/drove/tui/) — interactive CLI-native chat TUI (`app.py`, `widgets.py`, `approval.py`, `clipboard.py`, `previews.py`, `modals.py`, `find.py`, `notify.py`, `stream.py`, `styles.py`)
-- [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`)
+- [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`) and `upgrade.py` (`drove upgrade`, which reinstalls the uv tool)
 
 ## Process model
 

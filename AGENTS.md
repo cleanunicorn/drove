@@ -410,7 +410,8 @@ src/drove/
                        (shared CLI presentation), download_progress.py
                        (terminal and redirected progress), quant_picker.py
                        (quantization previews and interactive picker),
-                       doctor.py (doctor, tune), sessions.py (sessions export)
+                       doctor.py (doctor, tune), sessions.py (sessions export),
+                       upgrade.py (upgrade: reinstall the uv tool)
 scripts/release.py      Handwritten release notes promotion and retryable publication
 scripts/check_release.py  Disposable two-release rehearsal (`make release-check`)
 tests/                 pytest module and feature suites — see tests/
@@ -507,7 +508,7 @@ floor is enforced. New modules should ship with tests, including TUI modules
   `test_model_store.py`, `test_backend.py`, `test_asr_worker.py`,
   `test_downloader.py`, `test_gguf.py`, `test_prompt_cache.py`,
   `test_observe.py`, `test_chat_extensions.py`, `test_observe_web.py`, `test_proxy_observe.py`,
-  `test_cli_models.py`, `test_hardware.py`, `test_doctor.py`,
+  `test_cli_models.py`, `test_cli_upgrade.py`, `test_hardware.py`, `test_doctor.py`,
   `test_input_history.py` and `test_tui_history.py` (chat input history),
   `test_launchd.py`, `test_mlx_worker.py`, `test_chat_images.py` and
   `test_tui_images.py` (chat image attachments), `test_startup_errors.py`

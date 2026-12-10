@@ -28,6 +28,7 @@ the command; subcommand options follow it.
 | `drove integrate AGENT [MODEL…]` | Configure pi, opencode, or Kilo Code | `-d, --default`, `-n, --dry-run`, `--remove` |
 | `drove sessions export ID` | Export a saved chat to Markdown or HTML | `-o, --output`, `-f, --format md\|html`, `-m, --model`, `--force` |
 | `drove observe` | Browse request logs in a TUI | `-m, --model` |
+| `drove upgrade` | Update the installed drove tool to the latest `main` ([details](./operations.md#upgrade-drove)) | `--ref`, `--repo`, `--extras`, `-f, --force`, `-n, --dry-run` |
 | `drove observe web` | Serve the request log web UI | `--host`, `--port` (default `127.0.0.1:8877`) |
 | `drove completions generate [SHELL]` | Print a completion script | Shell: bash, zsh, fish, powershell |
 | `drove completions install [SHELL]` | Install shell completions | Shell auto-detected if omitted |
@@ -818,9 +819,12 @@ Info's **chunks/s (received)** is client-observed content/reasoning events
 per second from the first such event to completion, including tool waits. It is
 not a token-generation rate, and events can contain different amounts of text.
 
-`/theme NAME` applies immediately. If saving its configuration fails, a warning
-explains that the change applies only to this session; with no configuration path,
-the TUI explicitly reports that the theme was not saved.
+`/theme` opens a theme list beside the chat: ↑/↓ applies each highlighted theme
+live so you can see it on the conversation, Enter keeps and saves it, and Esc
+restores the theme you started with. `/theme NAME` applies immediately. If saving
+its configuration fails, a warning explains that the change applies only to this
+session; with no configuration path, the TUI explicitly reports that the theme was
+not saved.
 
 ## Config management
 

@@ -29,7 +29,7 @@ class ModelPicker(ModalScreen[str | None]):
     DEFAULT_CSS = """
     ModelPicker { align: center middle; }
     ModelPicker #model-dialog {
-        width: 90%; max-width: 100; height: 80%; max-height: 88%;
+        width: 92%; max-width: 150; height: 80%; max-height: 88%;
         border: round $accent; background: $surface; padding: 0 1;
     }
     ModelPicker #model-title { text-style: bold; color: $accent; }

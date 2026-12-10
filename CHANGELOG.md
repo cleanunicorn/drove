@@ -43,6 +43,12 @@
 
 ### Fixed
 
+- Updated chat activity after a tool returns so time spent running the tool no longer
+  appears as a stalled model reply.
+- Kept the conversation name and delete shortcut visible on separate lines in narrow
+  session pickers, and cleared confirmation after opening Rename or a failed deletion.
+- Preserved the transcript reading position when pressing Ctrl+End inside a dialog.
+
 - `drove chat` no longer shows tips such as "Esc stops the current reply" while
   a tool approval is waiting, where Esc denies the call instead.
 - Esc with slash-command or file suggestions open during a `drove chat` reply

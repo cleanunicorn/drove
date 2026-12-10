@@ -293,6 +293,8 @@ def _phase_text(turn: ChatTurn) -> str:
         return "Thinking…"
     if turn.phase == "replying":
         return "Replying…"
+    if turn.phase == "waiting_after_tool":
+        return "Waiting for model after tool…"
     if turn.cold:
         return "Cold start: loading the model…"
     return "Waiting for the first token…"
@@ -2438,7 +2440,9 @@ class ChatApp(App[None]):
             and self._shell_run is None
         ):
             return None
-        if action in {"find", "jump_user_message"} and self.screen is not self.screen_stack[0]:
+        if action in {"find", "jump_user_message", "follow_output"} and (
+            self.screen is not self.screen_stack[0]
+        ):
             return False
         return super().check_action(action, parameters)
 
@@ -3086,6 +3090,9 @@ class ChatApp(App[None]):
                     self._drop_preparing(turn)
                 if turn.stop_requested:
                     break
+                turn.phase = "waiting_after_tool"
+                turn.last_event_at = time.monotonic()
+                self._update_status()
                 turn.record = self._new_turn_record(turn.model or self._model)
                 turn.committed = False
         except asyncio.CancelledError:
@@ -3629,7 +3636,7 @@ class ChatApp(App[None]):
         if turn is not None and turn is self._turn:
             now = time.monotonic()
             text = f"{int(now - turn.created_at)}s"
-            if turn.phase == "waiting":
+            if turn.phase in {"waiting", "waiting_after_tool"}:
                 glyph = PULSE_IDLE
             elif self.animation_level == "none":
                 glyph = PULSE_FRAMES[0]

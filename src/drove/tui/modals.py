@@ -226,14 +226,13 @@ class SessionPicker(ModalScreen[Session | None]):
         self._update_hint()
 
     def _update_hint(self) -> None:
+        hint = self.query_one("#session-hint", Label)
         pending = self._pending_target()
         if pending is not None:
-            # The action leads: a narrow dialog cuts the end of the hint, not the keys.
-            text = f"Ctrl+X again deletes the file · Esc keeps it · “{pending.title}”"
-            self.query_one("#session-hint", Label).update(text)
-            self.query_one("#session-hint", Label).add_class("-confirm")
+            hint.update(f"Delete “{pending.title}”?\nCtrl+X delete · Esc keep")
+            hint.add_class("-confirm")
             return
-        self.query_one("#session-hint", Label).remove_class("-confirm")
+        hint.remove_class("-confirm")
         scope = ""
         if self._cwd is not None:
             scope = "Ctrl+T this dir · " if self._all_directories else "Ctrl+T all dirs · "
@@ -245,7 +244,7 @@ class SessionPicker(ModalScreen[Session | None]):
             text = "None from this directory · Ctrl+T show all directories · Esc cancel"
         else:
             text = "No matching conversations · Esc cancel"
-        self.query_one("#session-hint", Label).update(text)
+        hint.update(text)
 
     def _pending_target(self) -> Session | None:
         target = self._selected()
@@ -295,6 +294,8 @@ class SessionPicker(ModalScreen[Session | None]):
         target = self._selected()
         if self._sessions_dir is None or target is None:
             return
+        self._pending_delete = None
+        self._update_hint()
         sessions_dir = self._sessions_dir
 
         def renamed(name: str | None) -> None:
@@ -332,6 +333,7 @@ class SessionPicker(ModalScreen[Session | None]):
         try:
             delete_session(self._sessions_dir, target)
         except OSError, ValueError:
+            self._update_hint()
             self.notify("Could not delete session file.", severity="error")
             return
         self._sessions = [

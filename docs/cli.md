@@ -149,8 +149,9 @@ current endpoint (filter by name, message preview, model name, directory, or dat
 press **Ctrl+R** to rename and **Ctrl+X** to delete a saved conversation). Deleting
 removes the file for good, so the first Ctrl+X names the conversation in the hint row
 and a second Ctrl+X on the same row deletes it; Esc, moving to another row, or changing
-the filter takes the question back. The conversation title comes right after the date,
-and the Model column omits the provider path (the filter still matches it). Resuming a
+the filter cancels the deletion request. Opening Rename also cancels it. The conversation
+title comes right after the date, and the Model column omits the provider path (the filter
+still matches it). Resuming a
 conversation from another model switches the active model automatically. The
 picker opens on conversations started in the current directory, plus older ones
 saved before drove recorded directories; press **Ctrl+T** to show all directories,
@@ -331,7 +332,8 @@ tool runs it names the tool and its elapsed seconds. A reply moves through **Wai
 for the first token…** (or **Cold start: loading the model…** when the endpoint's
 model list reported the model as not loaded; chat asks only when that model has not
 answered in the last minute), **Thinking…** and **Replying…**, with
-the seconds since you sent it. The small marker before the phase advances once per
+the seconds since you sent it. After a tool returns, the row shows that it is
+waiting for the model again. The small marker before the phase advances once per
 streamed event, not on a timer, so it stops when data stops; after 5 seconds without
 data the row adds `· no data Ns`. With `TEXTUAL_ANIMATIONS=none` the marker stays
 still. Chat shows no percentage bars for these waits: neither the endpoint nor the

@@ -521,7 +521,7 @@ ThemePicker { align: right top; background: transparent; }
     height: 2;
 }
 #session-table { height: 1fr; }
-#session-hint.-confirm { color: $text-warning; text-style: bold; }
+#session-hint.-confirm { height: 2; color: $text-warning; text-style: bold; }
 #session-hint {
     width: 100%;
     color: $text-muted;

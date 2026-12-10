@@ -161,6 +161,8 @@ async def test_output_and_ctrl_end_with_a_modal_open_do_not_crash(tmp_path):
         await pilot.press("ctrl+end")
         await pilot.pause()
         assert isinstance(app.screen, ChatDetails)
+        assert transcript.new_below
+        assert not transcript.following
         await pilot.press("escape")
         await pilot.pause()
         assert app.query_one("#follow-output").has_class("visible") is transcript.new_below

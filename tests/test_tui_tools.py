@@ -116,6 +116,31 @@ async def test_running_entry_names_tool_then_finishes_in_place(tmp_path, monkeyp
         release.set()
 
 
+async def test_tool_followup_waits_for_model_before_showing_replying(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    generate = tool_then_reply([])
+
+    async def stream(messages):
+        if messages[-1]["role"] == "tool":
+            waiting.set()
+            await release.wait()
+        async for event in generate(messages):
+            yield event
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
+    async with app.run_test() as pilot:
+        app._start_turn("go")
+        try:
+            await until(pilot, waiting.is_set)
+            assert activity(app) == "Waiting for model after tool…"
+            assert "no data" not in str(app.query_one("#activity-elapsed").render())
+        finally:
+            release.set()
+            await until(pilot, lambda: not app.is_generating)
+
+
 @pytest.mark.parametrize(
     ("result", "state", "mark"),
     [("fine", "done", "✓"), (ToolFailure("Error: file not found: x"), "failed", "✗")],

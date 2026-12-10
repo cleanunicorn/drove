@@ -293,7 +293,7 @@ async def _picker_with_two(tmp_path):
 
 async def test_delete_names_its_target_and_needs_a_second_press(tmp_path):
     app = await _picker_with_two(tmp_path)
-    async with app.run_test(size=(100, 30)) as pilot:
+    async with app.run_test(size=(40, 20)) as pilot:
         app.run_worker(app._dispatch_command("/sessions"))
         await pilot.pause()
         picker = app.screen
@@ -302,14 +302,15 @@ async def test_delete_names_its_target_and_needs_a_second_press(tmp_path):
         await pilot.press("ctrl+x")
         await pilot.pause()
         hint = picker.query_one("#session-hint").render().plain
-        assert hint.startswith("Ctrl+X again deletes the file · Esc keeps it")
+        assert hint.splitlines() == [f"Delete “{target.title}”?", "Ctrl+X delete · Esc keep"]
+        assert picker.query_one("#session-hint").region.height == 2
         assert target.title in hint
         assert len(list_sessions(tmp_path, "org/m:Q4_K_M")) == 2
         # Esc takes the question back without closing the picker.
         await pilot.press("escape")
         await pilot.pause()
         assert app.screen is picker
-        assert "Ctrl+X again" not in picker.query_one("#session-hint").render().plain
+        assert not picker.query_one("#session-hint").has_class("-confirm")
         await pilot.press("ctrl+x", "ctrl+x")
         await pilot.pause()
         remaining = list_sessions(tmp_path, "org/m:Q4_K_M")
@@ -317,7 +318,7 @@ async def test_delete_names_its_target_and_needs_a_second_press(tmp_path):
         assert target.id not in {s.id for s in remaining}
 
 
-@pytest.mark.parametrize("move", ["down", "filter"])
+@pytest.mark.parametrize("move", ["down", "filter", "rename_cancel"])
 async def test_an_armed_delete_never_lands_on_another_row(tmp_path, move):
     app = await _picker_with_two(tmp_path)
     async with app.run_test(size=(100, 30)) as pilot:
@@ -329,10 +330,12 @@ async def test_an_armed_delete_never_lands_on_another_row(tmp_path, move):
         await pilot.pause()
         if move == "down":
             await pilot.press("down")
+        elif move == "rename_cancel":
+            await pilot.press("ctrl+r", "escape")
         else:
             picker.query_one("#session-search", Input).value = "topic"
         await pilot.pause()
-        assert "Ctrl+X again" not in picker.query_one("#session-hint").render().plain
+        assert not picker.query_one("#session-hint").has_class("-confirm")
         # The next Ctrl+X asks again about the row now selected; nothing was deleted.
         await pilot.press("ctrl+x")
         await pilot.pause()

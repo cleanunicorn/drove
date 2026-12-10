@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.32.0 (2026-12-10)
+
 ### Added
 
 - Added **↓ new output** to `drove chat`: scrolling back during a reply now keeps

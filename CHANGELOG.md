@@ -2,18 +2,33 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added **↓ new output** to `drove chat`: scrolling back during a reply now keeps
+  your place instead of following silently, the activity row says when more
+  output arrived below, and a click or **Ctrl+End** jumps back and follows it.
+- Added **F1** to open the `drove chat` command and shortcut help.
+
 ### Changed
 
-- Reworked `drove chat` around terminal UI design rules: scrolling back during a
-  reply now keeps your place and shows **↓ new output** (Ctrl+End or a click
-  follows again) instead of following silently; the header drops its `drove ·`
-  prefix and provider path before cutting off the model name on narrow
-  terminals; the near-full context meter states its percentage instead of
-  relying on colour; focused messages and buttons stay marked with `NO_COLOR`;
-  coloured headings and labels use contrast-safe theme colours, so they are
-  readable on light themes; warning notifications are kept in Info; F1 opens
-  help; and tips such as "Esc stops the current reply" no longer show while a
-  tool approval, where Esc denies the call, is waiting for an answer.
+- `drove chat` headers now drop the `drove ·` prefix and the provider path
+  before cutting off the model name when the terminal is narrow.
+- The `drove chat` context meter now shows its percentage from 80% full, so the
+  warning no longer relies on colour alone.
+- Focused messages (reverse-video heading) and focused buttons (bold underline)
+  in `drove chat` stay visible with `NO_COLOR` set.
+- Coloured headings and labels in `drove chat` now use the theme's
+  higher-contrast text colours; on the light theme the accent text rose from
+  1.5:1 to 3.3:1 against the background.
+- Warning notifications in `drove chat` are now also kept under **Warnings this
+  run** in Info, so they can be read after the notification fades.
+- A stopped reply's heading now reads `● Stopped · model`, so a long model name
+  can no longer hide that the reply was stopped.
+
+### Fixed
+
+- `drove chat` no longer shows tips such as "Esc stops the current reply" while
+  a tool approval is waiting, where Esc denies the call instead.
 
 ## v0.30.0 (2026-12-10)
 

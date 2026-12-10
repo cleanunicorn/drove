@@ -358,8 +358,10 @@ provider path first, so the model name and quantization stay readable.
 Keyboard focus is marked without relying on colour, so it stays visible with
 `NO_COLOR` set: a focused message shows its role heading in reverse video, and
 focused buttons are bold and underlined. Text in the accent, success, warning and
-error colours uses the theme's contrast-adjusted text variants, which keeps headings
-readable on light themes.
+error colours uses the theme's higher-contrast text variants: on the light theme the
+accent text measures about 3.3:1 against the background, up from 1.5:1. A stopped
+reply's heading puts the state first (`● Stopped · model`), so truncating a long model
+name never hides it.
 
 ### Reasoning controls
 

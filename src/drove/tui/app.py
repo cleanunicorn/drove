@@ -20,7 +20,7 @@ from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.containers import Horizontal, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
 from textual.errors import NoWidget
@@ -1066,6 +1066,8 @@ class ChatApp(App[None]):
 
         elif cmd in ("/clear", "/new"):
             await self.query_one("#messages").remove_children()
+            # A fresh transcript follows its newest output again.
+            self.query_one(Transcript).follow()
             self._session = new_session(
                 self._model,
                 self._system_prompt,
@@ -1479,6 +1481,8 @@ class ChatApp(App[None]):
                 self._history = list(self._session.messages)
                 self._shell_context.clear()
                 await self.query_one("#messages").remove_children()
+                # A fresh transcript follows its newest output again.
+                self.query_one(Transcript).follow()
                 await self._maybe_ask_project_context()
             else:
                 try:
@@ -1587,6 +1591,8 @@ class ChatApp(App[None]):
         except (OSError, ValueError) as error:
             self._warn(f"Could not save the session: {error}")
         await self.query_one("#messages").remove_children()
+        # A fresh transcript follows its newest output again.
+        self.query_one(Transcript).follow()
         await self._replay_history()
         content = message["content"]
         typed = message.get("typed")
@@ -1667,6 +1673,8 @@ class ChatApp(App[None]):
             self._context_length = None
             self.run_worker(self._refresh_context_length(), exit_on_error=False)
         await self.query_one("#messages").remove_children()
+        # A fresh transcript follows its newest output again.
+        self.query_one(Transcript).follow()
         self._clear_queue()
         self._update_status()
         await self._replay_history()
@@ -2278,7 +2286,7 @@ class ChatApp(App[None]):
         for entry in self.query(ToolCallEntry):
             entry.set_expanded(self._tool_output_expanded)
         # Focus stays where it was; a transcript following the reply keeps following it.
-        self.call_after_refresh(self._scroll_to_bottom)
+        self.call_after_refresh(self._scroll_to_bottom, output=False)
 
     def action_stop_generation(self) -> None:
         self._hide_autocomplete()
@@ -2829,11 +2837,13 @@ class ChatApp(App[None]):
                                     turn.record.get("thinking", "") + event["chunk"]
                                 )
                                 await turn.bubble.append_thinking(event["chunk"])
+                                self.query_one(Transcript).note_output()
                             elif event["kind"] == "content":
                                 chunk_count += 1
                                 turn.record["content"] += event["chunk"]
                                 turn.bubble.finish_thinking()
                                 await turn.bubble.append_text(event["chunk"])
+                                self.query_one(Transcript).note_output()
                             elif event["kind"] == "tool_call":
                                 tc = tool_calls.setdefault(
                                     event["index"],
@@ -3357,14 +3367,21 @@ class ChatApp(App[None]):
             bool(self._queue) and not self.is_generating, "visible"
         )
         self.query_one("#status-label", Label).update("  ·  ".join(parts))
-        new_below = self.query_one(Transcript).new_below
+        transcript = self.query_one(Transcript)
+        if transcript.new_below and transcript.following:
+            # Emptied (/new, /clear, a loaded session) or shrunk back to the end.
+            transcript.new_below = False
+        new_below = transcript.new_below
         self.query_one("#status-bar").set_class(bool(activity or parts or new_below), "visible")
         self._update_context_meter()
         if isinstance(self.screen, ChatDetails):
             self.screen.query_one("#details-content", Label).update(self._details_text())
         self._update_guidance()
 
-    def _scroll_to_bottom(self, force: bool = False) -> None:
-        container = self.query_one("#messages", ScrollableContainer)
+    def _scroll_to_bottom(self, force: bool = False, output: bool = True) -> None:
+        """Keep a following transcript at the end; *output* marks newly appended content."""
+        container = self.query_one(Transcript)
         if force or (not container.is_anchored and container.scroll_y >= container.max_scroll_y):
             container.anchor()
+        if output:
+            container.note_output()

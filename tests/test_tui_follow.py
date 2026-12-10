@@ -143,3 +143,62 @@ async def test_follow_button_jumps_to_the_newest_output(tmp_path):
         assert transcript.following
         assert not transcript.new_below
         await finish(app, pilot, hold)
+
+
+async def test_output_and_ctrl_end_with_a_modal_open_do_not_crash(tmp_path):
+    from drove.tui import ChatDetails
+
+    app, more, hold = streaming_app(tmp_path)
+    async with app.run_test(size=(80, 20)) as pilot:
+        transcript = app.query_one(Transcript)
+        app._start_turn("Next question")
+        await until(pilot, lambda: app.is_generating)
+        await scroll_back(app, pilot)
+        app.action_show_details()
+        await until(pilot, lambda: isinstance(app.screen, ChatDetails))
+        more.set()
+        await until(pilot, lambda: transcript.new_below)
+        await pilot.press("ctrl+end")
+        await pilot.pause()
+        assert isinstance(app.screen, ChatDetails)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.query_one("#follow-output").has_class("visible") is transcript.new_below
+        await finish(app, pilot, hold)
+
+
+async def test_unfolding_or_resizing_while_idle_is_not_new_output(tmp_path):
+    from textual.widgets import Collapsible
+
+    app = ChatApp("http://localhost:8080", MODEL, tmp_path, None, resume_session=long_session())
+    async with app.run_test(size=(80, 20)) as pilot:
+        transcript = app.query_one(Transcript)
+        await until(pilot, lambda: transcript.max_scroll_y > 0)
+        await pilot.pause()
+        x, y = transcript.region.offset + (4, 2)
+        for _ in range(10):
+            app.post_message(MouseScrollUp(None, x, y, 0, -1, 0, False, False, False, x, y))
+            await pilot.pause()
+        assert not transcript.following
+        await pilot.press("ctrl+o")
+        for section in app.query(Collapsible):
+            section.collapsed = False
+        await pilot.resize_terminal(50, 20)
+        await pilot.pause(0.2)
+        assert not transcript.new_below
+
+
+async def test_new_conversation_clears_the_indicator(tmp_path):
+    app, more, hold = streaming_app(tmp_path)
+    async with app.run_test(size=(80, 20)) as pilot:
+        transcript = app.query_one(Transcript)
+        app._start_turn("Next question")
+        await until(pilot, lambda: app.is_generating)
+        await scroll_back(app, pilot)
+        more.set()
+        await until(pilot, lambda: transcript.new_below)
+        await finish(app, pilot, hold)
+        await app._dispatch_command("/new")
+        await pilot.pause(0.2)
+        assert not transcript.new_below
+        assert not app.query_one("#follow-output").has_class("visible")

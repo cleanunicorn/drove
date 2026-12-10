@@ -807,13 +807,28 @@ def _contrast(a, b) -> float:
 
 @pytest.mark.parametrize("theme", ["textual-dark", "textual-light"])
 async def test_role_headings_stay_readable_on_both_themes(tmp_path, theme):
-    app = ChatApp("http://localhost:8080", "a", tmp_path, None, theme=theme, resume_session=None)
+    session = new_session("a")
+    session.messages = [
+        {"role": "user", "content": "Question"},
+        {"role": "assistant", "model": "a", "content": "Answer"},
+    ]
+    app = ChatApp("http://localhost:8080", "a", tmp_path, None, theme=theme, resume_session=session)
     async with app.run_test() as pilot:
-        await pilot.press("f1")
-        await wait_for_messages(pilot, app, 1)
-        app.query_one(ChatInput).insert("hi")
+        await wait_for_messages(pilot, app, 2)
         background = app.screen.styles.background
-        for selector in ("#brand", "#prompt-glyph"):
-            color = app.query_one(selector).styles.color
-            # Raw $accent on textual-light is 1.5:1; the text-* variants clear 3:1.
-            assert _contrast(color, background) >= 3, (theme, selector)
+        labels = {
+            "user heading": app.query_one("Message.user .message-header"),
+            "assistant heading": app.query_one("Message.assistant .message-header"),
+            "brand": app.query_one("#brand"),
+            "prompt glyph": app.query_one("#prompt-glyph"),
+        }
+        for name, label in labels.items():
+            # Raw $accent on textual-light measured 1.5:1; the text-* variants clear 3:1.
+            assert _contrast(label.styles.color, background) >= 3, (theme, name)
+
+
+async def test_stopped_state_survives_a_truncated_heading(tmp_path):
+    long_model = "org/" + "very-long-model-name-" * 4 + ":Q4_K_M"
+    bubble = Message("assistant", "partial", stopped=True, model=long_model)
+    # The state leads, so cutting a long model id at the end never hides it.
+    assert bubble._heading_text().startswith("● Stopped · org/")

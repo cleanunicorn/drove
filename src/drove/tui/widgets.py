@@ -13,7 +13,6 @@ from textual.binding import Binding
 from textual.containers import ScrollableContainer, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
-from textual.geometry import Size
 from textual.message import Message as TextualMessage
 from textual.reactive import reactive
 from textual.widget import Widget
@@ -409,7 +408,9 @@ class Message(Static, can_focus=True):
         else:
             heading = self._role
         if self._stopped:
-            heading += " · Stopped"
+            # Before the label: a long model id is cut at the end, the state must not be.
+            marker, _, label = heading.partition(" ")
+            heading = f"{marker} Stopped · {label}"
         return heading
 
     def compose(self) -> ComposeResult:
@@ -542,7 +543,7 @@ class Transcript(ScrollableContainer):
 
     Follow mode is explicit: while the view sits at the end, new output keeps it there;
     once the user scrolls back, new output never drags them down, and ``new_below``
-    turns on until they return to the end (or call ``follow``).
+    (set by ``note_output``) stays on until they return to the end or call ``follow``.
     """
 
     FOCUS_ON_CLICK = False
@@ -562,10 +563,10 @@ class Transcript(ScrollableContainer):
         self.new_below = False
         self.anchor()
 
-    def watch_virtual_size(self, old: Size, new: Size) -> None:
-        if new.height > old.height:
-            # The app may anchor in response to the same growth; judge after layout.
-            self.call_after_refresh(self._check_unseen)
+    def note_output(self) -> None:
+        """Record that output was appended; unfolding or resizing does not count."""
+        # The new content's height is known only after layout.
+        self.call_after_refresh(self._check_unseen)
 
     def _check_unseen(self) -> None:
         if not self.following:

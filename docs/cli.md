@@ -361,7 +361,7 @@ right (`/pane on` and `/pane off` set it directly). It shows the context as a la
 gauge, filled to an eighth of a cell with the percentage and `used / total` tokens
 beside it, plus the auto-compaction setting, the model and reasoning choice, the
 conversation's title, message count, queued messages and Allow all state, the last
-reply's end time, first-token time, speed and token counts, and how many warnings Info
+reply's end time (marked Stopped or Failed when it did not finish), first-token time, speed and token counts, and how many warnings Info
 holds. While the pane is open the header meter steps aside. The pane never takes
 focus, so typing stays in the composer. On a narrower terminal the choice is kept and
 the pane appears once the window is wide enough; the choice is saved as

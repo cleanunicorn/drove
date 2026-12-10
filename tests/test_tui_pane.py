@@ -70,8 +70,6 @@ async def test_pane_is_hidden_by_default_and_f2_shows_it_on_wide_terminals(tmp_p
         assert pane(app).display
         assert pane(app).region.width == 34
         assert pane(app).region.right == app.size.width
-        # The pane carries the full gauge; the compact header meter steps aside.
-        assert not app.query_one("#ctx-meter").display
         # Typing still goes to the composer: the pane never takes focus.
         assert isinstance(app.focused, TextArea)
         await pilot.press("f2")
@@ -86,8 +84,11 @@ async def test_narrow_terminal_keeps_a_wanted_pane_hidden_until_it_widens(tmp_pa
         await app._dispatch_command("/pane on")
         await settle(pilot)
         assert app._pane_wanted and not pane(app).display
-        assert f"appears at {PANE_MIN_WIDTH}+ columns" in notes(app)
-        assert "this terminal has 100" in notes(app)
+        toasts = " ".join(str(n.message) for n in app._notifications)
+        assert f"appears at {PANE_MIN_WIDTH}+ columns" in toasts
+        assert "this terminal has 100" in toasts
+        # A toast, not a transcript note, so it never lands inside a reply.
+        assert "Side pane" not in notes(app)
         await pilot.resize_terminal(*WIDE)
         await settle(pilot)
         assert pane(app).display
@@ -165,6 +166,53 @@ async def test_gauge_states_unknown_and_warning(tmp_path, monkeypatch):
         assert text(app, "#pane-context").startswith("890 / 1,000 tokens")
         assert "850 in · 40 out tokens" in text(app, "#pane-reply")
         assert "2 messages" in text(app, "#pane-conversation")
+        assert text(app, "#pane-reply").startswith("Ended ")
+
+        # The pane carries the full gauge; the compact header meter steps aside.
+        meter = app.query_one("#ctx-meter")
+        assert meter.has_class("visible") and not meter.display
+        await app._dispatch_command("/pane off")
+        await settle(pilot)
+        assert meter.display
+        await app._dispatch_command("/pane on")
+        await settle(pilot)
+
+        # A new conversation clears every last-reply fact, not just the gauge.
+        await app._dispatch_command("/new")
+        await settle(pilot)
+        assert text(app, "#pane-context").startswith("Not reported yet")
+        assert text(app, "#pane-reply") == "None yet"
+        assert "0 messages" in text(app, "#pane-conversation")
+
+
+async def test_a_failed_reply_is_labelled_failed(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+
+    async def stream(messages):
+        yield {"kind": "content", "chunk": "par"}
+        raise RuntimeError("connection dropped")
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("hi")
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+        assert text(app, "#pane-reply").startswith("Failed ")
+
+
+async def test_one_message_is_singular(tmp_path):
+    app = chat_app(tmp_path)
+    async with app.run_test(size=WIDE) as pilot:
+        await app._dispatch_command("/pane on")
+        await settle(pilot)
+        pane(app).show(PaneState(model="m", messages=1))
+        await settle(pilot)
+        assert "1 message\n" in text(app, "#pane-conversation") + "\n"
+        assert "1 messages" not in text(app, "#pane-conversation")
 
 
 @pytest.mark.parametrize(

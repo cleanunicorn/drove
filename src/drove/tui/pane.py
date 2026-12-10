@@ -45,6 +45,7 @@ class PaneState:
     messages: int = 0
     queued: int = 0
     allow_all: bool = False
+    #: "Ended|Stopped|Failed HH:MM:SS", or None before the first reply.
     last_reply_at: str | None = None
     ttft: str | None = None
     speed: str | None = None
@@ -111,7 +112,8 @@ class SidePane(VerticalScroll, can_focus=False):
         model = name + (f"\n{state.reasoning}" if state.reasoning else "")
         self.query_one("#pane-model", Label).update(model)
 
-        conversation = [state.title or "New conversation", f"{state.messages} messages"]
+        plural = "" if state.messages == 1 else "s"
+        conversation = [state.title or "New conversation", f"{state.messages} message{plural}"]
         if state.queued:
             conversation.append(f"{state.queued} queued")
         if state.allow_all:
@@ -121,7 +123,7 @@ class SidePane(VerticalScroll, can_focus=False):
         if state.last_reply_at is None:
             reply = "None yet"
         else:
-            reply_lines = [f"Ended {state.last_reply_at}"]
+            reply_lines = [state.last_reply_at]
             if state.ttft is not None:
                 reply_lines.append(f"First token {state.ttft}")
             if state.speed is not None:

@@ -449,6 +449,7 @@ class ChatApp(App[None]):
         # Side pane wanted (F2, /pane); shown only on terminals at least PANE_MIN_WIDTH wide.
         self._pane_wanted = False
         self._last_reply_at: datetime | None = None
+        self._last_reply_outcome = "Ended"  # or Stopped / Failed, for the side pane
         if config_path is not None:
             try:
                 config = load_config(config_path)
@@ -646,15 +647,16 @@ class ChatApp(App[None]):
         self.query_one(Transcript).follow()
 
     def action_toggle_pane(self) -> None:
-        self.run_worker(self._set_pane(not self._pane_wanted))
+        self._set_pane(not self._pane_wanted)
 
-    async def _set_pane(self, wanted: bool) -> None:
+    def _set_pane(self, wanted: bool) -> None:
         """Want the side pane or not, remembered; it shows only on wide terminals."""
         self._pane_wanted = wanted
         self._apply_pane(self.size.width)
         warning = self._save_config_value("tui_side_pane", wanted)
         if wanted and self.size.width < PANE_MIN_WIDTH:
-            await self._show_note(
+            # A toast, not a transcript note: it can't land inside a streaming reply.
+            self.notify(
                 f"Side pane on: it appears at {PANE_MIN_WIDTH}+ columns "
                 f"(this terminal has {self.size.width}). F2 or /pane off hides it."
             )
@@ -692,7 +694,9 @@ class ChatApp(App[None]):
                 queued=len(self._queue),
                 allow_all=self._allow_all,
                 last_reply_at=(
-                    f"{self._last_reply_at:%H:%M:%S}" if self._last_reply_at is not None else None
+                    f"{self._last_reply_outcome} {self._last_reply_at:%H:%M:%S}"
+                    if self._last_reply_at is not None
+                    else None
                 ),
                 ttft=f"{self._last_ttft:.2f}s" if self._last_ttft is not None else None,
                 speed=(
@@ -1163,7 +1167,7 @@ class ChatApp(App[None]):
         elif cmd == "/diff":
             await self._show_diff(everything=arg == "all")
         elif cmd == "/pane":
-            await self._set_pane(not self._pane_wanted if not arg else arg == "on")
+            self._set_pane(not self._pane_wanted if not arg else arg == "on")
         elif cmd == "/tips":
             self._completed_hints = set(self._HINTS) if arg == "off" else set()
             self._save_hint_progress()
@@ -1223,7 +1227,7 @@ class ChatApp(App[None]):
             self._shell_context.clear()
             self._clear_queue()
             self._reset_permissions()
-            self._last_speed = self._last_ttft = None
+            self._last_speed = self._last_ttft = self._last_reply_at = None
             self._last_usage = {}
             self._update_status()
             await self._maybe_ask_project_context()
@@ -1654,7 +1658,7 @@ class ChatApp(App[None]):
                 (model.context_length for model in models if model.id == selected), None
             )
             self._reset_permissions()
-            self._last_speed = self._last_ttft = None
+            self._last_speed = self._last_ttft = self._last_reply_at = None
             self._last_usage = {}
             self._update_status()
             self.query_one("#user-input", ChatInput).focus()
@@ -1811,7 +1815,7 @@ class ChatApp(App[None]):
         self._reset_permissions()
         self._history = cap_tool_messages(session.messages)
         self._shell_context.clear()
-        self._last_speed = self._last_ttft = None
+        self._last_speed = self._last_ttft = self._last_reply_at = None
         self._last_usage = {}
         if model_changed:
             self._context_length = None
@@ -3111,6 +3115,9 @@ class ChatApp(App[None]):
                 elapsed = t_end - t_first if t_first is not None else 0
                 self._last_ttft = t_first - t_start if t_first is not None else None
                 self._last_reply_at = datetime.now()
+                self._last_reply_outcome = (
+                    "Stopped" if turn.stop_requested else "Ended" if successful else "Failed"
+                )
                 self._last_speed = chunk_count / elapsed if elapsed > 0 else None
                 if self._turn is turn:
                     self._turn = None

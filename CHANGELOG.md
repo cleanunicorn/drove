@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.33.0 (2026-12-10)
+
 ### Added
 
 - Added auto-compaction to headless `drove chat -p` (using the `tui_auto_compact`

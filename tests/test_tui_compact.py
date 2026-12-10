@@ -828,3 +828,48 @@ async def test_quit_during_mid_turn_compaction_exits(tmp_path, monkeypatch):
                 await pilot.pause()
         assert len(chat.requests) == 1
         assert app._session.compactions == []
+
+
+async def test_overflow_with_nothing_to_summarise_fails_cleanly(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+    app._history[:] = app._history[:1]
+    summary = summaries()
+
+    async def chat(messages, model=None):
+        raise ContextOverflowError("Request failed (HTTP 400): too long.")
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await command(app, pilot, "do the task")
+        assert summary.requests == []
+        [error] = [m for m in app.query(Message) if m._role == "error"]
+        assert "too long" in error._content
+        assert app._history[-1] == {"role": "user", "content": "do the task"}
+        assert not app.is_generating
+
+
+async def test_overflow_whose_summary_fails_reports_both(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+
+    async def chat(messages, model=None):
+        raise ContextOverflowError("Request failed (HTTP 400): too long.")
+        yield {}
+
+    async def fail(messages, model=None):
+        raise RuntimeError("Request failed (HTTP 500).")
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_summary", fail)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "do the task")
+        notes = [m._content for m in app.query(Message) if m._role == "system-note"]
+        assert any("Could not compact" in n for n in notes)
+        [error] = [m for m in app.query(Message) if m._role == "error"]
+        assert "too long" in error._content
+        assert app._session.compactions == []
+        assert not app.is_generating

@@ -209,7 +209,7 @@ async def test_request_payload_joins_summary_and_strips_local_keys():
     real = httpx.AsyncClient
     messages = [
         {"role": "system", "content": "be brief", "summary": "gist"},
-        {"role": "user", "content": "hi"},
+        {"role": "user", "content": "hi", "restated": True},
     ]
     for tools in (True, False):
         async for _ in stream_chat_events(
@@ -226,6 +226,7 @@ async def test_request_payload_joins_summary_and_strips_local_keys():
         "content": f"be brief\n\n{SUMMARY_HEADER}\ngist",
     }
     assert "tools" in with_tools and "tools" not in without_tools
+    assert with_tools["messages"][1] == {"role": "user", "content": "hi"}
     assert messages[0]["content"] == "be brief"
 
 
@@ -476,3 +477,46 @@ async def test_other_http_errors_are_not_context_overflow():
         ):
             pass
     assert not isinstance(raised.value, ContextOverflowError)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'error: {"code": 400, "message": "the request exceeds the available context size",'
+        ' "type": "exceed_context_size_error"}',
+        'data: {"error": {"code": "context_length_exceeded", "message": "x"}}',
+    ],
+)
+async def test_context_overflow_inside_the_stream_is_raised(line):
+    real = httpx.AsyncClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f"{line}\n\ndata: [DONE]\n\n")
+
+    with pytest.raises(ContextOverflowError):
+        async for _ in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+        ):
+            pass
+
+
+async def test_content_mentioning_errors_is_not_an_overflow():
+    real = httpx.AsyncClient
+    chunk = {"choices": [{"delta": {"content": "an error: maximum context length"}}]}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+    events = [
+        e
+        async for e in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+        )
+    ]
+    assert events == [{"kind": "content", "chunk": "an error: maximum context length"}]

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added auto-compaction to headless `drove chat -p` (using the `tui_auto_compact`
+  setting), with a `compaction` JSON event.
+
 ### Fixed
 
 - Fixed automatic compaction in `drove chat` doing little in long agentic replies: it
@@ -18,11 +23,6 @@
 - Esc on a running compaction now counts as learning the stop shortcut, retiring its tip.
 - The "tokens saved" estimate after a mid-reply compaction now counts the tool output
   added since the last reported usage.
-
-### Added
-
-- Added auto-compaction to headless `drove chat -p` (using the `tui_auto_compact`
-  setting), with a `compaction` JSON event.
 
 ## v0.32.0 (2026-12-10)
 

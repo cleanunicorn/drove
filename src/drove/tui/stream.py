@@ -28,12 +28,14 @@ _OVERFLOW_TYPES = frozenset({"exceed_context_size_error", "context_length_exceed
 _OVERFLOW_PHRASES = ("exceeds the available context size", "maximum context length")
 
 
-def _is_context_overflow(body: bytes) -> bool:
+def _is_context_overflow(body: bytes | str) -> bool:
     try:
         data = json.loads(body)
     except ValueError, UnicodeDecodeError:
         return False
     error = data.get("error") if isinstance(data, dict) else None
+    if error is None and isinstance(data, dict) and "message" in data:
+        error = data  # llama-server's SSE "error:" event carries the error object itself
     if not isinstance(error, dict):
         return False
     if error.get("type") in _OVERFLOW_TYPES or error.get("code") in _OVERFLOW_TYPES:
@@ -131,6 +133,13 @@ async def stream_chat_events(
                     raise ContextOverflowError(message)
                 raise RuntimeError(message)
             async for line in resp.aiter_lines():
+                # An error after the stream started: only a context overflow is raised.
+                if line.startswith(("error:", "data:")) and "error" in line:
+                    payload_text = line.split(":", 1)[1].strip()
+                    if _is_context_overflow(payload_text):
+                        raise ContextOverflowError(
+                            "Request failed: the conversation exceeds the model's context."
+                        )
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()

@@ -3148,11 +3148,12 @@ class ChatApp(App[None]):
                         self._tool_timer.pause()
                 if overflow is not None:
                     overflow_retried = True
-                    await turn.bubble.remove()
                     if not await self._compact_in_turn(turn, forced=True):
                         if turn.stop_requested:
                             break
                         raise overflow
+                    # The rejected attempt's empty bubble; the resend mounts a new one.
+                    await turn.bubble.remove()
                     continue
                 overflow_retried = False
                 self._last_usage = usage
@@ -3487,6 +3488,9 @@ class ChatApp(App[None]):
         cut = turn_summary_span(turn.history, keep_latest=not forced)
         if cut is None or not (forced or worth_summarising(turn.history, cut.span)):
             return False
+        # The snapshot id must be on the user message before it is archived and copied:
+        # /undo restores files from the original once the compaction is undone.
+        await self._await_snapshot(turn)
         summary = await self._request_summary(
             turn.history, cut.span, turn.model or self._model, in_turn=True
         )

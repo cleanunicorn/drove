@@ -20,6 +20,7 @@ from drove.tui.modals import (
     LegacySessionConfirmation,
     RenameSession,
     SessionPicker,
+    ThemePicker,
 )
 from drove.tui.previews import (
     CONTEXT_METER_CELLS,
@@ -88,6 +89,7 @@ __all__ = [
     "TOOL_DENIED",
     "TOOL_OUTPUT_LINES",
     "TOOL_OUTPUT_TAIL_CHARS",
+    "ThemePicker",
     "ToolCallEntry",
     "ToolConfirmationModal",
     "ToolOutputTail",

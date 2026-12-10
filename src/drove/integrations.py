@@ -69,7 +69,7 @@ def _effective_model_config(config: Config, primary: Path) -> ModelConfig:
         threads=config.llama_server.threads,
     )
     for layer in (load_global_model_config(config.models_dir), load_model_config(primary)):
-        merged = merged.model_copy(update=layer.to_dict())
+        merged = merged.layered(layer.to_dict())
     return merged
 
 

@@ -12,7 +12,7 @@ from textual.widgets.markdown import MarkdownFence
 from textual.worker import Worker
 
 from drove.sessions import Session, load_session
-from drove.tui import ChatApp, ChatInput, CodePicker, Message, _http_error
+from drove.tui import ChatApp, ChatInput, CodePicker, Message, ThemePicker, _http_error
 
 
 @pytest.fixture
@@ -478,3 +478,43 @@ async def test_theme_save_writes_only_theme(app, monkeypatch, tmp_path):
         "unknown": "kept",
         "tui_theme": "textual-light",
     }
+
+
+async def test_theme_picker_previews_highlighted_theme_and_esc_restores(app, tmp_path):
+    app._config_path = tmp_path / "config.toml"
+    async with app.run_test(size=(100, 30)) as pilot:
+        original = app.theme
+        worker = app.run_worker(app._dispatch_command("/theme"))
+        await pilot.pause()
+        picker = app.screen
+        assert isinstance(picker, ThemePicker)
+        themes = sorted(app.available_themes)
+        start = themes.index(original)
+        await pilot.press("down")
+        await pilot.pause()
+        assert app.theme == themes[(start + 1) % len(themes)] != original
+        await pilot.press("down")
+        await pilot.pause()
+        assert app.theme == themes[(start + 2) % len(themes)]
+        await pilot.press("escape")
+        await worker.wait()
+        assert not isinstance(app.screen, ThemePicker)
+        assert app.theme == original
+    assert not app._config_path.exists()
+
+
+async def test_theme_picker_enter_applies_and_saves_highlighted_theme(app, tmp_path):
+    app._config_path = tmp_path / "config.toml"
+    async with app.run_test(size=(100, 30)) as pilot:
+        themes = sorted(app.available_themes)
+        expected = themes[(themes.index(app.theme) + 1) % len(themes)]
+        worker = app.run_worker(app._dispatch_command("/theme"))
+        await pilot.pause()
+        assert isinstance(app.screen, ThemePicker)
+        await pilot.press("down", "enter")
+        await worker.wait()
+        await pilot.pause()
+        assert not isinstance(app.screen, ThemePicker)
+        assert app.theme == expected
+        assert "and saved" in plain(list(app.query(".system-note .message-body"))[-1])
+    assert f'tui_theme = "{expected}"' in app._config_path.read_text()

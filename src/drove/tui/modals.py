@@ -41,13 +41,55 @@ class CodePicker(ModalScreen[str | None]):
         table.add_columns("#", "Language", "Preview")
         for index, (language, code) in enumerate(self._blocks, 1):
             preview = code.splitlines()[0] if code else "(empty)"
-            table.add_row(str(index), Text(language or "plain"), Text(preview[:70]))
+            table.add_row(str(index), Text(language or "plain"), Text(preview[:150]))
         table.focus()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         self.dismiss(self._blocks[event.cursor_row][1])
 
     def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
+class ThemePicker(ModalScreen[str | None]):
+    """Choose a theme, applying each highlighted one live; Esc restores the original.
+
+    The screen behind stays undimmed and the dialog sits at the side, so the chat itself
+    shows what the highlighted theme looks like.
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, themes: list[str], current: str) -> None:
+        super().__init__()
+        self._themes = themes
+        self._original = current
+
+    def compose(self) -> ComposeResult:
+        options = [
+            Option(f"{name}  (current)" if name == self._original else name, id=name)
+            for name in self._themes
+        ]
+        with Vertical(id="theme-dialog"):
+            yield Label("Theme", id="theme-title", markup=False)
+            yield OptionList(*options, id="theme-list")
+            yield Label("↑/↓ preview · Enter apply · Esc cancel", id="theme-hint", markup=False)
+
+    def on_mount(self) -> None:
+        options = self.query_one(OptionList)
+        if self._original in self._themes:
+            options.highlighted = self._themes.index(self._original)
+        options.focus()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option.id is not None and event.option.id != self.app.theme:
+            self.app.theme = event.option.id
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+    def action_cancel(self) -> None:
+        self.app.theme = self._original
         self.dismiss(None)
 
 

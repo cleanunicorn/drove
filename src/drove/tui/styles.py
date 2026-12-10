@@ -444,8 +444,8 @@ LegacySessionConfirmation, ToolConfirmationModal {
     align: center middle;
 }
 #details-dialog {
-    width: 90%;
-    max-width: 76;
+    width: 92%;
+    max-width: 140;
     height: auto;
     max-height: 85%;
     background: $surface;
@@ -461,7 +461,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
 
 #diff-dialog {
     width: 95%;
-    max-width: 120;
+    max-width: 220;
     height: 85%;
     background: $surface;
     border: round $panel;
@@ -473,8 +473,8 @@ LegacySessionConfirmation, ToolConfirmationModal {
 #close-diff { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
 
 #code-dialog {
-    width: 86%;
-    max-width: 96;
+    width: 92%;
+    max-width: 160;
     height: 65%;
     background: $surface;
     border: round $accent;
@@ -484,9 +484,25 @@ LegacySessionConfirmation, ToolConfirmationModal {
 #code-table { height: 1fr; }
 #code-hint { color: $text-muted; }
 
+/* The theme picker leaves the chat undimmed so the highlighted theme previews live. */
+ThemePicker { align: right top; background: transparent; }
+#theme-dialog {
+    width: 38;
+    max-width: 50%;
+    height: auto;
+    max-height: 90%;
+    margin: 1 1 0 0;
+    background: $surface;
+    border: round $accent;
+    padding: 0 1;
+}
+#theme-title { text-style: bold; color: $accent; }
+#theme-list { height: auto; max-height: 24; border: none; padding: 0; }
+#theme-hint { color: $text-muted; }
+
 #session-dialog {
-    width: 90%;
-    max-width: 104;
+    width: 92%;
+    max-width: 180;
     height: 75%;
     max-height: 85%;
     background: $surface;
@@ -516,7 +532,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
 
 #rename-session-dialog {
     width: 90%;
-    max-width: 80;
+    max-width: 110;
     height: 5;
     background: $surface;
     border: round $accent;
@@ -527,8 +543,8 @@ LegacySessionConfirmation, ToolConfirmationModal {
 #rename-session-hint { color: $text-muted; height: 1; }
 
 #history-dialog {
-    width: 90%;
-    max-width: 104;
+    width: 92%;
+    max-width: 160;
     height: 60%;
     max-height: 24;
     background: $surface;
@@ -547,7 +563,7 @@ LegacySessionConfirmation, ToolConfirmationModal {
 
 #legacy-session-dialog {
     width: 90%;
-    max-width: 90;
+    max-width: 120;
     height: 70%;
     max-height: 16;
     background: $surface;
@@ -568,8 +584,8 @@ LegacySessionConfirmation, ToolConfirmationModal {
 
 /* Standalone modal wrapper (kept for isolated modal callers) */
 #tool-dialog {
-    width: 90%;
-    max-width: 84;
+    width: 92%;
+    max-width: 140;
     height: auto;
     max-height: 85%;
     background: $surface;

@@ -133,6 +133,7 @@ from drove.tui.modals import (
     HistorySearch,
     LegacySessionConfirmation,
     SessionPicker,
+    ThemePicker,
 )
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
 from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane
@@ -1009,7 +1010,7 @@ class ChatApp(App[None]):
         "/fork": "Continue in a copy of this conversation; the original stays as it was",
         "/export": "/export [md|html] [PATH] — write this conversation to a file",
         "/image": "/image PATH — attach an image · /image clear",
-        "/theme": "/theme [name] — list or set theme",
+        "/theme": "/theme [name] — pick a theme with live preview, or set one",
         "/tips": "/tips [off] — restart guidance or hide all tips",
         "/skills": "List skills the model can use",
         "/undo": "/undo [N] — restore files and rewind the last N messages",
@@ -1122,9 +1123,9 @@ class ChatApp(App[None]):
             except ValueError as exc:
                 return str(exc)
         if cmd == "/theme" and len(arg.split()) > 1:
-            return "Use /theme to list themes, or /theme NAME to choose one."
+            return "Use /theme to pick a theme, or /theme NAME to set one."
         if cmd == "/theme" and arg and arg not in self.available_themes:
-            return f"Unknown theme '{arg}'. Run /theme to list available."
+            return f"Unknown theme '{arg}'. Run /theme to pick one."
         return None
 
     async def _dispatch_command(self, text: str) -> None:
@@ -1282,20 +1283,16 @@ class ChatApp(App[None]):
 
         elif cmd == "/theme":
             if not arg:
-                themes = ", ".join(sorted(self.available_themes))
-                await self._show_note(f"Current: {self.theme}\nAvailable: {themes}")
+                # The picker previews each highlighted theme and restores the original on Esc.
+                picked = await self.push_screen_wait(
+                    ThemePicker(sorted(self.available_themes), self.theme)
+                )
+                if picked is not None:
+                    await self._apply_theme(picked)
+            elif arg not in self.available_themes:
+                await self._show_note(f"Unknown theme '{arg}'. Run /theme to pick one.")
             else:
-                if arg not in self.available_themes:
-                    await self._show_note(f"Unknown theme '{arg}'. Run /theme to list available.")
-                else:
-                    self.theme = arg
-                    save_warning = self._save_theme(arg)
-                    if save_warning:
-                        await self._show_note(
-                            f"Theme '{arg}' applied for this session. {save_warning}"
-                        )
-                    else:
-                        await self._show_note(f"Theme set to '{arg}' and saved.")
+                await self._apply_theme(arg)
 
         elif cmd == "/save":
             try:
@@ -1840,6 +1837,14 @@ class ChatApp(App[None]):
         self._clear_queue()
         self._update_status()
         await self._replay_history()
+
+    async def _apply_theme(self, theme: str) -> None:
+        self.theme = theme
+        save_warning = self._save_theme(theme)
+        if save_warning:
+            await self._show_note(f"Theme '{theme}' applied for this session. {save_warning}")
+        else:
+            await self._show_note(f"Theme set to '{theme}' and saved.")
 
     def _save_theme(self, theme: str) -> str | None:
         if self._config_path is None:

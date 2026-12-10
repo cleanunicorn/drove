@@ -365,7 +365,12 @@ Supported keys:
   draft type or `model_draft` is present (e.g. `draft-mtp,ngram-mod`),
   `draft_min` and `draft_max` configure `--spec-draft-n-min` and
   `--spec-draft-n-max`. Current llama-server builds use `ctx_size` for
-  speculative decoding.
+  speculative decoding. N-gram sizes stay with the `spec_type` they were set
+  with: a model sidecar that sets a different `spec_type` than `_global.toml`
+  (for example `ngram-cache` or `none` over a global `ngram-mod`) does not
+  inherit the global `spec_ngram_size_n`/`spec_ngram_size_m`; set them in the
+  sidecar if its type uses them. Sizes in a file that sets no `spec_type` still
+  apply to whichever type a higher layer picks.
 - Prompt cache: `cache_prompt`, `cache_reuse`, `cache_ram`, `ctx_checkpoints`,
   `context_shift`, `swa_full`
 - KV quantization: `cache_type_k`, `cache_type_v`, `mlx_kv_bits` (MLX backend)

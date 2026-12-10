@@ -870,9 +870,12 @@ Info's **chunks/s (received)** is client-observed content/reasoning events
 per second from the first such event to completion, including tool waits. It is
 not a token-generation rate, and events can contain different amounts of text.
 
-`/theme NAME` applies immediately. If saving its configuration fails, a warning
-explains that the change applies only to this session; with no configuration path,
-the TUI explicitly reports that the theme was not saved.
+`/theme` opens a theme list beside the chat: ↑/↓ applies each highlighted theme
+live so you can see it on the conversation, Enter keeps and saves it, and Esc
+restores the theme you started with. `/theme NAME` applies immediately. If saving
+its configuration fails, a warning explains that the change applies only to this
+session; with no configuration path, the TUI explicitly reports that the theme was
+not saved.
 
 ## Config management
 

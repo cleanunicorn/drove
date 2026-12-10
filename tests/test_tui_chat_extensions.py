@@ -303,7 +303,9 @@ async def test_descriptions_from_files_are_shown_literally(tmp_path):
         prompt = str(options.get_option_at_index(0).prompt)
         help_text = await _note(app, pilot, "/help")
     assert prompt.startswith("/fix-issue    command: Fix [b]it[/] xxx")
-    assert prompt.endswith("…") and len(prompt) < 130
+    # The highlighted row wraps its description; the description itself stays capped.
+    words = " ".join(prompt.split())
+    assert words.endswith("…") and len(words) < 130
     assert "Fix [b]it[/]" in help_text
 
 

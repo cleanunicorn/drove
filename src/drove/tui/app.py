@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import textwrap
 import threading
 import time
 from collections import deque
@@ -272,20 +273,30 @@ def _command_usage_cells(cmd: str, args: str) -> int:
     return cell_len(cmd) + (cell_len(args) + 1 if args else 0)
 
 
-def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int) -> Text:
+def _command_description_start(cmd: str, args: str, width: int) -> int:
+    """Cells before a menu row's description: "/cmd ARGS", then at least a two-cell gap."""
+    usage = _command_usage_cells(cmd, args)
+    return usage + max(2, width - usage + 2)
+
+
+def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int, wrap: int = 0) -> Text:
     """One menu row: the typed part underlined, arguments italic, the description dimmed.
 
+    Rows stay on one line, cut with an ellipsis, so a long description never wraps under
+    the command column. With *wrap* (the description column's width, for the highlighted
+    row) a longer description continues on lines indented to that column instead.
     Built from Text pieces, never markup: custom command descriptions come from files.
     """
     matched = len(typed) if typed and cmd.startswith(typed) else 0
-    # Single-line with ellipsis so long descriptions never wrap under the command column.
     row = Text(no_wrap=True, overflow="ellipsis")
     row.append(cmd[:matched], style="bold underline")
     row.append(cmd[matched:], style="bold")
     if args:
         row.append(f" {args}", style="italic")
-    row.append(" " * max(2, width - _command_usage_cells(cmd, args) + 2))
-    row.append(desc, style="dim")
+    start = _command_description_start(cmd, args, width)
+    row.append(" " * (start - _command_usage_cells(cmd, args)))
+    lines = textwrap.wrap(desc, wrap) if wrap > 0 and cell_len(desc) > wrap else [desc]
+    row.append(("\n" + " " * start).join(lines), style="dim")
     return row
 
 
@@ -508,6 +519,11 @@ class ChatApp(App[None]):
         self._shell_context: list[str] = []
         # Autocomplete shows slash commands or, after an @, the working directory's files
         self._autocomplete_mode = "command"
+        # The open slash menu's rows (cmd, args, description), column width and typed prefix
+        self._command_rows: list[tuple[str, str, str]] = []
+        self._command_width = 0
+        self._command_typed = ""
+        self._expanded_command: int | None = None
         self._mentioning = False
         self._files: list[str] | None = None
         self._files_loading = False
@@ -2241,12 +2257,43 @@ class ChatApp(App[None]):
         rows = [_command_row(cmd, desc) for cmd, desc in matches]
         longest = max(_command_usage_cells(cmd, args) for cmd, args, _ in rows)
         width = max(12, min(COMMAND_COLUMN_MAX, longest))
+        self._command_rows, self._command_width, self._command_typed = rows, width, typed
+        self._expanded_command = None
         for cmd, args, desc in rows:
             ac.add_option(Option(_command_prompt(cmd, args, desc, typed, width), id=cmd))
         # A fully typed command stays highlighted, so Enter runs what was typed.
         ac.highlighted = next((i for i, (cmd, _) in enumerate(matches) if cmd == typed), 0)
         ac.add_class("visible")
         self._update_guidance()
+        # The menu's width is known only once it is laid out.
+        self.call_after_refresh(self._expand_highlighted_command)
+
+    def _expand_highlighted_command(self) -> None:
+        """Show the highlighted command's whole description; collapse the one before."""
+        ac = self.query_one("#autocomplete", OptionList)
+        if self._autocomplete_mode != "command" or ac.option_count != len(self._command_rows):
+            return
+        index = ac.highlighted
+        previous = self._expanded_command
+        if previous is not None and previous != index and previous < ac.option_count:
+            cmd, args, desc = self._command_rows[previous]
+            prompt = _command_prompt(cmd, args, desc, self._command_typed, self._command_width)
+            ac.replace_option_prompt_at_index(previous, prompt)
+        self._expanded_command = None
+        available = ac.scrollable_content_region.width
+        if index is None or available <= 0:
+            return
+        cmd, args, desc = self._command_rows[index]
+        wrap = available - _command_description_start(cmd, args, self._command_width)
+        if wrap < 12 or cell_len(desc) <= wrap:
+            return  # it fits, or too little room to be worth wrapping
+        prompt = _command_prompt(cmd, args, desc, self._command_typed, self._command_width, wrap)
+        ac.replace_option_prompt_at_index(index, prompt)
+        self._expanded_command = index
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id == "autocomplete" and self._autocomplete_mode == "command":
+            self._expand_highlighted_command()
 
     def _autocomplete_visible(self) -> bool:
         return self.query_one("#autocomplete", OptionList).has_class("visible")

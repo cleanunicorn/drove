@@ -8,6 +8,7 @@ from textual.widgets import Button
 
 from drove.sessions import new_session
 from drove.tui import ChatApp, Transcript
+from drove.tui.widgets import Message
 
 MODEL = "m"
 
@@ -62,7 +63,7 @@ async def scroll_back(app: ChatApp, pilot) -> Transcript:
     return transcript
 
 
-def streaming_app(tmp_path: Path) -> tuple[ChatApp, asyncio.Event, asyncio.Event]:
+def streaming_app(tmp_path: Path, chunks: int = 8) -> tuple[ChatApp, asyncio.Event, asyncio.Event]:
     app = ChatApp("http://localhost:8080", MODEL, tmp_path, None, resume_session=long_session())
     more = asyncio.Event()
     hold = asyncio.Event()
@@ -70,7 +71,7 @@ def streaming_app(tmp_path: Path) -> tuple[ChatApp, asyncio.Event, asyncio.Event
     async def stream(messages):
         yield {"kind": "content", "chunk": "First part of the reply.\n\n"}
         await more.wait()
-        for _ in range(8):
+        for _ in range(chunks):
             yield {"kind": "content", "chunk": "More output arrives.\n\n"}
         await hold.wait()
 
@@ -207,21 +208,34 @@ async def test_new_conversation_clears_the_indicator(tmp_path):
 
 
 async def test_alt_down_past_last_prompt_resumes_following(tmp_path):
-    app, more, hold = streaming_app(tmp_path)
+    # A long reply, so the view can rest below the last prompt without being at the end:
+    # Alt+Down then has no prompt to jump to and must resume following.
+    app, more, hold = streaming_app(tmp_path, chunks=30)
     async with app.run_test(size=(80, 20)) as pilot:
         transcript = app.query_one(Transcript)
+        # The resumed conversation first, so the new prompt is the last one on screen.
+        await until(pilot, lambda: len(transcript.query(Message)) >= 24)
         app._start_turn("Next question")
         await until(pilot, lambda: app.is_generating)
         await scroll_back(app, pilot)
         more.set()
         await until(pilot, lambda: transcript.new_below)
+        prompts = [
+            child
+            for child in transcript.children
+            if isinstance(child, Message) and child.role == "user"
+        ]
+        below_it = max(prompt.virtual_region.y for prompt in prompts) + 1
+        await until(pilot, lambda: transcript.max_scroll_y > below_it + 3)  # all output laid out
+        transcript.scroll_to(y=below_it, animate=False, immediate=True)
+        await pilot.pause()
+        assert not transcript.following
 
-        for _ in range(20):
-            await pilot.press("alt+down")
-            await pilot.pause()
-            if transcript.following and not transcript.new_below:
-                break
+        await pilot.press("alt+down")
+        await pilot.pause()
+
         assert transcript.following
+        assert transcript.scroll_y == transcript.max_scroll_y
         assert not transcript.new_below
         assert not app.query_one("#follow-output").has_class("visible")
         await finish(app, pilot, hold)

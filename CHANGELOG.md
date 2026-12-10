@@ -7,10 +7,12 @@
 - Fixed automatic compaction in `drove chat` doing little in long agentic replies: it
   now also runs between tool calls within a reply (counting the new tool output),
   summarising everything except the latest tool call and its results and repeating your
-  message after the summary, so a single long task no longer overflows the context.
+  message after the summary, so a single long task is far less likely to overflow the
+  context.
 - `/compact` and compaction after a reply now summarise the whole conversation, not
   everything but the latest two turns, so the conversation continues from the summary
-  alone; the summary is also allowed more detail.
+  alone; the summary is also allowed more detail. As a result `/undo` (and its file
+  restore) can no longer rewind a reply once it has been compacted.
 
 ## v0.32.0 (2026-12-10)
 

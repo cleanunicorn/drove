@@ -1054,7 +1054,7 @@ class ChatApp(App[None]):
         "/new": "Start a new conversation",
         "/clear": "Clear current chat (starts new session)",
         "/save": "Save session now (auto-saves after each reply)",
-        "/compact": "/compact [tools] — summarise older turns, or drop old tool output",
+        "/compact": "/compact [tools] — summarise the conversation, or drop old tool output",
         "/autocompact": "/autocompact [on|off|THRESHOLD] — auto-compact near the context limit",
         "/effort": "/effort [low|medium|high|off] — reasoning effort for this model",
         "/thinking": "/thinking [on|off|show|fold|hide] — model thinking and how it shows",
@@ -1149,7 +1149,9 @@ class ChatApp(App[None]):
         }:
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
         if cmd == "/compact" and arg not in {"", "tools"}:
-            return "Use /compact to summarise older turns or /compact tools to drop old output."
+            return (
+                "Use /compact to summarise the conversation or /compact tools to drop old output."
+            )
         if cmd == "/autocompact" and _parse_auto_compact_arg(arg) is None:
             return "Use /autocompact on or off, or a threshold between 0 and 1 (e.g. 0.8 or 80%)."
         if cmd == "/effort" and arg.lower() not in {"", "off", *self._EFFORTS}:
@@ -2682,7 +2684,9 @@ class ChatApp(App[None]):
 
     def _new_turn_record(self, model: str) -> dict[str, Any]:
         record: dict[str, Any] = {"role": "assistant", "content": ""}
-        if any("model" in msg for msg in self._history):
+        # Compacted replies count too: a summary may have replaced every labelled one.
+        archived = (m for r in self._session.compactions for m in r["messages"])
+        if any("model" in msg for msg in [*self._history, *archived]):
             record["model"] = model
         return record
 

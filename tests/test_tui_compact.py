@@ -618,3 +618,67 @@ async def test_escape_during_mid_turn_compaction_stops_the_reply(tmp_path, monke
         assert app._history[-1].get("stopped") is True
         notes = [m._content for m in app.query(Message) if m._role == "system-note"]
         assert any("Compaction stopped" in n for n in notes)
+
+
+async def test_undo_after_compact_says_the_turns_were_compacted(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "/compact")
+        await command(app, pilot, "/undo")
+        assert last_note(app) == (
+            "Nothing to undo: earlier messages were compacted into a summary."
+        )
+        assert len(app._history) == 1
+
+
+async def test_undo_of_a_restated_message_mentions_the_summary(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
+    monkeypatch.setattr(
+        app, "_stream_chat", tool_calling_chat(("t1", usage(900)), (None, usage(300)))
+    )
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "do the task")
+        await command(app, pilot, "/undo")
+        assert "The compaction summary still describes work done before it." in last_note(app)
+        assert app._history == [{"role": "system", "content": "be brief", "summary": "gist"}]
+
+
+async def test_mid_turn_compaction_is_skipped_when_the_kept_call_dominates(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+
+    async def huge_tool(turn, call, entry=None):
+        return "r" * 200_000
+
+    monkeypatch.setattr(app, "_run_tool_call", huge_tool)
+    summary = summaries()
+    chat = tool_calling_chat(("t1", usage(900)), (None, usage(300)))
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "do the task")
+        assert summary.requests == []
+        assert len(chat.requests) == 2
+
+
+async def test_empty_mid_turn_summary_continues_without_compacting(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+    summary = summaries("")
+    chat = tool_calling_chat(("t1", usage(900)), ("t2", usage(950)), (None, usage(300)))
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await command(app, pilot, "do the task")
+        assert len(summary.requests) == 1
+        assert len(chat.requests) == 3
+        assert app._history[-1]["content"] == "done"
+        assert app._session.compactions == []
+        assert not app._queue_paused
+        assert any(
+            "empty summary" in m._content for m in app.query(Message) if m._role == "system-note"
+        )

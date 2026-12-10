@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.31.0 (2026-12-10)
+
 ### Changed
 
 - Changed `/theme` in `drove chat` to open a theme picker that previews each

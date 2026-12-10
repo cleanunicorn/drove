@@ -50,7 +50,7 @@ class PermissionsModal(ModalScreen[tuple[frozenset[Grant], bool] | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
     DEFAULT_CSS = """
     PermissionsModal { align: center middle; }
-    #permissions-dialog { width: 90; max-width: 100%; height: 92%; border: round $accent;
+    #permissions-dialog { width: 92%; max-width: 150; height: 92%; border: round $accent;
         background: $surface; padding: 0 1; }
     #permissions-dialog Label { height: auto; }
     #permissions-title { text-style: bold; color: $accent; }

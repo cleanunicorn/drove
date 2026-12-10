@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Changed `/theme` in `drove chat` to open a theme picker that previews each
+  highlighted theme live on the chat as you move with ↑/↓; Enter applies and saves
+  it, Esc restores the original theme.
+- Widened `drove chat` dialogs (sessions, sent-message history, code blocks, diffs,
+  details, tool approval, permissions and the model picker) so they use more of a
+  wide terminal instead of staying capped at 76–104 columns, and showed longer
+  code-block previews.
+
 ## v0.30.0 (2026-12-10)
 
 ### Added

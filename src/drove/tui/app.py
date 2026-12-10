@@ -3437,6 +3437,10 @@ class ChatApp(App[None]):
         self._warnings.append(f"{datetime.now():%H:%M} {text}")
         self.notify(text, severity="warning")
         self._update_pane()
+        self._refresh_details()
+
+    def _refresh_details(self) -> None:
+        """Redraw an open Info dialog; safe before the first screen is mounted."""
         if self.screen_stack and isinstance(self.screen, ChatDetails):
             self.screen.query_one("#details-content", Label).update(self._details_text())
 
@@ -3608,8 +3612,7 @@ class ChatApp(App[None]):
         new_below = transcript.new_below
         self.query_one("#status-bar").set_class(bool(activity or parts or new_below), "visible")
         self._update_context_meter()
-        if isinstance(self.screen, ChatDetails):
-            self.screen.query_one("#details-content", Label).update(self._details_text())
+        self._refresh_details()
         self._update_pane()
         self._update_guidance()
 

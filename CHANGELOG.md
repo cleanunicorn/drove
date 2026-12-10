@@ -2,18 +2,6 @@
 
 ## [Unreleased]
 
-## v0.31.0 (2026-12-10)
-
-### Changed
-
-- Changed `/theme` in `drove chat` to open a theme picker that previews each
-  highlighted theme live on the chat as you move with ↑/↓; Enter applies and saves
-  it, Esc restores the original theme.
-- Widened `drove chat` dialogs (sessions, sent-message history, code blocks, diffs,
-  details, tool approval, permissions and the model picker) so they use more of a
-  wide terminal instead of staying capped at 76–104 columns, and showed longer
-  code-block previews.
-
 ### Fixed
 
 - Fixed models failing to start with "spec_ngram_size_n requires a supported
@@ -26,6 +14,18 @@
   written in a TOML file are passed as `on`/`off`, and a model whose config still
   holds another value (such as `none`) fails with a message naming the fix
   instead of stopping the loaded model and then crashing llama-server.
+
+## v0.31.0 (2026-12-10)
+
+### Changed
+
+- Changed `/theme` in `drove chat` to open a theme picker that previews each
+  highlighted theme live on the chat as you move with ↑/↓; Enter applies and saves
+  it, Esc restores the original theme.
+- Widened `drove chat` dialogs (sessions, sent-message history, code blocks, diffs,
+  details, tool approval, permissions and the model picker) so they use more of a
+  wide terminal instead of staying capped at 76–104 columns, and showed longer
+  code-block previews.
 
 ## v0.30.0 (2026-12-10)
 

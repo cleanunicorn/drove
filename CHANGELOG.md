@@ -22,8 +22,10 @@
   global `spec_type` no longer carry over to a model that switches type, and
   `drove models config` no longer lists them for that model.
 - Fixed `flash_attn` accepting values llama-server rejects: `drove models config
-  … flash_attn` now refuses anything but `on`, `off` or `auto`, and `true`/`false`
-  written in a TOML file are passed as `on`/`off`.
+  … flash_attn` now refuses anything but `on`, `off` or `auto`, `true`/`false`
+  written in a TOML file are passed as `on`/`off`, and a model whose config still
+  holds another value (such as `none`) fails with a message naming the fix
+  instead of stopping the loaded model and then crashing llama-server.
 
 ## v0.30.0 (2026-12-10)
 

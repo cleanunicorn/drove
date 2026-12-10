@@ -394,6 +394,15 @@ class ModelConfig(BaseModel):
         """Convert config to llama-server CLI arguments."""
         if self.ctx_size_draft:
             raise ValueError("llama-server no longer supports ctx_size_draft; use ctx_size.")
+        if self.flash_attn is not None and self.flash_attn not in _FLASH_ATTN_VALUES:
+            # Loading tolerates it so `drove models config --unset flash_attn` can repair
+            # the file; llama-server would exit on it with a less helpful message.
+            raise ValueError(
+                f"Invalid flash_attn '{self.flash_attn}': llama-server accepts only "
+                f"{', '.join(_FLASH_ATTN_VALUES)}. Fix it in the model sidecar, "
+                "_global.toml or config.toml [llama_server], e.g. "
+                "drove models config <model> --unset flash_attn."
+            )
         types = self._spec_types()
         ngram_types = [t for t in types if t in _NGRAM_FLAGS]
         has_ngram_sizes = self.spec_ngram_size_n is not None or self.spec_ngram_size_m is not None

@@ -449,6 +449,15 @@ def test_flash_attn_values_are_normalized_and_validated(tmp_path: Path) -> None:
 
     model = tmp_path / "m.gguf"
     model.write_bytes(b"x")
+
+    # A bad value already on disk still loads (so it can be unset), but is refused
+    # before llama-server is launched.
+    model.with_suffix(".toml").write_text('flash_attn = "none"\n')
+    loaded = load_model_config(model)
+    assert loaded.flash_attn == "none"
+    with pytest.raises(ValueError, match="Invalid flash_attn 'none'"):
+        loaded.to_llama_args()
+
     assert set_model_config_key(model, "flash_attn", "yes").flash_attn == "on"
     with pytest.raises(ValueError, match="Invalid flash_attn 'none'"):
         set_model_config_key(model, "flash_attn", "none")

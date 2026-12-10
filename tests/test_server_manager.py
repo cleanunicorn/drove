@@ -2824,3 +2824,22 @@ def test_sidecar_spec_type_drops_global_ngram_size(tmp_path: Path, sidecar_spec_
     set_model_config_key(model, "spec_type", "ngram-mod")
     inherited = manager._build_args(model, manager._effective_model_config(model), 8081)
     assert inherited[inherited.index("--spec-ngram-mod-n-match") + 1] == "12"
+
+
+async def test_invalid_flash_attn_in_sidecar_fails_before_eviction(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.max_loaded_models = 1
+    manager = ServerManager(config)
+    other = make_model(config, "other")
+    manager._instances["other"] = make_fake_instance("other", other, (0.0, 0.0))
+    model_path = make_model(config, "bad")
+    model_path.with_suffix(".toml").write_text('flash_attn = "none"\n')
+
+    with (
+        patch_stop_instance(manager) as stop,
+        pytest.raises(ValueError, match="Invalid flash_attn 'none'"),
+    ):
+        await manager.ensure_running("bad")
+
+    stop.assert_not_awaited()
+    assert list(manager._instances) == ["other"]

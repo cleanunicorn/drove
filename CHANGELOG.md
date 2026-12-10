@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.30.0 (2026-12-10)
+
 ### Added
 
 - Added `drove upgrade`, which updates the installed drove tool to the latest

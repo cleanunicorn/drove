@@ -519,6 +519,8 @@ def _chat_headless(
         grants=parse_grants(config.allowed_tools),
         skip_permissions=skip_permissions,
         json_output=json_output,
+        auto_compact=config.tui_auto_compact,
+        auto_compact_threshold=config.tui_auto_compact_threshold,
     )
     # stderr carries progress for scripts: keep httpx's per-request INFO lines out of it
     # unless -v asked for debug logging.

@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from drove.atomic_write import write_text_atomic, write_text_new
 from drove.chat_images import content_text
-from drove.compaction import TOOL_OUTPUT_DROPPED
+from drove.compaction import RESTATED, TOOL_OUTPUT_DROPPED
 from drove.sessions import Session
 
 ExportFormat = Literal["md", "html"]
@@ -96,7 +96,8 @@ def full_conversation(session: Session) -> list[dict[str, Any]]:
     """The conversation as it happened, undoing what ``/compact`` did to the live history.
 
     Turns a summary replaced come back from the archive in their original place, and
-    tool results ``/compact tools`` stubbed get their original output back.
+    tool results ``/compact tools`` stubbed get their original output back. A user
+    message a mid-turn summary carried is a copy of an archived one, so it is skipped.
     """
     live = session.messages
     head = live[:1] if live and live[0].get("role") == "system" else []
@@ -114,6 +115,8 @@ def full_conversation(session: Session) -> list[dict[str, Any]]:
     }
     restored = []
     for message in [*head, *archived, *live[len(head) :]]:
+        if message.get(RESTATED):
+            continue
         original = originals.get(message.get("tool_call_id"))
         stubbed = message.get("role") == "tool" and message.get("content") == TOOL_OUTPUT_DROPPED
         restored.append(original if stubbed and original is not None else message)

@@ -415,3 +415,104 @@ def test_resumed_images_are_sent_as_data_urls(env) -> None:
     assert first[1]["image_url"]["url"].startswith("data:image/png;base64,")
     saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
     assert saved is not None and saved.messages[0]["content"][1]["type"] == "image"
+
+
+def _tool(call_id: str, usage: dict[str, int]) -> Script:
+    return [
+        {
+            "kind": "tool_call",
+            "index": 0,
+            "id": call_id,
+            "name": "shell_execute",
+            "arguments": "{}",
+        },
+        {"kind": "usage", "usage": usage},
+    ]
+
+
+def _compacting_run(tmp_path: Path, stream: FakeStream, *, auto: bool = True):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    run = HeadlessRun(
+        base_url="http://127.0.0.1:8080",
+        model="m",
+        task="do the task",
+        sessions_dir=tmp_path / "sessions",
+        cwd=tmp_path,
+        skip_permissions=True,
+        json_output=True,
+        auto_compact=auto,
+        auto_compact_threshold=0.8,
+    )
+
+    async def context_length(base_url: str, api_key: str | None, model: str) -> int:
+        return 1000
+
+    def tool(name: str, arguments: str, **kwargs: Any) -> str:
+        return "r" * 4000
+
+    with (
+        patch("drove.headless.stream_chat_events", stream),
+        patch("drove.headless.execute_tool", tool),
+        patch("drove.headless.fetch_context_length", context_length),
+    ):
+        code = asyncio.run(run_headless(run, stdout=stdout, stderr=stderr))
+    return code, _events(stdout.getvalue()), stderr.getvalue()
+
+
+def test_headless_compacts_past_the_threshold(tmp_path: Path) -> None:
+    low = {"prompt_tokens": 90, "completion_tokens": 10}
+    high = {"prompt_tokens": 890, "completion_tokens": 10}
+    stream = FakeStream(_tool("c1", low), _tool("c2", high), _text("gist"), _text("done"))
+    code, events, _ = _compacting_run(tmp_path, stream)
+    assert code == 0
+    summary_request, resent = stream.requests[2], stream.requests[3]
+    assert "Summarise this conversation" in summary_request[-1]["content"]
+    assert [m["role"] for m in resent][-4:] == ["system", "user", "assistant", "tool"]
+    assert resent[-3] == {"role": "user", "content": "do the task", "restated": True}
+    assert resent[-2]["tool_calls"][0]["id"] == "c2"
+    assert {"type": "compaction", "messages": 3} in events
+    session = latest_session(tmp_path / "sessions", "m")
+    assert session is not None and len(session.compactions) == 1
+    assert session.message_count == 1
+
+
+def test_headless_compacts_and_resends_an_overflowing_request(tmp_path: Path) -> None:
+    from drove.tui.stream import ContextOverflowError
+
+    low = {"prompt_tokens": 90, "completion_tokens": 10}
+    stream = FakeStream(
+        _tool("c1", low),
+        ContextOverflowError("Request failed (HTTP 400): too long."),
+        _text("gist"),
+        _text("done"),
+    )
+    code, events, _ = _compacting_run(tmp_path, stream)
+    assert code == 0
+    assert [m["role"] for m in stream.requests[3]][-2:] == ["system", "user"]
+    assert events[-1]["reply"] == "done"
+
+
+def test_headless_overflow_without_auto_compaction_fails(tmp_path: Path) -> None:
+    from drove.tui.stream import ContextOverflowError
+
+    stream = FakeStream(ContextOverflowError("Request failed (HTTP 400): too long."))
+    code, events, stderr = _compacting_run(tmp_path, stream, auto=False)
+    assert code == 1
+    assert "too long" in stderr
+    assert len(stream.requests) == 1
+
+
+def test_headless_failed_summary_is_not_retried(tmp_path: Path) -> None:
+    high = {"prompt_tokens": 890, "completion_tokens": 10}
+    stream = FakeStream(
+        _tool("c1", high),
+        _tool("c2", high),
+        RuntimeError("Request failed (HTTP 500)."),
+        _tool("c3", high),
+        _text("done"),
+    )
+    code, events, stderr = _compacting_run(tmp_path, stream)
+    assert code == 0
+    assert stderr.count("Could not compact") == 1
+    assert "Auto-compaction is off for the rest of this run." in stderr
+    assert events[-1]["reply"] == "done"

@@ -8,13 +8,40 @@ from typing import Any
 
 import httpx
 
-from drove.compaction import outgoing_message
+from drove.compaction import RESTATED, outgoing_message
 from drove.tools import TOOL_DEFINITIONS
 
 # UI-only metadata recorded on saved messages (assistant model/stopped, user file
-# snapshot id); never forwarded to the endpoint. A compaction summary is joined into
+# snapshot id, the restated mark on a user message carried past a mid-turn summary);
+# never forwarded to the endpoint. A compaction summary is joined into
 # its message's content by outgoing_message().
-_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed"})
+_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed", RESTATED})
+
+
+class ContextOverflowError(RuntimeError):
+    """The endpoint rejected the request because it does not fit the model's context."""
+
+
+# Error markers for a request longer than the context: llama-server's error type and
+# message, and the OpenAI-compatible error code and message.
+_OVERFLOW_TYPES = frozenset({"exceed_context_size_error", "context_length_exceeded"})
+_OVERFLOW_PHRASES = ("exceeds the available context size", "maximum context length")
+
+
+def _is_context_overflow(body: bytes | str) -> bool:
+    try:
+        data = json.loads(body)
+    except ValueError, UnicodeDecodeError:
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    if error is None and isinstance(data, dict) and "message" in data:
+        error = data  # llama-server's SSE "error:" event carries the error object itself
+    if not isinstance(error, dict):
+        return False
+    if error.get("type") in _OVERFLOW_TYPES or error.get("code") in _OVERFLOW_TYPES:
+        return True
+    message = error.get("message")
+    return isinstance(message, str) and any(p in message.lower() for p in _OVERFLOW_PHRASES)
 
 
 # Proxy details that start this way already end with the next step to take.
@@ -101,8 +128,18 @@ async def stream_chat_events(
         ) as resp:
             if resp.status_code != 200:
                 body = await resp.aread()
-                raise RuntimeError(_http_error(resp.status_code, body))
+                message = _http_error(resp.status_code, body)
+                if _is_context_overflow(body):
+                    raise ContextOverflowError(message)
+                raise RuntimeError(message)
             async for line in resp.aiter_lines():
+                # An error after the stream started: only a context overflow is raised.
+                if line.startswith(("error:", "data:")) and "error" in line:
+                    payload_text = line.split(":", 1)[1].strip()
+                    if _is_context_overflow(payload_text):
+                        raise ContextOverflowError(
+                            "Request failed: the conversation exceeds the model's context."
+                        )
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()

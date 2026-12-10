@@ -735,10 +735,9 @@ The whole conversation is sent with every request, so a long chat, and tool outp
 in particular, eventually fills the model's context. Two commands shrink it without
 starting over:
 
-- **`/compact`** asks the current model to summarise every turn except the latest
-  two (only the latest in a two-turn chat), then sends that summary in place of those turns,
-  appended to the system prompt. The system prompt and the kept turns are sent
-  verbatim, so a tool call always stays with its result. A note in the transcript says
+- **`/compact`** asks the current model to summarise the whole conversation, then
+  sends that summary in place of it, appended to the system prompt; the conversation
+  carries on from the summary. Only the system prompt is sent verbatim. A note in the transcript says
   how many messages were compacted and, when the last reply reported token usage, an
   estimate of the tokens saved (that usage scaled by the share of the request text
   removed; the meter shows real counts again after the next reply). Compacting again replaces the summary with a new one
@@ -761,12 +760,32 @@ To compact automatically, run **`/autocompact on`** (or `/autocompact on 75%` to
 and set the threshold at once; `/autocompact off` disables it, `/autocompact 0.8` or
 `/autocompact 80%` changes the threshold, and `/autocompact` with no arguments shows the
 current setting). The choice is saved to `tui_auto_compact` and
-`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). After
-each reply whose reported usage reaches that fraction of the model's context length, chat
-runs `/compact` before sending any queued message. It needs an endpoint that reports both
-token usage and the context length; otherwise it does nothing. It runs between
-replies, so a single turn whose tool calls overflow the context is not rescued; use
-`/compact tools` and continue.
+`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). It is
+checked at two points:
+
+- **During a reply**, after each round of tool calls: when the last reported usage plus
+  an estimate of the new tool output (about four characters per token) reaches that
+  fraction of the model's context length, chat summarises everything except the latest
+  tool call and its results, then continues the reply. Your message for this turn is
+  repeated after the summary, so the model keeps the task in view, and the latest tool
+  results stay verbatim. It is skipped when the summary would replace less than a quarter
+  of the conversation's text. If the summary fails or comes back empty, the reply carries
+  on uncompacted and auto-compaction stays off until the reply ends. Esc during the
+  summary stops the reply.
+- **After a reply** whose reported usage reaches the threshold, chat runs `/compact`
+  before sending any queued message.
+- **When the endpoint rejects a request as longer than the context**, chat summarises
+  everything up to your message for this turn, including the latest tool results, and
+  sends the request once more. If that cannot help (nothing to summarise, a failed
+  summary, or the resend is rejected too), the reply fails with the endpoint's error.
+
+The threshold checks need an endpoint that reports both token usage and the context
+length; otherwise they do nothing. The same setting applies to
+[headless chat](#headless-chat), which compacts during its run in the same way.
+
+`/undo` reaches messages a summary replaced: undoing one undoes the compactions made
+since it, newest first, so the conversation and its saved session return to how they
+were just before that message, with files restored as usual.
 
 ## Headless chat
 
@@ -805,7 +824,9 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   `session_id`, `model`, `endpoint`, `cwd`, `resumed` and `skip_permissions`. Then
   come `text` and `thinking` events (`delta`), `tool_start` (`id`, `name`,
   `arguments`), `tool_end` (`id`, `name`, `status`: `done`, `failed` or `denied`),
-  and `usage` (token counts per model request, when the endpoint reports them). The
+  `compaction` (`messages`: how many messages a summary replaced; see
+  [auto-compaction](#compacting-the-context), which `-p` follows too), and `usage`
+  (token counts per model request, when the endpoint reports them). The
   last event is always `result`: `status` (`success`, `error` or `interrupted`),
   `reply`, `session_id`, total `usage`, `error` and `exit_code`. `schema` changes only
   when an existing field changes meaning; new event types and fields may be added.

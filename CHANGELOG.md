@@ -4,6 +4,11 @@
 
 ### Changed
 
+- `drove chat` and `drove chat -p` now compact the conversation automatically by default
+  once it reaches 80% of the model's context length. Turn it off with `/autocompact off`
+  or `drove config tui_auto_compact false`. A config file that already sets
+  `tui_auto_compact` (as `drove init` writes it) keeps its value; run `/autocompact on`
+  to switch an existing setup over.
 - Setting an auto-compaction threshold in `drove chat` (`/autocompact 80%` or
   `/autocompact 0.8`) now also turns auto-compaction on, and saves it on for later
   sessions, instead of only storing the threshold while it stayed off.

@@ -480,7 +480,7 @@ class ChatApp(App[None]):
         self._hint_save_failed = False
         self._selection_screens: WeakSet[Screen[Any]] = WeakSet()
         self._selection_screen: Screen[Any] | None = None
-        self._auto_compact = False
+        self._auto_compact = True
         self._auto_compact_threshold = 0.8
         self._compaction_task: asyncio.Task[str] | None = None
         self._compaction_stopped = False

@@ -8,6 +8,19 @@
   24 hours) and prompts to exit and run `drove upgrade` when an update is available, with
   options to skip for now or disable future checks (`check_updates` / `DROVE_CHECK_UPDATES`).
 
+### Fixed
+
+- Pressing Esc in `drove chat` now stops a shell command the model is running instead of
+  waiting for it to finish; quitting mid-command and Ctrl+C in headless `drove chat -p` kill
+  it too. The model is told the command was stopped and sees the output it printed so far,
+  and the tool entry shows **stopped** rather than **failed**.
+- Background commands the model started can now be stopped: Esc (during a reply, or while
+  idle with one still running), quitting the chat, and Ctrl+C in `drove chat -p` kill them,
+  instead of leaving them running after the chat closes. `check_background_task` reports
+  them as stopped, with their output so far.
+
+## v0.34.0 (2026-12-11)
+
 ### Changed
 
 - `drove chat` and `drove chat -p` now compact the conversation automatically by default

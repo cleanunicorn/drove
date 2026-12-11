@@ -126,7 +126,15 @@ from drove.tool_policy import (
     parse_grants,
     read_roots,
 )
-from drove.tools import OriginApproval, ToolContext, ToolFailure, UserCommandResult
+from drove.tools import (
+    OriginApproval,
+    ToolContext,
+    ToolFailure,
+    ToolStopped,
+    UserCommandResult,
+    background_tasks_running,
+    stop_background_tasks,
+)
 from drove.tui.approval import (
     _ALLOW_CHOICES,
     _SCOPED_CHOICES,
@@ -2611,6 +2619,7 @@ class ChatApp(App[None]):
             and not self.is_generating
             and not self._find_open()
             and self._shell_run is None
+            and not background_tasks_running()
         ):
             return None
         if action in {"find", "jump_user_message", "follow_output"} and (
@@ -2620,6 +2629,8 @@ class ChatApp(App[None]):
         return super().check_action(action, parameters)
 
     async def action_quit(self) -> None:
+        # Background commands run in their own process groups and would outlive the chat.
+        stop_background_tasks()
         if self._shell_run is not None:
             self._shell_run.stop.set()
         if self.is_generating:
@@ -2655,9 +2666,16 @@ class ChatApp(App[None]):
             self._update_status()
             return
         turn = self._turn
-        if turn is None or turn.stop_requested:
+        if turn is None:
+            # Idle: Esc is the only way to stop commands the model left running.
+            if stopped := stop_background_tasks():
+                plural = "s" if stopped > 1 else ""
+                self.notify(f"Stopped {stopped} background command{plural}")
+            return
+        if turn.stop_requested:
             return
         self._learn_hint("stop")
+        stop_background_tasks()
         turn.stop_requested = True
         self._queue_paused = True
         if self._approval_future is not None and not self._approval_future.done():
@@ -2930,7 +2948,11 @@ class ChatApp(App[None]):
             except Exception as error:
                 entry.finish(f"Error executing tool: {error}", "failed")
                 raise
-            entry.finish(str(result), "failed" if isinstance(result, ToolFailure) else "done")
+            if isinstance(result, ToolStopped):
+                state = "interrupted"
+            else:
+                state = "failed" if isinstance(result, ToolFailure) else "done"
+            entry.finish(str(result), state)
             return str(result)
         finally:
             if entry.state in {"pending", "running"}:
@@ -2948,6 +2970,7 @@ class ChatApp(App[None]):
         grant, self._call_grant = self._call_grant, None
         policy = self._policy_context()
         origins, internal_origins = fetch_origins(policy, grant)
+        stop = threading.Event()
         context = ToolContext(
             cwd=self._cwd,
             read_roots=None if policy.allow_all else read_roots(name, policy, grant),
@@ -2957,6 +2980,7 @@ class ChatApp(App[None]):
             approved_origins=origins,
             internal_origins=internal_origins,
             approve_origin=self._origin_approver(turn),
+            stop=stop,
         )
         task = asyncio.create_task(
             asyncio.to_thread(
@@ -2969,6 +2993,8 @@ class ChatApp(App[None]):
                 try:
                     return await asyncio.shield(task)
                 except asyncio.CancelledError:
+                    # Esc: kill a running shell command; other tools finish on their own.
+                    stop.set()
                     turn.stop_requested = True
                     self._queue_paused = True
                     if self._approval_future is not None and not self._approval_future.done():

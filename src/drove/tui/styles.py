@@ -175,7 +175,9 @@ ChatApp.pane-on #ctx-meter.visible { display: none; }
 .tool-call.-pending CollapsibleTitle { color: $text-warning; }
 .tool-call.-done CollapsibleTitle { color: $text-success; }
 .tool-call.-failed CollapsibleTitle { color: $text-error; }
-.tool-call.-denied CollapsibleTitle, .tool-call.-stopped CollapsibleTitle { color: $text-warning; }
+.tool-call.-denied CollapsibleTitle,
+.tool-call.-stopped CollapsibleTitle,
+.tool-call.-interrupted CollapsibleTitle { color: $text-warning; }
 .tool-call-section Label {
     color: $text-muted;
     width: 1fr;

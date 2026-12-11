@@ -16,7 +16,7 @@ drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon
 ![OpenAI-compatible](https://img.shields.io/badge/API-OpenAI--compatible-412991?logo=openai&logoColor=white)
 ![Backends](https://img.shields.io/badge/backends-llama.cpp%20%C2%B7%20MLX%20%C2%B7%20ONNX%20%C2%B7%20TTS-C45A3A)
 
-[Quickstart](#quickstart--chat-with-a-local-model-in-3-commands) · [Features](#features) · [Documentation](#documentation)
+[Quickstart](#quickstart--chat-with-a-local-model-in-3-commands) · [Quick tips](#quick-tips) · [What's inside](#whats-inside) · [Documentation](#documentation)
 
 </div>
 
@@ -87,19 +87,52 @@ drove serve --host 127.0.0.1 # then, in a second terminal: drove chat
 > no API auth. Pass `--host 127.0.0.1` as above, or run
 > `drove config listen_host 127.0.0.1` before installing the background service.
 
-## Features
+## Quick tips
 
-### One endpoint for text, vision, and speech
+**Download another model** — any GGUF, MLX, ONNX or TTS repo on Hugging Face (downloads resume, and vision projectors come along automatically):
 
-Stop juggling separate ports, flags, and scripts for each backend. Point any
-OpenAI client at `http://127.0.0.1:8080/v1` and drove routes each model to the
-right local backend:
+```bash
+drove models download unsloth/Qwen3-8B-GGUF          # no :QUANT → pick one with RAM estimates
+drove models download unsloth/Qwen3-8B-GGUF:Q8_0 --name qwen-q8
+drove models list                                    # names you can pass to drove chat / the API
+```
 
-| Workload | Backend | Guide |
-| --- | --- | --- |
-| Text & vision | `llama-server` (GGUF) or `mlx-lm` (Apple Silicon — no `llama-server` needed) | [Text and vision](./docs/text-and-vision.md) |
-| Speech-to-text | Built-in ONNX worker (`/v1/audio/transcriptions`, no `llama-server` needed) | [Speech-to-text](./docs/speech-to-text.md) |
-| Text-to-speech | Kokoro, Qwen3-TTS, Chatterbox, Fish, KittenTTS 2 (`/v1/audio/speech`, no `llama-server` needed) | [Text-to-speech](./docs/text-to-speech.md) |
+**Tune a model for your hardware** — preview first, then write the settings:
+
+```bash
+drove tune qwen               # recommended GPU offload, KV cache and more for this host
+drove tune qwen --apply       # save them to the model's sidecar
+drove tune --all --apply      # every downloaded model at once
+```
+
+**Increase the context size** (`ctx_size`) — for one model or for all of them:
+
+```bash
+drove models config qwen ctx_size 32768
+drove models config --global ctx_size 16384
+```
+
+Startup settings apply the next time the model starts — restart `drove serve` to apply
+them right away. A larger context needs more memory.
+
+**More one-liners**
+
+- Switch models inside a chat with `/model`; change the default with `drove config default_model <name>`.
+- Keep models loaded longer: `drove config idle_timeout_seconds 3600` (`0` = never unload on idle).
+- Hold several models at once: `drove config max_loaded_models 2`, or cap memory with `drove config max_memory 24GB`.
+- Something wrong? `drove doctor` checks the host, backends and models.
+
+## What's inside
+
+drove is four tools sharing one config and one model store.
+
+### `drove serve` — the server
+
+One OpenAI-compatible endpoint (`http://127.0.0.1:8080/v1`) in front of every local
+backend. Models start on the first request that names them, stop after an idle
+timeout, and are evicted least-recently-used first when you hit `max_loaded_models`
+or `max_memory`. KV caches are saved across sleeps, so a woken model doesn't
+re-process its prompt from scratch.
 
 ```text
 OpenAI client / curl / drove chat / coding agent
@@ -114,48 +147,50 @@ OpenAI client / curl / drove chat / coding agent
         response → idle timer → sleep (KV cached)
 ```
 
-### Automatic lifecycle & resource budgets
+| Workload | Backend | Guide |
+| --- | --- | --- |
+| Text & vision | `llama-server` (GGUF) or `mlx-lm` (Apple Silicon — no `llama-server` needed) | [Text and vision](./docs/text-and-vision.md) |
+| Speech-to-text | Built-in ONNX worker (`/v1/audio/transcriptions`) | [Speech-to-text](./docs/speech-to-text.md) |
+| Text-to-speech | Kokoro, Qwen3-TTS, Chatterbox, Fish, KittenTTS 2 (`/v1/audio/speech`) | [Text-to-speech](./docs/text-to-speech.md) |
 
-- **Reclaim idle VRAM/RAM:** backends wake on demand and shut down automatically
-  after a configurable idle timeout instead of pinning memory when unused.
-- **Count & memory eviction:** set `max_loaded_models` or a memory budget so
-  drove evicts least-recently-used models before switching exhausts VRAM/RAM.
-- **Persistent prompt cache:** save and restore KV caches across idle shutdowns
-  to avoid full prompt re-processing on wake (for both `llama.cpp` and `MLX`).
-- **Live reload & diagnostics:** apply supported config changes without restarting,
-  check host readiness with `drove doctor`, tune model offload with `drove tune`,
-  and get actionable startup error messages instead of raw log dumps.
+Supported config changes reload live, `drove server status -w` shows what's loaded,
+and `make service-install` runs it as a `systemd`/`launchd` user service
+([Running drove](./docs/operations.md)).
 
-### Built-in terminal chat (`drove chat`)
+### `drove chat` — the harness
 
-- **Interactive TUI:** searchable model picker (`drove chat` or `/model`),
-  vision image attachments (`/image` or drag-and-drop), reasoning controls
-  (`/effort`, `/thinking`), in-conversation search (`Ctrl+F`), and context
-  compaction (`/compact`).
-- **Coding-agent workflow:** file and shell tools with granular approvals, `@`
-  fuzzy file mentions, `!cmd` shell passthrough, `/undo` and `/diff` backed by
-  private git snapshots, per-directory sessions (`-c` / `-r`), custom slash
-  commands and skills, and project `AGENTS.md` / `CLAUDE.md` context.
-- **Scriptable & remote-ready:** run single tasks headlessly with
-  `drove chat MODEL -p TASK` (with optional `--json` event output), or point the
-  TUI at any remote OpenAI-compatible endpoint via `-e`.
+A terminal chat and coding agent for your local models (or any OpenAI-compatible
+endpoint via `-e`).
 
-### Model management
+- **Chat:** searchable model picker (`/model`), image attachments (`/image` or
+  drag-and-drop), reasoning controls (`/effort`, `/thinking`), search (`Ctrl+F`),
+  and context compaction (`/compact`).
+- **Code:** file and shell tools with granular approvals, `@` file mentions, `!cmd`
+  shell passthrough, `/undo` and `/diff` backed by private git snapshots, per-directory
+  sessions (`-c` / `-r`), custom slash commands and skills, and project
+  `AGENTS.md` / `CLAUDE.md` context.
+- **Script:** `drove chat qwen -p "TASK"` runs one task headlessly (`--json` for events).
 
-- **Direct Hugging Face downloads:** pull GGUF, MLX, ONNX, and TTS models with
-  `drove models download`, featuring an interactive quantization picker, RAM
-  estimates, automatic `mmproj` vision projector detection, and resumable downloads.
-- **Per-model configuration:** tune context size, GPU layers, speculative decoding,
-  and arbitrary `extra_args` per model in sidecar TOMLs via `drove models config`.
+Prefer another agent? `drove integrate pi|opencode|kilo` registers your local models
+with **pi**, **opencode**, or **Kilo Code**, including context, vision, tools and
+reasoning capabilities.
 
-### Coding-agent integration & observability
+### `drove tune` — the auto-config
 
-- **One-command agent setup:** register your local models with **pi**,
-  **opencode**, and **Kilo Code** via `drove integrate <agent>`, with automatic
-  context, vision, tools, and reasoning detection.
-- **Live status & request inspection:** watch loaded models with
-  `drove server status -w`, and browse optional request/response logs in the
-  terminal (`drove observe`) or web UI (`drove observe web`).
+Detects your GPU, VRAM, RAM and CPU topology and picks settings for you.
+`drove init --auto-tune` writes host-wide defaults; `drove tune <model>` recommends
+per-model GPU offload, MoE placement, KV-cache quantization (`--kv-quant`) and
+speculative decoding, and `--apply` saves them. Plan for another machine with
+`--vram 24GiB` or `--platform macos --memory 128GiB`. Anything it doesn't cover is a
+`drove models config` key away, or passed straight to `llama-server` via `extra_args`
+([Managing models](./docs/models.md)).
+
+### `drove observe` — observability
+
+Turn on request logging with `drove config observe true`, then browse every
+request and response in the terminal (`drove observe`, filter with `-m MODEL`) or in
+the browser (`drove observe web`). Pair it with `drove server status -w` for live
+load state ([Running drove](./docs/operations.md)).
 
 ## Documentation
 

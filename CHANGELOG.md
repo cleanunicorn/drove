@@ -5,8 +5,9 @@
 ### Changed
 
 - The README now opens with a three-command quickstart (installer wizard, `drove serve`,
-  `drove chat`) that gets new users chatting with a local model first; the manual install
-  steps moved into a collapsible section below it.
+  `drove chat`), followed by quick tips for downloading models, tuning them and raising
+  `ctx_size`, and a tour of the four main tools (server, chat, tune, observe); the manual
+  install steps moved into a collapsible section.
 
 ## v0.35.0 (2026-12-11)
 

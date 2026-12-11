@@ -11,7 +11,7 @@ from drove.file_mentions import list_files
 from drove.sessions import save_session
 from drove.tools import execute_tool, run_user_command
 from drove.tui.app import ChatApp, ChatTurn, ShellRun
-from drove.tui.approval import InlineToolApproval, ToolConfirmationModal
+from drove.tui.approval import InlineToolApproval, ToolConfirmationModal, UpdatePrompt
 from drove.tui.find import FindBar, FindInput, FindMatch, find_matches
 from drove.tui.modals import (
     ChatDetails,
@@ -56,6 +56,7 @@ from drove.tui.widgets import (
     ToolCallEntry,
     Transcript,
 )
+from drove.update_check import check_for_update
 
 __all__ = [
     "AttachmentChip",
@@ -94,12 +95,14 @@ __all__ = [
     "ToolConfirmationModal",
     "ToolOutputTail",
     "Transcript",
+    "UpdatePrompt",
     "_chat_error",
     "_compact_tokens",
     "_context_used",
     "_http_error",
     "_markdown_parser",
     "_preview_arguments",
+    "check_for_update",
     "compute_write_diff",
     "execute_tool",
     "fetch_context_length",

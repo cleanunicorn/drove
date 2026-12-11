@@ -13,6 +13,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Label
 
 from drove.tui.previews import format_tool_target
+from drove.update_check import UpdateInfo
 
 # Tool approval choices that grant beyond one call, and every choice that allows it.
 _SCOPED_CHOICES = frozenset({"allow-session", "allow-always"})
@@ -192,6 +193,64 @@ class ProjectContextPrompt(Vertical, can_focus=True):
 
     def on_mount(self) -> None:
         self.focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id:
+            self.action_choose(event.button.id)
+
+
+class UpdatePrompt(Vertical, can_focus=True):
+    """Inline startup prompt: exit chat and run ``drove upgrade``?"""
+
+    BINDINGS = [
+        Binding("y", "choose('upgrade')", "Upgrade", priority=True),
+        Binding("n", "choose('later')", "Later", priority=True),
+        Binding("escape", "choose('later')", "Later", show=False, priority=True),
+        Binding("x", "choose('disable')", "Don't check", priority=True),
+    ]
+
+    def __init__(
+        self,
+        info: UpdateInfo,
+        on_decide: Callable[[str], Any] | None = None,
+        *,
+        autofocus: bool = True,
+    ) -> None:
+        super().__init__()
+        self._info = info
+        self._on_decide = on_decide
+        self._autofocus = autofocus
+        self._decided = False
+
+    def action_choose(self, choice: str) -> None:
+        if self._decided:
+            return
+        self._decided = True
+        if self._on_decide is not None:
+            self._on_decide(choice)
+
+    def compose(self) -> ComposeResult:
+        yield Label(
+            f"Update available: drove {self._info.current_version} → {self._info.latest_version}",
+            id="update-prompt-header",
+            classes="message",
+            markup=False,
+        )
+        yield Label(
+            "Exit chat and run drove upgrade now?",
+            id="update-prompt-reason",
+            classes="message",
+            markup=False,
+        )
+        with Horizontal(id="update-prompt-actions", classes="buttons"):
+            yield Button("y·upgrade", id="upgrade", compact=True)
+            yield Button("n·later", id="later", compact=True)
+            yield Button("x·don't check", id="disable", compact=True)
+
+    def on_mount(self) -> None:
+        if self._autofocus:
+            self.focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()

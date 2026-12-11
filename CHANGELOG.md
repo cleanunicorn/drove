@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- `drove chat` now checks GitHub for a newer drove release on startup (at most once every
+  24 hours) and prompts to exit and run `drove upgrade` when an update is available, with
+  options to skip for now or disable future checks (`check_updates` / `DROVE_CHECK_UPDATES`).
+
 ### Changed
 
 - `drove chat` and `drove chat -p` now compact the conversation automatically by default

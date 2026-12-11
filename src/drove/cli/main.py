@@ -452,9 +452,12 @@ def chat(
         notify_after_seconds=config.chat_notify_after_seconds,
         history_file=config.chat_history_file,
         snapshots_dir=config.snapshots_dir if config.snapshots else None,
+        update_check_file=config.update_check_file if config.check_updates else None,
     )
     with textual_logging():
         tui.run()
+    if tui.upgrade_requested is True:
+        upgrade()
 
 
 def _chat_headless(

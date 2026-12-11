@@ -81,6 +81,7 @@ from drove.config import (
     save_chat_reasoning,
     save_project_context_choice,
     save_tui_completed_hints,
+    set_config_value,
 )
 from drove.file_mentions import fuzzy_match, mention_at
 from drove.input_history import add_entry, append_history, load_history
@@ -131,6 +132,7 @@ from drove.tui.approval import (
     _SCOPED_CHOICES,
     InlineToolApproval,
     ProjectContextPrompt,
+    UpdatePrompt,
 )
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
 from drove.tui.find import FindBar
@@ -173,6 +175,7 @@ from drove.tui.widgets import (
     ToolCallEntry,
     Transcript,
 )
+from drove.update_check import UpdateInfo
 
 DIFF_VIEW_MAX_LINES = 2000
 
@@ -433,6 +436,7 @@ class ChatApp(App[None]):
         notify_after_seconds: float = 30,
         history_file: Path | None = None,
         snapshots_dir: Path | None = None,
+        update_check_file: Path | None = None,
     ) -> None:
         super().__init__()
         self._notify_mode: ChatNotify = notify
@@ -529,6 +533,10 @@ class ChatApp(App[None]):
                 else project_context.remembered == "always"
             )
         self._project_prompt: ProjectContextPrompt | None = None
+        self._update_check_file = update_check_file
+        self._update_prompt: UpdatePrompt | None = None
+        self._pending_update: UpdateInfo | None = None
+        self.upgrade_requested = False
         # `!cmd`: the running command, and finished ones waiting for the next message
         self._shell_run: ShellRun | None = None
         self._shell_context: list[str] = []
@@ -774,6 +782,8 @@ class ChatApp(App[None]):
             self._active_approval.focus()
         elif self._project_prompt is not None and self._project_prompt.is_mounted:
             self._project_prompt.focus()
+        elif self._update_prompt is not None and self._update_prompt.is_mounted:
+            self._update_prompt.focus()
         else:
             self.query_one("#user-input", ChatInput).focus(scroll_visible=False)
 
@@ -875,6 +885,8 @@ class ChatApp(App[None]):
         # Elapsed seconds tick on the clock; only the two small labels are touched.
         self._activity_timer = self.set_interval(1, self._update_activity_meta, pause=True)
         self.run_worker(self._refresh_context_length(), exit_on_error=False)
+        if self._update_check_file is not None:
+            self.run_worker(self._check_for_updates(), exit_on_error=False)
         self._update_status()
         self.query_one("#user-input", ChatInput).focus()
 
@@ -946,6 +958,85 @@ class ChatApp(App[None]):
             pass
         if prompt is not None and prompt.is_mounted:
             prompt.remove()
+        if self._pending_update is not None:
+            pending, self._pending_update = self._pending_update, None
+            self.run_worker(self._show_update_prompt(pending), exit_on_error=False)
+        self._focus_default_target()
+
+    # ── Startup update check ────────────────────────────────────────────────────
+
+    async def _check_for_updates(self) -> None:
+        import drove.tui as _tui
+
+        if self._update_check_file is None:
+            return
+        info = await _tui.check_for_update(self._update_check_file)
+        if info is None or not self.is_running:
+            return
+        needs_project_prompt = (
+            self._project is not None and self._project_choice is None and not self._has_turns()
+        )
+        if self._project_prompt is not None or needs_project_prompt:
+            self._pending_update = info
+            return
+        await self._show_update_prompt(info)
+
+    async def _show_update_prompt(self, info: UpdateInfo) -> None:
+        if self._update_prompt is not None:
+            return
+        if (
+            self.is_generating
+            or self._active_approval is not None
+            or self._last_reply_at is not None
+            or self.screen is not self.screen_stack[0]
+        ):
+            self.notify(
+                f"Update available: drove {info.current_version} → {info.latest_version}. "
+                "Run drove upgrade.",
+                timeout=8,
+            )
+            return
+        try:
+            has_draft = bool(self.query_one("#user-input", ChatInput).text.strip())
+            slot = self.query_one("#approval-slot", Vertical)
+        except NoMatches:
+            return
+        prompt = UpdatePrompt(info, on_decide=self._decide_update, autofocus=not has_draft)
+        self._update_prompt = prompt
+        await slot.mount(prompt)
+        slot.add_class("visible")
+        self._update_status()
+        self._scroll_to_bottom()
+
+    def _dismiss_update_prompt(self) -> None:
+        prompt, self._update_prompt = self._update_prompt, None
+        if prompt is not None and prompt.is_mounted:
+            prompt.remove()
+        if self._active_approval is None and self._project_prompt is None:
+            try:
+                self.query_one("#approval-slot", Vertical).remove_class("visible")
+            except NoMatches:
+                pass
+
+    def _decide_update(self, choice: str) -> None:
+        self._dismiss_update_prompt()
+        if choice == "upgrade":
+            self.upgrade_requested = True
+            self.exit()
+            return
+        if choice == "disable":
+            if self._config_path is None:
+                self.notify("No config file was supplied; update checks disabled for this run.")
+            else:
+                try:
+                    set_config_value("check_updates", False, self._config_path)
+                except Exception:
+                    self._warn("Could not save check_updates to the config file.")
+                else:
+                    self.notify(
+                        "Update checks disabled. Re-enable with: drove config check_updates true"
+                    )
+        self._update_status()
         self._focus_default_target()
 
     def _project_details(self) -> str:
@@ -1970,6 +2061,9 @@ class ChatApp(App[None]):
             self.notify("Answer the project instructions question first: y load · n skip.")
             self._focus_default_target()
             return
+
+        if self._update_prompt is not None:
+            self._dismiss_update_prompt()
 
         if self._attachments and self._capabilities_model != self._model:
             # Look the model's capabilities up once, then submit again with the answer cached.
@@ -3576,7 +3670,11 @@ class ChatApp(App[None]):
     }
 
     def _next_hint(self) -> ChatHint | None:
-        if self._active_approval is not None or self._project_prompt is not None:
+        if (
+            self._active_approval is not None
+            or self._project_prompt is not None
+            or self._update_prompt is not None
+        ):
             # The open question owns Enter and Esc (Esc denies or skips), and its buttons
             # name their keys: a tip about sending or stopping would mislead.
             return None

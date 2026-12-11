@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.33.1 (2026-12-11)
+
 ### Fixed
 
 - The `install.sh` setup wizard no longer stops partway when a step fails: a model download

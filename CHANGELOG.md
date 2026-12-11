@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.34.0 (2026-12-11)
+
 ### Changed
 
 - `drove chat` and `drove chat -p` now compact the conversation automatically by default

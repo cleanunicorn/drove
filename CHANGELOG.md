@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.37.0 (2026-12-11)
+
 ### Changed
 
 - `drove chat`'s side pane now shows stats after every model request that ends in tool

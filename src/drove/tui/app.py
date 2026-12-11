@@ -320,6 +320,11 @@ def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int, wrap
     return row
 
 
+# Shorter first-to-last-token spans are a burst (a tool call parsed after generation and
+# sent at once), not a stream: tokens over that span would claim an absurd speed.
+MIN_GENERATION_SPAN_SECONDS = 0.05
+
+
 def _generation_tps(
     timings: dict[str, float],
     usage: dict[str, int],
@@ -332,7 +337,7 @@ def _generation_tps(
         return gen_tps
     completion_tokens = usage.get("completion_tokens")
     gen_elapsed = req_end - req_first if req_first is not None and req_end is not None else 0
-    if completion_tokens and gen_elapsed > 0:
+    if completion_tokens and gen_elapsed >= MIN_GENERATION_SPAN_SECONDS:
         return completion_tokens / gen_elapsed
     return None
 
@@ -522,7 +527,8 @@ class ChatApp(App[None]):
         # Side pane wanted (F2, /pane); shown only on terminals at least PANE_MIN_WIDTH wide.
         self._pane_wanted = False
         self._last_reply_at: datetime | None = None
-        self._last_reply_outcome = "Ended"  # or Stopped / Failed, for the side pane
+        # Or Stopped / Failed, or "Tool calls" mid-turn, for the side pane
+        self._last_reply_outcome = "Ended"
         if config_path is not None:
             try:
                 config = load_config(config_path)
@@ -3230,6 +3236,7 @@ class ChatApp(App[None]):
                 timings: dict[str, float] = {}
                 req_first = None
                 req_end = None
+                req_chunks = 0
                 overflow: ContextOverflowError | None = None
                 try:
                     async with aclosing(self._stream_chat(turn.history)) as stream:
@@ -3249,6 +3256,7 @@ class ChatApp(App[None]):
                                 timings = event["timings"]
                             elif event["kind"] == "thinking":
                                 chunk_count += 1
+                                req_chunks += 1
                                 turn.record["thinking"] = (
                                     turn.record.get("thinking", "") + event["chunk"]
                                 )
@@ -3257,6 +3265,7 @@ class ChatApp(App[None]):
                                 self._mark_event(turn, "thinking")
                             elif event["kind"] == "content":
                                 chunk_count += 1
+                                req_chunks += 1
                                 turn.record["content"] += event["chunk"]
                                 turn.bubble.finish_thinking()
                                 await turn.bubble.append_text(event["chunk"])
@@ -3301,11 +3310,11 @@ class ChatApp(App[None]):
                     continue
                 overflow_retried = False
                 req_end = float(_tui.time.monotonic())
-                self._last_usage = usage
                 last_timings = timings
-                self._update_status()
                 turn.bubble.finish_thinking()
                 if not tool_calls:
+                    self._last_usage = usage
+                    self._update_status()
                     self._commit_draft(turn)
                     successful = True
                     break
@@ -3316,9 +3325,10 @@ class ChatApp(App[None]):
                     req_end=req_end,
                     after_tools=had_tool_calls,
                     ttft=t_first - t_start if t_first is not None else None,
+                    # This request's own text chunks over its own stream, not the turn's.
                     speed=(
-                        chunk_count / (req_end - t_first)
-                        if chunk_count and t_first is not None and req_end > t_first
+                        req_chunks / (req_end - req_first)
+                        if req_chunks and req_first is not None and req_end > req_first
                         else None
                     ),
                 )

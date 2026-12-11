@@ -7,7 +7,8 @@
 - `drove chat`'s side pane now shows stats after every model request that ends in tool
   calls ("Tool calls HH:MM:SS"), instead of waiting for the whole turn to end. Tool-call
   tokens count as generated output, so a request that only writes tool calls reports its
-  generation speed and time to first token.
+  generation speed and time to first token. A turn whose first output is a tool call now
+  measures its time to first token from that tool call.
 
 ### Removed
 

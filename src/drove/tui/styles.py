@@ -307,6 +307,43 @@ ProjectContextPrompt .message {
 }
 #project-context-actions Button:focus { text-style: bold underline; }
 
+UpdatePrompt {
+    height: auto;
+    width: 100%;
+}
+UpdatePrompt .message {
+    margin: 0;
+    padding: 0;
+}
+#update-prompt-header {
+    color: $text-accent;
+    text-style: bold;
+    width: 100%;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#update-prompt-reason { color: $text-muted; }
+#update-prompt-actions {
+    height: auto;
+    width: 100%;
+}
+#update-prompt-actions Button {
+    width: auto;
+    min-width: 0;
+    height: 1;
+    border: none;
+    margin: 0 1 0 0;
+    padding: 0;
+    background: $panel;
+    color: $text;
+}
+#update-prompt-actions Button#upgrade { color: $text-success; text-style: bold; }
+#update-prompt-actions Button:hover, #update-prompt-actions Button:focus {
+    background: $boost;
+    color: $text-accent;
+}
+#update-prompt-actions Button:focus { text-style: bold underline; }
+
 /* ── Autocomplete, status, CLI composer, and single-line guidance ────────── */
 #autocomplete {
     display: none;

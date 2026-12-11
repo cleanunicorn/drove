@@ -404,6 +404,8 @@ src/drove/
   permissions.py       Staged chat approval editor (PermissionsModal): review tool
                        grants and stage changes; Apply scopes them to this
                        conversation (new/clear/model/session loads keep defaults)
+  update_check.py      24-hour cached GitHub release check for drove chat startup
+                       updates (atomic JSON cache, silent on offline/network errors)
   cli/                 Typer CLI: main.py (config, chat, observe, init),
                        models.py (list, download, add-tts, delete, info, config),
                        server.py (serve — default, status), integrate.py

@@ -30,6 +30,7 @@ DEFAULT_CHAT_HISTORY_FILE = Path.home() / ".local" / "share" / "drove" / "chat-h
 DEFAULT_OBSERVE_DIR = Path.home() / ".local" / "share" / "drove" / "observe"
 DEFAULT_PROMPT_CACHE_DIR = Path.home() / ".local" / "share" / "drove" / "prompt-cache"
 DEFAULT_SNAPSHOTS_DIR = Path.home() / ".local" / "share" / "drove" / "snapshots"
+DEFAULT_UPDATE_CHECK_FILE = Path.home() / ".local" / "share" / "drove" / "update-check.json"
 
 # Module-level mutable so load_config() can point to a custom path
 _config_path: Path = DEFAULT_CONFIG_PATH
@@ -187,6 +188,9 @@ class Config(BaseSettings):
     # and /diff can restore and show file changes; one private git repo per directory.
     snapshots: bool = True
     snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR
+    # drove chat: check GitHub for a newer drove release at most once every 24 hours.
+    check_updates: bool = True
+    update_check_file: Path = DEFAULT_UPDATE_CHECK_FILE
 
     # A factory, not an instance: DROVE_LLAMA_* is then read (and can fail) in
     # load_config() rather than at import time.
@@ -211,6 +215,7 @@ class Config(BaseSettings):
         "observe_dir",
         "prompt_cache_dir",
         "snapshots_dir",
+        "update_check_file",
         mode="before",
     )
     @classmethod
@@ -476,6 +481,8 @@ def write_default_config(
         "tui_reasoning": defaults.tui_reasoning,
         "snapshots": defaults.snapshots,
         "snapshots_dir": str(defaults.snapshots_dir),
+        "check_updates": defaults.check_updates,
+        "update_check_file": str(defaults.update_check_file),
         "llama_server": {
             k: v for k, v in defaults.llama_server.model_dump().items() if v is not None
         },

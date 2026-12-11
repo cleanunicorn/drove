@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Setting an auto-compaction threshold in `drove chat` (`/autocompact 80%` or
+  `/autocompact 0.8`) now also turns auto-compaction on, and saves it on for later
+  sessions, instead of only storing the threshold while it stayed off.
+
 ### Fixed
 
 - The `install.sh` setup wizard no longer stops partway when a step fails: a model download

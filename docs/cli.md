@@ -757,10 +757,13 @@ reply to finish or stop. A failed or empty summary leaves the conversation uncha
 and pauses queued messages.
 
 To compact automatically, run **`/autocompact on`** (or `/autocompact on 75%` to enable
-and set the threshold at once; `/autocompact off` disables it, `/autocompact 0.8` or
-`/autocompact 80%` changes the threshold, and `/autocompact` with no arguments shows the
-current setting). The choice is saved to `tui_auto_compact` and
-`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). It is
+and set the threshold at once; `/autocompact 0.8` or `/autocompact 80%` also turns it on
+at that threshold, `/autocompact off` disables it, and `/autocompact` with no arguments
+shows the current setting). The choice is saved to `tui_auto_compact` and
+`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md), so it
+applies to every later chat session and to `drove chat -p` (unless a
+`DROVE_TUI_AUTO_COMPACT` or `DROVE_TUI_AUTO_COMPACT_THRESHOLD` environment variable
+overrides it); to set it outside a chat, run `drove config tui_auto_compact true`. It is
 checked at two points:
 
 - **During a reply**, after each round of tool calls: when the last reported usage plus

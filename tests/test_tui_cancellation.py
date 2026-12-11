@@ -9,6 +9,7 @@ import pytest
 from textual.widgets import Button, Label
 
 from drove.sessions import load_session, new_session
+from drove.tools import ToolStopped
 from drove.tui import (
     ChatApp,
     ChatInput,
@@ -16,6 +17,7 @@ from drove.tui import (
     Message,
     QueuedMessage,
     SessionPicker,
+    ToolCallEntry,
     ToolConfirmationModal,
 )
 
@@ -348,6 +350,66 @@ async def test_stop_waits_for_running_tool_and_pairs_remaining_calls(tmp_path, m
             assert saved.messages == app._history
     finally:
         release.set()
+
+
+async def test_escape_stops_a_running_shell_command(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    stops = []
+
+    def execute(name, args, on_output=None, *, context):
+        stops.append(context.stop)
+        loop.call_soon_threadsafe(started.set)
+        # Stands in for a long script: only the stop signal ends it.
+        assert context.stop.wait(3)
+        return ToolStopped("Error: the user stopped the command.")
+
+    async def stream(messages):
+        yield {
+            "kind": "tool_call",
+            "index": 0,
+            "id": "c1",
+            "name": "shell_execute",
+            "arguments": '{"command": "sleep 30"}',
+        }
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", execute)
+    background = []
+    monkeypatch.setattr("drove.tui.app.stop_background_tasks", lambda: background.append(1) or 0)
+    app._allow_all = True
+    try:
+        async with app.run_test() as pilot:
+            await submit(app, pilot, "run it")
+            await asyncio.wait_for(started.wait(), 2)
+            await pilot.press("escape")
+            await wait_idle(app, pilot)
+            assert stops[0].is_set()
+            assert background  # background commands are stopped with the reply
+            assert app._history[1]["stopped"]
+            assert app._history[2]["content"] == "Error: the user stopped the command."
+            entry = app.query(ToolCallEntry).last()
+            assert entry.state == "interrupted"
+            assert "shell_execute stopped" in entry._title_text()
+    finally:
+        for stop in stops:
+            stop.set()
+
+
+async def test_idle_escape_stops_background_commands(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    counts = iter([2, 0])
+    monkeypatch.setattr("drove.tui.app.background_tasks_running", lambda: True)
+    monkeypatch.setattr("drove.tui.app.stop_background_tasks", lambda: next(counts))
+    notices = []
+    monkeypatch.setattr(app, "notify", lambda message, **kwargs: notices.append(message))
+    async with app.run_test() as pilot:
+        await pilot.press("escape")
+        assert notices == ["Stopped 2 background commands"]
+        await pilot.press("escape")  # none left: nothing to say
+        assert notices == ["Stopped 2 background commands"]
+        assert app.is_running
 
 
 async def test_queue_is_visible_removable_and_resumes_fifo(tmp_path, monkeypatch):

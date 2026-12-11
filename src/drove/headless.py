@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,7 +44,13 @@ from drove.tool_policy import (
     is_local_endpoint,
     read_roots,
 )
-from drove.tools import OriginApproval, ToolContext, ToolFailure, execute_tool
+from drove.tools import (
+    OriginApproval,
+    ToolContext,
+    ToolFailure,
+    execute_tool,
+    stop_background_tasks,
+)
 from drove.tui.previews import _context_used
 from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
 
@@ -255,6 +262,7 @@ class _Agent:
         self.out.progress(f"running {name} {_preview(arguments)}")
         grant = decision.grant
         origins, internal_origins = fetch_origins(self.policy, grant)
+        stop = threading.Event()
         context = ToolContext(
             cwd=self.run.cwd,
             read_roots=read_roots(name, self.policy, grant),
@@ -264,9 +272,11 @@ class _Agent:
             approved_origins=origins,
             internal_origins=internal_origins,
             approve_origin=_origin_approver(self.run, self.out),
+            stop=stop,
         )
-        # A started tool cannot be undone: on interrupt, wait for it and keep its real
-        # result, as the TUI does, so a resumed session never misstates what ran.
+        # A started tool cannot be undone: on interrupt, kill a running shell command,
+        # wait for the tool and keep its real result, as the TUI does, so a resumed
+        # session never misstates what ran.
         task = asyncio.ensure_future(
             asyncio.to_thread(execute_tool, name, arguments, context=context)
         )
@@ -278,6 +288,7 @@ class _Agent:
                 except asyncio.CancelledError:
                     if task.done() and task.cancelled():
                         raise
+                    stop.set()
                     if not self.interrupted:
                         self.out.note(f"interrupted; waiting for {name} to finish")
                     self.interrupted = True
@@ -419,6 +430,7 @@ async def run_headless(
         await agent.turn()
     except asyncio.CancelledError, KeyboardInterrupt:
         status, code, message = "interrupted", EXIT_INTERRUPTED, "Interrupted."
+        stop_background_tasks()  # in their own process groups, they would outlive the run
     except Exception as exc:
         status, code, message = "error", EXIT_ERROR, _chat_error(exc, run.base_url)
     if code != EXIT_OK:

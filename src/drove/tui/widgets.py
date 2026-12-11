@@ -182,6 +182,8 @@ class ToolCallEntry(Vertical):
             return f"⊘ {name} denied{spaced}"
         if self.state == "stopped":
             return f"⊘ {name} not run{spaced}"
+        if self.state == "interrupted":
+            return f"⊘ {name} stopped{spaced}"
         stat = self.diff[0] if self.diff is not None else None
         preview = summarize_result(name, self.result or "", diff_stat=stat)
         mark = {"done": "✓ ", "failed": "✗ "}.get(self.state, "⚙ ")

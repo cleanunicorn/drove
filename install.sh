@@ -6,6 +6,11 @@
 #   ./install.sh --no-wizard         # install drove only (non-interactive)
 #   ./install.sh --wizard-only       # run the setup wizard using an existing install
 #   curl -LsSf https://raw.githubusercontent.com/cleanunicorn/drove/main/install.sh | bash
+#
+# Everything runs from main(), called on the last line: with `curl ... | bash`
+# the shell has then read the whole script before running any of it, so a
+# truncated download runs nothing and no child process can read the rest of
+# the script from stdin.
 
 set -euo pipefail
 
@@ -32,34 +37,40 @@ Options:
 EOF
 }
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --no-wizard|--non-interactive)
-            RUN_WIZARD=0
-            shift
-            ;;
-        --wizard-only)
-            RUN_INSTALL=0
-            shift
-            ;;
-        --repo-dir)
-            if [ $# -lt 2 ]; then
-                echo "[drove] error: --repo-dir requires a directory argument" >&2
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --no-wizard|--non-interactive)
+                RUN_WIZARD=0
+                shift
+                ;;
+            --wizard-only)
+                RUN_INSTALL=0
+                shift
+                ;;
+            --repo-dir)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "[drove] error: --repo-dir requires a directory argument" >&2
+                    exit 1
+                fi
+                REPO_DIR="$2"
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                echo "[drove] error: unknown option '$1' (try --help)" >&2
                 exit 1
-            fi
-            REPO_DIR="$2"
-            shift 2
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            echo "[drove] error: unknown option '$1' (try --help)" >&2
-            exit 1
-            ;;
-    esac
-done
+                ;;
+        esac
+    done
+    if [ "$RUN_INSTALL" -eq 0 ] && [ "$RUN_WIZARD" -eq 0 ]; then
+        echo "[drove] error: --wizard-only and --no-wizard together leave nothing to do" >&2
+        exit 1
+    fi
+}
 
 # ── Formatting helpers ─────────────────────────────────────────────────────────
 
@@ -89,34 +100,39 @@ step()    { printf "\n%s── %s ──%s\n" "$BOLD" "$*" "$RESET"; }
 
 # ── OS & interactive input detection ───────────────────────────────────────────
 
-OS_NAME="$(uname -s)"
-ARCH_NAME="$(uname -m)"
-
-case "$OS_NAME" in
-    Linux|Darwin) ;;
-    *)
-        err "unsupported OS '$OS_NAME' — only Linux and macOS are supported."
-        exit 1
-        ;;
-esac
-
+OS_NAME=""
 IS_APPLE_SILICON=0
-if [ "$OS_NAME" = "Darwin" ] && { [ "$ARCH_NAME" = "arm64" ] || [ "$ARCH_NAME" = "aarch64" ]; }; then
-    IS_APPLE_SILICON=1
-fi
-
-# Resolve where interactive answers come from (supports `curl ... | bash` via /dev/tty,
-# and test harnesses via DROVE_TTY).
 TTY_IN=""
-if [ "${DROVE_TTY:-}" = "none" ]; then
-    TTY_IN=""
-elif [ -n "${DROVE_TTY:-}" ]; then
-    TTY_IN="$DROVE_TTY"
-elif [ -t 0 ]; then
-    TTY_IN="/dev/stdin"
-elif ( exec < /dev/tty ) 2>/dev/null; then
-    TTY_IN="/dev/tty"
-fi
+
+detect_environment() {
+    OS_NAME="$(uname -s)"
+    local arch_name
+    arch_name="$(uname -m)"
+
+    case "$OS_NAME" in
+        Linux|Darwin) ;;
+        *)
+            err "unsupported OS '$OS_NAME' — only Linux and macOS are supported."
+            exit 1
+            ;;
+    esac
+
+    if [ "$OS_NAME" = "Darwin" ] && { [ "$arch_name" = "arm64" ] || [ "$arch_name" = "aarch64" ]; }; then
+        IS_APPLE_SILICON=1
+    fi
+
+    # Where interactive answers come from: the terminal (also under `curl ... | bash`,
+    # via /dev/tty), or a file of answers from a test harness via DROVE_TTY.
+    if [ "${DROVE_TTY:-}" = "none" ]; then
+        TTY_IN=""
+    elif [ -n "${DROVE_TTY:-}" ]; then
+        TTY_IN="$DROVE_TTY"
+    elif [ -t 0 ]; then
+        TTY_IN="/dev/stdin"
+    elif ( exec < /dev/tty ) 2>/dev/null; then
+        TTY_IN="/dev/tty"
+    fi
+}
 
 prompt_line() {
     local prompt_text="$1"
@@ -151,16 +167,42 @@ prompt_yn() {
     done
 }
 
+# prompt_choice PROMPT MAX DEFAULT — ask until the answer is a number in 1..MAX.
+prompt_choice() {
+    local prompt_text="$1"
+    local max="$2"
+    local default_val="$3"
+    while true; do
+        local ans
+        ans="$(prompt_line "$prompt_text" "$default_val")"
+        case "$ans" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "${#ans}" -le 3 ] && [ "$((10#$ans))" -ge 1 ] && [ "$((10#$ans))" -le "$max" ]; then
+                    printf "%d" "$((10#$ans))"
+                    return 0
+                fi
+                ;;
+        esac
+        warn "Please enter a number from 1 to $max."
+    done
+}
+
 # ── Locate or clone repository ─────────────────────────────────────────────────
 
-SCRIPT_DIR=""
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -e "${BASH_SOURCE[0]}" ]; then
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fi
+WORK_REPO=""
 
-if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Makefile" ] && [ -f "$SCRIPT_DIR/pyproject.toml" ]; then
-    WORK_REPO="$SCRIPT_DIR"
-else
+locate_repo() {
+    local script_dir=""
+    if [ -n "${BASH_SOURCE[0]:-}" ] && [ -e "${BASH_SOURCE[0]}" ]; then
+        script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    fi
+
+    if [ -n "$script_dir" ] && [ -f "$script_dir/Makefile" ] && [ -f "$script_dir/pyproject.toml" ]; then
+        WORK_REPO="$script_dir"
+        return 0
+    fi
+
     if ! command -v git >/dev/null 2>&1; then
         err "git is required to download drove. Install git and re-run."
         exit 1
@@ -171,253 +213,301 @@ else
     fi
     if [ -d "$REPO_DIR/.git" ] && [ -f "$REPO_DIR/Makefile" ]; then
         info "Updating existing drove checkout in $REPO_DIR ..."
-        git -C "$REPO_DIR" fetch --quiet origin main || warn "git fetch failed; continuing with local checkout."
-        git -C "$REPO_DIR" merge --ff-only --quiet origin/main 2>/dev/null || true
+        if ! git -C "$REPO_DIR" fetch --quiet origin main; then
+            warn "git fetch failed; installing the existing checkout in $REPO_DIR."
+        elif ! git -C "$REPO_DIR" merge --ff-only --quiet origin/main 2>/dev/null; then
+            warn "$REPO_DIR has local changes or commits and could not be fast-forwarded;"
+            warn "installing it as-is. Remove the directory to start from a fresh clone."
+        fi
+    elif [ -e "$REPO_DIR" ] && [ -n "$(ls -A "$REPO_DIR" 2>/dev/null)" ]; then
+        err "$REPO_DIR exists but is not a drove checkout."
+        err "Remove it, or choose another location with --repo-dir <dir>."
+        exit 1
     else
         info "Cloning drove into $REPO_DIR ..."
         mkdir -p "$(dirname "$REPO_DIR")"
         git clone "$REPO_URL" "$REPO_DIR"
     fi
     WORK_REPO="$REPO_DIR"
-fi
+}
 
 # ── Install drove CLI ──────────────────────────────────────────────────────────
 
 ORIGINAL_PATH="$PATH"
+DROVE_BIN="${DROVE_BIN:-}"
 
-if [ "$RUN_INSTALL" -eq 1 ]; then
+install_cli() {
     step "Installing drove CLI"
-    "$MAKE_BIN" -C "$WORK_REPO" install
-fi
+    # uv's installer puts uv in ~/.local/bin, which a fresh shell may not have on
+    # PATH yet: show it to make so a re-run reuses uv instead of reinstalling it.
+    local make_path="$PATH"
+    if ! command -v uv >/dev/null 2>&1 && [ -x "$HOME/.local/bin/uv" ]; then
+        make_path="$HOME/.local/bin:$PATH"
+    fi
+    PATH="$make_path" "$MAKE_BIN" -C "$WORK_REPO" install
+}
 
-# Ensure uv/drove bin directories are on PATH for the remainder of this script.
-export PATH="$HOME/.local/bin:$PATH"
-if command -v uv >/dev/null 2>&1; then
-    UV_BIN_DIR="$(uv tool dir --bin 2>/dev/null || printf "%s/.local/bin" "$HOME")"
-    case ":$PATH:" in
-        *":$UV_BIN_DIR:"*) ;;
-        *) export PATH="$UV_BIN_DIR:$PATH" ;;
+path_hint() {
+    local bin_dir
+    bin_dir="$(dirname "$DROVE_BIN")"
+    case ":$ORIGINAL_PATH:" in
+        *":$bin_dir:"*) ;;
+        *)
+            printf "\n"
+            warn "$bin_dir is not in your shell's default PATH yet."
+            printf "  Add it to your shell profile (~/.bashrc, ~/.zshrc, etc.):\n"
+            printf "    export PATH=\"%s:\$PATH\"\n" "$bin_dir"
+            ;;
     esac
-else
-    UV_BIN_DIR="$HOME/.local/bin"
-fi
+}
 
-if [ -z "${DROVE_BIN:-}" ]; then
+find_drove() {
+    # Ensure uv/drove bin directories are on PATH for the remainder of this script.
+    export PATH="$HOME/.local/bin:$PATH"
+    local uv_bin_dir="$HOME/.local/bin"
+    if command -v uv >/dev/null 2>&1; then
+        uv_bin_dir="$(uv tool dir --bin 2>/dev/null || printf "%s/.local/bin" "$HOME")"
+        case ":$PATH:" in
+            *":$uv_bin_dir:"*) ;;
+            *) export PATH="$uv_bin_dir:$PATH" ;;
+        esac
+    fi
+
+    if [ -n "$DROVE_BIN" ]; then
+        return 0
+    fi
     if command -v drove >/dev/null 2>&1; then
         DROVE_BIN="$(command -v drove)"
-    elif [ -x "$UV_BIN_DIR/drove" ]; then
-        DROVE_BIN="$UV_BIN_DIR/drove"
+    elif [ -x "$uv_bin_dir/drove" ]; then
+        DROVE_BIN="$uv_bin_dir/drove"
     elif [ -x "$HOME/.local/share/uv/tools/drove/bin/drove" ]; then
         DROVE_BIN="$HOME/.local/share/uv/tools/drove/bin/drove"
+    elif [ "$RUN_INSTALL" -eq 0 ]; then
+        err "drove is not installed yet. Run ./install.sh without --wizard-only first."
+        exit 1
     else
         err "drove binary not found after installation."
         exit 1
     fi
-fi
-
-ok "CLI ready: $("$DROVE_BIN" --version 2>/dev/null || printf "%s" "$DROVE_BIN")"
-
-if [ "$RUN_WIZARD" -eq 0 ]; then
-    info "Installation finished (--no-wizard)."
-    exit 0
-fi
-
-if [ -z "$TTY_IN" ]; then
-    info "No interactive terminal detected; skipping setup wizard."
-    info "Run './install.sh --wizard-only' from a terminal anytime to configure drove."
-    exit 0
-fi
-
-exec 3< "$TTY_IN"
+}
 
 # ── Interactive Setup Wizard ───────────────────────────────────────────────────
 
-printf "\n%sWelcome to the drove setup wizard!%s\n" "$BOLD" "$RESET"
-printf "%sPress Enter at any prompt to accept the recommended default.%s\n" "$DIM" "$RESET"
-
-# Step 1/6: llama.cpp backend
-step "Step 1/6 · Local inference backend (llama.cpp)"
-if command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1; then
-    ok "llama-server already installed: $(command -v llama-server)"
-else
-    if [ "$IS_APPLE_SILICON" -eq 1 ]; then
-        info "Apple Silicon MLX (mlx-lm) is already installed for native MLX models."
-        if prompt_yn "Also install llama-server (llama.cpp) for GGUF models?" "Y"; then
-            "$MAKE_BIN" -C "$WORK_REPO" install-llama LLAMA_FORCE=1 \
-                || warn "llama.cpp setup needs attention (see hint above); continuing wizard."
-        fi
-    else
-        if prompt_yn "llama-server was not found (or could not start). Install llama.cpp now?" "Y"; then
-            "$MAKE_BIN" -C "$WORK_REPO" install-llama LLAMA_FORCE=1 \
-                || warn "llama.cpp setup needs attention (see hint above); continuing wizard."
-        fi
-    fi
-fi
-
-# Step 2/6: Configuration & hardware auto-tuning
-step "Step 2/6 · Configuration & hardware tuning"
-CONFIG_PATH="${DROVE_CONFIG:-$HOME/.config/drove/config.toml}"
-if [ ! -f "$CONFIG_PATH" ]; then
-    if prompt_yn "Create hardware-tuned config at $CONFIG_PATH (drove init --auto-tune)?" "Y"; then
-        "$DROVE_BIN" init --auto-tune
-    else
-        "$DROVE_BIN" init
-    fi
-else
-    ok "Existing config found: $CONFIG_PATH"
-    if prompt_yn "Re-initialize config with hardware auto-tuning (--force --auto-tune)?" "N"; then
-        "$DROVE_BIN" init --force --auto-tune
-    fi
-fi
-
-CUSTOM_MODELS_DIR="$(prompt_line "  Existing local .gguf models folder (leave blank to keep default): " "")"
-if [ -n "$CUSTOM_MODELS_DIR" ]; then
-    # Expand leading ~/
-    CUSTOM_MODELS_DIR="${CUSTOM_MODELS_DIR/#\~/$HOME}"
-    mkdir -p "$CUSTOM_MODELS_DIR"
-    "$DROVE_BIN" config models_dir "$CUSTOM_MODELS_DIR"
-    ok "Set models_dir = $CUSTOM_MODELS_DIR"
-fi
-
-# Step 3/6: Check installation with drove doctor
-step "Step 3/6 · Verify installation (drove doctor)"
-if prompt_yn "Run 'drove doctor' to check hardware and backend readiness?" "Y"; then
-    "$DROVE_BIN" doctor || warn "'drove doctor' reported warnings — review the hints above."
-fi
-
-# Step 4/6: Download a starter model
-step "Step 4/6 · Download a starter model"
+CONFIG_EXISTED=0
 DOWNLOADED_CHAT_MODEL=""
-
-if [ "$IS_APPLE_SILICON" -eq 1 ]; then
-    cat <<'EOF'
-  Choose a starter model to download:
-    1) Qwen3-8B GGUF        (unsloth/Qwen3-8B-GGUF:Q4_K_M, ~5 GB, named 'qwen') [default]
-    2) Qwen3-8B Apple MLX   (mlx-community/Qwen3-8B-4bit, ~4.5 GB, named 'qwen-mlx')
-    3) Qwen3-0.6B GGUF      (unsloth/Qwen3-0.6B-GGUF:Q4_K_M, ~0.5 GB quick test, named 'qwen-tiny')
-    4) Parakeet STT ONNX    (istupakov/parakeet-tdt-0.6b-v3-onnx, speech-to-text, named 'parakeet')
-    5) Custom Hugging Face repo (org/repo[:QUANT])
-    6) Skip model download for now
-EOF
-    MODEL_CHOICE="$(prompt_line "  Selection [1-6] (default: 1): " "1")"
-    case "$MODEL_CHOICE" in
-        1)
-            "$DROVE_BIN" models download -y "unsloth/Qwen3-8B-GGUF:Q4_K_M" --name "qwen"
-            DOWNLOADED_CHAT_MODEL="qwen"
-            ;;
-        2)
-            "$DROVE_BIN" models download -y "mlx-community/Qwen3-8B-4bit" --name "qwen-mlx"
-            DOWNLOADED_CHAT_MODEL="qwen-mlx"
-            ;;
-        3)
-            "$DROVE_BIN" models download -y "unsloth/Qwen3-0.6B-GGUF:Q4_K_M" --name "qwen-tiny"
-            DOWNLOADED_CHAT_MODEL="qwen-tiny"
-            ;;
-        4)
-            "$DROVE_BIN" models download -y "istupakov/parakeet-tdt-0.6b-v3-onnx" --name "parakeet"
-            ;;
-        5)
-            CUSTOM_REF="$(prompt_line "  Hugging Face repo (e.g. unsloth/Qwen3-8B-GGUF:Q4_K_M): " "")"
-            if [ -n "$CUSTOM_REF" ]; then
-                CUSTOM_NAME="$(prompt_line "  Local alias (optional, Enter for default): " "")"
-                if [ -n "$CUSTOM_NAME" ]; then
-                    "$DROVE_BIN" models download -y "$CUSTOM_REF" --name "$CUSTOM_NAME" <&3
-                    DOWNLOADED_CHAT_MODEL="$CUSTOM_NAME"
-                else
-                    "$DROVE_BIN" models download -y "$CUSTOM_REF" <&3
-                fi
-            fi
-            ;;
-        *)
-            info "Skipping model download."
-            ;;
-    esac
-else
-    cat <<'EOF'
-  Choose a starter model to download:
-    1) Qwen3-8B GGUF        (unsloth/Qwen3-8B-GGUF:Q4_K_M, ~5 GB, 8+ GB RAM/VRAM, named 'qwen') [default]
-    2) Qwen3-0.6B GGUF      (unsloth/Qwen3-0.6B-GGUF:Q4_K_M, ~0.5 GB quick test, named 'qwen-tiny')
-    3) Parakeet STT ONNX    (istupakov/parakeet-tdt-0.6b-v3-onnx, speech-to-text, named 'parakeet')
-    4) Custom Hugging Face repo (org/repo[:QUANT])
-    5) Skip model download for now
-EOF
-    MODEL_CHOICE="$(prompt_line "  Selection [1-5] (default: 1): " "1")"
-    case "$MODEL_CHOICE" in
-        1)
-            "$DROVE_BIN" models download -y "unsloth/Qwen3-8B-GGUF:Q4_K_M" --name "qwen"
-            DOWNLOADED_CHAT_MODEL="qwen"
-            ;;
-        2)
-            "$DROVE_BIN" models download -y "unsloth/Qwen3-0.6B-GGUF:Q4_K_M" --name "qwen-tiny"
-            DOWNLOADED_CHAT_MODEL="qwen-tiny"
-            ;;
-        3)
-            "$DROVE_BIN" models download -y "istupakov/parakeet-tdt-0.6b-v3-onnx" --name "parakeet"
-            ;;
-        4)
-            CUSTOM_REF="$(prompt_line "  Hugging Face repo (e.g. unsloth/Qwen3-8B-GGUF:Q4_K_M): " "")"
-            if [ -n "$CUSTOM_REF" ]; then
-                CUSTOM_NAME="$(prompt_line "  Local alias (optional, Enter for default): " "")"
-                if [ -n "$CUSTOM_NAME" ]; then
-                    "$DROVE_BIN" models download -y "$CUSTOM_REF" --name "$CUSTOM_NAME" <&3
-                    DOWNLOADED_CHAT_MODEL="$CUSTOM_NAME"
-                else
-                    "$DROVE_BIN" models download -y "$CUSTOM_REF" <&3
-                fi
-            fi
-            ;;
-        *)
-            info "Skipping model download."
-            ;;
-    esac
-fi
-
-if [ -n "$DOWNLOADED_CHAT_MODEL" ]; then
-    if prompt_yn "Set '$DOWNLOADED_CHAT_MODEL' as your default_model?" "Y"; then
-        "$DROVE_BIN" config default_model "$DOWNLOADED_CHAT_MODEL"
-        ok "Set default_model = $DOWNLOADED_CHAT_MODEL"
-    fi
-fi
-
-# Step 5/6: Background service startup
-step "Step 5/6 · Background service startup"
 SERVICE_STARTED=0
-SERVICE_KIND="systemd user service"
-HAS_SERVICE_MANAGER=0
 
-if [ "${DROVE_HAS_SERVICE_MANAGER:-}" = "1" ]; then
-    HAS_SERVICE_MANAGER=1
-elif [ "${DROVE_HAS_SERVICE_MANAGER:-}" = "0" ]; then
-    HAS_SERVICE_MANAGER=0
-elif [ "$OS_NAME" = "Darwin" ]; then
-    SERVICE_KIND="launchd user agent"
-    if command -v launchctl >/dev/null 2>&1; then
-        HAS_SERVICE_MANAGER=1
+wizard_backend() {
+    step "Step 1/6 · Local inference backend (llama.cpp)"
+    if command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1; then
+        ok "llama-server already installed: $(command -v llama-server)"
+        return 0
     fi
-elif command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-    HAS_SERVICE_MANAGER=1
-fi
+    local question="llama-server was not found (or could not start). Install llama.cpp now?"
+    if [ "$IS_APPLE_SILICON" -eq 1 ]; then
+        info "Native MLX models run through mlx-lm, which drove installs on Apple Silicon."
+        question="Also install llama-server (llama.cpp) for GGUF models?"
+    fi
+    if prompt_yn "$question" "Y"; then
+        "$MAKE_BIN" -C "$WORK_REPO" install-llama LLAMA_FORCE=1 \
+            || warn "llama.cpp setup needs attention (see hint above); continuing wizard."
+    fi
+}
 
-if [ "$HAS_SERVICE_MANAGER" -eq 0 ]; then
-    info "No active $SERVICE_KIND session detected (container or non-systemd host)."
-    info "Skipping background service setup — start drove in the foreground with 'drove serve --host 127.0.0.1'."
-elif prompt_yn "Start drove automatically in the background ($SERVICE_KIND)?" "Y"; then
-    cat <<'EOF'
-  Choose where the background server should listen:
-    1) 127.0.0.1 — this machine only (recommended)
-    2) 0.0.0.0   — all network interfaces (LAN access; drove has no API auth)
-EOF
-    BIND_CHOICE="$(prompt_line "  Selection [1-2] (default: 1): " "1")"
-    if [ "$BIND_CHOICE" = "2" ]; then
-        "$DROVE_BIN" config listen_host "0.0.0.0"
+wizard_config() {
+    step "Step 2/6 · Configuration & hardware tuning"
+    local config_path="${DROVE_CONFIG:-$HOME/.config/drove/config.toml}"
+    if [ ! -f "$config_path" ]; then
+        if prompt_yn "Create hardware-tuned config at $config_path (drove init --auto-tune)?" "Y"; then
+            "$DROVE_BIN" init --auto-tune || warn "'drove init' did not create a new config."
+        else
+            "$DROVE_BIN" init || warn "'drove init' did not create a new config."
+        fi
     else
-        "$DROVE_BIN" config listen_host "127.0.0.1"
+        CONFIG_EXISTED=1
+        ok "Existing config found: $config_path"
+        if prompt_yn "Re-initialize config with hardware auto-tuning (--force --auto-tune)?" "N"; then
+            "$DROVE_BIN" init --force --auto-tune || warn "'drove init --force' failed; keeping the existing config."
+        fi
     fi
+
+    local models_dir
+    models_dir="$(prompt_line "  Models folder, e.g. one with your .gguf files (Enter keeps the current one): " "")"
+    if [ -z "$models_dir" ]; then
+        return 0
+    fi
+    case "$models_dir" in
+        "~") models_dir="$HOME" ;;
+        "~/"*) models_dir="$HOME/${models_dir#"~/"}" ;;
+    esac
+    # Store an absolute path: a relative one would resolve against whatever
+    # directory drove (or its background service) is started from.
+    if ! mkdir -p "$models_dir" || ! models_dir="$(cd "$models_dir" && pwd)"; then
+        warn "Could not create '$models_dir'; keeping the current models folder."
+        return 0
+    fi
+    if "$DROVE_BIN" config models_dir "$models_dir"; then
+        ok "Set models_dir = $models_dir"
+    else
+        warn "Could not set models_dir; keeping the current models folder."
+    fi
+}
+
+wizard_doctor() {
+    step "Step 3/6 · Verify installation (drove doctor)"
+    if prompt_yn "Run 'drove doctor' to check hardware and backend readiness?" "Y"; then
+        "$DROVE_BIN" doctor || warn "'drove doctor' reported warnings — review the hints above."
+    fi
+}
+
+# download_model REF NAME IS_CHAT [-y] — failures warn; the wizard carries on.
+download_model() {
+    local ref="$1" name="$2" is_chat="$3"
+    shift 3
+    local args=(models download "$@" "$ref")
+    if [ -n "$name" ]; then
+        args+=(--name "$name")
+    fi
+    if "$DROVE_BIN" "${args[@]}"; then
+        # A cancelled quantization picker also exits 0: only a model drove now
+        # has can become the default.
+        if [ "$is_chat" -eq 1 ] && [ -n "$name" ] \
+            && "$DROVE_BIN" models info "$name" >/dev/null 2>&1; then
+            DOWNLOADED_CHAT_MODEL="$name"
+        fi
+    else
+        warn "Download of $ref did not finish. Retry later with:"
+        warn "  drove ${args[*]}"
+    fi
+}
+
+wizard_model() {
+    step "Step 4/6 · Download a starter model"
+    # One row per starter: label|repo reference|local name|chat model (1) or not (0).
+    local starters=(
+        "Qwen3-8B GGUF        (unsloth/Qwen3-8B-GGUF:Q4_K_M, ~5 GB, 8+ GB RAM/VRAM, named 'qwen')|unsloth/Qwen3-8B-GGUF:Q4_K_M|qwen|1"
+    )
+    if [ "$IS_APPLE_SILICON" -eq 1 ]; then
+        starters+=("Qwen3-8B Apple MLX   (mlx-community/Qwen3-8B-4bit, ~4.5 GB, named 'qwen-mlx')|mlx-community/Qwen3-8B-4bit|qwen-mlx|1")
+    fi
+    starters+=(
+        "Qwen3-0.6B GGUF      (unsloth/Qwen3-0.6B-GGUF:Q4_K_M, ~0.5 GB quick test, named 'qwen-tiny')|unsloth/Qwen3-0.6B-GGUF:Q4_K_M|qwen-tiny|1"
+        "Parakeet STT ONNX    (istupakov/parakeet-tdt-0.6b-v3-onnx, speech-to-text, named 'parakeet')|istupakov/parakeet-tdt-0.6b-v3-onnx|parakeet|0"
+    )
+    local count=${#starters[@]}
+    local custom=$((count + 1))
+    local skip=$((count + 2))
+
+    printf "  Choose a starter model to download:\n"
+    local i=1 row
+    for row in "${starters[@]}"; do
+        if [ "$i" -eq 1 ]; then
+            printf "    %d) %s [default]\n" "$i" "${row%%|*}"
+        else
+            printf "    %d) %s\n" "$i" "${row%%|*}"
+        fi
+        i=$((i + 1))
+    done
+    printf "    %d) Custom Hugging Face repo (org/repo[:QUANT])\n" "$custom"
+    printf "    %d) Skip model download for now\n" "$skip"
+
+    local choice
+    choice="$(prompt_choice "  Selection [1-$skip] (default: 1): " "$skip" "1")"
+    if [ "$choice" -le "$count" ]; then
+        local rest ref name is_chat
+        rest="${starters[$((choice - 1))]#*|}"
+        ref="${rest%%|*}"
+        rest="${rest#*|}"
+        name="${rest%%|*}"
+        is_chat="${rest#*|}"
+        download_model "$ref" "$name" "$is_chat" -y
+    elif [ "$choice" -eq "$custom" ]; then
+        local custom_ref custom_name
+        custom_ref="$(prompt_line "  Hugging Face repo (e.g. unsloth/Qwen3-8B-GGUF:Q4_K_M): " "")"
+        if [ -z "$custom_ref" ]; then
+            info "No repo given; skipping model download."
+        else
+            custom_name="$(prompt_line "  Local alias (optional, Enter for default): " "")"
+            # No -y: drove confirms the size and, without :QUANT, lets you pick one.
+            download_model "$custom_ref" "$custom_name" 1
+        fi
+    else
+        info "Skipping model download."
+    fi
+
+    if [ -n "$DOWNLOADED_CHAT_MODEL" ]; then
+        if prompt_yn "Set '$DOWNLOADED_CHAT_MODEL' as your default_model?" "Y"; then
+            if "$DROVE_BIN" config default_model "$DOWNLOADED_CHAT_MODEL"; then
+                ok "Set default_model = $DOWNLOADED_CHAT_MODEL"
+            else
+                warn "Could not set default_model."
+            fi
+        fi
+    fi
+}
+
+choose_listen_host() {
+    # Offer to keep only a host the user chose themselves: `drove init` writes
+    # 0.0.0.0, and Enter must not silently keep the server open to the network.
+    local current=""
+    if [ "$CONFIG_EXISTED" -eq 1 ]; then
+        current="$("$DROVE_BIN" config listen_host 2>/dev/null || true)"
+    fi
+    case "$current" in
+        127.0.0.1|0.0.0.0) current="" ;;
+    esac
+    printf "  Choose where the background server should listen:\n"
+    printf "    1) 127.0.0.1 — this machine only (recommended)\n"
+    printf "    2) 0.0.0.0   — all network interfaces (LAN access; drove has no API auth)\n"
+    local choice
+    if [ -n "$current" ]; then
+        printf "    3) keep the current setting (%s)\n" "$current"
+        choice="$(prompt_choice "  Selection [1-3] (default: 3): " 3 3)"
+    else
+        choice="$(prompt_choice "  Selection [1-2] (default: 1): " 2 1)"
+    fi
+    case "$choice" in
+        1) "$DROVE_BIN" config listen_host "127.0.0.1" || warn "Could not set listen_host." ;;
+        2) "$DROVE_BIN" config listen_host "0.0.0.0" || warn "Could not set listen_host." ;;
+        *) ok "Keeping listen_host = $current" ;;
+    esac
+}
+
+wizard_service() {
+    step "Step 5/6 · Background service startup"
+    local service_kind="systemd user service"
+    local has_service_manager=0
+    if [ "$OS_NAME" = "Darwin" ]; then
+        service_kind="launchd user agent"
+    fi
+
+    if [ "${DROVE_HAS_SERVICE_MANAGER:-}" = "1" ]; then
+        has_service_manager=1
+    elif [ "${DROVE_HAS_SERVICE_MANAGER:-}" = "0" ]; then
+        has_service_manager=0
+    elif [ "$OS_NAME" = "Darwin" ]; then
+        if command -v launchctl >/dev/null 2>&1; then
+            has_service_manager=1
+        fi
+    elif command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        has_service_manager=1
+    fi
+
+    if [ "$has_service_manager" -eq 0 ]; then
+        info "No $service_kind manager is available here (e.g. a container or a host without systemd)."
+        info "Skipping background service setup — start drove in the foreground with 'drove serve --host 127.0.0.1'."
+        return 0
+    fi
+    if ! prompt_yn "Start drove automatically in the background ($service_kind)?" "Y"; then
+        return 0
+    fi
+
+    choose_listen_host
 
     if "$MAKE_BIN" -C "$WORK_REPO" -o install service-install DROVE_BIN="$DROVE_BIN"; then
         SERVICE_STARTED=1
-        # Poll server status briefly to confirm startup
-        i=0
+        # Poll server status briefly to confirm startup.
+        local i=0
         while [ "$i" -lt 10 ]; do
             if "$DROVE_BIN" server status >/dev/null 2>&1; then
                 break
@@ -429,47 +519,96 @@ EOF
     else
         warn "Background service setup failed; start drove manually with 'drove serve --host 127.0.0.1'."
     fi
-fi
+}
 
-# Step 6/6: Shell completions & coding-agent integration
-step "Step 6/6 · Shell completions & coding-agent integration"
-if prompt_yn "Install shell tab-completions for drove?" "Y"; then
-    "$DROVE_BIN" completions install || warn "Could not install completions automatically for ${SHELL:-current shell}."
-fi
+wizard_integrations() {
+    step "Step 6/6 · Shell completions & coding-agent integration"
+    if prompt_yn "Install shell tab-completions for drove?" "Y"; then
+        "$DROVE_BIN" completions install || warn "Could not install completions automatically for ${SHELL:-current shell}."
+    fi
 
-if prompt_yn "Register drove models with a coding agent (opencode, pi, or kilo)?" "N"; then
-    AGENT_NAME="$(prompt_line "  Agent name [opencode/pi/kilo] (default: opencode): " "opencode")"
-    case "$AGENT_NAME" in
-        opencode|pi|kilo)
-            "$DROVE_BIN" integrate "$AGENT_NAME" || warn "Integration with '$AGENT_NAME' failed."
-            ;;
-        *)
-            warn "Unknown agent '$AGENT_NAME' (supported: opencode, pi, kilo). Skipping."
-            ;;
+    if prompt_yn "Register drove models with a coding agent (opencode, pi, or kilo)?" "N"; then
+        local agent_name
+        agent_name="$(prompt_line "  Agent name [opencode/pi/kilo] (default: opencode): " "opencode")"
+        case "$agent_name" in
+            opencode|pi|kilo)
+                "$DROVE_BIN" integrate "$agent_name" || warn "Integration with '$agent_name' failed."
+                ;;
+            *)
+                warn "Unknown agent '$agent_name' (supported: opencode, pi, kilo). Skipping."
+                ;;
+        esac
+    fi
+}
+
+wizard_summary() {
+    step "Setup complete"
+    "$DROVE_BIN" models list || true
+    path_hint
+
+    local port
+    port="$("$DROVE_BIN" config listen_port 2>/dev/null || true)"
+    case "$port" in
+        ''|*[!0-9]*) port=8080 ;;
     esac
-fi
 
-# ── Summary ────────────────────────────────────────────────────────────────────
+    printf "\n%sNext steps:%s\n" "$BOLD" "$RESET"
+    if [ "$SERVICE_STARTED" -eq 1 ]; then
+        printf "  • Background server is running — start chatting:  %sdrove chat%s\n" "$BOLD" "$RESET"
+        printf "  • Check server health & loaded models:            %sdrove server status%s\n" "$BOLD" "$RESET"
+    else
+        printf "  • Start the proxy in one terminal:                %sdrove serve --host 127.0.0.1%s\n" "$BOLD" "$RESET"
+        printf "  • Start chatting in another terminal:             %sdrove chat%s\n" "$BOLD" "$RESET"
+    fi
+    printf "  • OpenAI-compatible API endpoint:                 %shttp://127.0.0.1:%s/v1%s\n" "$BOLD" "$port" "$RESET"
+}
 
-step "Setup complete"
-"$DROVE_BIN" models list || true
+run_wizard() {
+    exec 3< "$TTY_IN"
+    # Commands the wizard runs (download confirmations, the quantization picker)
+    # read their answers from the same terminal as the prompts.
+    exec 0<&3
 
-case ":$ORIGINAL_PATH:" in
-    *":$(dirname "$DROVE_BIN"):"*) ;;
-    *)
-        printf "\n"
-        warn "$(dirname "$DROVE_BIN") is not in your shell's default PATH yet."
-        printf "  Add it to your shell profile (~/.bashrc, ~/.zshrc, etc.):\n"
-        printf "    export PATH=\"%s:\$PATH\"\n" "$(dirname "$DROVE_BIN")"
-        ;;
-esac
+    printf "\n%sWelcome to the drove setup wizard!%s\n" "$BOLD" "$RESET"
+    printf "%sPress Enter at any prompt to accept the recommended default.%s\n" "$DIM" "$RESET"
 
-printf "\n%sNext steps:%s\n" "$BOLD" "$RESET"
-if [ "$SERVICE_STARTED" -eq 1 ]; then
-    printf "  • Background server is running — start chatting:  %sdrove chat%s\n" "$BOLD" "$RESET"
-    printf "  • Check server health & loaded models:            %sdrove server status%s\n" "$BOLD" "$RESET"
-else
-    printf "  • Start the proxy in one terminal:                %sdrove serve --host 127.0.0.1%s\n" "$BOLD" "$RESET"
-    printf "  • Start chatting in another terminal:             %sdrove chat%s\n" "$BOLD" "$RESET"
-fi
-printf "  • OpenAI-compatible API endpoint:                 %shttp://127.0.0.1:8080/v1%s\n" "$BOLD" "$RESET"
+    wizard_backend
+    wizard_config
+    wizard_doctor
+    wizard_model
+    wizard_service
+    wizard_integrations
+    wizard_summary
+}
+
+main() {
+    parse_args "$@"
+    detect_environment
+    locate_repo
+
+    if [ "$RUN_INSTALL" -eq 1 ]; then
+        install_cli
+    fi
+
+    find_drove
+    ok "CLI ready: $("$DROVE_BIN" --version 2>/dev/null || printf "%s" "$DROVE_BIN")"
+
+    if [ "$RUN_WIZARD" -eq 0 ]; then
+        info "Installation finished (--no-wizard)."
+        path_hint
+        return 0
+    fi
+
+    if [ -z "$TTY_IN" ]; then
+        path_hint
+        info "No interactive terminal detected; skipping setup wizard."
+        info "Run './install.sh --wizard-only' from a terminal anytime to configure drove."
+        return 0
+    fi
+
+    run_wizard
+}
+
+# Keep main and exit on one line: bash parses the whole line before running it,
+# so it never reads past main from stdin, which the wizard points at the terminal.
+main "$@"; exit $?

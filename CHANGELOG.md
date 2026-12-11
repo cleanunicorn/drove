@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `install.sh` setup wizard no longer stops partway when a step fails: a model download
+  that fails or is cancelled, a custom Hugging Face repo given without `:QUANT`, or a
+  `drove init` that finds a config already in place now shows a warning and moves on to the
+  next step. A failed download is never offered as the default model.
+- Custom repos in the wizard now ask you to confirm the download size and, without
+  `:QUANT`, let you pick a quantization, instead of being refused.
+- A relative models folder entered in the wizard is now saved as an absolute path, so the
+  server and background service find it no matter which directory they start in.
+- An invalid starter-model or listen-address choice in the wizard is now asked again
+  instead of being silently skipped or defaulted. Re-running the wizard now offers to keep
+  your current `listen_host` instead of overwriting it, and the closing summary shows your
+  configured port.
+- `curl … | bash` installs are safer: a truncated download of `install.sh` now runs
+  nothing, and no command the installer runs can read the rest of the script as input.
+- Re-running `install.sh` no longer downloads uv again when uv from the earlier run is not
+  yet on `PATH`. It now warns when an existing checkout can't be fast-forwarded (so you know
+  an older drove is being installed), and refuses to clone into a non-empty directory that
+  isn't a drove checkout. `--no-wizard` installs now show the `PATH` hint too, and
+  `--no-wizard --wizard-only` together is rejected instead of doing nothing.
+
 ## v0.33.0 (2026-12-10)
 
 ### Added

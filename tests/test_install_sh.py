@@ -41,6 +41,11 @@ if [ "${{1:-}}" = "--version" ]; then
     exit 0
 fi
 echo "drove $*" >> '{events}'
+case "$*" in
+    "${{FAKE_DROVE_FAIL:-<none>}}"*) echo "fake failure: $*" >&2; exit 1 ;;
+    "config listen_host") echo "192.168.1.5"; exit 0 ;;
+    "config listen_port") echo "9090"; exit 0 ;;
+esac
 if [ "${{1:-}}" = "init" ]; then
     mkdir -p "$HOME/.config/drove"
     echo "# config" > "${{DROVE_CONFIG:-$HOME/.config/drove/config.toml}}"
@@ -54,6 +59,10 @@ fi
         f"""#!/usr/bin/env bash
 set -eu
 echo "make $*" >> '{events}'
+if [ -n "${{FAKE_MAKE_DRAIN_STDIN:-}}" ]; then cat > /dev/null; fi
+if [ -n "${{FAKE_MAKE_LOG_UV:-}}" ]; then
+    echo "make sees uv: $(command -v uv || echo none)" >> '{events}'
+fi
 """
     )
     fake_make.chmod(0o755)
@@ -278,3 +287,280 @@ def test_install_sh_piped_clones_repo_when_outside_checkout(tmp_path: Path) -> N
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert (clone_target / "Makefile").is_file()
     assert events.read_text().splitlines() == [f"make -C {clone_target} install"]
+
+
+def _run_wizard(
+    repo: Path,
+    env: dict[str, str],
+    answers: list[str],
+    tmp_path: Path,
+    *args: str,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run install.sh with *answers* fed to its prompts, one per line."""
+    answers_file = tmp_path / "answers.txt"
+    answers_file.write_text("\n".join([*answers, ""]))
+    env["DROVE_TTY"] = str(answers_file)
+    return subprocess.run(
+        [str(repo / "install.sh"), *args],
+        env=env,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+
+def test_install_sh_failed_download_does_not_abort_the_wizard(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    env["FAKE_DROVE_FAIL"] = "models download"
+    result = _run_wizard(
+        repo,
+        env,
+        ["Y", "", "n", "2", "Y", "1", "Y", "n"],  # init, dir, doctor, qwen-tiny, service...
+        tmp_path,
+        "--wizard-only",
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "Download of unsloth/Qwen3-0.6B-GGUF:Q4_K_M did not finish" in result.stderr
+    logged = events.read_text().splitlines()
+    # A model that never arrived is not offered as the default...
+    assert not any(line.startswith("drove config default_model") for line in logged)
+    # ...and the later steps still run.
+    assert any("service-install" in line for line in logged)
+    assert "drove completions install" in logged
+    assert "drove models list" in logged
+
+
+def test_install_sh_custom_repo_lets_drove_ask_for_the_quantization(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    result = _run_wizard(
+        repo,
+        env,
+        # init, dir, doctor, custom repo + alias, default model, no service/completions/agent
+        ["Y", "", "n", "4", "unsloth/Qwen3-0.6B-GGUF", "tiny", "Y", "n", "n", "n"],
+        tmp_path,
+        "--wizard-only",
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    logged = events.read_text().splitlines()
+    # Without -y drove confirms the size and opens its picker for a repo without :QUANT;
+    # with -y it refuses such a repo outright, which used to kill the wizard.
+    assert "drove models download unsloth/Qwen3-0.6B-GGUF --name tiny" in logged
+    assert "drove config default_model tiny" in logged
+
+
+def test_install_sh_failed_init_does_not_abort_the_wizard(tmp_path: Path) -> None:
+    # e.g. drove migrated a legacy config into place, so `drove init` refuses to overwrite it.
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    env["FAKE_DROVE_FAIL"] = "init"
+    result = _run_wizard(repo, env, ["Y", "", "n", "5", "n", "n", "n"], tmp_path, "--wizard-only")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "'drove init' did not create a new config" in result.stderr
+    assert "drove models list" in events.read_text().splitlines()
+
+
+def test_install_sh_stores_relative_models_dir_as_absolute(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    result = _run_wizard(
+        repo,
+        env,
+        ["Y", "models/here", "n", "5", "n", "n", "n"],
+        tmp_path,
+        "--wizard-only",
+        cwd=work,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert (work / "models" / "here").is_dir()
+    assert f"drove config models_dir {work / 'models' / 'here'}" in events.read_text().splitlines()
+
+
+def test_install_sh_reprompts_on_an_invalid_model_selection(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    result = _run_wizard(
+        repo, env, ["Y", "", "n", "9", "abc", "5", "n", "n", "n"], tmp_path, "--wizard-only"
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stderr.count("Please enter a number from 1 to 5.") == 2
+    assert "Skipping model download." in result.stdout
+    assert not any("models download" in line for line in events.read_text().splitlines())
+
+
+def test_install_sh_keeps_an_existing_listen_host_by_default(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    config = tmp_path / "home" / ".config" / "drove" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("# existing\n")
+    result = _run_wizard(
+        repo,
+        env,
+        # keep config, dir, doctor, skip model, service yes, bind default (keep), rest no
+        ["n", "", "n", "5", "Y", "", "n", "n"],
+        tmp_path,
+        "--wizard-only",
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "3) keep the current setting (192.168.1.5)" in result.stdout
+    logged = events.read_text().splitlines()
+    assert not any(line.startswith("drove config listen_host ") for line in logged)
+    assert any("service-install" in line for line in logged)
+    # The summary reports the configured port, not a hardcoded 8080.
+    assert "http://127.0.0.1:9090/v1" in result.stdout
+
+
+def test_install_sh_rejects_no_wizard_with_wizard_only(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path)
+    result = subprocess.run(
+        [str(repo / "install.sh"), "--no-wizard", "--wizard-only"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "nothing to do" in result.stderr
+    assert not events.exists()
+
+
+def _git_repo(repo: Path, env: dict[str, str]) -> dict[str, str]:
+    git_env = {
+        **env,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@e.co",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@e.co",
+    }
+    for cmd in (["git", "init", "-b", "main"], ["git", "add", "."], ["git", "commit", "-m", "i"]):
+        subprocess.run(cmd, cwd=repo, env=git_env, check=True, capture_output=True)
+    return git_env
+
+
+def _piped(
+    env: dict[str, str], tmp_path: Path, script: str, *args: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "-s", "--", *args],
+        input=script,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
+def test_install_sh_piped_survives_a_child_reading_stdin(tmp_path: Path) -> None:
+    # Under `curl | bash` stdin is the script itself: a child that reads stdin
+    # must not swallow the rest of the installer.
+    repo, events, env = _setup_sandbox(tmp_path)
+    _git_repo(repo, env)
+    env.update(DROVE_REPO_URL=str(repo), DROVE_TTY="none", FAKE_MAKE_DRAIN_STDIN="1")
+    target = tmp_path / "clone"
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "Installation finished (--no-wizard)." in result.stdout
+
+
+def test_install_sh_truncated_download_runs_nothing(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path)
+    _git_repo(repo, env)
+    env.update(DROVE_REPO_URL=str(repo), DROVE_TTY="none")
+    target = tmp_path / "clone"
+    text = INSTALL_SH.read_text()
+    truncated = text[: text.index("main() {")]
+    result = _piped(env, tmp_path, truncated, "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert not target.exists()
+    assert not events.exists()
+
+
+def test_install_sh_refuses_a_repo_dir_that_is_not_a_checkout(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path)
+    env.update(DROVE_REPO_URL=str(repo), DROVE_TTY="none")
+    target = tmp_path / "occupied"
+    target.mkdir()
+    (target / "notes.txt").write_text("keep me\n")
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 1
+    assert "exists but is not a drove checkout" in result.stderr
+    assert (target / "notes.txt").read_text() == "keep me\n"
+
+
+def test_install_sh_warns_when_existing_checkout_cannot_fast_forward(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path)
+    git_env = _git_repo(repo, env)
+    target = tmp_path / "clone"
+    subprocess.run(["git", "clone", str(repo), str(target)], check=True, capture_output=True)
+    # Diverge: a new commit upstream and a different local one.
+    for where in (repo, target):
+        (where / f"{where.name}.txt").write_text("x\n")
+        subprocess.run(["git", "add", "."], cwd=where, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-qm", where.name], cwd=where, env=git_env, check=True)
+    env.update(DROVE_REPO_URL=str(repo), DROVE_TTY="none")
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "could not be fast-forwarded" in result.stderr
+    assert events.read_text().splitlines() == [f"make -C {target} install"]
+
+
+def test_install_sh_reuses_uv_from_a_previous_run(tmp_path: Path) -> None:
+    # The first run's uv lands in ~/.local/bin, which a new shell may not have on PATH:
+    # make must still find it rather than download uv again.
+    repo, events, env = _setup_sandbox(tmp_path)
+    uv = tmp_path / "home" / ".local" / "bin" / "uv"
+    uv.write_text("#!/usr/bin/env bash\nexit 1\n")
+    uv.chmod(0o755)
+    env.update(DROVE_TTY="none", FAKE_MAKE_LOG_UV="1")
+    result = subprocess.run(
+        [str(repo / "install.sh"), "--no-wizard"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert f"make sees uv: {uv}" in events.read_text().splitlines()
+    # ...and the user is told how to put it on PATH themselves.
+    assert f"{uv.parent} is not in your shell's default PATH yet" in result.stderr
+
+
+def test_install_sh_does_not_offer_a_model_that_was_not_downloaded(tmp_path: Path) -> None:
+    # Cancelling drove's quantization picker exits 0 without downloading anything.
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    env["FAKE_DROVE_FAIL"] = "models info"
+    result = _run_wizard(
+        repo,
+        env,
+        ["Y", "", "n", "4", "org/repo", "mine", "n", "n", "n"],
+        tmp_path,
+        "--wizard-only",
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "as your default_model" not in result.stderr
+    assert not any(
+        line.startswith("drove config default_model") for line in events.read_text().splitlines()
+    )
+
+
+def test_install_sh_defaults_to_loopback_when_listen_host_is_init_default(
+    tmp_path: Path,
+) -> None:
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    config = tmp_path / "home" / ".config" / "drove" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("# existing\n")
+    # The fake reports 192.168.1.5; make it report the `drove init` default instead.
+    fake = tmp_path / "home" / ".local" / "bin" / "drove"
+    fake.write_text(fake.read_text().replace('echo "192.168.1.5"', 'echo "0.0.0.0"'))
+    result = _run_wizard(
+        repo, env, ["n", "", "n", "5", "Y", "01", "n", "n"], tmp_path, "--wizard-only"
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "keep the current setting" not in result.stdout
+    assert "drove config listen_host 127.0.0.1" in events.read_text().splitlines()

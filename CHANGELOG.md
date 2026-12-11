@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- `drove chat`'s side pane and Info dialog now display token-per-second speeds (`tok/s`)
+  for the last reply, using backend-reported prompt and generation timings when available
+  or completion tokens over generation time, falling back to received `chunks/s` only when
+  neither is reported.
+
 ### Changed
 
 - The README now opens with a three-command quickstart (installer wizard, `drove serve`,

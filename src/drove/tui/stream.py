@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
@@ -97,7 +98,7 @@ async def stream_chat_events(
     tools: bool = True,
     request_options: Mapping[str, Any] | None = None,
 ) -> AsyncGenerator[dict[str, Any]]:
-    """Yield event dicts: ``{kind: "thinking" | "content" | "tool_call" | "usage", ...}``.
+    """Yield event dicts for thinking, content, tool_call, usage, and timings.
 
     *tools* False omits the tool definitions (used for compaction summaries).
     *request_options* adds top-level fields (reasoning controls) to the request body.
@@ -159,6 +160,18 @@ async def stream_chat_events(
                                 and value >= 0
                             },
                         }
+                    timings = obj.get("timings")
+                    if isinstance(timings, dict):
+                        parsed_timings = {
+                            key: float(value)
+                            for key in ("predicted_per_second", "prompt_per_second")
+                            if isinstance((value := timings.get(key)), int | float)
+                            and not isinstance(value, bool)
+                            and math.isfinite(value)
+                            and value > 0
+                        }
+                        if parsed_timings:
+                            yield {"kind": "timings", "timings": parsed_timings}
                     if not obj.get("choices"):
                         continue
                     delta = obj["choices"][0]["delta"]

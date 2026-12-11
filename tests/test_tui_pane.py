@@ -1,8 +1,11 @@
 """The side pane: F2 and /pane toggle it, wide terminals only, remembered, labelled gauge."""
 
 import asyncio
+import json
 from pathlib import Path
+from unittest.mock import Mock
 
+import httpx
 import pytest
 from textual.widgets import Label, TextArea
 
@@ -15,6 +18,7 @@ from drove.tui.pane import (
     gauge_bar,
     middle_truncate,
 )
+from drove.tui.stream import stream_chat_events
 
 WIDE = (140, 32)
 NARROW = (100, 32)
@@ -280,3 +284,225 @@ async def test_warning_immediately_updates_open_side_pane(tmp_path):
         await settle(pilot)
         assert app.query_one("#pane-notes").display
         assert text(app, "#pane-notes") == "1 warning · see Info"
+
+
+async def test_stream_chat_events_parses_timings():
+    events = [
+        {"choices": [{"delta": {"content": "Hi"}}]},
+        {
+            "choices": [],
+            "timings": {
+                "prompt_per_second": 312.4,
+                "predicted_per_second": 42.5,
+                "ignored": 99,
+            },
+        },
+        {
+            "choices": [],
+            "timings": {
+                "prompt_per_second": True,
+                "predicted_per_second": 0,
+            },
+        },
+        {
+            "choices": [],
+            "timings": {
+                "prompt_per_second": -5.0,
+                "predicted_per_second": "fast",
+            },
+        },
+    ]
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    collected = [
+        event
+        async for event in stream_chat_events(
+            base_url="http://localhost:8080",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs),
+        )
+    ]
+    timing_events = [e for e in collected if e["kind"] == "timings"]
+    assert timing_events == [
+        {"kind": "timings", "timings": {"predicted_per_second": 42.5, "prompt_per_second": 312.4}}
+    ]
+
+
+async def test_side_pane_shows_server_reported_prompt_and_generation_tok_per_second(
+    tmp_path, monkeypatch
+):
+    app = chat_app(tmp_path)
+
+    async def stream(messages):
+        yield {"kind": "content", "chunk": "ok"}
+        yield {"kind": "usage", "usage": {"prompt_tokens": 850, "completion_tokens": 40}}
+        yield {
+            "kind": "timings",
+            "timings": {"prompt_per_second": 312.4, "predicted_per_second": 42.5},
+        }
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("hi")
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+
+        reply = text(app, "#pane-reply")
+        assert "312.4 in · 42.5 out tok/s" in reply
+        assert "chunks/s" not in reply
+        assert "Last reply speed: 312.4 in · 42.5 out tok/s" in app._details_text()
+
+        await app._dispatch_command("/new")
+        await settle(pilot)
+        assert app._last_prompt_tps is None and app._last_gen_tps is None
+        assert text(app, "#pane-reply") == "None yet"
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        (
+            [
+                {"kind": "content", "chunk": "ok"},
+                {"kind": "timings", "timings": {"predicted_per_second": 58.2}},
+            ],
+            "58.2 tok/s",
+        ),
+        (
+            [
+                {"kind": "content", "chunk": "ok"},
+                {"kind": "usage", "usage": {"prompt_tokens": 100, "completion_tokens": 40}},
+            ],
+            "20.0 tok/s",
+        ),
+    ],
+)
+async def test_side_pane_shows_generation_only_tok_per_second(
+    tmp_path, monkeypatch, events, expected
+):
+    clock = Mock(monotonic=Mock(side_effect=[10.0, 11.0, 13.0]))
+    monkeypatch.setattr("drove.tui.time", clock)
+    app = chat_app(tmp_path)
+
+    async def stream(messages):
+        for event in events:
+            yield event
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("hi")
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+
+        reply = text(app, "#pane-reply")
+        assert expected in reply
+        assert "chunks/s" not in reply
+
+
+async def test_side_pane_falls_back_to_chunks_per_second_without_tokens_or_timings(
+    tmp_path, monkeypatch
+):
+    clock = Mock(monotonic=Mock(side_effect=[10.0, 11.0, 13.0]))
+    monkeypatch.setattr("drove.tui.time", clock)
+    app = chat_app(tmp_path)
+
+    async def stream(messages):
+        yield {"kind": "content", "chunk": "a"}
+        yield {"kind": "content", "chunk": "b"}
+        yield {"kind": "content", "chunk": "c"}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("hi")
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+
+        reply = text(app, "#pane-reply")
+        assert "1.5 chunks/s received" in reply
+        assert "tok/s" not in reply
+
+
+async def test_failed_reply_clears_previous_tok_per_second(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    attempt = 0
+
+    async def stream(messages):
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            yield {"kind": "content", "chunk": "ok"}
+            yield {
+                "kind": "timings",
+                "timings": {"prompt_per_second": 200.0, "predicted_per_second": 50.0},
+            }
+            return
+        yield {"kind": "content", "chunk": "partial"}
+        raise RuntimeError("connection dropped")
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("first")
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+        assert "200.0 in · 50.0 out tok/s" in text(app, "#pane-reply")
+
+        app._start_turn("second")
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+        assert app._last_prompt_tps is None and app._last_gen_tps is None
+        assert "tok/s" not in text(app, "#pane-reply")
+
+
+async def test_tool_turn_without_post_tool_text_does_not_use_tool_wait_as_gen_elapsed(
+    tmp_path, monkeypatch
+):
+    app = chat_app(tmp_path)
+    step = 0
+
+    async def stream(messages):
+        nonlocal step
+        step += 1
+        if step == 1:
+            yield {"kind": "content", "chunk": "checking"}
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "call_1",
+                "name": "read_file",
+                "arguments": "{}",
+            }
+            return
+        # Post-tool response reports usage but no thinking/content chunks or timings.
+        yield {"kind": "usage", "usage": {"prompt_tokens": 120, "completion_tokens": 10}}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("go")
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+        assert app._last_gen_tps is None
+        assert "tok/s" not in text(app, "#pane-reply")

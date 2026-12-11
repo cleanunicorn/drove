@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.36.0 (2026-12-11)
+
 ### Added
 
 - `drove chat`'s side pane and Info dialog now display token-per-second speeds (`tok/s`)

@@ -9,6 +9,12 @@
   `ctx_size`, and a tour of the four main tools (server, chat, tune, observe); the manual
   install steps moved into a collapsible section.
 
+### Fixed
+
+- Fixed the PR Title check, which GitHub had stopped starting on every pull
+  request because it ran on `pull_request_target`; Conventional Commits PR
+  titles are validated again before merge.
+
 ## v0.35.0 (2026-12-11)
 
 ### Added

@@ -107,3 +107,13 @@ def test_release_prepares_notes_and_lock_before_publishing() -> None:
     version = next(s for s in steps if s.get("id") == "version")
     assert "--no-vcs-release" in version["run"]
     assert publish["env"]["RELEASE_VERSION"] == "${{ steps.version.outputs.version }}"
+
+
+def test_pr_title_check_runs_on_pull_request_and_rereads_edited_titles() -> None:
+    # GitHub refuses to start `pull_request_target` workflows on public
+    # repositories by default (every run ended in startup_failure).
+    workflow = load("pr-title.yml")
+    on = triggers(workflow)
+    assert "pull_request_target" not in on
+    assert "edited" in on["pull_request"]["types"]
+    assert workflow["permissions"] == {"pull-requests": "read"}

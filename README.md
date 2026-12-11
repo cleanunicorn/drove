@@ -5,7 +5,7 @@
   <img alt="drove" src="./assets/logo.svg" width="360">
 </picture>
 
-### Local models on demand.
+### Local models, batteries and harness included.
 
 **Stop letting idle models pin your VRAM and stop juggling ports across backends.**  
 drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon `MLX`, ONNX speech-to-text, and local text-to-speech — waking models on the first request, keeping KV caches warm across swaps, and putting them back to sleep when idle.

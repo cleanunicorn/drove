@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The README now opens with a three-command quickstart (installer wizard, `drove serve`,
+  `drove chat`) that gets new users chatting with a local model first; the manual install
+  steps moved into a collapsible section below it.
+
 ## v0.35.0 (2026-12-11)
 
 ### Added

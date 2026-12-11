@@ -16,92 +16,31 @@ drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon
 ![OpenAI-compatible](https://img.shields.io/badge/API-OpenAI--compatible-412991?logo=openai&logoColor=white)
 ![Backends](https://img.shields.io/badge/backends-llama.cpp%20%C2%B7%20MLX%20%C2%B7%20ONNX%20%C2%B7%20TTS-C45A3A)
 
-[Install](#install) · [Quickstart](#quickstart) · [Features](#features) · [Documentation](#documentation)
+[Quickstart](#quickstart--chat-with-a-local-model-in-3-commands) · [Features](#features) · [Documentation](#documentation)
 
 </div>
 
-## Install
+## Quickstart — chat with a local model in 3 commands
 
-**Interactive installer & setup wizard (fastest)** — one command on **Linux or macOS**
-(requires Git, Make, and `curl`; no Python 3.14, [uv](https://docs.astral.sh/uv/), or
-`llama.cpp` pre-install required):
+On **Linux or macOS** (needs Git, Make and `curl`; Python 3.14, uv and llama.cpp are installed for you):
 
 ```bash
+# 1. Install drove + llama.cpp and download a starter model (press Enter to accept the defaults)
 curl -LsSf https://raw.githubusercontent.com/cleanunicorn/drove/main/install.sh | bash
-```
 
-Installs `drove`, then walks you through installing `llama.cpp`, hardware-tuned
-config (`drove init --auto-tune`), checking readiness (`drove doctor`),
-downloading a starter model, and optionally enabling the background service,
-shell completions, and coding-agent integration. (From a checkout, run
-`./install.sh` or `make setup`; pass `--no-wizard` for a non-interactive install,
-or `--wizard-only` to re-run the wizard later.)
-
-**Or run the steps manually** (**Step 1 of 4**):
-
-```bash
-git clone https://github.com/cleanunicorn/drove.git
-cd drove
-make install
-make install-llama   # installs llama-server if not on PATH (optional on Apple Silicon MLX / audio)
-```
-
-When you see `[drove] installation complete` and `[drove] llama-server installed`
-(or `already installed`), both the CLI and GGUF backend are ready.
-
-- `make install` bootstraps `uv` if missing and installs Python 3.14 and `drove`
-  into an isolated `uv` tool environment (leaving your system Python untouched),
-  with speech-to-text and Apple Silicon MLX extras (Apple Silicon Macs get
-  `mlx-lm` automatically; Linux skips it; use `make install DROVE_EXTRAS=` for a
-  minimal text-only install).
-- `make install-llama` installs [`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
-  via Homebrew on macOS (or a prebuilt release if Homebrew is absent) and via the
-  latest matching CUDA/ROCm/Vulkan/CPU GitHub release on Linux into
-  `~/.local/bin/llama-server` (override with `LLAMA_BACKEND=cuda|rocm|vulkan|cpu`
-  or `LLAMA_FORCE=1` to upgrade).
-- Later, `drove upgrade` updates drove itself to the latest `main` on GitHub,
-  keeping your extras (see [Upgrade drove](./docs/operations.md#upgrade-drove)).
-
-## Quickstart
-
-With `make install` done, you are 1 of 4 steps in — three short steps remain to
-your first reply (no manual `llama-server` flags or port juggling).
-
-### Step 2 of 4 · Initialize and get a model
-
-```bash
-drove init --auto-tune                                             # detects GPU/CPU and writes tuned defaults
-drove models download -y unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen  # ~5 GB (8+ GB RAM/VRAM)
-```
-
-Wait for `drove / Download complete` (`drove doctor` checks host and backend readiness at any time).
-
-Want a faster <1 GB test download? Use `unsloth/Qwen3-0.6B-GGUF:Q4_K_M --name qwen` (~0.5 GB) instead.
-Already have local `.gguf` models? Point drove at them with
-`drove config models_dir /path/to/your/models` and check their names with
-`drove models list` — no download needed.
-
-### Step 3 of 4 · Start the server
-
-```bash
+# 2. Start the server (skip this if you enabled the background service in step 1)
 drove serve --host 127.0.0.1
+
+# 3. In a second terminal, start chatting
+drove chat
 ```
 
-Wait for `Endpoint  http://127.0.0.1:8080/v1`, then leave it running and open a
-second terminal for Step 4.
+That's it: the first message wakes the model (a short pause while weights load), and
+it stays warm for 30 minutes. The wizard tunes the config to your GPU/CPU, downloads
+**Qwen3-8B** (~5 GB, 8+ GB RAM/VRAM — or pick the ~0.5 GB **Qwen3-0.6B** for a quick
+test) and sets it as your default, so `drove chat` needs no arguments.
 
-### Step 4 of 4 · Send your first request
-
-The first request wakes `qwen` automatically (expect a short pause while weights
-load, then the reply arrives and the model stays warm for 30 minutes).
-
-Chat directly from the terminal:
-
-```bash
-drove chat qwen
-```
-
-Or call the OpenAI-compatible API with `curl` or any OpenAI SDK:
+**Same endpoint, any OpenAI client** — point it at `http://127.0.0.1:8080/v1` (use the model name from `drove models list`):
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -109,17 +48,44 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen","messages":[{"role":"user","content":"Write a haiku about lazy servers."}]}'
 ```
 
-After your first reply, you can set `drove config default_model qwen` to skip
-typing the model name, or omit `:QUANT` on future downloads to pick
-quantizations interactively with RAM estimates. For the Python SDK, audio
-quickstarts, and step-by-step verification, see
-[Getting started](./docs/getting-started.md).
+Next: [connect a coding agent](./docs/text-and-vision.md) with `drove integrate <agent>`,
+run drove in the background with `make service-install` (see
+[Running drove](./docs/operations.md)), or follow
+[Getting started](./docs/getting-started.md) for the Python SDK and audio.
 
-> **Keep it running in the background:** run `make service-install` to set up a
-> `systemd` (Linux) or `launchd` (macOS) user service. Note that `drove server`
-> binds `0.0.0.0` (all interfaces) by default — run
-> `drove config listen_host 127.0.0.1` first to keep a background service
-> local-only. See [Running drove](./docs/operations.md).
+<details>
+<summary><b>Install manually instead of using the wizard</b></summary>
+
+```bash
+git clone https://github.com/cleanunicorn/drove.git && cd drove
+make install                 # drove + Python 3.14 in an isolated uv tool env
+make install-llama           # llama-server (optional on Apple Silicon MLX / audio-only)
+drove init --auto-tune       # detect GPU/CPU, write tuned defaults
+drove models download -y unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen
+drove config default_model qwen
+drove serve --host 127.0.0.1 # then, in a second terminal: drove chat
+```
+
+- `make install` bootstraps `uv` if missing and installs `drove` into an isolated
+  `uv` tool environment (your system Python is untouched), with speech-to-text and
+  Apple Silicon MLX extras (`make install DROVE_EXTRAS=` for a minimal text-only install).
+- `make install-llama` installs [`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
+  via Homebrew on macOS (or a prebuilt release) and via the matching CUDA/ROCm/Vulkan/CPU
+  GitHub release on Linux into `~/.local/bin/llama-server` (override with
+  `LLAMA_BACKEND=cuda|rocm|vulkan|cpu`, or `LLAMA_FORCE=1` to upgrade).
+- Already have `.gguf` files? Skip the download: `drove config models_dir /path/to/models`,
+  then `drove models list` shows their names.
+- Omit `:QUANT` on a download to pick a quantization interactively with RAM estimates.
+- From a checkout, `./install.sh` (or `make setup`) runs the same wizard;
+  `--no-wizard` installs non-interactively and `--wizard-only` re-runs setup later.
+- `drove doctor` checks host and backend readiness at any time, and `drove upgrade`
+  updates drove to the latest `main` (see [Upgrade drove](./docs/operations.md#upgrade-drove)).
+
+</details>
+
+> **Security note:** `drove server` binds `0.0.0.0` (all interfaces) by default and has
+> no API auth. Pass `--host 127.0.0.1` as above, or run
+> `drove config listen_host 127.0.0.1` before installing the background service.
 
 ## Features
 

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.34.1 (2026-12-11)
+
 ### Fixed
 
 - Pressing Esc in `drove chat` now stops a shell command the model is running instead of

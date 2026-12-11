@@ -13,6 +13,8 @@
   `/autocompact 0.8`) now also turns auto-compaction on, and saves it on for later
   sessions, instead of only storing the threshold while it stayed off.
 
+## v0.33.1 (2026-12-11)
+
 ### Fixed
 
 - The `install.sh` setup wizard no longer stops partway when a step fails: a model download

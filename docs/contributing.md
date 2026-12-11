@@ -3,7 +3,7 @@
 [Docs](./README.md) / Contributing
 
 Use short-lived branches and pull requests targeting `main`. Read
-[AGENTS.md](../AGENTS.md) for the full repository conventions and
+[Release process](./deploy.md) for PR titles, changelog entries and releases, and
 [Architecture](./architecture.md) for the code layout.
 
 ## Set up a checkout

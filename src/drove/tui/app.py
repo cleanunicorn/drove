@@ -473,6 +473,8 @@ class ChatApp(App[None]):
         self._quit_requested = False
         self._model_picker_open = False
         self._last_speed: float | None = None
+        self._last_prompt_tps: float | None = None
+        self._last_gen_tps: float | None = None
         self._last_ttft: float | None = None
         self._last_usage: dict[str, int] = {}
         self._context_length: int | None = None
@@ -767,11 +769,7 @@ class ChatApp(App[None]):
                     else None
                 ),
                 ttft=f"{self._last_ttft:.2f}s" if self._last_ttft is not None else None,
-                speed=(
-                    f"{self._last_speed:.1f} chunks/s received"
-                    if self._last_speed is not None
-                    else None
-                ),
+                speed=self._format_speed(),
                 prompt_tokens=self._last_usage.get("prompt_tokens"),
                 completion_tokens=self._last_usage.get("completion_tokens"),
                 warnings=len(self._warnings),
@@ -1380,8 +1378,7 @@ class ChatApp(App[None]):
             self._shell_context.clear()
             self._clear_queue()
             self._reset_permissions()
-            self._last_speed = self._last_ttft = self._last_reply_at = None
-            self._last_usage = {}
+            self._reset_last_reply_metrics()
             self._update_status()
             await self._maybe_ask_project_context()
 
@@ -1800,8 +1797,7 @@ class ChatApp(App[None]):
                 (model.context_length for model in models if model.id == selected), None
             )
             self._reset_permissions()
-            self._last_speed = self._last_ttft = self._last_reply_at = None
-            self._last_usage = {}
+            self._reset_last_reply_metrics()
             self._update_status()
             self.query_one("#user-input", ChatInput).focus()
         finally:
@@ -1975,8 +1971,7 @@ class ChatApp(App[None]):
         self._reset_permissions()
         self._history = cap_tool_messages(session.messages)
         self._shell_context.clear()
-        self._last_speed = self._last_ttft = self._last_reply_at = None
-        self._last_usage = {}
+        self._reset_last_reply_metrics()
         if model_changed:
             self._context_length = None
             self.run_worker(self._refresh_context_length(), exit_on_error=False)
@@ -3192,6 +3187,10 @@ class ChatApp(App[None]):
             self.run_worker(self._probe_cold_start(turn), exit_on_error=False)
         t_first: float | None = None
         chunk_count = 0
+        last_timings: dict[str, float] = {}
+        had_tool_calls = False
+        req_first: float | None = None
+        req_end: float | None = None
         successful = False
         # A request the endpoint rejects as too long is compacted and resent once.
         overflow_retried = False
@@ -3211,14 +3210,22 @@ class ChatApp(App[None]):
                 tool_calls: dict[int, dict[str, str]] = {}
                 entries: dict[int, ToolCallEntry] = {}
                 usage: dict[str, int] = {}
+                timings: dict[str, float] = {}
+                req_first = None
+                req_end = None
                 overflow: ContextOverflowError | None = None
                 try:
                     async with aclosing(self._stream_chat(turn.history)) as stream:
                         async for event in stream:
-                            if t_first is None and event["kind"] in {"thinking", "content"}:
-                                t_first = float(_tui.time.monotonic())
+                            if event["kind"] in {"thinking", "content"} and req_first is None:
+                                # One clock read marks the reply's and this request's first token.
+                                req_first = float(_tui.time.monotonic())
+                                if t_first is None:
+                                    t_first = req_first
                             if event["kind"] == "usage":
                                 usage = event["usage"]
+                            elif event["kind"] == "timings":
+                                timings = event["timings"]
                             elif event["kind"] == "thinking":
                                 chunk_count += 1
                                 turn.record["thinking"] = (
@@ -3272,13 +3279,16 @@ class ChatApp(App[None]):
                     await turn.bubble.remove()
                     continue
                 overflow_retried = False
+                req_end = float(_tui.time.monotonic())
                 self._last_usage = usage
+                last_timings = timings
                 self._update_status()
                 turn.bubble.finish_thinking()
                 if not tool_calls:
                     self._commit_draft(turn)
                     successful = True
                     break
+                had_tool_calls = True
                 try:
                     order = sorted(tool_calls)
                     calls = [tool_calls[index] for index in order]
@@ -3335,6 +3345,7 @@ class ChatApp(App[None]):
         finally:
             if not successful:
                 self._last_usage = {}
+                last_timings = {}
             try:
                 if turn.stop_requested:
                     turn.record["stopped"] = True
@@ -3380,6 +3391,21 @@ class ChatApp(App[None]):
                     "Stopped" if turn.stop_requested else "Ended" if successful else "Failed"
                 )
                 self._last_speed = chunk_count / elapsed if elapsed > 0 else None
+                # After tool calls the final request's prompt is mostly cached, so its
+                # prompt speed covers only a few new tokens; show it for single requests.
+                self._last_prompt_tps = (
+                    None if had_tool_calls else last_timings.get("prompt_per_second")
+                )
+                gen_tps = last_timings.get("predicted_per_second")
+                if gen_tps is None:
+                    # The final request's own stream: no tool waits or session saving.
+                    completion_tokens = self._last_usage.get("completion_tokens")
+                    gen_elapsed = (
+                        req_end - req_first if req_first is not None and req_end is not None else 0
+                    )
+                    if completion_tokens and gen_elapsed > 0:
+                        gen_tps = completion_tokens / gen_elapsed
+                self._last_gen_tps = gen_tps
                 if self._turn is turn:
                     self._turn = None
                     self._generation_worker = None
@@ -3756,12 +3782,26 @@ class ChatApp(App[None]):
                 self._warn("Tip progress could not be saved; remembered for this run only.")
                 self._hint_save_failed = True
 
+    def _reset_last_reply_metrics(self) -> None:
+        self._last_speed = self._last_prompt_tps = self._last_gen_tps = None
+        self._last_ttft = self._last_reply_at = None
+        self._last_usage = {}
+
+    def _format_speed(self, *, for_details: bool = False) -> str | None:
+        prompt_tps, gen_tps = self._last_prompt_tps, self._last_gen_tps
+        if prompt_tps is not None and gen_tps is not None:
+            return f"{prompt_tps:,.1f} in · {gen_tps:,.1f} out tok/s"
+        if gen_tps is not None:
+            return f"{gen_tps:,.1f} tok/s"
+        if prompt_tps is not None:
+            return f"{prompt_tps:,.1f} in tok/s"
+        if self._last_speed is not None:
+            suffix = "chunks/s (received)" if for_details else "chunks/s received"
+            return f"{self._last_speed:.1f} {suffix}"
+        return None
+
     def _details_text(self) -> str:
-        speed = (
-            f"{self._last_speed:.1f} chunks/s (received)"
-            if self._last_speed is not None
-            else "Not available"
-        )
+        speed = self._format_speed(for_details=True) or "Not available"
         ttft = f"{self._last_ttft:.2f}s" if self._last_ttft is not None else "Not available"
         prompt = self._last_usage.get("prompt_tokens")
         completion = self._last_usage.get("completion_tokens")

@@ -327,7 +327,9 @@ input from the conversation. Messages use a narrow role marker and minimal paddi
 The **Info** button (or `/info`) opens model, endpoint, session, timing and context
 details on demand, grouped under **Model**, **Conversation**, **Context** and **Last
 reply** in a dialog sized to its content. Token counts appear only when the endpoint reports usage; unknown
-counts are labeled **Not reported**. Reply speed is received chunks/s, not tokens/s.
+counts are labeled **Not reported**. Reply speed shows tokens/s from backend timings
+(prompt and generation when both are reported) or completion token usage, falling back to
+received chunks/s when neither is reported.
 The activity row appears only while replying, running a tool, stopping, or managing
 queued messages; while the model writes a tool call it names that tool, and while a
 tool runs it names the tool and its elapsed seconds. A reply moves through **Waiting
@@ -366,7 +368,8 @@ right (`/pane on` and `/pane off` set it directly). It shows the context as a la
 gauge, filled to an eighth of a cell with the percentage and `used / total` tokens
 beside it, plus the auto-compaction setting, the model and reasoning choice, the
 conversation's title, message count, queued messages and Allow all state, the last
-reply's end time (marked Stopped or Failed when it did not finish), first-token time, speed and token counts, and how many warnings Info
+reply's end time (marked Stopped or Failed when it did not finish), first-token time,
+tokens/s speed and token counts, and how many warnings Info
 holds. While the pane is open the header meter steps aside. The pane never takes
 focus, so typing stays in the composer. On a narrower terminal the choice is kept and
 the pane appears once the window is wide enough; the choice is saved as
@@ -902,9 +905,13 @@ terminal clipboard was verified.
 
 Connection errors suggest `drove server status` and `drove serve`. Proxy errors show
 the returned message and an appropriate next step instead of a raw JSON response.
-Info's **chunks/s (received)** is client-observed content/reasoning events
-per second from the first such event to completion, including tool waits. It is
-not a token-generation rate, and events can contain different amounts of text.
+When the endpoint reports `timings` (such as `llama-server` or the MLX worker) or
+completion token usage, the side pane and Info dialog report reply speed in **tok/s**
+(including prompt processing speed when reported, for replies that made no tool calls —
+after a tool call the final request's prompt is mostly cached). When neither is available, they fall
+back to **chunks/s (received)**, which is client-observed content/reasoning events per
+second from the first such event to completion, including tool waits, and is not a
+token-generation rate.
 
 `/theme` opens a theme list beside the chat: ↑/↓ applies each highlighted theme
 live so you can see it on the conversation, Enter keeps and saves it, and Esc

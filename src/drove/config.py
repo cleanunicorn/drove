@@ -164,7 +164,7 @@ class Config(BaseSettings):
     # drove chat: summarise older turns after a reply once the reported context use
     # reaches this fraction of the model's context length. Off by default; needs an
     # endpoint that reports both token usage and the context length.
-    tui_auto_compact: bool = False
+    tui_auto_compact: bool = True
     tui_auto_compact_threshold: float = Field(default=0.8, gt=0, le=1)
     # drove chat: start each conversation with cwd, git root, OS and date.
     chat_environment_context: bool = True

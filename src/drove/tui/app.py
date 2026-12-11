@@ -228,11 +228,14 @@ def _parse_auto_compact_threshold(token: str) -> float | None:
     return value
 
 
-def _parse_auto_compact_arg(arg: str) -> tuple[bool | None, float | None] | None:
-    """Parse ``/autocompact`` arguments into ``(enabled, threshold)``, or None if invalid."""
+def _parse_auto_compact_arg(arg: str) -> tuple[bool, float | None] | None:
+    """Parse ``/autocompact`` arguments into ``(enabled, threshold)``.
+
+    Returns None when there is nothing to set (no arguments) or the arguments are
+    invalid. Setting a threshold always enables auto-compaction: ``/autocompact 80%``
+    means "compact at 80%", not "remember 80% for later".
+    """
     tokens = arg.lower().split()
-    if not tokens:
-        return None, None
     if len(tokens) == 1:
         token = tokens[0]
         if token == "on":
@@ -240,7 +243,7 @@ def _parse_auto_compact_arg(arg: str) -> tuple[bool | None, float | None] | None
         if token == "off":
             return False, None
         threshold = _parse_auto_compact_threshold(token)
-        return (None, threshold) if threshold is not None else None
+        return (True, threshold) if threshold is not None else None
     if len(tokens) == 2 and tokens[0] == "on":
         threshold = _parse_auto_compact_threshold(tokens[1])
         return (True, threshold) if threshold is not None else None
@@ -477,7 +480,7 @@ class ChatApp(App[None]):
         self._hint_save_failed = False
         self._selection_screens: WeakSet[Screen[Any]] = WeakSet()
         self._selection_screen: Screen[Any] | None = None
-        self._auto_compact = False
+        self._auto_compact = True
         self._auto_compact_threshold = 0.8
         self._compaction_task: asyncio.Task[str] | None = None
         self._compaction_stopped = False
@@ -1134,7 +1137,7 @@ class ChatApp(App[None]):
             return (
                 "Use /compact to summarise the conversation or /compact tools to drop old output."
             )
-        if cmd == "/autocompact" and _parse_auto_compact_arg(arg) is None:
+        if cmd == "/autocompact" and arg.split() and _parse_auto_compact_arg(arg) is None:
             return "Use /autocompact on or off, or a threshold between 0 and 1 (e.g. 0.8 or 80%)."
         if cmd == "/effort" and arg.lower() not in {"", "off", *self._EFFORTS}:
             return "Use /effort low, medium or high, or /effort off to send no effort."
@@ -1496,36 +1499,29 @@ class ChatApp(App[None]):
         return None
 
     async def _set_auto_compact(self, arg: str) -> None:
-        parsed = _parse_auto_compact_arg(arg)
-        if parsed is None:
-            return
-        enabled, threshold = parsed
-        if enabled is None and threshold is None:
+        if not arg.split():
             pct = _format_threshold(self._auto_compact_threshold)
             state = f"on at {pct} of context" if self._auto_compact else f"off (threshold: {pct})"
             await self._show_note(
                 f"Auto-compaction: {state}.\n"
-                "Use /autocompact on or off, or /autocompact 0.8 (or 80%) to set the threshold."
+                "Use /autocompact on or off, or /autocompact 0.8 (or 80%) to turn it on "
+                "at that threshold."
             )
             return
+        parsed = _parse_auto_compact_arg(arg)
+        if parsed is None:
+            return
+        enabled, threshold = parsed
         warnings: list[str] = []
         if threshold is not None:
             self._auto_compact_threshold = threshold
             if warning := self._save_config_value("tui_auto_compact_threshold", threshold):
                 warnings.append(warning)
-        if enabled is not None:
-            self._auto_compact = enabled
-            if warning := self._save_config_value("tui_auto_compact", enabled):
-                warnings.append(warning)
+        self._auto_compact = enabled
+        if warning := self._save_config_value("tui_auto_compact", enabled):
+            warnings.append(warning)
         pct = _format_threshold(self._auto_compact_threshold)
-        if enabled is False:
-            note = "Auto-compaction off."
-        elif enabled is True:
-            note = f"Auto-compaction on at {pct} of context."
-        else:
-            note = f"Auto-compaction threshold set to {pct} of context."
-            if not self._auto_compact:
-                note += " Auto-compaction is off; run /autocompact on to enable it."
+        note = f"Auto-compaction on at {pct} of context." if enabled else "Auto-compaction off."
         unique_warnings = list(dict.fromkeys(warnings))
         if unique_warnings:
             note = f"{note} {' '.join(unique_warnings)}"

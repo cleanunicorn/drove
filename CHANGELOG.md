@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Removed
+
+- The `AGENTS.md` contributor guide was removed; the contributing guide now points to the
+  deploy and architecture docs for repository conventions.
+
 ## v0.36.0 (2026-12-11)
 
 ### Added

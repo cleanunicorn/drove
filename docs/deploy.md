@@ -17,7 +17,6 @@ release notes. Commit messages determine only whether to bump and by how much.
 | `pyproject.toml`, `[tool.semantic_release]` | Sets version rules, release commit assets and build command. |
 | `scripts/release.py` | Promotes handwritten notes and publishes the tagged section. |
 | `scripts/check_release.py`, `make release-check` | Rehearses two releases in a disposable local repository, without pushing. |
-| `AGENTS.md` | Requires an Unreleased bullet for every change. |
 
 ## Step 1 — Write the PR
 

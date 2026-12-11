@@ -437,7 +437,10 @@ In `drove chat`, **Esc stops the current reply** and returns focus to the input.
 The partial text and thinking stay visible, are saved to the session, and show a
 **Stopped** marker when resumed. Esc while idle does not quit; use **Ctrl+C** or
 **Ctrl+Q** to quit. Esc closes slash-command and file suggestions; while a reply
-streams, that first Esc only closes them and the next one stops the reply.
+streams, that first Esc only closes them and the next one stops the reply. A shell
+command the model is running is killed along with everything it started, and the
+model is told it was stopped, with the output it printed so far. Esc also kills the
+model's background tasks, during a reply or while idle.
 
 A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
 when it finishes or fails, so you can switch windows while a local model works. A
@@ -600,10 +603,13 @@ timeouts are 1–600 seconds (default 30). A command runs in its own process gro
 anything still running in it when the command ends or times out is killed: use
 `"background": true` for long-running jobs. At most four background tasks run at once
 under the same timeout; their results stay available to `check_background_task` for ten
-minutes. A tool that has already started
-cannot be undone: stopping shows a waiting status, retains its actual result,
-and prevents any remaining calls or follow-up model request. New turns, session
-changes, and an explicit quit wait until that tool finishes. Closing the client
+minutes. Esc (while a reply runs, or while idle with background tasks still running),
+quitting the chat, and Ctrl+C in `drove chat -p` kill every running background task;
+`check_background_task` then reports it as `stopped`, with the output it printed so far.
+Stopping kills a running foreground shell command too, and its entry shows **stopped**.
+Any other tool that has already started cannot be undone: stopping shows a waiting
+status, retains its actual result, and prevents any remaining calls or follow-up model
+request. New turns, session changes, and an explicit quit wait until that tool finishes. Closing the client
 stream does not guarantee that a remote backend immediately stops computation.
 
 Use `/save` to save a partial reply without stopping it. `/new`, `/clear`,
@@ -841,8 +847,9 @@ Exit codes: `0` the task finished (even if some tool calls were denied), `1` the
 failed (for example, the server could not be reached or returned an error), `2` it
 could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
 saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
-started cannot be undone: Ctrl+C waits for it to finish (stderr says so), keeps its
-real result, and runs no further calls or model requests. An interrupted or failed
+started cannot be undone: Ctrl+C kills a running shell command and any background tasks,
+waits for any other tool to finish (stderr says so), keeps its real result, and runs no
+further calls or model requests. An interrupted or failed
 run still saves what it has, with every tool call given a result, so `-r` can
 continue it.
 

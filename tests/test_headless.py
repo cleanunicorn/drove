@@ -332,6 +332,8 @@ def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Pat
         json_output=True,
     )
     calls: list[str] = []
+    stops: list[Any] = []
+    stop_background = Mock(return_value=0)
 
     async def main() -> int:
         loop = asyncio.get_running_loop()
@@ -339,6 +341,7 @@ def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Pat
 
         def slow_tool(name: str, arguments: str, **kwargs: Any) -> str:
             calls.append(name)
+            stops.append(kwargs["context"].stop)
             loop.call_soon_threadsafe(started.set)
             time.sleep(0.3)  # a real worker thread the interrupt cannot stop
             marker.write_text("ran")
@@ -347,6 +350,7 @@ def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Pat
         with (
             patch("drove.headless.stream_chat_events", stream),
             patch("drove.headless.execute_tool", slow_tool),
+            patch("drove.headless.stop_background_tasks", stop_background),
         ):
             task = asyncio.create_task(run_headless(run, stdout=stdout, stderr=stderr))
             await started.wait()
@@ -355,6 +359,8 @@ def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Pat
 
     assert asyncio.run(main()) == 130
     assert calls == ["shell_execute"]  # the second call never starts
+    assert stops[0].is_set()  # a real shell command would have been killed
+    stop_background.assert_called_once()  # and background ones too
     assert marker.read_text() == "ran"
     assert "waiting for shell_execute" in stderr.getvalue()
     events = _events(stdout.getvalue())

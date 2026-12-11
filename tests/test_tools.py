@@ -277,9 +277,9 @@ def test_missing_timeout_defaults_to_30_seconds(monkeypatch) -> None:
     seen: list[float] = []
     real = tools._run_streaming
 
-    def spy(command, timeout, on_output, cwd):
+    def spy(command, timeout, on_output, cwd, stop=None):
         seen.append(timeout)
-        return real(command, timeout, on_output, cwd)
+        return real(command, timeout, on_output, cwd, stop)
 
     monkeypatch.setattr(tools, "_run_streaming", spy)
     execute_tool("shell_execute", json.dumps({"command": "true", "timeout": None}))
@@ -360,6 +360,40 @@ def test_background_tasks_time_out_with_their_group(no_background_tasks) -> None
     assert isinstance(status, str)
     assert "status: timed out" in status
     assert "timed out after 1 seconds" in status
+
+
+def test_stopping_background_tasks_kills_them_and_keeps_their_output(
+    no_background_tasks, tmp_path: Path
+) -> None:
+    pid_file = tmp_path / "pid"
+    running = execute_tool(
+        "shell_execute",
+        json.dumps({"command": f"echo $$ > {pid_file}; echo before; sleep 30", "background": True}),
+    ).rsplit(" ", 1)[-1]
+    finished = execute_tool(
+        "shell_execute", json.dumps({"command": "echo done", "background": True})
+    ).rsplit(" ", 1)[-1]
+    deadline = time.monotonic() + 5
+    while not pid_file.exists() or "status: running" in execute_tool(
+        "check_background_task", _task(finished)
+    ):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    time.sleep(0.2)  # let "before" reach the pipe
+
+    assert tools.background_tasks_running()
+    assert tools.stop_background_tasks() == 1  # only the one still running
+    while "status: running" in (status := execute_tool("check_background_task", _task(running))):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+    assert "status: stopped" in status
+    assert "before" in status
+    assert "the user stopped the command" in status
+    assert not _alive(int(pid_file.read_text()))
+    assert "status: finished" in execute_tool("check_background_task", _task(finished))
+    assert not tools.background_tasks_running()
+    assert tools.stop_background_tasks() == 0
 
 
 def test_running_background_tasks_are_limited(no_background_tasks) -> None:
@@ -941,6 +975,28 @@ def test_stopping_a_user_command_kills_it_and_keeps_partial_output(
     assert time.monotonic() - started < 5
     assert (result.status, result.returncode, result.outcome()) == ("stopped", None, "stopped")
     assert result.output == "before\n"
+    assert not _alive(int(pid_file.read_text()))
+
+
+def test_stopping_shell_execute_kills_the_command_and_reports_partial_output(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    pid_file = tmp_path / "pid"
+    stop = threading.Event()
+    threading.Timer(0.3, stop.set).start()
+    started = time.monotonic()
+    result = execute_tool(
+        "shell_execute",
+        json.dumps({"command": f"echo $$ > {pid_file}; echo before; sleep 30"}),
+        context=ToolContext(cwd=tmp_path, stop=stop),
+    )
+
+    assert time.monotonic() - started < 5
+    assert isinstance(result, tools.ToolStopped)
+    assert "stopped the command" in result
+    assert "before" in result
     assert not _alive(int(pid_file.read_text()))
 
 

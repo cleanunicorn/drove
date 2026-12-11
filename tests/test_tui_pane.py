@@ -385,7 +385,7 @@ async def test_side_pane_shows_server_reported_prompt_and_generation_tok_per_sec
 async def test_side_pane_shows_generation_only_tok_per_second(
     tmp_path, monkeypatch, events, expected
 ):
-    clock = Mock(monotonic=Mock(side_effect=[10.0, 11.0, 13.0]))
+    clock = Mock(monotonic=Mock(side_effect=[10.0, 11.0, 13.0, 14.0]))
     monkeypatch.setattr("drove.tui.time", clock)
     app = chat_app(tmp_path)
 
@@ -411,7 +411,7 @@ async def test_side_pane_shows_generation_only_tok_per_second(
 async def test_side_pane_falls_back_to_chunks_per_second_without_tokens_or_timings(
     tmp_path, monkeypatch
 ):
-    clock = Mock(monotonic=Mock(side_effect=[10.0, 11.0, 13.0]))
+    clock = Mock(monotonic=Mock(side_effect=[10.0, 11.0, 12.0, 13.0]))
     monkeypatch.setattr("drove.tui.time", clock)
     app = chat_app(tmp_path)
 
@@ -506,3 +506,42 @@ async def test_tool_turn_without_post_tool_text_does_not_use_tool_wait_as_gen_el
         await settle(pilot)
         assert app._last_gen_tps is None
         assert "tok/s" not in text(app, "#pane-reply")
+
+
+async def test_tool_turn_shows_generation_speed_without_cached_prompt_speed(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    step = 0
+
+    async def stream(messages):
+        nonlocal step
+        step += 1
+        if step == 1:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "call_1",
+                "name": "read_file",
+                "arguments": "{}",
+            }
+            return
+        # The final request's prompt is mostly cached; its prompt speed is not the reply's.
+        yield {"kind": "content", "chunk": "done"}
+        yield {
+            "kind": "timings",
+            "timings": {"prompt_per_second": 9.0, "predicted_per_second": 50.0},
+        }
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("go")
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+        reply = text(app, "#pane-reply")
+        assert app._last_prompt_tps is None
+        assert "50.0 tok/s" in reply
+        assert " in " not in reply

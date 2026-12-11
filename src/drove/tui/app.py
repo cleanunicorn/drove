@@ -3217,11 +3217,11 @@ class ChatApp(App[None]):
                 try:
                     async with aclosing(self._stream_chat(turn.history)) as stream:
                         async for event in stream:
-                            if event["kind"] in {"thinking", "content"}:
+                            if event["kind"] in {"thinking", "content"} and req_first is None:
+                                # One clock read marks the reply's and this request's first token.
+                                req_first = float(_tui.time.monotonic())
                                 if t_first is None:
-                                    t_first = float(_tui.time.monotonic())
-                                if req_first is None:
-                                    req_first = time.monotonic()
+                                    t_first = req_first
                             if event["kind"] == "usage":
                                 usage = event["usage"]
                             elif event["kind"] == "timings":
@@ -3279,7 +3279,7 @@ class ChatApp(App[None]):
                     await turn.bubble.remove()
                     continue
                 overflow_retried = False
-                req_end = time.monotonic()
+                req_end = float(_tui.time.monotonic())
                 self._last_usage = usage
                 last_timings = timings
                 self._update_status()
@@ -3391,18 +3391,18 @@ class ChatApp(App[None]):
                     "Stopped" if turn.stop_requested else "Ended" if successful else "Failed"
                 )
                 self._last_speed = chunk_count / elapsed if elapsed > 0 else None
-                self._last_prompt_tps = last_timings.get("prompt_per_second")
+                # After tool calls the final request's prompt is mostly cached, so its
+                # prompt speed covers only a few new tokens; show it for single requests.
+                self._last_prompt_tps = (
+                    None if had_tool_calls else last_timings.get("prompt_per_second")
+                )
                 gen_tps = last_timings.get("predicted_per_second")
                 if gen_tps is None:
+                    # The final request's own stream: no tool waits or session saving.
                     completion_tokens = self._last_usage.get("completion_tokens")
-                    if had_tool_calls:
-                        gen_elapsed = (
-                            req_end - req_first
-                            if req_first is not None and req_end is not None
-                            else 0.0
-                        )
-                    else:
-                        gen_elapsed = elapsed
+                    gen_elapsed = (
+                        req_end - req_first if req_first is not None and req_end is not None else 0
+                    )
                     if completion_tokens and gen_elapsed > 0:
                         gen_tps = completion_tokens / gen_elapsed
                 self._last_gen_tps = gen_tps

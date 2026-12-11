@@ -907,7 +907,8 @@ Connection errors suggest `drove server status` and `drove serve`. Proxy errors 
 the returned message and an appropriate next step instead of a raw JSON response.
 When the endpoint reports `timings` (such as `llama-server` or the MLX worker) or
 completion token usage, the side pane and Info dialog report reply speed in **tok/s**
-(including prompt processing speed when reported). When neither is available, they fall
+(including prompt processing speed when reported, for replies that made no tool calls —
+after a tool call the final request's prompt is mostly cached). When neither is available, they fall
 back to **chunks/s (received)**, which is client-observed content/reasoning events per
 second from the first such event to completion, including tool waits, and is not a
 token-generation rate.

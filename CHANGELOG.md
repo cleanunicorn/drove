@@ -6,7 +6,8 @@
 
 - `drove chat`'s side pane and Info dialog now display token-per-second speeds (`tok/s`)
   for the last reply, using backend-reported prompt and generation timings when available
-  or completion tokens over generation time, falling back to received `chunks/s` only when
+  (prompt speed only for replies without tool calls) or completion tokens over the final
+  request's generation time, falling back to received `chunks/s` only when
   neither is reported.
 
 ### Changed

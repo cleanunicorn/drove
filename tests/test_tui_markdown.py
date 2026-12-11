@@ -318,7 +318,7 @@ async def test_transport_errors_are_actionable(app, monkeypatch, exception):
 
 @pytest.mark.parametrize("elapsed", [0, 2])
 async def test_speed_is_received_chunk_rate_not_tokens(app, monkeypatch, elapsed):
-    clock = Mock(monotonic=Mock(side_effect=[10.0, 11.0, 11.0 + elapsed]))
+    clock = Mock(monotonic=Mock(side_effect=[10.0, 11.0, 11.0 + elapsed, 11.0 + elapsed]))
     monkeypatch.setattr("drove.tui.time", clock)
 
     async def stream(self, history):

@@ -320,6 +320,28 @@ def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int, wrap
     return row
 
 
+# Shorter first-to-last-token spans are a burst (a tool call parsed after generation and
+# sent at once), not a stream: tokens over that span would claim an absurd speed.
+MIN_GENERATION_SPAN_SECONDS = 0.05
+
+
+def _generation_tps(
+    timings: dict[str, float],
+    usage: dict[str, int],
+    req_first: float | None,
+    req_end: float | None,
+) -> float | None:
+    """One request's generation speed: the server's own figure, else tokens over its stream."""
+    gen_tps = timings.get("predicted_per_second")
+    if gen_tps is not None:
+        return gen_tps
+    completion_tokens = usage.get("completion_tokens")
+    gen_elapsed = req_end - req_first if req_first is not None and req_end is not None else 0
+    if completion_tokens and gen_elapsed >= MIN_GENERATION_SPAN_SECONDS:
+        return completion_tokens / gen_elapsed
+    return None
+
+
 def _phase_text(turn: ChatTurn) -> str:
     if turn.phase == "thinking":
         return "Thinking…"
@@ -505,7 +527,8 @@ class ChatApp(App[None]):
         # Side pane wanted (F2, /pane); shown only on terminals at least PANE_MIN_WIDTH wide.
         self._pane_wanted = False
         self._last_reply_at: datetime | None = None
-        self._last_reply_outcome = "Ended"  # or Stopped / Failed, for the side pane
+        # Or Stopped / Failed, or "Tool calls" mid-turn, for the side pane
+        self._last_reply_outcome = "Ended"
         if config_path is not None:
             try:
                 config = load_config(config_path)
@@ -3213,12 +3236,17 @@ class ChatApp(App[None]):
                 timings: dict[str, float] = {}
                 req_first = None
                 req_end = None
+                req_chunks = 0
                 overflow: ContextOverflowError | None = None
                 try:
                     async with aclosing(self._stream_chat(turn.history)) as stream:
                         async for event in stream:
-                            if event["kind"] in {"thinking", "content"} and req_first is None:
-                                # One clock read marks the reply's and this request's first token.
+                            if (
+                                event["kind"] in {"thinking", "content", "tool_call"}
+                                and req_first is None
+                            ):
+                                # One clock read marks the reply's and this request's first token;
+                                # a tool call's arguments are generated tokens too.
                                 req_first = float(_tui.time.monotonic())
                                 if t_first is None:
                                     t_first = req_first
@@ -3228,6 +3256,7 @@ class ChatApp(App[None]):
                                 timings = event["timings"]
                             elif event["kind"] == "thinking":
                                 chunk_count += 1
+                                req_chunks += 1
                                 turn.record["thinking"] = (
                                     turn.record.get("thinking", "") + event["chunk"]
                                 )
@@ -3236,6 +3265,7 @@ class ChatApp(App[None]):
                                 self._mark_event(turn, "thinking")
                             elif event["kind"] == "content":
                                 chunk_count += 1
+                                req_chunks += 1
                                 turn.record["content"] += event["chunk"]
                                 turn.bubble.finish_thinking()
                                 await turn.bubble.append_text(event["chunk"])
@@ -3280,14 +3310,28 @@ class ChatApp(App[None]):
                     continue
                 overflow_retried = False
                 req_end = float(_tui.time.monotonic())
-                self._last_usage = usage
                 last_timings = timings
-                self._update_status()
                 turn.bubble.finish_thinking()
                 if not tool_calls:
+                    self._last_usage = usage
+                    self._update_status()
                     self._commit_draft(turn)
                     successful = True
                     break
+                self._publish_request_stats(
+                    usage=usage,
+                    timings=timings,
+                    req_first=req_first,
+                    req_end=req_end,
+                    after_tools=had_tool_calls,
+                    ttft=t_first - t_start if t_first is not None else None,
+                    # This request's own text chunks over its own stream, not the turn's.
+                    speed=(
+                        req_chunks / (req_end - req_first)
+                        if req_chunks and req_first is not None and req_end > req_first
+                        else None
+                    ),
+                )
                 had_tool_calls = True
                 try:
                     order = sorted(tool_calls)
@@ -3390,22 +3434,17 @@ class ChatApp(App[None]):
                 self._last_reply_outcome = (
                     "Stopped" if turn.stop_requested else "Ended" if successful else "Failed"
                 )
-                self._last_speed = chunk_count / elapsed if elapsed > 0 else None
+                # Tool calls alone mark a first token but stream no text chunks.
+                self._last_speed = chunk_count / elapsed if chunk_count and elapsed > 0 else None
                 # After tool calls the final request's prompt is mostly cached, so its
                 # prompt speed covers only a few new tokens; show it for single requests.
                 self._last_prompt_tps = (
                     None if had_tool_calls else last_timings.get("prompt_per_second")
                 )
-                gen_tps = last_timings.get("predicted_per_second")
-                if gen_tps is None:
-                    # The final request's own stream: no tool waits or session saving.
-                    completion_tokens = self._last_usage.get("completion_tokens")
-                    gen_elapsed = (
-                        req_end - req_first if req_first is not None and req_end is not None else 0
-                    )
-                    if completion_tokens and gen_elapsed > 0:
-                        gen_tps = completion_tokens / gen_elapsed
-                self._last_gen_tps = gen_tps
+                # The final request's own stream: no tool waits or session saving.
+                self._last_gen_tps = _generation_tps(
+                    last_timings, self._last_usage, req_first, req_end
+                )
                 if self._turn is turn:
                     self._turn = None
                     self._generation_worker = None
@@ -3786,6 +3825,32 @@ class ChatApp(App[None]):
         self._last_speed = self._last_prompt_tps = self._last_gen_tps = None
         self._last_ttft = self._last_reply_at = None
         self._last_usage = {}
+
+    def _publish_request_stats(
+        self,
+        *,
+        usage: dict[str, int],
+        timings: dict[str, float],
+        req_first: float | None,
+        req_end: float | None,
+        after_tools: bool,
+        ttft: float | None,
+        speed: float | None,
+    ) -> None:
+        """Show a request that ended in tool calls now, not only when the whole turn ends.
+
+        Writing the calls is generation too, so its speed is real; the turn's final request
+        replaces these figures when it finishes.
+        """
+        self._last_usage = usage
+        # After tool calls the prompt is mostly cached; its prompt speed misleads.
+        self._last_prompt_tps = None if after_tools else timings.get("prompt_per_second")
+        self._last_gen_tps = _generation_tps(timings, usage, req_first, req_end)
+        self._last_ttft = ttft
+        self._last_speed = speed
+        self._last_reply_at = datetime.now()
+        self._last_reply_outcome = "Tool calls"
+        self._update_status()
 
     def _format_speed(self, *, for_details: bool = False) -> str | None:
         prompt_tps, gen_tps = self._last_prompt_tps, self._last_gen_tps

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.35.0 (2026-12-11)
+
 ### Added
 
 - `drove chat` now checks GitHub for a newer drove release on startup (at most once every

@@ -24,6 +24,7 @@ from drove.chat_images import (
     referenced_assets,
     sniff_image,
 )
+from drove.compaction import RESTATED
 from drove.model_store import is_within, validate_model_name
 from drove.project_context import compose_system_prompt
 from drove.tool_policy import cap_tool_messages
@@ -99,10 +100,14 @@ class Session:
         self.updated_at = updated_at or now
 
     def _all_messages(self) -> Iterator[dict[str, Any]]:
-        """Archived then live messages: compactions archive the oldest turns first."""
+        """Archived then live messages: compactions archive the oldest turns first.
+
+        A user message carried past a mid-turn summary (``restated``) is a copy of an
+        archived one and is skipped, so titles and counts see each message once.
+        """
         for record in self.compactions:
-            yield from record["messages"]
-        yield from self.messages
+            yield from (m for m in record["messages"] if not m.get(RESTATED))
+        yield from (m for m in self.messages if not m.get(RESTATED))
 
     @property
     def title(self) -> str:

@@ -638,6 +638,13 @@ def test_tune_model_preserves_existing_speculative_settings_against_draft_mtp(
     assert res_global.exit_code == 0, res_global.output
     assert load_model_config(primary).spec_type is None
 
+    # A sidecar that switches the global n-gram type keeps its own spec_type; the
+    # global n-gram size it supersedes does not make tune clear or overwrite it.
+    save_model_config(primary, ModelConfig(spec_type="ngram-cache"))
+    res_switch = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "qwen4", "--apply"])
+    assert res_switch.exit_code == 0, res_switch.output
+    assert load_model_config(primary).spec_type == "ngram-cache"
+
 
 def test_tune_all_previews_and_applies_across_gguf_and_mlx_models(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

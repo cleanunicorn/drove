@@ -148,3 +148,16 @@ async def fetch_context_length(base_url: str, api_key: str | None, model: str) -
     except CatalogError:
         return None
     return next((entry.context_length for entry in models if entry.id == model), None)
+
+
+async def fetch_model_loaded(base_url: str, api_key: str | None, model: str) -> bool | None:
+    """Whether the endpoint reports *model*'s backend as running; None when it does not say.
+
+    drove's catalog counts a backend that is still starting as running, so False is the
+    only definite answer: the next request starts the model (a cold start).
+    """
+    try:
+        models = await fetch_models_async(base_url, api_key)
+    except CatalogError:
+        return None
+    return next((entry.loaded for entry in models if entry.id == model), None)

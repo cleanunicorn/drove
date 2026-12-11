@@ -14,6 +14,7 @@ from textual.containers import ScrollableContainer, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
 from textual.message import Message as TextualMessage
+from textual.reactive import reactive
 from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Label, Markdown, Static, TextArea
 from textual.widgets.markdown import MarkdownStream
@@ -181,6 +182,8 @@ class ToolCallEntry(Vertical):
             return f"⊘ {name} denied{spaced}"
         if self.state == "stopped":
             return f"⊘ {name} not run{spaced}"
+        if self.state == "interrupted":
+            return f"⊘ {name} stopped{spaced}"
         stat = self.diff[0] if self.diff is not None else None
         preview = summarize_result(name, self.result or "", diff_stat=stat)
         mark = {"done": "✓ ", "failed": "✗ "}.get(self.state, "⚙ ")
@@ -407,7 +410,9 @@ class Message(Static, can_focus=True):
         else:
             heading = self._role
         if self._stopped:
-            heading += " · Stopped"
+            # Before the label: a long model id is cut at the end, the state must not be.
+            marker, _, label = heading.partition(" ")
+            heading = f"{marker} Stopped · {label}"
         return heading
 
     def compose(self) -> ComposeResult:
@@ -525,10 +530,56 @@ class Message(Static, can_focus=True):
         return entry
 
 
+class BrandLabel(Label):
+    """The header's model label; reports its width so the app can fit the text to it."""
+
+    class Resized(TextualMessage):
+        pass
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.post_message(self.Resized())
+
+
 class Transcript(ScrollableContainer):
-    """The message list: Tab still focuses it for keyboard scrolling, a click does not."""
+    """The message list: Tab still focuses it for keyboard scrolling, a click does not.
+
+    Follow mode is explicit: while the view sits at the end, new output keeps it there;
+    once the user scrolls back, new output never drags them down, and ``new_below``
+    (set by ``note_output``) stays on until they return to the end or call ``follow``.
+    """
 
     FOCUS_ON_CLICK = False
+
+    #: New output arrived below a view the user scrolled away from.
+    new_below: reactive[bool] = reactive(False)
+
+    @property
+    def following(self) -> bool:
+        """Whether new output keeps the view pinned to the end."""
+        if self.is_anchored:
+            # Textual's private release flag (a user scroll sets it); read defensively so
+            # a Textual upgrade that renames it degrades to "anchored means following".
+            return not getattr(self, "_anchor_released", False)
+        return self.scroll_y >= self.max_scroll_y
+
+    def follow(self) -> None:
+        """Return to the end and keep following new output."""
+        self.new_below = False
+        self.anchor()
+
+    def note_output(self) -> None:
+        """Record that output was appended; unfolding or resizing does not count."""
+        # The new content's height is known only after layout.
+        self.call_after_refresh(self._check_unseen)
+
+    def _check_unseen(self) -> None:
+        if not self.following:
+            self.new_below = True
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if self.new_below and self.following:
+            self.new_below = False
 
 
 class AttachmentChip(Button):

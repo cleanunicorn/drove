@@ -146,7 +146,12 @@ leaves the active model unchanged.
 
 Use `/sessions` to search and resume saved conversations across all models for the
 current endpoint (filter by name, message preview, model name, directory, or date;
-press **Ctrl+R** to rename and **Ctrl+X** to delete a saved conversation). Resuming a
+press **Ctrl+R** to rename and **Ctrl+X** to delete a saved conversation). Deleting
+removes the file for good, so the first Ctrl+X names the conversation in the hint row
+and a second Ctrl+X on the same row deletes it; Esc, moving to another row, or changing
+the filter cancels the deletion request. Opening Rename also cancels it. The conversation
+title comes right after the date, and the Model column omits the provider path (the filter
+still matches it). Resuming a
 conversation from another model switches the active model automatically. The
 picker opens on conversations started in the current directory, plus older ones
 saved before drove recorded directories; press **Ctrl+T** to show all directories,
@@ -282,7 +287,11 @@ Typing `/` lists built-in and custom commands and skills. Up/Down choose one and
 (`/rename`, or a custom command whose text uses `$ARGUMENTS`) is filled in instead
 so you can type it, and `/clear`, `/new` and `/undo` are filled in so a second
 Enter confirms them; typed in full, any of these runs as typed. **Tab** fills in
-any command so you can add arguments.
+any command so you can add arguments. Each row shows the command once, with the part
+you typed underlined, its arguments in italics, and a dimmed description. Rows stay
+on one line, ending a description that doesn't fit with `…`; the highlighted command
+shows its whole description, continuing in the description column. While the list
+is open the guidance row names its keys instead of showing a tip.
 
 `/fix-issue 42` then sends `Fix issue #42: reproduce it …`. The file is read
 again each time you use the command (up to 64 KiB), so edits apply without
@@ -316,19 +325,52 @@ new files.
 Chat keeps the toolbar and composer to one row each, with a single line separating
 input from the conversation. Messages use a narrow role marker and minimal padding.
 The **Info** button (or `/info`) opens model, endpoint, session, timing and context
-details on demand. Token counts appear only when the endpoint reports usage; unknown
+details on demand, grouped under **Model**, **Conversation**, **Context** and **Last
+reply** in a dialog sized to its content. Token counts appear only when the endpoint reports usage; unknown
 counts are labeled **Not reported**. Reply speed is received chunks/s, not tokens/s.
 The activity row appears only while replying, running a tool, stopping, or managing
 queued messages; while the model writes a tool call it names that tool, and while a
-tool runs it names the tool and its elapsed seconds.
+tool runs it names the tool and its elapsed seconds. A reply moves through **Waiting
+for the first token…** (or **Cold start: loading the model…** when the endpoint's
+model list reported the model as not loaded; chat asks only when that model has not
+answered in the last minute), **Thinking…** and **Replying…**, with
+the seconds since you sent it. After a tool returns, the row shows that it is
+waiting for the model again. The small marker before the phase advances once per
+streamed event, not on a timer, so it stops when data stops; after 5 seconds without
+data the row adds `· no data Ns`. With `TEXTUAL_ANIMATIONS=none` the marker stays
+still. Chat shows no percentage bars for these waits: neither the endpoint nor the
+model reports how far a load or a reply has progressed. The context meter is the one
+measured fraction, so it is the one gauge: compact in the header, in full in the side
+pane.
+
+The transcript follows new output only while you are at its end. Scroll back during a
+reply and the view stays where you put it; the activity row shows **↓ new output**
+as more arrives below. Click it or press **Ctrl+End** to jump to the newest output and
+follow it again; scrolling back to the end yourself resumes following too.
+
+Warnings shown as brief notifications (a session or approval that could not be
+saved, for example) are also kept under **Warnings this run** in Info, so they can
+be read after the notification fades.
 
 After each reply, a thin bar at the top right of the header shows how full the
 model's context is. Hover it for `used / total` tokens; Info shows the same with a
-percentage. The bar turns to the warning colour from 80%. When the endpoint does not
+percentage. From 80% the bar turns to the warning colour and also shows the
+percentage, such as `▰▰▰▰▰▰▰▰▱▱ 82%`, so the warning does not rely on colour. When the endpoint does not
 report the model's context size (`context_length` on `/v1/models`), the header shows
 the raw count instead, such as `ctx 3.2k`; when the reply reported no token usage,
 the meter is hidden. It resets on `/new`, `/clear`, a model switch, a session
 resume, a [compaction](#compacting-the-context), and a stopped or failed reply, and returns with the next reply.
+
+On terminals at least 120 columns wide, **F2**, the **`pane`** header button, or `/pane` toggles a side pane on the
+right (`/pane on` and `/pane off` set it directly). It shows the context as a labelled
+gauge, filled to an eighth of a cell with the percentage and `used / total` tokens
+beside it, plus the auto-compaction setting, the model and reasoning choice, the
+conversation's title, message count, queued messages and Allow all state, the last
+reply's end time (marked Stopped or Failed when it did not finish), first-token time, speed and token counts, and how many warnings Info
+holds. While the pane is open the header meter steps aside. The pane never takes
+focus, so typing stays in the composer. On a narrower terminal the choice is kept and
+the pane appears once the window is wide enough; the choice is saved as
+`tui_side_pane`.
 
 One compact tip teaches a single action at a time. Sending, inserting a newline,
 using commands, opening Info, or stopping a reply retires the corresponding tip.
@@ -336,10 +378,22 @@ The **×** button dismisses a tip without changing your draft. Progress is saved
 the active configuration and remembered across conversations and launches; with
 no configuration path, it is remembered for the current run. Once the relevant tips
 are complete, the guidance row disappears and the conversation gains that space.
-Use `/tips` to restart guidance, `/tips off` to hide all tips, and `/help` for the
-full command and shortcut reference. Narrow terminals keep **`info`** and **`+new`**
-visible alongside the header model label; `/model` and `/sessions` remain available
-when their **`model`** and **`sessions`** buttons are hidden.
+Tips wait while a tool approval or project-instructions question is open: that
+question's buttons name its keys, and Esc answers it instead of stopping the reply.
+Use `/tips` to restart guidance, `/tips off` to hide all tips, and `/help` (or
+**F1**) for the full command and shortcut reference. Narrow terminals keep **`info`**
+and **`+new`** visible alongside the header model label; `/model` and `/sessions`
+remain available when their **`model`** and **`sessions`** buttons are hidden. When
+the header cannot fit `drove · provider/model`, it drops the `drove ·` prefix and the
+provider path first, so the model name and quantization stay readable.
+
+Keyboard focus is marked without relying on colour, so it stays visible with
+`NO_COLOR` set: a focused message shows its role heading in reverse video, and
+focused buttons are bold and underlined. Text in the accent, success, warning and
+error colours uses the theme's higher-contrast text variants: on the light theme the
+accent text measures about 3.3:1 against the background, up from 1.5:1. A stopped
+reply's heading puts the state first (`● Stopped · model`), so truncating a long model
+name never hides it.
 
 ### Reasoning controls
 
@@ -382,7 +436,11 @@ What each backend does with these fields:
 In `drove chat`, **Esc stops the current reply** and returns focus to the input.
 The partial text and thinking stay visible, are saved to the session, and show a
 **Stopped** marker when resumed. Esc while idle does not quit; use **Ctrl+C** or
-**Ctrl+Q** to quit. Esc closes slash-command and file suggestions when idle.
+**Ctrl+Q** to quit. Esc closes slash-command and file suggestions; while a reply
+streams, that first Esc only closes them and the next one stops the reply. A shell
+command the model is running is killed along with everything it started, and the
+model is told it was stopped, with the output it printed so far. Esc also kills the
+model's background tasks, during a reply or while idle.
 
 A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
 when it finishes or fails, so you can switch windows while a local model works. A
@@ -545,10 +603,13 @@ timeouts are 1–600 seconds (default 30). A command runs in its own process gro
 anything still running in it when the command ends or times out is killed: use
 `"background": true` for long-running jobs. At most four background tasks run at once
 under the same timeout; their results stay available to `check_background_task` for ten
-minutes. A tool that has already started
-cannot be undone: stopping shows a waiting status, retains its actual result,
-and prevents any remaining calls or follow-up model request. New turns, session
-changes, and an explicit quit wait until that tool finishes. Closing the client
+minutes. Esc (while a reply runs, or while idle with background tasks still running),
+quitting the chat, and Ctrl+C in `drove chat -p` kill every running background task;
+`check_background_task` then reports it as `stopped`, with the output it printed so far.
+Stopping kills a running foreground shell command too, and its entry shows **stopped**.
+Any other tool that has already started cannot be undone: stopping shows a waiting
+status, retains its actual result, and prevents any remaining calls or follow-up model
+request. New turns, session changes, and an explicit quit wait until that tool finishes. Closing the client
 stream does not guarantee that a remote backend immediately stops computation.
 
 Use `/save` to save a partial reply without stopping it. `/new`, `/clear`,
@@ -558,7 +619,7 @@ To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
+`/tips`, `/pane`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
 `/image` take no arguments; `/new implementation plan` is rejected without changing
 the conversation.
 
@@ -680,10 +741,9 @@ The whole conversation is sent with every request, so a long chat, and tool outp
 in particular, eventually fills the model's context. Two commands shrink it without
 starting over:
 
-- **`/compact`** asks the current model to summarise every turn except the latest
-  two (only the latest in a two-turn chat), then sends that summary in place of those turns,
-  appended to the system prompt. The system prompt and the kept turns are sent
-  verbatim, so a tool call always stays with its result. A note in the transcript says
+- **`/compact`** asks the current model to summarise the whole conversation, then
+  sends that summary in place of it, appended to the system prompt; the conversation
+  carries on from the summary. Only the system prompt is sent verbatim. A note in the transcript says
   how many messages were compacted and, when the last reply reported token usage, an
   estimate of the tokens saved (that usage scaled by the share of the request text
   removed; the meter shows real counts again after the next reply). Compacting again replaces the summary with a new one
@@ -702,16 +762,40 @@ stops it and leaves the conversation unchanged. `/compact` requires the current
 reply to finish or stop. A failed or empty summary leaves the conversation unchanged
 and pauses queued messages.
 
-To compact automatically, run **`/autocompact on`** (or `/autocompact on 75%` to enable
-and set the threshold at once; `/autocompact off` disables it, `/autocompact 0.8` or
-`/autocompact 80%` changes the threshold, and `/autocompact` with no arguments shows the
-current setting). The choice is saved to `tui_auto_compact` and
-`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md). After
-each reply whose reported usage reaches that fraction of the model's context length, chat
-runs `/compact` before sending any queued message. It needs an endpoint that reports both
-token usage and the context length; otherwise it does nothing. It runs between
-replies, so a single turn whose tool calls overflow the context is not rescued; use
-`/compact tools` and continue.
+Chat compacts automatically by default, once the context reaches 80% of the model's
+context length. `/autocompact off` disables it, `/autocompact on` turns it back on,
+`/autocompact 0.8` or `/autocompact 80%` turns it on at that threshold (as does
+`/autocompact on 75%`), and `/autocompact` with no arguments shows the current setting.
+The choice is saved to `tui_auto_compact` (default `true`) and
+`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md), so it
+applies to every later chat session and to `drove chat -p` (unless a
+`DROVE_TUI_AUTO_COMPACT` or `DROVE_TUI_AUTO_COMPACT_THRESHOLD` environment variable
+overrides it); to change it outside a chat, run `drove config tui_auto_compact false`. It is
+checked at two points:
+
+- **During a reply**, after each round of tool calls: when the last reported usage plus
+  an estimate of the new tool output (about four characters per token) reaches that
+  fraction of the model's context length, chat summarises everything except the latest
+  tool call and its results, then continues the reply. Your message for this turn is
+  repeated after the summary, so the model keeps the task in view, and the latest tool
+  results stay verbatim. It is skipped when the summary would replace less than a quarter
+  of the conversation's text. If the summary fails or comes back empty, the reply carries
+  on uncompacted and auto-compaction stays off until the reply ends. Esc during the
+  summary stops the reply.
+- **After a reply** whose reported usage reaches the threshold, chat runs `/compact`
+  before sending any queued message.
+- **When the endpoint rejects a request as longer than the context**, chat summarises
+  everything up to your message for this turn, including the latest tool results, and
+  sends the request once more. If that cannot help (nothing to summarise, a failed
+  summary, or the resend is rejected too), the reply fails with the endpoint's error.
+
+The threshold checks need an endpoint that reports both token usage and the context
+length; otherwise they do nothing. The same setting applies to
+[headless chat](#headless-chat), which compacts during its run in the same way.
+
+`/undo` reaches messages a summary replaced: undoing one undoes the compactions made
+since it, newest first, so the conversation and its saved session return to how they
+were just before that message, with files restored as usual.
 
 ## Headless chat
 
@@ -750,7 +834,9 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   `session_id`, `model`, `endpoint`, `cwd`, `resumed` and `skip_permissions`. Then
   come `text` and `thinking` events (`delta`), `tool_start` (`id`, `name`,
   `arguments`), `tool_end` (`id`, `name`, `status`: `done`, `failed` or `denied`),
-  and `usage` (token counts per model request, when the endpoint reports them). The
+  `compaction` (`messages`: how many messages a summary replaced; see
+  [auto-compaction](#compacting-the-context), which `-p` follows too), and `usage`
+  (token counts per model request, when the endpoint reports them). The
   last event is always `result`: `status` (`success`, `error` or `interrupted`),
   `reply`, `session_id`, total `usage`, `error` and `exit_code`. `schema` changes only
   when an existing field changes meaning; new event types and fields may be added.
@@ -761,8 +847,9 @@ Exit codes: `0` the task finished (even if some tool calls were denied), `1` the
 failed (for example, the server could not be reached or returned an error), `2` it
 could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
 saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
-started cannot be undone: Ctrl+C waits for it to finish (stderr says so), keeps its
-real result, and runs no further calls or model requests. An interrupted or failed
+started cannot be undone: Ctrl+C kills a running shell command and any background tasks,
+waits for any other tool to finish (stderr says so), keeps its real result, and runs no
+further calls or model requests. An interrupted or failed
 run still saves what it has, with every tool call given a result, so `-r` can
 continue it.
 

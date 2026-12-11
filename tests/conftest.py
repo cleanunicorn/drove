@@ -12,6 +12,18 @@ def _offline_context_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("drove.tui.fetch_context_length", unknown)
 
+    async def not_reported(base_url: str, api_key: str | None, model: str) -> None:
+        return None
+
+    # Turn start asks whether the model is loaded (cold start); a real drove may be on :8080.
+    monkeypatch.setattr("drove.tui.fetch_model_loaded", not_reported)
+
+    async def no_update(*args: object, **kwargs: object) -> None:
+        return None
+
+    # Keep chat startup off GitHub; update-check tests override this fixture.
+    monkeypatch.setattr("drove.tui.check_for_update", no_update)
+
 
 @pytest.fixture(autouse=True)
 def _config_in_tmp(

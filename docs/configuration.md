@@ -81,9 +81,12 @@ not the example budget in the next section.
 | `tui_theme` | `textual-dark` | TUI theme |
 | `snapshots` | `true` | Snapshot the chat's working directory before each message for `/undo` and `/diff` — see [Undo file changes](cli.md#undo-file-changes-undo-and-diff) |
 | `snapshots_dir` | `~/.local/share/drove/snapshots` | Private snapshot repositories, one per working directory |
+| `check_updates` | `true` | Check GitHub for a newer drove release on `drove chat` startup (at most once every 24 hours) and prompt to run `drove upgrade` |
+| `update_check_file` | `~/.local/share/drove/update-check.json` | Cached timestamp and latest release metadata for the `drove chat` update check |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
-| `tui_auto_compact` | `false` | Summarise older chat turns automatically once the context passes the threshold; set with `/autocompact on\|off` — see [Compacting the context](cli.md#compacting-the-context) |
-| `tui_auto_compact_threshold` | `0.8` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction; set with `/autocompact 0.8` or `/autocompact 80%` |
+| `tui_side_pane` | `false` | Show `drove chat`'s side pane (context gauge, model, conversation, last reply) on terminals 120+ columns wide; toggle with **F2** or `/pane on\|off` |
+| `tui_auto_compact` | `true` | Summarise the chat automatically once the context passes the threshold (between replies, between tool calls within one, and when a request is rejected as too long), in the TUI and with `drove chat -p`; set with `/autocompact on\|off` — see [Compacting the context](cli.md#compacting-the-context) |
+| `tui_auto_compact_threshold` | `0.8` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction; set with `/autocompact 0.8` or `/autocompact 80%`, which also turns auto-compaction on |
 | `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |
 | `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` (and its chat commands and skills) in `drove chat`, keyed by git root: `"always"` or `"never"` |
 | `chat_notify` | `bell` | How `drove chat` signals a long turn: `bell` (terminal bell), `system` (desktop notification via `notify-send` or `osascript`; bell when unavailable), or `off` — see [Chat controls](cli.md#chat-controls) |
@@ -364,7 +367,12 @@ Supported keys:
   draft type or `model_draft` is present (e.g. `draft-mtp,ngram-mod`),
   `draft_min` and `draft_max` configure `--spec-draft-n-min` and
   `--spec-draft-n-max`. Current llama-server builds use `ctx_size` for
-  speculative decoding.
+  speculative decoding. N-gram sizes stay with the `spec_type` they were set
+  with: a model sidecar that sets a different `spec_type` than `_global.toml`
+  (for example `ngram-cache` or `none` over a global `ngram-mod`) does not
+  inherit the global `spec_ngram_size_n`/`spec_ngram_size_m`; set them in the
+  sidecar if its type uses them. Sizes in a file that sets no `spec_type` still
+  apply to whichever type a higher layer picks.
 - Prompt cache: `cache_prompt`, `cache_reuse`, `cache_ram`, `ctx_checkpoints`,
   `context_shift`, `swa_full`
 - KV quantization: `cache_type_k`, `cache_type_v`, `mlx_kv_bits` (MLX backend)

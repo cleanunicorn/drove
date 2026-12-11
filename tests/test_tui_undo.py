@@ -15,7 +15,7 @@ import drove.tui.app as app_module
 from drove.sessions import load_session
 from drove.tui import ChatApp, ChatInput, Message
 from drove.tui.modals import DiffViewer
-from drove.tui.stream import stream_chat_events
+from drove.tui.stream import ContextOverflowError, stream_chat_events
 
 
 @pytest.fixture(autouse=True)
@@ -368,3 +368,53 @@ async def test_the_snapshot_id_is_never_sent_to_the_endpoint():
     ]
     assert events == []
     assert seen[0]["messages"] == [{"role": "user", "content": "hi"}]
+
+
+async def test_undo_restores_files_of_a_turn_compacted_on_its_first_request(
+    tmp_path, work, monkeypatch
+):
+    """An overflow compacts before any tool ran: the snapshot id must survive the copy."""
+    app = make_app(tmp_path)
+    requests: list = []
+
+    def write(content: str) -> dict:
+        arguments = json.dumps({"path": "a.txt", "content": content})
+        call_id = f"c{len(requests)}"
+        return {
+            "kind": "tool_call",
+            "index": 0,
+            "id": call_id,
+            "name": "write_file",
+            "arguments": arguments,
+        }
+
+    async def stream(messages, model=None):
+        requests.append([dict(m) for m in messages])
+        step = len(requests)
+        if step == 3:
+            raise ContextOverflowError("Request failed (HTTP 400): too long.")
+        if step in (1, 4):
+            yield write("new\n" if step == 1 else "newer\n")
+        else:
+            yield {"kind": "content", "chunk": "Done"}
+
+    async def summary(messages, model=None):
+        yield {"kind": "content", "chunk": "gist"}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    async with app.run_test() as pilot:
+        app._auto_compact = True
+        await send(app, pilot, "first edit")
+        await send(app, pilot, "second edit")
+        assert (work / "a.txt").read_text() == "newer\n"
+        assert app._session.compactions and app._history[1].get("restated")
+
+        await app._dispatch_command("/undo")
+        await pilot.pause()
+
+        assert (work / "a.txt").read_text() == "new\n"
+        assert "restored 1 file" in last_note(app)
+        assert app.query_one(ChatInput).text == "second edit"
+        assert [m["content"] for m in app._history if m["role"] == "user"] == ["first edit"]
+        assert app._session.compactions == []

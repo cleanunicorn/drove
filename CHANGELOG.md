@@ -2,11 +2,173 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The README now opens with a three-command quickstart (installer wizard, `drove serve`,
+  `drove chat`), followed by quick tips for downloading models, tuning them and raising
+  `ctx_size`, and a tour of the four main tools (server, chat, tune, observe); the manual
+  install steps moved into a collapsible section.
+
 ### Fixed
 
 - Fixed the PR Title check, which GitHub had stopped starting on every pull
   request because it ran on `pull_request_target`; Conventional Commits PR
   titles are validated again before merge.
+
+## v0.35.0 (2026-12-11)
+
+### Added
+
+- `drove chat` now checks GitHub for a newer drove release on startup (at most once every
+  24 hours) and prompts to exit and run `drove upgrade` when an update is available, with
+  options to skip for now or disable future checks (`check_updates` / `DROVE_CHECK_UPDATES`).
+
+## v0.34.1 (2026-12-11)
+
+### Fixed
+
+- Pressing Esc in `drove chat` now stops a shell command the model is running instead of
+  waiting for it to finish; quitting mid-command and Ctrl+C in headless `drove chat -p` kill
+  it too. The model is told the command was stopped and sees the output it printed so far,
+  and the tool entry shows **stopped** rather than **failed**.
+- Background commands the model started can now be stopped: Esc (during a reply, or while
+  idle with one still running), quitting the chat, and Ctrl+C in `drove chat -p` kill them,
+  instead of leaving them running after the chat closes. `check_background_task` reports
+  them as stopped, with their output so far.
+
+## v0.34.0 (2026-12-11)
+
+### Changed
+
+- `drove chat` and `drove chat -p` now compact the conversation automatically by default
+  once it reaches 80% of the model's context length. Turn it off with `/autocompact off`
+  or `drove config tui_auto_compact false`. A config file that already sets
+  `tui_auto_compact` (as `drove init` writes it) keeps its value; run `/autocompact on`
+  to switch an existing setup over.
+- Setting an auto-compaction threshold in `drove chat` (`/autocompact 80%` or
+  `/autocompact 0.8`) now also turns auto-compaction on, and saves it on for later
+  sessions, instead of only storing the threshold while it stayed off.
+
+## v0.33.1 (2026-12-11)
+
+### Fixed
+
+- The `install.sh` setup wizard no longer stops partway when a step fails: a model download
+  that fails or is cancelled, a custom Hugging Face repo given without `:QUANT`, or a
+  `drove init` that finds a config already in place now shows a warning and moves on to the
+  next step. A failed download is never offered as the default model.
+- Custom repos in the wizard now ask you to confirm the download size and, without
+  `:QUANT`, let you pick a quantization, instead of being refused.
+- A relative models folder entered in the wizard is now saved as an absolute path, so the
+  server and background service find it no matter which directory they start in.
+- An invalid starter-model or listen-address choice in the wizard is now asked again
+  instead of being silently skipped or defaulted. Re-running the wizard now offers to keep
+  your current `listen_host` instead of overwriting it, and the closing summary shows your
+  configured port.
+- `curl … | bash` installs are safer: a truncated download of `install.sh` now runs
+  nothing, and no command the installer runs can read the rest of the script as input.
+- Re-running `install.sh` no longer downloads uv again when uv from the earlier run is not
+  yet on `PATH`. It now warns when an existing checkout can't be fast-forwarded (so you know
+  an older drove is being installed), and refuses to clone into a non-empty directory that
+  isn't a drove checkout. `--no-wizard` installs now show the `PATH` hint too, and
+  `--no-wizard --wizard-only` together is rejected instead of doing nothing.
+
+## v0.33.0 (2026-12-10)
+
+### Added
+
+- Added auto-compaction to headless `drove chat -p` (using the `tui_auto_compact`
+  setting), with a `compaction` JSON event.
+
+### Fixed
+
+- Fixed automatic compaction in `drove chat` doing little in long agentic replies: it
+  now also runs between tool calls within a reply (counting the new tool output),
+  summarising everything except the latest tool call and its results and repeating your
+  message after the summary, so a single long task is far less likely to overflow the
+  context. With auto-compaction on, a request the endpoint rejects as too long is now
+  compacted and sent once more instead of failing the reply.
+- `/compact` and compaction after a reply now summarise the whole conversation, not
+  everything but the latest two turns, so the conversation continues from the summary
+  alone; the summary is also allowed more detail.
+- `/undo` in `drove chat` now reaches messages a compaction summarised, undoing the
+  compactions made since them.
+- Esc on a running compaction now counts as learning the stop shortcut, retiring its tip.
+- The "tokens saved" estimate after a mid-reply compaction now counts the tool output
+  added since the last reported usage.
+
+## v0.32.0 (2026-12-10)
+
+### Added
+
+- Added **↓ new output** to `drove chat`: scrolling back during a reply now keeps
+  your place instead of following silently, the activity row says when more
+  output arrived below, and a click or **Ctrl+End** jumps back and follows it.
+- Added **F1** to open the `drove chat` command and shortcut help.
+- Added reply phases to the `drove chat` activity row: waiting for the first
+  token (or a cold start when the model was not loaded), thinking and replying,
+  with elapsed seconds, a marker that advances only as data arrives, and
+  `· no data Ns` when the stream stalls.
+- Added a confirmation to deleting a saved conversation in `/sessions`: the
+  first Ctrl+X names the conversation, a second one on the same row deletes it.
+- Added a side pane to `drove chat` on terminals 120+ columns wide, toggled with
+  **F2**, the wide-terminal **pane** header button, or `/pane` and remembered
+  across launches: a labelled context gauge with its percentage and token counts
+  (or the known window size before the first reply), plus the model,
+  conversation and last reply.
+
+### Changed
+
+- `drove chat` headers now drop the `drove ·` prefix and the provider path
+  before cutting off the model name when the terminal is narrow.
+- The `drove chat` context meter now shows its percentage from 80% full, so the
+  warning no longer relies on colour alone.
+- Focused messages (reverse-video heading) and focused buttons (bold underline)
+  in `drove chat` stay visible with `NO_COLOR` set.
+- Coloured headings and labels in `drove chat` now use the theme's
+  higher-contrast text colours; on the light theme the accent text rose from
+  1.5:1 to 3.3:1 against the background.
+- Warning notifications in `drove chat` are now also kept under **Warnings this
+  run** in Info, so they can be read after the notification fades.
+- A stopped reply's heading now reads `● Stopped · model`, so a long model name
+  can no longer hide that the reply was stopped.
+- The `drove chat` slash menu now shows each command once, underlines what you
+  typed, dims descriptions, and replaces the tip row with the menu's keys while
+  it is open. Rows stay on one line, cutting a long description short, and the
+  highlighted command shows its whole description in the description column.
+- `drove chat` Info is grouped into Model, Conversation, Context and Last reply
+  sections and sized to its content instead of a fixed height.
+- `/sessions` lists the conversation title right after the date and omits the
+  provider path from the Model column, so titles stay readable.
+
+### Fixed
+
+- Updated chat activity after a tool returns so time spent running the tool no longer
+  appears as a stalled model reply.
+- Kept the conversation name and delete shortcut visible on separate lines in narrow
+  session pickers, and cleared confirmation after opening Rename or a failed deletion.
+- Preserved the transcript reading position when pressing Ctrl+End inside a dialog.
+
+- `drove chat` no longer shows tips such as "Esc stops the current reply" while
+  a tool approval is waiting, where Esc denies the call instead.
+- Esc with slash-command or file suggestions open during a `drove chat` reply
+  now only closes the suggestions; the next Esc stops the reply, as with find.
+
+## v0.31.1 (2026-12-10)
+
+### Fixed
+
+- Fixed models failing to start with "spec_ngram_size_n requires a supported
+  n-gram spec_type" when their sidecar sets a different `spec_type` (such as
+  `ngram-cache` or `none`) than `_global.toml`. The n-gram sizes set for the
+  global `spec_type` no longer carry over to a model that switches type, and
+  `drove models config` no longer lists them for that model.
+- Fixed `flash_attn` accepting values llama-server rejects: `drove models config
+  … flash_attn` now refuses anything but `on`, `off` or `auto`, `true`/`false`
+  written in a TOML file are passed as `on`/`off`, and a model whose config still
+  holds another value (such as `none`) fails with a message naming the fix
+  instead of stopping the loaded model and then crashing llama-server.
+
 ## v0.31.0 (2026-12-10)
 
 ### Changed

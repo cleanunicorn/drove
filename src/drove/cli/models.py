@@ -58,6 +58,7 @@ from drove.model_config import (
     save_model_config,
     set_global_model_config_key,
     set_model_config_key,
+    superseded_ngram_keys,
 )
 from drove.model_store import (
     IncompleteModelError,
@@ -1169,7 +1170,7 @@ def _resolved_model_layers(
     model_cfg = load_model_config(model_path)
     global_dict = global_cfg.to_dict()
     model_dict = model_cfg.to_dict()
-    effective_cfg = global_cfg.model_copy(update=model_dict)
+    effective_cfg = global_cfg.layered(model_dict)
     backend = detect_backend(model_path, effective_cfg)
 
     if backend == BACKEND_MLX:
@@ -1270,6 +1271,24 @@ def _resolved_model_layers(
     return layers
 
 
+def _drop_superseded_ngram_sizes(
+    layers: list[tuple[str, dict[str, object]]],
+) -> list[tuple[str, dict[str, object]]]:
+    """Remove n-gram sizes a later layer's spec_type supersedes, as the server does."""
+    result: list[tuple[str, dict[str, object]]] = []
+    resolved: dict[str, object] = {}
+    for label, vals in layers:
+        # A raw --spec-type in extra_args is passed through verbatim; the server
+        # still maps n-gram sizes from the configured spec_type.
+        stale = () if label == "extra_args" else superseded_ngram_keys(resolved, vals)
+        if stale:
+            result = [(lbl, {k: v for k, v in d.items() if k not in stale}) for lbl, d in result]
+            resolved = {k: v for k, v in resolved.items() if k not in stale}
+        result.append((label, vals))
+        resolved.update(vals)
+    return result
+
+
 def _print_resolved_config(
     all_fields: dict[str, object],
     layers: list[tuple[str, dict[str, object]]],
@@ -1281,6 +1300,7 @@ def _print_resolved_config(
     *layers* is an ordered list of ``(label, set_values)`` pairs from lowest
     to highest priority.  The last layer that sets a field wins.
     """
+    layers = _drop_superseded_ngram_sizes(layers)
     out = console()
     listing = table("PARAMETER", "VALUE", "SOURCE")
     hidden = 0

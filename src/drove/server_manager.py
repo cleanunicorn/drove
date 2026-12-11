@@ -1172,9 +1172,9 @@ class ServerManager:
 
         base_cfg = ModelConfig(**{**hw_defaults, **llama_overrides})
         # Layer on global model config from _global.toml in models dir
-        merged = base_cfg.model_copy(update=global_dict)
+        merged = base_cfg.layered(global_dict)
         # Model-specific overrides take precedence
-        merged = merged.model_copy(update=model_dict)
+        merged = merged.layered(model_dict)
 
         # Resolve relative and ~-prefixed mmproj and ple paths inside models_dir
         if merged.mmproj:
@@ -1256,17 +1256,15 @@ class ServerManager:
         return args
 
     def _effective_model_config(self, model_path: Path) -> ModelConfig:
-        return load_global_model_config(self._config.models_dir).model_copy(
-            update=load_model_config(model_path).to_dict()
+        return load_global_model_config(self._config.models_dir).layered(
+            load_model_config(model_path).to_dict()
         )
 
     def _build_tts_command(
         self, model_name: str, model_path: Path, model_cfg: ModelConfig, port: int
     ) -> list[str]:
         """Run bundled Cathy engines in their compatible Python environment."""
-        model_cfg = load_global_model_config(self._config.models_dir).model_copy(
-            update=model_cfg.to_dict()
-        )
+        model_cfg = load_global_model_config(self._config.models_dir).layered(model_cfg.to_dict())
         uv = shutil.which("uv")
         if uv is None:
             raise BackendUnavailableError(
@@ -1374,9 +1372,7 @@ class ServerManager:
         ``mlx_lm`` is installed there; on Apple Silicon falls back to a cached
         ``uv run`` Python 3.12 environment so users need no manual venv setup.
         """
-        merged = load_global_model_config(self._config.models_dir).model_copy(
-            update=model_cfg.to_dict()
-        )
+        merged = load_global_model_config(self._config.models_dir).layered(model_cfg.to_dict())
         model_dir = _mlx_model_dir(model_path)
         worker_args = [
             "--model-dir",

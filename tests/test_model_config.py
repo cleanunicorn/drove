@@ -10,6 +10,7 @@ from drove.model_config import (
     ModelConfig,
     load_model_config,
     save_model_config,
+    set_global_model_config_key,
     set_model_config_key,
 )
 
@@ -408,3 +409,57 @@ def test_list_config_keys_accept_several_comma_separated_entries(tmp_path: Path)
     args = cfg.to_llama_args()
     assert args.count("--override-tensor") == 2
     assert args.count("--ple") == 2
+
+
+def test_layered_drops_ngram_sizes_of_a_superseded_spec_type() -> None:
+    global_cfg = ModelConfig(spec_type="ngram-mod", spec_ngram_size_n=12, draft_max=16)
+
+    switched = global_cfg.layered({"spec_type": "ngram-cache"})
+    assert switched.spec_type == "ngram-cache"
+    assert switched.spec_ngram_size_n is None
+    assert switched.draft_max == 16  # not tied to one n-gram algorithm
+    args = switched.to_llama_args()
+    assert args[args.index("--spec-type") + 1] == "ngram-cache"
+    assert not any(a.startswith("--spec-ngram") for a in args)
+
+    disabled = global_cfg.layered({"spec_type": "none"})
+    assert disabled.spec_ngram_size_n is None
+    disabled.to_llama_args()
+
+    # The same spec_type, or sizes set alongside the new one, still apply.
+    assert global_cfg.layered({"spec_type": "ngram-mod"}).spec_ngram_size_n == 12
+    assert global_cfg.layered({"ctx_size": 4096}).spec_ngram_size_n == 12
+    own = global_cfg.layered({"spec_type": "ngram-simple", "spec_ngram_size_n": 8})
+    assert own.spec_ngram_size_n == 8
+
+    # A size set without a spec_type is a default for the type a higher layer picks.
+    size_only = ModelConfig(spec_ngram_size_n=12).layered({"spec_type": "ngram-mod"})
+    assert size_only.spec_ngram_size_n == 12
+
+
+def test_ngram_size_set_with_an_incompatible_spec_type_still_fails() -> None:
+    with pytest.raises(ValueError, match="spec_ngram_size_n requires"):
+        ModelConfig(spec_type="ngram-cache", spec_ngram_size_n=12).to_llama_args()
+
+
+def test_flash_attn_values_are_normalized_and_validated(tmp_path: Path) -> None:
+    assert ModelConfig(flash_attn="true").flash_attn == "on"
+    assert ModelConfig(flash_attn="False").flash_attn == "off"
+    assert ModelConfig(flash_attn="auto").flash_attn == "auto"
+
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"x")
+
+    # A bad value already on disk still loads (so it can be unset), but is refused
+    # before llama-server is launched.
+    model.with_suffix(".toml").write_text('flash_attn = "none"\n')
+    loaded = load_model_config(model)
+    assert loaded.flash_attn == "none"
+    with pytest.raises(ValueError, match="Invalid flash_attn 'none'"):
+        loaded.to_llama_args()
+
+    assert set_model_config_key(model, "flash_attn", "yes").flash_attn == "on"
+    with pytest.raises(ValueError, match="Invalid flash_attn 'none'"):
+        set_model_config_key(model, "flash_attn", "none")
+    with pytest.raises(ValueError, match="Invalid flash_attn"):
+        set_global_model_config_key(tmp_path, "flash_attn", "none")

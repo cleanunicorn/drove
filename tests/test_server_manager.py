@@ -2800,3 +2800,46 @@ def test_server_manager_auto_tunes_mlx_kv_bits_under_metal_memory_pressure(
     # Explicit mlx_kv_bits in the model config wins over auto_tune.
     custom_cmd, _ = manager._build_mlx_command("big-mlx", marker, ModelConfig(mlx_kv_bits=4), 9201)
     assert custom_cmd[custom_cmd.index("--kv-bits") + 1] == "4"
+
+
+@pytest.mark.parametrize("sidecar_spec_type", ["ngram-cache", "none"])
+def test_sidecar_spec_type_drops_global_ngram_size(tmp_path: Path, sidecar_spec_type: str) -> None:
+    """A sidecar spec_type supersedes the n-gram size _global.toml set for its own type."""
+    config = make_config(tmp_path)
+    (config.models_dir / "_global.toml").write_text(
+        'spec_type = "ngram-mod"\nspec_ngram_size_n = 12\ndraft_max = 16\n'
+    )
+    model = make_model(config)
+    set_model_config_key(model, "spec_type", sidecar_spec_type)
+    manager = ServerManager(config)
+
+    model_cfg = manager._effective_model_config(model)
+    assert model_cfg.spec_ngram_size_n is None
+    args = manager._build_args(model, model_cfg, 8081)
+    assert args[args.index("--spec-type") + 1] == sidecar_spec_type
+    assert not any(a.startswith("--spec-ngram") for a in args)
+    assert args[args.index("--spec-draft-n-max") + 1] == "16"
+
+    # Without a sidecar spec_type the global n-gram settings still apply.
+    set_model_config_key(model, "spec_type", "ngram-mod")
+    inherited = manager._build_args(model, manager._effective_model_config(model), 8081)
+    assert inherited[inherited.index("--spec-ngram-mod-n-match") + 1] == "12"
+
+
+async def test_invalid_flash_attn_in_sidecar_fails_before_eviction(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.max_loaded_models = 1
+    manager = ServerManager(config)
+    other = make_model(config, "other")
+    manager._instances["other"] = make_fake_instance("other", other, (0.0, 0.0))
+    model_path = make_model(config, "bad")
+    model_path.with_suffix(".toml").write_text('flash_attn = "none"\n')
+
+    with (
+        patch_stop_instance(manager) as stop,
+        pytest.raises(ValueError, match="Invalid flash_attn 'none'"),
+    ):
+        await manager.ensure_running("bad")
+
+    stop.assert_not_awaited()
+    assert list(manager._instances) == ["other"]

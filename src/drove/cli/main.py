@@ -452,9 +452,12 @@ def chat(
         notify_after_seconds=config.chat_notify_after_seconds,
         history_file=config.chat_history_file,
         snapshots_dir=config.snapshots_dir if config.snapshots else None,
+        update_check_file=config.update_check_file if config.check_updates else None,
     )
     with textual_logging():
         tui.run()
+    if tui.upgrade_requested is True:
+        upgrade()
 
 
 def _chat_headless(
@@ -519,6 +522,8 @@ def _chat_headless(
         grants=parse_grants(config.allowed_tools),
         skip_permissions=skip_permissions,
         json_output=json_output,
+        auto_compact=config.tui_auto_compact,
+        auto_compact_threshold=config.tui_auto_compact_threshold,
     )
     # stderr carries progress for scripts: keep httpx's per-request INFO lines out of it
     # unless -v asked for debug logging.

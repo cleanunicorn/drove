@@ -227,6 +227,10 @@ class ToolFailure(str):
     """A tool result that reports a failure; its text is sent to the model unchanged."""
 
 
+class ToolStopped(ToolFailure):
+    """A tool result for a command the user stopped while it ran."""
+
+
 @dataclass
 class ToolContext:
     """What the chat approved for one call. Direct callers may leave it out.
@@ -236,6 +240,7 @@ class ToolContext:
     *approved_origins* are the scheme://host:port origins fetch_url may reach (None:
     any public one), and *internal_origins* those that may also resolve to internal
     addresses. *approve_origin* asks the user about any other origin met on the way.
+    Setting *stop* kills a running shell command, which then returns what it printed.
     """
 
     cwd: Path = field(default_factory=Path.cwd)
@@ -244,6 +249,7 @@ class ToolContext:
     approved_origins: set[str] | None = None
     internal_origins: set[str] = field(default_factory=set)
     approve_origin: OriginApproval | None = None
+    stop: threading.Event | None = None
 
 
 class _Refused(Exception):
@@ -466,8 +472,14 @@ def _shell_execute(
     if args.get("background", False):
         return _start_background(command, timeout, context.cwd)
 
+    seen = _OutputSoFar(on_output)
     try:
-        stdout, stderr, returncode = _run_streaming(command, timeout, on_output, context.cwd)
+        stdout, stderr, returncode = _run_streaming(
+            command, timeout, seen, context.cwd, context.stop
+        )
+    except CommandStopped:
+        partial = seen.text() or "(no output)"
+        return ToolStopped(f"Error: the user stopped the command.\nOutput so far:\n{partial}")
     except subprocess.TimeoutExpired:
         return ToolFailure(f"Error: command timed out after {timeout:g} seconds")
     except Exception as e:
@@ -481,6 +493,28 @@ def _shell_execute(
 
 class CommandStopped(Exception):
     """Raised by a stoppable command run once the user asked it to stop."""
+
+
+class _OutputSoFar:
+    """An output callback that keeps the interleaved output, to report a stopped command.
+
+    Forwards each chunk to *forward*; stops keeping once past the stdout cap.
+    """
+
+    def __init__(self, forward: OutputCallback | None = None) -> None:
+        self._forward = forward
+        self._chunks: list[str] = []
+        self._size = 0
+
+    def __call__(self, text: str) -> None:
+        if self._size <= _STDOUT_LIMIT:
+            self._chunks.append(text)
+            self._size += len(text)
+        if self._forward is not None:
+            self._forward(text)
+
+    def text(self) -> str:
+        return cap_output("".join(self._chunks), _STDOUT_LIMIT)
 
 
 #: What one user command keeps of its output, leaving room for its framing in the cap.
@@ -579,22 +613,51 @@ def _start_background(command: str, timeout: float, cwd: Path) -> str:
             "status": "running",
             "output": "",
             "error": "",
+            "stop": threading.Event(),
         }
+        stop = _background_tasks[task_id]["stop"]
     threading.Thread(
-        target=_run_background, args=(task_id, command, timeout, cwd), daemon=True
+        target=_run_background, args=(task_id, command, timeout, cwd, stop), daemon=True
     ).start()
     return f"Started background task with ID: {task_id}"
 
 
-def _run_background(task_id: str, command: str, timeout: float, cwd: Path) -> None:
+def background_tasks_running() -> bool:
+    """Whether any background command is still running."""
+    with _background_lock:
+        return any(task["status"] == "running" for task in _background_tasks.values())
+
+
+def stop_background_tasks() -> int:
+    """Kill every running background command; returns how many were asked to stop.
+
+    Each one ends with status "stopped" and keeps the output it printed so far.
+    """
+    with _background_lock:
+        running = [t for t in _background_tasks.values() if t["status"] == "running"]
+        for task in running:
+            task["stop"].set()
+    return len(running)
+
+
+def _run_background(
+    task_id: str, command: str, timeout: float, cwd: Path, stop: threading.Event
+) -> None:
     update: dict[str, Any]
+    seen = _OutputSoFar()
     try:
-        stdout, stderr, returncode = _run_streaming(command, timeout, None, cwd)
+        stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
         update = {
             "status": "finished",
             "output": cap_output(stdout, _STDOUT_LIMIT),
             "error": cap_output(stderr, _STDERR_LIMIT),
             "returncode": returncode,
+        }
+    except CommandStopped:
+        update = {
+            "status": "stopped",
+            "output": seen.text(),
+            "error": "Error: the user stopped the command",
         }
     except subprocess.TimeoutExpired:
         update = {

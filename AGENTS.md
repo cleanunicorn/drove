@@ -371,16 +371,17 @@ src/drove/
   model_picker.py      Searchable model picker shared by startup and chat
   tui/                 Modular CLI-native chat TUI (app, widgets, inline approvals,
                        clipboard.py native+OSC52 clipboard delivery, previews/diffs,
-                       modals, find bar (find.py), SSE stream client, styles,
+                       modals, find bar (find.py), side pane (pane.py), SSE stream client, styles,
                        notify.py long-turn bell/desktop notifications)
   sessions.py, tools.py, stats.py Chat session persistence (directory, name,
                        fork, lookup by id), tool execution (and the user's own
                        `!cmd` runs), token/process metrics
   file_mentions.py     drove chat `@file` picker: lists the working directory's files
                        (git-aware, bounded walk otherwise) and fuzzy-matches them
-  compaction.py        drove chat context compaction: /compact summary span (never
-                       splits a tool call from its results), summary request,
-                       /compact tools stubs; pure history rewriting, no I/O
+  compaction.py        drove chat context compaction: whole-history and mid-turn
+                       summary spans (never split a tool call from its results),
+                       summary request, /compact tools stubs; pure history
+                       rewriting, no I/O
   input_history.py     drove chat sent-message history (↑/↓, Ctrl+R): capped,
                        deduplicated JSON file written atomically, tolerant reads
   session_export.py    Session transcripts as Markdown or self-contained HTML,
@@ -395,13 +396,16 @@ src/drove/
                        git root), composed into the single system message
   headless.py          `drove chat -p TASK`: the non-TUI tool loop (stream, policy
                        decisions with no prompts — asking means denied — tool
-                       execution, session save), plain or `--json` event output
+                       execution, auto-compaction, session save), plain or
+                       `--json` event output
   snapshots.py         Per-turn file snapshots of the chat's working directory in a
                        private git repo (explicit GIT_DIR/WORK_TREE/INDEX_FILE; the
                        user's repo is only read) behind chat /undo and /diff
   permissions.py       Staged chat approval editor (PermissionsModal): review tool
                        grants and stage changes; Apply scopes them to this
                        conversation (new/clear/model/session loads keep defaults)
+  update_check.py      24-hour cached GitHub release check for drove chat startup
+                       updates (atomic JSON cache, silent on offline/network errors)
   cli/                 Typer CLI: main.py (config, chat, observe, init),
                        models.py (list, download, add-tts, delete, info, config),
                        server.py (serve — default, status), integrate.py
@@ -518,7 +522,10 @@ floor is enforced. New modules should ship with tests, including TUI modules
   notes promotion and retryable publication), `test_headless.py` (headless
   `drove chat -p`), `test_session_export.py`, `test_cli_sessions.py` and
   `test_tui_sessions.py` (continue, rename, fork, export, picker directory
-  filter), `test_tui_clipboard.py` (native OS + OSC52 chat clipboard), plus
+  filter), `test_tui_clipboard.py` (native OS + OSC52 chat clipboard),
+  `test_tui_follow.py` (transcript follow mode and the new-output indicator),
+  `test_tui_activity.py` (reply phases, elapsed time, stall and cold-start reporting),
+  `test_tui_pane.py` (the side pane toggle, width threshold, saved choice and gauge), plus
   `test_workflows.py`
   (the CI check and release-gate contract in `.github/workflows/`).
   the bar).

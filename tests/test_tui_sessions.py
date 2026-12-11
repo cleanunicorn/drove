@@ -94,7 +94,7 @@ async def test_rename_persists_and_shows_in_the_picker_after_restart(
         picker = reopened.screen
         assert isinstance(picker, SessionPicker)
         table = picker.query_one("#session-table", DataTable)
-        assert str(table.get_row_at(0)[3]) == "Release plan"
+        assert str(table.get_row_at(0)[1]) == "Release plan"
         picker.query_one("#session-search", Input).value = "first question"
         await pilot.pause()
         assert [s.name for s in picker._visible] == ["Release plan"]
@@ -279,3 +279,77 @@ async def test_picker_hint_keeps_the_directory_toggle_visible_at_80_columns(
         assert str(hint.render()).startswith("Ctrl+T this dir" if all_dirs else "Ctrl+T all dirs")
         await pilot.press("escape")
         await worker.wait()
+
+
+async def _picker_with_two(tmp_path):
+    from drove.tui import ChatApp
+
+    for text in ("First topic", "Second topic"):
+        session = new_session("org/m:Q4_K_M")
+        session.messages = [{"role": "user", "content": text}]
+        save_session(tmp_path, session)
+    return ChatApp("http://localhost:8080", "other", tmp_path, None)
+
+
+async def test_delete_names_its_target_and_needs_a_second_press(tmp_path):
+    app = await _picker_with_two(tmp_path)
+    async with app.run_test(size=(40, 20)) as pilot:
+        app.run_worker(app._dispatch_command("/sessions"))
+        await pilot.pause()
+        picker = app.screen
+        assert isinstance(picker, SessionPicker)
+        target = picker._visible[0]
+        await pilot.press("ctrl+x")
+        await pilot.pause()
+        hint = picker.query_one("#session-hint").render().plain
+        assert hint.splitlines() == [f"Delete “{target.title}”?", "Ctrl+X delete · Esc keep"]
+        assert picker.query_one("#session-hint").region.height == 2
+        assert target.title in hint
+        assert len(list_sessions(tmp_path, "org/m:Q4_K_M")) == 2
+        # Esc takes the question back without closing the picker.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.screen is picker
+        assert not picker.query_one("#session-hint").has_class("-confirm")
+        await pilot.press("ctrl+x", "ctrl+x")
+        await pilot.pause()
+        remaining = list_sessions(tmp_path, "org/m:Q4_K_M")
+        assert [s.id for s in remaining] == [picker._visible[0].id]
+        assert target.id not in {s.id for s in remaining}
+
+
+@pytest.mark.parametrize("move", ["down", "filter", "rename_cancel"])
+async def test_an_armed_delete_never_lands_on_another_row(tmp_path, move):
+    app = await _picker_with_two(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.run_worker(app._dispatch_command("/sessions"))
+        await pilot.pause()
+        picker = app.screen
+        assert isinstance(picker, SessionPicker)
+        await pilot.press("ctrl+x")
+        await pilot.pause()
+        if move == "down":
+            await pilot.press("down")
+        elif move == "rename_cancel":
+            await pilot.press("ctrl+r", "escape")
+        else:
+            picker.query_one("#session-search", Input).value = "topic"
+        await pilot.pause()
+        assert not picker.query_one("#session-hint").has_class("-confirm")
+        # The next Ctrl+X asks again about the row now selected; nothing was deleted.
+        await pilot.press("ctrl+x")
+        await pilot.pause()
+        assert len(list_sessions(tmp_path, "org/m:Q4_K_M")) == 2
+
+
+async def test_session_rows_show_the_model_without_its_provider(tmp_path):
+    app = await _picker_with_two(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.run_worker(app._dispatch_command("/sessions"))
+        await pilot.pause()
+        table = app.screen.query_one("#session-table", DataTable)
+        assert str(table.get_row_at(0)[2]) == "m:Q4_K_M"
+        # The filter still matches the full name.
+        app.screen.query_one("#session-search", Input).value = "org/"
+        await pilot.pause()
+        assert table.row_count == 2

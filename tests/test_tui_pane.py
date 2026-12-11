@@ -1,6 +1,7 @@
 """The side pane: F2 and /pane toggle it, wide terminals only, remembered, labelled gauge."""
 
 import asyncio
+import itertools
 import json
 from pathlib import Path
 from unittest.mock import Mock
@@ -545,3 +546,122 @@ async def test_tool_turn_shows_generation_speed_without_cached_prompt_speed(tmp_
         assert app._last_prompt_tps is None
         assert "50.0 tok/s" in reply
         assert " in " not in reply
+
+
+async def test_tool_call_request_shows_its_stats_while_the_turn_runs(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def stream(messages):
+        if messages[-1]["role"] == "tool":
+            waiting.set()
+            await release.wait()
+            yield {"kind": "content", "chunk": "done"}
+            yield {"kind": "usage", "usage": {"prompt_tokens": 900, "completion_tokens": 5}}
+            yield {"kind": "timings", "timings": {"predicted_per_second": 30.0}}
+            return
+        yield {"kind": "tool_call", "index": 0, "id": "c1", "name": "read_file", "arguments": "{}"}
+        yield {"kind": "usage", "usage": {"prompt_tokens": 800, "completion_tokens": 20}}
+        yield {
+            "kind": "timings",
+            "timings": {"prompt_per_second": 400.0, "predicted_per_second": 45.0},
+        }
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("go")
+        try:
+            async with asyncio.timeout(3):
+                await waiting.wait()
+            await settle(pilot)
+            # The tool-call request's own figures, before the model's next request answers.
+            reply = text(app, "#pane-reply")
+            assert reply.startswith("Tool calls ")
+            assert "400.0 in · 45.0 out tok/s" in reply
+            assert "800 in · 20 out tokens" in reply
+            assert app.is_generating
+        finally:
+            release.set()
+            async with asyncio.timeout(3):
+                while app.is_generating:
+                    await pilot.pause()
+        await settle(pilot)
+        reply = text(app, "#pane-reply")
+        assert reply.startswith("Ended ")
+        assert "30.0 tok/s" in reply and " in · " not in reply.split("\n")[2]
+        assert "900 in · 5 out tokens" in reply
+
+
+async def test_tool_call_only_request_measures_generation_from_its_first_token(
+    tmp_path, monkeypatch
+):
+    # Turn start, the tool call's first token, the request's end; later reads keep counting.
+    ticks = itertools.chain([10.0, 12.0, 14.0], itertools.count(20.0))
+    clock = Mock(monotonic=Mock(side_effect=lambda: next(ticks)))
+    monkeypatch.setattr("drove.tui.time", clock)
+    app = chat_app(tmp_path)
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def stream(messages):
+        if messages[-1]["role"] == "tool":
+            waiting.set()
+            await release.wait()
+            yield {"kind": "content", "chunk": "done"}
+            return
+        yield {"kind": "tool_call", "index": 0, "id": "c1", "name": "read_file", "arguments": "{}"}
+        yield {"kind": "usage", "usage": {"prompt_tokens": 100, "completion_tokens": 40}}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("go")
+        try:
+            async with asyncio.timeout(3):
+                await waiting.wait()
+            await settle(pilot)
+            reply = text(app, "#pane-reply")
+            assert "20.0 tok/s" in reply
+            assert "First token 2.00s" in reply
+        finally:
+            release.set()
+            async with asyncio.timeout(3):
+                while app.is_generating:
+                    await pilot.pause()
+
+
+async def test_stop_after_a_tool_round_clears_its_interim_stats(tmp_path, monkeypatch):
+    # A turn that does not end cleanly reports no speeds, as for any failed or stopped reply.
+    app = chat_app(tmp_path)
+    waiting = asyncio.Event()
+
+    async def stream(messages):
+        if messages[-1]["role"] == "tool":
+            waiting.set()
+            await asyncio.Event().wait()
+        yield {"kind": "tool_call", "index": 0, "id": "c1", "name": "read_file", "arguments": "{}"}
+        yield {"kind": "timings", "timings": {"predicted_per_second": 45.0}}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
+    async with app.run_test(size=WIDE) as pilot:
+        await settle(pilot)
+        await app._dispatch_command("/pane on")
+        app._start_turn("go")
+        async with asyncio.timeout(3):
+            await waiting.wait()
+        await settle(pilot)
+        assert "45.0 tok/s" in text(app, "#pane-reply")
+
+        app.action_stop_generation()
+        async with asyncio.timeout(3):
+            while app.is_generating:
+                await pilot.pause()
+        await settle(pilot)
+        reply = text(app, "#pane-reply")
+        assert reply.startswith("Stopped ")
+        assert "tok/s" not in reply

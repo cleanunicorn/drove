@@ -45,7 +45,8 @@ class PaneState:
     messages: int = 0
     queued: int = 0
     allow_all: bool = False
-    #: "Ended|Stopped|Failed HH:MM:SS", or None before the first reply.
+    #: "Ended|Stopped|Failed|Tool calls HH:MM:SS", or None before the first reply.
+    #: "Tool calls" is a request that ended in tool calls while its turn runs on.
     last_reply_at: str | None = None
     ttft: str | None = None
     speed: str | None = None

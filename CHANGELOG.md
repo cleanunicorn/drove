@@ -8,6 +8,8 @@
   24 hours) and prompts to exit and run `drove upgrade` when an update is available, with
   options to skip for now or disable future checks (`check_updates` / `DROVE_CHECK_UPDATES`).
 
+## v0.34.1 (2026-12-11)
+
 ### Fixed
 
 - Pressing Esc in `drove chat` now stops a shell command the model is running instead of

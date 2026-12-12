@@ -8,13 +8,25 @@ from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, NoReturn
 
+import click
 import typer
+from typer.core import TyperGroup
 
 from drove.cli.completions import completions_app
 from drove.cli.doctor import doctor, tune
 from drove.cli.integrate import integrate
+from drove.cli.logo import banner, logo
 from drove.cli.models import complete_model_name, models_app
-from drove.cli.output import console, error, fields, heading, info, success, unknown, warning
+from drove.cli.output import (
+    console,
+    error,
+    fields,
+    heading,
+    info,
+    success,
+    unknown,
+    warning,
+)
 from drove.cli.server import server_app
 from drove.cli.sessions import sessions_app
 from drove.cli.upgrade import upgrade
@@ -34,7 +46,15 @@ from drove.hardware import detect_hardware
 if TYPE_CHECKING:
     from drove.sessions import Session
 
+
+class _RootGroup(TyperGroup):
+    def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        banner(help_text=True)
+        super().format_help(ctx, formatter)
+
+
 app = typer.Typer(
+    cls=_RootGroup,
     name="drove",
     help="llama.cpp server manager and proxy.",
     no_args_is_help=True,
@@ -45,6 +65,7 @@ app.add_typer(server_app, name="server")
 app.add_typer(server_app, name="serve", hidden=True)
 app.add_typer(sessions_app, name="sessions")
 app.command("integrate")(integrate)
+app.command("logo")(logo)
 app.command("doctor")(doctor)
 app.command("tune")(tune)
 app.command("upgrade")(upgrade)
@@ -81,7 +102,7 @@ def _root(
     ctx.ensure_object(dict)
     # `upgrade` needs no configuration file, so it still works when config.toml
     # or DROVE_CONFIG is broken or uses settings introduced in a newer version.
-    if ctx.invoked_subcommand == "upgrade":
+    if ctx.invoked_subcommand in ("upgrade", "logo"):
         return
     try:
         ctx.obj["config_path"] = resolve_config_path(config_file)
@@ -604,7 +625,7 @@ def _observe_default(
     from drove.observe_tui import ObserveApp
 
     config = ctx.obj["config"]
-    if not config.observe_dir.exists():
+    if not config.observe_dir.exists() and not (sys.stdin.isatty() and sys.stdout.isatty()):
         warning(
             "No observe logs found.",
             next_step=(
@@ -617,6 +638,7 @@ def _observe_default(
 
     tui = ObserveApp(
         observe_dir=config.observe_dir,
+        logging_enabled=config.observe,
         model=model,
         theme=config.tui_theme,
     )
@@ -655,6 +677,7 @@ def web(
         )
         raise typer.Exit(1)
 
+    banner()
     web_app = create_observe_app(config.observe_dir, model=model)
     info(f"Observe web UI: http://{host}:{port}")
     uvicorn.run(web_app, host=host, port=port, log_level="warning")
@@ -691,6 +714,7 @@ def init_config(
         )
         raise typer.Exit(1)
 
+    banner()
     hw = detect_hardware() if auto_tune else None
     try:
         conf = write_default_config(cfg_path, hardware=hw)

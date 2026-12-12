@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="124" viewBox="0 0 480 124">
+  <title>drove</title>
+  <g transform="translate(4 13)">
+    <path fill="#3549E5" d="M19 0 H61 A49 49 0 0 1 61 98 H0 L19 74 H61 A25 25 0 0 0 61 24 H0 Z"/>
+    <path fill="#009782" d="M19 37 H65 L46 61 H0 Z"/>
+  </g>
+  <g transform="translate(154 19) skewX(-9)" fill="#131C3A" fill-rule="evenodd">
+    <path d="M47 0 H65 V87 H22 Q0 87 0 64 V46 Q0 23 23 23 H47 Z
+      M47 39 H27 Q18 39 18 48 V62 Q18 71 27 71 H47 Z"/>
+    <path d="M78 87 V47 Q78 23 103 23 H121 V40 H106 Q96 40 96 50 V87 Z"/>
+    <path d="M128 46 Q128 23 152 23 H170 Q194 23 194 46 V64 Q194 87 170 87 H152 Q128 87 128 64 Z
+      M146 48 V62 Q146 71 155 71 H167 Q176 71 176 62 V48 Q176 39 167 39 H155 Q146 39 146 48 Z"/>
+    <path d="M199 23 H219 L233 68 248 23 H267 L243 87 H222 Z"/>
+    <path d="M333 62 H288 V64 Q288 72 297 72 H330 V87 H295 Q270 87 270 64 V46 Q270 23 295 23 H310 Q333 23 333 45 Z
+      M288 49 H316 V46 Q316 38 308 38 H297 Q288 38 288 46 Z"/>
+  </g>
+</svg>

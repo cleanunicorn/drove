@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <title>drove</title>
+  <rect width="144" height="144" rx="32" fill="#281915"/>
+  <g transform="translate(12 10)">
+    <g transform="translate(2 10)">
+      <path fill="#FFC054" d="M27 44 Q-2 43 1 4 Q10 26 34 22 Z
+        M89 44 Q118 43 115 4 Q106 26 82 22 Z"/>
+      <path fill="#FF714B" fill-rule="evenodd" d="
+        M58 1 Q86 1 92 30 L99 52 89 51 84 72 75 82 70 97 H46 L41 82 32 72 27 51 17 52 24 30 Q30 1 58 1 Z
+        M31 39 48 45 47 51 Q35 52 31 39 Z M85 39 68 45 69 51 Q81 52 85 39 Z
+        M39 74 Q41 61 49 61 H67 Q75 61 77 74 Q76 81 70 81 H46 Q40 81 39 74 Z
+        M46 68 Q54 68 54 75 Q46 75 46 68 Z M70 68 Q62 68 62 75 Q70 75 70 68 Z"/>
+    </g>
+  </g>
+</svg>

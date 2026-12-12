@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from click import unstyle
@@ -377,3 +378,11 @@ def test_defaults_match_the_makefile_install() -> None:
     assert python is not None and extras is not None
     assert upgrade_mod.DEFAULT_PYTHON == python.group(1)
     assert upgrade_mod.DEFAULT_EXTRAS == upgrade_mod._parse_extras_option(extras.group(1))
+
+
+def test_upgrade_banner_skips_dry_run(env: dict[str, Any]) -> None:
+    with patch("drove.cli.upgrade.banner") as show:
+        assert CliRunner().invoke(app, ["upgrade", "--dry-run"]).exit_code == 0
+        show.assert_not_called()
+        assert CliRunner().invoke(app, ["upgrade"]).exit_code == 0
+        show.assert_called_once_with()

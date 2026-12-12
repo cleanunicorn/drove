@@ -21,6 +21,7 @@ from urllib.request import url2pathname
 import typer
 from rich.text import Text
 
+from drove.cli.logo import banner
 from drove.cli.output import console, error, info, success, warning
 from drove.launchd import LAUNCHD_LABEL, default_plist_path
 
@@ -554,6 +555,7 @@ def upgrade(
         typer.echo(shlex.join(cmd))
         return
 
+    banner()
     previous_version = _current_version()
     info(f"Upgrading drove from {display_source} ...")
     logger.debug("Running upgrade command: %s", shlex.join(cmd))

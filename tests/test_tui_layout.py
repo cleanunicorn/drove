@@ -953,3 +953,18 @@ async def test_the_highlighted_slash_command_shows_its_whole_description(tmp_pat
         assert options.highlighted == 1
         assert len(lines(0)) == 1
         assert len(lines(1)) > 1
+
+
+async def test_chat_logo_fits_welcome(tmp_path, monkeypatch):
+    monkeypatch.delenv("DROVE_LOGO", raising=False)
+    app = chat(tmp_path)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        logo = app.query_one("#welcome-logo", Label)
+        assert logo.region.height == 8
+        assert "▄█▀████" in logo.render().plain
+        assert logo.region.bottom <= app.query_one("#welcome-title").region.y
+        await pilot.resize_terminal(44, 20)
+        await pilot.pause()
+        assert not logo.display
+        assert isinstance(app.focused, ChatInput)

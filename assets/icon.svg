@@ -1,7 +1,13 @@
-<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect width="256" height="256" rx="36" fill="#1A1714"/>
-  <g transform="translate(25,38) scale(2)">
-    <path fill="#C45A3A" d="M9,43 C9,41 10,40 13,40 L17,39 C18,37 20,37 21,36 C21,32 22,28 24,27 C26,28 26,31 25,34 C26,33 28,32 30,32 C31,26 36,17 43,14 C49,11 53,15 55,23 C56,29 61,30 68,31 L85,33 C92,34 96,36 96,43 C96,48 95,51 93,54 L93,76 L86,76 L86,55 C73,56 61,56 50,56 L48,56 L48,76 L40,76 L40,58 C40,64 37,69 33,69 C29,69 28,63 28,58 C21,57 14,53 10,49 C8,47 8,45 9,43 Z"/>
-    <circle cx="20" cy="40" r="1.5" fill="#1A1714"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <title>drove</title>
+  <rect width="144" height="144" rx="32" fill="#211B19"/>
+  <g transform="translate(15 21)">
+    <path fill="#FF8054" fill-rule="evenodd" d="
+      M3 59 17 42 C19 28 27 21 41 20 C63 -6 99 4 108 34
+      L93 29 Q105 48 98 65 L84 55 Q83 73 67 86
+      L63 72 L47 96 Q45 99 42 95 L32 78 H14
+      Q9 78 7 74 L2 66 Q0 63 3 59 Z
+      M37 34 C48 39 62 32 72 16 C69 38 56 50 43 47 Q35 45 37 34 Z
+      M22.5 52 a4.5 4.5 0 1 0 9 0 a4.5 4.5 0 1 0 -9 0 Z"/>
   </g>
 </svg>

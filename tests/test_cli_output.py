@@ -20,6 +20,38 @@ from drove.downloader import DownloadPlan, FileStatus
 from tests.hardware_helpers import mac_studio_128gb
 
 
+@pytest.mark.parametrize("args", [[], ["--help"]])
+def test_root_help_banner(args: list[str]) -> None:
+    result = CliRunner().invoke(
+        app, args, env={"COLUMNS": "80", "NO_COLOR": "1", "DROVE_LOGO": "classic"}
+    )
+    assert result.exit_code == (0 if args else 2)
+    logo, usage = result.output.split("Usage:", 1)
+    assert logo.isascii()
+    assert logo.count("/#o#") == 1
+    assert r"\__,_" in logo
+    assert "drove" in usage
+
+
+def test_banner_fits_narrow_terminals(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DROVE_LOGO", "classic")
+    runner = CliRunner()
+    narrow = runner.invoke(app, ["--help"], env={"COLUMNS": "40"})
+    assert narrow.exit_code == 0
+    assert "/#o#" in narrow.output
+    assert r"\__,_" not in narrow.output
+    tiny = runner.invoke(app, ["--help"], env={"COLUMNS": "18"})
+    assert tiny.exit_code == 0
+    assert "/#o#" not in tiny.output
+
+
+@pytest.mark.parametrize("args", [["--version"], ["models", "--help"]])
+def test_banner_is_only_in_root_help(args: list[str]) -> None:
+    result = CliRunner().invoke(app, args, env={"COLUMNS": "80", "DROVE_LOGO": "block"})
+    assert result.exit_code == 0
+    assert "▄█▀████" not in result.output
+
+
 def test_reports_preserve_literal_values_at_narrow_width() -> None:
     stream = StringIO()
     out = Console(file=stream, width=40, color_system=None)
@@ -254,7 +286,9 @@ def test_watch_rejects_finite_interval_that_would_overflow_sleep(monkeypatch) ->
     sleep.assert_not_called()
 
 
-def _watch_status(monkeypatch: pytest.MonkeyPatch, *, terminal: bool) -> tuple[Mock, str]:
+def _watch_status(
+    monkeypatch: pytest.MonkeyPatch, *, terminal: bool, verbose: bool = False
+) -> tuple[Mock, str]:
     """Run `server status --watch` for two snapshots; return the clear mock and output."""
     data = {
         "server": {"uptime_seconds": 65, "listen": "0.0.0.0:8080"},
@@ -263,6 +297,8 @@ def _watch_status(monkeypatch: pytest.MonkeyPatch, *, terminal: bool) -> tuple[M
         "tokens": {"prompt": 0, "completion": 0, "total": 0},
     }
     clear = Mock()
+    monkeypatch.setenv("DROVE_LOGO", "block")
+    monkeypatch.setenv("DROVE_LOGO_ANIMATION", "0")
     stream = StringIO()
     monkeypatch.setattr(httpx, "get", lambda *a, **kw: Mock(json=lambda: data))
     monkeypatch.setattr("drove.cli.server.click.clear", clear)
@@ -270,11 +306,20 @@ def _watch_status(monkeypatch: pytest.MonkeyPatch, *, terminal: bool) -> tuple[M
         "drove.cli.server.time.sleep", Mock(side_effect=[None, KeyboardInterrupt()])
     )
     if terminal:
+        monkeypatch.setattr(stream, "isatty", lambda: True)
         monkeypatch.setattr(
             "drove.cli.server.console",
-            lambda: Console(file=stream, force_terminal=True, color_system=None),
+            lambda: Console(
+                file=stream,
+                force_terminal=True,
+                force_interactive=True,
+                color_system=None,
+                width=80,
+                height=24,
+            ),
         )
-    result = CliRunner().invoke(app, ["server", "status", "--watch", "0.1"])
+    args = ["server", "status", "--watch", "0.1"]
+    result = CliRunner().invoke(app, [*args, "--verbose"] if verbose else args)
     assert result.exit_code == 0
     return clear, (stream.getvalue() if terminal else result.stdout)
 
@@ -282,13 +327,31 @@ def _watch_status(monkeypatch: pytest.MonkeyPatch, *, terminal: bool) -> tuple[M
 def test_status_watch_does_not_clear_redirected_output(monkeypatch: pytest.MonkeyPatch) -> None:
     clear, output = _watch_status(monkeypatch, terminal=False)
     clear.assert_not_called()
+    assert "▄█▀████" not in output
     assert output.count("running · up 1m") == 2  # two snapshots before the interrupt
     assert "\x1b" not in output
+
+
+def test_watch_forced_color_does_not_add_a_banner_to_pipes(monkeypatch) -> None:
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    clear, output = _watch_status(monkeypatch, terminal=False)
+    clear.assert_not_called()
+    assert "▄█▀████" not in output
+    assert output.count("running") == 2
+
+
+def test_watch_keeps_the_verbose_report_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, output = _watch_status(monkeypatch, terminal=True, verbose=True)
+    assert "▄█▀████" not in output
+    assert output.count("Traffic since startup") == 2
+    assert output.count("Watching") == 2
 
 
 def test_status_watch_clears_terminal_each_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     clear, output = _watch_status(monkeypatch, terminal=True)
     assert clear.call_count == 2
+    assert output.count("▄█▀████") == 2
     assert output.count("running · up 1m") == 2
 
 
@@ -843,3 +906,13 @@ def test_init_no_auto_tune_writes_baseline_defaults(
     assert data["auto_tune"] is False
     assert data["max_loaded_models"] == 1
     assert data["max_memory"] == "0"
+
+
+def test_watch_chooses_one_logo_and_animates_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    choose = Mock(return_value="block")
+    render = Mock()
+    monkeypatch.setattr("drove.cli.server.choose_style", choose)
+    monkeypatch.setattr("drove.cli.server.render_banner", render)
+    _watch_status(monkeypatch, terminal=True)
+    choose.assert_called_once_with()
+    assert [call.kwargs["animate"] for call in render.call_args_list] == [True, False]

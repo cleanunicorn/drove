@@ -30,6 +30,7 @@ from textual.widgets import (
 from textual.widgets._tree import TreeNode
 
 from drove.observe import ObserveRecord, list_records_page, search_records_page
+from drove.welcome import Welcome
 
 # ── Styles ─────────────────────────────────────────────────────────────────────
 
@@ -59,12 +60,20 @@ ObserveApp {
     height: 1fr;
 }
 
-#detail-pane {
+#detail-pane, #welcome {
     width: 2fr;
     height: 1fr;
     padding: 1 2;
     overflow-y: auto;
 }
+
+#welcome {
+    display: none;
+    align: center middle;
+}
+
+#welcome-logo { display: none; margin-bottom: 1; }
+#welcome-message { width: 100%; text-align: center; }
 
 #detail-placeholder {
     color: $text;
@@ -379,10 +388,16 @@ class ObserveApp(App[None]):
     ]
 
     def __init__(
-        self, observe_dir: Path, model: str | None = None, theme: str = "textual-dark"
+        self,
+        observe_dir: Path,
+        model: str | None = None,
+        theme: str = "textual-dark",
+        *,
+        logging_enabled: bool = False,
     ) -> None:
         super().__init__()
         self._observe_dir = observe_dir
+        self._logging_enabled = logging_enabled
         self._model = model
         self.theme = theme
         self._records: list[tuple[Path, ObserveRecord]] = []
@@ -409,6 +424,9 @@ class ObserveApp(App[None]):
                 with Horizontal(id="page-controls"):
                     yield Button("Previous", id="previous-page", disabled=True)
                     yield Button("Next", id="next-page", disabled=True)
+            with Welcome(id="welcome"):
+                yield Label("", id="welcome-logo", markup=False)
+                yield Label("", id="welcome-message", markup=False)
             with ScrollableContainer(id="detail-pane"):
                 yield RecordDetail()
         yield Label("", id="status-bar", markup=False)
@@ -560,13 +578,15 @@ class ObserveApp(App[None]):
                 message = "No readable requests on this page. Try another page or refresh (r)."
             elif request.query:
                 message = f"No matches for {request.query!r}. Clear the search to see all requests."
+            elif self._logging_enabled:
+                message = "No requests recorded yet. Make a request, then press r to refresh."
             else:
                 message = (
-                    "No requests recorded yet. Enable observe logging with observe = true "
-                    "in your config, then make a request."
+                    "No requests recorded yet. Run drove config observe true "
+                    "or set observe = true in your config, then make a request."
                 )
             self._set_status(message)
-            self._show_detail(None, message)
+            self._show_detail(None, message, welcome=not self._total and not request.query)
         self._update_buttons()
 
     def _set_status(self, text: str) -> None:
@@ -591,8 +611,15 @@ class ObserveApp(App[None]):
             return
         self._request_page()
 
-    def _show_detail(self, record: ObserveRecord | None, message: str = "") -> None:
+    def _show_detail(
+        self, record: ObserveRecord | None, message: str = "", *, welcome: bool = False
+    ) -> None:
+        self.query_one(Welcome).display = welcome
+        self.query_one("#detail-pane").display = not welcome
         self._detail_version += 1
+        if welcome:
+            self.query_one("#welcome-message", Label).update(message)
+            return
         version = self._detail_version
 
         async def render() -> None:

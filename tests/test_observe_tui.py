@@ -449,3 +449,26 @@ def test_scan_cancellation_during_enumeration(
     with pytest.raises(CancelledError):
         list_records_page(tmp_path, model="model", stop=stop)
     assert visited == [0, 1, 2, 3]
+
+
+async def test_welcome_logo_yields_to_search_and_records(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("DROVE_LOGO", raising=False)
+    app = ObserveApp(tmp_path, logging_enabled=True)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await loaded(app)
+        await pilot.pause()
+        logo = app.query_one("#welcome-logo", Label)
+        assert logo.region.height == 8
+        assert "██▄▄██" in logo.render().plain
+        assert "press r to refresh" in labels(app)
+        assert app.query_one(DataTable).has_focus
+        app.query_one(Input).value = "missing"
+        await until(lambda: app._search == "missing")
+        await loaded(app)
+        await pilot.pause()
+        assert not app.query_one("#welcome").display
+        save_record(tmp_path, record())
+        app.query_one(Input).value = ""
+        await until(lambda: bool(app._records))
+        assert not app.query_one("#welcome").display
+        assert app.query_one("#detail-pane").display

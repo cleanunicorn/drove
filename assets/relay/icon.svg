@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <title>drove</title>
+  <rect width="144" height="144" rx="32" fill="#131C3A"/>
+  <g transform="translate(12 10)">
+    <g transform="translate(4 13)">
+      <path fill="#849AFF" d="M19 0 H61 A49 49 0 0 1 61 98 H0 L19 74 H61 A25 25 0 0 0 61 24 H0 Z"/>
+      <path fill="#43E7C3" d="M19 37 H65 L46 61 H0 Z"/>
+    </g>
+  </g>
+</svg>

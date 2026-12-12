@@ -569,6 +569,11 @@ run_wizard() {
     # read their answers from the same terminal as the prompts.
     exec 0<&3
 
+    # Older installs may lack the banner. Suppress repeats in child commands only.
+    if [ -t 1 ] && "$DROVE_BIN" logo --startup 2>/dev/null; then
+        local -x DROVE_LOGO=off
+    fi
+
     printf "\n%sWelcome to the drove setup wizard!%s\n" "$BOLD" "$RESET"
     printf "%sPress Enter at any prompt to accept the recommended default.%s\n" "$DIM" "$RESET"
 

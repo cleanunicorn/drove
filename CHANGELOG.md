@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `drove logo` to preview eleven terminal designs. The block bison plays one of
+  seven animations in interactive startup screens, including chat and server status
+  watch mode. Set `DROVE_LOGO_ANIMATION=0` to stop motion or `DROVE_LOGO=off` to hide
+  startup logos.
+
+### Changed
+
+- Refreshed the Drove logo and icon for light and dark backgrounds. The interactive
+  Observe browser now opens with setup guidance before the first request is logged.
+
 ## v0.37.0 (2026-12-11)
 
 ### Changed

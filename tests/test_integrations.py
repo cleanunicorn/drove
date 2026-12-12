@@ -8,6 +8,7 @@ import shutil
 import stat
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
@@ -1136,3 +1137,12 @@ def test_unservable_and_incomplete_downloads_are_never_registered(tmp_path: Path
     for name in ("org/partial", "raw", "split"):
         with pytest.raises(FileNotFoundError):
             collect_model_specs(config, [name])
+
+
+def test_integration_banner_skips_dry_run(cli_config: Path) -> None:
+    args = ["-c", str(cli_config), "integrate", "kilo"]
+    with patch("drove.cli.integrate.banner") as show:
+        assert CliRunner().invoke(app, [*args, "--dry-run"]).exit_code == 0
+        show.assert_not_called()
+        assert CliRunner().invoke(app, args).exit_code == 0
+        show.assert_called_once_with()

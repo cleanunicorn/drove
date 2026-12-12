@@ -13,6 +13,7 @@ the command; subcommand options follow it.
 | Command | Purpose | Useful options |
 | --- | --- | --- |
 | `drove init` | Write the config file with defaults | `-f, --force` overwrites, `--auto-tune` writes detected hardware defaults |
+| `drove logo [STYLE]` | Preview the [CLI logos](../README.md#cli-logos) | Omit `STYLE` for the gallery or use `block` for the animated bison |
 | `drove doctor` | Inspect hardware, GPU/Metal limits, backends, and effective budgets | — |
 | `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
@@ -1088,8 +1089,9 @@ comments in a `.jsonc` file are not preserved.
 
 `drove observe` opens the request log browser; `-m MODEL` keeps browsing and
 search scoped to one model. Enable logging with `observe = true` in the config
-and make requests first. An empty log and a search with no matches show separate
-instructions.
+to record new requests. In a terminal, the welcome screen opens even before
+the first request. Press **r** after sending a request to load it. A search
+with no matches shows separate instructions.
 
 The browser loads 100 records at a time. Use **Previous** and **Next** below the
 list to change pages, and **r** to refresh from the first page. Press **/** to
@@ -1176,7 +1178,9 @@ and eviction or configuration changes can unload a model sooner. Busy models sho
 partial files; the actual transfer may vary with cache reuse or retries.
 
 `--watch` refreshes the screen only in a terminal; redirected watch output appends
-snapshots. Its interval must be positive, finite and within the platform's timeout
+snapshots. The startup logo animates once in interactive watch mode when space
+allows. Set `DROVE_LOGO=off` to reserve the entire screen for status data.
+The interval must be positive, finite and within the platform's timeout
 range; bare `--watch` uses two seconds. If repeated, the last `--watch` value wins,
 including the two-second default for a final bare flag. Stop watching with Ctrl+C.
 An unused server stays concise:

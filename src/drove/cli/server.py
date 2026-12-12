@@ -13,10 +13,13 @@ from typing import Annotated
 import click
 import typer
 import uvicorn
+from rich.console import Console
 from rich.text import Text
 from typer.core import TyperCommand
 
+from drove.cli.logo import banner, render_banner
 from drove.cli.output import console, error, fields, heading, hint, section, table, warning
+from drove.logo import choose_style
 
 server_app = typer.Typer(
     help="Manage the drove server.",
@@ -35,6 +38,7 @@ def _server_default(
     if ctx.invoked_subcommand is not None:
         return
 
+    banner()
     from drove.proxy import create_app
 
     config = ctx.obj["config"]
@@ -169,11 +173,27 @@ def status(
     base = _base_url(ctx, host, port)
 
     if watch is not None:
+        out = console()
+        # FORCE_COLOR can make Rich report a terminal even when stdout is a pipe.
+        terminal = out.file.isatty() and out.is_terminal
+        style = choose_style() if terminal and out.is_interactive else None
+        first = True
         try:
             while True:
-                if console().is_terminal:
+                if terminal:
                     click.clear()
-                _print_status(base, watch=True, verbose=verbose)
+                if style and out.height >= 20:
+                    # Count the actual wrapped report before reserving space above it.
+                    with out.capture() as capture:
+                        _print_status(base, watch=True, verbose=verbose, report=out)
+                    snapshot = capture.get()
+                    if snapshot:
+                        render_banner(out, style, animate=first, reserve=snapshot.count("\n"))
+                        out.file.write(snapshot)
+                        out.file.flush()
+                        first = False
+                else:
+                    _print_status(base, watch=True, verbose=verbose)
                 time.sleep(watch)
         except KeyboardInterrupt:
             pass
@@ -181,7 +201,9 @@ def status(
         _print_status(base, verbose=verbose)
 
 
-def _print_status(base: str, *, watch: bool = False, verbose: bool = False) -> None:
+def _print_status(
+    base: str, *, watch: bool = False, verbose: bool = False, report: Console | None = None
+) -> None:
     """Fetch and print the server status.
 
     When *watch* is True, connection errors are printed but do not exit,
@@ -209,7 +231,8 @@ def _print_status(base: str, *, watch: bool = False, verbose: bool = False) -> N
 
     data = resp.json()
 
-    out = console()
+    # Only successful snapshots are buffered. Connection errors stay on their usual streams.
+    out = report or console()
     server = data["server"]
     req = data["requests"]
     tok = data["tokens"]

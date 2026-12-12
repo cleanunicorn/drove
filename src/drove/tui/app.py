@@ -184,6 +184,7 @@ from drove.tui.widgets import (
     Transcript,
 )
 from drove.update_check import UpdateInfo
+from drove.welcome import Welcome
 
 DIFF_VIEW_MAX_LINES = 2000
 
@@ -645,8 +646,9 @@ class ChatApp(App[None]):
             yield Label("", id="ctx-meter", markup=False)
         with Horizontal(id="body"):
             with Vertical(id="conversation", classes="empty"):
-                with Vertical(id="welcome"):
+                with Welcome(id="welcome"):
                     with Vertical(id="welcome-content"):
+                        yield Label("", id="welcome-logo", markup=False)
                         yield Label("drove chat", id="welcome-title", markup=False)
                         yield Label(
                             f"{self._model}  ·  {self._short_cwd()}",

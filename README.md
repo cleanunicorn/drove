@@ -122,6 +122,26 @@ them right away. A larger context needs more memory.
 - Hold several models at once: `drove config max_loaded_models 2`, or cap memory with `drove config max_memory 24GB`.
 - Something wrong? `drove doctor` checks the host, backends and models.
 
+### CLI logos
+
+The setup wizard shows the block bison once. It also appears in new chats,
+the empty Observe browser, interactive help, server startup, tuning, diagnostics,
+model downloads, and `drove observe web`. Interactive `init`, `upgrade`, and
+`integrate` show it too. Dry runs skip the banner.
+In `drove server status --watch`, the logo animates once and stays still on
+refresh. Short terminals keep the space for status data.
+
+Only the animation changes each time. Try `DROVE_LOGO_ANIMATION=hop drove logo block`
+to preview a move. Choose from `reveal`, `hop`, `nod`, `shake`, `charge`, `snort`,
+and `sparkle`.
+
+Run `drove logo` to see all eleven designs. Set `DROVE_LOGO` to a style name
+to use another design, or `DROVE_LOGO=random` to rotate through all styles.
+Set `DROVE_LOGO=off` to hide the banner or `DROVE_LOGO_ANIMATION=0`
+to keep it still. Headless chat and
+redirected command output skip startup banners. Help and logo previews still
+print static artwork when redirected.
+
 ## What's inside
 
 drove is four tools sharing one config and one model store.

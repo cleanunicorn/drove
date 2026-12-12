@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 import typer
 from rich.text import Text
 
+from drove.cli.logo import banner
 from drove.cli.output import (
     confirm_action,
     console,
@@ -695,6 +696,7 @@ def download_model(
     models_dir = _models_dir(ctx)
     models_dir.mkdir(parents=True, exist_ok=True)
 
+    banner()
     info(f"Resolving {model_ref} ...")
     try:
         resolve_kwargs: dict[str, Any] = {"name_override": name}

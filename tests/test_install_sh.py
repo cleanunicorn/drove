@@ -40,6 +40,7 @@ if [ "${{1:-}}" = "--version" ]; then
     echo "drove 0.24.0"
     exit 0
 fi
+if [ -n "${{FAKE_LOG_STYLE:-}}" ]; then echo "$DROVE_LOGO $*" >> '{events}'; fi
 echo "drove $*" >> '{events}'
 case "$*" in
     "${{FAKE_DROVE_FAIL:-<none>}}"*) echo "fake failure: $*" >&2; exit 1 ;;
@@ -564,3 +565,28 @@ def test_install_sh_defaults_to_loopback_when_listen_host_is_init_default(
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert "keep the current setting" not in result.stdout
     assert "drove config listen_host 127.0.0.1" in events.read_text().splitlines()
+
+
+def test_wizard_shows_logo_once_on_terminal(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path, with_llama_server=True)
+    answers = tmp_path / "answers"
+    answers.write_text("Y\n\nY\n1\n1\nn\nn\nn\n")
+    env.update(DROVE_TTY=str(answers), DROVE_LOGO="shade")
+    env["FAKE_LOG_STYLE"] = "1"
+    master, slave = os.openpty()
+    try:
+        subprocess.run(
+            [str(repo / "install.sh"), "--wizard-only"],
+            env=env,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            check=True,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
+    log = events.read_text().splitlines()
+    assert log.count("shade logo --startup") == 1
+    assert "off init --auto-tune" in log
+    assert "off doctor" in log

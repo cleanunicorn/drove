@@ -9,6 +9,7 @@ from typing import Annotated
 import typer
 from rich.text import Text
 
+from drove.cli.logo import banner
 from drove.cli.models import _find_model, complete_model_name
 from drove.cli.output import console, error, fields, heading, success, table, unknown, warning
 from drove.config import Config
@@ -126,6 +127,7 @@ def integrate(
             typer.echo(f"{target.display_name} is already up to date: {path}")
         return
 
+    banner()
     for out_path, _ in changed:
         if has_comments(out_path):
             warning(f"Comments in {out_path} are not preserved.")

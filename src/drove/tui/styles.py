@@ -74,6 +74,7 @@ ChatApp.pane-on #ctx-meter.visible { display: none; }
 #welcome { display: none; height: 1fr; align: left bottom; padding: 1 2; }
 #conversation.empty #welcome { display: block; }
 #welcome-content { width: 100%; max-width: 76; height: auto; }
+#welcome-logo { display: none; margin-bottom: 1; }
 #welcome-title { text-style: bold; color: $text-accent; }
 #welcome-meta { color: $text-muted; width: 100%; text-wrap: nowrap; text-overflow: ellipsis; }
 #welcome-description { color: $text-muted; margin-bottom: 1; width: 100%; }

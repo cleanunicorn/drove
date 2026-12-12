@@ -11,6 +11,7 @@ import typer
 from rich.text import Text
 
 from drove.backend import BACKEND_LLAMA, BACKEND_MLX, detect_backend
+from drove.cli.logo import banner
 from drove.cli.models import complete_model_name
 from drove.cli.output import console, error, fields, heading, hint, section, success, table, warning
 from drove.config import Config, ConfigError, parse_size, set_config_value
@@ -200,6 +201,7 @@ def doctor(ctx: typer.Context) -> None:
     """Inspect hardware, GPU/Metal limits, and backend acceleration."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
+    banner()
     hw = detect_hardware(conf.llama_server_bin)
 
     out = console()
@@ -1067,6 +1069,7 @@ def tune(
             next_step="Run it separately: drove tune --keep-loaded --apply",
         )
         raise typer.Exit(1)
+    banner()
     detected = detect_hardware(conf.llama_server_bin)
 
     target_bytes = detected.total_memory_bytes

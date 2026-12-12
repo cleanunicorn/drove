@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.38.0 (2026-12-12)
+
 ### Added
 
 - Added `drove logo` to preview eleven terminal designs. The block bison plays one of

@@ -842,6 +842,10 @@ class ServerManager:
             ]
             if model_cfg.n_gpu_layers is not None:
                 cmd.extend(["--gpu-layers", str(model_cfg.n_gpu_layers)])
+            elif model_cfg.fit is not None:
+                cmd.extend(["--fit", model_cfg.fit])
+                if model_cfg.fit == "on" and model_cfg.fit_target is not None:
+                    cmd.extend(["--fit-target", model_cfg.fit_target])
         elif backend == BACKEND_TTS:
             cmd = self._build_tts_command(model_name, model_path, model_cfg, port)
         elif backend == BACKEND_ASR:

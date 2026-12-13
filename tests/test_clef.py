@@ -37,7 +37,16 @@ else:
     assert os.environ['CLEF2_EMBD_OUT_BASE'] == '1'
     assert '--embeddings' in sys.argv and arg('--pooling') == 'none'
     assert arg('-b') == arg('-ub') == arg('-c') == '1024'
-    assert arg('-ngl') == '0'
+    if '--fit' in sys.argv and arg('--fit') == 'on':
+        assert '-ngl' not in sys.argv and arg('--fit-target') == '1536'
+        (root / "fit.attempt").touch()
+        if os.getenv("GPU_ERROR"):
+            sys.exit(os.environ["GPU_ERROR"])
+    else:
+        assert arg('-ngl') == '0'
+        if '--fit' in sys.argv:
+            assert arg('--fit') == 'off' and arg('--device') == 'none'
+            (root / 'cpu.attempt').touch()
 (root / (role + '.pid')).write_text(str(os.getpid()))
 if os.getenv('FAIL_ROLE') == role:
     sys.exit(7)
@@ -187,3 +196,17 @@ async def test_concurrent_claims_and_idle_unload(
             assert_stopped(config.models_dir, role)
     finally:
         await manager.stop()
+
+
+@pytest.mark.parametrize("failure", ["", "CUDA out of memory", "bad tensor"])
+def test_clef_fit_startup(config: Config, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    root = config.models_dir
+    (root / "decision/model.toml").write_text(
+        'backend = "clef"\nctx_size = 1024\nfit = "on"\nfit_target = "1536"\n'
+    )
+    monkeypatch.setenv("GPU_ERROR", failure)
+    with TestClient(create_app(config)) as client:
+        response = client.post("/v1/systemone", json={"model": "decision"})
+        assert response.status_code == (503 if failure == "bad tensor" else 200)
+    assert (root / "fit.attempt").exists()
+    assert (root / "cpu.attempt").exists() == (failure == "CUDA out of memory")

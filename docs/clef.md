@@ -73,6 +73,41 @@ backbone and then the decision server. Both processes unload together on idle,
 eviction or shutdown. If either exits, the next request after cleanup starts
 a fresh pair.
 
+## Tune GPU and CPU placement
+
+After installing the runtime and model, preview the plan and then apply it.
+
+```bash
+drove tune clef-2
+drove tune clef-2 --apply
+```
+
+`drove tune --all --apply` includes Clef. Host-wide `drove tune --apply`
+alone does not tune individual models. Drove probes the selected Clef
+backbone, so a CPU build on a GPU host still gets CPU settings. Select a
+CUDA build first if you want to use an NVIDIA GPU.
+
+```bash
+drove runtime install clef --with-head --backend cuda
+drove tune clef-2 --apply
+```
+
+With a visible GPU, applying the plan replaces a fixed sidecar layer count
+with `fit = "on"`. The patched server chooses how many layers to offload
+at each launch using the memory available then. The default `fit_target`
+is 1536 MiB per device. Adjust it with
+`drove models config clef-2 fit_target 2048`. The preview estimates the
+weight split using current free memory minus the target. Context buffers,
+the Python decision head and other allocations affect actual usage.
+The target is a preference, not a hard cap. If the backbone exits with a
+GPU allocation error before the decision head starts, Drove retries once
+with zero GPU layers within the same startup timeout.
+
+For manual placement, set `drove models config clef-2 n_gpu_layers 12`
+or use `0` for CPU. A fixed layer count takes precedence over fitting.
+The tuner respects a fixed count in `_global.toml`. Preview before applying
+to see which per-model settings will change.
+
 The Clef backend uses `ctx_size` (default 8192) and `n_gpu_layers` from the
 model sidecar or `_global.toml`. Size the context for the entire encoded
 request. Drove sets both batch sizes and the head's maximum length to this

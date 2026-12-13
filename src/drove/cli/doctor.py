@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import typer
 from rich.text import Text
 
-from drove.backend import BACKEND_LLAMA, BACKEND_MLX, detect_backend
+from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
 from drove.cli.logo import banner
 from drove.cli.models import complete_model_name
 from drove.cli.output import console, error, fields, heading, hint, section, success, table, warning
@@ -26,6 +27,7 @@ from drove.hardware import (
     effective_eviction_limits,
     recommend_mlx_settings,
     recommend_model_settings,
+    runtime_free_memory,
 )
 from drove.model_config import (
     SPECULATIVE_CONFIG_KEYS,
@@ -41,7 +43,7 @@ from drove.model_config import (
     save_model_config,
 )
 from drove.model_store import ModelStore, estimate_primary_memory
-from drove.runtimes import diagnostic_binary
+from drove.runtimes import diagnostic_binary, resolve_binary
 
 _GIB = 1024**3
 
@@ -456,6 +458,98 @@ def _load_global_cfg_or_exit(models_dir: Path) -> ModelConfig:
         raise typer.Exit(1) from None
 
 
+def _tune_clef_model(
+    conf: Config,
+    hw: HardwareProfile,
+    name: str,
+    primary: Path,
+    current: ModelConfig,
+    defaults: ModelConfig,
+    *,
+    simulated: bool,
+    apply: bool,
+) -> bool:
+    """Let the patched runtime fit layers at load time, keeping Clef's batch intact."""
+    effective = defaults.layered(current.to_dict())
+    out = console()
+    section(out, f"Clef · {name}")
+    try:
+        profile = inspect_gguf_model(primary, models_dir=conf.models_dir)
+        if profile is None:
+            raise ValueError(f"Could not read GGUF metadata from {primary}")
+        devices: tuple[int, ...]
+        if simulated:
+            devices = (hw.effective_gpu_budget_bytes,) if hw.effective_gpu_budget_bytes else ()
+            binary = "simulated"
+        else:
+            binary = resolve_binary(conf, effective.runtime, clef=True)
+            devices = runtime_free_memory(binary)
+        fields(
+            out,
+            [
+                ("Clef backbone", binary),
+                ("Context / batch", effective.ctx_size or 8192),
+                ("GGUF weights", _fmt_gib(profile.total_bytes)),
+            ],
+        )
+        if defaults.n_gpu_layers is not None or (current.fit is None and defaults.fit == "off"):
+            warning("Keeping explicit _global.toml placement. Remove it to allow Clef fitting.")
+            return False
+        changes: dict[str, Any]
+        if devices:
+            if not simulated:
+                caps = detect_llama_capabilities(binary)
+                if not (caps.fit and caps.fit_target):
+                    raise ValueError(
+                        "Clef runtime requires --fit and --fit-target for automatic placement"
+                    )
+            target = effective.fit_target if effective.fit_target is not None else "1536"
+            targets = [int(value) for value in target.split(",")]
+            if len(targets) == 1:
+                targets *= len(devices)
+            if len(targets) != len(devices) or min(targets) < 0:
+                raise ValueError(
+                    "fit_target must be nonnegative MiB per device or one shared value"
+                )
+            budget = sum(
+                max(0, free - reserve * 1024**2)
+                for free, reserve in zip(devices, targets, strict=True)
+            )
+            gpu = min(profile.total_bytes, budget)
+            fields(
+                out,
+                [
+                    ("Free GPU memory", _fmt_gib(sum(devices))),
+                    ("GPU weights (upper bound)", _fmt_gib(gpu)),
+                    ("CPU weights (lower bound)", _fmt_gib(profile.total_bytes - gpu)),
+                ],
+            )
+            out.print(f"fit = on, fit_target = {target} MiB. Size GPU layers at launch.")
+            if current.n_gpu_layers is not None:
+                out.print(
+                    f"Clear fixed n_gpu_layers = {current.n_gpu_layers} for automatic fitting."
+                )
+            changes = {"fit": "on", "n_gpu_layers": None}
+            if effective.fit_target is None:
+                changes["fit_target"] = target
+        else:
+            out.print("CPU only · n_gpu_layers = 0 (no GPU visible to this runtime)")
+            changes = {"n_gpu_layers": 0}
+        updated = current.model_copy(update=changes)
+        if updated.to_dict() == current.to_dict():
+            hint(out, "Already tuned.")
+            return False
+        if apply:
+            save_model_config(primary, updated)
+            success(f"Applied Clef settings for {name}.")
+        else:
+            hint(out, "Add --apply to write Clef settings.")
+        return True
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        error(f"Could not tune Clef model '{name}': {exc}")
+        raise typer.Exit(1) from exc
+
+
 def _tune_model(
     conf: Config,
     hw: HardwareProfile,
@@ -489,6 +583,10 @@ def _tune_model(
             )
             raise typer.Exit(1) from None
 
+    if backend == BACKEND_CLEF:
+        return _tune_clef_model(
+            conf, hw, model_name, primary, current_cfg, global_cfg, simulated=simulated, apply=apply
+        )
     global_dict = global_cfg.to_dict()
     if backend == BACKEND_MLX:
         return _tune_mlx_model(
@@ -940,7 +1038,7 @@ def _tune_all_models(
             warning(f"Skipping '{entry.name}': invalid model configuration ({exc}).")
             failures += 1
             continue
-        if backend not in (BACKEND_LLAMA, BACKEND_MLX):
+        if backend not in (BACKEND_LLAMA, BACKEND_MLX, BACKEND_CLEF):
             skipped_audio += 1
             continue
         tunable += 1
@@ -1026,7 +1124,7 @@ def tune(
         bool,
         typer.Option(
             "--all",
-            help="Preview or apply per-model sidecar tuning across all downloaded GGUF/MLX models.",
+            help="Preview or apply per-model tuning for GGUF, Clef and MLX models.",
         ),
     ] = False,
     keep_loaded: Annotated[

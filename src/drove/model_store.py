@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
+from drove.backend import BACKEND_CLEF, detect_backend
 from drove.download_state import MANIFEST_NAME, UNREADABLE, read_state
 from drove.gguf import gguf_shard_paths
 from drove.model_config import (
@@ -452,6 +453,11 @@ def estimate_primary_memory(
             )
         shards = gguf_shard_paths(model_path, models_dir=models_dir)
         total = sum(f.stat().st_size for f in shards)
+        if model_cfg is not None and detect_backend(model_path, model_cfg) == BACKEND_CLEF:
+            head = model_path.with_name("joint_head.safetensors")
+            if head.is_file() and is_within(models_dir or model_path.parent, head):
+                total += head.stat().st_size
+            return total
         if model_cfg is not None:
             try:
                 mmproj = resolve_active_mmproj_path(

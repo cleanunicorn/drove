@@ -62,6 +62,8 @@ not the example budget in the next section.
 | `chat_history_file` | `~/.local/share/drove/chat-history.json` | Sent chat messages recalled with ↑/↓ and Ctrl+R — see [Chat controls](cli.md#chat-controls) |
 | `listen_host` | `0.0.0.0` | Proxy bind address (all interfaces) |
 | `listen_port` | `8080` | Proxy port |
+| `runtime` | `auto` | [Runtime selection](./runtimes.md) globally or per model. Set to `auto`, `system`, `managed` or a profile name |
+| `runtimes_dir` | `~/.local/share/drove/runtimes` | Private builds and cached sources |
 | `llama_server_bin` | `llama-server` | Binary name or path |
 | `llama_server_host` | `127.0.0.1` | Backend bind address |
 | `startup_timeout_seconds` | `300` | Wait for backend health |
@@ -415,7 +417,7 @@ From the CLI the value is split shell-style:
 drove models config mymodel extra_args "--lora /models/adapter.gguf"
 ```
 
-Drove-specific keys (never passed to llama-server): `backend` (`llama`, `mlx`, `asr`, or
+Drove-specific keys (never passed to llama-server): `runtime`, `backend` (`llama`, `mlx`, [`clef`](./clef.md), `asr`, or
 `tts`), `mlx_kv_bits`, `asr_model`, `asr_quantization`, `asr_device` (`auto`, `cpu`,
 `coreml`, `cuda`) — see [Speech-to-text](./speech-to-text.md) — and the text-to-speech
 keys below.

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Clef-2 GGUF downloads and on-demand decision scoring at `/v1/systemone`
+  with managed llama-server and clef2 processes.
+- Added versioned llama.cpp runtime profiles with verified installation, local builds,
+  upgrades, pinning and rollback.
+
 ## v0.39.0 (2026-12-13)
 
 ### Added

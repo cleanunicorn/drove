@@ -41,6 +41,7 @@ from drove.model_config import (
     save_model_config,
 )
 from drove.model_store import ModelStore, estimate_primary_memory
+from drove.runtimes import diagnostic_binary
 
 _GIB = 1024**3
 
@@ -202,7 +203,7 @@ def doctor(ctx: typer.Context) -> None:
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
     banner()
-    hw = detect_hardware(conf.llama_server_bin)
+    hw = detect_hardware(diagnostic_binary(conf))
 
     out = console()
     heading(out, "Doctor", hw.chip_brand or f"{hw.os_name} {hw.arch}")
@@ -238,7 +239,7 @@ def doctor(ctx: typer.Context) -> None:
     fields(out, hw_rows)
 
     section(out, "Backends")
-    llama_path = shutil.which(conf.llama_server_bin)
+    llama_path = shutil.which(diagnostic_binary(conf))
     mlx_installed = importlib.util.find_spec("mlx_lm") is not None
     uv_path = shutil.which("uv")
     onnx_installed = importlib.util.find_spec("onnx_asr") is not None
@@ -529,7 +530,7 @@ def _tune_model(
         )
         raise typer.Exit(1)
 
-    if simulated and shutil.which(conf.llama_server_bin) is None:
+    if simulated and shutil.which(diagnostic_binary(conf)) is None:
         caps = LlamaServerCapabilities(
             cpu_moe=True,
             n_cpu_moe=True,
@@ -541,7 +542,9 @@ def _tune_model(
             draft_mtp=True,
         )
     else:
-        caps = detect_llama_capabilities(conf.llama_server_bin)
+        caps = detect_llama_capabilities(
+            diagnostic_binary(conf, current_cfg.runtime or global_cfg.runtime)
+        )
 
     rec = recommend_model_settings(hw, profile, caps, kv_quant=kv_quant)
     rec_settings = dict(rec.settings)
@@ -1070,7 +1073,7 @@ def tune(
         )
         raise typer.Exit(1)
     banner()
-    detected = detect_hardware(conf.llama_server_bin)
+    detected = detect_hardware(diagnostic_binary(conf))
 
     target_bytes = detected.total_memory_bytes
     if memory is not None:

@@ -17,6 +17,9 @@ tag, repositories with several variants show a picker. Partial downloads
 resume; rerun the same command after an interrupted transfer. Sharded weights
 are kept together, and multimodal projectors are detected automatically.
 
+For [Clef-2 decisions](./clef.md), Drove downloads the GGUF and classification
+files together. Install the separate runtime before serving the model.
+
 drove downloads GGUF weights for `llama-server` (text and vision), native MLX
 safetensors on Apple Silicon (`mlx-community/*` or `--backend mlx`), and ONNX
 weights for speech-to-text; text-to-speech repositories keep their engine's own

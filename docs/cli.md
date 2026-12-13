@@ -14,6 +14,7 @@ the command; subcommand options follow it.
 | --- | --- | --- |
 | `drove init` | Write the config file with defaults | `-f, --force` overwrites, `--auto-tune` writes detected hardware defaults |
 | `drove logo [STYLE]` | Preview the [CLI logos](../README.md#cli-logos) | Omit `STYLE` for the gallery or use `block` for the animated bison |
+| `drove runtime` | [Manage private llama.cpp builds](./runtimes.md) | `install`, `build`, `list`, `doctor`, `outdated`, `update`, `rebuild`, `rollback`, `pin`, `unpin`, `gc`, `remove` |
 | `drove doctor` | Inspect hardware, GPU/Metal limits, backends, and effective budgets | — |
 | `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |

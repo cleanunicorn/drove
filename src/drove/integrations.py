@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from drove.atomic_write import stage_text
-from drove.backend import BACKEND_LLAMA, BACKEND_MLX, BACKEND_TTS, detect_backend
+from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, BACKEND_TTS, detect_backend
 from drove.config import Config
 from drove.gguf import read_model_metadata
 from drove.model_config import ModelConfig, load_global_model_config, load_model_config
@@ -312,7 +312,9 @@ def collect_model_specs(config: Config, names: Iterable[str] | None = None) -> l
         spec = describe_model(config, name, primary)
         if spec is None:
             backend = detect_backend(primary, _effective_model_config(config, primary))
-            kind = "text-to-speech" if backend == BACKEND_TTS else "speech-to-text"
+            kind = {BACKEND_TTS: "text-to-speech", BACKEND_CLEF: "decision"}.get(
+                backend, "speech-to-text"
+            )
             raise ValueError(f"Model '{name}' is a {kind} model; agents cannot chat with it.")
         result.append(spec)
     return result

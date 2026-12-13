@@ -35,3 +35,4 @@ jobs:
           "${DROVE_BIN}" config
           "${DROVE_BIN}" init --force
           "${DROVE_BIN}" models list
+          "${DROVE_BIN}" runtime build clef --backend cpu --dry-run --offline

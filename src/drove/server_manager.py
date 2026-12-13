@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 from drove.backend import (
     BACKEND_ASR,
+    BACKEND_CLEF,
     BACKEND_LLAMA,
     BACKEND_MLX,
     BACKEND_TTS,
@@ -62,6 +63,7 @@ from drove.model_store import (
     mlx_model_dir,
     validate_model_name,
 )
+from drove.runtimes import clef_head, diagnostic_binary, lease, resolve_binary
 from drove.startup_errors import (
     MODEL,
     BackendStartupError,
@@ -315,7 +317,7 @@ class ServerManager:
     def __init__(self, config: Config, *, hardware: HardwareProfile | None = None) -> None:
         self._config = config
         self._hardware = (
-            hardware if hardware is not None else detect_hardware(config.llama_server_bin)
+            hardware if hardware is not None else detect_hardware(diagnostic_binary(config))
         )
         self._instances: dict[str, _ModelInstance] = {}
         self._idle_tasks: dict[str, asyncio.Task[None]] = {}
@@ -596,6 +598,16 @@ class ServerManager:
         model_path = self._resolve_model(model_name)
         model_cfg = self._effective_model_config(model_path)
         backend = detect_backend(model_path, model_cfg)
+        if backend == BACKEND_CLEF:
+            self._clef_binaries(model_cfg)
+            from drove.workers.clef import validate_files
+
+            try:
+                validate_files(model_path, self._config.models_dir, model_cfg.ctx_size)
+            except ValueError as exc:
+                raise BackendUnavailableError(
+                    str(exc), diagnosis=StartupDiagnosis("Clef model validation failed", str(exc))
+                ) from exc
         if backend in (BACKEND_LLAMA, BACKEND_MLX):
             ignored = model_cfg.validate_speculative(backend)
             if ignored:
@@ -608,6 +620,7 @@ class ServerManager:
                     ", ".join(ignored),
                 )
         if backend == BACKEND_LLAMA:
+            self._runtime_binary(model_cfg)
             model_cfg.to_llama_args()  # Reject unsupported speculative options before eviction.
             llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
             combined = {**llama_overrides, **global_dict, **model_dict}
@@ -802,8 +815,33 @@ class ServerManager:
 
         port = _find_free_port()
         slot_save_path: Path | None = None
-        use_process_group = backend == BACKEND_TTS
-        if backend == BACKEND_TTS:
+        runtime_binary = None
+        use_process_group = backend in (BACKEND_TTS, BACKEND_CLEF)
+        if backend == BACKEND_CLEF:
+            llama, clef = self._clef_binaries(model_cfg)
+            runtime_binary = llama
+            cmd = [
+                sys.executable,
+                "-m",
+                "drove.workers.clef",
+                "--llama",
+                llama,
+                "--clef",
+                clef,
+                "--gguf",
+                str(model_path),
+                "--name",
+                model_name,
+                "--host",
+                self._config.llama_server_host,
+                "--port",
+                str(port),
+                "--ctx",
+                str(model_cfg.ctx_size or 8192),
+            ]
+            if model_cfg.n_gpu_layers is not None:
+                cmd.extend(["--gpu-layers", str(model_cfg.n_gpu_layers)])
+        elif backend == BACKEND_TTS:
             cmd = self._build_tts_command(model_name, model_path, model_cfg, port)
         elif backend == BACKEND_ASR:
             cmd = self._build_asr_command(model_name, model_path, model_cfg, port)
@@ -813,7 +851,8 @@ class ServerManager:
                 model_name, model_path, model_cfg, port, mlx_cache_dir
             )
         else:
-            binary = self._config.llama_server_bin
+            binary = self._runtime_binary(model_cfg)
+            runtime_binary = binary
             if not shutil.which(binary):
                 raise BackendUnavailableError(
                     f"llama-server binary '{binary}' not found on PATH. "
@@ -838,15 +877,17 @@ class ServerManager:
 
         logger.info("Starting %s backend: %s", backend, " ".join(cmd))
         try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                # Nothing reads backend stdout; an unread pipe would block the
-                # backend once it fills. stderr is drained for diagnostics.
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=use_process_group,
-            )
-        except OSError as e:
+            with lease(self._config, runtime_binary) as fds:
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    # Nothing reads backend stdout; an unread pipe would block the
+                    # backend once it fills. stderr is drained for diagnostics.
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=use_process_group,
+                    pass_fds=fds,
+                )
+        except (OSError, ValueError) as e:
             raise BackendUnavailableError(
                 f"Could not launch {cmd[0]!r}: {e}",
                 diagnosis=StartupDiagnosis(
@@ -1061,7 +1102,8 @@ class ServerManager:
             model_dict.get("extra_args", global_dict.get("extra_args")),
             models_dir=self._config.models_dir,
         )
-        exe = shutil.which(self._config.llama_server_bin) or self._config.llama_server_bin
+        selected = resolve_binary(self._config, model_cfg.runtime)
+        exe = shutil.which(selected) or selected
         try:
             shard_key = tuple(
                 _tuning_shard_revision(p)
@@ -1085,7 +1127,9 @@ class ServerManager:
         task = self._tuning_inflight.get(key)
         if task is None:
             task = asyncio.ensure_future(
-                asyncio.to_thread(self._compute_model_tuning, model_path, ple_paths, mmproj_path)
+                asyncio.to_thread(
+                    self._compute_model_tuning, model_path, ple_paths, mmproj_path, selected
+                )
             )
             self._tuning_inflight[key] = task
             task.add_done_callback(functools.partial(self._settle_model_tuning, key))
@@ -1108,7 +1152,8 @@ class ServerManager:
         self,
         model_path: Path,
         ple_paths: list[Path],
-        mmproj_path: Path | None = None,
+        mmproj_path: Path | None,
+        selected: str,
     ) -> _TuningResult:
         """Return (recommendation, whether it may be cached)."""
         profile = inspect_gguf_model(
@@ -1119,7 +1164,7 @@ class ServerManager:
         )
         if profile is None:
             return None, True
-        caps = detect_llama_capabilities(self._config.llama_server_bin)
+        caps = detect_llama_capabilities(selected)
         return recommend_model_settings(self._hardware, profile, caps), caps.probed
 
     def _build_args(
@@ -1259,6 +1304,34 @@ class ServerManager:
         return load_global_model_config(self._config.models_dir).layered(
             load_model_config(model_path).to_dict()
         )
+
+    def _runtime_binary(self, model_cfg: ModelConfig, *, clef: bool = False) -> str:
+        try:
+            return resolve_binary(self._config, model_cfg.runtime, clef=clef)
+        except (ValueError, OSError) as exc:
+            hint = (
+                "Install a Clef-compatible build with 'drove runtime install clef'."
+                if clef
+                else "Run 'drove runtime doctor' and check the selected profile."
+            )
+            raise BackendUnavailableError(
+                str(exc), diagnosis=StartupDiagnosis("the selected runtime is unavailable", hint)
+            ) from exc
+
+    def _clef_binaries(self, model_cfg: ModelConfig) -> tuple[str, str]:
+        llama = self._runtime_binary(model_cfg, clef=True)
+        head = clef_head(self._config.runtimes_dir)
+        clef = str(head) if head.is_file() else "clef2"
+        for binary, hint in (
+            (llama, "Set DROVE_CLEF_LLAMA_SERVER_BIN to the patched llama-server."),
+            (clef, "Run drove runtime install clef --with-head or install clef2 on PATH."),
+        ):
+            if binary != str(head) and not shutil.which(binary):
+                message = f"Clef executable '{binary}' not found"
+                raise BackendUnavailableError(
+                    f"{message}. {hint}", diagnosis=StartupDiagnosis(message, hint)
+                )
+        return llama, clef
 
     def _build_tts_command(
         self, model_name: str, model_path: Path, model_cfg: ModelConfig, port: int

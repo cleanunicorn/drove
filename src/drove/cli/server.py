@@ -20,6 +20,7 @@ from typer.core import TyperCommand
 from drove.cli.logo import banner, render_banner
 from drove.cli.output import console, error, fields, heading, hint, section, table, warning
 from drove.logo import choose_style
+from drove.runtimes import diagnostic_binary
 
 server_app = typer.Typer(
     help="Manage the drove server.",
@@ -49,7 +50,7 @@ def _server_default(
 
     config.models_dir.mkdir(parents=True, exist_ok=True)
 
-    if not shutil.which(str(config.llama_server_bin)):
+    if not shutil.which(diagnostic_binary(config)):
         warning(
             f"llama-server binary not found: {config.llama_server_bin!r}. "
             "Model requests will fail until it is installed and on PATH "

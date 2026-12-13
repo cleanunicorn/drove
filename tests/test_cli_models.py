@@ -1191,3 +1191,32 @@ def test_config_display_drops_ngram_sizes_a_sidecar_spec_type_supersedes() -> No
     # A raw --spec-type in extra_args does not change which flag the sizes map to.
     raw = [layers[0], ("extra_args", {"spec_type": "ngram-cache"})]
     assert _drop_superseded_ngram_sizes(raw) == raw
+
+
+def test_clef_existing_files_and_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from drove.cli.models import _download_retry_command
+
+    models = tmp_path / "models"
+    config = tmp_path / "config.toml"
+    config.write_text(f'models_dir = "{models}"\n')
+    plan = DownloadPlan(
+        "org/mirror",
+        {"model.gguf": 1},
+        "decide",
+        False,
+        clef_model=True,
+        extra_files={"tokenizer.json": 1, "joint_head_config.json": 1, "joint_head.safetensors": 1},
+    )
+    monkeypatch.setattr("drove.downloader.resolve_download", lambda *a, **k: plan)
+    dest = plan.destination(models)
+    dest.mkdir(parents=True)
+    for name in plan.files | plan.extra_files:
+        (dest / name).write_bytes(b"x")
+    command = _download_retry_command(plan, None, None, None)
+    assert "--backend clef" in command
+    result = CliRunner().invoke(
+        app, ["--config", str(config), "models", "download", "org/mirror", "--backend", "clef"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "/v1/systemone" in result.output
+    assert _detect_capabilities(dest / "model.gguf") == ["decision"]

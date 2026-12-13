@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from drove.cli.quant_picker import QuantCandidate
     from drove.downloader import DownloadPlan, FileStatus
 
-from drove.backend import BACKEND_ASR, BACKEND_LLAMA, BACKEND_MLX, detect_backend
+from drove.backend import BACKEND_ASR, BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
 from drove.gguf import inspect_gguf_model, uses_sliding_window_attention
 from drove.hardware import (
     detect_hardware,
@@ -67,6 +67,7 @@ from drove.model_store import (
     estimate_primary_memory,
     validate_model_name,
 )
+from drove.runtimes import diagnostic_binary
 
 models_app = typer.Typer(help="Manage models.", no_args_is_help=True)
 
@@ -136,7 +137,10 @@ def _detect_capabilities(primary: Path) -> list[str]:
     if primary.suffix.lower() == ".tts":
         return ["tts"]
     try:
-        if load_model_config(primary).backend == "tts":
+        backend = detect_backend(primary, load_model_config(primary))
+        if backend == BACKEND_CLEF:
+            return ["decision"]
+        if backend == "tts":
             return ["tts"]
     except Exception:
         pass
@@ -743,6 +747,7 @@ def download_model(
     if (
         all_complete
         and not plan.is_tts
+        and not plan.is_clef
         and not (plan.is_mlx and not (plan.destination(models_dir) / "model.mlx").is_file())
         and not repair_config
         and not pending
@@ -838,6 +843,8 @@ def _download_retry_command(
         args.extend(["--name", name])
     if tts_engine is not None:
         args.extend(["--tts-engine", tts_engine])
+    if plan.is_clef:
+        args.extend(["--backend", BACKEND_CLEF])
     if repair_config:
         args.append("--repair-config")
     # --yes cannot choose all variants (ONNX resolves its default, GGUF asks
@@ -927,7 +934,10 @@ def _download_summary(plan: DownloadPlan, models_dir: Path, *, existing: bool = 
             + shlex.join(["drove", "models", "config", plan.local_name, "asr_model"])
             + " <type>",
         )
-    if plan.is_tts or plan.is_asr:
+    if plan.is_clef:
+        hint(out, "Run drove runtime install clef --with-head (see docs/clef.md).")
+        hint(out, "Serve decision requests with drove serve at /v1/systemone.")
+    elif plan.is_tts or plan.is_asr:
         hint(out, "Next: " + shlex.join(["drove", "models", "info", plan.local_name]))
         hint(
             out,
@@ -1230,7 +1240,7 @@ def _resolved_model_layers(
             model_path, ple_paths=ple_paths, mmproj_path=mmproj_path, models_dir=models_dir
         )
         if profile is not None:
-            caps = detect_llama_capabilities(config.llama_server_bin)
+            caps = detect_llama_capabilities(diagnostic_binary(config, effective_cfg.runtime))
             tuning = recommend_model_settings(hw, profile, caps)
 
     llama_fields = type(config.llama_server).model_fields

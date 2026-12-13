@@ -1,4 +1,4 @@
-"""Backend selection for models: llama-server, MLX, ASR, or TTS workers."""
+"""Backend selection for models: llama-server, MLX, ASR, Clef, or TTS workers."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ if TYPE_CHECKING:
 BACKEND_LLAMA = "llama"
 BACKEND_MLX = "mlx"
 BACKEND_ASR = "asr"
+BACKEND_CLEF = "clef"
 BACKEND_TTS = "tts"
 
-VALID_BACKENDS = frozenset({BACKEND_LLAMA, BACKEND_MLX, BACKEND_ASR, BACKEND_TTS})
+CLEF_FILES = ("joint_head.safetensors", "joint_head_config.json", "tokenizer.json")
+
+VALID_BACKENDS = frozenset({BACKEND_LLAMA, BACKEND_MLX, BACKEND_ASR, BACKEND_TTS, BACKEND_CLEF})
 
 
 def detect_backend(model_path: Path, model_cfg: ModelConfig) -> str:

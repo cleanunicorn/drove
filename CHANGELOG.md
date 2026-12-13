@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `drove acp` and `drove integrate bb` so ACP clients can stream replies
+  and thinking, approve tool calls, use stdio MCP tools, switch models and
+  resume saved sessions.
+- Added slash commands to ACP sessions, including `/compact`, `/autocompact`,
+  `/effort`, `/thinking`, custom commands and skills. Type `/help` for the full list.
+
 ## v0.38.0 (2026-12-12)
 
 ### Added

@@ -174,7 +174,18 @@ async def stream_chat_events(
                             yield {"kind": "timings", "timings": parsed_timings}
                     if not obj.get("choices"):
                         continue
-                    delta = obj["choices"][0]["delta"]
+                    choice = obj["choices"][0]
+                    if choice.get("finish_reason") in ("length", "content_filter"):
+                        yield {
+                            "kind": "stop_reason",
+                            "reason": "max_tokens"
+                            if choice["finish_reason"] == "length"
+                            else "refusal",
+                        }
+                    delta = choice["delta"]
+                    if delta.get("refusal"):
+                        yield {"kind": "stop_reason", "reason": "refusal"}
+                        yield {"kind": "content", "chunk": delta["refusal"]}
 
                     reasoning = delta.get("reasoning_content", "")
                     if reasoning:

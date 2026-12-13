@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import textwrap
 import threading
 import time
@@ -35,13 +34,21 @@ from textual.widgets import Button, Input, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
 from textual.worker import Worker
 
+from drove.chat_commands import (
+    COMMANDS,
+    EFFORTS,
+    _format_threshold,
+    _parse_auto_compact_arg,
+    candidates,
+    custom_entries,
+    custom_message,
+    reasoning_options,
+)
 from drove.chat_extensions import (
     AUTOCOMPLETE_DESCRIPTION_LIMIT,
     CustomCommand,
     Skill,
-    expand_command,
     one_line,
-    skill_message,
     takes_arguments,
 )
 from drove.chat_images import (
@@ -223,45 +230,6 @@ def _cap_diff(diff: str) -> str:
     return f"{shown}\n… (+{len(lines) - DIFF_VIEW_MAX_LINES} more diff lines)"
 
 
-def _parse_auto_compact_threshold(token: str) -> float | None:
-    """Parse a fraction (0 < x <= 1) or percentage (0 < x% <= 100%)."""
-    is_percent = token.endswith("%")
-    raw = token[:-1] if is_percent else token
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    if not math.isfinite(value):
-        return None
-    if is_percent:
-        value = round(value / 100, 6)
-    if not (0 < value <= 1):
-        return None
-    return value
-
-
-def _parse_auto_compact_arg(arg: str) -> tuple[bool, float | None] | None:
-    """Parse ``/autocompact`` arguments into ``(enabled, threshold)``.
-
-    Returns None when there is nothing to set (no arguments) or the arguments are
-    invalid. Setting a threshold always enables auto-compaction: ``/autocompact 80%``
-    means "compact at 80%", not "remember 80% for later".
-    """
-    tokens = arg.lower().split()
-    if len(tokens) == 1:
-        token = tokens[0]
-        if token == "on":
-            return True, None
-        if token == "off":
-            return False, None
-        threshold = _parse_auto_compact_threshold(token)
-        return (True, threshold) if threshold is not None else None
-    if len(tokens) == 2 and tokens[0] == "on":
-        threshold = _parse_auto_compact_threshold(tokens[1])
-        return (True, threshold) if threshold is not None else None
-    return None
-
-
 #: Pulse frames: one step per streamed event, so a stalled stream stops moving.
 PULSE_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 #: Shown before the first event: nothing has arrived yet.
@@ -356,10 +324,6 @@ def _phase_text(turn: ChatTurn) -> str:
 
 
 _IN_TURN_COMPACT_OFF = "Auto-compaction is off for the rest of this reply."
-
-
-def _format_threshold(threshold: float) -> str:
-    return f"{threshold * 100:g}%"
 
 
 @dataclass
@@ -1152,30 +1116,7 @@ class ChatApp(App[None]):
 
     # ── Slash commands ──────────────────────────────────────────────────────────
 
-    _COMMANDS = {
-        "/help": "Show commands and keyboard shortcuts",
-        "/model": "Switch active model in-place (or Ctrl+N for new chat)",
-        "/sessions": "Search and resume conversations across all models",
-        "/permissions": "Manage tool rules and Allow all for this conversation",
-        "/info": "Show connection, context, and last-reply details",
-        "/new": "Start a new conversation",
-        "/clear": "Clear current chat (starts new session)",
-        "/save": "Save session now (auto-saves after each reply)",
-        "/compact": "/compact [tools] — summarise the conversation, or drop old tool output",
-        "/autocompact": "/autocompact [on|off|THRESHOLD] — auto-compact near the context limit",
-        "/effort": "/effort [low|medium|high|off] — reasoning effort for this model",
-        "/thinking": "/thinking [on|off|show|fold|hide] — model thinking and how it shows",
-        "/rename": "/rename NAME — name this conversation",
-        "/fork": "Continue in a copy of this conversation; the original stays as it was",
-        "/export": "/export [md|html] [PATH] — write this conversation to a file",
-        "/image": "/image PATH — attach an image · /image clear",
-        "/theme": "/theme [name] — pick a theme with live preview, or set one",
-        "/tips": "/tips [off] — restart guidance or hide all tips",
-        "/skills": "List skills the model can use",
-        "/undo": "/undo [N] — restore files and rewind the last N messages",
-        "/diff": "/diff [all] — file changes since your last message (or session start)",
-        "/pane": "/pane [on|off] — side pane with the context gauge (F2; wide terminals)",
-    }
+    _COMMANDS = COMMANDS
 
     # Built-ins that do nothing useful without an argument: Enter on a partly typed one
     # in autocomplete fills it in (with a trailing space) instead of running it.
@@ -1191,35 +1132,17 @@ class ChatApp(App[None]):
         entry = self._custom_entries().get(cmd)
         return isinstance(entry, CustomCommand) and takes_arguments(entry)
 
-    def _custom_candidates(self) -> list[CustomCommand | Skill]:
-        """Every custom command and skill in precedence order.
-
-        The user's own commands and skills come before the project's, so a repository
-        can never take a name the user relies on; from the same place, commands come
-        before skills. Project entries count only once project instructions are loaded.
-        """
-        project = self._project
-        if project is None:
-            return []
-        candidates: list[CustomCommand | Skill] = [*project.user_commands, *project.user_skills]
-        if self._project_choice is True:
-            candidates.extend(project.project_commands)
-            candidates.extend(project.project_skills)
-        return candidates
-
     def _custom_entries(self) -> dict[str, CustomCommand | Skill]:
-        """Usable custom commands and skills by ``/name``; built-in commands always win."""
-        entries: dict[str, CustomCommand | Skill] = {}
-        for item in self._custom_candidates():
-            key = f"/{item.name}"
-            if key not in self._COMMANDS:
-                entries.setdefault(key, item)
-        return entries
+        return custom_entries(self._project, self._project_choice is True)
 
     def _shadowed_entries(self) -> list[CustomCommand | Skill]:
         """Custom commands and skills hidden by a built-in or an earlier entry's name."""
         used = self._custom_entries()
-        return [item for item in self._custom_candidates() if used.get(f"/{item.name}") is not item]
+        return [
+            item
+            for item in candidates(self._project, self._project_choice is True)
+            if used.get(f"/{item.name}") is not item
+        ]
 
     def _custom_message(self, text: str) -> str | None:
         """The message a custom ``/name args`` sends; None when *text* is not custom."""
@@ -1228,9 +1151,7 @@ class ChatApp(App[None]):
         if entry is None:
             return None
         arguments = parts[1].strip() if len(parts) > 1 else ""
-        if isinstance(entry, Skill):
-            return skill_message(entry, arguments)
-        return expand_command(entry, arguments) or ""
+        return custom_message(entry, arguments)
 
     def _command_error(self, text: str) -> str | None:
         parts = text.split(None, 1)
@@ -1516,7 +1437,7 @@ class ChatApp(App[None]):
 
     # ── Reasoning controls ─────────────────────────────────────────────────────
 
-    _EFFORTS: tuple[ReasoningEffort, ...] = ("low", "medium", "high")
+    _EFFORTS = EFFORTS
     _DISPLAYS: tuple[ThinkingDisplay, ...] = ("show", "fold", "hide")
 
     def _reasoning_prefs(self, model: str) -> tuple[ReasoningEffort | None, bool]:
@@ -1524,17 +1445,7 @@ class ChatApp(App[None]):
         return prefs.get("effort"), prefs.get("thinking", True)
 
     def _reasoning_options(self, model: str) -> dict[str, Any]:
-        """Request fields for *model*'s choices; empty (request unchanged) by default.
-
-        Thinking off wins over a stored effort: llama-server hands a non-"none"
-        ``reasoning_effort`` to the chat template, which could turn thinking back on.
-        """
-        effort, thinking = self._reasoning_prefs(model)
-        if not thinking:
-            return {"chat_template_kwargs": {"enable_thinking": False}}
-        if effort is not None:
-            return {"reasoning_effort": effort}
-        return {}
+        return reasoning_options(*self._reasoning_prefs(model))
 
     def _reasoning_summary(self) -> str:
         effort, thinking = self._reasoning_prefs(self._model)

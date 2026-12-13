@@ -250,6 +250,7 @@ class ToolContext:
     internal_origins: set[str] = field(default_factory=set)
     approve_origin: OriginApproval | None = None
     stop: threading.Event | None = None
+    background_owner: str | None = None
 
 
 class _Refused(Exception):
@@ -299,7 +300,7 @@ def _dispatch(
         elif name == "search_files":
             return _search_files(args, context)
         elif name == "check_background_task":
-            return _check_background_task(args)
+            return _check_background_task(args, context.background_owner)
         else:
             return ToolFailure(f"Error: unknown tool '{name}'")
     except _Refused as refusal:
@@ -470,7 +471,7 @@ def _shell_execute(
         return ToolFailure("Error: no command provided")
 
     if args.get("background", False):
-        return _start_background(command, timeout, context.cwd)
+        return _start_background(command, timeout, context.cwd, context.background_owner)
 
     seen = _OutputSoFar(on_output)
     try:
@@ -598,7 +599,7 @@ def run_user_command(
     return result(returncode, "exited")
 
 
-def _start_background(command: str, timeout: float, cwd: Path) -> str:
+def _start_background(command: str, timeout: float, cwd: Path, owner: str | None) -> str:
     with _background_lock:
         _prune_background()
         running = sum(1 for task in _background_tasks.values() if task["status"] == "running")
@@ -609,6 +610,7 @@ def _start_background(command: str, timeout: float, cwd: Path) -> str:
             )
         task_id = uuid.uuid4().hex[:8]
         _background_tasks[task_id] = {
+            "owner": owner,
             "command": command,
             "status": "running",
             "output": "",
@@ -628,13 +630,17 @@ def background_tasks_running() -> bool:
         return any(task["status"] == "running" for task in _background_tasks.values())
 
 
-def stop_background_tasks() -> int:
-    """Kill every running background command; returns how many were asked to stop.
+def stop_background_tasks(owner: str | None = None) -> int:
+    """Stop background commands for one session or all sessions and return the count.
 
     Each one ends with status "stopped" and keeps the output it printed so far.
     """
     with _background_lock:
-        running = [t for t in _background_tasks.values() if t["status"] == "running"]
+        running = [
+            t
+            for t in _background_tasks.values()
+            if t["status"] == "running" and (owner is None or t.get("owner") == owner)
+        ]
         for task in running:
             task["stop"].set()
     return len(running)
@@ -983,12 +989,12 @@ def _searchable_text(path: Path) -> str | None:
         return None
 
 
-def _check_background_task(args: dict[str, Any]) -> str:
+def _check_background_task(args: dict[str, Any], owner: str | None) -> str:
     task_id = args.get("task_id", "")
     with _background_lock:
         _prune_background()
         task = dict(_background_tasks[task_id]) if task_id in _background_tasks else None
-    if task is None:
+    if task is None or task.get("owner") != owner:
         return ToolFailure(f"Error: task ID '{task_id}' not found")
 
     status = task["status"]

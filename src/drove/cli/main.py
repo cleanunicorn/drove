@@ -748,3 +748,22 @@ def init_config(
     success(
         f"Config written to {cfg_path}.", next_step="Review drove config, then start drove server."
     )
+
+
+@app.command()
+def acp(
+    ctx: typer.Context,
+    dangerously_skip_permissions: Annotated[
+        bool,
+        typer.Option(
+            "--dangerously-skip-permissions",
+            help="Allow every tool call without asking the client.",
+        ),
+    ] = False,
+) -> None:
+    """Run drove's chat agent over the Agent Client Protocol on stdio."""
+    import asyncio
+
+    from drove.acp import serve
+
+    asyncio.run(serve(ctx.obj["config_path"], dangerously_skip_permissions))

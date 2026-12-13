@@ -17,7 +17,6 @@ from drove.runtime_build import (
     UPSTREAM,
     auto_backend,
     install,
-    install_clef_head,
     recommended,
     resolve_ref,
     upgrade,
@@ -143,8 +142,10 @@ def provision(
         plan = recommended(store, profile, backend or auto_backend())
         if plan.archive and (ref or define or backend):
             raise ValueError("Cannot override compiler settings for a prebuilt archive")
-        if backend:
-            plan.backend = backend
+        if backend and plan.from_catalog and backend != plan.backend:
+            raise ValueError(
+                "Backend differs from the catalog. Edit the recipe or use a new profile."
+            )
         if ref:
             if offline and not source and len(ref) != 40:
                 raise ValueError("Offline ref resolution requires a SHA or local --source")
@@ -163,9 +164,16 @@ def provision(
     if dry_run:
         typer.echo(plan.model_dump_json(indent=2))
         return
-    if with_head:
-        typer.echo(f"Clef decision server: {install_clef_head(store, offline=offline)}")
-    key = install(store, profile, plan, source=source, jobs=jobs, offline=offline, channel=channel)
+    key = install(
+        store,
+        profile,
+        plan,
+        source=source,
+        jobs=jobs,
+        offline=offline,
+        channel=channel,
+        with_head=with_head,
+    )
     if plan.clef and not with_head:
         typer.echo("Clef also requires clef2 on PATH or installation with --with-head.")
     typer.echo(f"Active {profile}: {key}")

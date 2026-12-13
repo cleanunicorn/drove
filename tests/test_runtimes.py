@@ -328,3 +328,32 @@ def test_native_cpu_changed(store, monkeypatch):
         store.verify(key)
     with pytest.raises(ValueError, match="Incompatible"):
         resolve_binary(Config(runtimes_dir=store.root), "managed")
+
+
+def test_pinned_install_never_publishes_head(store, monkeypatch):
+    provision(store, "a", "clef")
+    cli(store, "pin", "clef")
+    monkeypatch.setattr("drove.runtime_build.install_clef_head", lambda *a, **kw: pytest.fail())
+    assert "pinned" in cli(store, "install", "clef", "--backend", "cpu", "--with-head", fail=True)
+
+
+def test_catalog_backend_cannot_silently_change(store):
+    path = store.root / "recipes" / "workstation.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(Recipe(commit="a" * 40, backend="cuda").model_dump_json())
+    assert "differs" in cli(store, "install", "workstation", "--backend", "cpu", fail=True)
+
+
+def test_head_failure_does_not_activate_new_backbone(store, tmp_path, monkeypatch):
+    first = provision(store, "a", "clef")
+    recipe = archive(tmp_path, "b")
+    recipe.clef = True
+
+    def fail_head(store, offline):
+        assert offline
+        raise OSError("head unavailable")
+
+    monkeypatch.setattr("drove.runtime_build.install_clef_head", fail_head)
+    with pytest.raises(OSError, match="head unavailable"):
+        install(store, "clef", recipe, with_head=True, offline=True)
+    assert store.read()["clef"].active == first

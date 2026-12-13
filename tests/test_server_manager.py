@@ -125,6 +125,7 @@ async def test_ensure_running_no_restart_when_config_unchanged(tmp_path: Path) -
 
 async def test_ensure_running_restarts_when_idle_and_config_changed(tmp_path: Path) -> None:
     config = make_config(tmp_path)
+    config.llama_server_bin = sys.executable  # Executable preflight before the stubbed start.
     manager = ServerManager(config)
     model_path = make_model(config)
 
@@ -198,6 +199,7 @@ async def test_ensure_running_claim_prevents_eviction_race(tmp_path: Path) -> No
     """After claim=True, the model cannot be evicted by another ensure_running call."""
     config = Config(models_dir=tmp_path / "models", listen_port=8080, max_loaded_models=1)
     config.models_dir.mkdir()
+    config.llama_server_bin = sys.executable  # Executable preflight before the stubbed start.
     manager = ServerManager(config)
 
     model_a_path = make_model(config, "model-a")
@@ -1268,9 +1270,14 @@ async def test_missing_binary_raises_backend_unavailable(tmp_path: Path) -> None
     config = make_config(tmp_path)
     manager = ServerManager(config)
     make_model(config, "m")
-    with patch("drove.server_manager.shutil.which", return_value=None):
-        with pytest.raises(BackendUnavailableError, match="llama-server"):
-            await manager.ensure_running("m")
+    config.runtime = "system"
+    with (
+        patch("drove.server_manager.shutil.which", return_value=None),
+        patch.object(manager, "_evict_if_needed", new_callable=AsyncMock) as evict,
+        pytest.raises(BackendUnavailableError, match="llama-server"),
+    ):
+        await manager.ensure_running("m")
+    evict.assert_not_awaited()
 
 
 async def test_exec_oserror_raises_backend_unavailable_with_cause(tmp_path: Path) -> None:
@@ -1445,6 +1452,7 @@ async def test_loaded_model_is_served_while_another_cold_starts_with_start_stubb
     """AC1 as written in #115: C's whole _start blocks, A is still claimed at once."""
     config = Config(models_dir=tmp_path / "models", listen_port=8080, max_loaded_models=2)
     config.models_dir.mkdir()
+    config.llama_server_bin = sys.executable  # Executable preflight before the stubbed start.
     manager = ServerManager(config)
     inst_a = make_fake_instance("model-a", make_model(config, "model-a"), (0.0, 0.0))
     manager._instances["model-a"] = inst_a
@@ -1869,6 +1877,7 @@ async def test_drain_cancelled_while_relocking_keeps_lock_ownership(tmp_path: Pa
     """Eviction's drain wait cancelled while queued for the lock never frees a held lock."""
     config = Config(models_dir=tmp_path / "models", listen_port=8080, max_loaded_models=1)
     config.models_dir.mkdir()
+    config.llama_server_bin = sys.executable  # Executable preflight before the stubbed start.
     manager = ServerManager(config)
     busy = make_fake_instance("model-a", make_model(config, "model-a"), (0.0, 0.0), 1)
     manager._instances["model-a"] = busy

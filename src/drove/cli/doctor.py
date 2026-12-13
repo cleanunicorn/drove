@@ -300,7 +300,9 @@ def doctor(ctx: typer.Context) -> None:
     if hw.gpu_warning:
         warning(hw.gpu_warning)
 
-    if not llama_path:
+    if not diagnostic_binary(conf):
+        warning(f"Runtime {conf.runtime!r} is unavailable.", next_step="drove runtime doctor")
+    elif not llama_path:
         install_hint = (
             "brew install llama.cpp"
             if hw.is_macos
@@ -530,7 +532,8 @@ def _tune_model(
         )
         raise typer.Exit(1)
 
-    if simulated and shutil.which(diagnostic_binary(conf)) is None:
+    selected = diagnostic_binary(conf, current_cfg.runtime or global_cfg.runtime)
+    if simulated and shutil.which(selected) is None:
         caps = LlamaServerCapabilities(
             cpu_moe=True,
             n_cpu_moe=True,
@@ -542,9 +545,7 @@ def _tune_model(
             draft_mtp=True,
         )
     else:
-        caps = detect_llama_capabilities(
-            diagnostic_binary(conf, current_cfg.runtime or global_cfg.runtime)
-        )
+        caps = detect_llama_capabilities(selected)
 
     rec = recommend_model_settings(hw, profile, caps, kv_quant=kv_quant)
     rec_settings = dict(rec.settings)

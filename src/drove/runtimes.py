@@ -229,6 +229,7 @@ class RuntimeStore:
         toolchain: dict[str, str],
         populate: Callable[[Path], None],
         *,
+        before_activate: Callable[[], object] | None = None,
         force: bool = False,
         channel: Channel | None = None,
         expected: str | None = None,
@@ -285,6 +286,8 @@ class RuntimeStore:
                     )
                     write_text_atomic(stage / "manifest.json", manifest.model_dump_json(indent=2))
                     stage.rename(self.directory(key))
+            if before_activate:
+                before_activate()
             if old and old.active == key:
                 selected = old
             else:

@@ -572,7 +572,9 @@ class ServerManager:
         # Resolve before evicting so an unknown model cannot evict anything.
         # Validate the config (and backend choice) first too, so a broken
         # sidecar cannot evict healthy models for a start that must fail.
-        model_path, model_cfg, _ = self._prepare_start(model_name)
+        model_path, model_cfg, backend = self._prepare_start(model_name)
+        if backend == BACKEND_LLAMA:
+            self._llama_binary(model_cfg)
         incoming_bytes = _estimate_model_memory(model_path, model_cfg, self._config.models_dir)
         await self._evict_if_needed(incoming_bytes, model_name=model_name)
         # Eviction may have released the lock to drain a busy model, and a
@@ -620,7 +622,6 @@ class ServerManager:
                     ", ".join(ignored),
                 )
         if backend == BACKEND_LLAMA:
-            self._runtime_binary(model_cfg)
             model_cfg.to_llama_args()  # Reject unsupported speculative options before eviction.
             llama_overrides, global_dict, model_dict = self._explicit_llama_settings(model_cfg)
             combined = {**llama_overrides, **global_dict, **model_dict}
@@ -851,23 +852,13 @@ class ServerManager:
                 model_name, model_path, model_cfg, port, mlx_cache_dir
             )
         else:
-            binary = self._runtime_binary(model_cfg)
+            binary = self._llama_binary(model_cfg)
             runtime_binary = binary
-            if not shutil.which(binary):
-                raise BackendUnavailableError(
-                    f"llama-server binary '{binary}' not found on PATH. "
-                    "Install llama.cpp or set 'llama_server_bin' in config.",
-                    diagnosis=StartupDiagnosis(
-                        "llama-server was not found on the server's PATH",
-                        "Install llama.cpp, or point 'llama_server_bin' at it "
-                        "('drove config llama_server_bin /path/to/llama-server').",
-                    ),
-                )
             slot_save_path = self._prepare_prompt_cache_dir(model_name)
             uses_swa = False
             if slot_save_path is not None:
                 uses_swa = bool(await self._detect_sliding_window(model_path))
-            tuning = await self._model_tuning(model_path, model_cfg)
+            tuning = await self._model_tuning(model_path, model_cfg, binary)
             cmd = [
                 binary,
                 *self._build_args(
@@ -1078,7 +1069,7 @@ class ServerManager:
             logger.debug("Could not pre-compute tuning for %s", model_name, exc_info=True)
 
     async def _model_tuning(
-        self, model_path: Path, model_cfg: ModelConfig
+        self, model_path: Path, model_cfg: ModelConfig, binary: str | None = None
     ) -> ModelTuningRecommendation | None:
         """Per-model MoE/PLE/fit recommendation, computed off the event loop.
 
@@ -1102,7 +1093,7 @@ class ServerManager:
             model_dict.get("extra_args", global_dict.get("extra_args")),
             models_dir=self._config.models_dir,
         )
-        selected = resolve_binary(self._config, model_cfg.runtime)
+        selected = binary or self._runtime_binary(model_cfg)
         exe = shutil.which(selected) or selected
         try:
             shard_key = tuple(
@@ -1317,6 +1308,20 @@ class ServerManager:
             raise BackendUnavailableError(
                 str(exc), diagnosis=StartupDiagnosis("the selected runtime is unavailable", hint)
             ) from exc
+
+    def _llama_binary(self, model_cfg: ModelConfig) -> str:
+        binary = self._runtime_binary(model_cfg)
+        if not shutil.which(binary):
+            raise BackendUnavailableError(
+                f"llama-server binary '{binary}' not found on PATH. "
+                "Install llama.cpp or set 'llama_server_bin' in config.",
+                diagnosis=StartupDiagnosis(
+                    "llama-server was not found on the server's PATH",
+                    "Install llama.cpp, or point 'llama_server_bin' at it "
+                    "('drove config llama_server_bin /path/to/llama-server').",
+                ),
+            )
+        return binary
 
     def _clef_binaries(self, model_cfg: ModelConfig) -> tuple[str, str]:
         llama = self._runtime_binary(model_cfg, clef=True)

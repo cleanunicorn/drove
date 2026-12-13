@@ -211,6 +211,7 @@ def install(
     source: Path | None = None,
     jobs: int = 4,
     offline: bool = False,
+    with_head: bool = False,
     force: bool = False,
     channel: Channel | None = None,
     expected: str | None = None,
@@ -237,6 +238,7 @@ def install(
         recipe,
         toolchain(recipe),
         populate,
+        before_activate=(lambda: install_clef_head(store, offline=offline)) if with_head else None,
         force=force,
         channel=channel,
         expected=expected,
@@ -250,47 +252,47 @@ def install_clef_head(store: RuntimeStore, *, offline: bool) -> Path:
     from drove.runtimes import CLEF_HEAD_REVISION, clef_head
 
     target = clef_head(store.root)
-    with store.lock():
-        if target.is_file():
-            return target
-        source = snapshot_download(
-            "netprojects/Clef-2-GGUF",
-            revision=CLEF_HEAD_REVISION,
-            allow_patterns=["pyproject.toml", "clef2_mlx/*.py"],
-            local_files_only=offline,
+    # Called under the profile writer lock after build validation and pin checks.
+    if target.is_file():
+        return target
+    source = snapshot_download(
+        "netprojects/Clef-2-GGUF",
+        revision=CLEF_HEAD_REVISION,
+        allow_patterns=["pyproject.toml", "clef2_mlx/*.py"],
+        local_files_only=offline,
+    )
+    target.parent.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent.parent) as tmp:
+        stage = Path(tmp)
+        subprocess.run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                sys.executable,
+                "--target",
+                str(stage / "packages"),
+                *(["--offline"] if offline else []),
+                "mlx[cpu]" if platform.system() == "Linux" else "mlx",
+                "gguf",
+                source,
+            ],
+            check=True,
         )
-        target.parent.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=target.parent.parent) as tmp:
-            stage = Path(tmp)
-            subprocess.run(
-                [
-                    "uv",
-                    "pip",
-                    "install",
-                    "--python",
-                    sys.executable,
-                    "--target",
-                    str(stage / "packages"),
-                    *(["--offline"] if offline else []),
-                    "mlx[cpu]" if platform.system() == "Linux" else "mlx",
-                    "gguf",
-                    source,
-                ],
-                check=True,
-            )
-            program = stage / target.name
-            program.write_text(
-                "import sys, pathlib\n"
-                "sys.path.insert(0, str(pathlib.Path(__file__).parent / 'packages'))\n"
-                "from clef2_mlx.engine_gguf import ClefGGUF\n"
-                "from clef2_mlx.server import main\n"
-                "main()\n"
-            )
-            subprocess.run(
-                [sys.executable, "-I", str(program), "--help"],
-                check=True,
-                timeout=60,
-                stdout=subprocess.DEVNULL,
-            )
-            stage.rename(target.parent)
+        program = stage / target.name
+        program.write_text(
+            "import sys, pathlib\n"
+            "sys.path.insert(0, str(pathlib.Path(__file__).parent / 'packages'))\n"
+            "from clef2_mlx.engine_gguf import ClefGGUF\n"
+            "from clef2_mlx.server import main\n"
+            "main()\n"
+        )
+        subprocess.run(
+            [sys.executable, "-I", str(program), "--help"],
+            check=True,
+            timeout=60,
+            stdout=subprocess.DEVNULL,
+        )
+        stage.rename(target.parent)
     return target

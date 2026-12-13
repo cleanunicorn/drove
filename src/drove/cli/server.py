@@ -50,10 +50,13 @@ def _server_default(
 
     config.models_dir.mkdir(parents=True, exist_ok=True)
 
-    if not shutil.which(diagnostic_binary(config)):
+    selected = diagnostic_binary(config)
+    if not selected:
+        warning(f"Runtime {config.runtime!r} is unavailable. Run drove runtime doctor.")
+    elif not shutil.which(selected):
         warning(
             f"llama-server binary not found: {config.llama_server_bin!r}. "
-            "Model requests will fail until it is installed and on PATH "
+            "GGUF models using this binary need it installed on PATH "
             "(or set llama_server_bin in the config).",
         )
 

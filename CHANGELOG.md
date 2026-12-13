@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.39.0 (2026-12-13)
+
 ### Added
 
 - Added `drove acp` and `drove integrate bb` so ACP clients can stream replies

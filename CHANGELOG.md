@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.40.0 (2026-12-13)
+
 ### Added
 
 - Added Clef-2 GGUF downloads and on-demand decision scoring at `/v1/systemone`

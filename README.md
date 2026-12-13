@@ -62,7 +62,8 @@ GGUF text and vision models need `llama-server`. Skip this step for MLX or
 audio-only setups. [Clef-2 needs a patched build](./docs/clef.md#install-the-runtime).
 
 Run `drove doctor` and look for **llama-server** under **Backends**. If it
-shows a path, you're ready. If it's missing, run the following from the
+shows a path, run that executable with `--version` to confirm it starts.
+If it's missing, run the following from the
 [Drove checkout](https://github.com/cleanunicorn/drove). If you don't have
 a checkout yet, first run `git clone https://github.com/cleanunicorn/drove.git && cd drove`.
 
@@ -76,6 +77,19 @@ The installer uses Homebrew on macOS when available. On Linux it selects
 a CUDA, ROCm, Vulkan or CPU build. If your shell can't find the installed
 binary, run `export PATH="$HOME/.local/bin:$PATH"` and repeat the checks.
 If you installed it elsewhere, run `drove config llama_server_bin /path/to/llama-server`.
+
+**Ubuntu or Debian, including WSL2:** If the installer reports missing
+`libgomp.so.1`, install the OpenMP runtime in the same Linux terminal.
+The installer already extracted the files, so skip the download and test
+the installed binary directly.
+
+```bash
+sudo apt-get update && sudo apt-get install -y libgomp1
+"$HOME/.local/bin/llama-server" --version
+"$HOME/.local/bin/llama-server" --list-devices
+```
+
+For CUDA, check that the device list includes your NVIDIA GPU.
 
 Prefer a private build? With Git, CMake, a C/C++ toolchain and Make or Ninja,
 run `drove runtime install` from any directory, then `drove runtime doctor`.

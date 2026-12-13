@@ -22,7 +22,10 @@ drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon
 
 ## Quickstart — chat with a local model in 3 commands
 
-On **Linux or macOS** (needs Git, Make and `curl`; Python 3.14, uv and llama.cpp are installed for you):
+On **Linux or macOS**, start with Git, Make and `curl`. The wizard installs
+Python 3.14 and uv. If it can't find a working `llama-server`, **press Enter
+to install it** for the starter GGUF model. Already have Drove?
+[Install just llama-server](#install-llama-server).
 
 ```bash
 # 1. Install drove + llama.cpp and download a starter model (press Enter to accept the defaults)
@@ -53,6 +56,45 @@ run drove in the background with `make service-install` (see
 [Running drove](./docs/operations.md)), or follow
 [Getting started](./docs/getting-started.md) for the Python SDK and audio.
 
+### Install llama-server
+
+GGUF text and vision models need `llama-server`. Skip this step for MLX or
+audio-only setups. [Clef-2 needs a patched build](./docs/clef.md#install-the-runtime).
+
+Run `drove doctor` and look for **llama-server** under **Backends**. If it
+shows a path, run that executable with `--version` to confirm it starts.
+If it's missing, run the following from the
+[Drove checkout](https://github.com/cleanunicorn/drove). If you don't have
+a checkout yet, first run `git clone https://github.com/cleanunicorn/drove.git && cd drove`.
+
+```bash
+make install-llama
+llama-server --version
+drove doctor
+```
+
+The installer uses Homebrew on macOS when available. On Linux it selects
+a CUDA, ROCm, Vulkan or CPU build. If your shell can't find the installed
+binary, run `export PATH="$HOME/.local/bin:$PATH"` and repeat the checks.
+If you installed it elsewhere, run `drove config llama_server_bin /path/to/llama-server`.
+
+**Ubuntu or Debian, including WSL2:** If the installer reports missing
+`libgomp.so.1`, install the OpenMP runtime in the same Linux terminal.
+The installer already extracted the files, so skip the download and test
+the installed binary directly.
+
+```bash
+sudo apt-get update && sudo apt-get install -y libgomp1
+"$HOME/.local/bin/llama-server" --version
+"$HOME/.local/bin/llama-server" --list-devices
+```
+
+For CUDA, check that the device list includes your NVIDIA GPU.
+
+Prefer a private build? With Git, CMake, a C/C++ toolchain and Make or Ninja,
+run `drove runtime install` from any directory, then `drove runtime doctor`.
+See [managed runtimes](./docs/runtimes.md) for GPU options and upgrades.
+
 <details>
 <summary><b>Install manually instead of using the wizard</b></summary>
 
@@ -69,10 +111,8 @@ drove serve --host 127.0.0.1 # then, in a second terminal: drove chat
 - `make install` bootstraps `uv` if missing and installs `drove` into an isolated
   `uv` tool environment (your system Python is untouched), with speech-to-text and
   Apple Silicon MLX extras (`make install DROVE_EXTRAS=` for a minimal text-only install).
-- `make install-llama` installs [`llama-server`](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
-  via Homebrew on macOS (or a prebuilt release) and via the matching CUDA/ROCm/Vulkan/CPU
-  GitHub release on Linux into `~/.local/bin/llama-server` (override with
-  `LLAMA_BACKEND=cuda|rocm|vulkan|cpu`, or `LLAMA_FORCE=1` to upgrade).
+- `make install-llama` keeps a working installation. Use `LLAMA_FORCE=1` to
+  upgrade or `LLAMA_BACKEND=cuda|rocm|vulkan|cpu` to select a Linux build.
 - Already have `.gguf` files? Skip the download: `drove config models_dir /path/to/models`,
   then `drove models list` shows their names.
 - Omit `:QUANT` on a download to pick a quantization interactively with RAM estimates.
@@ -170,6 +210,8 @@ OpenAI client / curl / drove chat / coding agent
 | Workload | Backend | Guide |
 | --- | --- | --- |
 | Text & vision | `llama-server` (GGUF) or `mlx-lm` (Apple Silicon — no `llama-server` needed) | [Text and vision](./docs/text-and-vision.md) |
+| Managed llama.cpp | Build, upgrade and roll back CPU and GPU profiles | [Runtimes](./docs/runtimes.md) |
+| Clef-2 | Score typed questions with a GGUF decision model (`/v1/systemone`) | [Clef-2](./docs/clef.md) |
 | Speech-to-text | Built-in ONNX worker (`/v1/audio/transcriptions`) | [Speech-to-text](./docs/speech-to-text.md) |
 | Text-to-speech | Kokoro, Qwen3-TTS, Chatterbox, Fish, KittenTTS 2 (`/v1/audio/speech`) | [Text-to-speech](./docs/text-to-speech.md) |
 

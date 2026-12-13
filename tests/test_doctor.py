@@ -969,3 +969,89 @@ def test_tune_all_reports_failures_but_still_tunes_the_other_models(
     assert "1 model(s) could not be tuned" in output
     assert load_model_config(good).lazy_mode == "on"
     assert not bad.with_suffix(".toml").exists()
+
+
+@pytest.fixture
+def clef_tune(tmp_path, monkeypatch):
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+
+    root = tmp_path / "models" / "decision"
+    root.mkdir(parents=True)
+    (root / "model.gguf").touch()
+    sidecar = root / "model.toml"
+    sidecar.write_text(
+        'backend = "clef"\nctx_size = 1024\nn_gpu_layers = 12\n[download]\nrepo_id = "test/clef"\n'
+    )
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'models_dir = "{root.parent}"\n')
+    binary = tmp_path / "patched"
+    binary.write_text("""#!/bin/sh
+case "$1" in
+--help) echo '--fit --fit-target';;
+--list-devices) echo 'Available devices:'; echo '  CUDA0: RTX (10240 MiB, 9216 MiB free)';;
+*) exit 1;;
+esac
+""")
+    binary.chmod(0o755)
+    monkeypatch.setenv("DROVE_CLEF_LLAMA_SERVER_BIN", str(binary))
+    monkeypatch.setattr(
+        "drove.cli.doctor.inspect_gguf_model",
+        lambda *a, **kw: GGUFModelProfile(ModelMetadata(), 36 * GIB),
+    )
+
+    def tune(*args):
+        return CliRunner().invoke(app, ["-c", str(cfg), "tune", *args])
+
+    return tune, sidecar, binary
+
+
+def test_clef_tuning_and_batch(clef_tune):
+    import tomllib
+
+    tune, sidecar, _ = clef_tune
+    original = sidecar.read_bytes()
+    result = tune("decision")
+    assert result.exit_code == 0, result.output
+    assert "7.5 GiB" in result.output and "28.5 GiB" in result.output
+    assert sidecar.read_bytes() == original
+    result = tune("--all", "--apply", "--kv-quant")
+    assert result.exit_code == 0, result.output
+    assert "Updated 1 of 1" in result.output
+    assert tomllib.loads(sidecar.read_text()) == dict(
+        backend="clef",
+        ctx_size=1024,
+        fit="on",
+        fit_target="1536",
+        download={"repo_id": "test/clef"},
+    )
+    assert "Already tuned" in tune("decision", "--apply").output
+
+
+def test_clef_tune_probe_failure_and_cpu(clef_tune):
+    tune, sidecar, binary = clef_tune
+    original = sidecar.read_bytes()
+    binary.write_text("#!/bin/sh\nexit 1\n")
+    assert tune("--all", "--apply").exit_code == 1
+    assert sidecar.read_bytes() == original
+    binary.write_text(
+        "#!/bin/sh\necho 'failed to initialize CUDA' >&2\necho 'Available devices:'\n"
+    )
+    assert tune("decision", "--apply").exit_code == 1
+    assert sidecar.read_bytes() == original
+    assert "10.0 GiB" in tune("decision", "--vram", "10GiB").output
+    binary.write_text("#!/bin/sh\necho 'Available devices:'\n")
+    assert tune("decision", "--apply").exit_code == 0
+    assert "n_gpu_layers = 0" in sidecar.read_text()
+
+
+def test_clef_tune_respects_global_placement_and_margin(clef_tune):
+    tune, sidecar, _ = clef_tune
+    original = sidecar.read_bytes()
+    defaults = sidecar.parent.parent / "_global.toml"
+    defaults.write_text("n_gpu_layers = 4\n")
+    assert "Keeping explicit" in tune("decision", "--apply").output
+    assert sidecar.read_bytes() == original
+    defaults.write_text('fit_target = "2048"\n')
+    result = tune("decision", "--apply")
+    assert "7.0 GiB" in result.output
+    assert "fit_target" not in sidecar.read_text()

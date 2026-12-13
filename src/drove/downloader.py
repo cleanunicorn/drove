@@ -12,7 +12,7 @@ from typing import Literal
 
 from huggingface_hub import HfApi, hf_hub_download
 
-from drove.backend import infer_tts_engine
+from drove.backend import BACKEND_CLEF, CLEF_FILES, VALID_BACKENDS, infer_tts_engine
 from drove.download_state import MANIFEST_NAME, write_state
 from drove.model_store import MMPROJ_RE, is_within, validate_model_name
 
@@ -174,6 +174,12 @@ def _fetch_files_with_sizes(
                 mmproj_files[path] = size
             else:
                 model_files[path] = size
+    if backend == BACKEND_CLEF:
+        available = dict(siblings)
+        for name in CLEF_FILES:
+            if name not in available:
+                raise ValueError(f"Clef repository '{repo_id}' is missing {name}")
+            extra_files[name] = available[name]
     return model_files, mmproj_files, extra_files
 
 
@@ -304,9 +310,11 @@ class DownloadPlan:
         onnx_files: dict[str, int] | None = None,
         tts_engine: str | None = None,
         mlx_model: bool = False,
+        clef_model: bool = False,
     ) -> None:
         self.tts_engine = tts_engine
         self.mlx_model = mlx_model
+        self.is_clef = clef_model
         self.repo_id = repo_id
         self.files = files  # preserves insertion order
         self.local_name = local_name
@@ -592,8 +600,16 @@ class DownloadPlan:
             primary.touch()
             write_state(dest, "complete", expected)
             return primary
+        primary = dest / Path(first_shard(self.file_names)).name
+        if self.is_clef:
+            # Publish the backend before a running proxy can discover the GGUF.
+            from drove.model_config import load_model_config, save_model_config
+
+            cfg = load_model_config(primary)
+            if cfg.backend is None:
+                save_model_config(primary, cfg.model_copy(update={"backend": BACKEND_CLEF}))
         write_state(dest, "complete", expected)
-        return dest / Path(first_shard(self.file_names)).name
+        return primary
 
 
 # Matches a standalone "mlx" token in a HuggingFace repo name
@@ -634,8 +650,11 @@ def resolve_download(
     Raises ValueError if no matching files are found.
     """
     repo_id, quant = parse_model_ref(model_ref)
-    if backend is not None and backend not in {"llama", "mlx", "asr", "tts"}:
-        raise ValueError(f"Unknown backend '{backend}'. Valid backends: asr, llama, mlx, tts")
+    if backend is None and repo_id.lower() == "netprojects/clef-2-gguf":
+        backend = BACKEND_CLEF
+    if backend is not None and backend not in VALID_BACKENDS:
+        valid = ", ".join(sorted(VALID_BACKENDS))
+        raise ValueError(f"Unknown backend '{backend}'. Valid backends: {valid}")
     if tts_engine is not None and backend not in {None, "tts"}:
         raise ValueError("--tts-engine requires the TTS backend.")
     engine = tts_engine or (infer_tts_engine(repo_id) if backend in {None, "tts"} else None)
@@ -655,7 +674,7 @@ def resolve_download(
     files, mmproj_files, extra_files = _fetch_files_with_sizes(repo_id, backend)
     if backend == "asr" and not is_onnx_files(files):
         raise ValueError(f"No ONNX model weights found in repo '{repo_id}'.")
-    if backend == "llama" and not files:
+    if backend in ("llama", BACKEND_CLEF) and not files:
         raise ValueError(f"No GGUF model weights found in repo '{repo_id}'.")
 
     if not files:
@@ -706,6 +725,7 @@ def resolve_download(
         mmproj_files=mmproj_files,
         extra_files=extra_files,
         onnx_files=onnx_files,
+        clef_model=backend == BACKEND_CLEF,
     )
 
 

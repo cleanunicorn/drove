@@ -14,6 +14,7 @@ the command; subcommand options follow it.
 | --- | --- | --- |
 | `drove init` | Write the config file with defaults | `-f, --force` overwrites, `--auto-tune` writes detected hardware defaults |
 | `drove logo [STYLE]` | Preview the [CLI logos](../README.md#cli-logos) | Omit `STYLE` for the gallery or use `block` for the animated bison |
+| `drove runtime` | [Manage private llama.cpp builds](./runtimes.md) | `install`, `build`, `list`, `doctor`, `outdated`, `update`, `rebuild`, `rollback`, `pin`, `unpin`, `gc`, `remove` |
 | `drove doctor` | Inspect hardware, GPU/Metal limits, backends, and effective budgets | — |
 | `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
@@ -78,8 +79,11 @@ active configuration including auto-tuned eviction limits and macOS
   size) and previews model-specific sidecar recommendations alongside host
   `auto_tune` defaults. Add `--apply` to write only the model-specific keys into
   the model's sidecar TOML.
+- **[Clef tuning](./clef.md#tune-gpu-and-cpu-placement):** checks the selected
+  backbone for available GPU memory and configures automatic layer placement
+  or CPU execution. The context and full-batch embedding settings stay intact.
 - **Batch model tuning (`drove tune --all`):** previews or applies (`--apply`)
-  per-model sidecar tuning across every installed GGUF and MLX model, skipping
+  per-model sidecar tuning across every installed GGUF, Clef and MLX model, skipping
   speech-to-text and text-to-speech models. Cannot be combined with a `MODEL`
   argument or `--keep-loaded`.
 
@@ -88,14 +92,14 @@ drove doctor
 drove tune --apply                          # tune host-wide config.toml and enable auto_tune
 drove tune qwen4                            # preview per-model plan for one model
 drove tune qwen4 --kv-quant --apply         # persist per-model sidecar with 8-bit KV cache
-drove tune --all --apply                    # persist sidecar tuning for all GGUF/MLX models
+drove tune --all --apply                    # persist sidecar tuning for all GGUF, Clef and MLX models
 drove tune qwen4 --vram 24GiB               # simulate a 24 GiB Linux GPU workstation
 drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon Mac
 ```
 
 | `tune` option | Meaning |
 | --- | --- |
-| `--all` | Run per-model tuning across all installed GGUF and MLX models. |
+| `--all` | Run per-model tuning across all installed GGUF, Clef and MLX models. |
 | `--apply` | Write recommended settings to `config.toml` (host mode) or model sidecar TOML(s) (`MODEL` or `--all`). |
 | `--kv-quant` | Recommend 8-bit KV cache quantization (`cache_type_k`/`cache_type_v = "q8_0"` on GGUF when Flash Attention allows V quantization; `mlx_kv_bits = 8` on MLX). |
 | `--keep-loaded` | Host mode only: set `idle_timeout_seconds = 0` so loaded models stay warm until evicted. |
@@ -1222,7 +1226,7 @@ Default reports prioritize the next decision; detail is available on demand:
 | Command | Default view | More detail |
 | --- | --- | --- |
 | `doctor` | Platform, RAM, CPU topology, GPU/Metal budget, backend availability, effective eviction limits, actionable hints | — |
-| `tune [MODEL]` | Target hardware summary, current vs recommended settings table with reasons | `--all`: batch across all GGUF/MLX models; `--apply`: write changes |
+| `tune [MODEL]` | Target hardware summary, current vs recommended settings table with reasons | `--all`: batch across all GGUF, Clef and MLX models; `--apply`: write changes |
 | `server status` | Endpoint, uptime, active requests, errors, network exposure (non-loopback bind only), loaded models, approximate idle-unload countdown | `--verbose` / `-V`: listen address, load/idle durations, backend memory/CPU, token counts, speed, first-token latency |
 | `models list` | Name, capability, size, total disk usage | `--verbose` / `-V`: storage directory, custom-config indicator, download origin/files |
 | `models info <name>` | Capabilities, size/file count, origin, quantization, explicit model overrides | `--verbose` / `-V`: local paths and downloaded file inventory |

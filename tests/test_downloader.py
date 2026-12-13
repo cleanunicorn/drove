@@ -419,3 +419,45 @@ def test_files_flattening_to_one_name_are_refused(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="model.gguf"):
         plan.execute(tmp_path)
     assert not plan.destination(tmp_path).exists()
+
+
+def test_clef_download_and_register(monkeypatch, tmp_path):
+    from drove.cli.models import _finish_download
+    from drove.downloader import resolve_download
+    from drove.model_config import load_model_config
+    from drove.model_store import ModelStore, estimate_primary_memory
+
+    files = {
+        "Clef-2-Q4_K_XL.gguf": 15,
+        "Clef-2-Q8_0.gguf": 30,
+        "joint_head.safetensors": 5,
+        "joint_head_config.json": 1,
+        "tokenizer.json": 2,
+        "clef2_mlx/server.py": 3,
+    }
+    _hub(monkeypatch, files)
+    transfer = _fake_transfer(files)
+    monkeypatch.setattr("drove.downloader.hf_hub_download", transfer)
+    plan = resolve_download("netprojects/Clef-2-GGUF:Q4_K_XL", name_override="decision")
+    assert plan.is_clef
+    assert plan.total_bytes == 23
+    primary = plan.execute(tmp_path)
+    assert load_model_config(primary).backend == "clef"
+    _finish_download(plan, primary, "Q4_K_XL")
+    assert ModelStore(tmp_path).resolve("decision") == primary
+    cfg = load_model_config(primary)
+    assert cfg.backend == "clef"
+    assert estimate_primary_memory(primary, cfg, tmp_path) == 20
+    assert not (primary.parent / "server.py").exists()
+    (primary.parent / "joint_head.safetensors").unlink()
+    with pytest.raises(FileNotFoundError):
+        ModelStore(tmp_path).resolve("decision")
+
+
+def test_clef_requires_support_files_only_when_selected(monkeypatch):
+    from drove.downloader import resolve_download
+
+    _hub(monkeypatch, {"model.gguf": 10})
+    with pytest.raises(ValueError, match="joint_head.safetensors"):
+        resolve_download("org/other", backend="clef")
+    assert not resolve_download("netprojects/Clef-2-GGUF", backend="llama").is_clef

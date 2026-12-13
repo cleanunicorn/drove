@@ -27,6 +27,7 @@ from drove.cli.output import (
     unknown,
     warning,
 )
+from drove.cli.runtime import runtime_app
 from drove.cli.server import server_app
 from drove.cli.sessions import sessions_app
 from drove.cli.upgrade import upgrade
@@ -60,6 +61,7 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(models_app, name="models")
+app.add_typer(runtime_app, name="runtime")
 app.add_typer(completions_app, name="completions")
 app.add_typer(server_app, name="server")
 app.add_typer(server_app, name="serve", hidden=True)

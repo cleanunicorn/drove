@@ -28,6 +28,7 @@ class DownloadInfo(BaseModel):
 _DROVE_ONLY_FIELDS = frozenset(
     {
         "backend",
+        "runtime",
         "asr_model",
         "asr_quantization",
         "asr_device",
@@ -346,7 +347,8 @@ class ModelConfig(BaseModel):
     extra_args: list[str] | None = None
 
     # Drove-specific settings (never passed to llama-server)
-    backend: str | None = None  # "llama" (default), "mlx", "asr", or "tts"
+    runtime: str | None = None
+    backend: str | None = None  # "llama" (default), "mlx", "asr", "clef", or "tts"
     asr_model: str | None = None  # onnx-asr model type, e.g. "nemo-parakeet-tdt-0.6b-v3"
     asr_quantization: str | None = None  # e.g. "int8"
     asr_device: Literal["auto", "cpu", "coreml", "cuda"] | None = None

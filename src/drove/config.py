@@ -139,6 +139,8 @@ class Config(BaseSettings):
     listen_port: int = 8080
     # Chat tool grants (tool_policy.Grant tokens); bare tool names are ignored.
     allowed_tools: list[str] = []
+    runtimes_dir: Path = Path.home() / ".local" / "share" / "drove" / "runtimes"
+    runtime: str = "auto"
     llama_server_bin: str = "llama-server"
     startup_timeout_seconds: int = 300  # max wait for llama-server to become healthy
     speech_timeout_seconds: int = Field(default=600, gt=0)  # read timeout for buffered speech
@@ -210,6 +212,7 @@ class Config(BaseSettings):
 
     @field_validator(
         "models_dir",
+        "runtimes_dir",
         "sessions_dir",
         "chat_history_file",
         "observe_dir",
@@ -456,6 +459,8 @@ def write_default_config(
         "listen_host": defaults.listen_host,
         "listen_port": defaults.listen_port,
         "allowed_tools": defaults.allowed_tools,
+        "runtimes_dir": str(defaults.runtimes_dir),
+        "runtime": defaults.runtime,
         "llama_server_bin": defaults.llama_server_bin,
         "startup_timeout_seconds": defaults.startup_timeout_seconds,
         "speech_timeout_seconds": defaults.speech_timeout_seconds,

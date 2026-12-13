@@ -233,6 +233,27 @@ def _gpu_label(names: list[str]) -> str:
     return ", ".join(names)
 
 
+def runtime_free_memory(binary: str) -> tuple[int, ...]:
+    """Free bytes per device as seen by this specific llama-server."""
+    result = subprocess.run(
+        [binary, "--list-devices"], capture_output=True, text=True, timeout=15, check=True
+    )
+    output = result.stdout + "\n" + result.stderr
+    if re.search(
+        r"failed to (?:init|load|enumerate|query)|initiali[sz]ation (?:error|failed)"
+        r"|no CUDA-capable device",
+        output,
+        re.I,
+    ):
+        raise ValueError("GPU initialization failed. Check the driver and selected Clef runtime.")
+    devices = re.findall(r"^\s*\w+\d+:.*?\((\d+) MiB,\s*(\d+) MiB free\)", output, re.M)
+    if not devices and (
+        "Available devices:" not in output or re.search(r"^\s*\w+\d+:", output, re.M)
+    ):
+        raise ValueError("Could not determine free GPU memory from llama-server --list-devices")
+    return tuple(min(int(total), int(free)) * _MIB for total, free in devices)
+
+
 def _detect_llama_server_gpus(
     llama_server_bin: str,
 ) -> tuple[GpuBackend | None, str | None, int, int]:
@@ -579,6 +600,7 @@ class LlamaServerCapabilities:
     lazy_mode: bool = False
     override_tensor: bool = False
     fit: bool = False
+    fit_target: bool = False
     draft_mtp: bool = False
     # False when ``--help`` could not be run or printed no flags: the result says
     # nothing about the binary and must not be cached as if it did.
@@ -603,6 +625,7 @@ def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
         lazy_mode="--lazy-mode" in present,
         override_tensor="--override-tensor" in present,
         fit="--fit" in present,
+        fit_target="--fit-target" in present,
         draft_mtp=draft_mtp,
         probed=bool(present),
     )

@@ -15,6 +15,7 @@ use any non-empty string, such as `drove`.
 | `GET` | `/status` | Read server, process, model, request, token, and audio metrics | No body |
 | `GET` | `/v1/models` | List locally installed model IDs | No body |
 | `POST` | `/v1/chat/completions` | Generate text, use tools, or send images via llama-server | JSON with `model` and `messages` |
+| `POST` | `/v1/systemone` | Score [Clef-2 decisions](./clef.md) | JSON with `model`, `state` and `questions` |
 | `POST` | `/v1/audio/transcriptions` | Transcribe an audio file | Multipart form with `model` and `file` |
 | `POST` | `/v1/audio/speech` | Synthesize audio with a TTS engine | JSON with `model`, `input`, and optional speech fields |
 

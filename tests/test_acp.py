@@ -1,0 +1,461 @@
+"""Drive the installed CLI through its pipes, including real tool worker threads."""
+
+import asyncio
+import json
+import sys
+import threading
+from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from typer.testing import CliRunner
+
+from drove.cli.main import app
+from drove.sessions import find_session
+
+
+def call(name, **args):
+    return {
+        "tool_calls": [
+            {
+                "id": "c1",
+                "index": 0,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+        ]
+    }
+
+
+@pytest.fixture
+def endpoint(tmp_path):
+    replies = []
+    requests = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.path == "/v1/models"
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "data": [
+                            {"id": m, "drove": {"chat": True, "context_length": 4096}}
+                            for m in ("alpha", "beta")
+                        ]
+                    }
+                ).encode()
+            )
+
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions"
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            chunk = {
+                "choices": [{"delta": replies.pop(0)}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+            }
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        (tmp_path / "config.toml").write_text(
+            f"listen_port = {server.server_port}\n"
+            f'sessions_dir = "{tmp_path}/sessions"\ndefault_model = "beta"\n'
+        )
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield replies, requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class Client:
+    def __init__(self, proc):
+        self.proc = proc
+        self.updates = []
+        self.permissions = []
+
+    async def send(self, **msg):
+        self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode())
+        await self.proc.stdin.drain()
+
+    async def request(self, method, choice=None, **params):
+        self.updates = []
+        await self.send(id=42, method=method, params=params)
+        while True:
+            line = await asyncio.wait_for(self.proc.stdout.readline(), 20)
+            assert line
+            msg = json.loads(line)
+            assert msg["jsonrpc"] == "2.0"
+            if msg.get("method") == "session/update":
+                self.updates.append(msg["params"]["update"])
+            elif msg.get("method") == "session/request_permission":
+                self.permissions.append(msg["params"])
+                assert choice is not None
+                outcome = (
+                    {"outcome": "selected", "optionId": choice}
+                    if choice != "cancel"
+                    else {"outcome": "cancelled"}
+                )
+                await self.send(id=msg["id"], result={"outcome": outcome})
+            else:
+                assert msg["id"] == 42 and "result" in msg, msg
+                return msg["result"]
+
+    async def prompt(self, sid, choice=None):
+        return await self.request(
+            "session/prompt", choice, sessionId=sid, prompt=[{"type": "text", "text": "hello"}]
+        )
+
+
+@asynccontextmanager
+async def agent(tmp_path, *flags):
+    proc = await asyncio.create_subprocess_exec(
+        str(Path(sys.executable).with_name("drove")),
+        "-c",
+        str(tmp_path / "config.toml"),
+        "acp",
+        *flags,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    client = Client(proc)
+    try:
+        init = await client.request("initialize", protocolVersion=1)
+        assert init["protocolVersion"] == 1
+        assert init["agentCapabilities"]["sessionCapabilities"]["resume"] == {}
+        yield client
+    finally:
+        proc.stdin.close()
+        try:
+            assert await asyncio.wait_for(proc.wait(), 10) == 0
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise
+
+
+async def test_stream_write_switch_restart_and_load(tmp_path, endpoint):
+    replies, requests = endpoint
+    replies.extend(
+        [
+            call("write_file", path="file", content="hello"),
+            {"reasoning_content": "think", "content": "done"},
+            {"content": "again"},
+        ]
+    )
+    async with agent(tmp_path) as c:
+        new = await c.request("session/new", cwd=str(tmp_path), mcpServers=[])
+        sid = new["sessionId"]
+        assert new["models"]["currentModelId"] == "beta"
+        await c.request("session/set_model", sessionId=sid, modelId="alpha")
+        assert await c.prompt(sid, "once") == {"stopReason": "end_turn"}
+        assert requests[0]["model"] == "alpha"
+        assert (tmp_path / "file").read_text() == "hello"
+        assert [o["optionId"] for o in c.permissions[0]["options"]] == ["once", "deny"]
+        assert c.permissions[0]["toolCall"]["content"][0]["newText"] == "hello"
+        assert [u["status"] for u in c.updates if "status" in u] == [
+            "pending",
+            "in_progress",
+            "completed",
+        ]
+        assert [u["sessionUpdate"] for u in c.updates[-3:]] == [
+            "agent_thought_chunk",
+            "agent_message_chunk",
+            "usage_update",
+        ]
+        assert c.updates[-1] == {"sessionUpdate": "usage_update", "used": 15, "size": 4096}
+
+    async with agent(tmp_path) as c:
+        params = dict(cwd=str(tmp_path), sessionId=sid, mcpServers=[])
+        resumed = await c.request("session/resume", **params)
+        assert resumed["models"]["currentModelId"] == "alpha"
+        assert [u["sessionUpdate"] for u in c.updates] == ["available_commands_update"]
+        await c.prompt(sid)
+        assert requests[-1]["messages"][-2]["content"] == "done"
+        await c.request("session/close", sessionId=sid)
+        await c.request("session/load", **params)
+        assert c.updates[0]["sessionUpdate"] == "user_message_chunk"
+        assert any(u["sessionUpdate"] == "tool_call" for u in c.updates)
+
+
+@pytest.mark.parametrize("choice", ["deny", "session", "always", "cancel", "once"])
+async def test_permissions(tmp_path, endpoint, choice):
+    replies, requests = endpoint
+    for _ in range(2):
+        replies.extend([call("shell_execute", command="echo permitted"), {"content": "ok"}])
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        response = await c.prompt(sid, choice)
+        if choice == "cancel":
+            assert response == {"stopReason": "cancelled"}
+            assert len(requests) == 1
+            return
+        assert ("denied" in requests[-1]["messages"][-1]["content"]) == (choice == "deny")
+        await c.prompt(sid, choice)
+        assert len(c.permissions) == (1 if choice in ("session", "always") else 2)
+        assert ("allowed_tools" in (tmp_path / "config.toml").read_text()) == (choice == "always")
+
+
+async def test_cancel_shell(tmp_path, endpoint):
+    replies, _ = endpoint
+    replies.append(call("shell_execute", command="echo started; touch marker; sleep 60"))
+    async with agent(tmp_path, "--dangerously-skip-permissions") as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        task = asyncio.create_task(c.prompt(sid))
+        async with asyncio.timeout(10):
+            while not (tmp_path / "marker").exists():
+                await asyncio.sleep(0.02)
+        await c.send(method="session/cancel", params={"sessionId": sid})
+        assert await task == {"stopReason": "cancelled"}
+        messages = find_session(tmp_path / "sessions", sid).messages
+        assert messages[-2]["stopped"]
+        assert "started" in messages[-1]["content"] and "stopped" in messages[-1]["content"]
+
+
+async def test_mcp(tmp_path, endpoint):
+    replies, requests = endpoint
+    script = tmp_path / "server.py"
+    script.write_text("""from mcp.server.fastmcp import FastMCP
+server=FastMCP("test")
+@server.tool()
+def echo(word:str)->str:
+    return word.upper()
+server.run()
+""")
+    servers = [
+        dict(name=name, command=sys.executable, args=[str(script)], env=[])
+        for name in ("bb-bridge", "other")
+    ]
+    replies.extend(
+        [
+            call("mcp__bb-bridge__echo", word="first"),
+            call("mcp__other__echo", word="next"),
+            {"content": "done"},
+        ]
+    )
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path), mcpServers=servers))["sessionId"]
+        await c.prompt(sid, "session")
+        assert len(c.permissions) == 1
+        assert "other" in c.permissions[0]["toolCall"]["title"]
+        assert "always" not in [o["optionId"] for o in c.permissions[0]["options"]]
+        assert requests[0]["tools"][-1]["function"]["name"] == "mcp__other__echo"
+        assert requests[1]["messages"][-1]["content"] == "FIRST"
+        assert requests[2]["messages"][-1]["content"] == "NEXT"
+        await c.request("session/close", sessionId=sid)
+
+
+def test_bb_merge_remove(tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("")
+    other = {"id": "other", "command": "example"}
+    agents = [other]
+    with patch("drove.cli.integrate.subprocess.run") as run:
+        for flags in ([], ["--remove"]):
+            run.return_value.stdout = json.dumps({"values": {"customAgents": json.dumps(agents)}})
+            result = CliRunner().invoke(app, ["-c", str(cfg), "integrate", "bb", *flags])
+            assert result.exit_code == 0, result.output
+            command = run.call_args.args[0]
+            assert command[:-1] == ["bb", "plugin", "config", "provider-acp", "set", "customAgents"]
+            agents = json.loads(command[-1])
+            assert agents[0] == other
+            if not flags:
+                assert agents[1]["supportsManualCompaction"] is True
+                assert agents[1]["permissionCli"]["insertAfterArgs"] == 1
+        assert agents == [other]
+
+
+async def test_resource_image_and_refusal(tmp_path, endpoint):
+    replies, requests = endpoint
+    replies.extend([{"refusal": "No."}, {"content": "next"}])
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        result = await c.request(
+            "session/prompt",
+            sessionId=sid,
+            prompt=[
+                {"type": "resource", "resource": {"uri": "file:///note", "text": "context"}},
+                {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+            ],
+        )
+        assert result == {"stopReason": "refusal"}
+        content = requests[0]["messages"][-1]["content"]
+        assert "context" in content[0]["text"]
+        assert content[1]["image_url"]["url"] == "data:image/png;base64,iVBORw0KGgo="
+        await c.request("session/close", sessionId=sid)
+        await c.request("session/resume", cwd=str(tmp_path), sessionId=sid)
+        assert await c.prompt(sid) == {"stopReason": "end_turn"}
+        assert requests[1]["messages"][0]["content"] == content
+
+
+def test_bb_rejects_malformed_config(tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("")
+    with patch("drove.cli.integrate.subprocess.run") as run:
+        run.return_value.stdout = json.dumps({"values": {"customAgents": "invalid"}})
+        result = CliRunner().invoke(app, ["-c", str(cfg), "integrate", "bb"])
+        assert result.exit_code == 1
+        run.assert_called_once()
+
+
+async def slash(c, sid, text):
+    response = await c.request(
+        "session/prompt", sessionId=sid, prompt=[{"type": "text", "text": text}]
+    )
+    assert response == {"stopReason": "end_turn"}
+    return "".join(
+        u["content"]["text"] for u in c.updates if u["sessionUpdate"] == "agent_message_chunk"
+    )
+
+
+def advertised(c):
+    update = next(u for u in c.updates if u["sessionUpdate"] == "available_commands_update")
+    return {entry["name"] for entry in update["availableCommands"]}
+
+
+async def test_local_commands_first_prompt_and_resume(tmp_path, endpoint):
+    replies, requests = endpoint
+    replies.append({"content": "answer"})
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        names = advertised(c)
+        assert {"help", "info", "compact", "autocompact", "thinking", "effort", "skills"} <= names
+        header = "<system_instructions>\nbb instructions\n</system_instructions>"
+        await c.request(
+            "session/prompt",
+            sessionId=sid,
+            prompt=[{"type": "text", "text": header}, {"type": "text", "text": "/info"}],
+        )
+        assert "beta" in c.updates[-1]["content"]["text"]
+        assert "/compact" in await slash(c, sid, "/help")
+        assert "80%" in await slash(c, sid, "/autocompact")
+        assert "Use /autocompact" in await slash(c, sid, "/autocompact 110%")
+        assert "75%" in await slash(c, sid, "/autocompact 75%")
+        assert "off" in await slash(c, sid, "/autocompact off")
+        assert "demo" in await slash(c, sid, "/rename demo")
+        assert "approvals enabled" in await slash(c, sid, "/permissions")
+        assert "Unknown command" in await slash(c, sid, "/not-a-command")
+        assert not requests
+        await slash(c, sid, "//info")
+        assert requests[0]["messages"] == [{"role": "user", "content": header + "\n/info"}]
+        assert "15 of 4096" in await slash(c, sid, "/info")
+        assert find_session(tmp_path / "sessions", sid).name == "demo"
+        await c.request("session/close", sessionId=sid)
+        await c.request("session/load", sessionId=sid, cwd=str(tmp_path))
+        assert advertised(c) == names
+        assert "off (threshold 75%)" in await slash(c, sid, "/autocompact")
+
+
+async def test_reasoning_is_per_model_and_persisted(tmp_path, endpoint):
+    replies, requests = endpoint
+    replies.extend([{"reasoning_content": "think", "content": "ok"}] * 4)
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        assert "Use /effort" in await slash(c, sid, "/effort impossible")
+        await slash(c, sid, "/effort high")
+        await slash(c, sid, "/thinking hide")
+        await c.prompt(sid)
+        assert requests[-1]["reasoning_effort"] == "high"
+        assert not any(u["sessionUpdate"] == "agent_thought_chunk" for u in c.updates)
+        await slash(c, sid, "/thinking off")
+        await c.prompt(sid)
+        assert requests[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "reasoning_effort" not in requests[-1]
+        await c.request("session/set_model", sessionId=sid, modelId="alpha")
+        await c.prompt(sid)
+        assert "chat_template_kwargs" not in requests[-1]
+        assert "reasoning_effort" not in requests[-1]
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        assert "off" in await slash(c, sid, "/thinking")
+        await slash(c, sid, "/thinking on")
+        await c.prompt(sid)
+        assert requests[-1]["reasoning_effort"] == "high"
+
+
+async def test_compact_success_failure_and_auto(tmp_path, endpoint):
+    replies, requests = endpoint
+    replies.extend(
+        [
+            {"content": "original"},
+            {"content": ""},
+            {"content": "summary one"},
+            {"content": "next"},
+            {"content": "summary two"},
+        ]
+    )
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        assert "Nothing" in await slash(c, sid, "/compact")
+        await c.prompt(sid)
+        assert "empty summary" in await slash(c, sid, "/compact")
+        assert c.updates[1]["status"] == "failed"
+        assert not find_session(tmp_path / "sessions", sid).compactions
+        assert "Compacted 2" in await slash(c, sid, "/compact")
+        start, end = c.updates[:2]
+        assert start["status"] == "in_progress" and end["status"] == "completed"
+        assert start["compactionId"] == end["compactionId"]
+        assert "tools" not in requests[-1]
+        assert "original" in requests[-1]["messages"][-1]["content"]
+        saved = find_session(tmp_path / "sessions", sid)
+        assert saved.messages[0]["summary"] == "summary one"
+        assert saved.compactions[0]["messages"][-1]["content"] == "original"
+        await slash(c, sid, "/autocompact 0.1%")
+        await c.prompt(sid)
+        assert "summary one" in requests[-2]["messages"][0]["content"]
+        assert find_session(tmp_path / "sessions", sid).messages[0]["summary"] == "summary two"
+
+
+async def test_compact_tools_locally(tmp_path, endpoint):
+    replies, requests = endpoint
+    (tmp_path / "file").write_text("data" * 150)
+    replies.extend([call("read_file", path="file")] * 3 + [{"content": "done"}])
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        await c.prompt(sid)
+        assert "Dropped 1" in await slash(c, sid, "/compact tools")
+        assert len(requests) == 4
+        saved = find_session(tmp_path / "sessions", sid)
+        assert saved.compactions[0]["kind"] == "tools"
+        assert "data" * 100 in saved.compactions[0]["messages"][0]["content"]
+
+
+async def test_custom_commands_and_project_trust(tmp_path, endpoint):
+    (tmp_path / ".git").mkdir()
+    replies, requests = endpoint
+    replies.extend([{"content": "ok"}] * 3)
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    (commands / "review.md").write_text("Review $ARGUMENTS")
+    (commands / "info.md").write_text("shadow")
+    project = tmp_path / ".drove" / "commands"
+    project.mkdir(parents=True)
+    (project / "project.md").write_text("/thinking off")
+    (project / "review.md").write_text("shadow")
+    skill = tmp_path / ".agents" / "skills" / "checks"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: checks\ndescription: Check code\n---\nRun tests.")
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        assert "review" in advertised(c)
+        assert not {"checks", "project"} & advertised(c)
+        assert "/skills project" in await slash(c, sid, "/skills")
+        assert "beta" in await slash(c, sid, "/info")
+        assert "Check code" in await slash(c, sid, "/skills project")
+        assert {"checks", "project"} <= advertised(c)
+        assert not requests
+        await slash(c, sid, "/review this")
+        assert requests[-1]["messages"][-1]["content"] == "Review this"
+        await slash(c, sid, "/checks now")
+        assert str(skill / "SKILL.md") in requests[-1]["messages"][-1]["content"]
+        await slash(c, sid, "/project")
+        assert requests[-1]["messages"][-1]["content"] == "/thinking off"
+        assert "chat_template_kwargs" not in requests[-1]

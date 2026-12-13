@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
@@ -30,7 +31,7 @@ from drove.integrations import (
 
 
 def _complete_agent(incomplete: str) -> list[str]:
-    return [k for k in sorted(AGENTS) if k.startswith(incomplete.lower())]
+    return [k for k in sorted([*AGENTS, "bb"]) if k.startswith(incomplete.lower())]
 
 
 def integrate(
@@ -38,7 +39,7 @@ def integrate(
     agent: Annotated[
         str,
         typer.Argument(
-            help=f"Agent to configure: {', '.join(sorted(AGENTS))}.",
+            help=f"Agent to configure: {', '.join(sorted([*AGENTS, 'bb']))}.",
             autocompletion=_complete_agent,
         ),
     ],
@@ -81,7 +82,9 @@ def integrate(
 ) -> None:
     """Add drove models, fully configured, to a local coding agent.
 
-    Writes a `drove` provider pointing at this server into the agent's config,
+    For bb, register the drove ACP agent with `drove integrate bb`.
+
+    For other agents, write a `drove` provider pointing at this server into the agent's config,
     with each model's context window, output limit, vision, tool-calling and
     reasoning support filled in. Other providers and settings are left alone.
 
@@ -99,6 +102,10 @@ def integrate(
 
         drove integrate opencode --remove            # undo
     """
+    if agent.lower() == "bb":
+        if models or default or base_url or file or provider_id != DEFAULT_PROVIDER_ID:
+            raise typer.BadParameter("bb supports only --remove and --dry-run")
+        return _integrate_bb(remove, dry_run)
     config = ctx.obj["config"]
     try:
         target = get_agent(agent)
@@ -260,3 +267,48 @@ def _run(
         target.set_default(files, path, default, provider_id=provider_id)
 
     return _IntegrationResult(specs)
+
+
+def _integrate_bb(remove: bool, dry_run: bool) -> None:
+    """Merge just our provider into the plugin's JSON string setting."""
+    import json
+
+    command = ["bb", "plugin", "config", "provider-acp"]
+    try:
+        raw = subprocess.run([*command, "--json"], capture_output=True, text=True, check=True)
+        config = json.loads(raw.stdout)
+        value = config["values"]["customAgents"]
+        agents = json.loads(value or "[]") if isinstance(value, str) else value
+        if not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+            raise ValueError("Invalid customAgents array")
+        updated = [a for a in agents if a.get("id") != "drove"]
+        if not remove:
+            updated.append(
+                {
+                    "id": "drove",
+                    "displayName": "drove",
+                    "command": "drove",
+                    "args": ["acp"],
+                    "supportsManualCompaction": True,
+                    "permissionCli": {
+                        "full": ["--dangerously-skip-permissions"],
+                        "insertAfterArgs": 1,
+                    },
+                }
+            )
+        if dry_run:
+            typer.echo(json.dumps(updated, indent=2))
+        elif updated != agents:
+            subprocess.run(
+                [*command, "set", "customAgents", json.dumps(updated)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            success("Removed acp-drove." if remove else "Registered acp-drove.")
+        else:
+            typer.echo("bb is already up to date.")
+    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as exc:
+        # A failed set command may contain credentials for unrelated providers.
+        reason = "bb command failed" if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        error(f"Could not configure bb: {reason}")
+        raise typer.Exit(1) from exc

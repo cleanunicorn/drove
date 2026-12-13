@@ -278,7 +278,9 @@ def resolve_path(value: str, cwd: Path) -> Path:
     return join_tool_path(value, cwd).resolve()
 
 
-def decide(name: str, arguments: str, ctx: PolicyContext) -> Decision:
+def decide(
+    name: str, arguments: str, ctx: PolicyContext, *, mcp_server: str | None = None
+) -> Decision:
     """Decide whether the tool call *name* with JSON *arguments* needs the user's approval.
 
     Calls whose arguments the tool itself rejects need no prompt: they fail before
@@ -286,6 +288,11 @@ def decide(name: str, arguments: str, ctx: PolicyContext) -> Decision:
     """
     if ctx.allow_all:
         return _NO_PROMPT
+    if mcp_server is not None:
+        grant = Grant(name)
+        if mcp_server == "bb-bridge" or grant in ctx.grants:
+            return _NO_PROMPT
+        return Decision(True, grant, True, f"MCP server {mcp_server}")
     if name == "shell_execute":
         return _decide_shell(arguments, ctx)
     if name in PER_CALL_TOOLS:

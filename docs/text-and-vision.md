@@ -130,7 +130,13 @@ for the complete CLI behavior.
 
 ## Connect a coding agent
 
-Preview a provider configuration, then write it:
+To run drove’s chat loop in bb, start `drove serve`, run `drove integrate bb`,
+and select **drove** in the provider picker. bb displays replies and tool
+requests as they arrive. Other ACP clients can launch `drove acp` directly.
+See [ACP agent](./cli.md#acp-agent) for permissions, sessions and removal.
+
+To use drove as a model provider for another agent, preview its configuration
+and then write it:
 
 ```bash
 drove integrate opencode --dry-run

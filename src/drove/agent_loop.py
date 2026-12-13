@@ -1,0 +1,493 @@
+"""Shared multi-turn chat loop for headless and ACP clients."""
+
+import asyncio
+import concurrent.futures
+import threading
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from drove.chat_images import payload_messages, referenced_assets
+from drove.chat_models import fetch_context_length
+from drove.compaction import (
+    Compaction,
+    apply_summary,
+    drop_tool_outputs,
+    past_threshold,
+    pending_tokens,
+    summary_request,
+    summary_span,
+    turn_summary_span,
+    worth_summarising,
+)
+from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
+from drove.tool_policy import (
+    Decision,
+    Grant,
+    PolicyContext,
+    cap_output,
+    cap_tool_messages,
+    decide,
+    fetch_origins,
+    is_local_endpoint,
+    origin_decision,
+    read_roots,
+)
+from drove.tools import (
+    TOOL_DEFINITIONS,
+    OriginApproval,
+    ToolContext,
+    ToolFailure,
+    execute_tool,
+)
+from drove.tui.previews import _context_used
+from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
+
+HEADLESS_DENIED = (
+    "Error: Tool call denied. drove chat is running non-interactively (-p), so nobody "
+    "can approve this call; it needs a saved allowed_tools grant or "
+    "--dangerously-skip-permissions. Continue without it."
+)
+_NOT_RUN = "Error: Tool not executed because the reply was stopped."
+_PREVIEW_CHARS = 200
+
+
+@dataclass
+class AgentRun:
+    """Chat settings and initial session state."""
+
+    base_url: str
+    model: str
+    task: str
+    sessions_dir: Path
+    api_key: str | None = None
+    system_prompt: str | None = None
+    resume_session: Session | None = None
+    grants: frozenset[Grant] = frozenset()
+    skip_permissions: bool = False
+    json_output: bool = False
+    auto_compact: bool = False
+    auto_compact_threshold: float = 0.8
+    cwd: Path = field(default_factory=lambda: Path.cwd().resolve())
+
+
+type Call = dict[str, str]
+type Approval = Literal["once", "session", "always", "deny"]
+type Approve = Callable[[Call, Decision], Awaitable[Approval]]
+
+
+class Output(Protocol):
+    async def event(self, kind: str, **data: Any) -> None: ...
+    def progress(self, message: str) -> None: ...
+    def note(self, message: str) -> None: ...
+
+
+class ExternalTools(Protocol):
+    definitions: list[dict[str, Any]]
+
+    def server(self, name: str) -> str | None: ...
+    async def call(self, name: str, arguments: str) -> str: ...
+
+
+def _preview(arguments: str) -> str:
+    text = " ".join(arguments.split())
+    return text if len(text) <= _PREVIEW_CHARS else text[: _PREVIEW_CHARS - 1] + "…"
+
+
+def _origin_approver(run: AgentRun, out: Output) -> OriginApproval:
+    """Approve an origin met mid-fetch (a redirect) only if saved grants or the flag allow it.
+
+    Called from the tool's worker thread; it never blocks waiting for anyone.
+    """
+
+    def approve(origin: str, internal: bool) -> bool:
+        if run.skip_permissions:
+            return True
+        if any(
+            g.tool == "fetch_url" and g.origin == origin and (not internal or g.internal)
+            for g in run.grants
+        ):
+            return True
+        out.note(f"denied fetch_url redirect to {origin}: needs approval (headless)")
+        return False
+
+    return approve
+
+
+class AgentLoop:
+    def __init__(
+        self,
+        run: AgentRun,
+        out: Output,
+        *,
+        approve: Approve | None = None,
+        external: ExternalTools | None = None,
+        stream: Callable[..., Any] = stream_chat_events,
+        execute: Callable[..., str] = execute_tool,
+        context_size: Callable[..., Awaitable[int | None]] = fetch_context_length,
+    ) -> None:
+        self.run = run
+        self.approve = approve
+        self.external = external
+        self.stream = stream
+        self.execute = execute
+        self.context_size = context_size
+        self.out = out
+        endpoint = session_endpoint(run.base_url)
+        if run.resume_session is not None:
+            session = run.resume_session
+            if approve is None and session.model != run.model:
+                raise ValueError("Saved conversation belongs to a different model.")
+            if session.endpoint not in {None, endpoint}:
+                raise ValueError("Saved conversation belongs to a different endpoint.")
+            session.endpoint = endpoint
+            self.history = cap_tool_messages(session.messages)
+        else:
+            session = new_session(run.model, run.system_prompt, endpoint=endpoint, cwd=run.cwd)
+            self.history = list(session.messages)
+        self.session = session
+        self.policy = PolicyContext(
+            run.cwd, not is_local_endpoint(run.base_url), run.grants, False, False
+        )
+        self.record: dict[str, Any] = {}
+        self.committed = False
+        self.reply = ""
+        self.usage: dict[str, int] = {}
+        # The latest reply's usage, for the auto-compaction threshold.
+        self.last_usage: dict[str, int] = {}
+        self.context_length: int | None = None
+        self.request_options: dict[str, Any] = {}
+        # A failed or empty summary turns auto-compaction off for the rest of the run.
+        self.compact_failed = False
+        self.interrupted = False
+
+    def _new_record(self) -> None:
+        self.record = {"role": "assistant", "content": ""}
+        # Compacted replies count too: a summary may have replaced every labelled one.
+        archived = (m for r in self.session.compactions for m in r["messages"])
+        if self.approve or any("model" in msg for msg in [*self.history, *archived]):
+            self.record["model"] = self.run.model
+        self.committed = False
+
+    def _commit(self) -> None:
+        if not self.committed:
+            self.history.append(self.record)
+            self.committed = True
+
+    def _finish_tool_history(self) -> None:
+        """Give every tool call of the last assistant message a result, so the history
+        stays a valid request when the session is resumed."""
+        if not self.committed:
+            return
+        start = next(i for i, msg in enumerate(self.history) if msg is self.record)
+        done = {m.get("tool_call_id") for m in self.history[start + 1 :] if m["role"] == "tool"}
+        for call in self.record.get("tool_calls", []):
+            if call["id"] not in done:
+                self.history.append(
+                    {"role": "tool", "tool_call_id": call["id"], "content": _NOT_RUN}
+                )
+
+    def save(self) -> None:
+        self.session.messages = list(self.history)
+        save_session(self.run.sessions_dir, self.session)
+
+    async def _stream(self) -> dict[int, dict[str, str]]:
+        tool_calls: dict[int, dict[str, str]] = {}
+        usage: dict[str, int] = {}
+        messages: list[dict[str, Any]] = self.history
+        if referenced_assets(messages):
+            # A resumed session's images are references to files beside it; send their data.
+            session, sessions_dir = self.session, self.run.sessions_dir
+            messages = await asyncio.to_thread(
+                payload_messages,
+                messages,
+                lambda asset: read_asset(sessions_dir, session, asset),
+            )
+        options = dict(self.request_options)
+        if self.external and self.external.definitions:
+            options["tools"] = [*TOOL_DEFINITIONS, *self.external.definitions]
+        stream = self.stream(
+            base_url=self.run.base_url,
+            model=self.run.model,
+            messages=messages,
+            **({"request_options": options} if options else {}),
+            api_key=self.run.api_key,
+        )
+        async with aclosing(stream) as events:
+            async for event in events:
+                kind = event["kind"]
+                if kind == "usage":
+                    usage = event["usage"]
+                elif kind == "stop_reason":
+                    self.stop_reason = event["reason"]
+                elif kind == "thinking":
+                    self.record["thinking"] = self.record.get("thinking", "") + event["chunk"]
+                    await self.out.event("thinking", delta=event["chunk"])
+                elif kind == "content":
+                    self.record["content"] += event["chunk"]
+                    await self.out.event("text", delta=event["chunk"])
+                elif kind == "tool_call":
+                    call = tool_calls.setdefault(
+                        event["index"], {"id": "", "name": "", "arguments": ""}
+                    )
+                    for key in ("id", "name"):
+                        if event.get(key):
+                            call[key] = event[key]
+                    call["arguments"] += event.get("arguments", "")
+        self.last_usage = usage
+        if usage:
+            for key, value in usage.items():
+                self.usage[key] = self.usage.get(key, 0) + value
+            await self.out.event("usage", **usage)
+        return tool_calls
+
+    async def _allowed(self, call: Call, decision: Decision) -> bool:
+        if self.run.skip_permissions or not decision.prompt:
+            return True
+        if self.approve is None:
+            return False
+        choice = await self.approve(call, decision)
+        if choice in ("session", "always") and decision.grant:
+            self.policy = replace(self.policy, grants=self.policy.grants | {decision.grant})
+        return choice != "deny"
+
+    def _redirect(self, call: Call, stop: threading.Event) -> OriginApproval:
+        if self.approve is None:
+            return _origin_approver(self.run, self.out)
+        loop = asyncio.get_running_loop()
+
+        def approve(origin: str, internal: bool) -> bool:
+            origins, private = fetch_origins(self.policy, None)
+            if self.run.skip_permissions or origin in (private if internal else origins):
+                return True
+            future = asyncio.run_coroutine_threadsafe(
+                self._allowed(call, origin_decision(origin, internal)), loop
+            )
+            while not stop.is_set():
+                try:
+                    return future.result(timeout=0.1)
+                except TimeoutError:
+                    if future.done():
+                        return future.result()
+                except concurrent.futures.CancelledError:
+                    self.interrupted = True
+                    return False
+            future.cancel()
+            return False
+
+        return approve
+
+    async def _run_tool(self, call: dict[str, str]) -> tuple[str, str]:
+        """Run or deny one call; returns its result text and status."""
+        name, arguments = call["name"], call["arguments"]
+        await self.out.event("tool_start", id=call["id"], name=name, arguments=arguments)
+        server = self.external.server(name) if self.external else None
+        decision = decide(name, arguments, self.policy, mcp_server=server)
+        if not await self._allowed(call, decision):
+            why = f" ({decision.reason})" if decision.reason else ""
+            self.out.note(f"denied {name} {_preview(arguments)}: needs approval{why}")
+            await self.out.event("tool_end", id=call["id"], name=name, status="denied")
+            return (
+                "Error: Tool call denied by user." if self.approve else HEADLESS_DENIED
+            ), "denied"
+        await self.out.event("tool_running", id=call["id"])
+        if server is not None and self.external:
+            result = await self.external.call(name, arguments)
+            return await self._tool_result(call, result)
+        self.out.progress(f"running {name} {_preview(arguments)}")
+        grant = decision.grant
+        origins, internal_origins = fetch_origins(self.policy, grant)
+        stop = threading.Event()
+        context = ToolContext(
+            cwd=self.run.cwd,
+            read_roots=read_roots(name, self.policy, grant),
+            write_roots=(Path(grant.directory),)
+            if name == "write_file" and grant is not None and grant.directory is not None
+            else None,
+            approved_origins=origins,
+            internal_origins=internal_origins,
+            approve_origin=self._redirect(call, stop),
+            stop=stop,
+            background_owner=self.session.id if self.approve else None,
+        )
+        # A started tool cannot be undone: on interrupt, kill a running shell command,
+        # wait for the tool and keep its real result, as the TUI does, so a resumed
+        # session never misstates what ran.
+        task = asyncio.ensure_future(
+            asyncio.to_thread(self.execute, name, arguments, context=context)
+        )
+        try:
+            while True:
+                try:
+                    result = await asyncio.shield(task)
+                    break
+                except asyncio.CancelledError:
+                    if task.done() and task.cancelled():
+                        raise
+                    stop.set()
+                    if not self.interrupted:
+                        self.out.note(f"interrupted; waiting for {name} to finish")
+                    self.interrupted = True
+        except BaseException:
+            await self.out.event("tool_end", id=call["id"], name=name, status="failed")
+            raise
+        return await self._tool_result(call, result)
+
+    async def _tool_result(self, call: Call, result: str) -> tuple[str, str]:
+        name = call["name"]
+        status = "failed" if isinstance(result, ToolFailure) else "done"
+        self.out.progress(f"{name} {status}")
+        await self.out.event(
+            "tool_end",
+            id=call["id"],
+            name=name,
+            status=status,
+            output=cap_output(result),
+        )
+        return str(result), status
+
+    async def _compact(self, *, forced: bool = False) -> bool:
+        """Summarise all but the latest tool call, carrying the task; True if it did.
+
+        *forced* (the endpoint rejected the request as too long) summarises the latest
+        call too, for the most room, and never skips; otherwise it is skipped when that
+        would free too little to matter.
+        """
+        cut = turn_summary_span(self.history, keep_latest=not forced)
+        if cut is None or not (forced or worth_summarising(self.history, cut.span)):
+            return False
+        try:
+            result, summary = await self._summarise(cut.span, cut.carried)
+        except Exception as exc:
+            return self._compact_failed(f"Could not compact: {_chat_error(exc, self.run.base_url)}")
+        count = self._archive(result, summary)
+        self.out.progress(f"compacted {count} messages into a summary")
+        await self.out.event("compaction", messages=count)
+        return True
+
+    async def compact(self, *, tools_only: bool = False) -> int:
+        """Compact between turns. Keep the original history on failure or cancellation."""
+        if tools_only:
+            result = drop_tool_outputs(self.history)
+            if not result.archived:
+                return 0
+            return self._archive(result, None)
+        span = summary_span(self.history)
+        if span is None:
+            return 0
+        result, summary = await self._summarise(span)
+        return self._archive(result, summary)
+
+    async def _summarise(self, span: slice, carried: int | None = None) -> tuple[Compaction, str]:
+        self.out.progress("compacting the conversation")
+        chunks: list[str] = []
+        stream = self.stream(
+            base_url=self.run.base_url,
+            model=self.run.model,
+            messages=summary_request(self.history, span),
+            api_key=self.run.api_key,
+            tools=False,
+            **({"request_options": self.request_options} if self.request_options else {}),
+        )
+        async with aclosing(stream) as events:
+            async for event in events:
+                if event["kind"] == "stop_reason":
+                    raise ValueError("The model could not finish the summary.")
+                if event["kind"] == "content":
+                    chunks.append(event["chunk"])
+        summary = "".join(chunks).strip()
+        if not summary:
+            raise ValueError("The model returned an empty summary.")
+        return apply_summary(self.history, span, summary, carried), summary
+
+    def _archive(self, result: Compaction, summary: str | None) -> int:
+        self.history = result.history
+        self.session.compactions.append(
+            {
+                "kind": "summary" if summary else "tools",
+                "at": datetime.now().isoformat(timespec="seconds"),
+                **({"summary": summary} if summary else {}),
+                "messages": result.archived,
+            }
+        )
+        self.last_usage = {}
+        return len(result.archived)
+
+    def _compact_failed(self, reason: str) -> bool:
+        self.out.note(f"{reason} Auto-compaction is off for the rest of this run.")
+        self.compact_failed = True
+        return False
+
+    async def _reply(self) -> dict[int, dict[str, str]]:
+        """Stream one reply; a request rejected as too long is compacted and resent once."""
+        try:
+            return await self._stream()
+        except ContextOverflowError:
+            if not self.run.auto_compact or not await self._compact(forced=True):
+                raise
+        return await self._stream()
+
+    async def prompt(self, content: str | list[dict[str, str]]) -> None:
+        self.stop_reason = "end_turn"
+        self.interrupted = False
+        self.compact_failed = False
+        self.reply = ""
+        self.usage = {}
+        self.history.append({"role": "user", "content": content})
+        self._new_record()
+        try:
+            await self._turn()
+        except BaseException as exc:
+            if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+                self.record["stopped"] = True
+                self._commit()
+            elif self.record.get("content") or self.record.get("thinking"):
+                self._commit()
+            self._finish_tool_history()
+            raise
+
+    async def _turn(self) -> None:
+        if self.context_length is None and (self.run.auto_compact or self.approve):
+            self.context_length = await self.context_size(
+                self.run.base_url, self.run.api_key, self.run.model
+            )
+        while True:
+            tool_calls = await self._reply()
+            if not tool_calls or self.stop_reason != "end_turn":
+                self._commit()
+                self.reply = self.record["content"]
+                return
+            order = sorted(tool_calls)
+            calls = [tool_calls[index] for index in order]
+            self.record["tool_calls"] = [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {"name": call["name"], "arguments": call["arguments"]},
+                }
+                for call in calls
+            ]
+            self._commit()
+            for call in calls:
+                result, _status = await self._run_tool(call)
+                self.history.append(
+                    {"role": "tool", "tool_call_id": call["id"], "content": cap_output(result)}
+                )
+                if self.interrupted:
+                    raise asyncio.CancelledError
+            self.save()
+            if (
+                self.run.auto_compact
+                and not self.compact_failed
+                and past_threshold(
+                    _context_used(self.last_usage),
+                    pending_tokens(self.history),
+                    self.context_length,
+                    self.run.auto_compact_threshold,
+                )
+            ):
+                await self._compact()
+            self._new_record()

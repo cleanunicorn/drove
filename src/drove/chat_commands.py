@@ -1,0 +1,115 @@
+"""Slash command rules shared by terminal chat and ACP."""
+
+import math
+from typing import Any
+
+from drove.chat_extensions import CustomCommand, Skill, expand_command, skill_message
+from drove.config import ReasoningEffort
+from drove.project_context import ProjectContext
+
+EFFORTS: tuple[ReasoningEffort, ...] = ("low", "medium", "high")
+
+COMMANDS = {
+    "/help": "Show commands and keyboard shortcuts",
+    "/model": "Switch active model in-place (or Ctrl+N for new chat)",
+    "/sessions": "Search and resume conversations across all models",
+    "/permissions": "Manage tool rules and Allow all for this conversation",
+    "/info": "Show connection, context, and last-reply details",
+    "/new": "Start a new conversation",
+    "/clear": "Clear current chat (starts new session)",
+    "/save": "Save session now (auto-saves after each reply)",
+    "/compact": "/compact [tools] — summarise the conversation, or drop old tool output",
+    "/autocompact": "/autocompact [on|off|THRESHOLD] — auto-compact near the context limit",
+    "/effort": "/effort [low|medium|high|off] — reasoning effort for this model",
+    "/thinking": "/thinking [on|off|show|fold|hide] — model thinking and how it shows",
+    "/rename": "/rename NAME — name this conversation",
+    "/fork": "Continue in a copy of this conversation; the original stays as it was",
+    "/export": "/export [md|html] [PATH] — write this conversation to a file",
+    "/image": "/image PATH — attach an image · /image clear",
+    "/theme": "/theme [name] — pick a theme with live preview, or set one",
+    "/tips": "/tips [off] — restart guidance or hide all tips",
+    "/skills": "List skills the model can use",
+    "/undo": "/undo [N] — restore files and rewind the last N messages",
+    "/diff": "/diff [all] — file changes since your last message (or session start)",
+    "/pane": "/pane [on|off] — side pane with the context gauge (F2; wide terminals)",
+}
+
+
+def _parse_auto_compact_threshold(token: str) -> float | None:
+    """Parse a fraction (0 < x <= 1) or percentage (0 < x% <= 100%)."""
+    is_percent = token.endswith("%")
+    raw = token[:-1] if is_percent else token
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        return None
+    if is_percent:
+        value = round(value / 100, 6)
+    if not (0 < value <= 1):
+        return None
+    return value
+
+
+def _parse_auto_compact_arg(arg: str) -> tuple[bool, float | None] | None:
+    """Parse ``/autocompact`` arguments into ``(enabled, threshold)``.
+
+    Returns None when there is nothing to set (no arguments) or the arguments are
+    invalid. Setting a threshold always enables auto-compaction: ``/autocompact 80%``
+    means "compact at 80%", not "remember 80% for later".
+    """
+    tokens = arg.lower().split()
+    if len(tokens) == 1:
+        token = tokens[0]
+        if token == "on":
+            return True, None
+        if token == "off":
+            return False, None
+        threshold = _parse_auto_compact_threshold(token)
+        return (True, threshold) if threshold is not None else None
+    if len(tokens) == 2 and tokens[0] == "on":
+        threshold = _parse_auto_compact_threshold(tokens[1])
+        return (True, threshold) if threshold is not None else None
+    return None
+
+
+def _format_threshold(threshold: float) -> str:
+    return f"{threshold * 100:g}%"
+
+
+def candidates(
+    project: ProjectContext | None, include_project: bool
+) -> list[CustomCommand | Skill]:
+    """User entries win over project entries, commands over skills at each level."""
+    if project is None:
+        return []
+    items: list[CustomCommand | Skill] = [*project.user_commands, *project.user_skills]
+    if include_project:
+        items.extend(project.project_commands)
+        items.extend(project.project_skills)
+    return items
+
+
+def custom_entries(
+    project: ProjectContext | None, include_project: bool
+) -> dict[str, CustomCommand | Skill]:
+    entries: dict[str, CustomCommand | Skill] = {}
+    for item in candidates(project, include_project):
+        key = f"/{item.name}"
+        if key not in COMMANDS:
+            entries.setdefault(key, item)
+    return entries
+
+
+def custom_message(entry: CustomCommand | Skill, arguments: str) -> str:
+    if isinstance(entry, Skill):
+        return skill_message(entry, arguments)
+    return expand_command(entry, arguments) or ""
+
+
+def reasoning_options(effort: ReasoningEffort | None, thinking: bool) -> dict[str, Any]:
+    # Sending an effort can turn thinking back on in llama-server.
+    if not thinking:
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    return {"reasoning_effort": effort} if effort else {}

@@ -18,6 +18,8 @@ the command; subcommand options follow it.
 | `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
+| `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--dangerously-skip-permissions` |
+| `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |
 | `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
@@ -1037,6 +1039,75 @@ drove models config kokoro tts_device cuda
 TTS downloads keep the voice and tokenizer directories and configure the speech
 worker automatically. TTS repos have no quantization tags. Voices, formats, and
 requests are covered in [Text-to-speech](text-to-speech.md).
+
+## ACP agent
+
+Start `drove serve` and configure your [Agent Client Protocol](https://agentclientprotocol.com)
+client to launch `drove` with the argument `acp`. The client communicates over
+stdio using newline-delimited JSON-RPC. Diagnostics go to stderr.
+
+For bb, make sure `drove` is on the host’s PATH and run
+
+```bash
+drove integrate bb --dry-run
+drove integrate bb
+```
+
+Select **drove** (provider ID `acp-drove`) in bb. Registration uses
+`bb plugin config provider-acp` and preserves other `customAgents` entries.
+`drove integrate bb --remove` removes the drove entry. The dry run shows the
+merged array, which may contain private settings from other agents.
+
+The agent uses the configured server and starts with `default_model` if
+available, otherwise the first chat model by name. Switch models in the client.
+Prompts accept text, images and embedded text resources. The client receives
+streamed text, thinking, tool activity and context usage when the model
+reports token counts and a context limit. Stop interrupts a running shell
+command and keeps its partial output. Sessions are stored in `sessions_dir`.
+Resume continues silently and load replays history. Both use the saved session
+ID and working directory.
+
+The same tool policy and automatic compaction settings apply as in headless
+chat. The client can approve or deny calls, grant eligible scopes for the
+session, or save them to `allowed_tools`. File writes require approval each
+time. Only connect trusted clients. A client can launch stdio MCP servers
+as your user, and tools from the server named `bb-bridge` run automatically.
+Other MCP tools ask before each call unless you approve that tool for the
+session. bb’s full permission mode passes `--dangerously-skip-permissions`
+after `acp`, allowing all tool calls without confirmation. Use it only in
+an isolated environment.
+
+### Slash commands in ACP
+
+Type `/` in a connected session or send `/help` to see the available commands.
+After upgrading an existing bb registration, run `drove integrate bb` again to
+enable bb’s native compact action. Start a new thread or reconnect an existing
+one so the updated agent can advertise its commands.
+
+| Command | Effect |
+| --- | --- |
+| `/info` | Show the active model, session ID, directory, endpoint, context usage and compaction setting. |
+| `/compact` | Ask the model for a summary. Drove archives the original messages and uses the summary for subsequent turns. |
+| `/compact tools` | Drop older tool output from context locally, keeping the two most recent results. |
+| `/autocompact` | Show the current setting. Pass `on`, `off` or a threshold such as `75%` to change it. |
+| `/effort` | Show reasoning effort. Pass `low`, `medium`, `high` or `off` to change it. |
+| `/thinking` | Pass `on` or `off` to control model thinking. Use `show` or `hide` to control future thought chunks sent to this client. |
+| `/skills` | List enabled skills. Use `/skills project` to enable this project’s commands and skills for this connection. |
+| `/permissions` | Show approval mode and the number of active grants. |
+| `/save`, `/rename NAME` | Save or rename the Drove session. The client manages its own thread title. |
+
+Auto-compaction and per-model reasoning choices share the terminal chat
+configuration. Turning thinking off suppresses the effort setting until
+thinking is enabled again. The client controls how visible thoughts are folded.
+
+Drove discovers user commands in `commands/*.md` and skills in
+`skills/<name>/SKILL.md` beside the config file. Project commands under
+`.drove/commands` and skills under `.agents/skills` or `.drove/skills` are
+enabled automatically only for projects you’ve marked **Always** in terminal
+chat. Inspect unfamiliar projects before enabling their commands and skills.
+Built-ins take precedence, followed by user entries, then project entries.
+Custom commands expand into model prompts. Send `//info` to pass the literal
+text `/info` to the model.
 
 ## Coding agent integration
 

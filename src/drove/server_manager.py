@@ -195,6 +195,21 @@ class BackendUnavailableError(BackendStartupError):
         super().__init__(message, diagnosis=diagnosis)
 
 
+async def _read_context_length(client: httpx.AsyncClient, base: str) -> int | None:
+    """llama-server reports the per-slot window after fitting and parallel allocation."""
+    try:
+        response = await client.get(f"{base}/props", timeout=2.0)
+        if response.status_code != 200:
+            return None
+        props = response.json()
+    except httpx.HTTPError, ValueError:
+        # Older servers may not expose properties. Keep the catalog fallback.
+        return None
+    settings = props.get("default_generation_settings") if isinstance(props, dict) else None
+    length = settings.get("n_ctx") if isinstance(settings, dict) else None
+    return length if type(length) is int and length > 0 else None
+
+
 class _ModelInstance:
     """State for a single running llama-server process."""
 
@@ -216,6 +231,7 @@ class _ModelInstance:
         self.backend = backend
         self.process_group = process_group or backend == BACKEND_TTS
         self.config_mtimes = config_mtimes  # (per-model mtime, global mtime) at startup
+        self.context_length: int | None = None  # per request, reported by llama-server
         self.needs_restart: bool = False
         self.est_memory_bytes: int = 0
         self.loaded_at: float = time.time()
@@ -346,6 +362,23 @@ class ServerManager:
     @property
     def loaded_models(self) -> list[str]:
         return [name for name, inst in self._instances.items() if inst.is_running]
+
+    def loaded_contexts(self) -> dict[str, int]:
+        """Only override the catalog for instances still on the listed configuration."""
+        contexts = {}
+        for name, inst in self._instances.items():
+            try:
+                if inst.context_length is not None and self._is_ready(name, inst):
+                    contexts[name] = inst.context_length
+            except OSError:
+                # A sidecar may disappear during the mtime check. Let the catalog read it.
+                continue
+        return contexts
+
+    @staticmethod
+    def request_context_length(slot: object | None) -> int | None:
+        """The window of the instance that actually handles this request."""
+        return slot.context_length if isinstance(slot, _ModelInstance) else None
 
     @property
     def current_model(self) -> str | None:
@@ -1013,7 +1046,7 @@ class ServerManager:
             pass  # already gone
 
     async def _wait_for_health(self, inst: _ModelInstance) -> None:
-        url = f"http://{self._config.llama_server_host}:{inst.port}/health"
+        base = f"http://{self._config.llama_server_host}:{inst.port}"
         timeout = self._config.startup_timeout_seconds
         deadline = time.monotonic() + timeout
         async with httpx.AsyncClient() as client:
@@ -1030,8 +1063,10 @@ class ServerManager:
                         exited.add_note(f"stderr: {stderr}")
                     raise exited
                 try:
-                    resp = await client.get(url, timeout=2.0)
+                    resp = await client.get(f"{base}/health", timeout=2.0)
                     if resp.status_code == 200:
+                        if inst.backend == BACKEND_LLAMA:
+                            inst.context_length = await _read_context_length(client, base)
                         return
                 except httpx.TransportError:
                     pass

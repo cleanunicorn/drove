@@ -25,9 +25,12 @@ class CatalogError(ValueError):
     """The endpoint could not provide a usable chat catalog."""
 
 
-def model_catalog(config: Config, loaded: set[str]) -> list[dict[str, object]]:
+def model_catalog(
+    config: Config, loaded: set[str], contexts: dict[str, int] | None = None
+) -> list[dict[str, object]]:
     """Describe every model without loading a backend; call off the event loop."""
     models: list[dict[str, object]] = []
+    contexts = contexts or {}
     store = ModelStore(config.models_dir)
     for entry in store.list():
         metadata: dict[str, object] = {
@@ -55,7 +58,7 @@ def model_catalog(config: Config, loaded: set[str]) -> list[dict[str, object]]:
                 if spec.reasoning:
                     capabilities.append("reasoning")
                 metadata["capabilities"] = capabilities
-                metadata["context_length"] = spec.known_context_window
+                metadata["context_length"] = contexts.get(entry.name, spec.known_context_window)
             else:
                 metadata["capabilities"] = []
         models.append(

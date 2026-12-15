@@ -99,6 +99,32 @@ def test_health_endpoint_no_model(tmp_path: Path) -> None:
     assert body["server_running"] is False
 
 
+def test_chat_reports_the_serving_window_during_config_change(tmp_path: Path) -> None:
+    from drove.server_manager import _ModelInstance
+    from tests.test_gguf import _kv_uint32, write_gguf
+
+    config = make_config(tmp_path)
+    config.prompt_cache = False
+    primary = config.models_dir / "qwen.gguf"
+    write_gguf(primary, [_kv_uint32("qwen.context_length", 1048576)])
+    app = create_app(config)
+    manager = app.state.manager
+    inst = _ModelInstance("qwen", _fake_backend(None, b""), 9999, primary, (0.0, 0.0))
+    inst.context_length = 64000
+    manager._instances["qwen"] = inst
+    upstream = httpx.Response(200, stream=httpx.ByteStream(b"data: [DONE]\n\n"))
+    with patch("httpx.AsyncClient.send", return_value=upstream), TestClient(app) as client:
+        assert client.get("/v1/models").json()["data"][0]["drove"]["context_length"] == 64000
+        # A busy worker keeps serving requests until it can restart with the new config.
+        inst.active_requests = 1
+        primary.with_suffix(".toml").write_text("ctx_size = 32768\n")
+        assert client.get("/v1/models").json()["data"][0]["drove"]["context_length"] == 32768
+        response = client.post("/v1/chat/completions", json={"model": "qwen", "messages": []})
+        assert response.headers["x-drove-context-length"] == "64000"
+        assert response.content == b"data: [DONE]\n\n"
+        inst.active_requests = 0
+
+
 def test_status_endpoint_no_model(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     app = create_app(config)

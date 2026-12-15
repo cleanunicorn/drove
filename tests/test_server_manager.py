@@ -522,17 +522,29 @@ async def test_idle_watcher_detects_config_change(tmp_path: Path) -> None:
     assert inst.needs_restart
 
 
-async def test_wait_for_health_success(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("props", "expected"),
+    [
+        (httpx.Response(200, json={"default_generation_settings": {"n_ctx": 64000}}), 64000),
+        (httpx.Response(200, json={"default_generation_settings": {"n_ctx": True}}), None),
+        (httpx.Response(200, json={"default_generation_settings": {"n_ctx": 0}}), None),
+        (httpx.Response(200, text="invalid"), None),
+        (httpx.Response(404), None),
+        (httpx.ReadTimeout("timeout"), None),
+    ],
+)
+async def test_wait_for_health_success(
+    tmp_path: Path, props: httpx.Response | Exception, expected: int | None
+) -> None:
     config = make_config(tmp_path)
     manager = ServerManager(config)
     model_path = make_model(config)
     inst = make_fake_instance("testmodel", model_path, (0.0, 0.0))
 
-    mock_resp = MagicMock(spec=httpx.Response)
-    mock_resp.status_code = 200
-
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_resp):
+    with patch("httpx.AsyncClient.get", side_effect=[httpx.Response(200), props]) as get:
         await manager._wait_for_health(inst)
+    assert [call.args[0].rsplit("/", 1)[-1] for call in get.await_args_list] == ["health", "props"]
+    assert inst.context_length == expected
 
 
 async def test_wait_for_health_unexpected_exit(tmp_path: Path) -> None:

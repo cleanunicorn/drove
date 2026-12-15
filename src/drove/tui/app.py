@@ -1065,6 +1065,11 @@ class ChatApp(App[None]):
             self._context_length = length
             self._update_status()
 
+    def _set_context_length(self, length: int | None) -> None:
+        """Supersede any catalog lookup started before this reply or model choice."""
+        self._context_request += 1
+        self._context_length = length
+
     async def _replay_history(self) -> None:
         if self._history and "summary" in self._history[0]:
             await self.query_one("#messages").mount(
@@ -1676,10 +1681,15 @@ class ChatApp(App[None]):
             picker = ModelPicker(models, self._model)
             selected = await self.push_screen_wait(picker)
             start_new = getattr(picker, "start_new", False)
-            if selected is None or (selected == self._model and not start_new):
+            if selected is None:
                 return
             if self.is_generating or self._queue:
                 await self._show_note("Wait for pending replies before switching models.")
+                return
+            selected_model = next(model for model in models if model.id == selected)
+            if selected == self._model and not start_new:
+                self._set_context_length(selected_model.context_length)
+                self._update_status()
                 return
 
             has_turns = any(msg.get("role") != "system" for msg in self._history)
@@ -1725,13 +1735,8 @@ class ChatApp(App[None]):
 
             self._model = selected
             self._capabilities_model = selected
-            self._capabilities = next(
-                (model.capabilities for model in models if model.id == selected), None
-            )
-            self._context_request += 1
-            self._context_length = next(
-                (model.context_length for model in models if model.id == selected), None
-            )
+            self._capabilities = selected_model.capabilities
+            self._set_context_length(selected_model.context_length)
             self._reset_permissions()
             self._reset_last_reply_metrics()
             self._update_status()
@@ -3163,7 +3168,10 @@ class ChatApp(App[None]):
                                 req_first = float(_tui.time.monotonic())
                                 if t_first is None:
                                     t_first = req_first
-                            if event["kind"] == "usage":
+                            if event["kind"] == "context_length":
+                                self._set_context_length(event["context_length"])
+                                self._update_status()
+                            elif event["kind"] == "usage":
                                 usage = event["usage"]
                             elif event["kind"] == "timings":
                                 timings = event["timings"]

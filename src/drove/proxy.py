@@ -209,7 +209,9 @@ def create_app(config: Config, config_path: Path | None = None) -> FastAPI:
         """OpenAI-compatible model listing."""
         from drove.chat_models import model_catalog
 
-        model_objects = await asyncio.to_thread(model_catalog, config, set(manager.loaded_models))
+        model_objects = await asyncio.to_thread(
+            model_catalog, config, set(manager.loaded_models), manager.loaded_contexts()
+        )
         return JSONResponse({"object": "list", "data": model_objects})
 
     @app.api_route(
@@ -374,6 +376,10 @@ def create_app(config: Config, config_path: Path | None = None) -> FastAPI:
             response_headers = {
                 k: v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP
             }
+            if path == "v1/chat/completions":
+                length = manager.request_context_length(slot)
+                if length is not None:
+                    response_headers["x-drove-context-length"] = str(length)
 
             if obs_ctx is not None:
                 obs_ctx.response_status = resp.status_code

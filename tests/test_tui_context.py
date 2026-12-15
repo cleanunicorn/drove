@@ -11,7 +11,7 @@ from textual.widgets import Label
 from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
 from drove.sessions import new_session
-from drove.tui import ChatApp, _compact_tokens
+from drove.tui import ChatApp, _compact_tokens, stream_chat_events
 
 
 def chat_app(tmp_path: Path) -> ChatApp:
@@ -73,6 +73,93 @@ async def test_meter_is_a_bar_with_exact_counts_in_tooltip_and_info(tmp_path, mo
         assert "Context: 3,200 / 8,000 tokens (40%)" in app._details_text()
         header = app.query_one("#chat-header")
         assert meter(app).region.right == header.content_region.right
+
+
+async def test_reply_updates_the_window_in_the_open_chat(tmp_path, monkeypatch):
+    known_size(monkeypatch, 1_048_576)
+    app = chat_app(tmp_path)
+    client = httpx.AsyncClient
+
+    def respond(request):
+        return httpx.Response(
+            200,
+            headers={"X-Drove-Context-Length": "64000"},
+            text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            'data: {"usage":{"prompt_tokens":23900,"completion_tokens":7}}\n\n'
+            "data: [DONE]\n\n",
+        )
+
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(respond), **kw),
+    )
+    async with app.run_test(size=(140, 40)) as pilot:
+        await app._dispatch_command("/pane on")
+        await pilot.pause()
+        assert app._context_length == 1_048_576
+        await reply(app, pilot)
+        assert app.query_one("#pane-gauge", Label).render().plain.endswith(" 37%")
+        assert "23,907 / 64,000 tokens" in app.query_one("#pane-context", Label).render().plain
+        assert meter(app).tooltip == "23,907 / 64,000 tokens"
+        assert "23,907 / 64,000 tokens (37%)" in app._details_text()
+        remaining_to_threshold = 51_200 - 23_907
+        assert not app._should_auto_compact(pending=remaining_to_threshold - 1)
+        assert app._should_auto_compact(pending=remaining_to_threshold)
+
+
+@pytest.mark.parametrize("window", ["0", "-1", "64000.0", "9" * 5000])
+async def test_bad_window_header_does_not_disrupt_the_reply(window):
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            headers={"X-Drove-Context-Length": window},
+            text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+        )
+    )
+    stream = stream_chat_events(
+        base_url="http://localhost:8080",
+        model="test-model",
+        messages=[],
+        client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+    )
+    assert [event async for event in stream] == [{"kind": "content", "chunk": "ok"}]
+
+
+async def test_late_catalog_cannot_overwrite_the_serving_window(tmp_path, monkeypatch):
+    release = asyncio.Event()
+
+    async def lookup(*args):
+        await release.wait()
+        return 1_048_576
+
+    async def stream(messages):
+        yield {"kind": "context_length", "context_length": 64000}
+        yield {"kind": "content", "chunk": "ok"}
+        yield {"kind": "usage", "usage": usage(23900, 7)}
+
+    monkeypatch.setattr("drove.tui.fetch_context_length", lookup)
+    app = chat_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test() as pilot:
+        await reply(app, pilot)
+        release.set()
+        await pilot.pause()
+        assert meter(app).tooltip == "23,907 / 64,000 tokens"
+
+
+async def test_reselecting_model_refreshes_size_without_resetting_usage(tmp_path, monkeypatch):
+    known_size(monkeypatch, 1_048_576)
+    app = chat_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_chat", replies(usage(23900, 7)))
+    async with app.run_test() as pilot:
+        await reply(app, pilot)
+        models = [ChatModel("test-model", context_length=64000)]
+        with patch("drove.tui.fetch_models_async", return_value=models):
+            worker = app.run_worker(app._dispatch_command("/model"))
+            await pilot.pause()
+            await pilot.press("enter")
+            await worker.wait()
+        assert meter(app).tooltip == "23,907 / 64,000 tokens"
 
 
 @pytest.mark.parametrize("used", [500, 1300])  # 1300: the widest meter, "▰…▰ 130%"

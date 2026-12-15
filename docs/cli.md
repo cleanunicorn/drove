@@ -364,10 +364,14 @@ be read after the notification fades.
 After each reply, a thin bar at the top right of the header shows how full the
 model's context is. Hover it for `used / total` tokens; Info shows the same with a
 percentage. From 80% the bar turns to the warning colour and also shows the
-percentage, such as `▰▰▰▰▰▰▰▰▱▱ 82%`, so the warning does not rely on colour. When the endpoint does not
-report the model's context size (`context_length` on `/v1/models`), the header shows
-the raw count instead, such as `ctx 3.2k`; when the reply reported no token usage,
-the meter is hidden. It resets on `/new`, `/clear`, a model switch, a session
+percentage, such as `▰▰▰▰▰▰▰▰▱▱ 82%`, so the warning does not rely on colour.
+The meter and auto-compaction start with `context_length` from `/v1/models`.
+When drove reports the running model's window with a reply, both use that
+limit immediately. Selecting the active model again in `/model` refreshes
+the catalog value without clearing the conversation or token counts.
+If the size is unknown, the header shows the raw count, such as `ctx 3.2k`.
+If the reply reported no token usage, the meter is hidden.
+It resets on `/new`, `/clear`, a model switch, a session
 resume, a [compaction](#compacting-the-context), and a stopped or failed reply, and returns with the next reply.
 
 On terminals at least 120 columns wide, **F2**, the **`pane`** header button, or `/pane` toggles a side pane on the

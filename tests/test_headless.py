@@ -482,6 +482,16 @@ def test_headless_compacts_past_the_threshold(tmp_path: Path) -> None:
     assert session.message_count == 1
 
 
+def test_headless_uses_live_window_for_compaction(tmp_path: Path) -> None:
+    usage = {"prompt_tokens": 890, "completion_tokens": 10}
+    live = {"kind": "context_length", "context_length": 64000}
+    stream = FakeStream([live, *_tool("c1", usage)], _tool("c2", usage), _text("done"))
+    code, events, _ = _compacting_run(tmp_path, stream)
+    assert code == 0
+    assert all(event["type"] != "compaction" for event in events)
+    assert events[-1]["reply"] == "done"
+
+
 def test_headless_compacts_and_resends_an_overflowing_request(tmp_path: Path) -> None:
     from drove.tui.stream import ContextOverflowError
 

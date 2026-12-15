@@ -219,7 +219,9 @@ class AgentLoop:
         async with aclosing(stream) as events:
             async for event in events:
                 kind = event["kind"]
-                if kind == "usage":
+                if kind == "context_length":
+                    self.context_length = event["context_length"]
+                elif kind == "usage":
                     usage = event["usage"]
                 elif kind == "stop_reason":
                     self.stop_reason = event["reason"]

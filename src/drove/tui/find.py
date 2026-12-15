@@ -12,10 +12,9 @@ from textual.message import Message as TextualMessage
 from textual.widget import Widget
 from textual.widgets import Input, Label
 
-from drove.tui.widgets import Message, ToolCallEntry, Transcript
+from drove.tui.widgets import FIND_CURRENT, Message, ToolCallEntry, Transcript
 
 FindPart = Literal["text", "thinking", "tool"]
-FIND_CURRENT = "find-current"
 
 
 @dataclass(frozen=True, eq=False)

@@ -2361,6 +2361,8 @@ class ChatApp(App[None]):
 
     def _hide_autocomplete(self) -> None:
         ac = self.query_one("#autocomplete", OptionList)
+        if not ac.has_class("visible"):
+            return
         ac.remove_class("visible")
         self._update_guidance()
 
@@ -3174,7 +3176,6 @@ class ChatApp(App[None]):
                                     turn.record.get("thinking", "") + event["chunk"]
                                 )
                                 await turn.bubble.append_thinking(event["chunk"])
-                                self.query_one(Transcript).note_output()
                                 self._mark_event(turn, "thinking")
                             elif event["kind"] == "content":
                                 chunk_count += 1
@@ -3182,7 +3183,6 @@ class ChatApp(App[None]):
                                 turn.record["content"] += event["chunk"]
                                 turn.bubble.finish_thinking()
                                 await turn.bubble.append_text(event["chunk"])
-                                self.query_one(Transcript).note_output()
                                 self._mark_event(turn, "replying")
                             elif event["kind"] == "tool_call":
                                 tc = tool_calls.setdefault(
@@ -3982,7 +3982,7 @@ class ChatApp(App[None]):
                     # A stalled stream must not look busy: say how long nothing arrived.
                     text += f" · no data {quiet}s"
         if str(pulse.render()) != glyph:
-            pulse.update(glyph)
+            pulse.update(glyph, layout=False)  # Fixed-width cell, one line on every frame.
         if str(elapsed.render()) != text:
             elapsed.update(text)
         pulse.display = bool(glyph)

@@ -239,3 +239,38 @@ async def test_alt_down_past_last_prompt_resumes_following(tmp_path):
         assert not transcript.new_below
         assert not app.query_one("#follow-output").has_class("visible")
         await finish(app, pilot, hold)
+
+
+async def test_long_transcript_limits_layout_but_keeps_all_messages(tmp_path):
+    session = long_session()
+    app = ChatApp("http://localhost:8080", MODEL, tmp_path, None, resume_session=session)
+    async with app.run_test(size=(80, 20)) as pilot:
+        transcript = app.query_one(Transcript)
+        await until(pilot, lambda: len(transcript.children) == len(session.messages))
+        await pilot.pause()
+        messages = list(transcript.query(Message))
+        first, last = messages[0], messages[-1]
+        height = transcript.virtual_size.height
+        assert height > 5 * transcript.size.height
+
+        # A layout refresh (as when typing or streaming) must not send the whole
+        # history back through the compositor. Check work, not wall-clock timing.
+        layout = transcript.arrange(transcript.scrollable_content_region.size)
+        assert layout.total_region.height == height
+        assert len(layout.placements) < len(messages) // 2
+        assert last in [p.widget for p in layout.placements]
+        assert first.virtual_region.height > 0
+        assert not first.region
+
+        transcript.scroll_home(animate=False)
+        await pilot.pause()
+        assert transcript.can_view_partial(first)
+        assert not transcript.can_view_partial(last)
+        await pilot.resize_terminal(48, 18)
+        await pilot.pause()
+        assert transcript.can_view_partial(first)
+        assert transcript.scroll_y == 0
+        await pilot.press("ctrl+end")
+        await pilot.pause()
+        assert transcript.can_view_partial(last)
+        assert transcript.scroll_y == transcript.max_scroll_y

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,8 @@ from textual.binding import Binding
 from textual.containers import ScrollableContainer, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
+from textual.geometry import Region, Size
+from textual.layout import DockArrangeResult
 from textual.message import Message as TextualMessage
 from textual.reactive import reactive
 from textual.widget import Widget
@@ -30,6 +32,10 @@ from drove.tui.previews import (
     format_tool_target,
     summarize_result,
 )
+
+#: Below this many transcript items, keep native layout even for offscreen controls.
+TRANSCRIPT_WINDOW_THRESHOLD = 16
+FIND_CURRENT = "find-current"
 
 #: Seconds between redraws of an expanded running tool's full output.
 LIVE_OUTPUT_INTERVAL = 0.5
@@ -324,6 +330,12 @@ class ShellCommandEntry(ToolCallEntry):
         self.output = ""
         self.add_class("shell-command")
 
+    @property
+    def virtual_region(self) -> Region:
+        if isinstance(self.parent, Transcript) and self.parent.item_regions:
+            return self.parent.item_regions.get(self, Region())
+        return super().virtual_region
+
     def _title_text(self) -> str:
         target = format_tool_target(self.tool_name, self.arguments)
         note = "" if self.shared else " · not shared"
@@ -374,6 +386,13 @@ class Message(Static, can_focus=True):
         self._has_thinking_widget = False
         self._markdown_stream: MarkdownStream | None = None
         self.add_class("message", role)
+
+    @property
+    def virtual_region(self) -> Region:
+        # Prompt jumps and Tab order need positions even outside the compositor's window.
+        if isinstance(self.parent, Transcript) and self.parent.item_regions:
+            return self.parent.item_regions.get(self, Region())
+        return super().virtual_region
 
     @property
     def role(self) -> str:
@@ -552,6 +571,52 @@ class Transcript(ScrollableContainer):
 
     #: New output arrived below a view the user scrolled away from.
     new_below: reactive[bool] = reactive(False)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.item_regions: dict[Widget, Region] = {}
+
+    def on_hide(self) -> None:
+        # Clearing the chat hides the transcript before its next arrangement.
+        self.item_regions.clear()
+
+    def arrange(self, size: Size, optimal: bool = False) -> DockArrangeResult:
+        """Keep the entire scroll range, but only compose the visible message trees."""
+        full = super().arrange(size, optimal)
+        if optimal or not size:
+            return full
+        if len(full.placements) < TRANSCRIPT_WINDOW_THRESHOLD:
+            self.item_regions.clear()
+            return full
+
+        # Textual applies the anchor *after* arrange. Use the new height so that a
+        # growing reply or a resize shows the right window on this very frame.
+        end = max(0, full.total_region.bottom - size.height)
+        top = end if self.is_anchored and self.following else min(self.scroll_offset.y, end)
+        window = Region(0, top, size.width, size.height)
+        placements = full.get_visible_placements(window)
+        self.item_regions = {p.widget: p.region for p in full.placements}
+
+        # Find and keyboard focus may target a nested control in an offscreen item.
+        # It needs geometry before scroll_to_widget can bring it into view.
+        focused = self.screen.focused
+        ancestors = set(focused.ancestors_with_self) if focused else set()
+        for p in full.placements:
+            if (p.widget in ancestors or p.widget.has_class(FIND_CURRENT)) and p not in placements:
+                placements.append(p)
+
+        # get_visible_placements populated the full spatial map. Share it for
+        # scrolling and anchoring, without modifying Textual's cached arrangement.
+        return replace(full, placements=placements)
+
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        if self.item_regions and not event.widget.virtual_region:
+            self.refresh(layout=True)
+            self.call_after_refresh(self._reveal_focus, event.widget)
+
+    def _reveal_focus(self, target: Widget) -> None:
+        if self.screen.focused is target:
+            self.scroll_to_widget(target, animate=False, immediate=True)
 
     @property
     def following(self) -> bool:

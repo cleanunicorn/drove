@@ -280,3 +280,21 @@ def test_full_output_is_kept_from_the_start_up_to_the_cap():
     assert record.full() == (text, True)
     # The folded tail still follows the latest output.
     assert record.take() is not None and record.take() is None
+
+
+async def test_focus_reveals_offscreen_tool_in_long_transcript(tmp_path):
+    app = resumed(tmp_path, tool_session(10))
+    async with app.run_test(size=(80, 20)) as pilot:
+        await until(pilot, lambda: len(app.query(ToolCallEntry)) == 10)
+        await pilot.pause()
+        messages = app.query_one("#messages")
+        entry = app.query(ToolCallEntry).first()
+        title = entry.query_one(Collapsible)._title
+        assert not messages.can_view_partial(title)
+        title.focus()
+        await until(pilot, lambda: messages.can_view_partial(title))
+        assert app.focused is title
+        await pilot.press("enter")
+        await pilot.pause()
+        assert entry.expanded
+        assert body(entry).region.height >= 200

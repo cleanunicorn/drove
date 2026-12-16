@@ -55,6 +55,8 @@ def endpoint(tmp_path):
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
+            if "tools" not in requests[-1]:  # Model restarted before the summary.
+                self.send_header("X-Drove-Context-Length", "8192")
             self.end_headers()
             chunk = {
                 "choices": [{"delta": replies.pop(0)}],
@@ -405,6 +407,7 @@ async def test_compact_success_failure_and_auto(tmp_path, endpoint):
         assert start["compactionId"] == end["compactionId"]
         assert "tools" not in requests[-1]
         assert "original" in requests[-1]["messages"][-1]["content"]
+        assert "unknown of 8192" in await slash(c, sid, "/info")
         saved = find_session(tmp_path / "sessions", sid)
         assert saved.messages[0]["summary"] == "summary one"
         assert saved.compactions[0]["messages"][-1]["content"] == "original"

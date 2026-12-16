@@ -1335,6 +1335,32 @@ async def test_sidecar_edited_during_eviction_drain_is_what_launches(tmp_path: P
     assert cmd[cmd.index("--ctx-size") + 1] == "8192"
 
 
+async def test_context_edit_during_spawn_is_detected(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.prompt_cache = False
+    manager = ServerManager(config)
+    model_path = make_model(config, "m")
+
+    async def spawn(*args: str, **kwargs: Any) -> MagicMock:
+        # The command is already fixed. A sidecar created now applies to the next start.
+        model_path.with_suffix(".toml").write_text("ctx_size = 64000\n")
+        return make_fake_process()
+
+    async def healthy(inst: _ModelInstance) -> None:
+        inst.context_length = 1_048_576
+
+    with (
+        patch("drove.server_manager.asyncio.create_subprocess_exec", spawn),
+        patch("drove.server_manager.shutil.which", return_value="/usr/bin/llama-server"),
+        patch.object(manager, "_wait_for_health", healthy),
+        patch.object(manager, "_start_idle_watcher"),
+    ):
+        await manager.ensure_running("m")
+
+    assert not manager.context_snapshot()["m"].matches(model_path, config.models_dir)
+    assert not manager._is_ready("m", manager._instances["m"])
+
+
 async def test_sidecar_broken_during_eviction_drain_is_rejected(tmp_path: Path) -> None:
     config = make_config(tmp_path)
     manager = ServerManager(config)

@@ -14,6 +14,7 @@ import signal
 import socket
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -210,6 +211,34 @@ async def _read_context_length(client: httpx.AsyncClient, base: str) -> int | No
     return length if type(length) is int and length > 0 else None
 
 
+def _config_mtimes(model_path: Path, models_dir: Path) -> tuple[float, float]:
+    """Return model and global config timestamps, using zero for absent files."""
+    model = config_path_for_model(model_path)
+    global_cfg = global_config_path(models_dir)
+    return (
+        model.stat().st_mtime if model.exists() else 0.0,
+        global_cfg.stat().st_mtime if global_cfg.exists() else 0.0,
+    )
+
+
+@dataclass(frozen=True)
+class LoadedContext:
+    """A running backend's window and the configuration it started with."""
+
+    model_path: Path
+    config_mtimes: tuple[float, float]
+    length: int
+
+    def matches(self, primary: Path, models_dir: Path) -> bool:
+        """Check the catalog entry on the worker thread, ignoring stale snapshots."""
+        if self.model_path != primary:
+            return False
+        try:
+            return self.config_mtimes == _config_mtimes(primary, models_dir)
+        except OSError:
+            return False
+
+
 class _ModelInstance:
     """State for a single running llama-server process."""
 
@@ -363,17 +392,13 @@ class ServerManager:
     def loaded_models(self) -> list[str]:
         return [name for name, inst in self._instances.items() if inst.is_running]
 
-    def loaded_contexts(self) -> dict[str, int]:
-        """Only override the catalog for instances still on the listed configuration."""
-        contexts = {}
-        for name, inst in self._instances.items():
-            try:
-                if inst.context_length is not None and self._is_ready(name, inst):
-                    contexts[name] = inst.context_length
-            except OSError:
-                # A sidecar may disappear during the mtime check. Let the catalog read it.
-                continue
-        return contexts
+    def context_snapshot(self) -> dict[str, LoadedContext]:
+        """Copy live context data on the event loop without touching the filesystem."""
+        return {
+            name: LoadedContext(inst.model_path, inst.config_mtimes, inst.context_length)
+            for name, inst in self._instances.items()
+            if inst.context_length is not None and inst.is_running and name not in self._starting
+        }
 
     @staticmethod
     def request_context_length(slot: object | None) -> int | None:
@@ -424,15 +449,7 @@ class ServerManager:
         return min(inst.idle_seconds for inst in running)
 
     def _get_config_mtimes(self, model_path: Path) -> tuple[float, float]:
-        """Return modification times of the per-model and global config files.
-
-        Returns 0.0 for files that do not exist yet.
-        """
-        model_cfg_path = config_path_for_model(model_path)
-        global_cfg_path = global_config_path(self._config.models_dir)
-        model_mtime = model_cfg_path.stat().st_mtime if model_cfg_path.exists() else 0.0
-        global_mtime = global_cfg_path.stat().st_mtime if global_cfg_path.exists() else 0.0
-        return (model_mtime, global_mtime)
+        return _config_mtimes(model_path, self._config.models_dir)
 
     def base_url_for(self, model_name: str) -> str:
         inst = self._instances.get(model_name)
@@ -846,6 +863,9 @@ class ServerManager:
         ):
             raise RuntimeError(f"Model {model_name!r} is already registered; not starting it again")
         model_path, model_cfg, backend = self._prepare_start(model_name)
+        # Match the settings used for this launch. Edits during tuning or process
+        # creation must still invalidate the instance's reported context window.
+        config_mtimes = self._get_config_mtimes(model_path)
 
         port = _find_free_port()
         slot_save_path: Path | None = None
@@ -925,7 +945,6 @@ class ServerManager:
                 ),
             ) from e
 
-        config_mtimes = self._get_config_mtimes(model_path)
         inst = _ModelInstance(
             model_name,
             process,

@@ -360,7 +360,11 @@ async def test_summary_request_goes_to_the_active_model_without_tools(tmp_path, 
     def respond(request: httpx.Request) -> httpx.Response:
         payloads.append(json.loads(request.content))
         chunk = {"choices": [{"delta": {"content": "server gist"}}]}
-        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+        return httpx.Response(
+            200,
+            headers={"X-Drove-Context-Length": "64000"},
+            text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+        )
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
@@ -374,6 +378,7 @@ async def test_summary_request_goes_to_the_active_model_without_tools(tmp_path, 
         assert payload["model"] == "m"
         assert "tools" not in payload
         assert app._history[0]["summary"] == "server gist"
+        assert app._context_length == 64000
 
 
 async def test_quit_during_compaction_exits_without_compacting(tmp_path, monkeypatch):

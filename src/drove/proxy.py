@@ -210,7 +210,7 @@ def create_app(config: Config, config_path: Path | None = None) -> FastAPI:
         from drove.chat_models import model_catalog
 
         model_objects = await asyncio.to_thread(
-            model_catalog, config, set(manager.loaded_models), manager.loaded_contexts()
+            model_catalog, app.state.config, set(manager.loaded_models), manager.context_snapshot()
         )
         return JSONResponse({"object": "list", "data": model_objects})
 

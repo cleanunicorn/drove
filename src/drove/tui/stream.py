@@ -127,17 +127,17 @@ async def stream_chat_events(
             json=payload,
             headers=headers,
         ) as resp:
+            # A smaller window may cause the very first request after a restart to overflow.
+            window = resp.headers.get("x-drove-context-length", "")
+            if window.isascii() and window.isdecimal() and len(window) <= 10:
+                if length := int(window):
+                    yield {"kind": "context_length", "context_length": length}
             if resp.status_code != 200:
                 body = await resp.aread()
                 message = _http_error(resp.status_code, body)
                 if _is_context_overflow(body):
                     raise ContextOverflowError(message)
                 raise RuntimeError(message)
-            # The backend may have restarted with a different window since /v1/models.
-            window = resp.headers.get("x-drove-context-length", "")
-            if window.isascii() and window.isdecimal() and len(window) <= 10:
-                if length := int(window):
-                    yield {"kind": "context_length", "context_length": length}
             async for line in resp.aiter_lines():
                 # An error after the stream started: only a context overflow is raised.
                 if line.startswith(("error:", "data:")) and "error" in line:

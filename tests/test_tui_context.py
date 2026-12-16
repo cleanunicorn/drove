@@ -12,6 +12,7 @@ from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
 from drove.sessions import new_session
 from drove.tui import ChatApp, _compact_tokens, stream_chat_events
+from drove.tui.stream import ContextOverflowError
 
 
 def chat_app(tmp_path: Path) -> ChatApp:
@@ -107,7 +108,28 @@ async def test_reply_updates_the_window_in_the_open_chat(tmp_path, monkeypatch):
         assert app._should_auto_compact(pending=remaining_to_threshold)
 
 
-@pytest.mark.parametrize("window", ["0", "-1", "64000.0", "9" * 5000])
+async def test_overflow_reports_the_smaller_window_before_raising():
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            400,
+            headers={"X-Drove-Context-Length": "64000"},
+            json={"error": {"type": "exceed_context_size_error"}},
+        )
+    )
+    stream = stream_chat_events(
+        base_url="http://localhost:8080",
+        model="test-model",
+        messages=[],
+        client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+    )
+    events = []
+    with pytest.raises(ContextOverflowError):
+        async for event in stream:
+            events.append(event)
+    assert events == [{"kind": "context_length", "context_length": 64000}]
+
+
+@pytest.mark.parametrize("window", ["0", "-1", "64000.0", pytest.param("9" * 5000, id="oversized")])
 async def test_bad_window_header_does_not_disrupt_the_reply(window):
     transport = httpx.MockTransport(
         lambda request: httpx.Response(

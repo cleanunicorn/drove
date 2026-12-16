@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import httpx
 
 from drove.config import Config
 from drove.integrations import describe_model
 from drove.model_store import ModelStore
+
+if TYPE_CHECKING:
+    from drove.server_manager import LoadedContext
 
 
 @dataclass(frozen=True)
@@ -26,7 +30,7 @@ class CatalogError(ValueError):
 
 
 def model_catalog(
-    config: Config, loaded: set[str], contexts: dict[str, int] | None = None
+    config: Config, loaded: set[str], contexts: dict[str, LoadedContext] | None = None
 ) -> list[dict[str, object]]:
     """Describe every model without loading a backend; call off the event loop."""
     models: list[dict[str, object]] = []
@@ -58,7 +62,12 @@ def model_catalog(
                 if spec.reasoning:
                     capabilities.append("reasoning")
                 metadata["capabilities"] = capabilities
-                metadata["context_length"] = contexts.get(entry.name, spec.known_context_window)
+                context = contexts.get(entry.name)
+                metadata["context_length"] = (
+                    context.length
+                    if context is not None and context.matches(primary, config.models_dir)
+                    else spec.known_context_window
+                )
             else:
                 metadata["capabilities"] = []
         models.append(

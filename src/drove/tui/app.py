@@ -3171,7 +3171,8 @@ class ChatApp(App[None]):
                             if event["kind"] == "context_length":
                                 self._set_context_length(event["context_length"])
                                 self._update_status()
-                            elif event["kind"] == "usage":
+                                continue
+                            if event["kind"] == "usage":
                                 usage = event["usage"]
                             elif event["kind"] == "timings":
                                 timings = event["timings"]
@@ -3474,7 +3475,9 @@ class ChatApp(App[None]):
         chunks: list[str] = []
         async with aclosing(self._stream_summary(request, model)) as stream:
             async for event in stream:
-                if event["kind"] == "content":
+                if event["kind"] == "context_length":
+                    self._set_context_length(event["context_length"])
+                elif event["kind"] == "content":
                     chunks.append(event["chunk"])
         return "".join(chunks).strip()
 

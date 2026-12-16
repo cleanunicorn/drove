@@ -325,7 +325,7 @@ def advertised(c):
 
 async def test_local_commands_first_prompt_and_resume(tmp_path, endpoint):
     replies, requests = endpoint
-    replies.append({"content": "answer"})
+    replies.extend([{"content": "answer"}] * 2)
     async with agent(tmp_path) as c:
         sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
         names = advertised(c)
@@ -342,12 +342,16 @@ async def test_local_commands_first_prompt_and_resume(tmp_path, endpoint):
         assert "Use /autocompact" in await slash(c, sid, "/autocompact 110%")
         assert "75%" in await slash(c, sid, "/autocompact 75%")
         assert "off" in await slash(c, sid, "/autocompact off")
+        assert "beta" in await slash(c, sid, "/status")
+        assert "/compact" in await slash(c, sid, "/h")
         assert "demo" in await slash(c, sid, "/rename demo")
         assert "approvals enabled" in await slash(c, sid, "/permissions")
         assert "Unknown command" in await slash(c, sid, "/not-a-command")
         assert not requests
         await slash(c, sid, "//info")
         assert requests[0]["messages"] == [{"role": "user", "content": header + "\n/info"}]
+        await slash(c, sid, "/?")  # not a command name, so it reaches the model
+        assert requests[1]["messages"][-1] == {"role": "user", "content": "/?"}
         assert "15 of 4096" in await slash(c, sid, "/info")
         assert find_session(tmp_path / "sessions", sid).name == "demo"
         await c.request("session/close", sessionId=sid)

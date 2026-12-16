@@ -172,9 +172,15 @@ considers that model's conversations. `--continue` cannot be combined with
 `--resume` or `--system`. The chat's `-c` is `--continue`; the root `-c` before
 `chat` is still `--config`: `drove -c config.toml chat -c`.
 
-`/rename NAME` names the open conversation; the name replaces the first message as
-its title in the picker, `/info` and exports (an empty name in the picker's rename
-box restores the first message). `/fork` saves the conversation and continues in a
+After a reply, run `/title` to have the active model name the open conversation.
+It makes one extra request with a short text excerpt and no tools. Press **Esc**
+to cancel. If the response is interrupted, the current title stays in place.
+A successful request replaces the title in the picker, `/info`
+and exports without adding a chat turn. Run `/title` again to regenerate it, or
+use `/rename NAME` to set it yourself. Clear the name in the picker's rename box
+to restore the first message as the title.
+
+`/fork` saves the conversation and continues in a
 copy, named after it with " (fork)": the same model, endpoint and directory, while
 the original stays as it was in `/sessions`. Forking needs at least one message and
 an idle chat.

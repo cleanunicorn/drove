@@ -438,6 +438,7 @@ async def test_custom_commands_and_project_trust(tmp_path, endpoint):
     commands = tmp_path / "commands"
     commands.mkdir()
     (commands / "review.md").write_text("Review $ARGUMENTS")
+    (commands / "title.md").write_text("Suggest a title")
     (commands / "info.md").write_text("shadow")
     project = tmp_path / ".drove" / "commands"
     project.mkdir(parents=True)
@@ -448,12 +449,12 @@ async def test_custom_commands_and_project_trust(tmp_path, endpoint):
     (skill / "SKILL.md").write_text("---\nname: checks\ndescription: Check code\n---\nRun tests.")
     async with agent(tmp_path) as c:
         sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
-        assert "review" in advertised(c)
+        assert {"review", "title"} <= advertised(c)
         assert not {"checks", "project"} & advertised(c)
         assert "/skills project" in await slash(c, sid, "/skills")
         assert "beta" in await slash(c, sid, "/info")
         assert "Check code" in await slash(c, sid, "/skills project")
-        assert {"checks", "project"} <= advertised(c)
+        assert {"checks", "project", "title"} <= advertised(c)
         assert not requests
         await slash(c, sid, "/review this")
         assert requests[-1]["messages"][-1]["content"] == "Review this"

@@ -226,7 +226,7 @@ endpoint via `-e`).
 
 - **Chat:** searchable model picker (`/model`), image attachments (`/image` or
   drag-and-drop), reasoning controls (`/effort`, `/thinking`), search (`Ctrl+F`),
-  and context compaction (`/compact`).
+  model-generated session titles (`/title`), and context compaction (`/compact`).
 - **Code:** file and shell tools with granular approvals, `@` file mentions, `!cmd`
   shell passthrough, `/undo` and `/diff` backed by private git snapshots, per-directory
   sessions (`-c` / `-r`), custom slash commands and skills, and project

@@ -64,6 +64,7 @@ from drove.chat_images import (
     user_content,
 )
 from drove.chat_models import CatalogError
+from drove.chat_titles import collect_title, title_request
 from drove.compaction import (
     RESTATED,
     CompactionKind,
@@ -483,8 +484,8 @@ class ChatApp(App[None]):
         self._selection_screen: Screen[Any] | None = None
         self._auto_compact = True
         self._auto_compact_threshold = 0.8
-        self._compaction_task: asyncio.Task[str] | None = None
-        self._compaction_stopped = False
+        self._summary_task: asyncio.Task[str] | None = None
+        self._summary_stopped = False
         # Per-model /effort and /thinking choices; read where used, so a model switch
         # (picker, session load) needs no separate restore step.
         self._reasoning: dict[str, ChatReasoning] = {}
@@ -748,7 +749,7 @@ class ChatApp(App[None]):
                     if self._auto_compact
                     else "off"
                 ),
-                title=self._session.title if self._has_turns() else "",
+                title=self._session.title if self._session.name or self._has_turns() else "",
                 messages=sum(1 for m in self._history if m.get("role") in {"user", "assistant"}),
                 queued=len(self._queue),
                 allow_all=self._allow_all,
@@ -1228,6 +1229,7 @@ class ChatApp(App[None]):
             "/clear",
             "/sessions",
             "/model",
+            "/title",
             "/fork",
         }:
             await self._show_note("Wait for the command to finish, or stop it with Esc, first.")
@@ -1387,6 +1389,11 @@ class ChatApp(App[None]):
                 await self._show_note(f"Could not save the session: {error}")
             else:
                 await self._show_note(f"Session saved  ({self._session.id})")
+
+        elif cmd == "/title":
+            await self._generate_title()
+            if not self._quit_requested:
+                await self._dispatch_queued()
 
         elif cmd == "/rename":
             await self._rename(arg)
@@ -1575,21 +1582,49 @@ class ChatApp(App[None]):
             return "Warning: could not save it; it applies until you quit."
         return None
 
-    def _save_current(self) -> None:
-        """Save the open conversation, including a reply still being written."""
+    def _save_current(self, *, touch: bool = True) -> None:
+        """Save the open conversation. Saving a live draft always counts as activity."""
         import drove.tui as _tui
 
         if self._turn is not None and self._turn.session is self._session:
             self._save_turn(self._turn, include_draft=True)
         else:
-            _tui.save_session(self._sessions_dir, self._session)
+            _tui.save_session(self._sessions_dir, self._session, touch=touch)
+
+    async def _generate_title(self) -> None:
+        if self.is_generating:
+            await self._show_note("Wait for the reply or stop it before generating a title.")
+            return
+        if not self._session.message_count:
+            await self._show_note("Send a message before generating a title.")
+            return
+
+        previous = self._session.name
+        self.is_generating = True
+        try:
+            result = await self._run_summary(title_request(self._history), self._model, title=True)
+            if result is None:
+                await self._show_note("Title generation stopped.")
+            elif self._session.name != previous:
+                await self._show_note("Kept the name you set while the title was generating.")
+            else:
+                await self._rename(result)
+        except Exception as error:
+            await self._show_note(
+                f"Could not generate a title: {_chat_error(error, self._base_url)}"
+            )
+        finally:
+            self.is_generating = False
+            self._update_status()
+            if self._quit_requested:
+                self.exit()
 
     async def _rename(self, name: str) -> None:
         previous = self._session.name
         self._session.name = validate_session_name(name)
         if self._session.message_count > 0:
             try:
-                self._save_current()
+                self._save_current(touch=False)
             except Exception as error:
                 self._session.name = previous
                 await self._show_note(f"Could not save the new name: {error}")
@@ -2587,10 +2622,10 @@ class ChatApp(App[None]):
 
     def action_stop_generation(self) -> None:
         self._hide_autocomplete()
-        task = self._compaction_task
+        task = self._summary_task
         if task is not None and not task.done():
             self._learn_hint("stop")
-            self._compaction_stopped = True
+            self._summary_stopped = True
             self._queue_paused = True
             task.cancel()
             self._update_status()
@@ -3439,7 +3474,7 @@ class ChatApp(App[None]):
         messages: list[dict[str, Any]],
         model: str | None = None,
     ) -> AsyncGenerator[dict[str, Any]]:
-        """Stream a compaction summary without tool definitions.
+        """Stream a summary or title without tool definitions.
 
         *model* is the running turn's model inside a turn (asking another model could
         evict the loaded one); the active model otherwise.
@@ -3453,6 +3488,8 @@ class ChatApp(App[None]):
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
             tools=False,
+            request_options=self._reasoning_options(model or self._model),
+            report_completion=True,
         ):
             yield event
 
@@ -3471,15 +3508,39 @@ class ChatApp(App[None]):
             self._auto_compact_threshold,
         )
 
-    async def _collect_summary(self, request: list[dict[str, Any]], model: str | None) -> str:
+    async def _collect_summary(
+        self, request: list[dict[str, Any]], model: str | None, *, title: bool
+    ) -> str:
         chunks: list[str] = []
         async with aclosing(self._stream_summary(request, model)) as stream:
+            if title:
+                return await collect_title(stream)
             async for event in stream:
                 if event["kind"] == "context_length":
                     self._set_context_length(event["context_length"])
                 elif event["kind"] == "content":
                     chunks.append(event["chunk"])
         return "".join(chunks).strip()
+
+    async def _run_summary(
+        self, request: list[dict[str, Any]], model: str | None, *, title: bool = False
+    ) -> str | None:
+        """Run a tool-free request that Esc can stop without cancelling the chat worker."""
+        self._summary_stopped = False
+        task = asyncio.create_task(
+            self._collect_summary(request, model, title=title),
+            name="Generating title…" if title else "Compacting…",
+        )
+        self._summary_task = task
+        self._update_status()
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if not self._summary_stopped:
+                raise
+            return None
+        finally:
+            self._summary_task = None
 
     async def _request_summary(
         self,
@@ -3491,21 +3552,11 @@ class ChatApp(App[None]):
     ) -> str | None:
         """The model's summary of ``history[span]``, or None when it failed or was stopped.
 
-        Esc cancels the request (``_compaction_stopped`` then tells why). A failure
+        Esc cancels the request (``_summary_stopped`` then tells why). A failure
         between turns pauses queued messages; inside a turn the reply carries on.
         """
-        self._compaction_stopped = False
-        task = asyncio.create_task(self._collect_summary(summary_request(history, span), model))
-        self._compaction_task = task
-        self._update_status()
         try:
-            summary = await task
-        except asyncio.CancelledError:
-            task.cancel()
-            if not self._compaction_stopped:
-                raise
-            await self._show_note("Compaction stopped; the conversation is unchanged.")
-            return None
+            summary = await self._run_summary(summary_request(history, span), model)
         except Exception as error:
             reason = f"Could not compact: {_chat_error(error, self._base_url)}"
             if in_turn:
@@ -3514,8 +3565,9 @@ class ChatApp(App[None]):
                 self._queue_paused = True
                 await self.query_one("#messages").mount(Message("error", reason))
             return None
-        finally:
-            self._compaction_task = None
+        if summary is None:
+            await self._show_note("Compaction stopped; the conversation is unchanged.")
+            return None
         if not summary:
             empty = "The model returned an empty summary; nothing was compacted."
             if in_turn:
@@ -3601,7 +3653,7 @@ class ChatApp(App[None]):
         )
         self._update_status()
         if summary is None:
-            if self._compaction_stopped:
+            if self._summary_stopped:
                 turn.stop_requested = True
             else:
                 turn.auto_compact_failed = True
@@ -3891,8 +3943,8 @@ class ChatApp(App[None]):
         phase_text = ""
         if self.is_generating and self._turn is not None:
             phase_text = activity = _phase_text(self._turn)
-        if self._compaction_task is not None:
-            activity = "Stopping…" if self._compaction_stopped else "Compacting…"
+        if self._summary_task is not None:
+            activity = "Stopping…" if self._summary_stopped else self._summary_task.get_name()
         preparing = self._turn.preparing if self._turn is not None else []
         writing = next((e for e in reversed(preparing) if e.state == "preparing"), None)
         if writing is not None:

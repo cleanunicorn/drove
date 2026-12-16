@@ -1,13 +1,18 @@
-"""Chat session commands: directory tracking, /rename, /fork, /export and the picker filter."""
+"""Chat session commands, directory tracking and the picker filter."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 import pytest
 from textual.widgets import DataTable, Input
 
+from drove.chat_models import ChatModel
+from drove.chat_titles import title_request
 from drove.sessions import (
     latest_session,
     list_all_sessions,
@@ -102,8 +107,226 @@ async def test_rename_persists_and_shows_in_the_picker_after_restart(
         await worker.wait()
 
 
-@pytest.mark.parametrize("draft", ["/rename", "/rename two\nlines", "/fork now"])
-async def test_invalid_rename_or_fork_keeps_the_draft(tmp_path: Path, project: Path, draft: str):
+@pytest.mark.parametrize(
+    "ending",
+    ["data: [DONE]\n\n", 'data: {"choices":[{"finish_reason":"stop"}]}\n\n'],
+    ids=["done", "finish-reason"],
+)
+async def test_title_uses_active_model_and_saves_only_the_name(
+    tmp_path, project, monkeypatch, ending
+):
+    app = started(tmp_path)
+    app._api_key = "test-key"
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        deltas = [
+            {"reasoning_content": "think"},
+            {"content": 'Title: "Release'},
+            {"content": ' plan"'},
+        ]
+        data = "".join(
+            "data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n" for delta in deltas
+        )
+        return httpx.Response(200, text=data + ending)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    before = list(app._history)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        models = [ChatModel("m"), ChatModel("other")]
+        with patch("drove.tui.fetch_models_async", return_value=models):
+            worker = app.run_worker(app._dispatch_command("/model"))
+            await pilot.pause()
+            await pilot.press("down", "enter")
+            await worker.wait()
+        assert app._model == "other"
+        await app._dispatch_command("/thinking off")
+        app._session.updated_at = "2025-01-02T00:00:00"
+        app._last_usage = {"total_tokens": 123}
+        # Enter on /ti has always selected /tips. It must not replace a saved name.
+        await pilot.press("/", "t", "i")
+        assert app._highlighted_option() == "/tips"
+        await pilot.press("t")
+        assert app._highlighted_option() == "/title"
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        assert "Conversation: Release plan" in app._details_text()
+        assert app._history == before
+        assert app._last_usage == {"total_tokens": 123}
+        assert not app.is_generating
+    [request] = requests
+    assert str(request.url) == f"{ENDPOINT}/v1/chat/completions"
+    assert request.headers["Authorization"] == "Bearer test-key"
+    payload = json.loads(request.content)
+    assert payload["model"] == "other" and "tools" not in payload
+    assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+    instruction, excerpt = payload["messages"]
+    assert instruction["role"] == "system" and "title" in instruction["content"]
+    assert "first question" in excerpt["content"] and "first answer" in excerpt["content"]
+    saved = latest_session(tmp_path, "other")
+    assert saved is not None and saved.name == "Release plan"
+    assert saved.updated_at == "2025-01-02T00:00:00"
+    assert saved.messages == before
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        pytest.param("", id="early-eof"),
+        pytest.param('data: {"error":{"message":"backend interrupted"}}', id="error-object"),
+        pytest.param('error: {"message":"backend interrupted"}', id="llama-error"),
+        pytest.param('event: error\ndata: {"message":"backend interrupted"}', id="sse-error"),
+        pytest.param(
+            'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"error":"interrupted"}',
+            id="error-after-stop",
+        ),
+        pytest.param('data: {"choices":[{"delta":{},"finish_reason":"length"}]}', id="length"),
+        pytest.param('data: {"choices":[{"delta":{},"finish_reason":"error"}]}', id="failed"),
+        pytest.param('data: {"choices":', id="broken-json"),
+    ],
+)
+async def test_interrupted_title_preserves_saved_name(tmp_path, project, monkeypatch, ending):
+    app = started(tmp_path)
+    body = 'data: {"choices":[{"delta":{"content":"Rele"}}]}\n\n'
+    if ending:
+        body += f"{ending}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient", lambda **kwargs: client(transport=transport, **kwargs)
+    )
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await app._dispatch_command("/rename Original")
+        await app._dispatch_command("/title")
+        assert "Could not generate a title" in last_note(app)
+        assert not app.is_generating
+        assert app._session.name == "Original"
+    saved = latest_session(tmp_path, "m")
+    assert saved is not None and saved.name == "Original"
+
+
+def test_title_excerpt_keeps_summary_and_recent_text_without_tool_or_image_data():
+    history = [
+        {"role": "system", "content": "private instructions", "summary": "earlier topic"},
+        *[{"role": "assistant", "content": "x" * 10000} for _ in range(10)],
+        {"role": "user", "content": [{"type": "image", "name": "photo", "asset": "private"}]},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "private"}]},
+        {"role": "tool", "content": "private output"},
+        {"role": "user", "typed": "follow-up", "content": "follow-up and private shell output"},
+        {"role": "assistant", "content": "latest answer", "thinking": "private thoughts"},
+    ]
+    text = title_request(history)[1]["content"]
+    assert "earlier topic" in text and "latest answer" in text and "follow-up" in text
+    assert "[image: photo]" in text and "private" not in text
+    assert len(text) < 4000
+
+
+@pytest.mark.parametrize("output", ["", "two\nlines", "bad\x1btitle", "x" * 121, "x" * 250, None])
+async def test_title_failure_preserves_existing_name(tmp_path, project, monkeypatch, output):
+    app = started(tmp_path)
+
+    async def stream(messages, model):
+        if output is None:
+            raise RuntimeError("offline")
+        yield {"kind": "content", "chunk": output}
+        yield {"kind": "done"}
+
+    monkeypatch.setattr(app, "_stream_summary", stream)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        await app._dispatch_command("/rename Original")
+        await app._dispatch_command("/title")
+        assert "Could not generate a title" in last_note(app)
+        assert not app.is_generating
+        assert app._session.name == "Original"
+    saved = latest_session(tmp_path, "m")
+    assert saved is not None and saved.name == "Original"
+
+
+async def test_title_after_compaction_updates_the_pane_and_can_be_regenerated(
+    tmp_path, project, monkeypatch
+):
+    app = started(tmp_path)
+    replies = iter(["Earlier discussion", "First title", "Second title"])
+    requests = []
+
+    async def stream(messages, model):
+        requests.append(messages)
+        yield {"kind": "content", "chunk": next(replies)}
+        yield {"kind": "done"}
+
+    monkeypatch.setattr(app, "_stream_summary", stream)
+    async with app.run_test(size=(140, 32)) as pilot:
+        await replayed(app, pilot)
+        await app._dispatch_command("/pane on")
+        await app._dispatch_command("/compact")
+        await app._dispatch_command("/title")
+        assert "Earlier discussion" in requests[1][1]["content"]
+        assert "First title" in app.query_one("#pane-conversation").render().plain
+        await app._dispatch_command("/title")
+        assert app._session.name == "Second title"
+        assert app._history == [{"role": "system", "content": "", "summary": "Earlier discussion"}]
+
+
+async def test_title_needs_a_message_and_can_be_stopped(tmp_path, project, monkeypatch):
+    app = ChatApp(ENDPOINT, "m", tmp_path, None)
+    pending = asyncio.Event()
+
+    async def stream(messages, model):
+        pending.set()
+        yield {"kind": "content", "chunk": "partial"}
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(app, "_stream_summary", stream)
+    async with app.run_test() as pilot:
+        await app._dispatch_command("/title")
+        assert "Send a message" in last_note(app)
+        assert not pending.is_set()
+        await send(app, pilot, "first question")
+        worker = app.run_worker(app._dispatch_command("/title"))
+        await asyncio.wait_for(pending.wait(), 2)
+        assert app.is_generating
+        assert app.query_one("#activity-label").render().plain == "Generating title…"
+        await app._dispatch_command("/title")
+        assert "Wait for the reply" in last_note(app)
+        await pilot.press("escape")
+        await worker.wait()
+        assert "Title generation stopped" in last_note(app)
+        assert not app.is_generating
+        assert app._session.name is None
+
+
+async def test_manual_rename_wins_while_title_is_pending(tmp_path, project, monkeypatch):
+    app = started(tmp_path)
+    pending = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stream(messages, model):
+        pending.set()
+        await release.wait()
+        yield {"kind": "content", "chunk": "Generated"}
+        yield {"kind": "done"}
+
+    monkeypatch.setattr(app, "_stream_summary", stream)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        worker = app.run_worker(app._dispatch_command("/title"))
+        await asyncio.wait_for(pending.wait(), 2)
+        await app._dispatch_command("/rename Manual")
+        release.set()
+        await worker.wait()
+        assert app._session.name == "Manual"
+
+
+@pytest.mark.parametrize("draft", ["/rename", "/rename two\nlines", "/fork now", "/title now"])
+async def test_invalid_session_command_keeps_the_draft(tmp_path: Path, project: Path, draft: str):
     app = started(tmp_path)
     async with app.run_test() as pilot:
         await pilot.pause()  # let the saved exchange replay first

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.41.0 (2026-12-16)
+
 ### Added
 
 - Added aliases for chat commands, such as `/resume` and `/history` for `/sessions`,

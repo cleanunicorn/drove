@@ -1,6 +1,7 @@
 """Slash command rules shared by terminal chat and ACP."""
 
 import math
+from collections.abc import Container
 from typing import Any
 
 from drove.chat_extensions import CustomCommand, Skill, expand_command, skill_message
@@ -28,6 +29,7 @@ COMMANDS = {
     "/image": "/image PATH — attach an image · /image clear",
     "/theme": "/theme [name] — pick a theme with live preview, or set one",
     "/tips": "/tips [off] — restart guidance or hide all tips",
+    "/title": "Generate a new conversation title with the active model",
     "/skills": "List skills the model can use",
     "/undo": "/undo [N] — restore files and rewind the last N messages",
     "/diff": "/diff [all] — file changes since your last message (or session start)",
@@ -92,12 +94,12 @@ def candidates(
 
 
 def custom_entries(
-    project: ProjectContext | None, include_project: bool
+    project: ProjectContext | None, include_project: bool, *, reserved: Container[str] = COMMANDS
 ) -> dict[str, CustomCommand | Skill]:
     entries: dict[str, CustomCommand | Skill] = {}
     for item in candidates(project, include_project):
         key = f"/{item.name}"
-        if key not in COMMANDS:
+        if key not in reserved:
             entries.setdefault(key, item)
     return entries
 

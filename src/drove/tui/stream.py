@@ -97,11 +97,14 @@ async def stream_chat_events(
     client_factory: Any = None,
     tools: bool = True,
     request_options: Mapping[str, Any] | None = None,
+    report_completion: bool = False,
 ) -> AsyncGenerator[dict[str, Any]]:
     """Yield event dicts for context_length, thinking, content, tool_call, usage, and timings.
 
     *tools* False omits the tool definitions (used for compaction summaries).
     *request_options* adds top-level fields (reasoning controls) to the request body.
+    *report_completion* adds a final "done" event only for a clean, explicit end.
+    Callers saving generated metadata can then distinguish success from a partial reply.
     """
     payload: dict[str, Any] = {
         "model": model,
@@ -138,7 +141,14 @@ async def stream_chat_events(
                 if _is_context_overflow(body):
                     raise ContextOverflowError(message)
                 raise RuntimeError(message)
+            # Some providers send [DONE] even after reporting a failure.
+            finished = failed = False
             async for line in resp.aiter_lines():
+                if report_completion and (
+                    line.startswith("error:")
+                    or (line.startswith("event:") and line[6:].strip() == "error")
+                ):
+                    failed = True
                 # An error after the stream started: only a context overflow is raised.
                 if line.startswith(("error:", "data:")) and "error" in line:
                     payload_text = line.split(":", 1)[1].strip()
@@ -150,9 +160,14 @@ async def stream_chat_events(
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    finished = True
                     break
                 try:
                     obj = json.loads(data)
+                    if report_completion and (
+                        obj.get("error") is not None or obj.get("type") == "error"
+                    ):
+                        failed = True
                     usage = obj.get("usage")
                     if isinstance(usage, dict):
                         yield {
@@ -180,15 +195,22 @@ async def stream_chat_events(
                     if not obj.get("choices"):
                         continue
                     choice = obj["choices"][0]
-                    if choice.get("finish_reason") in ("length", "content_filter"):
+                    reason = choice.get("finish_reason")
+                    if report_completion and reason is not None:
+                        if reason == "stop":
+                            finished = True
+                        else:
+                            failed = True
+                    if reason in ("length", "content_filter"):
                         yield {
                             "kind": "stop_reason",
-                            "reason": "max_tokens"
-                            if choice["finish_reason"] == "length"
-                            else "refusal",
+                            "reason": "max_tokens" if reason == "length" else "refusal",
                         }
+                    if reason is not None and "delta" not in choice:
+                        continue  # Some endpoints send a standalone finish reason.
                     delta = choice["delta"]
                     if delta.get("refusal"):
+                        failed = True
                         yield {"kind": "stop_reason", "reason": "refusal"}
                         yield {"kind": "content", "chunk": delta["refusal"]}
 
@@ -209,4 +231,7 @@ async def stream_chat_events(
                             "arguments": tc.get("function", {}).get("arguments", ""),
                         }
                 except KeyError, json.JSONDecodeError:
+                    failed = True
                     continue
+            if report_completion and finished and not failed:
+                yield {"kind": "done"}

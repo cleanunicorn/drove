@@ -42,6 +42,7 @@ _BUILTINS = {
     "rename": ("Name the saved Drove session", "NAME"),
     "permissions": ("Show tool permission mode and grant count", ""),
 }
+_RESERVED = frozenset(f"/{name}" for name in _BUILTINS)
 
 
 class SlashCommands:
@@ -59,7 +60,7 @@ class SlashCommands:
             remembered=config.chat_project_context,
         )
         self.include_project = self.project.remembered == "always"
-        self.entries = custom_entries(self.project, self.include_project)
+        self.entries = custom_entries(self.project, self.include_project, reserved=_RESERVED)
 
     async def advertise(self) -> None:
         roots = tuple(
@@ -193,7 +194,7 @@ class SlashCommands:
         if name == "skills":
             if arg == "project":
                 self.include_project = True
-                self.entries = custom_entries(self.project, True)
+                self.entries = custom_entries(self.project, True, reserved=_RESERVED)
                 await self.advertise()
             elif arg:
                 return "Use /skills or /skills project."

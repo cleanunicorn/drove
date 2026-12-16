@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.42.0 (2026-12-16)
+
 ### Fixed
 
 - The context meter, side pane and Info no longer go blank after a compaction:

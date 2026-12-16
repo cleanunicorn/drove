@@ -80,6 +80,7 @@ class Session:
         *,
         cwd: str | None = None,
         name: str | None = None,
+        context_tokens: int | None = None,
     ) -> None:
         self.model = model
         self.id = session_id
@@ -93,6 +94,9 @@ class Session:
         # Directory the chat was started in: used to match and display, never as a tool root.
         self.cwd = validate_session_cwd(cwd) if cwd is not None else None
         self.name = validate_session_name(name) or None if name is not None else None
+        #: Tokens in context through the latest assistant message, as last reported (or
+        #: estimated after a compaction); a resumed chat shows it until its next reply.
+        self.context_tokens = context_tokens
         #: Image bytes by asset name: attached this run, or already read from disk.
         self.assets: dict[str, bytes] = {}
         now = datetime.now().isoformat(timespec="seconds")
@@ -148,6 +152,8 @@ class Session:
             data["cwd"] = self.cwd
         if self.name is not None:
             data["name"] = self.name
+        if self.context_tokens is not None:
+            data["context_tokens"] = self.context_tokens
         # Tool results are capped here too, so a saved session never holds a larger one.
         data["messages"] = cap_tool_messages(self.messages)
         # Written only once a compaction happens, so other session files keep their bytes.
@@ -253,6 +259,7 @@ def fork_session(session: Session, sessions_dir: Path | None = None) -> Session:
         compactions=copy.deepcopy(session.compactions),
         cwd=session.cwd,
         name=fork_name(session.title),
+        context_tokens=session.context_tokens,
     )
     if sessions_dir is not None:
         for asset in referenced_assets(fork.messages):
@@ -363,6 +370,12 @@ def save_session(sessions_dir: Path, session: Session, *, touch: bool = True) ->
     write_text_atomic(path, text)
 
 
+def _optional_count(data: dict[str, Any], key: str) -> int | None:
+    """A non-negative integer under *key*, or None; a hint, so a bad value is dropped."""
+    value = data.get(key)
+    return value if type(value) is int and value >= 0 else None
+
+
 def _optional_str(data: dict[str, Any], key: str) -> str | None:
     value = data.get(key)
     if value is not None and not isinstance(value, str):
@@ -463,6 +476,7 @@ def load_session(path: Path) -> Session:
         compactions=compactions,
         cwd=_optional_str(data, "cwd"),
         name=_optional_str(data, "name"),
+        context_tokens=_optional_count(data, "context_tokens"),
     )
 
 

@@ -904,3 +904,15 @@ def test_deleting_an_image_session_removes_its_assets(tmp_path: Path) -> None:
     save_session(tmp_path, session)
     assert delete_session(tmp_path, session) is True
     assert list((tmp_path / "m").iterdir()) == []
+
+
+def test_context_tokens_round_trip_and_bad_values_are_dropped(tmp_path: Path) -> None:
+    session = new_session("m", None)
+    assert "context_tokens" not in session.to_dict()
+    session.context_tokens = 1234
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(session.to_dict()), encoding="utf-8")
+    assert load_session(path).context_tokens == 1234
+    for bad in (-1, "12", 1.5, True):
+        path.write_text(json.dumps({**session.to_dict(), "context_tokens": bad}), encoding="utf-8")
+        assert load_session(path).context_tokens is None

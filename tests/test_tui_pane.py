@@ -819,3 +819,17 @@ async def test_stop_after_a_tool_round_clears_its_interim_stats(tmp_path, monkey
         reply = text(app, "#pane-reply")
         assert reply.startswith("Stopped ")
         assert "tok/s" not in reply and "chunks/s" not in reply and "tokens" not in reply
+
+
+async def test_gauge_marks_an_estimate_after_compaction(tmp_path):
+    app = chat_app(tmp_path)
+    async with app.run_test(size=WIDE) as pilot:
+        await app._dispatch_command("/pane on")
+        await settle(pilot)
+        state = PaneState(model="m", context_used=300, context_estimated=True, context_total=1000)
+        pane(app).show(state)
+        await settle(pilot)
+        assert text(app, "#pane-context").startswith(
+            "~300 / 1,000 tokens\nEstimated after compaction"
+        )
+        assert app.query_one("#pane-gauge").display

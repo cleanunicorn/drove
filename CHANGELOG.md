@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The context meter, side pane and Info no longer go blank after a compaction:
+  they show an estimate of the remaining use, marked with `~`, until the next
+  reply reports real token counts. A resumed session shows the context use
+  saved with it the same way, and a second compaction before any reply counts
+  tool output added since the first.
+
 ## v0.41.0 (2026-12-16)
 
 ### Added

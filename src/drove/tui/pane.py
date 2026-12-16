@@ -39,6 +39,8 @@ class PaneState:
     model: str
     reasoning: str = ""
     context_used: int | None = None
+    #: The use is estimated after a compaction, not reported by the endpoint.
+    context_estimated: bool = False
     context_total: int | None = None
     auto_compact: str = "off"
     title: str = ""
@@ -88,6 +90,7 @@ class SidePane(VerticalScroll, can_focus=False):
 
     def show(self, state: PaneState) -> None:
         used, total = state.context_used, state.context_total
+        approx = "~" if state.context_estimated else ""
         gauge = self.query_one("#pane-gauge", Label)
         if used is not None and total:
             fraction = used / total
@@ -95,16 +98,18 @@ class SidePane(VerticalScroll, can_focus=False):
             gauge.update(f"{gauge_bar(fraction)} {fraction:.0%}")
             gauge.display = True
             gauge.set_class(fraction >= GAUGE_WARN_FRACTION, "-warn")
-            context = f"{_tokens(used)} / {_tokens(total)} tokens"
+            context = f"{approx}{_tokens(used)} / {_tokens(total)} tokens"
         elif used is not None:
             gauge.display = False
-            context = f"{_tokens(used)} tokens · size unknown"
+            context = f"{approx}{_tokens(used)} tokens · size unknown"
         elif total:
             gauge.display = False
             context = f"Not reported yet\nWindow {_tokens(total)} tokens"
         else:
             gauge.display = False
             context = "Not reported yet"
+        if approx and used is not None:
+            context += "\nEstimated after compaction"
         self.query_one("#pane-context", Label).update(
             f"{context}\nAuto-compact {state.auto_compact}"
         )

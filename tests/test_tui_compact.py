@@ -923,8 +923,41 @@ async def test_a_second_compaction_estimates_from_the_first(tmp_path, monkeypatc
     async with app.run_test() as pilot:
         await replayed(app, pilot)
         app._last_usage = {}
-        app._context_estimate = 4000
+        app._set_context_estimate(4000)
         used, after = app._estimate_compaction([app._history[0]])
         assert used == 4000 and 0 < after < 4000
-        app._context_estimate = None
+        # Tool output added since the first compaction counts toward the second.
+        app._history.append({"role": "tool", "tool_call_id": "x", "content": "r" * 4000})
+        used, _ = app._estimate_compaction([app._history[0]])
+        assert 4900 < used < 5100
+        app._set_context_estimate(None)
         assert app._estimate_compaction([app._history[0]]) is None
+
+
+async def test_resumed_session_shows_its_saved_context_use(tmp_path):
+    session = new_session("m", "be brief", endpoint=ENDPOINT)
+    session.messages += tool_turn(1)
+    session.context_tokens = 7000
+    app = ChatApp(ENDPOINT, "m", tmp_path, None, resume_session=session)
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        assert app._context_is_estimate()
+        assert app._context_shown() == 7000
+        assert app.query_one("#ctx-meter").has_class("visible")
+
+
+async def test_saved_session_keeps_context_use_for_a_resume(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
+    monkeypatch.setattr(
+        app, "_stream_chat", recording_chat({"prompt_tokens": 1500, "completion_tokens": 20})
+    )
+    async with app.run_test() as pilot:
+        await replayed(app, pilot)
+        app._last_usage = {"prompt_tokens": 9000, "completion_tokens": 1000}
+        await command(app, pilot, "/compact")
+        estimate = app._context_shown()
+        assert estimate is not None and estimate < 10_000
+        assert load_session(next(tmp_path.rglob("*.json"))).context_tokens == estimate
+        await command(app, pilot, "continue")
+    assert load_session(next(tmp_path.rglob("*.json"))).context_tokens == 1520

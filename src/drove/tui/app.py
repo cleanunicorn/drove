@@ -69,6 +69,7 @@ from drove.chat_images import (
 from drove.chat_models import CatalogError
 from drove.chat_titles import collect_title, title_request
 from drove.compaction import (
+    CHARS_PER_TOKEN,
     RESTATED,
     CompactionKind,
     apply_summary,
@@ -384,6 +385,11 @@ def _output_tail(output: str) -> str:
     return shown
 
 
+def _request_chars(history: list[dict[str, Any]]) -> int:
+    """Characters *history* adds to a request, to scale and extend token estimates."""
+    return len(json.dumps([outgoing_message(m) for m in history], ensure_ascii=False))
+
+
 class ChatApp(App[None]):
     async def push_screen_wait(self, screen: ModalScreen[Any]) -> Any:  # type: ignore[override]
         """Await this modal without leaving a callback or screen behind on cancellation."""
@@ -468,8 +474,10 @@ class ChatApp(App[None]):
         self._last_gen_tps: float | None = None
         self._last_ttft: float | None = None
         self._last_usage: dict[str, int] = {}
-        # Context use estimated after a compaction, shown until the next reply reports it.
+        # Context use estimated after a compaction or a resume, shown until the next reply
+        # reports it, and the request characters of the history it describes.
         self._context_estimate: int | None = None
+        self._context_estimate_chars = 0
         self._context_length: int | None = None
         self._context_request = 0
         self._tool_seconds = 0
@@ -572,6 +580,7 @@ class ChatApp(App[None]):
             self._session = resume_session
             self._system_prompt = resume_session.system_prompt
             self._history = cap_tool_messages(resume_session.messages)
+            self._restore_context_estimate()
         else:
             self._session = new_session(
                 model,
@@ -1782,6 +1791,8 @@ class ChatApp(App[None]):
                 self.query_one(Transcript).follow()
                 await self._maybe_ask_project_context()
             else:
+                # Counted by the old model's tokenizer: not a figure to resume with.
+                counted, self._session.context_tokens = self._session.context_tokens, None
                 try:
                     relocate_session(
                         self._sessions_dir,
@@ -1790,6 +1801,7 @@ class ChatApp(App[None]):
                         save_fn=_tui.save_session,
                     )
                 except OSError, ValueError:
+                    self._session.context_tokens = counted
                     await self._show_note(
                         "Could not save this conversation. Model was not changed."
                     )
@@ -1895,6 +1907,8 @@ class ChatApp(App[None]):
         self._history = history[:index]
         self._session.messages = self._history
         self._session.compactions = compactions
+        # The saved count described the longer conversation; a resume would overstate it.
+        self._session.context_tokens = None
         try:
             _tui.save_session(self._sessions_dir, self._session)
         except (OSError, ValueError) as error:
@@ -1977,6 +1991,7 @@ class ChatApp(App[None]):
         self._history = cap_tool_messages(session.messages)
         self._shell_context.clear()
         self._reset_last_reply_metrics()
+        self._restore_context_estimate()
         if model_changed:
             self._context_length = None
             self.run_worker(self._refresh_context_length(), exit_on_error=False)
@@ -3318,8 +3333,7 @@ class ChatApp(App[None]):
                 last_timings = timings
                 turn.bubble.finish_thinking()
                 if not tool_calls:
-                    self._last_usage = usage
-                    self._context_estimate = None
+                    self._record_usage(usage)
                     self._update_status()
                     self._commit_draft(turn)
                     successful = True
@@ -3726,23 +3740,38 @@ class ChatApp(App[None]):
 
         The last reported context use is scaled by the share of request characters
         *new_history* keeps; real token counts arrive with the next reply. Without a
-        report since an earlier compaction, that compaction's estimate is the base.
+        report since an earlier compaction or a resume, that estimate is the base.
         """
+        before = _request_chars(self._history)
         used = _context_used(self._last_usage)
         if used is not None:
             # Tool results appended since that report are in the history too.
             used += pending_tokens(self._history)
-        else:
-            used = self._context_estimate
+        elif self._context_estimate is not None:
+            # Whatever the history gained since that estimate, tool output included.
+            grown = max(0, before - self._context_estimate_chars)
+            used = self._context_estimate + grown // CHARS_PER_TOKEN
         if used is None:
             return None
-
-        def chars(history: list[dict[str, Any]]) -> int:
-            return len(json.dumps([outgoing_message(m) for m in history], ensure_ascii=False))
-
-        before = chars(self._history)
-        after = round(used * chars(new_history) / before) if before else used
+        after = round(used * _request_chars(new_history) / before) if before else used
         return used, min(used, after)
+
+    def _record_usage(self, usage: dict[str, int]) -> None:
+        """Take a reply's reported usage: it replaces any estimate and is saved for resumes."""
+        self._last_usage = usage
+        self._context_estimate = None
+        session = self._turn.session if self._turn is not None else self._session
+        session.context_tokens = _context_used(usage)
+
+    def _set_context_estimate(self, tokens: int | None) -> None:
+        self._context_estimate = tokens
+        self._context_estimate_chars = _request_chars(self._history) if tokens is not None else 0
+
+    def _restore_context_estimate(self) -> None:
+        """Show a resumed session's saved context use, plus tool output it ends with."""
+        saved = self._session.context_tokens
+        if saved is not None:
+            self._set_context_estimate(saved + pending_tokens(self._history))
 
     def _context_shown(self) -> int | None:
         """Tokens in context for the meters: the last report, else a post-compaction estimate."""
@@ -3782,7 +3811,8 @@ class ChatApp(App[None]):
         self._session.compactions.append(record)
         # Usage described the old history: the meters show an estimate until the next reply.
         self._last_usage = {}
-        self._context_estimate = estimate[1] if estimate is not None else None
+        self._set_context_estimate(estimate[1] if estimate is not None else None)
+        self._session.context_tokens = self._context_estimate
         self._update_status()
         await self._show_note(note)
         try:
@@ -3865,7 +3895,7 @@ class ChatApp(App[None]):
         self._last_speed = self._last_prompt_tps = self._last_gen_tps = None
         self._last_ttft = self._last_reply_at = None
         self._last_usage = {}
-        self._context_estimate = None
+        self._set_context_estimate(None)
 
     def _publish_request_stats(
         self,
@@ -3883,8 +3913,7 @@ class ChatApp(App[None]):
         Writing the calls is generation too, so its speed is real; the turn's final request
         replaces these figures when it finishes.
         """
-        self._last_usage = usage
-        self._context_estimate = None
+        self._record_usage(usage)
         # After tool calls the prompt is mostly cached; its prompt speed misleads.
         self._last_prompt_tps = None if after_tools else timings.get("prompt_per_second")
         self._last_gen_tps = _generation_tps(timings, usage, req_first, req_end)

@@ -381,11 +381,13 @@ limit immediately. Selecting the active model again in `/model` refreshes
 the catalog value without clearing the conversation or token counts.
 If the size is unknown, the header shows the raw count, such as `ctx 3.2k`.
 If the reply reported no token usage, the meter is hidden.
-It resets on `/new`, `/clear`, a model switch, a session
-resume, and a stopped or failed reply, and returns with the next reply.
-After a [compaction](#compacting-the-context) the meter, the side pane and Info show
-an estimate marked with `~`, such as `~3.2k / 64k tokens`, until the next reply
-reports real counts.
+It resets on `/new`, `/clear`, a model switch, and a stopped or failed reply,
+and returns with the next reply.
+After a [compaction](#compacting-the-context) or a session resume, the meter, the side
+pane and Info show an estimate marked with `~`, such as `~3.2k / 64k tokens`, until the
+next reply reports real counts. A resume starts from the context use saved with the
+session; sessions saved before this, or after a model switch or `/undo`, have none
+and show no meter until the next reply.
 
 On terminals at least 120 columns wide, **F2**, the **`pane`** header button, or `/pane` toggles a side pane on the
 right (`/pane on` and `/pane off` set it directly). It shows the context as a labelled

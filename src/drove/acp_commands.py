@@ -12,6 +12,7 @@ from drove.chat_commands import (
     custom_entries,
     custom_message,
     reasoning_options,
+    resolve_alias,
 )
 from drove.chat_extensions import Skill, one_line, valid_name
 from drove.config import (
@@ -227,6 +228,13 @@ class SlashCommands:
             return text
         if stripped.startswith("//"):
             return stripped[1:]
+        # Only aliases of commands ACP offers (/status, /perms…), and only ones shaped
+        # like a command name: anything else (/?) reaches the model as text, as before.
+        resolved = resolve_alias(stripped, self.entries)
+        if valid_name(stripped.split(None, 1)[0][1:]) and resolved.split(None, 1)[0][1:] in (
+            _BUILTINS
+        ):
+            stripped = resolved
         parts = stripped.split(None, 1)
         key = parts[0].lower()
         name = key[1:]

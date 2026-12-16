@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added aliases for chat commands, such as `/resume` and `/history` for `/sessions`,
+  `/status` for `/info` and `/reset` for `/clear`. `/help` lists them, and a custom
+  command or skill with the same name still takes precedence.
+
 ## v0.40.0 (2026-12-13)
 
 ### Added

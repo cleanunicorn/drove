@@ -407,6 +407,26 @@ remain available when their **`model`** and **`sessions`** buttons are hidden. W
 the header cannot fit `drove · provider/model`, it drops the `drove ·` prefix and the
 provider path first, so the model name and quantization stay readable.
 
+Several commands also answer to a shorter or more familiar name. `/help` lists each
+command's aliases, and typing an alias in the composer suggests the command it
+stands for. An enabled custom command or skill with the same name takes precedence
+over an alias.
+
+| Alias | Command |
+| --- | --- |
+| `/resume`, `/history` | `/sessions` |
+| `/h`, `/?` | `/help` |
+| `/m`, `/models` | `/model` |
+| `/status` | `/info` |
+| `/perms` | `/permissions` |
+| `/reset` | `/clear` |
+| `/think` | `/thinking` |
+| `/name` | `/rename` |
+| `/branch` | `/fork` |
+| `/img`, `/attach` | `/image` |
+| `/rewind` | `/undo` |
+| `/changes` | `/diff` |
+
 Keyboard focus is marked without relying on colour, so it stays visible with
 `NO_COLOR` set: a focused message shows its role heading in reverse video, and
 focused buttons are bold and underlined. Text in the accent, success, warning and
@@ -1109,6 +1129,10 @@ one so the updated agent can advertise its commands.
 | `/skills` | List enabled skills. Use `/skills project` to enable this project’s commands and skills for this connection. |
 | `/permissions` | Show approval mode and the number of active grants. |
 | `/save`, `/rename NAME` | Save or rename the Drove session. The client manages its own thread title. |
+
+The terminal chat aliases for these commands work here too (`/status`, `/perms`,
+`/think`, `/name`, `/h`); they are not advertised to the client. `/?` is not a
+command name here, so it reaches the model as text.
 
 Auto-compaction and per-model reasoning choices share the terminal chat
 configuration. Turning thinking off suppresses the effort setting until

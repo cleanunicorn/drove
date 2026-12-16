@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import textwrap
 import threading
 import time
@@ -39,10 +40,12 @@ from drove.chat_commands import (
     EFFORTS,
     _format_threshold,
     _parse_auto_compact_arg,
+    aliases_for,
     candidates,
     custom_entries,
     custom_message,
     reasoning_options,
+    resolve_alias,
 )
 from drove.chat_extensions import (
     AUTOCOMPLETE_DESCRIPTION_LIMIT,
@@ -1159,6 +1162,22 @@ class ChatApp(App[None]):
         arguments = parts[1].strip() if len(parts) > 1 else ""
         return custom_message(entry, arguments)
 
+    def _resolve_alias(self, text: str) -> str:
+        """*text* with a built-in alias (``/resume``) spelled as its command (``/sessions``)."""
+        return resolve_alias(text, self._custom_entries())
+
+    def _typed_command_error(self, text: str) -> str | None:
+        """:meth:`_command_error` for *text* as typed, naming an alias the way it was typed.
+
+        ``/reset now`` reports "/reset takes no arguments", not "/clear takes …".
+        """
+        resolved = self._resolve_alias(text)
+        error = self._command_error(resolved)
+        if error is None or resolved == text:
+            return error
+        alias, command = text.split(None, 1)[0].lower(), resolved.split(None, 1)[0]
+        return re.sub(rf"(?<![\w/]){re.escape(command)}(?![\w-])", alias, error)
+
     def _command_error(self, text: str) -> str | None:
         parts = text.split(None, 1)
         cmd = parts[0].lower()
@@ -1217,9 +1236,10 @@ class ChatApp(App[None]):
         return None
 
     async def _dispatch_command(self, text: str) -> None:
-        if error := self._command_error(text):
+        if error := self._typed_command_error(text):
             await self._show_note(error)
             return
+        text = self._resolve_alias(text)
         parts = text.split(None, 1)
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1280,7 +1300,13 @@ class ChatApp(App[None]):
             await self._show_note(self._skills_note())
         elif cmd == "/help":
             self._learn_hint("commands")
-            lines = "\n".join(f"  {k:<12} {v}" for k, v in self._COMMANDS.items())
+            custom = self._custom_entries()
+            help_lines = []
+            for k, v in self._COMMANDS.items():
+                aliases = [a for a in aliases_for(k) if a not in custom]
+                also = f" (also {', '.join(aliases)})" if aliases else ""
+                help_lines.append(f"  {k:<12} {v}{also}")
+            lines = "\n".join(help_lines)
             await self._show_note(
                 f"Available commands:\n{lines}\n\n"
                 f"{self._custom_help()}"
@@ -1990,7 +2016,9 @@ class ChatApp(App[None]):
             # and a partly typed command that discards work is filled in to confirm;
             # typed in full, either runs as typed (and explains its usage).
             command = self._highlighted_option()
-            if command is not None and command != textarea.text.lower():
+            # A fully typed alias (/reset) counts as its command typed in full.
+            typed_command = self._resolve_alias(textarea.text.lower())
+            if command is not None and command != typed_command:
                 # Only a changed draft is rewritten: a rewrite reopens the suggestions.
                 if self._needs_argument(command):
                     self._fill_command(f"{command} ")
@@ -2019,9 +2047,10 @@ class ChatApp(App[None]):
             text = text[1:]
         elif text.startswith("/"):
             self._learn_hint("commands")
-            if error := self._command_error(text):
+            if error := self._typed_command_error(text):
                 self.run_worker(self._show_note(error))
                 return
+            text = self._resolve_alias(text)
             custom = self._custom_message(text)
             if custom is None:
                 textarea.clear()
@@ -2268,16 +2297,31 @@ class ChatApp(App[None]):
         if text.startswith("/") and "\n" not in text:
             self._mentioning = False
             prefix = text.lower()
-            matches = [
-                (cmd, desc) for cmd, desc in self._COMMANDS.items() if cmd.startswith(prefix)
-            ]
-            for cmd, entry in self._custom_entries().items():
+            custom = self._custom_entries()
+            matches = []
+            # Typing an alias (/resume) offers the command it stands for (/sessions),
+            # after every name that matches directly, so /re still leads with /rename.
+            by_alias = []
+            for cmd, desc in self._COMMANDS.items():
+                if cmd.startswith(prefix):
+                    matches.append((cmd, desc))
+                    continue
+                alias = next(
+                    (a for a in aliases_for(cmd) if a.startswith(prefix) and a not in custom),
+                    None,
+                )
+                if alias is not None:
+                    _, args, rest = _command_row(cmd, desc)
+                    usage = f"{cmd} {args} — " if args else ""
+                    by_alias.append((cmd, f"{usage}{alias} · {rest}"))
+            for cmd, entry in custom.items():
                 if cmd.startswith(prefix):
                     label = "skill" if isinstance(entry, Skill) else "command"
                     detail = one_line(
                         entry.description or str(entry.path), AUTOCOMPLETE_DESCRIPTION_LIMIT
                     )
                     matches.append((cmd, f"{label}: {detail}"))
+            matches.extend(by_alias)
             self._show_autocomplete(matches, prefix)
             return
         self._update_mention()
@@ -2362,8 +2406,9 @@ class ChatApp(App[None]):
         self._expanded_command = None
         for cmd, args, desc in rows:
             ac.add_option(Option(_command_prompt(cmd, args, desc, typed, width), id=cmd))
-        # A fully typed command stays highlighted, so Enter runs what was typed.
-        ac.highlighted = next((i for i, (cmd, _) in enumerate(matches) if cmd == typed), 0)
+        # A fully typed command (or alias) stays highlighted, so Enter runs what was typed.
+        full = self._resolve_alias(typed)
+        ac.highlighted = next((i for i, (cmd, _) in enumerate(matches) if cmd == full), 0)
         ac.add_class("visible")
         self._update_guidance()
         # The menu's width is known only once it is laid out.

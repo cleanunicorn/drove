@@ -36,6 +36,47 @@ COMMANDS = {
     "/pane": "/pane [on|off] — side pane with the context gauge (F2; wide terminals)",
 }
 
+# Short or familiar names for built-ins. An enabled custom command or skill with the
+# same name wins over an alias, so adding one here never hides a user's own command.
+ALIASES = {
+    "/resume": "/sessions",
+    "/history": "/sessions",
+    "/h": "/help",
+    "/?": "/help",
+    "/m": "/model",
+    "/models": "/model",
+    "/status": "/info",
+    "/perms": "/permissions",
+    "/reset": "/clear",
+    "/think": "/thinking",
+    "/name": "/rename",
+    "/branch": "/fork",
+    "/img": "/image",
+    "/attach": "/image",
+    "/rewind": "/undo",
+    "/changes": "/diff",
+}
+
+
+def aliases_for(command: str) -> list[str]:
+    """The aliases of built-in *command*, in table order."""
+    return [alias for alias, target in ALIASES.items() if target == command]
+
+
+def resolve_alias(text: str, custom: Container[str] = ()) -> str:
+    """*text* with a leading built-in alias replaced by its command.
+
+    Names in *custom* (enabled custom commands and skills) are left as typed.
+    """
+    parts = text.split(None, 1)
+    if not parts:
+        return text
+    key = parts[0].lower()
+    target = ALIASES.get(key)
+    if target is None or key in custom:
+        return text
+    return f"{target} {parts[1]}" if len(parts) > 1 else target
+
 
 def _parse_auto_compact_threshold(token: str) -> float | None:
     """Parse a fraction (0 < x <= 1) or percentage (0 < x% <= 100%)."""

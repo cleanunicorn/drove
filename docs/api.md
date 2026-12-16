@@ -47,7 +47,12 @@ Each model-list entry retains the standard `id`, `object`, `created` and
 | `loaded` | Whether this model is currently loaded |
 | `size_bytes` | Total size on disk |
 | `capabilities` | Inferred capability labels (`text`, `vision`, `tools`, `reasoning`), an empty list for non-chat models, or `null` when unavailable |
-| `context_length` | Tokens one request can use, from `ctx_size` (or `-c` in `extra_args`) or the GGUF training context, divided across parallel slots like llama-server does; `null` when neither is known — never a guess |
+| `context_length` | Tokens one request can use. For a loaded GGUF on the current configuration, drove prefers the per-slot window reported by llama-server. Otherwise it uses `ctx_size` (or `-c` in `extra_args`) or the training context, accounting for parallel slots. Unknown sizes are `null`. |
+
+When llama-server reports a window, drove includes it in the
+`X-Drove-Context-Length` response header on `/v1/chat/completions`. This is the
+limit for the backend serving that request, even if a configuration change is
+pending a restart.
 
 The inventory still includes speech models; the chat picker filters them using
 this metadata. Listing does not start any backend. Older drove servers and

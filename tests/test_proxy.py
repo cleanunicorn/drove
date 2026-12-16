@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -97,6 +98,70 @@ def test_health_endpoint_no_model(tmp_path: Path) -> None:
     assert body["status"] == "ok"
     assert body["models"] == []
     assert body["server_running"] is False
+
+
+async def test_model_listing_checks_config_files_off_event_loop(tmp_path: Path) -> None:
+    from drove.server_manager import _ModelInstance
+
+    config = make_config(tmp_path)
+    primary = config.models_dir / "qwen.gguf"
+    primary.touch()
+    configs = {primary.with_suffix(".toml"), config.models_dir / "_global.toml"}
+    for path in configs:
+        path.touch()
+    app = create_app(config)
+    manager = app.state.manager
+    inst = _ModelInstance(
+        "qwen", _fake_backend(None, b""), 9999, primary, manager._get_config_mtimes(primary)
+    )
+    inst.context_length = 64000
+    manager._instances["qwen"] = inst
+    loop_thread = threading.get_ident()
+    checks = []
+    stat = Path.stat
+
+    def track_stat(path: Path, **kwargs: Any):
+        if path in configs:
+            checks.append((path, threading.get_ident()))
+        return stat(path, **kwargs)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://proxy"
+        ) as client:
+            with patch.object(Path, "stat", track_stat):
+                response = await client.get("/v1/models")
+    finally:
+        await app.state.client.aclose()
+    assert response.json()["data"][0]["drove"]["context_length"] == 64000
+    assert {path for path, _ in checks} == configs
+    assert all(thread != loop_thread for _, thread in checks)
+
+
+def test_chat_reports_the_serving_window_during_config_change(tmp_path: Path) -> None:
+    from drove.server_manager import _ModelInstance
+    from tests.test_gguf import _kv_uint32, write_gguf
+
+    config = make_config(tmp_path)
+    config.prompt_cache = False
+    primary = config.models_dir / "qwen.gguf"
+    write_gguf(primary, [_kv_uint32("qwen.context_length", 1048576)])
+    app = create_app(config)
+    manager = app.state.manager
+    inst = _ModelInstance("qwen", _fake_backend(None, b""), 9999, primary, (0.0, 0.0))
+    inst.context_length = 64000
+    manager._instances["qwen"] = inst
+    upstream = httpx.Response(200, stream=httpx.ByteStream(b"data: [DONE]\n\n"))
+    with patch("httpx.AsyncClient.send", return_value=upstream), TestClient(app) as client:
+        assert client.get("/v1/models").json()["data"][0]["drove"]["context_length"] == 64000
+        # A busy worker keeps serving requests until it can restart with the new config.
+        inst.active_requests = 1
+        primary.with_suffix(".toml").write_text("ctx_size = 32768\n")
+        assert client.get("/v1/models").json()["data"][0]["drove"]["context_length"] == 32768
+        response = client.post("/v1/chat/completions", json={"model": "qwen", "messages": []})
+        assert response.headers["x-drove-context-length"] == "64000"
+        assert response.content == b"data: [DONE]\n\n"
+        inst.active_requests = 0
 
 
 def test_status_endpoint_no_model(tmp_path: Path) -> None:

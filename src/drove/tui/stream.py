@@ -98,7 +98,7 @@ async def stream_chat_events(
     tools: bool = True,
     request_options: Mapping[str, Any] | None = None,
 ) -> AsyncGenerator[dict[str, Any]]:
-    """Yield event dicts for thinking, content, tool_call, usage, and timings.
+    """Yield event dicts for context_length, thinking, content, tool_call, usage, and timings.
 
     *tools* False omits the tool definitions (used for compaction summaries).
     *request_options* adds top-level fields (reasoning controls) to the request body.
@@ -127,6 +127,11 @@ async def stream_chat_events(
             json=payload,
             headers=headers,
         ) as resp:
+            # A smaller window may cause the very first request after a restart to overflow.
+            window = resp.headers.get("x-drove-context-length", "")
+            if window.isascii() and window.isdecimal() and len(window) <= 10:
+                if length := int(window):
+                    yield {"kind": "context_length", "context_length": length}
             if resp.status_code != 200:
                 body = await resp.aread()
                 message = _http_error(resp.status_code, body)

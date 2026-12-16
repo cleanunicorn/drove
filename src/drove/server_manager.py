@@ -14,6 +14,7 @@ import signal
 import socket
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -195,6 +196,49 @@ class BackendUnavailableError(BackendStartupError):
         super().__init__(message, diagnosis=diagnosis)
 
 
+async def _read_context_length(client: httpx.AsyncClient, base: str) -> int | None:
+    """llama-server reports the per-slot window after fitting and parallel allocation."""
+    try:
+        response = await client.get(f"{base}/props", timeout=2.0)
+        if response.status_code != 200:
+            return None
+        props = response.json()
+    except httpx.HTTPError, ValueError:
+        # Older servers may not expose properties. Keep the catalog fallback.
+        return None
+    settings = props.get("default_generation_settings") if isinstance(props, dict) else None
+    length = settings.get("n_ctx") if isinstance(settings, dict) else None
+    return length if type(length) is int and length > 0 else None
+
+
+def _config_mtimes(model_path: Path, models_dir: Path) -> tuple[float, float]:
+    """Return model and global config timestamps, using zero for absent files."""
+    model = config_path_for_model(model_path)
+    global_cfg = global_config_path(models_dir)
+    return (
+        model.stat().st_mtime if model.exists() else 0.0,
+        global_cfg.stat().st_mtime if global_cfg.exists() else 0.0,
+    )
+
+
+@dataclass(frozen=True)
+class LoadedContext:
+    """A running backend's window and the configuration it started with."""
+
+    model_path: Path
+    config_mtimes: tuple[float, float]
+    length: int
+
+    def matches(self, primary: Path, models_dir: Path) -> bool:
+        """Check the catalog entry on the worker thread, ignoring stale snapshots."""
+        if self.model_path != primary:
+            return False
+        try:
+            return self.config_mtimes == _config_mtimes(primary, models_dir)
+        except OSError:
+            return False
+
+
 class _ModelInstance:
     """State for a single running llama-server process."""
 
@@ -216,6 +260,7 @@ class _ModelInstance:
         self.backend = backend
         self.process_group = process_group or backend == BACKEND_TTS
         self.config_mtimes = config_mtimes  # (per-model mtime, global mtime) at startup
+        self.context_length: int | None = None  # per request, reported by llama-server
         self.needs_restart: bool = False
         self.est_memory_bytes: int = 0
         self.loaded_at: float = time.time()
@@ -347,6 +392,19 @@ class ServerManager:
     def loaded_models(self) -> list[str]:
         return [name for name, inst in self._instances.items() if inst.is_running]
 
+    def context_snapshot(self) -> dict[str, LoadedContext]:
+        """Copy live context data on the event loop without touching the filesystem."""
+        return {
+            name: LoadedContext(inst.model_path, inst.config_mtimes, inst.context_length)
+            for name, inst in self._instances.items()
+            if inst.context_length is not None and inst.is_running and name not in self._starting
+        }
+
+    @staticmethod
+    def request_context_length(slot: object | None) -> int | None:
+        """The window of the instance that actually handles this request."""
+        return slot.context_length if isinstance(slot, _ModelInstance) else None
+
     @property
     def current_model(self) -> str | None:
         """The fallback model: the first ready loaded model, else the first loaded one.
@@ -391,15 +449,7 @@ class ServerManager:
         return min(inst.idle_seconds for inst in running)
 
     def _get_config_mtimes(self, model_path: Path) -> tuple[float, float]:
-        """Return modification times of the per-model and global config files.
-
-        Returns 0.0 for files that do not exist yet.
-        """
-        model_cfg_path = config_path_for_model(model_path)
-        global_cfg_path = global_config_path(self._config.models_dir)
-        model_mtime = model_cfg_path.stat().st_mtime if model_cfg_path.exists() else 0.0
-        global_mtime = global_cfg_path.stat().st_mtime if global_cfg_path.exists() else 0.0
-        return (model_mtime, global_mtime)
+        return _config_mtimes(model_path, self._config.models_dir)
 
     def base_url_for(self, model_name: str) -> str:
         inst = self._instances.get(model_name)
@@ -813,6 +863,9 @@ class ServerManager:
         ):
             raise RuntimeError(f"Model {model_name!r} is already registered; not starting it again")
         model_path, model_cfg, backend = self._prepare_start(model_name)
+        # Match the settings used for this launch. Edits during tuning or process
+        # creation must still invalidate the instance's reported context window.
+        config_mtimes = self._get_config_mtimes(model_path)
 
         port = _find_free_port()
         slot_save_path: Path | None = None
@@ -892,7 +945,6 @@ class ServerManager:
                 ),
             ) from e
 
-        config_mtimes = self._get_config_mtimes(model_path)
         inst = _ModelInstance(
             model_name,
             process,
@@ -1013,7 +1065,7 @@ class ServerManager:
             pass  # already gone
 
     async def _wait_for_health(self, inst: _ModelInstance) -> None:
-        url = f"http://{self._config.llama_server_host}:{inst.port}/health"
+        base = f"http://{self._config.llama_server_host}:{inst.port}"
         timeout = self._config.startup_timeout_seconds
         deadline = time.monotonic() + timeout
         async with httpx.AsyncClient() as client:
@@ -1030,8 +1082,10 @@ class ServerManager:
                         exited.add_note(f"stderr: {stderr}")
                     raise exited
                 try:
-                    resp = await client.get(url, timeout=2.0)
+                    resp = await client.get(f"{base}/health", timeout=2.0)
                     if resp.status_code == 200:
+                        if inst.backend == BACKEND_LLAMA:
+                            inst.context_length = await _read_context_length(client, base)
                         return
                 except httpx.TransportError:
                     pass

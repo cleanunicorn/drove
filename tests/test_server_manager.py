@@ -522,17 +522,29 @@ async def test_idle_watcher_detects_config_change(tmp_path: Path) -> None:
     assert inst.needs_restart
 
 
-async def test_wait_for_health_success(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("props", "expected"),
+    [
+        (httpx.Response(200, json={"default_generation_settings": {"n_ctx": 64000}}), 64000),
+        (httpx.Response(200, json={"default_generation_settings": {"n_ctx": True}}), None),
+        (httpx.Response(200, json={"default_generation_settings": {"n_ctx": 0}}), None),
+        (httpx.Response(200, text="invalid"), None),
+        (httpx.Response(404), None),
+        (httpx.ReadTimeout("timeout"), None),
+    ],
+)
+async def test_wait_for_health_success(
+    tmp_path: Path, props: httpx.Response | Exception, expected: int | None
+) -> None:
     config = make_config(tmp_path)
     manager = ServerManager(config)
     model_path = make_model(config)
     inst = make_fake_instance("testmodel", model_path, (0.0, 0.0))
 
-    mock_resp = MagicMock(spec=httpx.Response)
-    mock_resp.status_code = 200
-
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_resp):
+    with patch("httpx.AsyncClient.get", side_effect=[httpx.Response(200), props]) as get:
         await manager._wait_for_health(inst)
+    assert [call.args[0].rsplit("/", 1)[-1] for call in get.await_args_list] == ["health", "props"]
+    assert inst.context_length == expected
 
 
 async def test_wait_for_health_unexpected_exit(tmp_path: Path) -> None:
@@ -1321,6 +1333,32 @@ async def test_sidecar_edited_during_eviction_drain_is_what_launches(tmp_path: P
 
     cmd = list(spawn.await_args.args)
     assert cmd[cmd.index("--ctx-size") + 1] == "8192"
+
+
+async def test_context_edit_during_spawn_is_detected(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.prompt_cache = False
+    manager = ServerManager(config)
+    model_path = make_model(config, "m")
+
+    async def spawn(*args: str, **kwargs: Any) -> MagicMock:
+        # The command is already fixed. A sidecar created now applies to the next start.
+        model_path.with_suffix(".toml").write_text("ctx_size = 64000\n")
+        return make_fake_process()
+
+    async def healthy(inst: _ModelInstance) -> None:
+        inst.context_length = 1_048_576
+
+    with (
+        patch("drove.server_manager.asyncio.create_subprocess_exec", spawn),
+        patch("drove.server_manager.shutil.which", return_value="/usr/bin/llama-server"),
+        patch.object(manager, "_wait_for_health", healthy),
+        patch.object(manager, "_start_idle_watcher"),
+    ):
+        await manager.ensure_running("m")
+
+    assert not manager.context_snapshot()["m"].matches(model_path, config.models_dir)
+    assert not manager._is_ready("m", manager._instances["m"])
 
 
 async def test_sidecar_broken_during_eviction_drain_is_rejected(tmp_path: Path) -> None:

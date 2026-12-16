@@ -7,10 +7,10 @@ import shlex
 import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal, get_args, get_origin
+from typing import Any, Literal, cast, get_args, get_origin
 
 import tomli_w
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from drove.atomic_write import write_text_atomic
 from drove.backend import BACKEND_MLX, detect_backend
@@ -107,6 +107,31 @@ _MLX_SPEC_SUPPORT = "MLX models support only draft-simple speculative decoding w
 
 # Raw llama-server flags that affect the tuning plan or replace its settings.
 _TUNING_VALUE_FLAGS = {
+    "-c": "ctx_size",
+    "--ctx-size": "ctx_size",
+    "-b": "batch_size",
+    "--batch-size": "batch_size",
+    "-ub": "ubatch_size",
+    "--ubatch-size": "ubatch_size",
+    "-np": "n_parallel",
+    "--parallel": "n_parallel",
+    "-tb": "threads_batch",
+    "--threads-batch": "threads_batch",
+    "-ts": "tensor_split",
+    "--tensor-split": "tensor_split",
+    "-ctxcp": "ctx_checkpoints",
+    "--ctx-checkpoints": "ctx_checkpoints",
+    "--swa-checkpoints": "ctx_checkpoints",
+    "-fitc": "fit_ctx",
+    "--fit-ctx": "fit_ctx",
+    "-fitt": "fit_target",
+    "--fit-target": "fit_target",
+    "--cache-reuse": "cache_reuse",
+    "--kv-unified-per-slot": "kv_unified_per_slot",
+    "-dev": "device",
+    "--device": "device",
+    "-sm": "split_mode",
+    "--split-mode": "split_mode",
     "-fa": "flash_attn",
     "--flash-attn": "flash_attn",
     "-fit": "fit",
@@ -133,6 +158,12 @@ _TUNING_VALUE_FLAGS = {
     "--cache-type-v": "cache_type_v",
 }
 _TUNING_SWITCH_FLAGS = {
+    "--mlock": ("mlock", True),
+    "--no-mlock": ("mlock", False),
+    "--no-mmap": ("load_mode", "none"),
+    "--mmap": ("load_mode", "mmap"),
+    "--cache-prompt": ("cache_prompt", True),
+    "--no-cache-prompt": ("cache_prompt", False),
     "-cmoe": ("cpu_moe", True),
     "--cpu-moe": ("cpu_moe", True),
 }
@@ -153,9 +184,9 @@ def _normalize_on_off(value: str) -> str:
     return lowered
 
 
-def _split_long_flag(arg: str) -> tuple[str, str | None]:
+def _split_flag(arg: str) -> tuple[str, str | None]:
     """Split ``--flag=value`` into ``('--flag', 'value')``, else ``(arg, None)``."""
-    if arg.startswith("--") and "=" in arg:
+    if arg.startswith("-") and "=" in arg:
         flag, _, val = arg.partition("=")
         return flag, val
     return arg, None
@@ -166,7 +197,7 @@ def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     args = iter(extra_args)
     for raw_arg in args:
-        arg, inline_val = _split_long_flag(raw_arg)
+        arg, inline_val = _split_flag(raw_arg)
         if inline_val is None and arg in _TUNING_SWITCH_FLAGS:
             skey, sval = _TUNING_SWITCH_FLAGS[arg]
             overrides[skey] = sval
@@ -179,7 +210,20 @@ def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
             continue
         if key in ("fit", "flash_attn", "lazy_mode"):
             overrides[key] = _normalize_on_off(value)
-        elif key in ("n_gpu_layers", "n_cpu_moe", "moe_cache_mib"):
+        elif key in (
+            "ctx_size",
+            "n_gpu_layers",
+            "n_cpu_moe",
+            "moe_cache_mib",
+            "batch_size",
+            "ubatch_size",
+            "n_parallel",
+            "threads_batch",
+            "ctx_checkpoints",
+            "fit_ctx",
+            "cache_reuse",
+            "kv_unified_per_slot",
+        ):
             try:
                 overrides[key] = int(value)
             except ValueError:
@@ -197,6 +241,29 @@ def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
     return overrides
 
 
+Workload = Literal["auto", "coding", "chat", "throughput"]
+
+# Only these fields can be reclaimed on a later profile change. An edit to the
+# saved value makes the key manual, including edits made outside the CLI.
+WORKLOAD_KEYS = frozenset(
+    {
+        "ctx_size",
+        "fit",
+        "fit_ctx",
+        "fit_target",
+        "batch_size",
+        "ubatch_size",
+        "threads_batch",
+        "n_parallel",
+        "ctx_checkpoints",
+        "cache_reuse",
+        "tensor_split",
+        "mlock",
+        "load_mode",
+    }
+)
+
+
 class ModelConfig(BaseModel):
     """Per-model parameters.
 
@@ -208,6 +275,20 @@ class ModelConfig(BaseModel):
     """
 
     model_config = ConfigDict(extra="ignore")
+
+    # Private so tuning history cannot become a CLI flag or a global default.
+    _tuning: dict[str, Any] = PrivateAttr(default_factory=dict)
+
+    @property
+    def workload(self) -> Workload:
+        name = self._tuning.get("profile")
+        return cast(Workload, name) if name in get_args(Workload) else "auto"
+
+    @property
+    def tuned_keys(self) -> set[str]:
+        return {
+            k for k in WORKLOAD_KEYS & self._tuning.keys() if getattr(self, k) == self._tuning[k]
+        }
 
     # Context and memory
     ctx_size: int | None = None
@@ -669,7 +750,7 @@ def resolve_active_mmproj_path(
     if extra_args is not None:
         it = iter(extra_args)
         for raw_arg in it:
-            arg, inline_val = _split_long_flag(raw_arg)
+            arg, inline_val = _split_flag(raw_arg)
             if arg in ("-mm", "--mmproj"):
                 val = inline_val if inline_val is not None else next(it, None)
                 if val is not None:
@@ -702,10 +783,19 @@ def load_model_config(model_path: Path) -> ModelConfig:
         return ModelConfig()
     with cfg_path.open("rb") as f:
         data = tomllib.load(f)
-    return ModelConfig(**data)
+    config = ModelConfig(**data)
+    if isinstance(data.get("drove_tune"), dict):
+        config._tuning = data["drove_tune"]
+    return config
 
 
-def save_model_config(model_path: Path, config: ModelConfig) -> None:
+def save_model_config(
+    model_path: Path,
+    config: ModelConfig,
+    *,
+    workload: Workload | None = None,
+    tuned: dict[str, Any] | None = None,
+) -> None:
     """Write per-model config to sidecar TOML file, preserving [download] section."""
     cfg_path = config_path_for_model(model_path)
 
@@ -716,6 +806,10 @@ def save_model_config(model_path: Path, config: ModelConfig) -> None:
             existing = tomllib.load(f)
 
     data = config.to_dict()
+    if tuned is None:
+        tuned = {k: data[k] for k in config.tuned_keys if k in data}
+    if tuned:
+        data["drove_tune"] = {"profile": workload or config.workload, **tuned}
     if "download" in existing:
         data["download"] = existing["download"]
 
@@ -730,6 +824,8 @@ def set_model_config_key(model_path: Path, key: str, value: str) -> ModelConfig:
     if key == "spec_type" or key in _NGRAM_KEYS:
         if detect_backend(model_path, updated) == BACKEND_MLX and key in updated.mlx_ignored_keys():
             raise ValueError(f"{_MLX_SPEC_SUPPORT}; '{key}' applies to llama-server models.")
+    # Explicitly setting even the current value pins it across profile switches.
+    updated._tuning = {k: v for k, v in config._tuning.items() if k != key}
     save_model_config(model_path, updated)
     return updated
 

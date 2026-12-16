@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import json
 import re
 import tomllib
 from dataclasses import dataclass
@@ -415,6 +416,26 @@ def mlx_model_dir(model_path: Path) -> Path:
     if model_path.suffix.lower() == ".mlx" and not model_path.is_dir():
         return model_path.parent
     return model_path
+
+
+def read_mlx_text_config(model_dir: Path) -> dict[str, int]:
+    """Read positive integer text-model dimensions, including nested MLX configs."""
+    path = model_dir / "config.json"
+    if not path.is_file() or not is_within(model_dir, path):
+        return {}
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return {}
+    if not isinstance(cfg, dict):
+        return {}
+    dimensions: dict[str, int] = {}
+    for section in (cfg, cfg.get("text_config")):
+        if isinstance(section, dict):
+            for key, value in section.items():
+                if type(value) is int and value > 0:
+                    dimensions.setdefault(key, value)
+    return dimensions
 
 
 def estimate_primary_memory(

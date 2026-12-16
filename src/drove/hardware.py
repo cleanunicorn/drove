@@ -233,8 +233,8 @@ def _gpu_label(names: list[str]) -> str:
     return ", ".join(names)
 
 
-def runtime_free_memory(binary: str) -> tuple[int, ...]:
-    """Free bytes per device as seen by this specific llama-server."""
+def _runtime_devices(binary: str) -> list[tuple[int, int]]:
+    """Total and free MiB in the selected runtime's device order."""
     result = subprocess.run(
         [binary, "--list-devices"], capture_output=True, text=True, timeout=15, check=True
     )
@@ -251,7 +251,20 @@ def runtime_free_memory(binary: str) -> tuple[int, ...]:
         "Available devices:" not in output or re.search(r"^\s*\w+\d+:", output, re.M)
     ):
         raise ValueError("Could not determine free GPU memory from llama-server --list-devices")
-    return tuple(min(int(total), int(free)) * _MIB for total, free in devices)
+    return [(int(total), int(free)) for total, free in devices]
+
+
+def runtime_free_memory(binary: str) -> tuple[int, ...]:
+    """Free bytes per device as seen by this specific llama-server."""
+    return tuple(min(total, free) * _MIB for total, free in _runtime_devices(binary))
+
+
+def runtime_device_sizes(binary: str) -> tuple[int, ...]:
+    """Persistent splits must follow runtime order, independent of temporary GPU use."""
+    try:
+        return tuple(total for total, _ in _runtime_devices(binary))
+    except OSError, ValueError, subprocess.SubprocessError:
+        return ()
 
 
 def _detect_llama_server_gpus(
@@ -601,6 +614,11 @@ class LlamaServerCapabilities:
     override_tensor: bool = False
     fit: bool = False
     fit_target: bool = False
+    fit_ctx: bool = False
+    ctx_checkpoints: bool = False
+    tensor_split: bool = False
+    mlock: bool = False
+    mmap_mlock: bool = False
     draft_mtp: bool = False
     # False when ``--help`` could not be run or printed no flags: the result says
     # nothing about the binary and must not be cached as if it did.
@@ -626,6 +644,11 @@ def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
         override_tensor="--override-tensor" in present,
         fit="--fit" in present,
         fit_target="--fit-target" in present,
+        fit_ctx="--fit-ctx" in present,
+        ctx_checkpoints="--ctx-checkpoints" in present,
+        tensor_split="--tensor-split" in present,
+        mlock="--mlock" in present,
+        mmap_mlock="--load-mode" in present and "mmap+mlock" in help_text,
         draft_mtp=draft_mtp,
         probed=bool(present),
     )
@@ -937,6 +960,110 @@ def _plan_partial_cpu_moe(
     if gpu_moe_layers < 1:
         return 0, 0, block_count
     return block_count - gpu_moe_layers, gpu_moe_layers, block_count
+
+
+def _context_size(
+    budget: int,
+    weights: int,
+    training_ctx: int | None,
+    *,
+    layers: int | None,
+    heads: int | None,
+    kv_heads: int | None,
+    embedding: int | None,
+    key_length: int | None,
+    value_length: int | None,
+    key_bits: int,
+    value_bits: int,
+) -> tuple[int, str] | None:
+    """Estimate a total context from the space left for the KV cache."""
+    if training_ctx is None or training_ctx <= 0 or budget <= weights:
+        return None
+
+    # Each layer caches one key and one value per KV head per token.
+    head_dim = embedding // heads if embedding and heads else None
+    key_dim = key_length or head_dim
+    value_dim = value_length or head_dim or key_dim
+    kv_heads = kv_heads or heads
+    if layers and kv_heads and key_dim and value_dim:
+        bits_per_token = layers * kv_heads * (key_dim * key_bits + value_dim * value_bits)
+    else:
+        # Without full attention metadata, assume a 4096-wide multi-head cache.
+        bits_per_token = (layers or 32) * 4096 * (key_bits + value_bits)
+
+    capacity = (budget - weights) * 8 // bits_per_token
+    if capacity >= training_ctx:
+        return training_ctx, "Training context fits the estimated KV cache budget"
+    # Avoid pinning a tiny window when memory is too tight to size reliably.
+    if capacity < 1024:
+        return None
+    cache_mib = (budget - weights) // _MIB
+    return capacity // 1024 * 1024, f"~{cache_mib} MiB for KV cache (training limit {training_ctx})"
+
+
+def recommend_gguf_context(
+    hw: HardwareProfile, profile: GGUFModelProfile, settings: dict[str, Any]
+) -> tuple[int, str] | None:
+    """Size the saved context after resolving placement and KV cache overrides."""
+    if settings.get("fit") == "on":
+        return None
+    gpu = hw.has_gpu and settings.get("n_gpu_layers") != 0 and settings.get("device") != "none"
+    # Reserve 10% for GPU work buffers, or 20% for the OS and buffers on CPU.
+    budget = hw.effective_gpu_budget_bytes * 9 // 10 if gpu else hw.total_memory_bytes * 4 // 5
+    weights = profile.total_bytes
+    discrete = gpu and not hw.is_apple_silicon
+    if settings.get("lazy_mode") == "on" or (
+        discrete and "per_layer_token_embd=CPU" in (settings.get("override_tensor") or ())
+    ):
+        weights -= profile.ple_bytes
+    if discrete and profile.is_moe:
+        if settings.get("cpu_moe"):
+            weights -= profile.routed_expert_bytes
+            cache = settings.get("moe_cache_mib", 0)
+            if not isinstance(cache, int) or cache < 0:
+                return None
+            weights += cache * _MIB * max(1, hw.gpu_count)
+        elif isinstance(cutoff := settings.get("n_cpu_moe"), int) and cutoff > 0:
+            weights -= sum(size for i, size in profile.expert_block_bytes if i < cutoff)
+
+    # Allow for quantization scales. Treat smaller quantizations as 8-bit.
+    bits = {"q8_0": 9, "q4_0": 9, "q4_1": 9, "q5_0": 9, "q5_1": 9, "f32": 32}
+    meta = profile.metadata
+    return _context_size(
+        budget,
+        weights,
+        meta.context_length,
+        layers=meta.block_count,
+        heads=meta.head_count,
+        kv_heads=meta.head_count_kv,
+        embedding=meta.embedding_length,
+        key_length=meta.key_length,
+        value_length=meta.value_length,
+        key_bits=bits.get(settings.get("cache_type_k", ""), 16),
+        value_bits=bits.get(settings.get("cache_type_v", ""), 16),
+    )
+
+
+def recommend_mlx_context(
+    hw: HardwareProfile, weight_bytes: int, config: dict[str, int], kv_bits: int | None
+) -> tuple[int, str] | None:
+    """Estimate a per-request cap for the MLX worker on Apple Silicon."""
+    if not hw.is_apple_silicon:
+        return None
+    bits = kv_bits + 1 if kv_bits else 16
+    return _context_size(
+        hw.effective_gpu_budget_bytes * 9 // 10,
+        weight_bytes,
+        config.get("max_position_embeddings"),
+        layers=config.get("num_hidden_layers"),
+        heads=config.get("num_attention_heads"),
+        kv_heads=config.get("num_key_value_heads"),
+        embedding=config.get("hidden_size"),
+        key_length=config.get("head_dim"),
+        value_length=config.get("head_dim"),
+        key_bits=bits,
+        value_bits=bits,
+    )
 
 
 def recommend_mlx_settings(

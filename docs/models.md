@@ -210,16 +210,78 @@ drove tune qwen4 --vram 24GiB
 drove tune qwen4 --platform macos --memory 128GiB
 ```
 
+For GGUF and Apple Silicon MLX models, the plan includes `ctx_size` when the
+model declares a training limit and has room for a KV cache. Drove subtracts
+resident weights and any GPU expert cache from 90% of VRAM or the Metal wired
+limit (80% of RAM on CPU). It estimates the cache cost per token from the
+attention dimensions and cache precision. When dimensions are missing, it
+assumes 4096 elements per key and value in each layer.
+
+Drove uses the training limit when it fits. Otherwise, it rounds down to a
+multiple of 1024 tokens and skips the recommendation if fewer than 1024 fit.
+On GGUF this is the total context shared across slots. On MLX it limits each
+request.
+
+A manually set `ctx_size` in the sidecar or `_global.toml`, including `0`, takes
+precedence. Drove also respects GGUF `-c` and `--ctx-size` in `extra_args`
+and leaves context sizing to llama-server with `fit = "on"`. To let the tuner
+choose a size again after a manual override, run
+`drove models config qwen4 --unset ctx_size` before tuning.
+
 `drove tune <model> --apply` writes **only** model-specific settings into the
-sidecar (never host-wide defaults like `threads` or `cache_ram`, so
-`config.toml` stays in control), skips rewriting a sidecar that already matches
-every recommendation, and preserves unrelated sidecar keys (such as `ctx_size`,
+sidecar and leaves host defaults like `threads` and `cache_ram` in `config.toml`.
+It skips rewriting a sidecar that already matches every recommendation
+and preserves unrelated sidecar keys (such as
 `mmproj`, sampling, or existing speculative decoding choices), `[download]`
 metadata, and host-wide choices in `config.toml [llama_server]`,
 `_global.toml`, or `extra_args`. Conflicting stale keys in the sidecar (such as
 `n_gpu_layers` or `override_tensor` when `fit = "on"` is applied, or
 `n_cpu_moe` / `moe_cache_mib` when MoE placement changes) are cleared
 automatically.
+
+### Workload profiles
+
+Use a profile with one model or `--all`. Preview first to see the settings
+supported by your runtime and the memory available for each model.
+
+```bash
+drove tune qwen4 --profile coding
+drove tune qwen4 --profile coding --apply
+drove tune --all --profile throughput
+drove tune qwen4 --profile auto --apply
+```
+
+| Profile | GGUF context and concurrency | Target batch / micro-batch |
+| --- | --- | --- |
+| `auto` | Use the estimated context. Keep one slot for windows up to 8192 tokens and otherwise leave parallelism to the server. | Host defaults on GPU, up to 1024 / 256 on CPU |
+| `coding` | Give one slot the estimated context. Reuse unchanged sections from 128 tokens and keep up to 32 checkpoints. | 2048 / 512 |
+| `chat` | Use one slot and cap the estimated context at 16384 tokens. | 512 / 128 |
+| `throughput` | Use up to four GPU slots or two CPU slots, allowing 4096 tokens per slot when possible. | 4096 / 1024 |
+
+The batch targets are starting points. Drove limits the micro-batch under
+memory pressure and uses physical or performance cores for `threads_batch`.
+When llama-server fits layers automatically, Drove can set `fit_target`
+to reserve GPU memory and `fit_ctx` to specify a minimum context. The
+minimum is bounded by the training limit. Slot counts and checkpoints
+also depend on the context available.
+
+For unequal GPUs, Drove uses the selected runtime's device order and total
+VRAM to set `tensor_split` when placement is automatic and fitting is off.
+For CPU-resident weights, it can use `mlock` or `load_mode = "mmap+mlock"`
+if the runtime supports it, the weights fit the OS lock limit and there is
+ample free RAM. Simulated hardware skips locking and device splits.
+
+MLX uses the estimated context for `auto` and `coding`, with per-request caps
+of 16384 tokens for `chat` and 8192 for `throughput`. GGUF scheduling flags
+do not apply to MLX. Clef keeps its full-batch placement plan.
+
+When Drove writes workload settings, the sidecar's `[drove_tune]` section
+records the profile and generated values. Later runs reuse that profile
+and can refresh those values. To pin one, use
+`drove models config qwen4 n_parallel 2` or change the top-level value in
+the sidecar. Manual overrides take precedence over the workload profile.
+Switching to `--profile auto` removes profile-specific settings that no
+longer apply. Profiles leave sampling parameters unchanged.
 
 ## Set runtime parameters
 

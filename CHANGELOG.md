@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The context meter, side pane and Info no longer go blank after a compaction:
+  they show an estimate of the remaining use, marked with `~`, until the next
+  reply reports real token counts.
+
 ## v0.41.0 (2026-12-16)
 
 ### Added

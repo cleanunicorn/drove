@@ -382,7 +382,10 @@ the catalog value without clearing the conversation or token counts.
 If the size is unknown, the header shows the raw count, such as `ctx 3.2k`.
 If the reply reported no token usage, the meter is hidden.
 It resets on `/new`, `/clear`, a model switch, a session
-resume, a [compaction](#compacting-the-context), and a stopped or failed reply, and returns with the next reply.
+resume, and a stopped or failed reply, and returns with the next reply.
+After a [compaction](#compacting-the-context) the meter, the side pane and Info show
+an estimate marked with `~`, such as `~3.2k / 64k tokens`, until the next reply
+reports real counts.
 
 On terminals at least 120 columns wide, **F2**, the **`pane`** header button, or `/pane` toggles a side pane on the
 right (`/pane on` and `/pane off` set it directly). It shows the context as a labelled
@@ -790,7 +793,8 @@ starting over:
   carries on from the summary. Only the system prompt is sent verbatim. A note in the transcript says
   how many messages were compacted and, when the last reply reported token usage, an
   estimate of the tokens saved (that usage scaled by the share of the request text
-  removed; the meter shows real counts again after the next reply). Compacting again replaces the summary with a new one
+  removed; until the next reply reports real counts, the meter shows the remaining
+  use as a `~` estimate). Compacting again replaces the summary with a new one
   that covers it. The summary request sends no tool definitions and clips long tool
   output and arguments, so it fits even when the context is nearly full.
 - **`/compact tools`** keeps every message but replaces the output of all except the

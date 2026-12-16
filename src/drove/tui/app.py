@@ -468,6 +468,8 @@ class ChatApp(App[None]):
         self._last_gen_tps: float | None = None
         self._last_ttft: float | None = None
         self._last_usage: dict[str, int] = {}
+        # Context use estimated after a compaction, shown until the next reply reports it.
+        self._context_estimate: int | None = None
         self._context_length: int | None = None
         self._context_request = 0
         self._tool_seconds = 0
@@ -745,7 +747,8 @@ class ChatApp(App[None]):
             PaneState(
                 model=self._model,
                 reasoning=reasoning,
-                context_used=_context_used(self._last_usage),
+                context_used=self._context_shown(),
+                context_estimated=self._context_is_estimate(),
                 context_total=self._context_length,
                 auto_compact=(
                     f"at {_format_threshold(self._auto_compact_threshold)}"
@@ -3316,6 +3319,7 @@ class ChatApp(App[None]):
                 turn.bubble.finish_thinking()
                 if not tool_calls:
                     self._last_usage = usage
+                    self._context_estimate = None
                     self._update_status()
                     self._commit_draft(turn)
                     successful = True
@@ -3717,24 +3721,36 @@ class ChatApp(App[None]):
         )
         return True
 
-    def _estimate_saved_tokens(self, new_history: list[dict[str, Any]]) -> int | None:
-        """Approximate tokens a compaction removed, or None when usage was not reported.
+    def _estimate_compaction(self, new_history: list[dict[str, Any]]) -> tuple[int, int] | None:
+        """Tokens in context now and after switching to *new_history*, or None if unknown.
 
         The last reported context use is scaled by the share of request characters
-        the compaction removed; real token counts arrive with the next reply.
+        *new_history* keeps; real token counts arrive with the next reply. Without a
+        report since an earlier compaction, that compaction's estimate is the base.
         """
         used = _context_used(self._last_usage)
+        if used is not None:
+            # Tool results appended since that report are in the history too.
+            used += pending_tokens(self._history)
+        else:
+            used = self._context_estimate
         if used is None:
             return None
-        # Tool results appended since that report are in the history too.
-        used += pending_tokens(self._history)
 
         def chars(history: list[dict[str, Any]]) -> int:
             return len(json.dumps([outgoing_message(m) for m in history], ensure_ascii=False))
 
         before = chars(self._history)
-        saved = round(used * (before - chars(new_history)) / before) if before else 0
-        return saved if saved > 0 else None
+        after = round(used * chars(new_history) / before) if before else used
+        return used, min(used, after)
+
+    def _context_shown(self) -> int | None:
+        """Tokens in context for the meters: the last report, else a post-compaction estimate."""
+        used = _context_used(self._last_usage)
+        return used if used is not None else self._context_estimate
+
+    def _context_is_estimate(self) -> bool:
+        return _context_used(self._last_usage) is None and self._context_estimate is not None
 
     async def _commit_compaction(
         self,
@@ -3747,8 +3763,9 @@ class ChatApp(App[None]):
     ) -> None:
         import drove.tui as _tui
 
-        saved = self._estimate_saved_tokens(history)
-        if saved is not None:
+        estimate = self._estimate_compaction(history)
+        saved = estimate[0] - estimate[1] if estimate is not None else None
+        if saved is not None and saved > 0:
             note += f" · ~{_compact_tokens(saved)} tokens saved"
         note += f"; {detail}."
 
@@ -3763,8 +3780,10 @@ class ChatApp(App[None]):
         self._history[:] = history
         self._session.messages = self._history
         self._session.compactions.append(record)
-        # Usage described the old history; the meter returns with the next reply.
+        # Usage described the old history: the meters show an estimate until the next reply.
         self._last_usage = {}
+        self._context_estimate = estimate[1] if estimate is not None else None
+        self._update_status()
         await self._show_note(note)
         try:
             _tui.save_session(self._sessions_dir, self._session)
@@ -3846,6 +3865,7 @@ class ChatApp(App[None]):
         self._last_speed = self._last_prompt_tps = self._last_gen_tps = None
         self._last_ttft = self._last_reply_at = None
         self._last_usage = {}
+        self._context_estimate = None
 
     def _publish_request_stats(
         self,
@@ -3864,6 +3884,7 @@ class ChatApp(App[None]):
         replaces these figures when it finishes.
         """
         self._last_usage = usage
+        self._context_estimate = None
         # After tool calls the prompt is mostly cached; its prompt speed misleads.
         self._last_prompt_tps = None if after_tools else timings.get("prompt_per_second")
         self._last_gen_tps = _generation_tps(timings, usage, req_first, req_end)
@@ -3891,14 +3912,17 @@ class ChatApp(App[None]):
         ttft = f"{self._last_ttft:.2f}s" if self._last_ttft is not None else "Not available"
         prompt = self._last_usage.get("prompt_tokens")
         completion = self._last_usage.get("completion_tokens")
-        used = _context_used(self._last_usage)
+        used = self._context_shown()
         total = self._context_length
+        approx = "~" if self._context_is_estimate() else ""
         if used is None:
             context = "Not reported"
         elif total is None:
-            context = f"{used:,} tokens (context size unknown)"
+            context = f"{approx}{used:,} tokens (context size unknown)"
         else:
-            context = f"{used:,} / {total:,} tokens ({used / total:.0%})"
+            context = f"{approx}{used:,} / {total:,} tokens ({used / total:.0%})"
+        if approx:
+            context += ", estimated after compaction"
         effort, thinking = self._reasoning_prefs(self._model)
         thinking_state = "on (model default)" if thinking else "off (enable_thinking=false)"
         auto_compact = (
@@ -3940,15 +3964,17 @@ class ChatApp(App[None]):
 
     def _update_context_meter(self) -> None:
         meter = self.query_one("#ctx-meter", Label)
-        used = _context_used(self._last_usage)
+        used = self._context_shown()
         total = self._context_length
+        approx = "~" if self._context_is_estimate() else ""
+        note = " · estimated after compaction" if approx else ""
         meter.set_class(used is not None, "visible")
         if used is None:
             meter.set_class(False, "warn")
             return
         if total is None:
-            meter.update(f"ctx {_compact_tokens(used)}")
-            meter.tooltip = f"{used:,} tokens in context · context size unknown"
+            meter.update(f"ctx {approx}{_compact_tokens(used)}")
+            meter.tooltip = f"{approx}{used:,} tokens in context · context size unknown{note}"
             meter.set_class(False, "warn")
             return
         fraction = used / total
@@ -3956,7 +3982,7 @@ class ChatApp(App[None]):
         bar = "▰" * filled + "▱" * (CONTEXT_METER_CELLS - filled)
         # The bar's shape carries the level; near full, say so in text too, not only in hue.
         meter.update(f"{bar} {fraction:.0%}" if fraction >= CONTEXT_WARN_FRACTION else bar)
-        meter.tooltip = f"{used:,} / {total:,} tokens"
+        meter.tooltip = f"{approx}{used:,} / {total:,} tokens{note}"
         meter.set_class(fraction >= CONTEXT_WARN_FRACTION, "warn")
 
     def _update_status(self) -> None:

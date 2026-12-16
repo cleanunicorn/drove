@@ -26,7 +26,7 @@ from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, BACKEND_TTS,
 from drove.config import Config
 from drove.gguf import read_model_metadata
 from drove.model_config import ModelConfig, load_global_model_config, load_model_config
-from drove.model_store import ModelStore
+from drove.model_store import ModelStore, read_mlx_text_config
 
 DEFAULT_PROVIDER_ID = "drove"
 PROVIDER_DISPLAY_NAME = "drove (local)"
@@ -197,24 +197,7 @@ def _chat_template(cfg: ModelConfig, gguf_template: str | None) -> str | None:
 
 def _read_mlx_metadata(model_dir: Path) -> tuple[int | None, str | None]:
     """Read context length and chat template from an MLX model directory."""
-    training_ctx: int | None = None
-    cfg_file = model_dir / "config.json"
-    if cfg_file.is_file():
-        try:
-            raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-        except OSError, UnicodeDecodeError, ValueError:
-            raw_cfg = None
-        if isinstance(raw_cfg, dict):
-            for candidate in (
-                raw_cfg.get("max_position_embeddings"),
-                (raw_cfg.get("text_config") or {}).get("max_position_embeddings")
-                if isinstance(raw_cfg.get("text_config"), dict)
-                else None,
-            ):
-                if type(candidate) is int and candidate > 0:
-                    training_ctx = candidate
-                    break
-
+    training_ctx = read_mlx_text_config(model_dir).get("max_position_embeddings")
     template: str | None = None
     jinja_file = model_dir / "chat_template.jinja"
     if jinja_file.is_file():

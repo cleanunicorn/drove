@@ -16,7 +16,7 @@ the command; subcommand options follow it.
 | `drove logo [STYLE]` | Preview the [CLI logos](../README.md#cli-logos) | Omit `STYLE` for the gallery or use `block` for the animated bison |
 | `drove runtime` | [Manage private llama.cpp builds](./runtimes.md) | `install`, `build`, `list`, `doctor`, `outdated`, `update`, `rebuild`, `rollback`, `pin`, `unpin`, `gc`, `remove` |
 | `drove doctor` | Inspect hardware, GPU/Metal limits, backends, and effective budgets | — |
-| `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
+| `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--profile`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--dangerously-skip-permissions` |
@@ -76,7 +76,8 @@ active configuration including auto-tuned eviction limits and macOS
 - **Single-model tuning (`drove tune MODEL`):** inspects a downloaded GGUF
   model's architecture, shards, `mmproj` vision projector, `ple` files, and
   `llama-server --help` capabilities (or an Apple Silicon MLX model's weight
-  size) and previews model-specific sidecar recommendations alongside host
+  size and context metadata) and previews model-specific recommendations
+  including `ctx_size` for models without a configured context, alongside host
   `auto_tune` defaults. Add `--apply` to write only the model-specific keys into
   the model's sidecar TOML.
 - **[Clef tuning](./clef.md#tune-gpu-and-cpu-placement):** checks the selected
@@ -91,6 +92,8 @@ active configuration including auto-tuned eviction limits and macOS
 drove doctor
 drove tune --apply                          # tune host-wide config.toml and enable auto_tune
 drove tune qwen4                            # preview per-model plan for one model
+drove tune qwen4 --profile coding --apply   # prioritize one long coding session
+drove tune --all --profile throughput       # preview concurrent serving
 drove tune qwen4 --kv-quant --apply         # persist per-model sidecar with 8-bit KV cache
 drove tune --all --apply                    # persist sidecar tuning for all GGUF, Clef and MLX models
 drove tune qwen4 --vram 24GiB               # simulate a 24 GiB Linux GPU workstation
@@ -99,6 +102,7 @@ drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon M
 
 | `tune` option | Meaning |
 | --- | --- |
+| `--profile` | Choose `coding`, `chat`, `throughput`, or `auto` with a model or `--all`. Defaults to the saved [workload profile](./models.md#workload-profiles) or `auto`. |
 | `--all` | Run per-model tuning across all installed GGUF, Clef and MLX models. |
 | `--apply` | Write recommended settings to `config.toml` (host mode) or model sidecar TOML(s) (`MODEL` or `--all`). |
 | `--kv-quant` | Recommend 8-bit KV cache quantization (`cache_type_k`/`cache_type_v = "q8_0"` on GGUF when Flash Attention allows V quantization; `mlx_kv_bits = 8` on MLX). |
@@ -109,8 +113,8 @@ drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon M
 | `--wired-limit-mb MB` | Simulate macOS `iogpu.wired_limit_mb` (`0` = default ~75% Metal ceiling). |
 | `--perf-cores N` | Override detected physical/performance core count for `threads`. |
 
-When writing a sidecar, `drove tune` never duplicates host-wide `auto_tune`
-defaults into the sidecar and never overwrites keys already set in
+The preview distinguishes host defaults from per-model recommendations.
+Only per-model recommendations are saved. Drove respects settings in
 `config.toml [llama_server]`, `_global.toml`, or `extra_args`. It keeps a
 non-MTP speculative decoding choice already in the sidecar, but clears a
 sidecar `spec_type = "draft-mtp"` that conflicts with a host-wide draft model

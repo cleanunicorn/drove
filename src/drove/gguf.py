@@ -43,12 +43,19 @@ _TYPE_ARRAY = 9
 #: phi3.attention.sliding_window, …).
 _SLIDING_WINDOW_SUFFIX = ".attention.sliding_window"
 
-#: Key suffix for the training context length (llama.context_length, qwen3.context_length, …).
-_CONTEXT_LENGTH_SUFFIX = ".context_length"
-_BLOCK_COUNT_SUFFIX = ".block_count"
-_EXPERT_COUNT_SUFFIX = ".expert_count"
-_EXPERT_USED_COUNT_SUFFIX = ".expert_used_count"
-_NEXTN_PREDICT_LAYERS_SUFFIX = ".nextn_predict_layers"
+#: Per-architecture scalar fields used for model description and tuning.
+_ARCH_INT_SUFFIXES = (
+    ".context_length",
+    ".block_count",
+    ".expert_count",
+    ".expert_used_count",
+    ".nextn_predict_layers",
+    ".embedding_length",
+    ".attention.head_count",
+    ".attention.head_count_kv",
+    ".attention.key_length",
+    ".attention.value_length",
+)
 
 #: Tensor name fragment identifying per-layer n-gram embeddings (e.g. Qwen4 Engram).
 _PLE_TENSOR_MARKER = "per_layer_token_embd"
@@ -258,6 +265,11 @@ class ModelMetadata:
     expert_block_bytes: tuple[tuple[int, int], ...] = ()
     #: Embedded Multi-Token Prediction layer count (``<arch>.nextn_predict_layers``).
     nextn_predict_layers: int | None = None
+    embedding_length: int | None = None
+    head_count: int | None = None
+    head_count_kv: int | None = None
+    key_length: int | None = None
+    value_length: int | None = None
 
     @property
     def is_moe(self) -> bool:
@@ -297,37 +309,18 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
     kv_count = cur.u64()
 
     strings: dict[str, str] = {}
-    context_lengths: dict[str, int] = {}
-    block_counts: dict[str, int] = {}
-    expert_counts: dict[str, int] = {}
-    expert_used_counts: dict[str, int] = {}
-    nextn_counts: dict[str, int] = {}
+    integers: dict[str, dict[str, int]] = {suffix: {} for suffix in _ARCH_INT_SUFFIXES}
     alignment = _DEFAULT_ALIGNMENT
     for _ in range(kv_count):
         key = cur.string()
         value_type = cur.u32()
         if key in _METADATA_STRING_KEYS and value_type == _TYPE_STRING:
             strings[key] = cur.string()
-        elif key.endswith(_CONTEXT_LENGTH_SUFFIX):
-            value = cur.read_int(value_type)
-            if value:
-                context_lengths[key.removesuffix(_CONTEXT_LENGTH_SUFFIX)] = value
-        elif key.endswith(_BLOCK_COUNT_SUFFIX):
-            value = cur.read_int(value_type)
-            if value:
-                block_counts[key.removesuffix(_BLOCK_COUNT_SUFFIX)] = value
-        elif key.endswith(_EXPERT_COUNT_SUFFIX):
-            value = cur.read_int(value_type)
-            if value:
-                expert_counts[key.removesuffix(_EXPERT_COUNT_SUFFIX)] = value
-        elif key.endswith(_EXPERT_USED_COUNT_SUFFIX):
-            value = cur.read_int(value_type)
-            if value:
-                expert_used_counts[key.removesuffix(_EXPERT_USED_COUNT_SUFFIX)] = value
-        elif key.endswith(_NEXTN_PREDICT_LAYERS_SUFFIX):
+        elif key.endswith(_ARCH_INT_SUFFIXES):
             value = cur.read_int(value_type)
             if value and value > 0:
-                nextn_counts[key.removesuffix(_NEXTN_PREDICT_LAYERS_SUFFIX)] = value
+                suffix = next(s for s in _ARCH_INT_SUFFIXES if key.endswith(s))
+                integers[suffix][key.removesuffix(suffix)] = value
         elif key == "general.alignment":
             value = cur.read_int(value_type)
             if value and value > 0:
@@ -349,16 +342,21 @@ def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
     return ModelMetadata(
         architecture=arch,
         name=strings.get("general.name"),
-        context_length=_pick_arch_int(context_lengths, arch),
+        context_length=_pick_arch_int(integers[".context_length"], arch),
         chat_template=strings.get("tokenizer.chat_template"),
-        block_count=_pick_arch_int(block_counts, arch),
-        expert_count=_pick_arch_int(expert_counts, arch),
-        expert_used_count=_pick_arch_int(expert_used_counts, arch),
+        block_count=_pick_arch_int(integers[".block_count"], arch),
+        expert_count=_pick_arch_int(integers[".expert_count"], arch),
+        expert_used_count=_pick_arch_int(integers[".expert_used_count"], arch),
+        embedding_length=_pick_arch_int(integers[".embedding_length"], arch),
+        head_count=_pick_arch_int(integers[".attention.head_count"], arch),
+        head_count_kv=_pick_arch_int(integers[".attention.head_count_kv"], arch),
+        key_length=_pick_arch_int(integers[".attention.key_length"], arch),
+        value_length=_pick_arch_int(integers[".attention.value_length"], arch),
         has_ple=has_ple,
         ple_bytes=ple_bytes,
         expert_bytes=expert_bytes,
         expert_block_bytes=expert_block_bytes,
-        nextn_predict_layers=_pick_arch_int(nextn_counts, arch),
+        nextn_predict_layers=_pick_arch_int(integers[".nextn_predict_layers"], arch),
     )
 
 

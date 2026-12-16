@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import json
 import re
 import tomllib
 from dataclasses import dataclass
@@ -410,11 +411,52 @@ def _split_reason(primary: Path, root: Path) -> str | None:
     return None
 
 
+def resolve_draft_model(models_dir: Path, model_path: Path, draft_ref: str) -> Path:
+    """Resolve a draft model reference (store name or sibling/local path inside models_dir)."""
+    ref = draft_ref.strip()
+    if not ref:
+        raise ValueError("model_draft cannot be empty.")
+    store = ModelStore(models_dir)
+    try:
+        return store.resolve(ref)
+    except ValueError, FileNotFoundError:
+        pass
+    candidate = Path(ref).expanduser()
+    if not candidate.is_absolute():
+        candidate = model_path.parent / candidate
+    if not candidate.exists() or not is_within(models_dir, candidate):
+        raise ValueError(
+            f"Draft model '{draft_ref}' not found inside {models_dir}. "
+            "Pass a downloaded drove model name or a file inside the models directory."
+        )
+    return candidate
+
+
 def mlx_model_dir(model_path: Path) -> Path:
     """Return the directory holding an MLX model's ``.safetensors`` files."""
     if model_path.suffix.lower() == ".mlx" and not model_path.is_dir():
         return model_path.parent
     return model_path
+
+
+def read_mlx_text_config(model_dir: Path) -> dict[str, int]:
+    """Read positive integer text-model dimensions, including nested MLX configs."""
+    path = model_dir / "config.json"
+    if not path.is_file() or not is_within(model_dir, path):
+        return {}
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return {}
+    if not isinstance(cfg, dict):
+        return {}
+    dimensions: dict[str, int] = {}
+    for section in (cfg, cfg.get("text_config")):
+        if isinstance(section, dict):
+            for key, value in section.items():
+                if type(value) is int and value > 0:
+                    dimensions.setdefault(key, value)
+    return dimensions
 
 
 def estimate_primary_memory(

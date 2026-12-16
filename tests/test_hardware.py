@@ -431,7 +431,11 @@ def test_parse_llama_capabilities_matches_whole_flags_only() -> None:
 
 def test_recommend_model_settings_for_low_vram_moe_with_engram() -> None:
     from drove.gguf import GGUFModelProfile, ModelMetadata
-    from drove.hardware import LlamaServerCapabilities, recommend_model_settings
+    from drove.hardware import (
+        LlamaServerCapabilities,
+        recommend_gguf_context,
+        recommend_model_settings,
+    )
 
     # 8 GiB RTX 4070 laptop + 16 GiB RAM running Qwen4-35B-A3B (15 GiB core + 20 GiB Engram)
     rtx_4070_laptop = HardwareProfile(
@@ -447,6 +451,10 @@ def test_recommend_model_settings_for_low_vram_moe_with_engram() -> None:
     profile = GGUFModelProfile(
         metadata=ModelMetadata(
             architecture="qwen4moe",
+            context_length=131072,
+            head_count_kv=8,
+            key_length=128,
+            value_length=128,
             block_count=40,
             expert_count=256,
             expert_used_count=8,
@@ -476,6 +484,9 @@ def test_recommend_model_settings_for_low_vram_moe_with_engram() -> None:
     assert rec.settings["override_tensor"] == ["per_layer_token_embd=CPU"]
     assert rec.settings["cache_type_k"] == "q8_0"
     assert rec.settings["cache_type_v"] == "q8_0"
+    # 3 GiB resident layers + 3 GiB expert cache leave 1.2 GiB for q8_0 KV.
+    context = recommend_gguf_context(rtx_4070_laptop, profile, rec.settings)
+    assert context is not None and context[0] == 13312
 
 
 def test_recommend_model_settings_gates_on_llama_capabilities() -> None:

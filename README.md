@@ -140,8 +140,9 @@ drove models list                                    # names you can pass to dro
 **Tune a model for your hardware** — preview first, then write the settings:
 
 ```bash
-drove tune qwen               # recommended GPU offload, KV cache and more for this host
+drove tune qwen               # recommended context size, GPU offload and KV cache for this host
 drove tune qwen --apply       # save them to the model's sidecar
+drove tune qwen --profile coding --apply   # favor long prompts and reuse
 drove tune --all --apply      # every downloaded model at once
 ```
 
@@ -240,10 +241,12 @@ reasoning capabilities.
 ### `drove tune` — the auto-config
 
 Detects your GPU, VRAM, RAM and CPU topology and picks settings for you.
-`drove init --auto-tune` writes host-wide defaults; `drove tune <model>` recommends
-per-model GPU offload, MoE placement, KV-cache quantization (`--kv-quant`) and
-speculative decoding, and `--apply` saves them. Plan for another machine with
-`--vram 24GiB` or `--platform macos --memory 128GiB`. Anything it doesn't cover is a
+`drove init --auto-tune` writes host-wide defaults. `drove tune <model>` recommends
+context size (`ctx_size`), GPU offload, MoE placement, KV-cache quantization
+(`--kv-quant`) and speculative decoding. Add `--apply` to save those settings.
+Use `--profile coding`, `chat`, or `throughput` to tune for a workload. Switch
+back with `--profile auto`. Plan for another machine with `--vram 24GiB` or
+`--platform macos --memory 128GiB`. Anything it doesn't cover is a
 `drove models config` key away, or passed straight to `llama-server` via `extra_args`
 ([Managing models](./docs/models.md)).
 

@@ -646,6 +646,303 @@ def test_tune_model_preserves_existing_speculative_settings_against_draft_mtp(
     assert load_model_config(primary).spec_type == "ngram-cache"
 
 
+@pytest.fixture
+def context_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    import sys
+
+    from drove.config import set_config_value
+    from drove.hardware import LlamaServerCapabilities
+    from tests.test_gguf import _kv_string, _kv_uint32, write_gguf
+
+    models = tmp_path / "models"
+    (models / "chat").mkdir(parents=True)
+    primary = write_gguf(
+        models / "chat" / "chat.gguf",
+        [
+            _kv_string("general.architecture", "llama"),
+            _kv_uint32("llama.context_length", 131072),
+            _kv_uint32("llama.block_count", 32),
+            _kv_uint32("llama.embedding_length", 4096),
+            _kv_uint32("llama.attention.head_count", 32),
+            _kv_uint32("llama.attention.head_count_kv", 8),
+        ],
+    )
+    cfg = tmp_path / "config.toml"
+    write_default_config(cfg)
+    set_config_value("models_dir", str(models), cfg)
+    # Simulated targets skip the capability probe if the binary is absent.
+    # Use a known executable so the mock below runs even without llama-server.
+    monkeypatch.setattr("drove.cli.doctor.diagnostic_binary", lambda *_: sys.executable)
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: mac_studio_128gb())
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities", lambda _bin: LlamaServerCapabilities()
+    )
+    return cfg, primary
+
+
+@pytest.mark.parametrize(("quant", "expected"), [(False, 58368), (True, 74752)])
+def test_tune_sizes_gguf_context_for_effective_cache(
+    context_model: tuple[Path, Path], quant: bool, expected: int
+) -> None:
+    from drove.config import set_config_value
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    runner = CliRunner()
+    args = ["-c", str(cfg), "tune", "chat", "--vram", "8GiB"]
+    # 128 KiB per token at f16, 90% of 8 GiB available, rounded down to 1K.
+    # With Flash Attention off only the K cache can use q8_0.
+    if quant:
+        set_config_value("llama_server.flash_attn", "off", cfg)
+        args.append("--kv-quant")
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0, preview.output
+    assert "ctx_size" in preview.stdout and str(expected) in preview.stdout
+    assert not primary.with_suffix(".toml").exists()
+
+    applied = runner.invoke(app, [*args, "--apply"])
+    assert applied.exit_code == 0, applied.output
+    assert load_model_config(primary).ctx_size == expected
+
+
+def test_tune_caps_cpu_context_at_training_limit(context_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    args = ["-c", str(cfg), "tune", "--all", "--vram", "0", "--memory", "64GiB", "--apply"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert load_model_config(primary).ctx_size == 131072
+
+
+@pytest.mark.parametrize(
+    ("global_config", "sidecar", "expected", "source"),
+    [
+        ("", "ctx_size = 0", 0, "sidecar"),
+        ("", "ctx_size = 65536", 65536, "sidecar"),
+        ("ctx_size = 8192", "", None, "_global.toml"),
+        ("", 'extra_args = ["-c", "32768"]', None, "extra_args"),
+        ('extra_args = ["--ctx-size=0"]', "", None, "extra_args"),
+        ("", 'fit = "on"', None, None),
+    ],
+)
+def test_tune_respects_existing_context(
+    context_model: tuple[Path, Path],
+    global_config: str,
+    sidecar: str,
+    expected: int | None,
+    source: str | None,
+) -> None:
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    (primary.parent.parent / "_global.toml").write_text(global_config)
+    primary.with_suffix(".toml").write_text(sidecar)
+    result = CliRunner().invoke(app, ["-c", str(cfg), "tune", "chat", "--kv-quant", "--apply"])
+    assert result.exit_code == 0, result.output
+    if source:
+        assert f"Already set in {source}" in " ".join(result.stdout.split())
+    saved = load_model_config(primary)
+    assert saved.ctx_size == expected
+    assert saved.cache_type_k == "q8_0"
+
+
+def test_switch_workloads_and_preserve_manual_edits(
+    context_model: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import load_model_config, set_model_config_key
+
+    cfg, primary = context_model
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _: LlamaServerCapabilities(ctx_checkpoints=True, probed=True),
+    )
+    runner = CliRunner()
+    args = ["-c", str(cfg), "tune", "--all"]
+    path = primary.with_suffix(".toml")
+    preview = runner.invoke(app, [*args, "--profile", "coding"])
+    assert preview.exit_code == 0, preview.output
+    assert "ctx_checkpoints" in preview.stdout and not path.exists()
+
+    def apply(*options: str) -> None:
+        result = runner.invoke(app, [*args, "--apply", *options])
+        assert result.exit_code == 0, result.output
+
+    apply("--profile", "coding")
+    coding = load_model_config(primary)
+    assert coding.workload == "coding"
+    assert (coding.ctx_size, coding.cache_reuse, coding.n_parallel) == (131072, 128, 1)
+    assert (coding.threads_batch, coding.ctx_checkpoints) == (12, 32)
+    assert (coding.batch_size, coding.ubatch_size) == (2048, 512)
+    assert "--drove-tune" not in coding.to_llama_args()
+    mtime = path.stat().st_mtime_ns
+    apply()  # remembers coding
+    assert path.stat().st_mtime_ns == mtime
+
+    apply("--profile", "chat")
+    chat = load_model_config(primary)
+    assert chat.ctx_size == 16384 and chat.cache_reuse is None
+    assert (chat.batch_size, chat.ubatch_size) == (512, 128)
+    assert chat.ctx_checkpoints == 4
+
+    # A CLI pin (even at the same value) and a hand edit both survive retuning.
+    set_model_config_key(primary, "threads_batch", "12")
+    path.write_text(path.read_text().replace("ctx_size = 16384", "ctx_size = 32768", 1))
+    apply("--profile", "throughput", "--perf-cores", "6")
+    throughput = load_model_config(primary)
+    assert (throughput.ctx_size, throughput.threads_batch) == (32768, 12)
+    assert (throughput.batch_size, throughput.ubatch_size) == (4096, 1024)
+    assert throughput.n_parallel == 4
+    assert "--parallel" in throughput.to_llama_args()
+    apply("--profile", "auto")
+    auto = load_model_config(primary)
+    assert auto.n_parallel is auto.batch_size is auto.ubatch_size is None
+    assert auto.ctx_size == 32768 and auto.threads_batch == 12
+
+
+def test_workload_respects_host_sidecar_and_raw_overrides(
+    context_model: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.config import set_config_value
+    from drove.hardware import LlamaServerCapabilities
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+
+    cfg, primary = context_model
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _: LlamaServerCapabilities(ctx_checkpoints=True, fit_target=True, fit_ctx=True),
+    )
+    set_config_value("llama_server.batch_size", 256, cfg)
+    (primary.parent.parent / "_global.toml").write_text("threads_batch = 3\n")
+    save_model_config(
+        primary,
+        ModelConfig(
+            fit="on",
+            cache_reuse=0,
+            extra_args=["-np", "2", "--swa-checkpoints=12", "-fitc", "1024", "--fit-target=512"],
+        ),
+    )
+    result = CliRunner().invoke(
+        app, ["-c", str(cfg), "tune", "chat", "--profile", "coding", "--apply"]
+    )
+    assert result.exit_code == 0, result.output
+    saved = load_model_config(primary)
+    assert saved.batch_size is None and saved.ubatch_size == 128
+    assert saved.threads_batch is saved.ctx_checkpoints is saved.n_parallel is None
+    assert saved.cache_reuse == 0
+    assert saved.fit_ctx is saved.fit_target is saved.ctx_size is None
+
+
+def test_fit_workload_only_uses_supported_runtime_options(
+    context_model: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.hardware import _parse_llama_capabilities
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    primary.with_suffix(".toml").write_text('fit = "on"\n')
+    flags = "--fit on --fit-ctx N --fit-target N"
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities", lambda _: _parse_llama_capabilities(flags)
+    )
+    args = ["-c", str(cfg), "tune", "chat", "--profile", "coding", "--vram", "10GiB", "--apply"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    saved = load_model_config(primary)
+    assert saved.fit_ctx == 16384 and saved.fit_target == "1024"
+    assert saved.ctx_size is None
+    assert "--fit-ctx" in saved.to_llama_args() and "--fit-target" in saved.to_llama_args()
+    flags = "--fit on"
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    saved = load_model_config(primary)
+    assert saved.fit_ctx is saved.fit_target is None
+
+
+def test_retune_releases_automatic_fit_when_model_fits(
+    context_model: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.hardware import _parse_llama_capabilities
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    with primary.open("ab") as stream:
+        stream.truncate(6 * GIB)
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _: _parse_llama_capabilities("--fit on --fit-ctx N --fit-target N"),
+    )
+    args = ["-c", str(cfg), "tune", "chat", "--profile", "chat", "--apply", "--vram"]
+    for vram in ("4GiB", "16GiB", "4GiB"):
+        result = CliRunner().invoke(app, [*args, vram])
+        assert result.exit_code == 0, result.output
+        saved = load_model_config(primary)
+        if vram == "4GiB":
+            assert saved.fit == "on" and saved.fit_ctx == 4096 and saved.ctx_size is None
+        else:
+            assert saved.ctx_size == 16384
+            assert saved.fit is saved.fit_ctx is saved.fit_target is None
+
+
+def test_mlx_workload_only_tunes_the_request_limit(context_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    directory = primary.parent.parent / "mlx"
+    directory.mkdir()
+    marker = directory / "model.mlx"
+    marker.touch()
+    (directory / "weights.safetensors").write_bytes(b"weights")
+    (directory / "config.json").write_text('{"max_position_embeddings":65536}')
+    for profile, limit in (("chat", 16384), ("throughput", 8192), ("coding", 65536)):
+        args = ["-c", str(cfg), "tune", "mlx", "--profile", profile, "--apply"]
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, result.output
+        assert load_model_config(marker).to_dict() == {"ctx_size": limit}
+    (directory.parent / "_global.toml").write_text("ctx_size = 2048")
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert load_model_config(marker).ctx_size is None
+    assert load_model_config(marker).workload == "coding"
+    # Resetting the profile must still work while the global context takes precedence.
+    result = CliRunner().invoke(
+        app, ["-c", str(cfg), "tune", "mlx", "--profile", "auto", "--apply"]
+    )
+    assert result.exit_code == 0, result.output
+    assert load_model_config(marker).workload == "auto"
+
+
+def test_mlx_retune_does_not_pin_a_stale_context(context_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    directory = primary.parent.parent / "mlx"
+    directory.mkdir()
+    marker = directory / "model.mlx"
+    marker.touch()
+    (directory / "config.json").write_text('{"max_position_embeddings":65536}')
+    with (directory / "weights.safetensors").open("wb") as stream:
+        stream.truncate(10 * GIB)
+
+    args = ["-c", str(cfg), "tune", "mlx", "--apply", "--memory"]
+    for opts, expected in (
+        (["128GiB", "--profile", "coding"], 65536),
+        (["16GiB", "--profile", "chat"], None),
+        (["128GiB"], 16384),
+    ):
+        result = CliRunner().invoke(app, [*args, *opts])
+        assert result.exit_code == 0, result.output
+        assert load_model_config(marker).ctx_size == expected
+
+
+def test_host_tune_rejects_workload_without_model(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    result = CliRunner().invoke(app, ["-c", str(path), "tune", "--profile", "coding", "--apply"])
+    assert result.exit_code == 1
+    assert "--profile requires" in result.output and not path.exists()
+
+
 def test_tune_all_previews_and_applies_across_gguf_and_mlx_models(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -666,6 +963,8 @@ def test_tune_all_previews_and_applies_across_gguf_and_mlx_models(
     mlx_primary.write_bytes(b"")
     (mlx_dir / "weights.safetensors").write_bytes(b"\x00" * 16)
 
+    (mlx_dir / "config.json").write_text('{"text_config":{"max_position_embeddings":8192}}')
+
     tts_dir = models_dir / "kokoro"
     tts_dir.mkdir(parents=True)
     tts_primary = tts_dir / "kokoro.tts"
@@ -680,7 +979,9 @@ def test_tune_all_previews_and_applies_across_gguf_and_mlx_models(
         os_name="Darwin", arch="arm64", total_memory_bytes=24 * GIB, gpu_backend="metal"
     )
     moe_profile = GGUFModelProfile(
-        metadata=ModelMetadata(architecture="qwen4exp", expert_count=256, has_ple=True),
+        metadata=ModelMetadata(
+            architecture="qwen4exp", expert_count=256, has_ple=True, context_length=131072
+        ),
         total_bytes=35 * GIB,
         ple_bytes=20 * GIB,
         has_ple=True,
@@ -704,11 +1005,15 @@ def test_tune_all_previews_and_applies_across_gguf_and_mlx_models(
     )
     assert load_model_config(moe_primary).lazy_mode is None
     assert load_model_config(mlx_primary).mlx_kv_bits is None
+    assert load_model_config(mlx_primary).ctx_size is None
 
     applied = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "--all", "--apply"])
     assert applied.exit_code == 0, applied.output
     assert load_model_config(moe_primary).lazy_mode == "on"
     assert load_model_config(mlx_primary).mlx_kv_bits == 8
+    # The GGUF has no room for a pinned window. The MLX cache fits 1K tokens.
+    assert load_model_config(moe_primary).ctx_size is None
+    assert load_model_config(mlx_primary).ctx_size == 1024
 
     # Idempotency: re-running --all --apply finds 0 pending changes and does not rewrite mtimes.
     moe_sidecar = moe_primary.with_suffix(".toml")
@@ -1055,3 +1360,114 @@ def test_clef_tune_respects_global_placement_and_margin(clef_tune):
     result = tune("decision", "--apply")
     assert "7.0 GiB" in result.output
     assert "fit_target" not in sidecar.read_text()
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--device", "CUDA1"], 9216),
+        (["--split-mode=none", "--main-gpu", "1"], 9216),
+        (["-dev", "CUDA1,CUDA0", "-sm", "none"], 9216),
+        (["-sm", "row", "-mg", "1"], 9216),
+        (["-ts", "0,1"], 9216),
+        (["-ts", "1,1"], 68608),
+        (["-ts", "nan,1"], None),
+        (["--device", "CUDA1,CUDA1"], None),
+        (["--device", "CUDA2"], None),
+        (["--device", "none"], 131072),
+        (["-sm", "none", "-mg", "2"], None),
+        ([], 131072),
+    ],
+)
+def test_tune_uses_only_selected_gpu_memory(
+    context_model: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected: int | None,
+) -> None:
+    from drove.hardware import HardwareProfile
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+    from tests.test_hardware import _fake_list_devices
+
+    cfg, primary = context_model
+    hw = HardwareProfile("Linux", "x86_64", 64 * GIB, gpu_vram_bytes=32 * GIB, gpu_count=2)
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _: hw)
+    _fake_list_devices(
+        monkeypatch,
+        "Available devices:\n  CUDA0: Large (24576 MiB, 1000 MiB free)\n"
+        "  CUDA1: Small (8192 MiB, 8000 MiB free)\n",
+    )
+    with primary.open("ab") as stream:
+        stream.truncate(6 * GIB)
+    save_model_config(primary, ModelConfig(extra_args=flags))
+    result = CliRunner().invoke(app, ["-c", str(cfg), "tune", "chat", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert load_model_config(primary).ctx_size == expected
+
+
+@pytest.mark.parametrize(
+    ("primary_gib", "draft_layers", "expected"),
+    [(6, -1, None), (4, None, 8192), (4, 0, 25600)],
+)
+def test_tune_accounts_for_draft_weights_and_cache(
+    context_model: tuple[Path, Path],
+    primary_gib: int,
+    draft_layers: int | None,
+    expected: int | None,
+) -> None:
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+
+    cfg, primary = context_model
+    draft = primary.parent.parent / "draft" / "draft.gguf"
+    draft.parent.mkdir()
+    draft.write_bytes(primary.read_bytes())
+    with draft.open("ab") as stream:
+        stream.truncate((2 if primary_gib == 6 else 1) * GIB)
+    with primary.open("ab") as stream:
+        stream.truncate(primary_gib * GIB)
+    save_model_config(primary, ModelConfig(model_draft="draft", n_gpu_layers_draft=draft_layers))
+    result = CliRunner().invoke(app, ["-c", str(cfg), "tune", "chat", "--vram", "8GiB", "--apply"])
+    assert result.exit_code == 0, result.output
+    saved = load_model_config(primary)
+    assert saved.ctx_size == expected
+    assert saved.model_draft == "draft"
+
+
+def test_unresolved_draft_clears_only_generated_context(context_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config, set_model_config_key
+
+    cfg, primary = context_model
+    runner = CliRunner()
+    args = ["-c", str(cfg), "tune", "chat", "--apply"]
+    assert runner.invoke(app, args).exit_code == 0
+    assert load_model_config(primary).ctx_size == 131072
+    (primary.parent.parent / "_global.toml").write_text('model_draft = "missing"')
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert load_model_config(primary).ctx_size is None
+    set_model_config_key(primary, "ctx_size", "4096")
+    assert runner.invoke(app, args).exit_code == 0
+    assert load_model_config(primary).ctx_size == 4096
+
+
+def test_mlx_draft_needs_two_unquantized_caches(context_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    models = primary.parent.parent
+    for name, size in (("mlx", 9), ("draft", 4)):
+        directory = models / name
+        directory.mkdir()
+        (directory / "model.mlx").touch()
+        (directory / "config.json").write_text(
+            '{"max_position_embeddings":131072,"num_hidden_layers":32,'
+            '"num_key_value_heads":8,"head_dim":128}'
+        )
+        with (directory / "weights.safetensors").open("wb") as stream:
+            stream.truncate(size * GIB)
+    (models / "_global.toml").write_text('model_draft = "draft"\nmlx_kv_bits = 4')
+    args = ["-c", str(cfg), "tune", "mlx", "--platform", "macos", "--memory", "24GiB", "--apply"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    # 90% of a 16 GiB Metal ceiling less 13 GiB of weights, at 256 KiB/token.
+    assert load_model_config(models / "mlx" / "model.mlx").ctx_size == 5120

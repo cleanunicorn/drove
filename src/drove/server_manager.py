@@ -60,8 +60,8 @@ from drove.model_config import (
 from drove.model_store import (
     ModelStore,
     estimate_primary_memory,
-    is_within,
     mlx_model_dir,
+    resolve_draft_model,
     validate_model_name,
 )
 from drove.runtimes import clef_head, diagnostic_binary, lease, resolve_binary
@@ -106,27 +106,6 @@ def _prompt_cache_slug(model_name: str) -> str:
     return f"{safe}-{digest}"
 
 
-def _resolve_draft_model(models_dir: Path, model_path: Path, draft_ref: str) -> Path:
-    """Resolve a draft model reference (store name or sibling/local path inside models_dir)."""
-    ref = draft_ref.strip()
-    if not ref:
-        raise ValueError("model_draft cannot be empty.")
-    store = ModelStore(models_dir)
-    try:
-        return store.resolve(ref)
-    except ValueError, FileNotFoundError:
-        pass
-    candidate = Path(ref).expanduser()
-    if not candidate.is_absolute():
-        candidate = model_path.parent / candidate
-    if not candidate.exists() or not is_within(models_dir, candidate):
-        raise ValueError(
-            f"Draft model '{draft_ref}' not found inside {models_dir}. "
-            "Pass a downloaded drove model name or a file inside the models directory."
-        )
-    return candidate
-
-
 def _check_draft_backend(backend: str, draft_path: Path, draft_ref: str) -> None:
     """Reject a draft model the target's backend cannot load as its draft.
 
@@ -164,7 +143,7 @@ def _estimate_model_memory(
     total = _estimate_primary_memory(model_path, model_cfg, models_dir)
     if model_cfg is not None and model_cfg.model_draft and models_dir is not None:
         try:
-            draft_path = _resolve_draft_model(models_dir, model_path, model_cfg.model_draft)
+            draft_path = resolve_draft_model(models_dir, model_path, model_cfg.model_draft)
         except ValueError:
             draft_path = None
         if draft_path is not None:
@@ -684,7 +663,7 @@ class ServerManager:
                     model_path, combined["ple"], models_dir=self._config.models_dir
                 )
         if model_cfg.model_draft:
-            draft_path = _resolve_draft_model(
+            draft_path = resolve_draft_model(
                 self._config.models_dir, model_path, model_cfg.model_draft
             )
             _check_draft_backend(backend, draft_path, model_cfg.model_draft)
@@ -1295,7 +1274,7 @@ class ServerManager:
 
         # Resolve draft model names/paths and offload draft layers to GPU by default
         if merged.model_draft:
-            draft_path = _resolve_draft_model(
+            draft_path = resolve_draft_model(
                 self._config.models_dir, model_path, merged.model_draft
             )
             draft_updates: dict[str, object] = {"model_draft": str(draft_path)}
@@ -1538,7 +1517,7 @@ class ServerManager:
         if kv_bits is not None:
             worker_args.extend(["--kv-bits", str(kv_bits)])
         if merged.model_draft:
-            draft_primary = _resolve_draft_model(
+            draft_primary = resolve_draft_model(
                 self._config.models_dir, model_path, merged.model_draft
             )
             worker_args.extend(["--draft-model-dir", str(_mlx_model_dir(draft_primary))])

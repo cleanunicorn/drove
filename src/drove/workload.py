@@ -52,6 +52,7 @@ def recommend_workload(
     workload: Workload,
     *,
     devices_mib: tuple[int, ...] = (),
+    draft: GGUFModelProfile | None = None,
     simulated: bool = False,
 ) -> ModelTuningRecommendation:
     """Fill unset fields only. Explicit values also constrain related recommendations."""
@@ -78,7 +79,10 @@ def recommend_workload(
     training = model.metadata.context_length
     per_slot = "kv_unified_per_slot" in explicit
     if not per_slot and "ctx_size" not in explicit:
-        estimate = workload_context(recommend_gguf_context(hw, model, explicit), workload)
+        estimate = workload_context(
+            recommend_gguf_context(hw, model, explicit, devices_mib=devices_mib, draft=draft),
+            workload,
+        )
         if estimate:
             add("ctx_size", *estimate)
 

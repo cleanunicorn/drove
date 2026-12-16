@@ -130,6 +130,8 @@ _TUNING_VALUE_FLAGS = {
     "--kv-unified-per-slot": "kv_unified_per_slot",
     "-dev": "device",
     "--device": "device",
+    "-mg": "main_gpu",
+    "--main-gpu": "main_gpu",
     "-sm": "split_mode",
     "--split-mode": "split_mode",
     "-fa": "flash_attn",
@@ -150,6 +152,20 @@ _TUNING_VALUE_FLAGS = {
     "-ot": "override_tensor",
     "--override-tensor": "override_tensor",
     "--spec-type": "spec_type",
+    "--spec-draft-model": "model_draft",
+    "-ngld": "n_gpu_layers_draft",
+    "--spec-draft-ngl": "n_gpu_layers_draft",
+    "--gpu-layers-draft": "n_gpu_layers_draft",
+    "--n-gpu-layers-draft": "n_gpu_layers_draft",
+    "-devd": "device_draft",
+    "--spec-draft-device": "device_draft",
+    "--device-draft": "device_draft",
+    "-ctkd": "cache_type_k_draft",
+    "--spec-draft-type-k": "cache_type_k_draft",
+    "--cache-type-k-draft": "cache_type_k_draft",
+    "-ctvd": "cache_type_v_draft",
+    "--spec-draft-type-v": "cache_type_v_draft",
+    "--cache-type-v-draft": "cache_type_v_draft",
     "-md": "model_draft",
     "--model-draft": "model_draft",
     "-ctk": "cache_type_k",
@@ -212,6 +228,8 @@ def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
             overrides[key] = _normalize_on_off(value)
         elif key in (
             "ctx_size",
+            "main_gpu",
+            "n_gpu_layers_draft",
             "n_gpu_layers",
             "n_cpu_moe",
             "moe_cache_mib",
@@ -808,8 +826,9 @@ def save_model_config(
     data = config.to_dict()
     if tuned is None:
         tuned = {k: data[k] for k in config.tuned_keys if k in data}
-    if tuned:
-        data["drove_tune"] = {"profile": workload or config.workload, **tuned}
+    profile = workload or config.workload
+    if tuned or profile != "auto":
+        data["drove_tune"] = {"profile": profile, **tuned}
     if "download" in existing:
         data["download"] = existing["download"]
 

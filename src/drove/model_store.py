@@ -411,6 +411,27 @@ def _split_reason(primary: Path, root: Path) -> str | None:
     return None
 
 
+def resolve_draft_model(models_dir: Path, model_path: Path, draft_ref: str) -> Path:
+    """Resolve a draft model reference (store name or sibling/local path inside models_dir)."""
+    ref = draft_ref.strip()
+    if not ref:
+        raise ValueError("model_draft cannot be empty.")
+    store = ModelStore(models_dir)
+    try:
+        return store.resolve(ref)
+    except ValueError, FileNotFoundError:
+        pass
+    candidate = Path(ref).expanduser()
+    if not candidate.is_absolute():
+        candidate = model_path.parent / candidate
+    if not candidate.exists() or not is_within(models_dir, candidate):
+        raise ValueError(
+            f"Draft model '{draft_ref}' not found inside {models_dir}. "
+            "Pass a downloaded drove model name or a file inside the models directory."
+        )
+    return candidate
+
+
 def mlx_model_dir(model_path: Path) -> Path:
     """Return the directory holding an MLX model's ``.safetensors`` files."""
     if model_path.suffix.lower() == ".mlx" and not model_path.is_dir():

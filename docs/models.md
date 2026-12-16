@@ -150,7 +150,7 @@ without modifying its sidecar file:
   any active vision projector (`mmproj`). When `llama-server` supports
   `--moe-cache-mib`, drove keeps attention and shared layers on the GPU
   (`n_gpu_layers = -1`), offloads routed experts to host RAM (`cpu_moe = true`),
-  sizes a per-GPU LRU expert cache (`moe_cache_mib`) to the remaining VRAM, and
+  sizes a shared LRU expert cache (`moe_cache_mib`) using per-device VRAM, and
   splits cache-miss compute on `<=12 GiB` cards (`moe_cache_cpu_share = 0.5`).
   On `llama-server` builds without `--moe-cache-mib`, drove uses `--n-cpu-moe`
   to keep as many MoE layers in VRAM as fit and offload only the overflowing
@@ -216,6 +216,17 @@ resident weights and any GPU expert cache from 90% of VRAM or the Metal wired
 limit (80% of RAM on CPU). It estimates the cache cost per token from the
 attention dimensions and cache precision. When dimensions are missing, it
 assumes 4096 elements per key and value in each layer.
+
+On multi-GPU hosts, Drove matches `--device` names to the selected runtime's
+device list. With `--split-mode none` or `row`, it budgets against the main
+GPU because that card holds the KV cache. For explicit layer splits, the
+first GPU to fill limits the context.
+
+With a separate `model_draft`, Drove budgets for both models' weights and
+KV caches. A CPU-only draft on a discrete GPU host uses its own RAM budget.
+MLX disables KV quantization during speculative decoding, so both caches
+are sized at full precision. If the draft cannot be sized or the device
+selection cannot be resolved, Drove skips the fixed context recommendation.
 
 Drove uses the training limit when it fits. Otherwise, it rounds down to a
 multiple of 1024 tokens and skips the recommendation if fewer than 1024 fit.

@@ -904,6 +904,36 @@ def test_mlx_workload_only_tunes_the_request_limit(context_model: tuple[Path, Pa
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 0, result.output
     assert load_model_config(marker).ctx_size is None
+    assert load_model_config(marker).workload == "coding"
+    # Resetting the profile must still work while the global context takes precedence.
+    result = CliRunner().invoke(
+        app, ["-c", str(cfg), "tune", "mlx", "--profile", "auto", "--apply"]
+    )
+    assert result.exit_code == 0, result.output
+    assert load_model_config(marker).workload == "auto"
+
+
+def test_mlx_retune_does_not_pin_a_stale_context(context_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    directory = primary.parent.parent / "mlx"
+    directory.mkdir()
+    marker = directory / "model.mlx"
+    marker.touch()
+    (directory / "config.json").write_text('{"max_position_embeddings":65536}')
+    with (directory / "weights.safetensors").open("wb") as stream:
+        stream.truncate(10 * GIB)
+
+    args = ["-c", str(cfg), "tune", "mlx", "--apply", "--memory"]
+    for opts, expected in (
+        (["128GiB", "--profile", "coding"], 65536),
+        (["16GiB", "--profile", "chat"], None),
+        (["128GiB"], 16384),
+    ):
+        result = CliRunner().invoke(app, [*args, *opts])
+        assert result.exit_code == 0, result.output
+        assert load_model_config(marker).ctx_size == expected
 
 
 def test_host_tune_rejects_workload_without_model(tmp_path: Path) -> None:
@@ -1330,3 +1360,114 @@ def test_clef_tune_respects_global_placement_and_margin(clef_tune):
     result = tune("decision", "--apply")
     assert "7.0 GiB" in result.output
     assert "fit_target" not in sidecar.read_text()
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--device", "CUDA1"], 9216),
+        (["--split-mode=none", "--main-gpu", "1"], 9216),
+        (["-dev", "CUDA1,CUDA0", "-sm", "none"], 9216),
+        (["-sm", "row", "-mg", "1"], 9216),
+        (["-ts", "0,1"], 9216),
+        (["-ts", "1,1"], 68608),
+        (["-ts", "nan,1"], None),
+        (["--device", "CUDA1,CUDA1"], None),
+        (["--device", "CUDA2"], None),
+        (["--device", "none"], 131072),
+        (["-sm", "none", "-mg", "2"], None),
+        ([], 131072),
+    ],
+)
+def test_tune_uses_only_selected_gpu_memory(
+    context_model: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected: int | None,
+) -> None:
+    from drove.hardware import HardwareProfile
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+    from tests.test_hardware import _fake_list_devices
+
+    cfg, primary = context_model
+    hw = HardwareProfile("Linux", "x86_64", 64 * GIB, gpu_vram_bytes=32 * GIB, gpu_count=2)
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _: hw)
+    _fake_list_devices(
+        monkeypatch,
+        "Available devices:\n  CUDA0: Large (24576 MiB, 1000 MiB free)\n"
+        "  CUDA1: Small (8192 MiB, 8000 MiB free)\n",
+    )
+    with primary.open("ab") as stream:
+        stream.truncate(6 * GIB)
+    save_model_config(primary, ModelConfig(extra_args=flags))
+    result = CliRunner().invoke(app, ["-c", str(cfg), "tune", "chat", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert load_model_config(primary).ctx_size == expected
+
+
+@pytest.mark.parametrize(
+    ("primary_gib", "draft_layers", "expected"),
+    [(6, -1, None), (4, None, 8192), (4, 0, 25600)],
+)
+def test_tune_accounts_for_draft_weights_and_cache(
+    context_model: tuple[Path, Path],
+    primary_gib: int,
+    draft_layers: int | None,
+    expected: int | None,
+) -> None:
+    from drove.model_config import ModelConfig, load_model_config, save_model_config
+
+    cfg, primary = context_model
+    draft = primary.parent.parent / "draft" / "draft.gguf"
+    draft.parent.mkdir()
+    draft.write_bytes(primary.read_bytes())
+    with draft.open("ab") as stream:
+        stream.truncate((2 if primary_gib == 6 else 1) * GIB)
+    with primary.open("ab") as stream:
+        stream.truncate(primary_gib * GIB)
+    save_model_config(primary, ModelConfig(model_draft="draft", n_gpu_layers_draft=draft_layers))
+    result = CliRunner().invoke(app, ["-c", str(cfg), "tune", "chat", "--vram", "8GiB", "--apply"])
+    assert result.exit_code == 0, result.output
+    saved = load_model_config(primary)
+    assert saved.ctx_size == expected
+    assert saved.model_draft == "draft"
+
+
+def test_unresolved_draft_clears_only_generated_context(context_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config, set_model_config_key
+
+    cfg, primary = context_model
+    runner = CliRunner()
+    args = ["-c", str(cfg), "tune", "chat", "--apply"]
+    assert runner.invoke(app, args).exit_code == 0
+    assert load_model_config(primary).ctx_size == 131072
+    (primary.parent.parent / "_global.toml").write_text('model_draft = "missing"')
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert load_model_config(primary).ctx_size is None
+    set_model_config_key(primary, "ctx_size", "4096")
+    assert runner.invoke(app, args).exit_code == 0
+    assert load_model_config(primary).ctx_size == 4096
+
+
+def test_mlx_draft_needs_two_unquantized_caches(context_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config
+
+    cfg, primary = context_model
+    models = primary.parent.parent
+    for name, size in (("mlx", 9), ("draft", 4)):
+        directory = models / name
+        directory.mkdir()
+        (directory / "model.mlx").touch()
+        (directory / "config.json").write_text(
+            '{"max_position_embeddings":131072,"num_hidden_layers":32,'
+            '"num_key_value_heads":8,"head_dim":128}'
+        )
+        with (directory / "weights.safetensors").open("wb") as stream:
+            stream.truncate(size * GIB)
+    (models / "_global.toml").write_text('model_draft = "draft"\nmlx_kv_bits = 4')
+    args = ["-c", str(cfg), "tune", "mlx", "--platform", "macos", "--memory", "24GiB", "--apply"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    # 90% of a 16 GiB Metal ceiling less 13 GiB of weights, at 256 KiB/token.
+    assert load_model_config(models / "mlx" / "model.mlx").ctx_size == 5120

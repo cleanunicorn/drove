@@ -648,6 +648,8 @@ def test_tune_model_preserves_existing_speculative_settings_against_draft_mtp(
 
 @pytest.fixture
 def context_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    import sys
+
     from drove.config import set_config_value
     from drove.hardware import LlamaServerCapabilities
     from tests.test_gguf import _kv_string, _kv_uint32, write_gguf
@@ -668,6 +670,9 @@ def context_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path
     cfg = tmp_path / "config.toml"
     write_default_config(cfg)
     set_config_value("models_dir", str(models), cfg)
+    # Simulated targets skip the capability probe if the binary is absent.
+    # Use a known executable so the mock below runs even without llama-server.
+    monkeypatch.setattr("drove.cli.doctor.diagnostic_binary", lambda *_: sys.executable)
     monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: mac_studio_128gb())
     monkeypatch.setattr(
         "drove.cli.doctor.detect_llama_capabilities", lambda _bin: LlamaServerCapabilities()

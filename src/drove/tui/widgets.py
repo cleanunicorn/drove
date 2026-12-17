@@ -180,6 +180,8 @@ class ToolCallEntry(Vertical):
             Label(body, markup=False),
             # Collapsible forwards Content to its title renderer despite its str annotation.
             title=Content(self._title_text()),
+            collapsed_symbol="+",
+            expanded_symbol="−",
             collapsed=not self.expanded,
             classes="tool-call-section",
         )
@@ -217,6 +219,8 @@ class ToolCallEntry(Vertical):
             return
         self.started_at, self.ended_at, self.duration_ms = start, end, duration
         self._set_state(state)
+        if self.expanded:
+            self._refresh_body()
 
     def _timing(self) -> str:
         if self.started_at is None:
@@ -231,7 +235,7 @@ class ToolCallEntry(Vertical):
                 parts.append(f"timeout {USER_COMMAND_TIMEOUT:g}s")
                 parts.append("shared on next send" if self.shared else "not shared")
             else:
-                parts.append(shell_details(self.arguments))
+                parts.append(shell_details(self.arguments).removeprefix("foreground · "))
         if self.last_output_at:
             parts.append(f"last output {self.last_output_at:%H:%M:%S}")
         details = " · ".join(parts)
@@ -291,7 +295,7 @@ class ToolCallEntry(Vertical):
             target = target.removesuffix(f" ({outcome})")
         elif self.state == "done" and self.tool_name == "read_file":
             outcome = read_outcome(self.result or "")
-        prefix = f"{start}{mark} {name}  "
+        prefix = f"{start}{mark} {name:<4}  "
         suffix = f" {outcome}  {duration:>6}"
         # The fold glyph and the left inset use four cells.
         room = self.content_size.width - 4 - cell_len(prefix) - cell_len(suffix)
@@ -306,8 +310,10 @@ class ToolCallEntry(Vertical):
             Content(prefix)
             .stylize("$text-muted")
             .stylize("bold " + style, prefix.index(mark), prefix.index(mark) + 1)
-            + Content(target + " " * max(0, room - cell_len(target)))
-            + Content(suffix).stylize(style, 0, 1 + len(outcome))
+            + Content(target + " " * max(0, room - cell_len(target))).stylize("$foreground")
+            + Content(suffix)
+            .stylize(style, 0, 1 + len(outcome))
+            .stylize("$foreground", 1 + len(outcome))
         )
 
     def on_resize(self) -> None:
@@ -343,6 +349,17 @@ class ToolCallEntry(Vertical):
         return f"{mark}{name}{failed}{spaced} → {preview}"
 
     def _body_text(self) -> str:
+        # A plain shell invocation reads like a terminal. Keep raw arguments
+        # for approvals, incomplete calls and anything with extra options.
+        if self.tool_name == "shell_execute" and self.started_at and not self.diff:
+            try:
+                args = json.loads(self.arguments)
+            except ValueError:
+                args = None
+            if isinstance(args, dict) and len(args) == 1 and isinstance(args.get("command"), str):
+                command = f"$ {args['command']}"
+                output = self.result if self.result is not None else self._live_output
+                return f"{command}\n{output}" if output else command
         return format_tool_body(
             self.arguments, self.result, diff=self.diff, output=self._live_output
         )
@@ -426,6 +443,8 @@ class ToolCallEntry(Vertical):
         self.started_at = datetime.now()
         self.started = _monotonic()
         self._set_state("running")
+        if self.expanded:
+            self._refresh_body()
 
     def show_output(self, text: str, full: str | None = None, *, cut: bool = False) -> None:
         """Show a running tool's latest lines, and all of *full* when expanded.
@@ -592,10 +611,16 @@ class Message(Static, can_focus=True):
             # Before the label: a long model id is cut at the end, the state must not be.
             marker, _, label = heading.partition(" ")
             heading = f"{marker} Stopped · {label}"
-        return f"{heading}  {self.timestamp:%H:%M:%S}" if self.timestamp else heading
+        return heading
+
+    def _heading(self) -> Content:
+        heading = Content(self._heading_text()).stylize("bold")
+        if self.timestamp:
+            heading += Content(f"  {self.timestamp:%H:%M:%S}").stylize("$text-muted")
+        return heading
 
     def compose(self) -> ComposeResult:
-        yield Label(self._heading_text(), classes="message-header", markup=False)
+        yield Label(self._heading(), classes="message-header", markup=False)
         if self._role == "assistant":
             yield Markdown(
                 self._content,
@@ -610,7 +635,7 @@ class Message(Static, can_focus=True):
     def mark_stopped(self) -> None:
         self._stopped = True
         self.remove_class("continuation")
-        self.query_one(".message-header", Label).update(self._heading_text())
+        self.query_one(".message-header", Label).update(self._heading())
 
     async def append_text(self, chunk: str) -> None:
         self._content += chunk

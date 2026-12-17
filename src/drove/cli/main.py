@@ -32,6 +32,7 @@ from drove.cli.server import server_app
 from drove.cli.sessions import sessions_app
 from drove.cli.upgrade import upgrade
 from drove.config import (
+    DEFAULT_TUI_THEME,
     Config,
     ConfigError,
     load_config,
@@ -564,7 +565,7 @@ def _chat_headless(
 
 
 def _select_model_from_endpoint(
-    base_url: str, api_key: str | None, theme: str = "textual-dark"
+    base_url: str, api_key: str | None, theme: str = DEFAULT_TUI_THEME
 ) -> str | None:
     """Fetch eligible models and show the shared keyboard picker."""
     from drove.chat_models import CatalogError, fetch_models

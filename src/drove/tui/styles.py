@@ -12,8 +12,7 @@ ChatApp { background: $background; }
 }
 #brand {
     width: 1fr;
-    color: $text-accent;
-    text-style: bold;
+    color: $foreground;
     text-wrap: nowrap;
     text-overflow: ellipsis;
 }
@@ -22,6 +21,7 @@ ChatApp { background: $background; }
 #ctx-meter.warn { color: $text-warning; }
 #permissions-off { width: auto; margin-left: 1; color: $text-warning; text-style: bold; }
 #chat-header Button {
+    text-style: none;
     width: auto;
     min-width: 0;
     height: 1;
@@ -43,14 +43,20 @@ ChatApp { background: $background; }
 #session-strip.visible { display: block; }
 ChatApp.pane-on #session-strip, ChatApp.short #session-strip { display: none; }
 #session-title { width: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
-#session-rate { width: auto; margin-left: 1; color: $text-accent; }
+#session-rate {
+    width: auto; max-width: 60%; margin-left: 1;
+    text-wrap: nowrap; text-overflow: ellipsis;
+}
 ChatApp.narrow #session-rate { display: none; }
 #body { height: 1fr; }
 #conversation { height: 1fr; width: 1fr; }
 /* Side pane (F2, /pane): read-only facts beside the transcript on wide terminals. */
 #toggle-pane { display: none; }
 ChatApp.wide #toggle-pane { display: block; }
-ChatApp.pane-on #toggle-pane { color: $text-accent; text-style: bold; }
+ChatApp.wide #chat-header, ChatApp.wide #messages, ChatApp.wide #input-bar,
+ChatApp.wide #session-strip, ChatApp.wide #status-bar { padding: 0 2; }
+ChatApp.wide .tool-call { padding-left: 2; }
+ChatApp.pane-on #toggle-pane { color: $text-accent; background: $accent 10%; }
 #side-pane {
     display: none;
     width: 34;
@@ -65,12 +71,10 @@ ChatApp.pane-on #side-pane { display: block; }
 ChatApp.pane-on #ctx-meter.visible { display: none; }
 #side-pane Label { width: 100%; }
 #side-pane .pane-heading { color: $text-muted; margin-top: 1; }
-#pane-conversation { margin-top: 1; }
+#pane-conversation, #pane-metrics { margin-top: 1; }
 #pane-location, #pane-context { color: $text-muted; }
-#pane-generated { color: $text-success; text-style: bold; }
-#pane-reply { color: $text; }
-#pane-gauge { color: $text-accent; }
-#pane-gauge.-warn, #pane-distance.-warn { color: $text-warning; text-style: bold; }
+#pane-distance { color: $text-muted; }
+#pane-distance.-warn { color: $text-warning; }
 
 #pane-notes { margin-top: 1; color: $text-warning; }
 #messages {
@@ -117,7 +121,6 @@ ChatApp.pane-on #ctx-meter.visible { display: none; }
 }
 .message:focus > .message-header { text-style: bold reverse; }
 .message-header {
-    text-style: bold;
     margin: 0;
     width: 100%;
     text-wrap: nowrap;
@@ -125,10 +128,10 @@ ChatApp.pane-on #ctx-meter.visible { display: none; }
 }
 .message.user { background: $accent 7%; border-left: solid $accent; }
 .message.continuation .message-header { display: none; }
-.message.tool-only { margin-bottom: 0; }
+.message.has-tools { margin-bottom: 0; }
 .message.continuation .message-body { margin-top: 1; }
-.message.continuation.tool-only .message-body { margin-top: 0; }
-.turn-summary { color: $text-muted; padding-left: 2; }
+.message.tool-only .message-body { display: none; }
+.turn-summary { width: 100%; height: auto; color: $text-muted; padding-left: 2; }
 .user .message-header { color: $text-accent; }
 .assistant .message-header { color: $text-success; }
 .error {
@@ -190,22 +193,26 @@ ChatApp.pane-on #ctx-meter.visible { display: none; }
 .tool-call CollapsibleTitle:focus { text-style: bold reverse; }
 .tool-call-section { padding-bottom: 0; }
 .tool-call-section Contents { padding: 0 0 0 2; }
-.tool-timing { display: none; color: $text-accent; padding-left: 2; }
+.tool-timing { display: none; color: $text-muted; padding-left: 2; border-left: solid $panel; }
 .tool-call.-timed .tool-timing { display: block; }
 .tool-call.-preparing CollapsibleTitle, .tool-call.-running CollapsibleTitle {
     color: $text-accent;
 }
 .tool-call.-pending CollapsibleTitle { color: $text-warning; }
-.tool-call.-timed CollapsibleTitle { color: $text; }
+.tool-call.-timed.-open CollapsibleTitle { background: $panel 50%; }
 .tool-call.-failed CollapsibleTitle { background: $error 8%; }
+.tool-call.-failed.-open CollapsibleTitle { background: $error 14%; }
 .tool-call.-denied CollapsibleTitle,
 .tool-call.-stopped CollapsibleTitle,
 .tool-call.-interrupted CollapsibleTitle { color: $text-warning; }
 .tool-call-section Label {
-    color: $text-muted;
+    color: $text;
     width: 1fr;
     padding: 0 0 0 2;
     border-left: solid $panel;
+}
+.tool-call.-failed .tool-timing, .tool-call.-failed .tool-call-section Label {
+    border-left: solid $error 60%;
 }
 .tool-output {
     display: none;
@@ -449,6 +456,8 @@ UpdatePrompt .message {
 #composer {
     height: auto;
     border-top: solid $panel;
+    background: $surface;
+    padding: 0 1;
 }
 #composer:focus-within { border-top: solid $accent; }
 #composer.generating { border-top: solid $warning; }
@@ -465,18 +474,19 @@ UpdatePrompt .message {
     min-height: 1;
     max-height: 6;
     border: none;
-    background: $background;
+    background: $surface;
     padding: 0;
 }
+#user-input .text-area--placeholder { color: $text-muted; }
 #send-message, #stop-reply {
-    width: 6;
+    width: 8;
     min-width: 6;
     height: 1;
     border: none;
     background: transparent;
     padding: 0;
 }
-#send-message { color: $text-muted; }
+#send-message { color: $text-accent; }
 #send-message:hover, #send-message:focus { color: $text-accent; }
 #send-message:focus, #stop-reply:focus, #dismiss-tip:focus, .attachment-chip:focus,
 #resume-queue:focus { text-style: bold underline; }
@@ -490,6 +500,7 @@ ChatApp.pane-on.short #review-actions.visible { display: none; }
 #review-actions Button {
     width: auto; min-width: 0; height: 1; border: none;
     background: transparent; padding: 0; margin-right: 2; color: $text-muted;
+    text-style: none;
 }
 #review-actions Button:hover, #review-actions Button:focus {
     text-style: bold underline; color: $text-accent;
@@ -534,6 +545,8 @@ LegacySessionConfirmation, ToolConfirmationModal {
    title and Close inside the dialog's 85% even on a 16-row terminal. */
 #details-scroll { height: auto; max-height: 55vh; overflow-x: hidden; }
 #details-content { width: 100%; }
+ChatDetails.session-stats #details-dialog { max-width: 36; max-height: 95%; }
+ChatDetails.session-stats #details-scroll { max-height: 70vh; scrollbar-size: 1 1; }
 #close-details { height: 1; min-width: 0; border: none; margin-top: 1; background: transparent; }
 
 #diff-dialog {

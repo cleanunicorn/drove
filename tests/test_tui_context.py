@@ -100,8 +100,8 @@ async def test_reply_updates_the_window_in_the_open_chat(tmp_path, monkeypatch):
         await pilot.pause()
         assert app._context_length == 1_048_576
         await reply(app, pilot)
-        assert app.query_one("#pane-gauge", Label).render().plain.endswith(" 37%")
-        assert "23,907 / 64,000 tokens" in app.query_one("#pane-context", Label).render().plain
+        assert app.query_one("#pane-context", Label).render().plain.endswith(" 37%")
+        assert "23,907 / 64,000" in app.query_one("#pane-context", Label).render().plain
         assert meter(app).tooltip == "23,907 / 64,000 tokens"
         assert "23,907 / 64,000 tokens (37%)" in app._details_text()
         remaining_to_threshold = 51_200 - 23_907

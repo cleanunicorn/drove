@@ -12,6 +12,8 @@ from textual.widgets import Input, Label, OptionList
 from textual.widgets.option_list import Option
 
 from drove.chat_models import ChatModel
+from drove.config import DEFAULT_TUI_THEME
+from drove.theme import DROVE_THEME
 
 
 def model_label(model: ChatModel, *, active: bool = False) -> Text:
@@ -130,9 +132,10 @@ class ModelPicker(ModalScreen[str | None]):
 
 
 class ModelPickerApp(App[str | None]):
-    def __init__(self, models: list[ChatModel], theme: str = "textual-dark") -> None:
+    def __init__(self, models: list[ChatModel], theme: str = DEFAULT_TUI_THEME) -> None:
         super().__init__()
         self._models = models
+        self.register_theme(DROVE_THEME)
         self.theme = theme
 
     def on_mount(self) -> None:

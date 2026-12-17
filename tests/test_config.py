@@ -16,6 +16,7 @@ from drove.config import (
     save_chat_reasoning,
     save_tui_completed_hints,
     set_config_value,
+    write_default_config,
 )
 
 
@@ -26,6 +27,16 @@ def test_defaults(tmp_path: Path) -> None:
     assert cfg.idle_timeout_seconds == 1800
     assert cfg.speech_timeout_seconds == 600
     assert cfg.llama_server_bin == "llama-server"
+    assert cfg.tui_theme == "drove"
+
+
+def test_default_theme_and_explicit_preference(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("DROVE_TUI_THEME", raising=False)
+    path = tmp_path / "config.toml"
+    write_default_config(path)
+    assert tomllib.loads(path.read_text())["tui_theme"] == "drove"
+    path.write_text('tui_theme = "textual-dark"\n')
+    assert load_config(path).tui_theme == "textual-dark"
 
 
 def test_toml_overrides_defaults(tmp_path: Path) -> None:

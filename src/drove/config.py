@@ -22,6 +22,7 @@ from pydantic_settings import (
 if TYPE_CHECKING:
     from drove.hardware import HardwareProfile
 
+DEFAULT_TUI_THEME = "drove"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "drove" / "config.toml"
 LEGACY_CONFIG_PATH = Path.home() / ".config" / "vllama" / "config.toml"
 DEFAULT_MODELS_DIR = Path.home() / ".local" / "share" / "drove" / "models"
@@ -162,7 +163,7 @@ class Config(BaseSettings):
     prompt_cache_ttl_seconds: int = 3600  # discard cache files older than this; 0 = never expire
     prompt_cache_timeout_seconds: int = 60  # max wait for a single save/restore call
     llama_server_host: str = "127.0.0.1"
-    tui_theme: str = "textual-dark"
+    tui_theme: str = DEFAULT_TUI_THEME
     tui_completed_hints: list[ChatHint] = []
     # drove chat: summarise older turns after a reply once the reported context use
     # reaches this fraction of the model's context length. Off by default; needs an

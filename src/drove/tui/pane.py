@@ -65,8 +65,8 @@ class PaneState:
     messages: int = 0
     queued: int = 0
     allow_all: bool = False
-    #: "Ended|Stopped|Failed|Tool calls HH:MM:SS", or None before the first reply.
     #: "Tool calls" is a request that ended in tool calls while its turn runs on.
+    outcome: str = "Ended"
     last_reply_at: str | None = None
     ttft: str | None = None
     speed: str | None = None
@@ -93,52 +93,111 @@ class PaneState:
             return "Est. threshold reached" if prefix else "Threshold reached"
         return f"{prefix}{left:,} tok to threshold"
 
-    def context_lines(self) -> str:
+    def metrics(self) -> Content:
+        """Keep session output and the latest request rate together, even in a short split."""
+        label = "Since fork" if self.since_fork else "Generated"
+        speed = self.speed or "—"
+        total_style = "$text-muted" if self.generated == "Not reported" else "bold $text-success"
+        speed_style = "bold $text-primary" if self.speed else "$text-muted"
+        if cell_len(self.generated) + cell_len(speed) + 2 > PANE_TEXT_CELLS:
+            # Keep long counts and the "chunks/s received" fallback intact.
+            return (
+                pair(label, self.generated, total_style)
+                + Content("\n")
+                + pair("Speed", speed, speed_style)
+            )
+        return (
+            pair(label, "Last speed", "$text-muted")
+            + Content("\n")
+            + pair(self.generated, speed, speed_style, label_style=total_style)
+        )
+
+    def usage(self, *, show_percent: bool = True) -> Content:
         prefix = "~" if self.context_estimated else ""
         if self.context_used is None:
-            text = "Not reported yet"
+            usage = Content("Not reported yet")
             if self.context_total:
-                text += f"\nWindow {self.context_total:,} tokens"
+                usage += Content(f"\nWindow {self.context_total:,} tokens")
         elif not self.context_total:
-            text = f"{prefix}{self.context_used:,} tokens · size unknown"
+            usage = Content(f"{prefix}{self.context_used:,} tokens · size unknown")
         else:
-            text = f"{prefix}{self.context_used:,} / {self.context_total:,} tokens"
+            counts = f"{prefix}{self.context_used:,} / {self.context_total:,}"
+            if show_percent:
+                percent = f"{self.context_used / self.context_total:.0%}"
+                usage = pair(
+                    counts, percent, "bold $text-warning" if self.warning else "bold $foreground"
+                )
+            else:
+                usage = Content(counts + " tokens")
         if prefix and self.context_used is not None:
-            text += "\nEstimated after compaction" if not self.resumed else "\nEstimated on resume"
+            usage += Content(
+                "\nEstimated on resume" if self.resumed else "\nEstimated after compaction"
+            )
+        return usage
+
+    def setting(self) -> Content:
         setting = _format_threshold(self.threshold) if self.threshold is not None else "off"
-        return text + "\n" + pair("Auto-compact", setting)
+        return pair("Auto-compact", setting)
+
+    def context_lines(self) -> str:
+        return self.usage(show_percent=False).plain + "\n" + self.setting().plain
+
+    def _mark_threshold(self, bar: Content) -> Content:
+        if self.threshold is None:
+            return bar
+        marker = min(len(bar) - 1, round(self.threshold * len(bar)))
+        return bar[:marker] + Content("┃").stylize("$foreground") + bar[marker + 1 :]
+
+    def bar(self) -> Content:
+        """A segmented meter with a distinct empty glyph for monochrome terminals."""
+        if self.context_used is None or not self.context_total:
+            return Content("")
+        filled = round(PANE_TEXT_CELLS * max(0, min(1, self.context_used / self.context_total)))
+        style = "$text-warning" if self.warning else "$text-success"
+        bar = Content("▮" * filled).stylize(style)
+        bar += Content("▯" * (PANE_TEXT_CELLS - filled)).stylize("$text-muted")
+        return self._mark_threshold(bar)
 
     def gauge(self) -> str:
         if self.context_used is None or not self.context_total:
             return ""
         fraction = self.context_used / self.context_total
-        bar = gauge_bar(fraction)
-        if self.threshold is not None:
-            marker = min(GAUGE_CELLS - 1, round(self.threshold * GAUGE_CELLS))
-            bar = bar[:marker] + "┃" + bar[marker + 1 :]
-        return f"{bar} {'~' if self.context_estimated else ''}{fraction:.0%}"
+        bar = self._mark_threshold(Content(gauge_bar(fraction)))
+        return f"{bar.plain} {'~' if self.context_estimated else ''}{fraction:.0%}"
 
     def reply(self) -> Content:
         if self.last_reply_at is None:
             reply = Content("None yet")
         else:
-            reply = Content(self.last_reply_at).stylize("$text-muted")
-            if self.speed is not None:
-                rate = self.speed if "chunks" in self.speed else pair("Generation", self.speed)
-                reply += Content("\n" + rate).stylize("bold $text-accent")
+            style = {"Stopped": "$text-warning", "Failed": "$text-error"}.get(
+                self.outcome, "$text-muted"
+            )
+            reply = pair(self.outcome, self.last_reply_at, label_style=style)
             if self.completion_tokens is not None:
-                reply += Content("\n" + pair("Output", f"{self.completion_tokens:,} tok"))
+                reply += Content("\n") + pair("Output", f"{self.completion_tokens:,} tok")
             if self.ttft is not None:
-                reply += Content("\n" + pair("First token of turn", self.ttft))
+                reply += Content("\n") + pair("First token of turn", self.ttft)
         return reply
 
-    def workspace(self) -> str:
+    def session_heading(self) -> Content:
+        return heading("Session", f"{self.turns} turn{'s' if self.turns != 1 else ''}")
+
+    def counts(self) -> Content:
+        rows = [
+            pair("In context", f"{self.messages} message{'s' if self.messages != 1 else ''}"),
+            pair("Compactions", str(self.compactions)),
+        ]
+        if self.queued:
+            rows.append(pair("Queued", str(self.queued), "$text-warning"))
+        return Content("\n").join(rows)
+
+    def workspace(self) -> Content:
         access = "Off · UNSAFE" if self.unsafe else "Allow all" if self.allow_all else "By rule"
         workspace = [pair("Snapshots", "On" if self.snapshots else "Off")]
         if self.files is not None:
             workspace.insert(0, pair("Last turn files", str(self.files)))
         workspace.append(pair("Permissions", access))
-        return "\n".join(workspace)
+        return Content("\n").join(workspace)
 
 
 def middle_truncate(text: str, width: int) -> str:
@@ -152,12 +211,21 @@ def middle_truncate(text: str, width: int) -> str:
     return f"{head}…{tail}"
 
 
-def pair(label: str, value: str) -> str:
-    return label + " " * max(1, PANE_TEXT_CELLS - cell_len(label) - cell_len(value)) + value
+def pair(
+    label: str, value: str, style: str = "$foreground", *, label_style: str = "$text-muted"
+) -> Content:
+    gap = max(1, PANE_TEXT_CELLS - cell_len(label) - cell_len(value))
+    return Content(label + " " * gap).stylize(label_style) + Content(value).stylize(style)
 
 
-def heading(title: str) -> str:
-    return title + " " + "─" * (PANE_TEXT_CELLS - len(title) - 1)
+def heading(title: str, detail: str = "") -> Content:
+    suffix = " " + detail if detail else ""
+    rule = "─" * max(0, PANE_TEXT_CELLS - len(title) - 1 - len(suffix))
+    return (
+        Content(title.upper() + " ").stylize("bold $text-muted")
+        + Content(rule).stylize("$panel")
+        + Content(suffix).stylize("$foreground")
+    )
 
 
 class SidePane(VerticalScroll, can_focus=False):
@@ -166,15 +234,16 @@ class SidePane(VerticalScroll, can_focus=False):
     def compose(self) -> ComposeResult:
         yield Label("", id="pane-conversation", markup=False)
         yield Label("", id="pane-location", markup=False)
+        yield Label("", id="pane-metrics", markup=False)
         yield Label(heading("Context"), classes="pane-heading")
-        yield Label("", id="pane-gauge", markup=False)
         yield Label("", id="pane-context", markup=False)
+        yield Label("", id="pane-gauge", markup=False)
+        yield Label("", id="pane-setting", markup=False)
         yield Label("", id="pane-distance", markup=False)
-        yield Label(heading("Session"), classes="pane-heading")
-        yield Label("", id="pane-generated", markup=False)
-        yield Label("", id="pane-counts", markup=False)
-        yield Label(heading("Latest chat request"), classes="pane-heading")
+        yield Label(heading("Last request"), classes="pane-heading")
         yield Label("", id="pane-reply", markup=False)
+        yield Label("", id="pane-session", classes="pane-heading", markup=False)
+        yield Label("", id="pane-counts", markup=False)
         yield Label(heading("Workspace"), classes="pane-heading")
         yield Label("", id="pane-workspace", markup=False)
         yield Label("", id="pane-notes", markup=False)
@@ -193,23 +262,15 @@ class SidePane(VerticalScroll, can_focus=False):
             "conversation", Content("\n".join(chop_cells(title, PANE_TEXT_CELLS))).stylize("bold")
         )
         update("location", middle_truncate(state.location, PANE_TEXT_CELLS))
-        update("gauge", state.gauge()).set_class(state.warning, "-warn")
-        update("context", state.context_lines())
+        update("metrics", state.metrics())
+        update("context", state.usage())
+        update("gauge", state.bar()).set_class(state.warning, "-warn")
+        update("setting", state.setting())
         update("distance", state.distance).set_class(
             state.warning or bool(state.compact_status), "-warn"
         )
-        update(
-            "generated", pair("Since fork" if state.since_fork else "Generated", state.generated)
-        )
-        counts = [
-            pair("In context", f"{state.messages} message{'s' if state.messages != 1 else ''}"),
-            pair("Turns", str(state.turns)),
-            pair("Compactions", str(state.compactions)),
-        ]
-        if state.queued:
-            counts.append(pair("Queued", str(state.queued)))
-        update("counts", "\n".join(counts))
-
+        update("session", state.session_heading())
+        update("counts", state.counts())
         update("reply", state.reply())
         update("workspace", state.workspace())
         plural = "" if state.warnings == 1 else "s"

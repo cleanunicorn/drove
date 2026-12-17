@@ -189,6 +189,21 @@ async def test_expanded_state_applies_to_replayed_and_new_sessions(tmp_path):
         assert app._tool_output_expanded is True
 
 
+async def test_plain_shell_display_keeps_command_literal_and_preserves_extra_options(tmp_path):
+    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None)
+    async with app.run_test() as pilot:
+        plain = ToolCallEntry("shell_execute", '{"command":"echo [red]"}', expanded=True)
+        options = '{"command":"echo [red]", "timeout":12}'
+        custom = ToolCallEntry("shell_execute", options, expanded=True)
+        await app.query_one("#messages").mount(plain, custom)
+        await pilot.pause()
+        assert body(plain).render().plain == 'Arguments: {"command":"echo [red]"}'
+        plain.start()
+        custom.start()
+        assert body(plain).render().plain == "$ echo [red]"
+        assert body(custom).render().plain == f"Arguments: {options}"
+
+
 async def test_a_running_shell_streams_fully_while_expanded(tmp_path, monkeypatch):
     app = ChatApp("http://localhost:8080", "test-model", tmp_path, None)
     streamed, flood, release = threading.Event(), threading.Event(), threading.Event()
@@ -217,7 +232,7 @@ async def test_a_running_shell_streams_fully_while_expanded(tmp_path, monkeypatc
             assert entry.expanded
             await until(pilot, lambda: "early 49" in body(entry).render().plain)
             text = body(entry).render().plain
-            assert text == f'Arguments: {{"command": "make test"}}\n\nOutput so far:\n{early}'
+            assert text == f"$ make test\n{early}"
             # Expanded, the full output replaces the six-line tail.
             assert entry.has_class("-streaming") and not tail(entry).display
 
@@ -236,7 +251,7 @@ async def test_a_running_shell_streams_fully_while_expanded(tmp_path, monkeypatc
             await until(pilot, lambda: not app.is_generating)
             assert entry.state == "done"
             assert not entry.has_class("-streaming") and not entry.has_class("-cut")
-            assert body(entry).render().plain.endswith(f"Result:\n{final}")
+            assert body(entry).render().plain == f"$ make test\n{final}"
             assert "Output so far" not in body(entry).render().plain
     finally:
         flood.set()
@@ -263,7 +278,7 @@ async def test_expanded_result_is_what_the_model_received_with_the_truncation_no
         assert sent.endswith(TRUNCATION_NOTICE)
         assert len(sent.encode()) <= TOOL_OUTPUT_LIMIT
         assert entry.result == sent
-        assert body(entry).render().plain.endswith(f"Result:\n{sent}")
+        assert body(entry).render().plain == f"$ make test\n{sent}"
 
 
 def test_full_output_is_kept_from_the_start_up_to_the_cap():

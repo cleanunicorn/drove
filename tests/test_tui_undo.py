@@ -470,6 +470,20 @@ async def test_queued_turn_skips_redundant_workspace_scan(tmp_path, work, monkey
         assert app._last_files == 0
 
 
+async def test_turn_summary_wraps_after_a_late_file_count(tmp_path, work, monkeypatch):
+    app = make_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_chat", writes([]))
+    async with app.run_test(size=(50, 20)) as pilot:
+        await send(app, pilot, "Edit a.txt")
+        await until(pilot, lambda: app._last_files == 1)
+        await pilot.pause()
+        summary = app.query_one(".turn-summary", Label)
+        assert summary.render().plain.startswith("✓ Finished")
+        assert summary.render().plain.endswith("1 file changed")
+        assert summary.region.height > 1
+        assert app.query_one("#messages").content_region.contains_region(summary.region)
+
+
 async def test_pending_file_count_does_not_block_or_overwrite_next_turn(
     tmp_path, work, monkeypatch
 ):

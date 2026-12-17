@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Made `drove` the default terminal theme, with a slate background, coral
+  prompts and distinct colors for token totals, speed and compaction warnings.
+  Existing configurations keep their saved theme.
+- Grouped consecutive tool calls and simplified expanded shell commands so
+  their output is easier to scan.
+- Paired generated tokens with the latest speed in the session pane and
+  narrow **F2** view. Added a segmented context meter and highlighted failed
+  commands and turn outcomes.
+
 ## v0.43.0 (2026-12-17)
 
 ### Added

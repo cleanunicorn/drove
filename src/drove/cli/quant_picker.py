@@ -15,6 +15,7 @@ from textual.binding import Binding
 from textual.widgets import Footer, Header, OptionList, Static
 from textual.widgets.option_list import Option
 
+from drove.config import DEFAULT_TUI_THEME
 from drove.downloader import (
     DownloadPlan,
     FileStatus,
@@ -25,6 +26,7 @@ from drove.downloader import (
     infer_local_name,
     is_sharded,
 )
+from drove.theme import DROVE_THEME
 
 ALL_VARIANTS = "__all_variants__"
 
@@ -211,11 +213,15 @@ class QuantPicker(App[str | None]):
     ]
 
     def __init__(
-        self, candidates: list[QuantCandidate], available: int | None, theme: str = "textual-dark"
+        self,
+        candidates: list[QuantCandidate],
+        available: int | None,
+        theme: str = DEFAULT_TUI_THEME,
     ) -> None:
         super().__init__()
         self.candidates = candidates
         self.available = available
+        self.register_theme(DROVE_THEME)
         self.theme = theme
         self.title = "drove download"
 

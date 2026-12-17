@@ -29,7 +29,9 @@ from textual.widgets import (
 )
 from textual.widgets._tree import TreeNode
 
+from drove.config import DEFAULT_TUI_THEME
 from drove.observe import ObserveRecord, list_records_page, search_records_page
+from drove.theme import DROVE_THEME
 from drove.welcome import Welcome
 
 # ── Styles ─────────────────────────────────────────────────────────────────────
@@ -391,7 +393,7 @@ class ObserveApp(App[None]):
         self,
         observe_dir: Path,
         model: str | None = None,
-        theme: str = "textual-dark",
+        theme: str = DEFAULT_TUI_THEME,
         *,
         logging_enabled: bool = False,
     ) -> None:
@@ -399,6 +401,7 @@ class ObserveApp(App[None]):
         self._observe_dir = observe_dir
         self._logging_enabled = logging_enabled
         self._model = model
+        self.register_theme(DROVE_THEME)
         self.theme = theme
         self._records: list[tuple[Path, ObserveRecord]] = []
         self._rows: dict[str, ObserveRecord] = {}

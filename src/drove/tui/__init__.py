@@ -23,8 +23,6 @@ from drove.tui.modals import (
     ThemePicker,
 )
 from drove.tui.previews import (
-    CONTEXT_METER_CELLS,
-    CONTEXT_WARN_FRACTION,
     PERMISSIONS_OFF_CONTROLS_MIN_WIDTH,
     PERMISSIONS_OFF_FULL_MIN_WIDTH,
     PERMISSIONS_OFF_LABEL,
@@ -60,8 +58,6 @@ from drove.update_check import check_for_update
 
 __all__ = [
     "AttachmentChip",
-    "CONTEXT_METER_CELLS",
-    "CONTEXT_WARN_FRACTION",
     "CSS",
     "ChatApp",
     "ChatDetails",

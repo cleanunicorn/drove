@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from rich.text import Text
@@ -492,17 +493,25 @@ class LegacySessionConfirmation(ModalScreen[bool]):
 class ChatDetails(ModalScreen[None]):
     """Connection and last-reply diagnostics, shown only on request."""
 
-    BINDINGS = [Binding("escape,enter", "close", "Close")]
+    BINDINGS = [Binding("escape,enter,f2", "close", "Close")]
 
-    def __init__(self, details: str) -> None:
+    def __init__(self, details: str | Callable[[], str], *, title: str = "Chat info") -> None:
         super().__init__()
+        self.heading = title
         self.details = details
+
+    def _text(self) -> str:
+        return self.details() if callable(self.details) else self.details
+
+    def refresh_details(self) -> None:
+        for label in self.query("#details-content").results(Label):
+            label.update(self._text())
 
     def compose(self) -> ComposeResult:
         with Vertical(id="details-dialog"):
-            yield Label("Chat info", id="details-title")
+            yield Label(self.heading, id="details-title")
             with ScrollableContainer(id="details-scroll"):
-                yield Label(self.details, id="details-content", markup=False)
+                yield Label(self._text(), id="details-content", markup=False)
             yield Button("Close · Esc", id="close-details", compact=True)
 
     def action_close(self) -> None:

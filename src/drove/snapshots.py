@@ -27,7 +27,7 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -193,6 +193,18 @@ class SnapshotStore:
             stat_text = _git(["diff", *common, "--shortstat", base, tree], cwd=self.cwd, env=env)
             text = _git(["diff", *common, base, tree], cwd=self.cwd, env=env)
             return stat_text.decode(errors="replace").strip(), text.decode(errors="replace")
+
+    def changed_count(self, base: str) -> int:
+        """Count changed paths without materializing the full patch."""
+        self._check_enabled()
+        with ExitStack() as stack:
+            # Only seeding the private index needs the lock. The scan publishes
+            # neither an index nor a ref, so the next snapshot can run alongside it.
+            with self._locked():
+                index = stack.enter_context(self._temp_index())
+            env = self._env(index)
+            self._require(base, env)
+            return len(self._changes(base, index, env))
 
     def restore(self, base: str) -> RestoreResult:
         """Put the snapshotted files back as they were at *base*.

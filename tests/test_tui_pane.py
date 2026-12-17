@@ -168,8 +168,8 @@ async def test_gauge_states_unknown_and_warning(tmp_path, monkeypatch):
         assert gauge.display and gauge.has_class("-warn")
         assert text(app, "#pane-gauge").endswith(" 89%")
         assert text(app, "#pane-context").startswith("890 / 1,000 tokens")
-        assert "850 in · 40 out tokens" in text(app, "#pane-reply")
-        assert "2 messages" in text(app, "#pane-conversation")
+        assert "40 tok" in text(app, "#pane-reply")
+        assert "2 messages" in text(app, "#pane-counts")
         assert text(app, "#pane-reply").startswith("Ended ")
 
         # The pane carries the full gauge; the compact header meter steps aside.
@@ -186,7 +186,7 @@ async def test_gauge_states_unknown_and_warning(tmp_path, monkeypatch):
         await settle(pilot)
         assert text(app, "#pane-context").startswith("Not reported yet")
         assert text(app, "#pane-reply") == "None yet"
-        assert "0 messages" in text(app, "#pane-conversation")
+        assert "0 messages" in text(app, "#pane-counts")
 
 
 async def test_a_failed_reply_is_labelled_failed(tmp_path, monkeypatch):
@@ -215,8 +215,8 @@ async def test_one_message_is_singular(tmp_path):
         await settle(pilot)
         pane(app).show(PaneState(model="m", messages=1))
         await settle(pilot)
-        assert "1 message\n" in text(app, "#pane-conversation") + "\n"
-        assert "1 messages" not in text(app, "#pane-conversation")
+        assert "1 message\n" in text(app, "#pane-counts") + "\n"
+        assert "1 messages" not in text(app, "#pane-counts")
 
 
 @pytest.mark.parametrize(
@@ -353,9 +353,10 @@ async def test_side_pane_shows_server_reported_prompt_and_generation_tok_per_sec
         await settle(pilot)
 
         reply = text(app, "#pane-reply")
-        assert "312.4 in · 42.5 out tok/s" in reply
+        assert "42.5 tok/s" in reply
         assert "chunks/s" not in reply
         assert "Last reply speed: 312.4 in · 42.5 out tok/s" in app._details_text()
+        assert "Generation speed reported by the endpoint" in app._details_text()
 
         await app._dispatch_command("/new")
         await settle(pilot)
@@ -431,7 +432,8 @@ async def test_side_pane_falls_back_to_chunks_per_second_without_tokens_or_timin
         await settle(pilot)
 
         reply = text(app, "#pane-reply")
-        assert "1.5 chunks/s received" in reply
+        # The three chunks arrived in one second. Exclude the second spent saving.
+        assert "3.0 chunks/s received" in reply
         assert "tok/s" not in reply
 
 
@@ -461,7 +463,7 @@ async def test_failed_reply_clears_previous_tok_per_second(tmp_path, monkeypatch
             while app.is_generating:
                 await pilot.pause()
         await settle(pilot)
-        assert "200.0 in · 50.0 out tok/s" in text(app, "#pane-reply")
+        assert "50.0 tok/s" in text(app, "#pane-reply")
 
         app._start_turn("second")
         async with asyncio.timeout(3):
@@ -579,8 +581,8 @@ async def test_tool_call_request_shows_its_stats_while_the_turn_runs(tmp_path, m
             # The tool-call request's own figures, before the model's next request answers.
             reply = text(app, "#pane-reply")
             assert reply.startswith("Tool calls ")
-            assert "400.0 in · 45.0 out tok/s" in reply
-            assert "800 in · 20 out tokens" in reply
+            assert "45.0 tok/s" in reply
+            assert "20 tok" in reply
             assert app.is_generating
         finally:
             release.set()
@@ -591,8 +593,8 @@ async def test_tool_call_request_shows_its_stats_while_the_turn_runs(tmp_path, m
         reply = text(app, "#pane-reply")
         assert reply.startswith("Ended ")
         [speed] = [line for line in reply.split("\n") if "tok/s" in line]
-        assert speed == "30.0 tok/s"
-        assert "900 in · 5 out tokens" in reply
+        assert speed.split() == ["Generation", "30.0", "tok/s"]
+        assert "5 tok" in reply
 
 
 class StreamClock:
@@ -653,7 +655,7 @@ async def test_tool_call_only_request_measures_generation_from_its_first_token(
     async with app.run_test(size=WIDE) as pilot:
         reply = await run_tool_rounds(app, pilot, waiting, release)
     assert "20.0 tok/s" in reply
-    assert "First token 2.00s" in reply
+    assert "First token of turn" in reply and "2.00s" in reply
 
 
 async def test_tool_call_sent_in_one_burst_claims_no_generation_speed(tmp_path, monkeypatch):
@@ -681,7 +683,7 @@ async def test_tool_call_sent_in_one_burst_claims_no_generation_speed(tmp_path, 
         reply = await run_tool_rounds(app, pilot, waiting, release)
     assert reply.startswith("Tool calls ")
     assert "tok/s" not in reply
-    assert "100 in · 60 out tokens" in reply
+    assert "60 tok" in reply
 
 
 async def test_interim_chunk_rate_covers_only_its_own_request(tmp_path, monkeypatch):
@@ -751,10 +753,10 @@ async def test_later_tool_round_hides_cached_prompt_speed(tmp_path, monkeypatch)
     monkeypatch.setattr("drove.tui.execute_tool", execute)
     async with app.run_test(size=WIDE) as pilot:
         reply = await run_tool_rounds(app, pilot, waiting, release)
-    assert "400.0 in · 41.0 out tok/s" in seen[0]
+    assert "41.0 tok/s" in seen[0]
     # Round 2's prompt is mostly the cached round 1 prompt: its prompt speed is not shown.
     assert "42.0 tok/s" in seen[1] and "400.0" not in seen[1]
-    assert "200 in · 9 out tokens" in reply
+    assert "9 tok" in reply
 
 
 async def test_failure_after_a_tool_round_clears_its_interim_stats(tmp_path, monkeypatch):
@@ -833,3 +835,99 @@ async def test_gauge_marks_an_estimate_after_compaction(tmp_path):
             "~300 / 1,000 tokens\nEstimated after compaction"
         )
         assert app.query_one("#pane-gauge").display
+
+
+def test_threshold_and_estimates_follow_the_same_trigger_as_auto_compaction():
+    from drove.compaction import past_threshold
+
+    state = PaneState(model="m", context_used=24960, context_total=32768, threshold=0.80)
+    assert state.distance == "1,255 tok to threshold"
+    assert state.warning and "┃" in state.gauge()
+    assert not past_threshold(24960, 1254, 32768, 0.8)
+    assert past_threshold(24960, 1255, 32768, 0.8)
+    state.threshold = 0.95
+    assert not state.warning
+    state.threshold = None
+    assert state.distance == "7,808 tok free in window" and "┃" not in state.gauge()
+    state.threshold = 0.8
+    state.context_estimated = True
+    assert state.distance.startswith("~") and "~76%" in state.gauge()
+    state.context_used = 26214
+    assert state.distance == "~1 tok to threshold"
+    state.context_used = 26215
+    assert state.distance == "Est. threshold reached"
+    state.context_used = None
+    assert not state.distance and not state.gauge()
+
+
+async def test_narrow_stats_leave_preference_and_draft_untouched(tmp_path):
+    app = chat_app(tmp_path)
+    async with app.run_test(size=(72, 22)) as pilot:
+        area = app.query_one(TextArea)
+        area.insert("not sent yet")
+        await pilot.pause()
+        app._set_context_length(32768)
+        app._record_usage({"prompt_tokens": 24832, "completion_tokens": 128})
+        await pilot.press("f2")
+        details = app.screen.query_one("#details-content", Label)
+        assert "1,255 tok to threshold" in details.render().plain
+        app._record_usage({"prompt_tokens": 26215, "completion_tokens": 0})
+        app._update_status()
+        assert "Threshold reached" in details.render().plain
+        await pilot.press("escape")
+        assert app.focused is area and area.text == "not sent yet"
+        assert not app._pane_wanted
+        await pilot.press("f2", "f2")
+        assert app.focused is area and not app._pane_wanted
+        app._history.append(
+            {"role": "system", "content": "", "summary": "Keep [bold]literal[/bold] constraints"}
+        )
+        await app._dispatch_command("/context")
+        await pilot.pause()
+        info = app.screen.query_one("#details-content", Label).render().plain
+        assert "Threshold at 26,215" in info
+        assert "Keep [bold]literal[/bold] constraints" in info
+
+
+async def test_request_totals_survive_resume_and_undo_but_reset_on_fork(tmp_path, monkeypatch):
+    from drove.sessions import fork_session, load_session
+
+    app = chat_app(tmp_path)
+    calls = 0
+
+    async def stream(messages):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield tool_call()
+            for count in (4, 7, 7):
+                yield {"kind": "usage", "usage": {"completion_tokens": count}}
+        else:
+            yield {"kind": "content", "chunk": "done"}
+            if calls == 2:
+                yield {"kind": "usage", "usage": {"prompt_tokens": 100}}
+                yield {"kind": "usage", "usage": {"completion_tokens": 5}}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *a, **kw: "file")
+    async with app.run_test(size=WIDE) as pilot:
+        await app._dispatch_command("/pane on")
+        app._start_turn("first")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "12 tok" in text(app, "#pane-generated")
+        assert app._context_shown() == 105
+        app._start_turn("second")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "≥ 12 tok" in text(app, "#pane-generated")
+        assert "2/3 chat requests reported" in app._details_text()
+        assert app._context_shown() is None
+        await app._undo(1)
+        assert app._session.generation.display == "≥ 12 tok"
+        saved = load_session(next(tmp_path.rglob("*.json")))
+        assert saved.generation == app._session.generation
+        fork = fork_session(saved)
+        assert fork.generation.since_fork and fork.generation.display == "0 tok"
+        await app._dispatch_command("/clear")
+        assert app._session.generation.display == "0 tok"

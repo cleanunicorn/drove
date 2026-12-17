@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from rich.cells import cell_len
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -22,7 +24,9 @@ from textual.widgets import Button, Collapsible, Label, Markdown, Static, TextAr
 from textual.widgets.markdown import MarkdownStream
 
 from drove.chat_images import ImageAttachment, dropped_image_paths
+from drove.tools import USER_COMMAND_TIMEOUT
 from drove.tui.modals import CodePicker
+from drove.tui.pane import middle_truncate
 from drove.tui.previews import (
     TOOL_DENIED,
     _markdown_parser,
@@ -30,6 +34,8 @@ from drove.tui.previews import (
     _truncate,
     format_tool_body,
     format_tool_target,
+    read_outcome,
+    shell_details,
     summarize_result,
 )
 
@@ -114,6 +120,15 @@ class ToolCollapsible(Collapsible):
         super().scroll_visible(*args, **kwargs)
 
 
+def format_duration(seconds: float) -> str:
+    if seconds < 1:
+        return f"{seconds * 1000:.0f}ms"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, seconds_left = divmod(int(seconds), 60)
+    return f"{minutes}m {seconds_left:02d}s"
+
+
 class ToolCallEntry(Vertical):
     """One tool call, shown while the model writes it and updated in place until it ends.
 
@@ -138,11 +153,15 @@ class ToolCallEntry(Vertical):
         self.result = result
         self.diff = diff
         self.started: float | None = None
+        self.started_at: datetime | None = None
+        self.ended_at: datetime | None = None
+        self.duration_ms: int | None = None
+        self.last_output_at: datetime | None = None
         self.expanded = expanded
         self._live_output: str | None = None
         self._live_shown = 0.0
         self._live_stale = False
-        self._shown_title: str | None = None
+        self._shown_title: Content | None = None
         self._shown_body: str | None = None
         self.set_class(expanded, "-open")
         if preparing:
@@ -157,6 +176,7 @@ class ToolCallEntry(Vertical):
         body = self._body_text() if self.expanded else ""
         self._shown_body = body
         yield ToolCollapsible(
+            Static("", markup=False, classes="tool-timing"),
             Label(body, markup=False),
             # Collapsible forwards Content to its title renderer despite its str annotation.
             title=Content(self._title_text()),
@@ -166,7 +186,133 @@ class ToolCallEntry(Vertical):
         yield Label("", markup=False, classes="tool-output")
 
     def elapsed(self) -> int:
-        return int(_monotonic() - self.started) if self.started is not None else 0
+        if self.duration_ms is not None:
+            return self.duration_ms // 1000
+        return max(0, int(_monotonic() - self.started)) if self.started is not None else 0
+
+    def run_record(self) -> dict[str, Any] | None:
+        if self.started_at is None or self.ended_at is None:
+            return None
+        return {
+            "start": self.started_at.isoformat(timespec="seconds"),
+            "end": self.ended_at.isoformat(timespec="seconds"),
+            "duration_ms": self.duration_ms,
+            "state": self.state,
+        }
+
+    def restore_run(self, data: object) -> None:
+        """Old sessions have only a result. Ignore incomplete or malformed clocks."""
+        if not isinstance(data, dict):
+            return
+        duration = data.get("duration_ms")
+        state = data.get("state")
+        if type(duration) is not int or not 0 <= duration < 10**15:
+            return
+        if state not in ("done", "failed", "interrupted"):
+            return
+        try:
+            start = datetime.fromisoformat(data["start"])
+            end = datetime.fromisoformat(data["end"])
+        except KeyError, TypeError, ValueError:
+            return
+        self.started_at, self.ended_at, self.duration_ms = start, end, duration
+        self._set_state(state)
+
+    def _timing(self) -> str:
+        if self.started_at is None:
+            return ""
+        end = self.ended_at
+        fmt = "%Y-%m-%d %H:%M:%S" if end and end.date() != self.started_at.date() else "%H:%M:%S"
+        parts = [f"Started {self.started_at.strftime(fmt)}"]
+        if end and self.duration_ms is not None:
+            parts.extend([f"ended {end.strftime(fmt)}", format_duration(self.duration_ms / 1000)])
+        if self.tool_name == "shell_execute":
+            if isinstance(self, ShellCommandEntry):
+                parts.append(f"timeout {USER_COMMAND_TIMEOUT:g}s")
+                parts.append("shared on next send" if self.shared else "not shared")
+            else:
+                parts.append(shell_details(self.arguments))
+        if self.last_output_at:
+            parts.append(f"last output {self.last_output_at:%H:%M:%S}")
+        details = " · ".join(parts)
+        return f"{details}\n$ {self.command}" if isinstance(self, ShellCommandEntry) else details
+
+    def _row(self) -> Content:
+        """Reserve room for the outcome and duration before shortening the target."""
+        if not self.started_at:
+            title = self._title_text()
+            if self.state in {"preparing", "pending"} and self.content_size.width:
+                # The changing character count must stay visible as arguments grow.
+                left, sep, status = title.rpartition(" · ")
+                room = self.content_size.width - 4 - cell_len(sep + status)
+                title = middle_truncate(left, room) + sep + status
+            return Content(title)
+        start = f"{self.started_at:%H:%M:%S}  " if self.app.size.width >= 80 else ""
+        duration = (
+            format_duration(self.duration_ms / 1000)
+            if self.duration_ms is not None
+            else f"{self.elapsed()}s"
+        )
+        target = self._target()
+        mark = {"done": "✓", "failed": "✗", "running": "⟳"}.get(self.state, "⊘")
+        name = {
+            "shell_execute": "Run",
+            "read_file": "Read",
+            "write_file": "Edit",
+            "list_files": "List",
+            "search_files": "Find",
+        }.get(self.tool_name, self.tool_name)
+        outcome = {
+            "running": "running",
+            "interrupted": "stopped",
+            "stopped": "stopped",
+            "failed": "failed",
+            "done": "ok",
+        }.get(self.state, "")
+        if isinstance(self, ShellCommandEntry):
+            name = "!" if self.shared else "!!"
+            if self.result:
+                outcome = "timeout" if self.result.startswith("timed out") else self.result
+            if not self.shared:
+                outcome += " · not shared"
+        elif self.tool_name == "shell_execute":
+            if target.endswith(" [bg]"):
+                duration = "launch " + duration
+            # Partial output from an interrupted command can itself contain
+            # "Return code:". Only completed runs have a status trailer.
+            if self.state in {"done", "failed"} and self.result:
+                _, separator, code = self.result.rpartition("\nReturn code: ")
+                if separator and code.strip().removeprefix("-").isdigit():
+                    outcome = f"exit {code.strip()}"
+                elif self.result.startswith("Error: command timed out"):
+                    outcome = "timeout"
+        elif self.state == "done" and self.diff:
+            outcome = self.diff[0]
+            target = target.removesuffix(f" ({outcome})")
+        elif self.state == "done" and self.tool_name == "read_file":
+            outcome = read_outcome(self.result or "")
+        prefix = f"{start}{mark} {name}  "
+        suffix = f" {outcome}  {duration:>6}"
+        # The fold glyph and the left inset use four cells.
+        room = self.content_size.width - 4 - cell_len(prefix) - cell_len(suffix)
+        if room < 4:
+            prefix = f"{mark} "
+            room = self.content_size.width - 4 - cell_len(prefix) - cell_len(suffix)
+        target = middle_truncate(target, room)
+        style = {"failed": "$text-error", "done": "$text-success", "running": "$text-accent"}.get(
+            self.state, "$text-warning"
+        )
+        return (
+            Content(prefix)
+            .stylize("$text-muted")
+            .stylize("bold " + style, prefix.index(mark), prefix.index(mark) + 1)
+            + Content(target + " " * max(0, room - cell_len(target)))
+            + Content(suffix).stylize(style, 0, 1 + len(outcome))
+        )
+
+    def on_resize(self) -> None:
+        if self.started_at or self.state in {"preparing", "pending"}:
+            self.refresh_title()
 
     def _target(self) -> str:
         if self.state == "preparing":
@@ -224,11 +370,15 @@ class ToolCallEntry(Vertical):
     def refresh_title(self) -> None:
         if not self.is_mounted:
             return
-        text = self._title_text()
+        if self.started_at:
+            self.query_one(".tool-timing", Static).update(self._timing())
+            self.add_class("-timed")
+        text = self._row()
         if text == self._shown_title:
             return
         self._shown_title = text
-        self.query_one(Collapsible).title = Content(text)  # type: ignore[assignment]
+        self.query_one("CollapsibleTitle").tooltip = Content(self._title_text())
+        self.query_one(Collapsible).title = text  # type: ignore[assignment]
 
     def _refresh_body(self) -> None:
         if not self.is_mounted:
@@ -273,6 +423,7 @@ class ToolCallEntry(Vertical):
         self._set_state("pending")
 
     def start(self) -> None:
+        self.started_at = datetime.now()
         self.started = _monotonic()
         self._set_state("running")
 
@@ -284,6 +435,8 @@ class ToolCallEntry(Vertical):
         """
         if not self.is_mounted:
             return
+        if self.state == "running":
+            self.last_output_at = datetime.now()
         self.query_one(".tool-output", Label).update(text)
         self.add_class("-streaming")
         self.set_class(cut, "-cut")
@@ -307,6 +460,9 @@ class ToolCallEntry(Vertical):
         self._refresh_body()
 
     def finish(self, result: str | None, state: str) -> None:
+        if self.started is not None and self.ended_at is None:
+            self.duration_ms = max(0, round((_monotonic() - self.started) * 1000))
+            self.ended_at = datetime.now()
         self.result = result
         if result is not None:
             # The result replaces the live output; a stopped tool keeps what it printed.
@@ -375,9 +531,13 @@ class Message(Static, can_focus=True):
         stopped: bool = False,
         model: str | None = None,
         thinking_display: str = "fold",
+        timestamp: datetime | None = None,
+        continuation: bool = False,
     ) -> None:
         super().__init__()
         self._role = role
+        self.timestamp = timestamp
+        self.set_class(continuation, "continuation")
         self._thinking_display = thinking_display
         self._stopped = stopped
         self._model = model
@@ -432,7 +592,7 @@ class Message(Static, can_focus=True):
             # Before the label: a long model id is cut at the end, the state must not be.
             marker, _, label = heading.partition(" ")
             heading = f"{marker} Stopped · {label}"
-        return heading
+        return f"{heading}  {self.timestamp:%H:%M:%S}" if self.timestamp else heading
 
     def compose(self) -> ComposeResult:
         yield Label(self._heading_text(), classes="message-header", markup=False)
@@ -449,6 +609,7 @@ class Message(Static, can_focus=True):
 
     def mark_stopped(self) -> None:
         self._stopped = True
+        self.remove_class("continuation")
         self.query_one(".message-header", Label).update(self._heading_text())
 
     async def append_text(self, chunk: str) -> None:

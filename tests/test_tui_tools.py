@@ -85,24 +85,25 @@ async def test_running_entry_names_tool_then_finishes_in_place(tmp_path, monkeyp
             assert entry.state == "running"
             assert entry.has_class("-running")
             running_title = title(entry)
-            assert running_title.startswith("⟳ read_file  ")
+            assert running_title.startswith(f"{entry.started_at:%H:%M:%S}  ⟳ Read  ")
             assert "xxxxx" in running_title and "…" in running_title
             assert "x" * 100 not in running_title
-            assert running_title.endswith("· running 0s")
+            assert running_title.split()[-2:] == ["running", "0s"]
             assert activity(app) == "Running read_file… 0s"
 
             # Elapsed time ticks in both the activity label and the entry title.
             assert entry.started is not None
             entry.started -= 5
             await until(pilot, lambda: activity(app) == "Running read_file… 5s")
-            assert title(entry).endswith("· running 5s")
+            assert title(entry).split()[-2:] == ["running", "5s"]
 
             release.set()
             await until(pilot, lambda: not app.is_generating)
             assert app.query(ToolCallEntry).nodes == [entry]
             assert entry.state == "done"
-            assert title(entry).startswith("✓ read_file  ")
-            assert title(entry).endswith("→ the result")
+            assert "✓ Read  " in title(entry)
+            assert entry.duration_ms >= 5000
+            assert title(entry).endswith(f"{entry.duration_ms / 1000:.1f}s")
             assert "Result:\nthe result" in str(
                 entry.query_one(Collapsible).query_one(Label).render()
             )
@@ -156,7 +157,7 @@ async def test_done_and_failed_are_distinct(tmp_path, monkeypatch, result, state
         [entry] = app.query(ToolCallEntry)
         assert entry.state == state
         assert entry.has_class(f"-{state}")
-        assert title(entry).startswith(f"{mark} read_file")
+        assert f"{mark} Read" in title(entry)
         assert ("failed" in title(entry)) == (state == "failed")
         # The model still receives the exact text, as a plain string.
         content = requests[1][-1]["content"]
@@ -176,8 +177,8 @@ async def test_tool_that_raises_after_starting_is_failed_not_skipped(tmp_path, m
         await until(pilot, lambda: not app.is_generating)
         [entry] = app.query(ToolCallEntry)
         assert entry.state == "failed" and entry.has_class("-failed")
-        assert title(entry).startswith("✗ read_file failed")
-        assert "→ Error executing tool:" in title(entry)
+        assert "✗ Read" in title(entry) and "failed" in title(entry)
+        assert entry.result.startswith("Error executing tool:")
         body = str(entry.query_one(Collapsible).query_one(Label).render())
         assert "expected str, not NoneType" in body
         # The turn still ends in the existing error bubble with a paired tool history.
@@ -1079,7 +1080,7 @@ async def test_skip_permissions_indicator_stays_in_the_header(tmp_path, monkeypa
         app._context_length = 1000
         app._update_status()
         await pilot.pause()
-        assert app.query_one("#ctx-meter", Label).render().plain == "▰" * 5 + "▱" * 5
+        assert app.query_one("#ctx-meter", Label).render().plain == "ctx 50% / 80%"
         badge = app.query_one("#chat-header #permissions-off", Label)
         assert badge.render().plain == (
             PERMISSIONS_OFF_SHORT_LABEL
@@ -1172,7 +1173,7 @@ async def test_call_shows_while_the_model_writes_it_then_runs_in_place(tmp_path,
         await until(pilot, lambda: not app.is_generating)
         assert app.query(ToolCallEntry).nodes == [entry]
         assert entry.state == "done"
-        assert title(entry) == "✓ read_file  notes.txt → the result"
+        assert "✓ Read  notes.txt" in title(entry) and entry.result == "the result"
         assert body.render().plain == 'Arguments: {"path": "notes.txt"}\n\nResult:\nthe result'
         assert ran == ['{"path": "notes.txt"}']
         assert activity(app) == ""
@@ -1302,7 +1303,104 @@ async def test_write_file_inline_approval_and_entry_show_unified_diff_with_visib
         assert not app.query(InlineToolApproval)
         [entry] = app.query(ToolCallEntry)
         assert entry.state == "done"
-        assert "hello.py (+1 -1)" in title(entry)
-        assert "saved (+1 -1)" in title(entry)
+        assert "Edit  hello.py" in title(entry)
+        assert "+1 -1" in title(entry)
         body = entry.query_one(Collapsible).query_one(Label).render().plain
         assert "Diff (+1 -1):" in body and "+    return 'new'" in body
+
+
+async def test_failed_command_replays_wall_time_and_frozen_duration(tmp_path, monkeypatch):
+    from drove.compaction import outgoing_message
+    from drove.sessions import load_session
+
+    app = chat_app(tmp_path)
+    now = 100.0
+    monkeypatch.setattr("drove.tui.widgets._monotonic", lambda: now)
+
+    async def allow(*args):
+        nonlocal now
+        now += 45
+        return True
+
+    def execute(*args, **kwargs):
+        nonlocal now
+        now += 6.25
+        return ToolFailure("STDOUT:\nassertion failed\nReturn code: 1")
+
+    monkeypatch.setattr(app, "_tool_allowed", allow)
+    monkeypatch.setattr(
+        app, "_stream_chat", tool_then_reply([], "shell_execute", '{"command":"pytest -q"}')
+    )
+    monkeypatch.setattr("drove.tui.execute_tool", execute)
+    async with app.run_test(size=(105, 32)) as pilot:
+        app._start_turn("test")
+        await app.workers.wait_for_complete()
+        now += 60
+        await pilot.pause()
+        [entry] = app.query(ToolCallEntry)
+        assert entry.elapsed() == 6 and entry.duration_ms == 6250
+        assert title(entry).startswith(f"{entry.started_at:%H:%M:%S}")
+        assert "exit 1" in title(entry) and title(entry).endswith("6.2s")
+        assert "1 tool" in app.query_one(".turn-summary", Label).render().plain
+        saved = load_session(next(tmp_path.rglob("*.json")))
+        msg = next(m for m in saved.messages if "tool_calls" in m)
+        assert "tool_runs" not in outgoing_message(msg)
+        await app._load_session(saved)
+        await pilot.resize_terminal(60, 24)
+        await pilot.pause()
+        [restored] = app.query(ToolCallEntry)
+        assert restored.state == "failed"
+        assert "exit 1" in title(restored) and title(restored).endswith("6.2s")
+        assert f"{entry.started_at:%H:%M:%S}" not in title(restored)
+        await pilot.press("alt+left", "enter")
+        assert restored.expanded
+        assert f"Started {entry.started_at:%H:%M:%S}" in restored._timing()
+        assert "timeout 30s" in restored._timing()
+
+
+def test_replayed_timing_across_midnight_uses_recorded_elapsed():
+    entry = ToolCallEntry("shell_execute", '{"command":"make","background":true}', "ok")
+    entry.restore_run({"duration_ms": -1, "state": "done"})
+    assert entry._timing() == ""
+    entry.restore_run(
+        {
+            "start": "2026-12-17T23:59:59",
+            "end": "2026-12-18T00:00:12",
+            "duration_ms": 47,
+            "state": "done",
+        }
+    )
+    assert "Started 2026-12-17 23:59:59 · ended 2026-12-18 00:00:12 · 47ms" in entry._timing()
+    assert "background" in entry._timing()
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "result", "state", "outcome"),
+    [
+        (
+            "read_file",
+            '{"path":"f","limit":2}',
+            "a\nb\n\n[more lines: continue with offset=2]",
+            "done",
+            "2 lines",
+        ),
+        (
+            "shell_execute",
+            '{"command":"sleep 60"}',
+            "Error: the user stopped the command.\nOutput so far:\nReturn code: 0\n",
+            "interrupted",
+            "stopped",
+        ),
+    ],
+)
+async def test_timed_row_uses_the_execution_outcome(
+    tmp_path, name, arguments, result, state, outcome
+):
+    app = chat_app(tmp_path)
+    async with app.run_test() as pilot:
+        entry = ToolCallEntry(name, arguments)
+        await app.query_one("#messages").mount(entry)
+        entry.start()
+        entry.finish(result, state)
+        await pilot.pause()
+        assert outcome in title(entry)

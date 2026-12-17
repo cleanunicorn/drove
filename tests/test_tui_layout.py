@@ -154,8 +154,9 @@ async def test_learned_tips_reclaim_rows_and_survive_restart(tmp_path, monkeypat
         await pilot.pause()
         assert not app.query_one("#guidance").display
         assert not app.query_one("#status-bar").has_class("visible")
-        # Toolbar (1 row) + separator (1) + input (1), with everything else for content.
-        assert app.query_one("#conversation").size.height == 21
+        # Toolbar and session title (2 rows), separator (1) and input (1).
+        assert app.query_one("#session-title", Label).render().plain == "hello"
+        assert app.query_one("#conversation").size.height == 20
         assert app.query_one("#messages").content_size.width >= 77
     restarted = ChatApp("http://localhost:8080", "other-model", tmp_path, config_path)
     async with restarted.run_test() as pilot:
@@ -188,7 +189,7 @@ async def test_info_scrolls_without_leaking_diagnostics_into_conversation(tmp_pa
     app._base_url = "https://example.test/" + "long-path/" * 70
     app._last_speed = 12.5
     app._last_ttft = 0.2
-    app._last_usage = {"prompt_tokens": 123, "completion_tokens": 45}
+    app._record_usage({"prompt_tokens": 123, "completion_tokens": 45})
     async with app.run_test(size=size) as pilot:
         await pilot.pause()
         assert not app.query_one("#status-bar").has_class("visible")

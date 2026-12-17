@@ -532,3 +532,15 @@ def test_headless_failed_summary_is_not_retried(tmp_path: Path) -> None:
     assert stderr.count("Could not compact") == 1
     assert "Auto-compaction is off for the rest of this run." in stderr
     assert events[-1]["reply"] == "done"
+
+
+def test_headless_resume_keeps_chat_metrics_current(env):
+    first = FakeStream(_text("One", usage={"prompt_tokens": 13, "completion_tokens": 7}))
+    assert _invoke(env, first, "m", "-p", "first").exit_code == 0
+    usage = {"kind": "usage", "usage": {"completion_tokens": 3}}
+    second = FakeStream([*_text("Two", usage={"prompt_tokens": 55}), usage, usage])
+    assert _invoke(env, second, "m", "-r", "-p", "next").exit_code == 0
+    resumed = latest_session(env["sessions"], "m")
+    assert resumed.generation.display == "10 tok"
+    assert resumed.generation.requests == 2
+    assert resumed.context_tokens == 58

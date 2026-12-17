@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -65,6 +67,30 @@ def project(tmp_path: Path) -> Path:
 @pytest.fixture
 def store(tmp_path: Path, project: Path) -> SnapshotStore:
     return SnapshotStore(tmp_path / "store", project, home=tmp_path / "home")
+
+
+def test_optional_count_does_not_lock_out_the_next_snapshot(store, project, monkeypatch):
+    base = store.snapshot()
+    (project / "new.txt").write_text("new")
+    started, release = Event(), Event()
+    changes = store._changes
+
+    def slow_changes(*args):
+        started.set()
+        release.wait(10)
+        return changes(*args)
+
+    monkeypatch.setattr(store, "_changes", slow_changes)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        count = pool.submit(store.changed_count, base)
+        try:
+            assert started.wait(5)
+            current = pool.submit(store.snapshot).result(timeout=5)
+            assert current != base
+            assert not count.done()
+        finally:
+            release.set()
+        assert count.result() == 1
 
 
 def test_restore_reverts_modified_created_and_deleted_files(
@@ -166,6 +192,7 @@ def test_diff_is_empty_without_changes(store: SnapshotStore, project: Path) -> N
     (project / "a.txt").write_text("a\n")
     base = store.snapshot()
     assert store.diff(base) == ("", "")
+    assert store.changed_count(base) == 0
 
 
 def test_diff_shows_unified_changes(store: SnapshotStore, project: Path) -> None:
@@ -177,6 +204,7 @@ def test_diff_shows_unified_changes(store: SnapshotStore, project: Path) -> None
     stat_text, diff = store.diff(base)
 
     assert stat_text.startswith("2 files changed")
+    assert store.changed_count(base) == 2
     assert "-two\n+TWO" in diff
     assert "+brand new" in diff
 

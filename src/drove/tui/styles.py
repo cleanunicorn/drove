@@ -7,7 +7,7 @@ ChatApp { background: $background; }
 #chat-header {
     height: 1;
     padding: 0 1;
-    background: $background;
+    background: $surface;
     color: $text-muted;
 }
 #brand {
@@ -39,6 +39,12 @@ ChatApp { background: $background; }
 #chat-header Button:focus, #welcome-actions Button:focus { text-style: bold underline; }
 
 /* ── Conversation, side pane & CLI-native welcome ─────────────────────────── */
+#session-strip { display: none; height: 1; padding: 0 1; background: $surface; }
+#session-strip.visible { display: block; }
+ChatApp.pane-on #session-strip, ChatApp.short #session-strip { display: none; }
+#session-title { width: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
+#session-rate { width: auto; margin-left: 1; color: $text-accent; }
+ChatApp.narrow #session-rate { display: none; }
 #body { height: 1fr; }
 #conversation { height: 1fr; width: 1fr; }
 /* Side pane (F2, /pane): read-only facts beside the transcript on wide terminals. */
@@ -48,6 +54,7 @@ ChatApp.pane-on #toggle-pane { color: $text-accent; text-style: bold; }
 #side-pane {
     display: none;
     width: 34;
+    background: $surface;
     height: 1fr;
     padding: 0 1;
     border-left: solid $panel;
@@ -56,12 +63,15 @@ ChatApp.pane-on #toggle-pane { color: $text-accent; text-style: bold; }
 ChatApp.pane-on #side-pane { display: block; }
 /* The pane's labelled gauge replaces the header's small meter while it shows. */
 ChatApp.pane-on #ctx-meter.visible { display: none; }
-#side-pane Label { width: 100%; color: $text; }
+#side-pane Label { width: 100%; }
 #side-pane .pane-heading { color: $text-muted; margin-top: 1; }
-#side-pane .pane-heading:first-of-type { margin-top: 0; }
+#pane-conversation { margin-top: 1; }
+#pane-location, #pane-context { color: $text-muted; }
+#pane-generated { color: $text-success; text-style: bold; }
+#pane-reply { color: $text; }
 #pane-gauge { color: $text-accent; }
-#pane-gauge.-warn { color: $text-warning; text-style: bold; }
-#pane-context, #pane-reply { color: $text-muted; }
+#pane-gauge.-warn, #pane-distance.-warn { color: $text-warning; text-style: bold; }
+
 #pane-notes { margin-top: 1; color: $text-warning; }
 #messages {
     height: 1fr;
@@ -113,6 +123,12 @@ ChatApp.pane-on #ctx-meter.visible { display: none; }
     text-wrap: nowrap;
     text-overflow: ellipsis;
 }
+.message.user { background: $accent 7%; border-left: solid $accent; }
+.message.continuation .message-header { display: none; }
+.message.tool-only { margin-bottom: 0; }
+.message.continuation .message-body { margin-top: 1; }
+.message.continuation.tool-only .message-body { margin-top: 0; }
+.turn-summary { color: $text-muted; padding-left: 2; }
 .user .message-header { color: $text-accent; }
 .assistant .message-header { color: $text-success; }
 .error {
@@ -169,13 +185,19 @@ ChatApp.pane-on #ctx-meter.visible { display: none; }
 }
 .tool-call { height: auto; }
 .shell-command { margin: 0 0 1 0; }
-.tool-call CollapsibleTitle { padding: 0; color: $text-muted; }
+.tool-call CollapsibleTitle { padding: 0; color: $text-muted; width: 1fr;
+    height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+.tool-call CollapsibleTitle:focus { text-style: bold reverse; }
+.tool-call-section { padding-bottom: 0; }
+.tool-call-section Contents { padding: 0 0 0 2; }
+.tool-timing { display: none; color: $text-accent; padding-left: 2; }
+.tool-call.-timed .tool-timing { display: block; }
 .tool-call.-preparing CollapsibleTitle, .tool-call.-running CollapsibleTitle {
     color: $text-accent;
 }
 .tool-call.-pending CollapsibleTitle { color: $text-warning; }
-.tool-call.-done CollapsibleTitle { color: $text-success; }
-.tool-call.-failed CollapsibleTitle { color: $text-error; }
+.tool-call.-timed CollapsibleTitle { color: $text; }
+.tool-call.-failed CollapsibleTitle { background: $error 8%; }
 .tool-call.-denied CollapsibleTitle,
 .tool-call.-stopped CollapsibleTitle,
 .tool-call.-interrupted CollapsibleTitle { color: $text-warning; }
@@ -462,6 +484,16 @@ UpdatePrompt .message {
 #composer.generating #send-message { display: none; }
 #composer.generating #stop-reply { display: block; }
 
+#review-actions { display: none; height: 1; padding: 0 1; }
+ChatApp.pane-on #review-actions.visible { display: block; }
+ChatApp.pane-on.short #review-actions.visible { display: none; }
+#review-actions Button {
+    width: auto; min-width: 0; height: 1; border: none;
+    background: transparent; padding: 0; margin-right: 2; color: $text-muted;
+}
+#review-actions Button:hover, #review-actions Button:focus {
+    text-style: bold underline; color: $text-accent;
+}
 #guidance { height: 1; padding: 0 1; }
 #guidance-label { width: 1fr; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
 #dismiss-tip {

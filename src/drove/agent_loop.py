@@ -216,29 +216,41 @@ class AgentLoop:
             **({"request_options": options} if options else {}),
             api_key=self.run.api_key,
         )
-        async with aclosing(stream) as events:
-            async for event in events:
-                kind = event["kind"]
-                if kind == "context_length":
-                    self.context_length = event["context_length"]
-                elif kind == "usage":
-                    usage = event["usage"]
-                elif kind == "stop_reason":
-                    self.stop_reason = event["reason"]
-                elif kind == "thinking":
-                    self.record["thinking"] = self.record.get("thinking", "") + event["chunk"]
-                    await self.out.event("thinking", delta=event["chunk"])
-                elif kind == "content":
-                    self.record["content"] += event["chunk"]
-                    await self.out.event("text", delta=event["chunk"])
-                elif kind == "tool_call":
-                    call = tool_calls.setdefault(
-                        event["index"], {"id": "", "name": "", "arguments": ""}
-                    )
-                    for key in ("id", "name"):
-                        if event.get(key):
-                            call[key] = event[key]
-                    call["arguments"] += event.get("arguments", "")
+        # These sessions also open in the TUI. Keep one report per chat request,
+        # including partial responses, but skip a rejection before any output.
+        received = False
+        self.session.context_tokens = None
+        try:
+            async with aclosing(stream) as events:
+                async for event in events:
+                    kind = event["kind"]
+                    if kind in {"content", "thinking", "tool_call", "usage"}:
+                        received = True
+                    if kind == "context_length":
+                        self.context_length = event["context_length"]
+                    elif kind == "usage":
+                        usage.update(event["usage"])
+                    elif kind == "stop_reason":
+                        self.stop_reason = event["reason"]
+                    elif kind == "thinking":
+                        self.record["thinking"] = self.record.get("thinking", "") + event["chunk"]
+                        await self.out.event("thinking", delta=event["chunk"])
+                    elif kind == "content":
+                        self.record["content"] += event["chunk"]
+                        await self.out.event("text", delta=event["chunk"])
+                    elif kind == "tool_call":
+                        call = tool_calls.setdefault(
+                            event["index"], {"id": "", "name": "", "arguments": ""}
+                        )
+                        for key in ("id", "name"):
+                            if event.get(key):
+                                call[key] = event[key]
+                        call["arguments"] += event.get("arguments", "")
+            received = True
+            self.session.context_tokens = _context_used(usage)
+        finally:
+            if received:
+                self.session.generation.record(usage.get("completion_tokens"))
         self.last_usage = usage
         if usage:
             for key, value in usage.items():
@@ -418,6 +430,7 @@ class AgentLoop:
             }
         )
         self.last_usage = {}
+        self.session.context_tokens = None
         return len(result.archived)
 
     def _compact_failed(self, reason: str) -> bool:

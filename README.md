@@ -238,12 +238,11 @@ Prefer another agent? `drove integrate pi|opencode|kilo` registers your local mo
 with **pi**, **opencode**, or **Kilo Code**, including context, vision, tools and
 reasoning capabilities.
 
-**[Drove Chat design preview](./docs/proposals/2026-12-17-chat-ux.md)**
+Press **F2** in [Drove Chat](./docs/cli.md#chat-model-selection) to see context
+headroom, generated tokens and the latest generation speed. Expand a command to
+inspect its timing and output. This example uses a scripted session.
 
-This prototype shows a failed test and its successful rerun alongside the
-session's token usage and distance to auto-compaction. It uses simulated data.
-
-![Wide Drove Chat prototype showing command start times and durations, test output, and a side pane with context usage, generated tokens and generation speed](./assets/chat-preview.png)
+![Drove Chat showing a failed upload test, a successful rerun, command times and the session pane](./assets/chat-tui.png)
 
 ### `drove tune` — the auto-config
 

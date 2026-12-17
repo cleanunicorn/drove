@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.44.0 (2026-12-17)
+
 ### Added
 
 - Made `drove` the default terminal theme, with a slate background, coral

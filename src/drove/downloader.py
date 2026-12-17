@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import enum
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import TracebackType
-from typing import Literal
+from typing import Any, Literal
 
+import httpx
 from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import constants as hub_constants
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+from huggingface_hub.utils import _http as hub_http
 
 from drove.backend import BACKEND_CLEF, CLEF_FILES, VALID_BACKENDS, infer_tts_engine
 from drove.download_state import MANIFEST_NAME, write_state
 from drove.model_store import MMPROJ_RE, is_within, validate_model_name
+from drove.transfer_supervisor import Send, Worker
 
 type ProgressCallback = Callable[[int, int, str], None]
 
@@ -42,6 +49,7 @@ type EventCallback = Callable[[DownloadEvent], None]
 
 def _progress_adapter(
     report: Callable[[float, float, bool], None],
+    network: Callable[[float], None] | None = None,
 ) -> type:
     """Implement Hub's public tqdm_class protocol without rendering a second bar.
 
@@ -49,6 +57,7 @@ def _progress_adapter(
     routes reconstruction and network counters to this single instance; only
     reconstruction advances payload progress, since network bytes may differ
     due to compression/deduplication. Rich owns all display and speed rendering.
+    Network bytes still prove the transfer is alive: they go to ``network``.
     """
 
     class TransferProgress:
@@ -66,6 +75,8 @@ def _progress_adapter(
 
         def update_transfer(self, amount: float) -> None:
             """Accept Xet network progress without counting payload bytes twice."""
+            if network is not None and amount > 0:
+                network(amount)
 
         def set_postfix_str(self, s: str = "", refresh: bool = True) -> None:
             """Accept Hub display updates; Rich renders the progress bar."""
@@ -88,6 +99,133 @@ def _progress_adapter(
             self.close()
 
     return TransferProgress
+
+
+type Report = Callable[[float, float, bool], None]
+type Fetch = Callable[[str, str, str, Report, Callable[[BaseException], None]], str]
+
+# Network heartbeats are only liveness; one a second is plenty.
+_HEARTBEAT_INTERVAL = 1.0
+# Hub's plain-HTTP path reports progress once per chunk (10 MiB by default),
+# which at a slow but healthy 100 KB/s is longer than the stall timeout.
+# 256 KiB chunks report progress down to about 4 KB/s.
+_HTTP_CHUNK_SIZE = 256 * 1024
+
+
+def _hub_transfer(repo_id: str, filename: str, local_dir: str, tqdm_class: type) -> str:
+    return hf_hub_download(
+        repo_id=repo_id, filename=filename, local_dir=local_dir, tqdm_class=tqdm_class
+    )
+
+
+class _SharedTopics(set[str]):
+    """Hub's once-per-process server-warning topics, reported to the parent as they are added."""
+
+    def __init__(self, seen: set[str], send: Send) -> None:
+        super().__init__(seen)
+        self._send = send
+
+    def add(self, topic: str) -> None:
+        if topic not in self:
+            self._send(("warned", topic), False)
+        super().add(topic)
+
+
+def _child_transfer(
+    send: Send, repo_id: str, filename: str, local_dir: str, warned: set[str]
+) -> str:
+    """Worker-process side of :func:`_fetcher`: forward progress to the parent.
+
+    ``warned`` holds the server-warning topics (such as Hub's "unauthenticated"
+    notice) already shown by drove or an earlier worker, so a restarted worker
+    does not print them again.
+    """
+    hub_constants.DOWNLOAD_CHUNK_SIZE = _HTTP_CHUNK_SIZE
+    hub_http._WARNED_TOPICS = _SharedTopics(warned, send)
+    last_beat = 0.0
+
+    def report(position: float, transferred: float, resumed: bool) -> None:
+        send(("progress", position, transferred, resumed), transferred > 0)
+
+    def network(amount: float) -> None:
+        nonlocal last_beat
+        now = time.monotonic()
+        if now - last_beat >= _HEARTBEAT_INTERVAL:
+            last_beat = now
+            send(("alive",), True)
+
+    return _hub_transfer(repo_id, filename, local_dir, _progress_adapter(report, network))
+
+
+# hf_xet raises plain RuntimeError for every failure ("CAS Client Error: ...",
+# "File not found: ...", "Auth error: ..."); only these wrapped transport
+# errors from its HTTP client are worth another attempt.
+_XET_NETWORK_MARKERS = (
+    "connection",
+    "timed out",
+    "timeout",
+    "error sending request",
+    "dns",
+    "broken pipe",
+    "reset by peer",
+    "network",
+    "unreachable",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "too many requests",
+)
+
+
+def _transient(exc: BaseException) -> bool:
+    """Whether a failed transfer is worth retrying: network trouble, not a bad request."""
+    if isinstance(exc, HfHubHTTPError):
+        status = exc.response.status_code if exc.response is not None else None
+        return status is None or status == 429 or status >= 500
+    if isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, LocalEntryNotFoundError):
+        # Raised when the Hub cannot be reached and nothing is cached yet.
+        return True
+    if isinstance(exc, OSError):
+        # Hub's size check after a connection dropped mid-file.
+        return "Consistency check failed" in str(exc)
+    if type(exc) is RuntimeError:
+        message = str(exc).lower()
+        return any(marker in message for marker in _XET_NETWORK_MARKERS)
+    return False
+
+
+@contextmanager
+def _fetcher() -> Iterator[Fetch]:
+    """Yield a fetch that runs every file of one download in a single supervised worker."""
+    with Worker() as worker:
+
+        def fetch(
+            repo_id: str,
+            filename: str,
+            local_dir: str,
+            report: Report,
+            on_retry: Callable[[BaseException], None],
+        ) -> str:
+            def forward(payload: tuple[Any, ...]) -> None:
+                if payload[0] == "progress":
+                    report(*payload[1:])
+                elif payload[0] == "warned":
+                    hub_http._WARNED_TOPICS.add(payload[1])
+
+            result: str = worker.run(
+                _child_transfer,
+                # The live set is pickled again for every attempt, so a
+                # restarted worker sees topics warned about since this began.
+                (repo_id, filename, local_dir, hub_http._WARNED_TOPICS),
+                on_report=forward,
+                retryable=_transient,
+                on_retry=on_retry,
+            )
+            return result
+
+        yield fetch
 
 
 class FileStatus(enum.Enum):
@@ -463,6 +601,16 @@ class DownloadPlan:
         transfer and complete after the last, so an interrupted download is
         never listed or served (see drove.download_state).
         """
+        with _fetcher() as fetch:
+            return self._execute(models_dir, progress_cb, event_cb, fetch)
+
+    def _execute(
+        self,
+        models_dir: Path,
+        progress_cb: ProgressCallback | None,
+        event_cb: EventCallback | None,
+        fetch: Fetch,
+    ) -> Path:
         self._check_targets(models_dir)
         dest = self.destination(models_dir)
         expected = self._expected_files(models_dir)
@@ -508,6 +656,14 @@ class DownloadPlan:
                         )
                     )
 
+            def retrying(error: BaseException) -> None:
+                if event_cb:
+                    event_cb(
+                        DownloadEvent(
+                            repo_file, i + 1, total_count, "retrying", finished, self.total_bytes
+                        )
+                    )
+
             if event_cb:
                 event_cb(
                     DownloadEvent(
@@ -519,18 +675,7 @@ class DownloadPlan:
                         self.total_bytes,
                     )
                 )
-                downloaded = hf_hub_download(
-                    repo_id=self.repo_id,
-                    filename=repo_file,
-                    local_dir=str(dest),
-                    tqdm_class=_progress_adapter(report),
-                )
-            else:
-                downloaded = hf_hub_download(
-                    repo_id=self.repo_id,
-                    filename=repo_file,
-                    local_dir=str(dest),
-                )
+            downloaded = fetch(self.repo_id, repo_file, str(dest), report, retrying)
             # Flatten any repo subdirectory structure
             downloaded_path = Path(downloaded)
             flat_path = dest / downloaded_path.name

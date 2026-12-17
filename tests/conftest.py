@@ -57,3 +57,32 @@ def _neutral_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
         "drove.cli.models.detect_hardware",
     ):
         monkeypatch.setattr(target, neutral)
+
+
+@pytest.fixture(autouse=True)
+def _inline_downloads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run Hub transfers in-process so tests can patch ``hf_hub_download``.
+
+    Production transfers run in a supervised worker process
+    (drove.transfer_supervisor); tests of that supervision use it directly.
+    """
+    from collections.abc import Callable, Iterator
+    from contextlib import contextmanager
+
+    from drove import downloader
+
+    def fetch(
+        repo_id: str,
+        filename: str,
+        local_dir: str,
+        report: Callable[[float, float, bool], None],
+        on_retry: Callable[[BaseException], None],
+    ) -> str:
+        adapter = downloader._progress_adapter(report)
+        return downloader._hub_transfer(repo_id, filename, local_dir, adapter)
+
+    @contextmanager
+    def fetcher() -> Iterator[downloader.Fetch]:
+        yield fetch
+
+    monkeypatch.setattr(downloader, "_fetcher", fetcher)

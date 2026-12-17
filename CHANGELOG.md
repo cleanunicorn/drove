@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.44.1 (2026-12-17)
+
 ### Fixed
 
 - Made `drove upgrade` skip reinstallation and the server restart prompt when

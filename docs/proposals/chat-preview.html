@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Drove Chat · Interactive design study</title>
+<style>
+*{box-sizing:border-box}
+:root{
+  color-scheme:dark;
+  --bg:#11141a;--panel:#181c24;--line:#303640;--text:#e3e7ed;--soft:#a0abbd;
+  --orange:#ff916a;--green:#73dbb2;--yellow:#f6cb75;--red:#ff9090;--blue:#8dc6ff;
+}
+body{margin:0;background:#0a0c10;color:var(--text);font:15px/1.5 system-ui,"Liberation Sans",sans-serif}
+main{width:min(1240px,96%);margin:3vh auto}
+nav,header,footer,.row,.keys,.tools,.compose{display:flex;align-items:center;gap:1.5ch}
+nav .row{flex-wrap:wrap}
+nav,footer{justify-content:space-between;flex-wrap:wrap;gap:12px}
+h1{font-size:19px;letter-spacing:-.4px;margin:0}
+svg{width:38px;height:38px}
+small,.soft,footer,.keys,.tools{color:var(--soft)}
+button,select{background:none;color:inherit;border:none;cursor:pointer;font:inherit;padding:0}
+button:hover,select:hover{color:white;text-decoration:underline}
+:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+nav button,select{background:var(--panel);padding:6px 12px;border-radius:6px;font-size:14px}
+nav button[aria-pressed=true]{background:#37261f;color:var(--orange)}
+#steps{display:flex;flex-wrap:wrap;gap:4px;margin:20px 0 12px}
+#steps button{color:var(--soft);background:transparent}
+#steps button[aria-pressed=true]{color:white;background:#2c333f;box-shadow:inset 0 -2px var(--orange)}
+#terminal{font:clamp(13px,1.18vw,16px)/1.44 'SFMono-Regular',Consolas,'Liberation Mono',monospace;
+  border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--bg);margin:auto;
+  container-type:inline-size;box-shadow:0 12px 40px #0003}
+#terminal.small{max-width:82ch}
+header,.compose,.keys,#status{padding:0 2ch}
+header{height:2lh;background:var(--panel);border-bottom:1px solid var(--line)}
+header strong{color:var(--orange)}
+header .tools{margin-left:auto;white-space:nowrap;gap:2ch}
+.cut{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0}
+#body{display:flex;height:25lh}
+#log,aside{overflow:auto;scrollbar-width:thin;scrollbar-color:#485263 transparent}
+#log{flex:1;min-width:0;padding:1lh 2ch;overflow-wrap:anywhere}
+aside{flex:none;width:34ch;background:var(--panel);padding:1lh 1.5ch;border-left:1px solid var(--line)}
+h2,h3,p{margin:0;font:inherit}
+h2{font-weight:bold;overflow-wrap:anywhere}
+h3{display:flex;align-items:center;gap:1ch;color:var(--soft);margin-top:1lh}
+h3:after{content:"";flex:1;border-top:1px solid #3b4352}
+aside .row{justify-content:space-between;gap:0}
+aside .row span:first-child{color:var(--soft)}
+.gauge{display:flex;height:1lh;align-items:center;gap:.12ch;position:relative}
+.gauge i{height:.54lh;background:#394250;flex:1}
+.gauge i.full{background:currentColor}
+.gauge b{position:absolute;background:var(--text);height:.94lh;width:.24ch}
+.good{color:var(--green)} .warn{color:var(--yellow)} .bad{color:var(--red)}
+.blue{color:var(--blue)} .brand{color:var(--orange)}
+.prompt{padding:0 1.5ch;border-left:.3ch solid var(--orange);background:#241f20;margin-bottom:1lh}
+.msg{margin:0 0 1lh 2ch}
+.msg p{max-width:83ch}
+.call{margin:0 0 0 2ch}
+.call>button{display:flex;width:100%;text-align:left;gap:1ch;line-height:1lh;align-items:baseline}
+.call>button:hover,.call>button[aria-expanded=true]{background:#222934;text-decoration:none}
+.call .action{width:5ch;flex:none}
+.call .outcome{min-width:2ch;font-weight:bold}
+.call .time:empty{display:none}
+.call .when:empty{visibility:hidden}
+.call .target{flex:1}
+.call .when{width:8ch;color:var(--soft);flex:none}
+.call .time{width:6ch;flex:none;text-align:right}
+.output,#tail{margin-left:3ch;border-left:1px solid #444d5d;padding:0 1.5ch;white-space:pre-wrap;overflow-wrap:anywhere}
+.call:has([aria-expanded=true]) + #tail{display:none}
+#tail{margin-left:5ch}
+.after{margin-top:1lh}
+#status{border-top:1px solid var(--line);display:flex;justify-content:space-between;flex-wrap:wrap;background:var(--panel)}
+#decision{background:#29241c;padding:.5lh 2ch;border-top:1px solid var(--yellow)}
+#decision button,.keys button{font-weight:bold}
+.compose{border-top:1px solid var(--orange);height:2lh}
+.keys{font-size:.92em;min-height:1.5lh;gap:2ch;flex-wrap:wrap}
+footer{padding:14px 0;font-size:14px}
+#note{margin:0;color:var(--text);max-width:80ch}
+#info{background:var(--panel);color:var(--text);padding:1lh 2ch;max-width:min(64ch,95%);border:1px solid var(--blue);overflow-wrap:anywhere}
+#info::backdrop{background:#0009}
+#info h2{color:var(--blue);margin-bottom:1lh}
+#info button{margin-top:1lh;text-decoration:underline}
+#info pre{font:inherit;white-space:pre-wrap}
+[hidden]{display:none!important}
+#terminal.mono{filter:grayscale(1)}
+@container (width < 120ch){
+  aside{display:none}
+  #body{height:20lh}
+  header .tools{gap:1ch}
+}
+@container (width < 84ch){
+  .call .when,.long{display:none}
+  #log{padding:1lh 1ch}
+  header,.keys,#status,.compose{padding-inline:1ch}
+}
+@container (width < 62ch){
+  header strong, #details{display:none}
+  .call,.msg{margin-left:0}
+  .call .action,.optional{display:none}
+  #body{height:23lh}
+  .keys{gap:1ch}
+  .call>button{gap:.5ch}
+  .call .time{width:5ch}
+}
+@media(max-width:700px){
+  nav button,#steps button,select{font-size:13px;padding:5px 7px}
+  main{margin:12px auto}
+  #steps{margin-top:10px}
+}
+</style>
+<main>
+<nav aria-label="Preview settings">
+  <div class="row">
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <title>drove</title>
+  <rect width="144" height="144" rx="32" fill="#211B19"/>
+  <g transform="translate(15 21)">
+    <path fill="#FF8054" fill-rule="evenodd" d="
+      M3 59 17 42 C19 28 27 21 41 20 C63 -6 99 4 108 34
+      L93 29 Q105 48 98 65 L84 55 Q83 73 67 86
+      L63 72 L47 96 Q45 99 42 95 L32 78 H14
+      Q9 78 7 74 L2 66 Q0 63 3 59 Z
+      M37 34 C48 39 62 32 72 16 C69 38 56 50 43 47 Q35 45 37 34 Z
+      M22.5 52 a4.5 4.5 0 1 0 9 0 a4.5 4.5 0 1 0 -9 0 Z"/>
+  </g>
+</svg>
+    <div><h1>Drove Chat</h1><small>Interactive concept · simulated session</small></div>
+  </div>
+  <div class="row">
+    <select id="threshold" aria-label="Auto-compaction threshold">
+      <option value="0.8">Auto-compact at 80%</option>
+      <option value="0.7">Auto-compact at 70%</option>
+      <option value="0.9">Auto-compact at 90%</option>
+      <option value="0">Auto-compact off</option>
+    </select>
+    <button id="narrow" aria-pressed="false">Narrow</button>
+    <button id="mono" aria-pressed="false" aria-label="Monochrome">Mono</button>
+  </div>
+</nav>
+<nav id="steps" aria-label="Session snapshots"></nav>
+<section id="terminal" aria-label="Terminal preview">
+  <header>
+    <strong>drove</strong><span class="soft optional">/</span>
+    <span class="cut" id="brand"></span>
+    <div class="tools">
+      <span id="mini"></span>
+      <button id="details">info</button>
+      <button id="pane">F2 pane</button>
+    </div>
+  </header>
+  <div id="body">
+    <section id="log" tabindex="0" aria-label="Conversation"></section>
+    <aside id="rail" aria-label="Session details"></aside>
+  </div>
+  <div id="decision" hidden>
+    <strong class="warn">Run this command once?</strong> · shell_execute
+    <p>$ pytest -q tests/test_upload.py</p>
+    <p class="soft">~/forge · foreground · 30s timeout · output shared with local model</p>
+    <button id="yes" class="good">[y] Allow once</button> &nbsp;
+    <button id="no">[n] Deny</button>
+  </div>
+  <div id="status" role="status"></div>
+  <div class="compose"><b class="brand">›</b><span id="draft" class="soft"></span></div>
+  <div class="keys">
+    <button id="fold">Ctrl+O output</button>
+    <button id="diff">/diff</button>
+    <button id="context" class="optional">/context</button>
+    <button id="stop" class="warn">Esc stop</button>
+    <span id="quick" style="margin-left:auto" class="soft"></span>
+    <span class="long" id="location"></span>
+  </div>
+  <dialog id="info" aria-labelledby="heading">
+    <h2 id="heading"></h2>
+    <div id="detail"></div>
+    <button id="close">Esc close</button>
+  </dialog>
+</section>
+<footer><p id="note"></p><span>Choose a moment or expand a tool row. No commands run.</span></footer>
+</main>
+<script>
+const el = id => document.getElementById(id)
+const title = 'Retry rate-limited uploads'
+const model = 'Qwen3-Coder-30B-A3B:Q4_K_M'
+const command = 'pytest -q tests/test_upload.py'
+const num = n => n.toLocaleString('en-US')
+const windowSize = 32768
+const stages = {
+  approve: ['Approval','The approval shows the full command, directory, timeout and destination. Waiting for you adds no execution time.'],
+  run: ['Running','Read across a row for the command, outcome and duration. Open it for the start time and output so far.'],
+  fail: ['Failed test','The failure stays visible with its first useful line. Opening the row reveals the captured output.'],
+  done: ['Fixed','The second run passed. The first failure remains in the transcript. Open /diff to review both files.'],
+  compact: ['Compacting','The threshold is a check, not a deadline. This snapshot shows a summary in progress after another turn.'],
+  after: ['After summary','The estimate replaces the previous reading. The generation total survives compaction. Open the summary to inspect what carries forward.'],
+  unknown: ['Missing usage','Without usage counts the threshold distance is unknown. This request also lacks server timings, so the preview shows received chunks per second.']
+}
+let stage = 'done', showPane = true, auto = .8
+const terminal = el('terminal')
+const rail = el('rail')
+const log = el('log')
+const is = (...list) => list.includes(stage)
+const row = (label,value,cls='') => '<div class="row"><span>'+label+'</span><span class="'+cls+'">'+value+'</span></div>'
+const testDiff = `--- tests/test_upload.py
++++ tests/test_upload.py
++def test_retry_after(client, sleep):
++    client.respond(429, headers={"Retry-After": "3"})
++    client.respond(200)
++    upload(client)
++    sleep.assert_called_once_with(3)`
+const srcDiff = `--- src/upload.py
++++ src/upload.py
+-    sleep(backoff)
++    delay = response.headers.get("Retry-After", "")
++    if response.status_code == 429 and delay.isdecimal():
++        backoff = int(delay)
++    sleep(backoff)`
+function popup(heading, text) {
+  el('heading').textContent = heading
+  const body = document.createElement('pre')
+  body.textContent = text
+  el('detail').replaceChildren(body)
+  el('info').showModal()
+}
+function facts(){
+  const late = is('after','compact')
+  const used = is('unknown','stop') ? null : is('after') ? 8240 : is('compact') ? 29760 : is('done') ? 24960 : 23860
+  const total = late ? 13872 : is('done') ? 12486 : 11932
+  const pct = used === null ? null : Math.round(100*used/windowSize)
+  const approx = is('after') ? '~' : ''
+  const left = used === null ? null : Math.ceil(auto*windowSize)-used
+  const near = left !== null && auto && left <= .05*windowSize
+  const hint = !auto ? 'Auto-compact off' : used === null ? 'Usage unavailable' :
+    is('compact') ? 'Writing summary…' : left<=0 ? 'Threshold reached' :
+    approx+num(left)+' tok to threshold'
+  const speed = is('stop') ? null : is('unknown') ? '18 chunks/s' : (is('done')?'46.2':late?'44.7':'43.8')+' tok/s'
+  return {used,total,pct,approx,near,hint,speed}
+}
+function contextView(){
+  const {used,pct,approx,near,hint}=facts()
+  let text = '<h3>Context</h3>'
+  if (used === null) text += row('Window','32,768')+row('Used','Not reported')
+  else {
+    text += row(approx+num(used)+' / 32,768',approx+pct+'%',near?'warn':'blue')
+    text += '<div class="gauge '+(near?'warn':'blue')+'" aria-hidden="true">'
+    for(let i=0;i<30;i++) text += '<i class="'+(i<Math.round(30*used/windowSize)?'full':'')+'"></i>'
+    if(auto) text += '<b style="left:'+auto*100+'%"></b>'
+    text += '</div>'
+  }
+  if(auto) text += row('Auto-compact',auto*100+'%')
+  else if(used !== null) text += row('Free in window', approx+num(windowSize-used)+' tok')
+  return text+'<div class="'+(near?'warn':'soft')+'">'+hint+'</div>'
+}
+function paneView(){
+  const {total,speed}=facts()
+  const early = !is('done','after','compact','unknown')
+  const late = is('after','compact')
+  return '<h2>'+title+'</h2><p class="soft">~/forge · local</p>'+contextView()+
+    '<h3>Session</h3>'+row('Generated',(is('unknown')?'>= ':'')+num(total)+' tok','good')+
+    row('Turns',late?'13':'12')+row('Compactions',is('after')?'1':'0')+
+    '<h3>Latest chat request</h3>'+
+    (is('stop') ? row('Turn','Stopped') :
+      row(is('unknown')?'Received':'Generation',speed,'blue')+
+      row('Output',is('unknown')?'Not reported':(early?'92':late?'1,386':'128')+' tok'))+
+    row('First token of turn',late?'0.82s':'0.63s')+
+    '<h3>Workspace</h3>'+row('Files this session',early?'1':'2')+
+    row('Snapshots','On')+row('Permissions','Ask as needed')
+}
+function wideEnough(){
+  return terminal.getBoundingClientRect().width-2 >= 120*ch
+}
+function fit(){
+  const wide = wideEnough()
+  rail.hidden = !showPane && wide
+  const visible = wide && showPane
+  el('location').textContent = visible ? '' : model
+  const f=facts()
+  el('quick').textContent = visible || !f.speed ? '' : 'Last '+f.speed
+  el('brand').textContent = visible ? model : title
+  el('pane').textContent = wide ? (visible?'F2 hide':'F2 pane') : 'F2 stats'
+  el('mini').textContent = visible ? '' : f.used === null?'ctx ?':
+    'ctx '+f.approx+f.pct+'%'+(auto?' / '+auto*100+'%':' · off')
+  el('mini').className=''+(f.near?' warn':'')
+}
+let ch=0
+function measure(){
+  const s=document.createElement('span')
+  s.style.cssText='width:100ch;position:absolute;visibility:hidden'
+  terminal.append(s)
+  ch=s.getBoundingClientRect().width/100
+  s.remove()
+  fit()
+}
+new ResizeObserver(measure).observe(terminal)
+function call(id,verb,target,start,end,duration,result,content,state='good'){
+  const icon = {good:'ok',bad:'!!',warn:'?',blue:'..',soft:'--'}[state]
+  const timing = start ? 'Started '+start+(end?' · ended '+end:'')+' · '+duration : 'Not started'
+  const section = document.createElement('div')
+  section.className='call'
+  section.innerHTML='<button data-id="'+id+'" aria-expanded="false">'+
+    '<span class="soft">+</span><span class="when">'+start+'</span>'+
+    '<span class="outcome '+state+'">'+icon+'</span><span class="action soft">'+verb+'</span>'+
+    '<span class="target cut"></span><span class="'+state+'">'+result+'</span>'+
+    '<span class="time">'+duration+'</span></button><div class="output" hidden></div>'
+  section.querySelector('.target').textContent=target
+  const output=section.querySelector('.output')
+  output.textContent=timing+'\n'+target+'\n'+content
+  log.append(section)
+}
+function transcript(){
+  log.innerHTML='<div class="prompt"><strong class="brand">You</strong> <span class="soft">14:08:11</span>'+
+    '<p>Honor Retry-After on 429s. Add a regression test and run the upload suite.</p></div>'+
+    '<div class="msg"><b class="good">Drove</b> <span class="soft">· 14:08:12</span>'+
+    '<p>I’ll check how the uploader handles rate limits and where it sleeps.</p></div>'
+  call(0,'Read','src/upload.py','14:08:14','14:08:14','42ms','86 lines','def retry(response, backoff):\n    sleep(backoff)')
+  call(1,'Edit','tests/test_upload.py','14:08:24','14:08:24','18ms','+5',testDiff)
+  if(is('approve','deny')){
+    call(2,'Run',command,'','','',is('deny')?'denied':'approval','Foreground · 30s timeout',is('deny')?'soft':'warn')
+    return
+  }
+  const fail='FAILED test_retry_after · expected sleep(3), got sleep(1)'
+  if(is('run','stop')){
+    call(2,'Run',command,'14:08:36',is('stop')?'14:08:40':'','4s',is('stop')?'stopped':'running',
+      'collected 18 items\ntests/test_upload.py ............',is('stop')?'soft':'blue')
+    if(is('run')) log.insertAdjacentHTML('beforeend','<div id="tail" class="soft">tests/test_upload.py ............</div>')
+    return
+  }
+  call(2,'Run',command,'14:08:36','14:08:42','6.2s','exit 1',fail+'\n1 failed, 17 passed','bad')
+  if(is('fail')){
+    log.insertAdjacentHTML('beforeend','<div id="tail" class="bad">'+fail+'</div>')
+    return
+  }
+  log.insertAdjacentHTML('beforeend','<div class="msg after">The test reproduced it. The uploader slept for 1s even though the server asked for 3s.</div>')
+  call(3,'Edit','src/upload.py','14:09:03','14:09:03','21ms','+4 −1',srcDiff)
+  call(4,'Run',command,'14:09:13','14:09:20','7.1s','exit 0','..................\n18 passed')
+  log.insertAdjacentHTML('beforeend','<div class="msg after"><b class="good">18 passed</b> <span class="soft">· 14:09:25 · 1m 14s · 5 tools · 2 files changed</span>'+
+    '<p>The uploader now honors Retry-After in seconds on 429. Missing or nonnumeric values keep the existing backoff. HTTP-date headers are still unsupported.</p></div>')
+  if(is('after','compact')){
+    log.insertAdjacentHTML('beforeend','<div class="prompt"><b class="brand">You</b> <span class="soft">14:10:02</span><p>Explain how we should handle HTTP dates next.</p></div>'+
+      '<div class="msg">Parse the date in UTC, subtract the current time and clamp past dates to zero. …</div>')
+    if(is('after')) log.insertAdjacentHTML('beforeend','<button class="blue" id="summary">+ Summary · ~21,520 tokens saved · inspect</button>')
+  }
+}
+function refreshStats(){
+  rail.innerHTML=paneView()
+  fit()
+  el('note').textContent=!auto && is('compact','after')
+    ? 'With auto-compaction off, this snapshot illustrates a manual /compact.'
+    : stages[stage]?.[1] || 'This is a simulated outcome. Select another moment to continue.'
+}
+function render(){
+  const status={
+    approve:'? Waiting for approval', deny:'Denied · command did not run',
+    run:'Running pytest · 4s', stop:'Stopped · 4s',
+    fail:'! pytest exited 1 · waiting for model',
+    compact:'Compacting · 3s',after:'Compacted · original messages saved'
+  }
+  refreshStats()
+  transcript()
+  el('decision').hidden=!is('approve')
+  el('status').hidden=!status[stage]
+  el('status').innerHTML='<span class="'+(is('approve','compact')?'warn':is('fail')?'bad':is('run')?'blue':is('stop','deny')?'soft':'good')+'">'+(status[stage] || '')+'</span>'+
+    '<span class="soft">'+(is('run')?'turn 29s':'')+'</span>'
+  el('draft').textContent=is('run','fail','compact')?'Queue a follow-up…':is('approve')?'Choose an action above':'Message…'
+  el('diff').textContent=is('after','compact')?'/diff all':'/diff'
+  el('stop').hidden=!is('run')
+  updateFoldLabel()
+  for(const button of el('steps').children) button.setAttribute('aria-pressed',button.dataset.stage===stage)
+  if(is('after','compact')) log.scrollTop=log.scrollHeight
+}
+function choose(next){
+  stage=next
+  render()
+  if(!is('after','compact')) log.scrollTop=0
+}
+for(const [key,[name]] of Object.entries(stages)){
+  const b=document.createElement('button')
+  b.textContent=name
+  b.dataset.stage=key
+  b.onclick=()=>choose(key)
+  el('steps').append(b)
+}
+function setExpanded(button, open){
+  button.setAttribute('aria-expanded',open)
+  button.firstElementChild.textContent=open?'−':'+'
+  button.nextElementSibling.hidden=!open
+}
+function updateFoldLabel(){
+  el('fold').textContent=log.querySelector('[aria-expanded=false]')?'Ctrl+O output':'Ctrl+O fold'
+}
+log.onclick=e=>{
+  if(e.target.id==='summary') return popup('Summary sent with future requests',
+    'The uploader honors integer Retry-After seconds on 429. All 18 tests passed. Next, consider UTC HTTP dates and clamp past dates to zero.\n\nOriginal messages remain in the saved session.')
+  const b=e.target.closest('button[data-id]')
+  if(!b) return
+  setExpanded(b,b.getAttribute('aria-expanded')==='false')
+  updateFoldLabel()
+}
+el('threshold').onchange=e=>{
+  auto=Number(e.target.value)
+  refreshStats()
+}
+for(const [id,cls] of [['mono','mono'],['narrow','small']]){
+  el(id).onclick=e=>e.target.setAttribute('aria-pressed',terminal.classList.toggle(cls))
+}
+el('yes').onclick=()=>choose('run')
+el('no').onclick=()=>choose('deny')
+el('stop').onclick=()=>choose('stop')
+el('fold').onclick=()=>{
+  const following=log.scrollHeight-log.scrollTop-log.clientHeight<=1
+  const open=!!log.querySelector('[aria-expanded=false]')
+  for(const button of log.querySelectorAll('button[data-id]')) setExpanded(button,open)
+  updateFoldLabel()
+  if(following) log.scrollTop=log.scrollHeight
+  if(log.contains(document.activeElement) && document.activeElement!==log){
+    document.activeElement.scrollIntoView({block:'nearest'})
+  }
+}
+el('diff').onclick=()=>popup(is('after','compact')?'Session changes':'Changes since your message',testDiff+(is('done','unknown','compact','after')?'\n\n'+srcDiff:''))
+el('close').onclick=()=>el('info').close()
+el('context').onclick=()=>popup('Context · '+facts().hint,
+  (facts().used === null?'Usage not reported':facts().approx+num(facts().used)+' of 32,768 tokens')+
+  (auto?'\nThreshold '+num(Math.ceil(auto*windowSize))+' tokens ('+auto*100+'%)':'\nAuto-compaction off')+
+  '\n\nChecks run after tool batches and replies. New tool output can move the next check forward. A summary may be skipped if too little can be saved.\n\n/compact tools   Drop older tool output\n/compact         Summarize history\n/autocompact     Inspect settings')
+el('details').onclick=()=>{
+  const text=document.createElement('div')
+  text.innerHTML=paneView()
+  popup('Session details','')
+  el('detail').replaceChildren(model,text)
+}
+el('pane').onclick=()=>{
+  if(!wideEnough()) return el('details').click()
+  showPane=!showPane
+  fit()
+}
+document.addEventListener('keydown',e=>{
+  if(el('info').open || e.altKey || e.metaKey || e.shiftKey) return
+  if(e.ctrlKey){
+    if(e.key==='o'){e.preventDefault();el('fold').click()}
+    return
+  }
+  if(e.key==='F2'){e.preventDefault();el('pane').click()}
+  else if(is('approve') && ['y','n','Escape'].includes(e.key)) el(e.key==='y'?'yes':'no').click()
+  if(is('run') && e.key==='Escape') el('stop').click()
+})
+measure()
+render()
+</script>
+</html>

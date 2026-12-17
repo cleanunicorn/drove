@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.42.2 (2026-12-17)
+
 ### Fixed
 
 - Selecting text with the mouse in chat copies it to the clipboard again.

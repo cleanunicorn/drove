@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Made `drove upgrade` skip reinstallation and the server restart prompt when
+  drove is already up to date. Use `--force` to reinstall the current version.
+
 ## v0.44.0 (2026-12-17)
 
 ### Added

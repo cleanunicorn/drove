@@ -117,17 +117,28 @@ Python version, and extra `--with` packages:
 
 ```bash
 drove upgrade
+drove upgrade --force           # reinstall even if already up to date
 drove upgrade --ref v0.28.0     # a specific tag, branch, or commit
 drove upgrade --repo ~/src/drove  # reinstall from a local checkout instead
 drove upgrade --dry-run         # print the uv command without running it
 ```
 
-`drove upgrade` runs `uv tool install --force --upgrade` for you. A copy
-installed from a checkout with `make install` is replaced by the GitHub
-version; an editable install is left alone unless you pass `--force`. It works
-even when `config.toml` is broken. Restart the server afterwards
-(`make service-restart` for the background service) so it runs the new binary.
-uv's progress is shown as it installs, so a failure's full output stays on screen.
+Plain `drove upgrade` exits successfully without reinstalling if the installed
+Git commit matches the remote default branch. Use `--force` to reinstall.
+Explicit `--ref`, `--repo`, or `--extras` options also skip the check.
+
+`make install` and `drove upgrade --repo PATH` record the Git commit when
+the checkout is clean before and after installation. The check uses that
+saved commit even if you later change or remove the checkout. Older installs
+and builds with local changes may have no recorded commit. In that case,
+the next plain upgrade installs from GitHub to establish the revision.
+
+If an update is available or the check is inconclusive, drove runs
+`uv tool install --force --upgrade` and shows uv's progress. This replaces a
+checkout install with the GitHub version. An editable install is left alone
+unless you pass `--force` or `--repo`. The command works even when `config.toml`
+is broken. After an install, restart the server (`make service-restart` for
+the background service) so it runs the new binary.
 
 ## Watch server status
 

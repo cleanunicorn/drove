@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -21,6 +22,7 @@ from urllib.request import url2pathname
 import typer
 from rich.text import Text
 
+from drove import checkout
 from drove.cli.logo import banner
 from drove.cli.output import console, error, info, success, warning
 from drove.launchd import LAUNCHD_LABEL, default_plist_path
@@ -324,6 +326,57 @@ def _current_version() -> str | None:
         return None
 
 
+def _remote_head(source: str) -> str | None:
+    """Best-effort lookup. Let uv handle any connection or authentication failures."""
+    try:
+        result = subprocess.run(
+            ["git", "ls-remote", "--", source, "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except OSError, subprocess.TimeoutExpired, UnicodeError:
+        return None
+    if result.returncode:
+        return None
+
+    for line in result.stdout.splitlines():
+        sha, _, name = line.partition("\t")
+        if name == "HEAD" and checkout.COMMIT_RE.fullmatch(sha):
+            return sha
+    return None
+
+
+def _up_to_date_version(receipt: ToolReceipt, source: str) -> str | None:
+    """Return the installed tool version only if it matches the remote default branch."""
+    metadata = checkout.tool_metadata(receipt.receipt_path.parent)
+    if metadata is None:
+        return None
+    try:
+        if receipt.git_url:
+            origin = json.loads((metadata / "direct_url.json").read_text(encoding="utf-8"))
+            vcs = origin.get("vcs_info") if isinstance(origin, dict) else None
+            if not isinstance(vcs, dict) or vcs.get("vcs") != "git":
+                return None
+            commit = vcs.get("commit_id")
+        elif receipt.directory:
+            commit = (metadata / checkout.REVISION_FILE).read_text(encoding="ascii").strip()
+        else:
+            return None
+    except OSError, ValueError:
+        return None
+
+    if (
+        not isinstance(commit, str)
+        or not checkout.COMMIT_RE.fullmatch(commit)
+        or commit != _remote_head(source)
+    ):
+        return None
+    return metadata.name.removeprefix("drove-").removesuffix(".dist-info")
+
+
 def _probe_installed_version(uv_bin: str, previous_receipt: ToolReceipt | None) -> str | None:
     """Run ``drove --version`` on the newly installed tool binary."""
     receipt_path = _find_receipt_path(uv_bin)
@@ -444,7 +497,7 @@ def upgrade(
         typer.Option(
             "--force",
             "-f",
-            help="Replace an editable development install with a standalone tool install.",
+            help="Reinstall even if current, or replace an editable development install.",
         ),
     ] = False,
     dry_run: Annotated[
@@ -458,10 +511,9 @@ def upgrade(
 ) -> None:
     """Upgrade the installed drove tool to the latest main branch on GitHub.
 
-    Reinstalls drove with uv, keeping the installed extras (such as asr and mlx),
-    Python version, and any extra --with packages recorded in uv's tool receipt.
-    A copy installed from a local checkout (make install) is replaced by the
-    GitHub version; pass --repo to install from a checkout instead.
+    If drove is up to date, the command exits without reinstalling.
+    Upgrades keep the extras, Python version, and extra --with packages
+    recorded in uv's tool receipt. Use --repo to install from a checkout.
 
     Examples:
 
@@ -515,6 +567,18 @@ def upgrade(
         )
         raise typer.Exit(2) from None
 
+    if needs_git and not dry_run and shutil.which("git") is None:
+        error(
+            "git was not found on PATH.",
+            next_step="Install git and re-run drove upgrade.",
+        )
+        raise typer.Exit(1)
+
+    if receipt and not (dry_run or force or repo or ref) and extras is None:
+        if current := _up_to_date_version(receipt, display_source):
+            success(f"drove is already up to date ({current}).")
+            return
+
     if repo is None and receipt is not None and receipt.directory is not None:
         warning(
             f"drove was installed from the local checkout {receipt.directory}; "
@@ -525,13 +589,6 @@ def upgrade(
             "No uv tool install of drove was found; installing drove as a new uv tool.",
             next_step="Remove any pip or pipx copy of drove so the uv tool is the one on PATH.",
         )
-
-    if needs_git and not dry_run and shutil.which("git") is None:
-        error(
-            "git was not found on PATH.",
-            next_step="Install git and re-run drove upgrade.",
-        )
-        raise typer.Exit(1)
 
     cmd: list[str] = [
         uv_bin,
@@ -555,6 +612,8 @@ def upgrade(
         typer.echo(shlex.join(cmd))
         return
 
+    local_dir = None if needs_git else Path(display_source)
+    revision = checkout.clean_revision(local_dir) if local_dir else None
     banner()
     previous_version = _current_version()
     info(f"Upgrading drove from {display_source} ...")
@@ -577,6 +636,8 @@ def upgrade(
         )
         raise typer.Exit(1)
 
+    if local_dir and revision and (installed := _find_receipt_path(uv_bin)):
+        checkout.record_checkout(installed.parent, local_dir, revision)
     new_version = _probe_installed_version(uv_bin, receipt)
     short_rev = _extract_installed_revision(output)
     rev_suffix = f" ({short_rev})" if short_rev else ""

@@ -21,6 +21,7 @@ results with a short stub, which keeps each call paired with its result.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -97,12 +98,20 @@ def _outgoing_call(call: Any) -> Any:
     return {**call, "function": {**function, "arguments": "{}"}}
 
 
+def _without_tool_runs(message: dict[str, Any]) -> dict[str, Any]:
+    """Local execution metadata belongs neither in the prompt nor its size estimate."""
+    if "tool_runs" not in message:
+        return message
+    return {k: v for k, v in message.items() if k != "tool_runs"}
+
+
 def outgoing_message(message: dict[str, Any]) -> dict[str, Any]:
     """Return *message* as the endpoint should see it.
 
     The summary is joined to the content, and tool calls whose arguments are not a
     JSON object carry ``{}`` instead (the saved message keeps the original).
     """
+    message = _without_tool_runs(message)
     calls = message.get("tool_calls")
     if isinstance(calls, list) and calls:
         message = {**message, "tool_calls": [_outgoing_call(call) for call in calls]}
@@ -197,11 +206,16 @@ def pending_tokens(history: list[dict[str, Any]]) -> int:
     return pending // CHARS_PER_TOKEN
 
 
+def threshold_tokens(total: int, threshold: float) -> int:
+    """First integer token count that reaches the configured fraction."""
+    return math.ceil(threshold * total)
+
+
 def past_threshold(used: int | None, pending: int, total: int | None, threshold: float) -> bool:
     """Whether *used* plus *pending* tokens reach *threshold* of a *total* context."""
     if used is None or total is None or total <= 0:
         return False
-    return used + pending >= threshold * total
+    return used + pending >= threshold_tokens(total, threshold)
 
 
 def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
@@ -211,7 +225,7 @@ def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
     """
 
     def chars(messages: list[dict[str, Any]]) -> int:
-        return len(json.dumps(messages, ensure_ascii=False))
+        return len(json.dumps([_without_tool_runs(m) for m in messages], ensure_ascii=False))
 
     total = chars(history)
     return total > 0 and chars(history[span]) >= MIN_SUMMARY_SHARE * total

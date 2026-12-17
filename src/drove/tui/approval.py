@@ -12,7 +12,7 @@ from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Label
 
-from drove.tui.previews import format_tool_target
+from drove.tui.previews import format_tool_target, shell_details
 from drove.update_check import UpdateInfo
 
 # Tool approval choices that grant beyond one call, and every choice that allows it.
@@ -38,6 +38,7 @@ class InlineToolApproval(Vertical, can_focus=True):
         arguments: str,
         *,
         reason: str = "",
+        destination: str = "",
         scope: str = "",
         per_call: bool = False,
         diff: tuple[str, str] | None = None,
@@ -47,6 +48,7 @@ class InlineToolApproval(Vertical, can_focus=True):
         self._tool_name = tool_name
         self._arguments = arguments
         self._reason = reason
+        self._destination = destination
         self._scope = scope
         self._per_call = per_call
         self._diff = diff
@@ -90,6 +92,11 @@ class InlineToolApproval(Vertical, can_focus=True):
                 markup=False,
             )
         with ScrollableContainer(id="tool-arguments-scroll"):
+            if self._destination:
+                detail = self._destination
+                if self._tool_name == "shell_execute":
+                    detail += " · " + shell_details(self._arguments)
+                yield Label(detail, markup=False)
             if self._diff is not None:
                 yield Label(self._diff[1], id="tool-diff", markup=False)
             yield Label(self._arguments, id="tool-arguments", markup=False)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import stat as stat_mod
 import threading
 from pathlib import Path
@@ -12,7 +13,10 @@ from typing import Any
 
 from markdown_it import MarkdownIt
 
-from drove.tool_policy import TOOL_OUTPUT_LIMIT, cap_output, join_tool_path
+from drove.compaction import TOOL_OUTPUT_DROPPED
+from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_output, join_tool_path
+from drove.tools import _clamp_timeout
+from drove.tui.pane import middle_truncate
 
 TOOL_DENIED = "Error: Tool execution denied by user."
 PERMISSIONS_OFF_LABEL = "⚠ permissions off"
@@ -23,9 +27,6 @@ PERMISSIONS_OFF_TOOLTIP = (
     "--dangerously-skip-permissions: every tool call runs without asking, including"
     " shell commands, file writes and URL fetches. Restart without the flag to ask again."
 )
-CONTEXT_METER_CELLS = 10
-#: Fill fraction from which the context meter is shown as nearly full.
-CONTEXT_WARN_FRACTION = 0.8
 #: Recent warning toasts kept for the Info panel.
 WARNINGS_KEPT = 20
 #: Most recent tool output kept for the live preview; the model always gets all of it.
@@ -69,6 +70,17 @@ def _preview_arguments(arguments: str) -> str:
     return _truncate(arguments, TOOL_ARGUMENTS_PREVIEW)
 
 
+def shell_details(arguments: str) -> str:
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return "Invalid arguments"
+    if not isinstance(args, dict):
+        return "Invalid arguments"
+    mode = "background" if args.get("background") else "foreground"
+    return f"{mode} · timeout {_clamp_timeout(args.get('timeout')):g}s"
+
+
 def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = None) -> str:
     """Summarize a tool call's target in CLI-native form; fall back to literal preview."""
     try:
@@ -84,7 +96,7 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
         return f"$ {cmd}{bg}" if cmd else _preview_arguments(arguments)
 
     if name == "write_file" and isinstance(parsed.get("path"), str):
-        path = _truncate(parsed["path"], 44)
+        path = middle_truncate(" ".join(parsed["path"].split()), 44)
         if diff_stat:
             return f"{path} ({diff_stat})"
         content = parsed.get("content")
@@ -94,7 +106,7 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
         return path
 
     if name == "read_file" and isinstance(parsed.get("path"), str):
-        path = _truncate(parsed["path"], 48)
+        path = middle_truncate(" ".join(parsed["path"].split()), 48)
         offset = parsed.get("offset")
         limit = parsed.get("limit")
         if type(offset) is int and offset > 0:
@@ -105,7 +117,7 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
     if name == "list_files":
         raw_path = parsed.get("path")
         if isinstance(raw_path, str) and raw_path.strip():
-            return _truncate(raw_path, 48)
+            return middle_truncate(" ".join(raw_path.split()), 48)
         return "."
 
     if name == "search_files":
@@ -239,6 +251,17 @@ def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | No
     if len(diff_iter) > DIFF_MAX_LINES:
         shown.append(f"… (+{len(diff_iter) - DIFF_MAX_LINES} more diff lines)\n")
     return stat, "".join(shown).rstrip("\n")
+
+
+def read_outcome(result: str) -> str:
+    """Count file content only, excluding pagination and truncation notices."""
+    if result == TOOL_OUTPUT_DROPPED:
+        return "removed"
+    if result.endswith(TRUNCATION_NOTICE):
+        return "truncated"
+    content = re.sub(r"\n\[more lines: continue with offset=\d+\]\Z", "", result)
+    count = len(content.splitlines())
+    return f"{count} line{'s' if count != 1 else ''}"
 
 
 def summarize_result(name: str, result: str, *, diff_stat: str | None = None) -> str:

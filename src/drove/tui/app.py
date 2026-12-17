@@ -81,6 +81,7 @@ from drove.compaction import (
     revert_compaction,
     summary_request,
     summary_span,
+    threshold_tokens,
     turn_summary_span,
     worth_summarising,
 )
@@ -166,10 +167,8 @@ from drove.tui.modals import (
     ThemePicker,
 )
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
-from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane
+from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane, near_threshold
 from drove.tui.previews import (
-    CONTEXT_METER_CELLS,
-    CONTEXT_WARN_FRACTION,
     PERMISSIONS_OFF_CONTROLS_MIN_WIDTH,
     PERMISSIONS_OFF_FULL_MIN_WIDTH,
     PERMISSIONS_OFF_LABEL,
@@ -195,11 +194,13 @@ from drove.tui.widgets import (
     ShellCommandEntry,
     ToolCallEntry,
     Transcript,
+    format_duration,
 )
 from drove.update_check import UpdateInfo
 from drove.welcome import Welcome
 
 DIFF_VIEW_MAX_LINES = 2000
+COMPACTING = "Compacting…"
 
 
 def _take_snapshot(store: SnapshotStore) -> tuple[str | None, str | None]:
@@ -300,23 +301,6 @@ def _command_prompt(cmd: str, args: str, desc: str, typed: str, width: int, wrap
 MIN_GENERATION_SPAN_SECONDS = 0.05
 
 
-def _generation_tps(
-    timings: dict[str, float],
-    usage: dict[str, int],
-    req_first: float | None,
-    req_end: float | None,
-) -> float | None:
-    """One request's generation speed: the server's own figure, else tokens over its stream."""
-    gen_tps = timings.get("predicted_per_second")
-    if gen_tps is not None:
-        return gen_tps
-    completion_tokens = usage.get("completion_tokens")
-    gen_elapsed = req_end - req_first if req_first is not None and req_end is not None else 0
-    if completion_tokens and gen_elapsed >= MIN_GENERATION_SPAN_SECONDS:
-        return completion_tokens / gen_elapsed
-    return None
-
-
 def _phase_text(turn: ChatTurn) -> str:
     if turn.phase == "thinking":
         return "Thinking…"
@@ -346,6 +330,8 @@ class ChatTurn:
     record: dict[str, Any] = field(default_factory=lambda: {"role": "assistant", "content": ""})
     committed: bool = False
     bubble: Message | None = None
+    tool_count: int = 0
+    may_change_files: bool = False
     tool_task: asyncio.Task[str] | None = None
     tool_entry: ToolCallEntry | None = None
     tool_output: ToolOutputTail | None = None
@@ -416,6 +402,8 @@ class ChatApp(App[None]):
         Binding("ctrl+o", "toggle_tool_output", "Tool output", show=False),
         # Priority: the composer's TextArea binds Ctrl+F to delete-word-right.
         Binding("ctrl+f", "find", "Find", priority=True, show=False),
+        Binding("alt+left", "jump_failure(-1)", "Previous failure", show=False),
+        Binding("alt+right", "jump_failure(1)", "Next failure", show=False),
         Binding("alt+up", "jump_user_message(-1)", "Previous prompt", show=False),
         Binding("alt+down", "jump_user_message(1)", "Next prompt", show=False),
         # Priority: the composer's TextArea would take Ctrl+End to its own last line.
@@ -471,10 +459,15 @@ class ChatApp(App[None]):
         self._quit_requested = False
         self._model_picker_open = False
         self._last_speed: float | None = None
+        self._last_rate_note = ""
         self._last_prompt_tps: float | None = None
         self._last_gen_tps: float | None = None
         self._last_ttft: float | None = None
         self._last_usage: dict[str, int] = {}
+        # Compaction invalidates the context reading but preserves request metrics.
+        self._last_request_usage: dict[str, int] = {}
+        self._last_files: int | None = None
+        self._resumed_estimate = False
         # Context use estimated after a compaction or a resume, shown until the next reply
         # reports it, and the request characters of the history it describes.
         self._context_estimate: int | None = None
@@ -623,6 +616,9 @@ class ChatApp(App[None]):
             )
             yield Button("pane", id="toggle-pane", compact=True, tooltip="Side pane · F2")
             yield Label("", id="ctx-meter", markup=False)
+        with Horizontal(id="session-strip"):
+            yield Label("", id="session-title", markup=False)
+            yield Label("", id="session-rate", markup=False)
         with Horizontal(id="body"):
             with Vertical(id="conversation", classes="empty"):
                 with Welcome(id="welcome"):
@@ -671,13 +667,19 @@ class ChatApp(App[None]):
             yield Label("", id="guidance-label", markup=False)
             yield Button("×", id="dismiss-tip", compact=True, tooltip="Dismiss this tip")
 
+        with Horizontal(id="review-actions"):
+            yield Button("Ctrl+O output", id="review-output", compact=True)
+            yield Button("/diff", id="review-diff", compact=True)
+            yield Button("/context", id="review-context", compact=True)
+            yield Button("Alt+← failure", id="review-failure", compact=True)
+
     def action_show_details(self) -> None:
         self._learn_hint("details")
 
         def focus_input(result: None) -> None:
             self._focus_default_target()
 
-        self.push_screen(ChatDetails(self._details_text()), focus_input)
+        self.push_screen(ChatDetails(self._details_text), focus_input)
 
     # ── Find and prompt navigation ────────────────────────────────────────────
 
@@ -712,25 +714,49 @@ class ChatApp(App[None]):
         elif direction > 0:
             transcript.follow()
 
+    def action_jump_failure(self, direction: int) -> None:
+        """Cycle through failed commands. Enter opens the focused result."""
+        if self._active_approval is not None:
+            return
+        failures = [
+            e.query_one("CollapsibleTitle")
+            for e in self.query(ToolCallEntry)
+            if e.state == "failed"
+        ]
+        if not failures:
+            self.notify("No failed commands in this transcript.")
+            return
+        index = (
+            failures.index(self.focused)
+            if self.focused in failures
+            else (-1 if direction > 0 else 0)
+        )
+        title = failures[(index + direction) % len(failures)]
+        title.focus()
+
     def action_follow_output(self) -> None:
         """Scroll to the newest output and keep following it."""
         self.query_one(Transcript).follow()
 
     def action_toggle_pane(self) -> None:
-        self._set_pane(not self._pane_wanted)
+        if self.size.width < PANE_MIN_WIDTH:
+            self.push_screen(ChatDetails(self._stats_text, title="Session stats"))
+        else:
+            self._set_pane(not self._pane_wanted)
 
     def _set_pane(self, wanted: bool) -> None:
         """Want the side pane or not, remembered; it shows only on wide terminals."""
         changed = wanted != self._pane_wanted
         self._pane_wanted = wanted
         self._apply_pane(self.size.width)
+        self._update_status()
         # Only a change is written: /pane on with the pane already on leaves the file alone.
         warning = self._save_config_value("tui_side_pane", wanted) if changed else None
         if wanted and self.size.width < PANE_MIN_WIDTH:
             # A toast, not a transcript note: it can't land inside a streaming reply.
             self.notify(
                 f"Side pane on: it appears at {PANE_MIN_WIDTH}+ columns "
-                f"(this terminal has {self.size.width}). F2 or /pane off hides it."
+                f"(this terminal has {self.size.width}). F2 shows stats here. /pane off hides it."
             )
         if warning is not None and self._config_path is not None:
             self._warn(f"Side pane choice not saved. {warning}")
@@ -743,6 +769,7 @@ class ChatApp(App[None]):
         self.set_class(shown, "pane-on")
         if shown:
             self._update_pane()
+        self._update_guidance()
 
     def _update_pane(self) -> None:
         if not self.has_class("pane-on"):
@@ -751,34 +778,45 @@ class ChatApp(App[None]):
             pane = self.query_one(SidePane)
         except NoMatches:
             return
-        reasoning = self._reasoning_summary()
-        pane.show(
-            PaneState(
-                model=self._model,
-                reasoning=reasoning,
-                context_used=self._context_shown(),
-                context_estimated=self._context_is_estimate(),
-                context_total=self._context_length,
-                auto_compact=(
-                    f"at {_format_threshold(self._auto_compact_threshold)}"
-                    if self._auto_compact
-                    else "off"
-                ),
-                title=self._session.title if self._session.name or self._has_turns() else "",
-                messages=sum(1 for m in self._history if m.get("role") in {"user", "assistant"}),
-                queued=len(self._queue),
-                allow_all=self._allow_all,
-                last_reply_at=(
-                    f"{self._last_reply_outcome} {self._last_reply_at:%H:%M:%S}"
-                    if self._last_reply_at is not None
-                    else None
-                ),
-                ttft=f"{self._last_ttft:.2f}s" if self._last_ttft is not None else None,
-                speed=self._format_speed(),
-                prompt_tokens=self._last_usage.get("prompt_tokens"),
-                completion_tokens=self._last_usage.get("completion_tokens"),
-                warnings=len(self._warnings),
-            )
+        pane.show(self._pane_state())
+
+    def _pane_state(self) -> PaneState:
+        status = ""
+        if self._summary_task and self._summary_task.get_name() == COMPACTING:
+            status = "Stopping summary…" if self._summary_stopped else "Writing summary…"
+        elif self._turn and self._turn.auto_compact_failed:
+            status = "Suspended for this turn"
+
+        return PaneState(
+            model=self._model,
+            reasoning=self._reasoning_summary(),
+            context_used=self._context_shown(),
+            context_estimated=self._context_is_estimate(),
+            resumed=self._resumed_estimate,
+            context_total=self._context_length,
+            threshold=self._auto_compact_threshold if self._auto_compact else None,
+            compact_status=status,
+            location=f"{self._short_cwd()} · {'remote' if self._remote_endpoint else 'local'}",
+            generated=self._session.generation.display,
+            since_fork=self._session.generation.since_fork,
+            turns=self._session.message_count,
+            compactions=len(self._session.compactions),
+            snapshots=self._snapshot_off_reason() is None,
+            unsafe=self._skip_permissions,
+            files=self._last_files,
+            title=self._session.title if self._session.name or self._has_turns() else "",
+            messages=sum(1 for m in self._history if m.get("role") in {"user", "assistant"}),
+            queued=len(self._queue),
+            allow_all=self._allow_all,
+            last_reply_at=(
+                f"{self._last_reply_outcome} {self._last_reply_at:%H:%M:%S}"
+                if self._last_reply_at is not None
+                else None
+            ),
+            ttft=f"{self._last_ttft:.2f}s" if self._last_ttft is not None else None,
+            speed=self._format_speed(),
+            completion_tokens=self._last_request_usage.get("completion_tokens"),
+            warnings=len(self._warnings),
         )
 
     def action_help(self) -> None:
@@ -935,7 +973,9 @@ class ChatApp(App[None]):
         return self._project.text(include_project=self._project_choice is True)
 
     def _has_turns(self) -> bool:
-        return any(msg.get("role") != "system" for msg in self._history)
+        return bool(self._session.compactions) or any(
+            msg.get("role") != "system" for msg in self._history
+        )
 
     async def _maybe_ask_project_context(self) -> None:
         """Ask once per run, before the first message of an empty conversation."""
@@ -1109,13 +1149,8 @@ class ChatApp(App[None]):
             await self.query_one("#messages").mount(
                 Message("system-note", "Earlier turns were compacted into a summary.")
             )
-        tool_results: dict[str, str] = {}
-        for msg in self._history:
-            if msg["role"] == "tool":
-                tool_results[msg["tool_call_id"]] = msg.get("content", "")
-
         prev_assistant_model: str | None = None
-        for msg in self._history:
+        for position, msg in enumerate(self._history):
             role = msg["role"]
             if role in ("system", "tool"):
                 continue
@@ -1132,9 +1167,17 @@ class ChatApp(App[None]):
                 role,
                 content,
                 stopped=bool(msg.get("stopped")),
+                continuation=(
+                    role == "assistant"
+                    and position > 0
+                    and self._history[position - 1]["role"] == "tool"
+                    and not msg.get("stopped")
+                ),
                 model=msg_model,
                 thinking_display=self._thinking_display,
             )
+            if msg.get("tool_calls") and not content and not msg.get("thinking"):
+                bubble.add_class("tool-only")
             await self.query_one("#messages").mount(bubble)
 
             thinking = msg.get("thinking", "")
@@ -1142,14 +1185,24 @@ class ChatApp(App[None]):
                 await bubble.append_thinking(thinking)
                 bubble.finish_thinking()
 
-            for tc in msg.get("tool_calls", []):
+            # Tool IDs need only be unique within their own response.
+            tool_results = {}
+            for following in range(position + 1, len(self._history)):
+                item = self._history[following]
+                if item["role"] != "tool":
+                    break
+                tool_results[item["tool_call_id"]] = item.get("content", "")
+            runs = msg.get("tool_runs")
+            for index, tc in enumerate(msg.get("tool_calls", [])):
                 func = tc.get("function", {})
                 name = func.get("name", "")
                 arguments = func.get("arguments", "")
                 result = tool_results.get(tc.get("id", ""), "")
-                await bubble.append_tool_call(
+                entry = await bubble.append_tool_call(
                     name, arguments, result, expanded=self._tool_output_expanded
                 )
+                if isinstance(runs, list) and index < len(runs):
+                    entry.restore_run(runs[index])
 
         self._scroll_to_bottom(force=True)
 
@@ -1308,6 +1361,8 @@ class ChatApp(App[None]):
                 ),
                 self._apply_permissions,
             )
+        elif cmd == "/context":
+            self.push_screen(ChatDetails(self._context_details, title="Context"))
         elif cmd == "/info":
             self.action_show_details()
         elif cmd == "/compact":
@@ -1345,12 +1400,13 @@ class ChatApp(App[None]):
                 "Project instructions: y load · n/Esc skip · a always here · x never here\n"
                 "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
                 "↑ in an empty composer takes back the last queued message\n"
-                "F1 this help · F2 side pane (wide terminals) · Ctrl+C / Ctrl+Q quit\n"
+                "F1 this help · F2 side pane or stats · Ctrl+C / Ctrl+Q quit\n"
                 "Tab focus messages and controls\n"
                 "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
                 "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
                 "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
                 "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
+                "Alt+← / Alt+→ previous / next failed command · Enter expands\n"
                 "Ctrl+End jump to the newest output and keep following it\n"
                 "Paste or drop an image file to attach it · Delete removes a focused image\n"
                 "/ lists commands: Enter or a click runs one · Tab fills it in to add arguments\n"
@@ -1708,6 +1764,8 @@ class ChatApp(App[None]):
             return
         self._session = fork
         self._history = fork.messages
+        self._reset_last_reply_metrics()
+        self._restore_context_estimate()
         self._update_status()
         await self._show_note(
             f"Forked into “{fork.title}”. Replies now continue the copy; "
@@ -1809,8 +1867,6 @@ class ChatApp(App[None]):
                 self.query_one(Transcript).follow()
                 await self._maybe_ask_project_context()
             else:
-                # Counted by the old model's tokenizer: not a figure to resume with.
-                counted, self._session.context_tokens = self._session.context_tokens, None
                 try:
                     relocate_session(
                         self._sessions_dir,
@@ -1819,7 +1875,6 @@ class ChatApp(App[None]):
                         save_fn=_tui.save_session,
                     )
                 except OSError, ValueError:
-                    self._session.context_tokens = counted
                     await self._show_note(
                         "Could not save this conversation. Model was not changed."
                     )
@@ -1868,9 +1923,6 @@ class ChatApp(App[None]):
             message["snapshot"] = snapshot_id
         elif error is not None:
             await self._show_note(f"{error}\n/undo will not restore files for this message.")
-
-    def _user_indexes(self) -> list[int]:
-        return [i for i, msg in enumerate(self._history) if msg["role"] == "user"]
 
     async def _undo(self, count: int) -> None:
         """Restore files to before the Nth-last user message and rewind the conversation."""
@@ -1925,6 +1977,7 @@ class ChatApp(App[None]):
         self._history = history[:index]
         self._session.messages = self._history
         self._session.compactions = compactions
+        self._reset_last_reply_metrics()
         # The saved count described the longer conversation; a resume would overstate it.
         self._session.context_tokens = None
         try:
@@ -1962,7 +2015,8 @@ class ChatApp(App[None]):
             await self._show_note(reason)
             return
         assert self._snapshots is not None
-        users = [self._history[i] for i in self._user_indexes()]
+        # A summary can archive the last snapshot just before the user opens /diff.
+        users = list(self._session.user_messages())
         if everything:
             message = next((m for m in users if is_snapshot_id(m.get("snapshot"))), None)
         else:
@@ -2257,6 +2311,7 @@ class ChatApp(App[None]):
         textarea.clear()
         self._record_sent(text)
         run = ShellRun(ShellCommandEntry(command, shared=shared))
+        self.workers.cancel_group(self, "file-count")
         self._shell_run = run
         self.refresh_bindings()
         self.run_worker(self._run_command(run), group="shell")
@@ -2676,7 +2731,7 @@ class ChatApp(App[None]):
             and not background_tasks_running()
         ):
             return None
-        if action in {"find", "jump_user_message", "follow_output"} and (
+        if action in {"find", "jump_user_message", "jump_failure", "follow_output"} and (
             self.screen is not self.screen_stack[0]
         ):
             return False
@@ -2764,6 +2819,8 @@ class ChatApp(App[None]):
             "welcome-sessions": "/sessions",
             "new-chat": "/new",
             "welcome-help": "/help",
+            "review-context": "/context",
+            "review-diff": "/diff",
         }
         if button_id == "chat-details":
             event.stop()
@@ -2772,6 +2829,13 @@ class ChatApp(App[None]):
             event.stop()
             self.action_toggle_pane()
             self._focus_default_target()
+        elif button_id == "review-output":
+            event.stop()
+            self.action_toggle_tool_output()
+            self._focus_default_target()
+        elif button_id == "review-failure":
+            event.stop()
+            self.action_jump_failure(-1)
         elif button_id == "follow-output":
             event.stop()
             self.action_follow_output()
@@ -2870,6 +2934,8 @@ class ChatApp(App[None]):
         turn.history.append(turn.user_message)
         turn.session.messages = turn.history
         self._turn = turn
+        self.workers.cancel_group(self, "file-count")
+        self._last_files = None
         self.is_generating = True
         self._update_status()
         self._generation_worker = self.run_worker(self._send_message(turn), group="generation")
@@ -2934,7 +3000,16 @@ class ChatApp(App[None]):
         if seconds != self._tool_seconds:
             self._tool_seconds = seconds
             entry.refresh_title()
-            self._update_status()
+            # Avoid rebuilding the pane or walking history on every tick.
+            if isinstance(entry, ShellCommandEntry):
+                if self._shell_run is not None and not self._shell_run.stop.is_set():
+                    self.query_one("#activity-label", Label).update(
+                        f"Running {entry.command}… {seconds}s · Esc stops"
+                    )
+            elif self._turn and not self._turn.stop_requested and not self._active_approval:
+                self.query_one("#activity-label", Label).update(
+                    f"Running {entry.tool_name}… {seconds}s"
+                )
 
     async def _show_preparing(
         self,
@@ -2993,6 +3068,8 @@ class ChatApp(App[None]):
                 return None
             turn.tool_output = ToolOutputTail()
             entry.start()
+            turn.tool_count += 1
+            turn.may_change_files |= call["name"] in {"write_file", "shell_execute"}
             self._tool_seconds = 0
             self._tool_timer.resume()
             self._update_status()
@@ -3010,7 +3087,9 @@ class ChatApp(App[None]):
             return str(result)
         finally:
             if entry.state in {"pending", "running"}:
-                entry.finish(None, "stopped")
+                entry.finish(None, "interrupted" if entry.started is not None else "stopped")
+            # Positional, since call IDs can repeat across requests. Skips have no clock.
+            turn.record.setdefault("tool_runs", []).append(entry.run_record())
             if turn.tool_output is not None:
                 turn.tool_output.close()
             turn.tool_entry = turn.tool_output = None
@@ -3169,6 +3248,10 @@ class ChatApp(App[None]):
             name,
             arguments,
             reason=decision.reason,
+            destination=(
+                f"{self._short_cwd()} · output to "
+                f"{'remote' if self._remote_endpoint else 'local'} model"
+            ),
             scope=grant.describe() if grant is not None else "",
             per_call=grant is None,
             diff=diff,
@@ -3245,22 +3328,22 @@ class ChatApp(App[None]):
             # Ask only after a quiet spell: a model that just answered is still loaded.
             self.run_worker(self._probe_cold_start(turn), exit_on_error=False)
         t_first: float | None = None
-        chunk_count = 0
-        last_timings: dict[str, float] = {}
         had_tool_calls = False
-        req_first: float | None = None
-        req_end: float | None = None
         successful = False
         # A request the endpoint rejects as too long is compacted and resent once.
         overflow_retried = False
         try:
             shown = content_text(user_content(turn.text, turn.images))
-            await self.query_one("#messages").mount(Message("user", shown))
+            await self.query_one("#messages").mount(
+                Message("user", shown, timestamp=datetime.now())
+            )
             self._scroll_to_bottom(force=True)
             while True:
                 turn.bubble = Message(
                     "assistant",
-                    model=turn.model or self._model,
+                    model="Drove" if "model" not in turn.record else turn.model,
+                    continuation=had_tool_calls,
+                    timestamp=datetime.now(),
                     thinking_display=self._thinking_display,
                 )
                 await self.query_one("#messages").mount(turn.bubble)
@@ -3270,8 +3353,7 @@ class ChatApp(App[None]):
                 entries: dict[int, ToolCallEntry] = {}
                 usage: dict[str, int] = {}
                 timings: dict[str, float] = {}
-                req_first = None
-                req_end = None
+                req_first: float | None = None
                 req_chunks = 0
                 overflow: ContextOverflowError | None = None
                 try:
@@ -3291,11 +3373,10 @@ class ChatApp(App[None]):
                                 self._update_status()
                                 continue
                             if event["kind"] == "usage":
-                                usage = event["usage"]
+                                usage.update(event["usage"])
                             elif event["kind"] == "timings":
                                 timings = event["timings"]
                             elif event["kind"] == "thinking":
-                                chunk_count += 1
                                 req_chunks += 1
                                 turn.record["thinking"] = (
                                     turn.record.get("thinking", "") + event["chunk"]
@@ -3303,7 +3384,6 @@ class ChatApp(App[None]):
                                 await turn.bubble.append_thinking(event["chunk"])
                                 self._mark_event(turn, "thinking")
                             elif event["kind"] == "content":
-                                chunk_count += 1
                                 req_chunks += 1
                                 turn.record["content"] += event["chunk"]
                                 turn.bubble.finish_thinking()
@@ -3325,12 +3405,16 @@ class ChatApp(App[None]):
                                 self._mark_event(turn, "replying")
                                 await self._show_preparing(turn, entries, event["index"], tc)
                             self._scroll_to_bottom()
+                    req_end = float(_tui.time.monotonic())
+                    turn.session.generation.record(usage.get("completion_tokens"))
                 except ContextOverflowError as error:
                     # Rejected before any output: compact and resend, once per request.
                     if overflow_retried or not self._auto_compact:
                         raise
                     overflow = error
                 except BaseException:
+                    if req_first is not None or usage:
+                        turn.session.generation.record(usage.get("completion_tokens"))
                     self._drop_preparing(turn)
                     raise
                 finally:
@@ -3347,29 +3431,21 @@ class ChatApp(App[None]):
                     await turn.bubble.remove()
                     continue
                 overflow_retried = False
-                req_end = float(_tui.time.monotonic())
-                last_timings = timings
                 turn.bubble.finish_thinking()
+                self._record_usage(usage)
+                self._record_request_rate(
+                    timings, req_chunks, req_first, req_end, after_tools=had_tool_calls
+                )
+                self._last_ttft = t_first - t_start if t_first is not None else None
+                self._last_reply_at = datetime.now()
+                self._last_reply_outcome = "Tool calls" if tool_calls else "Ended"
+                self._update_status()
                 if not tool_calls:
-                    self._record_usage(usage)
-                    self._update_status()
                     self._commit_draft(turn)
                     successful = True
                     break
-                self._publish_request_stats(
-                    usage=usage,
-                    timings=timings,
-                    req_first=req_first,
-                    req_end=req_end,
-                    after_tools=had_tool_calls,
-                    ttft=t_first - t_start if t_first is not None else None,
-                    # This request's own text chunks over its own stream, not the turn's.
-                    speed=(
-                        req_chunks / (req_end - req_first)
-                        if req_chunks and req_first is not None and req_end > req_first
-                        else None
-                    ),
-                )
+                if not turn.record.get("content") and not turn.record.get("thinking"):
+                    turn.bubble.add_class("tool-only")
                 had_tool_calls = True
                 try:
                     order = sorted(tool_calls)
@@ -3426,8 +3502,7 @@ class ChatApp(App[None]):
             )
         finally:
             if not successful:
-                self._last_usage = {}
-                last_timings = {}
+                self._record_usage({})
             try:
                 if turn.stop_requested:
                     turn.record["stopped"] = True
@@ -3464,25 +3539,14 @@ class ChatApp(App[None]):
             finally:
                 await self._settle_approval_removal()
                 t_end = float(_tui.time.monotonic())
-                elapsed = t_end - t_first if t_first is not None else 0
-                self._last_ttft = t_first - t_start if t_first is not None else None
-                self._last_reply_at = datetime.now()
                 if t_first is not None:
                     self._model_warm_at[turn.model or self._model] = time.monotonic()
-                self._last_reply_outcome = (
-                    "Stopped" if turn.stop_requested else "Ended" if successful else "Failed"
-                )
-                # Tool calls alone mark a first token but stream no text chunks.
-                self._last_speed = chunk_count / elapsed if chunk_count and elapsed > 0 else None
-                # After tool calls the final request's prompt is mostly cached, so its
-                # prompt speed covers only a few new tokens; show it for single requests.
-                self._last_prompt_tps = (
-                    None if had_tool_calls else last_timings.get("prompt_per_second")
-                )
-                # The final request's own stream: no tool waits or session saving.
-                self._last_gen_tps = _generation_tps(
-                    last_timings, self._last_usage, req_first, req_end
-                )
+                if not successful or turn.stop_requested:
+                    self._clear_request_rate()
+                    self._last_ttft = t_first - t_start if t_first is not None else None
+                    self._last_reply_at = datetime.now()
+                    self._last_reply_outcome = "Stopped" if turn.stop_requested else "Failed"
+                self._show_turn_summary(turn, t_end - t_start)
                 if self._turn is turn:
                     self._turn = None
                     self._generation_worker = None
@@ -3494,13 +3558,57 @@ class ChatApp(App[None]):
                         self.query_one("#user-input", ChatInput).focus()
                     except NoMatches:
                         pass
-            if self._quit_requested:
-                self.exit()
-            elif successful and not turn.stop_requested:
+                if self._quit_requested:
+                    self.exit()
+            if not self._quit_requested and successful and not turn.stop_requested:
                 if self._should_auto_compact():
                     await self._compact("summary", auto=True)
                 if not self._quit_requested:
                     await self._dispatch_queued()
+
+    def _show_turn_summary(self, turn: ChatTurn, duration: float) -> None:
+        if turn.bubble is None or not turn.bubble.is_mounted or not self.is_running:
+            return
+        parts = [
+            f"{self._last_reply_outcome} {datetime.now():%H:%M:%S}",
+            format_duration(duration),
+        ]
+        if turn.tool_count:
+            parts.append(f"{turn.tool_count} tool{'s' if turn.tool_count != 1 else ''}")
+        text = " · ".join(parts)
+        summary = Label(text, markup=False, classes="turn-summary")
+        turn.bubble.mount(summary)
+        self._scroll_to_bottom()
+        # A queued turn would immediately supersede this comparison.
+        base = (turn.user_message or {}).get("snapshot")
+        if (
+            turn.may_change_files
+            and not self._quit_requested
+            and (not self._queue or self._queue_paused)
+            and isinstance(base, str)
+            and is_snapshot_id(base)
+        ):
+            self.run_worker(
+                self._update_file_count(base, summary, text),
+                group="file-count",
+                exit_on_error=False,
+            )
+
+    async def _update_file_count(self, base: str, summary: Label, text: str) -> None:
+        """Fill in the optional count without delaying turn completion or queue dispatch."""
+        if self._snapshots is None:
+            return
+        try:
+            count = await asyncio.to_thread(self._snapshots.changed_count, base)
+        except SnapshotError, OSError:
+            return  # /diff explains missing snapshots.
+        if not self.is_running or not summary.is_attached:
+            return
+        self._last_files = count
+        summary.update(f"{text} · {count} file{'s' if count != 1 else ''} changed")
+        self._update_pane()
+        self._refresh_details()
+        self._scroll_to_bottom(output=False)
 
     # ── Attention signals ───────────────────────────────────────────────────────
 
@@ -3610,7 +3718,7 @@ class ChatApp(App[None]):
         self._summary_stopped = False
         task = asyncio.create_task(
             self._collect_summary(request, model, title=title),
-            name="Generating title…" if title else "Compacting…",
+            name="Generating title…" if title else COMPACTING,
         )
         self._summary_task = task
         self._update_status()
@@ -3776,12 +3884,14 @@ class ChatApp(App[None]):
 
     def _record_usage(self, usage: dict[str, int]) -> None:
         """Take a reply's reported usage: it replaces any estimate and is saved for resumes."""
-        self._last_usage = usage
+        self._last_request_usage = self._last_usage = usage
+        self._resumed_estimate = False
         self._context_estimate = None
         session = self._turn.session if self._turn is not None else self._session
         session.context_tokens = _context_used(usage)
 
     def _set_context_estimate(self, tokens: int | None) -> None:
+        self._resumed_estimate = False
         self._context_estimate = tokens
         self._context_estimate_chars = _request_chars(self._history) if tokens is not None else 0
 
@@ -3790,6 +3900,7 @@ class ChatApp(App[None]):
         saved = self._session.context_tokens
         if saved is not None:
             self._set_context_estimate(saved + pending_tokens(self._history))
+            self._resumed_estimate = True
 
     def _context_shown(self) -> int | None:
         """Tokens in context for the meters: the last report, else a post-compaction estimate."""
@@ -3868,6 +3979,8 @@ class ChatApp(App[None]):
             ac = self.query_one("#autocomplete", OptionList)
         except NoMatches:
             return
+        actions = self.query_one("#review-actions")
+        actions.remove_class("visible")
         if ac.has_class("visible"):
             # While the menu is open, Enter and Tab act on it: name its keys, not a tip.
             legend = AUTOCOMPLETE_KEYS[self._autocomplete_mode]
@@ -3877,6 +3990,17 @@ class ChatApp(App[None]):
             return
         self.query_one("#dismiss-tip").display = True
         hint = self._next_hint()
+        if (
+            hint is None
+            and self.has_class("pane-on")
+            and self._has_turns()
+            and not self.is_generating
+            and self._shell_run is None
+            and not self._active_approval
+        ):
+            actions.add_class("visible")
+            self.query_one("#review-diff").display = self._snapshot_off_reason() is None
+            self.query_one("#review-failure").display = bool(self.query(".tool-call.-failed"))
         self.query_one("#guidance").display = hint is not None
         self.query_one("#guidance-label", Label).update(self._HINTS[hint] if hint else "")
 
@@ -3897,7 +4021,7 @@ class ChatApp(App[None]):
     def _refresh_details(self) -> None:
         """Redraw an open Info dialog; safe before the first screen is mounted."""
         if self.screen_stack and isinstance(self.screen, ChatDetails):
-            self.screen.query_one("#details-content", Label).update(self._details_text())
+            self.screen.refresh_details()
 
     def _save_hint_progress(self) -> None:
         if self._config_path is None:
@@ -3910,55 +4034,121 @@ class ChatApp(App[None]):
                 self._hint_save_failed = True
 
     def _reset_last_reply_metrics(self) -> None:
-        self._last_speed = self._last_prompt_tps = self._last_gen_tps = None
+        self._clear_request_rate()
         self._last_ttft = self._last_reply_at = None
-        self._last_usage = {}
+        self.workers.cancel_group(self, "file-count")
+        self._last_files = None
+        self._last_request_usage = self._last_usage = {}
         self._set_context_estimate(None)
 
-    def _publish_request_stats(
-        self,
-        *,
-        usage: dict[str, int],
-        timings: dict[str, float],
-        req_first: float | None,
-        req_end: float | None,
-        after_tools: bool,
-        ttft: float | None,
-        speed: float | None,
-    ) -> None:
-        """Show a request that ended in tool calls now, not only when the whole turn ends.
+    def _clear_request_rate(self) -> None:
+        self._last_speed = self._last_prompt_tps = self._last_gen_tps = None
+        self._last_rate_note = ""
 
-        Writing the calls is generation too, so its speed is real; the turn's final request
-        replaces these figures when it finishes.
-        """
-        self._record_usage(usage)
-        # After tool calls the prompt is mostly cached; its prompt speed misleads.
-        self._last_prompt_tps = None if after_tools else timings.get("prompt_per_second")
-        self._last_gen_tps = _generation_tps(timings, usage, req_first, req_end)
-        self._last_ttft = ttft
-        self._last_speed = speed
-        self._last_reply_at = datetime.now()
-        self._last_reply_outcome = "Tool calls"
-        self._update_status()
+    def _record_request_rate(
+        self,
+        timings: dict[str, float],
+        chunks: int,
+        first: float | None,
+        end: float,
+        *,
+        after_tools: bool,
+    ) -> None:
+        """Measure just this stream. Tool waits and rendering the final text are excluded."""
+        self._clear_request_rate()
+        # A follow-up prompt is mostly cached. Its speed covers very few new tokens.
+        if not after_tools:
+            self._last_prompt_tps = timings.get("prompt_per_second")
+        elapsed = end - first if first is not None else 0
+        tokens = self._last_request_usage.get("completion_tokens")
+        if (rate := timings.get("predicted_per_second")) is not None:
+            self._last_gen_tps = rate
+            self._last_rate_note = "Generation speed reported by the endpoint"
+        elif tokens and elapsed >= MIN_GENERATION_SPAN_SECONDS:
+            self._last_gen_tps = tokens / elapsed
+            self._last_rate_note = f"Measured over {elapsed:.2f}s from the first streamed token"
+        elif chunks and elapsed > 0:
+            self._last_speed = chunks / elapsed
+            self._last_rate_note = (
+                f"Received {chunks:,} text and reasoning chunks in {elapsed:.2f}s"
+            )
 
     def _format_speed(self, *, for_details: bool = False) -> str | None:
         prompt_tps, gen_tps = self._last_prompt_tps, self._last_gen_tps
-        if prompt_tps is not None and gen_tps is not None:
+        if for_details and prompt_tps is not None and gen_tps is not None:
             return f"{prompt_tps:,.1f} in · {gen_tps:,.1f} out tok/s"
         if gen_tps is not None:
             return f"{gen_tps:,.1f} tok/s"
-        if prompt_tps is not None:
+        if for_details and prompt_tps is not None:
             return f"{prompt_tps:,.1f} in tok/s"
         if self._last_speed is not None:
             suffix = "chunks/s (received)" if for_details else "chunks/s received"
             return f"{self._last_speed:.1f} {suffix}"
         return None
 
+    def _stats_text(self) -> str:
+        state = self._pane_state()
+        lines = [
+            state.title or "New conversation",
+            state.gauge(),
+            state.context_lines(),
+            state.distance,
+            self._generation_text(),
+            f"{state.turns} turns · {state.compactions} compactions",
+            "── Latest chat request ──",
+            state.reply().plain,
+            "── Workspace ──",
+            state.location,
+            state.model,
+            state.reasoning,
+            state.workspace(),
+            "Use /context for summary details.",
+        ]
+        return "\n".join(filter(None, lines))
+
+    def _context_details(self) -> str:
+        state = self._pane_state()
+        lines = [state.gauge(), state.context_lines(), state.distance]
+        if state.context_total and state.threshold is not None:
+            lines.append(
+                f"Threshold at {threshold_tokens(state.context_total, state.threshold):,} tokens"
+            )
+            if state.context_used is not None:
+                free = max(0, state.context_total - state.context_used)
+                approx = "~" if state.context_estimated else ""
+                lines.append(f"{approx}{free:,} tokens free in window")
+            lines.append(
+                "Checked after replies and tool batches. "
+                "Pending tool output can trigger an earlier check."
+            )
+        lines.append(
+            f"\n{state.messages} chat messages in context · {state.compactions} compactions"
+        )
+        lines.append(
+            "/autocompact sets the threshold. /compact tools trims old results. "
+            "/compact summarizes older messages."
+        )
+        if self._session.compactions:
+            last = self._session.compactions[-1]
+            lines.append(
+                f"Latest {last['kind']} compaction archived {len(last['messages'])} messages."
+            )
+        if self._history and isinstance(summary := self._history[0].get("summary"), str):
+            lines.extend(["\n── Active summary ──", summary])
+        return "\n".join(filter(None, lines))
+
+    def _generation_text(self) -> str:
+        stats = self._session.generation
+        scope = " since fork" if stats.since_fork else ""
+        legacy = " · earlier usage unknown" if stats.legacy else ""
+        coverage = f"{stats.reported}/{stats.requests} chat requests reported{legacy}"
+        return f"Generated{scope}: {stats.display} ({coverage})"
+
     def _details_text(self) -> str:
         speed = self._format_speed(for_details=True) or "Not available"
         ttft = f"{self._last_ttft:.2f}s" if self._last_ttft is not None else "Not available"
-        prompt = self._last_usage.get("prompt_tokens")
-        completion = self._last_usage.get("completion_tokens")
+        prompt = self._last_request_usage.get("prompt_tokens")
+        completion = self._last_request_usage.get("completion_tokens")
         used = self._context_shown()
         total = self._context_length
         approx = "~" if self._context_is_estimate() else ""
@@ -3969,7 +4159,11 @@ class ChatApp(App[None]):
         else:
             context = f"{approx}{used:,} / {total:,} tokens ({used / total:.0%})"
         if approx:
-            context += ", estimated after compaction"
+            context += (
+                ", estimated on resume"
+                if self._resumed_estimate
+                else ", estimated after compaction"
+            )
         effort, thinking = self._reasoning_prefs(self._model)
         thinking_state = "on (model default)" if thinking else "off (enable_thinking=false)"
         auto_compact = (
@@ -3986,6 +4180,8 @@ class ChatApp(App[None]):
         ]
         conversation = [
             f"Conversation: {self._session.title}",
+            self._generation_text(),
+            f"Turns: {self._session.message_count} · Compactions: {len(self._session.compactions)}",
             f"Session: {self._session.id}",
             f"Context messages: {len(self._history)}",
             self._project_details(),
@@ -3998,6 +4194,8 @@ class ChatApp(App[None]):
             f"Last reply speed: {speed}",
             f"Time to first token: {ttft}",
         ]
+        if self._last_rate_note:
+            last_reply.append(self._last_rate_note)
         sections = [
             ("Model", model),
             ("Conversation", conversation),
@@ -4014,7 +4212,15 @@ class ChatApp(App[None]):
         used = self._context_shown()
         total = self._context_length
         approx = "~" if self._context_is_estimate() else ""
-        note = " · estimated after compaction" if approx else ""
+        note = (
+            (
+                " · estimated on resume"
+                if self._resumed_estimate
+                else " · estimated after compaction"
+            )
+            if approx
+            else ""
+        )
         meter.set_class(used is not None, "visible")
         if used is None:
             meter.set_class(False, "warn")
@@ -4025,12 +4231,11 @@ class ChatApp(App[None]):
             meter.set_class(False, "warn")
             return
         fraction = used / total
-        filled = min(CONTEXT_METER_CELLS, round(fraction * CONTEXT_METER_CELLS))
-        bar = "▰" * filled + "▱" * (CONTEXT_METER_CELLS - filled)
-        # The bar's shape carries the level; near full, say so in text too, not only in hue.
-        meter.update(f"{bar} {fraction:.0%}" if fraction >= CONTEXT_WARN_FRACTION else bar)
+        threshold = self._auto_compact_threshold if self._auto_compact else None
+        limit = _format_threshold(threshold) if threshold is not None else "off"
+        meter.update(f"ctx {approx}{fraction:.0%} / {limit}")
         meter.tooltip = f"{approx}{used:,} / {total:,} tokens{note}"
-        meter.set_class(fraction >= CONTEXT_WARN_FRACTION, "warn")
+        meter.set_class(near_threshold(fraction, threshold), "warn")
 
     def _update_status(self) -> None:
         try:
@@ -4038,7 +4243,7 @@ class ChatApp(App[None]):
         except NoMatches:
             return
         # When the full brand would be cut off, drop the "drove" prefix and the provider
-        # path (and shorten the context meter) before truncating the model name itself.
+        # path before truncating the model name itself.
         full = f"drove · {self._model}"
         summary = self._reasoning_summary()
         if summary:
@@ -4078,7 +4283,7 @@ class ChatApp(App[None]):
             activity = f"Awaiting approval ({self._active_approval._tool_name})…"
         if self._turn is not None and self._turn.stop_requested:
             activity = "Stopping…"
-        elif self._queue_paused and self._queue:
+        elif not activity and self._queue_paused and self._queue:
             activity = "Queue paused"
         self.query_one("#activity-label", Label).update(activity)
         self._activity_phase = self._turn if phase_text and activity == phase_text else None
@@ -4112,6 +4317,12 @@ class ChatApp(App[None]):
             transcript.new_below = False
         new_below = transcript.new_below
         self.query_one("#status-bar").set_class(bool(activity or parts or new_below), "visible")
+        strip = self.query_one("#session-strip")
+        strip.set_class(self._has_turns() or bool(self._session.name), "visible")
+        if not self.has_class("pane-on"):
+            self.query_one("#session-title", Label).update(self._session.title)
+            speed = self._format_speed()
+            self.query_one("#session-rate", Label).update(f"Last {speed}" if speed else "F2 stats")
         self._update_context_meter()
         self._refresh_details()
         self._update_pane()

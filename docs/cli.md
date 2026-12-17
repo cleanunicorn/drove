@@ -371,10 +371,10 @@ Warnings shown as brief notifications (a session or approval that could not be
 saved, for example) are also kept under **Warnings this run** in Info, so they can
 be read after the notification fades.
 
-After each reply, a thin bar at the top right of the header shows how full the
-model's context is. Hover it for `used / total` tokens; Info shows the same with a
-percentage. From 80% the bar turns to the warning colour and also shows the
-percentage, such as `▰▰▰▰▰▰▰▰▱▱ 82%`, so the warning does not rely on colour.
+After each reply, the header shows context usage beside the auto-compaction
+threshold, for example `ctx 76% / 80%`. Hover it for exact token counts. The
+warning colour appears within five percentage points of the threshold. With
+auto-compaction off, the warning starts at 95% of the full window.
 The meter and auto-compaction start with `context_length` from `/v1/models`.
 When drove reports the running model's window with a reply, both use that
 limit immediately. Selecting the active model again in `/model` refreshes
@@ -389,17 +389,32 @@ next reply reports real counts. A resume starts from the context use saved with 
 session; sessions saved before this, or after a model switch or `/undo`, have none
 and show no meter until the next reply.
 
-On terminals at least 120 columns wide, **F2**, the **`pane`** header button, or `/pane` toggles a side pane on the
-right (`/pane on` and `/pane off` set it directly). It shows the context as a labelled
-gauge, filled to an eighth of a cell with the percentage and `used / total` tokens
-beside it, plus the auto-compaction setting, the model and reasoning choice, the
-conversation's title, message count, queued messages and Allow all state, the last
-reply's end time (marked Stopped or Failed when it did not finish), first-token time,
-tokens/s speed and token counts, and how many warnings Info
-holds. While the pane is open the header meter steps aside. The pane never takes
-focus, so typing stays in the composer. On a narrower terminal the choice is kept and
-the pane appears once the window is wide enough; the choice is saved as
-`tui_side_pane`.
+On terminals at least 120 columns wide, **F2**, the **pane** button or `/pane`
+toggles the side pane. The pane replaces the header meter and keeps the composer
+focused. `/pane on` and `/pane off` set the saved preference (`tui_side_pane`)
+at any width. In a narrower split, **F2** opens temporary statistics. **Esc** or
+**F2** closes them without changing your layout or draft.
+
+The pane starts with the conversation title and working directory. The gauge spans
+the model's full window, with a marker at the configured threshold. The distance
+below it is the token count to that marker, or the remaining window capacity
+when automatic compaction is off. `/context` shows the exact threshold, what the
+latest compaction archived and the active summary. [Compaction checks](#compacting-the-context)
+run after replies and tool batches. Pending tool output can advance a check.
+
+**Generated** adds the reported completion tokens of each chat request, including
+tool calls. It excludes tool output, title requests and summaries. The total
+survives compaction, model changes, resume and undo. A fork counts from the fork
+point. A leading `≥` means some requests lacked usage or the session predates
+these counters. Info shows how many requests reported a count.
+
+**Latest chat request** shows the last request's outcome, generation rate and
+output count, plus the time to the first token of the entire turn. **Workspace**
+shows snapshot and permission settings. When a turn runs a write or shell tool
+with snapshots enabled, Drove counts changes since the pre-turn snapshot in
+the background. The count can include changes made by other processes. If a
+follow-up is ready to send or a new turn starts before the count is ready,
+Drove leaves the count off the earlier summary.
 
 One compact tip teaches a single action at a time. Sending, inserting a newline,
 using commands, opening Info, or stopping a reply retires the corresponding tip.
@@ -533,10 +548,16 @@ tool output limit below. Commands run line-buffered (Python through
 `PYTHONUNBUFFERED`, C programs through coreutils `stdbuf` where it is installed, so
 not on macOS), which streams most output without a terminal; programs with their own
 buffering may still print only when they exit. Several calls in one reply run in the
-order the model wrote them. When the tool ends, the same entry shows its result and outcome:
-**✓** done, **✗ failed** (an error, timeout, or nonzero exit code), **⊘ denied**,
-or **⊘ not run** after a stop. Resumed sessions show earlier calls without an
-outcome mark, except denials.
+order the model wrote them. The finished row keeps its outcome and duration.
+The execution clock starts after approval. A denied or skipped call has no time.
+Background launches show launch time only. On terminals below 80 columns, expand
+the entry to see its local start time. The same timing display applies to your
+`!` and `!!` commands. Private commands stay out of saved history.
+
+**Alt+←** and **Alt+→** move between failed commands. Press **Enter** to inspect
+the focused entry. Saved model tool calls retain their outcome and timing on
+resume. Older recordings without clocks keep their original result. At the end
+of a live turn, a summary shows its full duration including waits and approvals.
 
 Entries stay folded to their one-line title by default. Press **Ctrl+O** to show
 the full output of every tool entry in the transcript, and again to fold them all;
@@ -953,12 +974,11 @@ terminal clipboard was verified.
 Connection errors suggest `drove server status` and `drove serve`. Proxy errors show
 the returned message and an appropriate next step instead of a raw JSON response.
 When the endpoint reports `timings` (such as `llama-server` or the MLX worker) or
-completion token usage, the side pane and Info dialog report reply speed in **tok/s**
-(including prompt processing speed when reported, for replies that made no tool calls —
-after a tool call the final request's prompt is mostly cached). When neither is available, they fall
-back to **chunks/s (received)**, which is client-observed content/reasoning events per
-second from the first such event to completion, including tool waits, and is not a
-token-generation rate.
+completion token usage, the side pane and Info show generation speed in **tok/s**.
+Info also shows reported prompt processing speed for replies without tool calls.
+After a tool call, the final request's prompt is mostly cached. If generation
+speed is unavailable, **chunks/s received** counts streamed text and reasoning
+events per second for that request only, excluding tool waits.
 
 `/theme` opens a theme list beside the chat: ↑/↓ applies each highlighted theme
 live so you can see it on the conversation, Enter keeps and saves it, and Esc

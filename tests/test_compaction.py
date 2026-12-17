@@ -210,6 +210,7 @@ async def test_request_payload_joins_summary_and_strips_local_keys():
     messages = [
         {"role": "system", "content": "be brief", "summary": "gist"},
         {"role": "user", "content": "hi", "restated": True},
+        {"role": "assistant", "content": "ok", "tool_runs": [{"duration_ms": 120}]},
     ]
     for tools in (True, False):
         async for _ in stream_chat_events(
@@ -227,6 +228,8 @@ async def test_request_payload_joins_summary_and_strips_local_keys():
     }
     assert "tools" in with_tools and "tools" not in without_tools
     assert with_tools["messages"][1] == {"role": "user", "content": "hi"}
+    for payload in seen:
+        assert payload["messages"][2] == {"role": "assistant", "content": "ok"}
     assert messages[0]["content"] == "be brief"
 
 
@@ -520,3 +523,16 @@ async def test_content_mentioning_errors_is_not_an_overflow():
         )
     ]
     assert events == [{"kind": "content", "chunk": "an error: maximum context length"}]
+
+
+def test_summary_share_counts_an_existing_summary_once_and_ignores_tool_clocks():
+    history = [
+        {"role": "system", "content": "", "summary": "s" * 1000},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a" * 600},
+        {"role": "assistant", "content": "x" * 300, "tool_runs": [{"start": "t" * 2000}]},
+    ]
+    cut = turn_summary_span(history)
+    # About a third of the actual text is in the span. Counting either the
+    # local metadata or a second copy of the summary would put it below 25%.
+    assert worth_summarising(history, cut.span)

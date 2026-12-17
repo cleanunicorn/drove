@@ -86,7 +86,7 @@ not the example budget in the next section.
 | `check_updates` | `true` | Check GitHub for a newer drove release on `drove chat` startup (at most once every 24 hours) and prompt to run `drove upgrade` |
 | `update_check_file` | `~/.local/share/drove/update-check.json` | Cached timestamp and latest release metadata for the `drove chat` update check |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
-| `tui_side_pane` | `false` | Show `drove chat`'s side pane (context gauge, model, conversation, last reply) on terminals 120+ columns wide; toggle with **F2** or `/pane on\|off` |
+| `tui_side_pane` | `false` | Show `drove chat`'s side pane (context gauge, session totals, latest request, workspace) on terminals 120+ columns wide; toggle with **F2** or `/pane on\|off` |
 | `tui_auto_compact` | `true` | Summarise the chat automatically once the context passes the threshold (between replies, between tool calls within one, and when a request is rejected as too long), in the TUI and with `drove chat -p`; set with `/autocompact on\|off` — see [Compacting the context](cli.md#compacting-the-context) |
 | `tui_auto_compact_threshold` | `0.8` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction; set with `/autocompact 0.8` or `/autocompact 80%`, which also turns auto-compaction on |
 | `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |

@@ -328,18 +328,22 @@ async def test_bang_is_refused_while_a_reply_is_generating(tmp_path, monkeypatch
 async def test_message_sent_while_a_command_runs_waits_for_its_output(tmp_path, monkeypatch):
     app, _, requests = make_app(tmp_path, monkeypatch)
     async with app.run_test() as pilot:
-        await run_in_composer(pilot, app, "!sleep 0.5; echo done")
-        assert app._shell_run is not None
-        await run_in_composer(pilot, app, "check it")
-        assert [prompt.text for prompt in app._queue] == ["check it"]
-        assert not requests
-        # A second command waits too: one runs at a time
-        await run_in_composer(pilot, app, "!echo second")
-        assert "already running" in app.query(Message).last()._content
+        # Hold the command until both submissions arrive, even on a busy test runner.
+        command = "while [ ! -f release ]; do sleep 0.05; done; echo done"
+        await run_in_composer(pilot, app, "!" + command)
+        try:
+            assert app._shell_run is not None
+            await run_in_composer(pilot, app, "check it")
+            assert [prompt.text for prompt in app._queue] == ["check it"]
+            assert not requests
+            await run_in_composer(pilot, app, "!echo second")
+            assert "already running" in app.query(Message).last()._content
+        finally:
+            (tmp_path / "release").touch()
 
         await wait_for(pilot, lambda: bool(requests) and not app.is_generating)
         content = requests[0][-1]["content"]
-        assert content.endswith("$ sleep 0.5; echo done\ndone\n\ncheck it")
+        assert content.endswith(f"$ {command}\ndone\n\ncheck it")
 
 
 async def test_new_conversation_drops_pending_output(tmp_path, monkeypatch):

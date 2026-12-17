@@ -603,6 +603,7 @@ def test_relocate_and_delete_session_preserve_attribution_and_rollback(tmp_path:
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "reply from m1"},
     ]
+    s.context_tokens = 123
     save_session(tmp_path, s)
     assert (tmp_path / "m1" / f"{s.id}.json").is_file()
 
@@ -612,11 +613,14 @@ def test_relocate_and_delete_session_preserve_attribution_and_rollback(tmp_path:
     with pytest.raises(OSError):
         relocate_session(tmp_path, s, "m2", save_fn=fail_save)
     assert s.model == "m1"
+    assert s.context_tokens == 123
     assert "model" not in s.messages[1]
     assert (tmp_path / "m1" / f"{s.id}.json").is_file()
 
     relocate_session(tmp_path, s, "m2")
     assert s.model == "m2"
+    assert s.context_tokens is None
+    assert load_session(tmp_path / "m2" / f"{s.id}.json").context_tokens is None
     assert s.messages[1]["model"] == "m1"
     assert not (tmp_path / "m1" / f"{s.id}.json").exists()
     assert (tmp_path / "m2" / f"{s.id}.json").is_file()
@@ -916,3 +920,23 @@ def test_context_tokens_round_trip_and_bad_values_are_dropped(tmp_path: Path) ->
     for bad in (-1, "12", 1.5, True):
         path.write_text(json.dumps({**session.to_dict(), "context_tokens": bad}), encoding="utf-8")
         assert load_session(path).context_tokens is None
+
+
+def test_generation_coverage_for_older_sessions_and_model_switches(tmp_path):
+    session = new_session("original")
+    session.messages.extend(
+        [
+            {"role": "user", "content": "shared shell output\n\nfix it", "typed": "fix it"},
+            {"role": "assistant", "content": "ok"},
+        ]
+    )
+    save_session(tmp_path, session)
+    saved = latest_session(tmp_path, "original")
+    assert saved.title == "fix it"
+    assert saved.generation.display == "Not reported"
+    saved.generation.record(1200)
+    relocate_session(tmp_path, saved, "another")
+    moved = latest_session(tmp_path, "another")
+    assert moved.generation.display == "≥ 1,200 tok"
+    assert moved.generation.legacy
+    assert fork_session(moved).generation.display == "0 tok"

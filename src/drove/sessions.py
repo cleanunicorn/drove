@@ -9,6 +9,7 @@ import logging
 import re
 import shutil
 from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path, PurePath
 from typing import Any
@@ -66,6 +67,51 @@ def session_endpoint(base_url: str) -> str:
     return str(url.copy_with(username=None, password=None, raw_path=url.raw_path.rstrip(b"/")))
 
 
+@dataclass
+class GenerationStats:
+    """Cumulative chat output. A missing usage report makes the total a lower bound."""
+
+    tokens: int = 0
+    reported: int = 0
+    requests: int = 0
+    legacy: bool = False
+    since_fork: bool = False
+
+    def record(self, completion: int | None) -> None:
+        self.requests += 1
+        if type(completion) is int and completion >= 0:
+            self.tokens += completion
+            self.reported += 1
+
+    @property
+    def display(self) -> str:
+        if not self.reported:
+            return "Not reported" if self.requests or self.legacy else "0 tok"
+        prefix = "≥ " if self.legacy or self.reported < self.requests else ""
+        return f"{prefix}{self.tokens:,} tok"
+
+    @classmethod
+    def load(cls, data: Any, *, history: bool) -> GenerationStats:
+        if isinstance(data, dict):
+            tokens = _optional_count(data, "tokens")
+            reported = _optional_count(data, "reported")
+            requests = _optional_count(data, "requests")
+            if (
+                tokens is not None
+                and reported is not None
+                and requests is not None
+                and reported <= requests
+            ):
+                return cls(
+                    tokens,
+                    reported,
+                    requests,
+                    data.get("legacy") is True,
+                    data.get("since_fork") is True,
+                )
+        return cls(legacy=history)
+
+
 class Session:
     def __init__(
         self,
@@ -97,6 +143,7 @@ class Session:
         #: Tokens in context through the latest assistant message, as last reported (or
         #: estimated after a compaction); a resumed chat shows it until its next reply.
         self.context_tokens = context_tokens
+        self.generation = GenerationStats()
         #: Image bytes by asset name: attached this run, or already read from disk.
         self.assets: dict[str, bytes] = {}
         now = datetime.now().isoformat(timespec="seconds")
@@ -129,14 +176,23 @@ class Session:
         for m in self._all_messages():
             if m["role"] == "user":
                 content = m["content"]
-                raw = content_text(content, images=False) or content_text(content)
+                typed = m.get("typed")
+                raw = (
+                    typed
+                    if isinstance(typed, str) and typed
+                    else (content_text(content, images=False) or content_text(content))
+                )
                 text = raw.replace("\n", " ").strip()
                 return text[:60] + ("…" if len(text) > 60 else "")
         return "(empty)"
 
+    def user_messages(self) -> Iterator[dict[str, Any]]:
+        """Original prompts in order, even after a summary archives their snapshots."""
+        return (m for m in self._all_messages() if m["role"] == "user")
+
     @property
     def message_count(self) -> int:
-        return sum(1 for m in self._all_messages() if m["role"] == "user")
+        return sum(1 for _ in self.user_messages())
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -154,6 +210,8 @@ class Session:
             data["name"] = self.name
         if self.context_tokens is not None:
             data["context_tokens"] = self.context_tokens
+        if self.generation.requests or self.generation.since_fork:
+            data["generation"] = asdict(self.generation)
         # Tool results are capped here too, so a saved session never holds a larger one.
         data["messages"] = cap_tool_messages(self.messages)
         # Written only once a compaction happens, so other session files keep their bytes.
@@ -261,6 +319,7 @@ def fork_session(session: Session, sessions_dir: Path | None = None) -> Session:
         name=fork_name(session.title),
         context_tokens=session.context_tokens,
     )
+    fork.generation.since_fork = True
     if sessions_dir is not None:
         for asset in referenced_assets(fork.messages):
             try:
@@ -465,7 +524,7 @@ def load_session(path: Path) -> Session:
         raise ValueError("'compactions' must be a list")
     for record in compactions:
         _check_compaction(record)
-    return Session(
+    session = Session(
         model=model,
         session_id=session_id,
         messages=messages,
@@ -478,6 +537,11 @@ def load_session(path: Path) -> Session:
         name=_optional_str(data, "name"),
         context_tokens=_optional_count(data, "context_tokens"),
     )
+    session.generation = GenerationStats.load(
+        data.get("generation"),
+        history=bool(compactions) or any(m["role"] == "assistant" for m in messages),
+    )
+    return session
 
 
 def _iter_sessions(
@@ -640,6 +704,8 @@ def relocate_session(
         if msg.get("role") == "assistant" and "model" not in msg:
             msg["model"] = old_model
             stamped.append(msg)
+    # The counts in the window were measured with the old model's tokenizer.
+    previous_context, session.context_tokens = session.context_tokens, None
     session.model = new_model
     if not had_old_file and not has_turns:
         return
@@ -650,6 +716,7 @@ def relocate_session(
         if not had_new_assets:
             _remove_assets(sessions_dir, new_model, session.id)
         session.model = old_model
+        session.context_tokens = previous_context
         for msg in stamped:
             msg.pop("model", None)
         raise

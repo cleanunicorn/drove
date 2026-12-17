@@ -8,10 +8,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from rich.cells import cell_len
+from rich.cells import cell_len, chop_cells
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
+from textual.content import Content
 from textual.widgets import Label
+
+from drove.chat_commands import _format_threshold
+from drove.compaction import threshold_tokens
 
 #: Terminals narrower than this keep the pane hidden (a wanted pane reappears on widen).
 PANE_MIN_WIDTH = 120
@@ -19,8 +23,7 @@ PANE_MIN_WIDTH = 120
 PANE_TEXT_CELLS = 30
 #: Cells the context gauge's bar takes inside the pane.
 GAUGE_CELLS = 24
-#: Fraction of the context at which the gauge turns to the warning colour.
-GAUGE_WARN_FRACTION = 0.8
+
 _EIGHTHS = " ▏▎▍▌▋▊▉"
 
 
@@ -34,6 +37,11 @@ def gauge_bar(fraction: float, cells: int = GAUGE_CELLS) -> str:
     return bar
 
 
+def near_threshold(fraction: float, threshold: float | None) -> bool:
+    """Warn within five percentage points of compaction or the full window."""
+    return fraction + 0.05 >= (threshold if threshold is not None else 1.0)
+
+
 @dataclass
 class PaneState:
     model: str
@@ -41,8 +49,18 @@ class PaneState:
     context_used: int | None = None
     #: The use is estimated after a compaction, not reported by the endpoint.
     context_estimated: bool = False
+    resumed: bool = False
     context_total: int | None = None
-    auto_compact: str = "off"
+    threshold: float | None = None
+    compact_status: str = ""
+    location: str = ""
+    generated: str = "0 tok"
+    since_fork: bool = False
+    turns: int = 0
+    compactions: int = 0
+    snapshots: bool = False
+    files: int | None = None
+    unsafe: bool = False
     title: str = ""
     messages: int = 0
     queued: int = 0
@@ -52,102 +70,147 @@ class PaneState:
     last_reply_at: str | None = None
     ttft: str | None = None
     speed: str | None = None
-    prompt_tokens: int | None = None
     completion_tokens: int | None = None
     warnings: int = 0
 
+    @property
+    def warning(self) -> bool:
+        if self.context_used is None or not self.context_total:
+            return False
+        return near_threshold(self.context_used / self.context_total, self.threshold)
+
+    @property
+    def distance(self) -> str:
+        if self.compact_status:
+            return self.compact_status
+        if self.context_used is None or not self.context_total:
+            return ""
+        prefix = "~" if self.context_estimated else ""
+        if self.threshold is None:
+            return f"{prefix}{max(0, self.context_total - self.context_used):,} tok free in window"
+        left = threshold_tokens(self.context_total, self.threshold) - self.context_used
+        if left <= 0:
+            return "Est. threshold reached" if prefix else "Threshold reached"
+        return f"{prefix}{left:,} tok to threshold"
+
+    def context_lines(self) -> str:
+        prefix = "~" if self.context_estimated else ""
+        if self.context_used is None:
+            text = "Not reported yet"
+            if self.context_total:
+                text += f"\nWindow {self.context_total:,} tokens"
+        elif not self.context_total:
+            text = f"{prefix}{self.context_used:,} tokens · size unknown"
+        else:
+            text = f"{prefix}{self.context_used:,} / {self.context_total:,} tokens"
+        if prefix and self.context_used is not None:
+            text += "\nEstimated after compaction" if not self.resumed else "\nEstimated on resume"
+        setting = _format_threshold(self.threshold) if self.threshold is not None else "off"
+        return text + "\n" + pair("Auto-compact", setting)
+
+    def gauge(self) -> str:
+        if self.context_used is None or not self.context_total:
+            return ""
+        fraction = self.context_used / self.context_total
+        bar = gauge_bar(fraction)
+        if self.threshold is not None:
+            marker = min(GAUGE_CELLS - 1, round(self.threshold * GAUGE_CELLS))
+            bar = bar[:marker] + "┃" + bar[marker + 1 :]
+        return f"{bar} {'~' if self.context_estimated else ''}{fraction:.0%}"
+
+    def reply(self) -> Content:
+        if self.last_reply_at is None:
+            reply = Content("None yet")
+        else:
+            reply = Content(self.last_reply_at).stylize("$text-muted")
+            if self.speed is not None:
+                rate = self.speed if "chunks" in self.speed else pair("Generation", self.speed)
+                reply += Content("\n" + rate).stylize("bold $text-accent")
+            if self.completion_tokens is not None:
+                reply += Content("\n" + pair("Output", f"{self.completion_tokens:,} tok"))
+            if self.ttft is not None:
+                reply += Content("\n" + pair("First token of turn", self.ttft))
+        return reply
+
+    def workspace(self) -> str:
+        access = "Off · UNSAFE" if self.unsafe else "Allow all" if self.allow_all else "By rule"
+        workspace = [pair("Snapshots", "On" if self.snapshots else "Off")]
+        if self.files is not None:
+            workspace.insert(0, pair("Last turn files", str(self.files)))
+        workspace.append(pair("Permissions", access))
+        return "\n".join(workspace)
+
 
 def middle_truncate(text: str, width: int) -> str:
-    """Shorten *text* to *width* cells by cutting its middle, keeping both ends readable."""
-    if width < 3 or cell_len(text) <= width:
+    """Keep both ends by terminal cells, including double-width path components."""
+    if width <= 0:
+        return ""
+    if cell_len(text) <= width:
         return text
-    keep = width - 1
-    head = text[: (keep + 1) // 2]
-    tail = text[len(text) - keep // 2 :]
-    while cell_len(head) + 1 + cell_len(tail) > width and head:
-        head = head[:-1]
+    head = chop_cells(text, width // 2)[0] if width >= 2 else ""
+    tail = chop_cells(text[::-1], (width - 1) // 2)[0][::-1] if width >= 3 else ""
     return f"{head}…{tail}"
 
 
-def _tokens(count: int) -> str:
-    return f"{count:,}"
+def pair(label: str, value: str) -> str:
+    return label + " " * max(1, PANE_TEXT_CELLS - cell_len(label) - cell_len(value)) + value
+
+
+def heading(title: str) -> str:
+    return title + " " + "─" * (PANE_TEXT_CELLS - len(title) - 1)
 
 
 class SidePane(VerticalScroll, can_focus=False):
-    """Context gauge, model, conversation and last-reply facts; F2 or /pane toggles it."""
+    """The same read-only readings appear in the small-terminal F2 dialog."""
 
     def compose(self) -> ComposeResult:
-        yield Label("── Context ──", classes="pane-heading", markup=False)
+        yield Label("", id="pane-conversation", markup=False)
+        yield Label("", id="pane-location", markup=False)
+        yield Label(heading("Context"), classes="pane-heading")
         yield Label("", id="pane-gauge", markup=False)
         yield Label("", id="pane-context", markup=False)
-        yield Label("── Model ──", classes="pane-heading", markup=False)
-        yield Label("", id="pane-model", markup=False)
-        yield Label("── Conversation ──", classes="pane-heading", markup=False)
-        yield Label("", id="pane-conversation", markup=False)
-        yield Label("── Last reply ──", classes="pane-heading", markup=False)
+        yield Label("", id="pane-distance", markup=False)
+        yield Label(heading("Session"), classes="pane-heading")
+        yield Label("", id="pane-generated", markup=False)
+        yield Label("", id="pane-counts", markup=False)
+        yield Label(heading("Latest chat request"), classes="pane-heading")
         yield Label("", id="pane-reply", markup=False)
+        yield Label(heading("Workspace"), classes="pane-heading")
+        yield Label("", id="pane-workspace", markup=False)
         yield Label("", id="pane-notes", markup=False)
 
     def show(self, state: PaneState) -> None:
-        used, total = state.context_used, state.context_total
-        approx = "~" if state.context_estimated else ""
-        gauge = self.query_one("#pane-gauge", Label)
-        if used is not None and total:
-            fraction = used / total
-            # The bar carries the level; the percentage and counts say it without hue.
-            gauge.update(f"{gauge_bar(fraction)} {fraction:.0%}")
-            gauge.display = True
-            gauge.set_class(fraction >= GAUGE_WARN_FRACTION, "-warn")
-            context = f"{approx}{_tokens(used)} / {_tokens(total)} tokens"
-        elif used is not None:
-            gauge.display = False
-            context = f"{approx}{_tokens(used)} tokens · size unknown"
-        elif total:
-            gauge.display = False
-            context = f"Not reported yet\nWindow {_tokens(total)} tokens"
-        else:
-            gauge.display = False
-            context = "Not reported yet"
-        if approx and used is not None:
-            context += "\nEstimated after compaction"
-        self.query_one("#pane-context", Label).update(
-            f"{context}\nAuto-compact {state.auto_compact}"
+        def update(key: str, value: str | Content) -> Label:
+            label = self.query_one("#pane-" + key, Label)
+            label.display = bool(value)
+            if value:
+                label.update(value)
+            return label
+
+        title = " ".join(state.title.split()) or "New conversation"
+        title = middle_truncate(title, PANE_TEXT_CELLS * 2)
+        update(
+            "conversation", Content("\n".join(chop_cells(title, PANE_TEXT_CELLS))).stylize("bold")
         )
-
-        # Model ids have no spaces to wrap at: drop the provider (the header shows the full
-        # id) and cut the middle, so the quantization suffix stays in view.
-        width = self.scrollable_content_region.width or PANE_TEXT_CELLS
-        name = middle_truncate(state.model.rsplit("/", 1)[-1], width)
-        model = name + (f"\n{state.reasoning}" if state.reasoning else "")
-        self.query_one("#pane-model", Label).update(model)
-
-        plural = "" if state.messages == 1 else "s"
-        conversation = [state.title or "New conversation", f"{state.messages} message{plural}"]
+        update("location", middle_truncate(state.location, PANE_TEXT_CELLS))
+        update("gauge", state.gauge()).set_class(state.warning, "-warn")
+        update("context", state.context_lines())
+        update("distance", state.distance).set_class(
+            state.warning or bool(state.compact_status), "-warn"
+        )
+        update(
+            "generated", pair("Since fork" if state.since_fork else "Generated", state.generated)
+        )
+        counts = [
+            pair("In context", f"{state.messages} message{'s' if state.messages != 1 else ''}"),
+            pair("Turns", str(state.turns)),
+            pair("Compactions", str(state.compactions)),
+        ]
         if state.queued:
-            conversation.append(f"{state.queued} queued")
-        if state.allow_all:
-            conversation.append("Allow all tools: on")
-        self.query_one("#pane-conversation", Label).update("\n".join(conversation))
+            counts.append(pair("Queued", str(state.queued)))
+        update("counts", "\n".join(counts))
 
-        if state.last_reply_at is None:
-            reply = "None yet"
-        else:
-            reply_lines = [state.last_reply_at]
-            if state.ttft is not None:
-                reply_lines.append(f"First token {state.ttft}")
-            if state.speed is not None:
-                reply_lines.append(state.speed)
-            if state.prompt_tokens is not None or state.completion_tokens is not None:
-                sent = "?" if state.prompt_tokens is None else _tokens(state.prompt_tokens)
-                got = "?" if state.completion_tokens is None else _tokens(state.completion_tokens)
-                reply_lines.append(f"{sent} in · {got} out tokens")
-            reply = "\n".join(reply_lines)
-        self.query_one("#pane-reply", Label).update(reply)
-
-        notes: list[str] = []
-        if state.warnings:
-            plural = "" if state.warnings == 1 else "s"
-            notes.append(f"{state.warnings} warning{plural} · see Info")
-        label = self.query_one("#pane-notes", Label)
-        label.update("\n".join(notes))
-        label.display = bool(notes)
+        update("reply", state.reply())
+        update("workspace", state.workspace())
+        plural = "" if state.warnings == 1 else "s"
+        update("notes", f"{state.warnings} warning{plural} · see Info" if state.warnings else "")

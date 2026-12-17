@@ -7,9 +7,11 @@ import json
 import os
 import time
 from pathlib import Path
+from threading import Event
 
 import httpx
 import pytest
+from textual.widgets import Label
 
 import drove.tui.app as app_module
 from drove.sessions import load_session
@@ -418,3 +420,110 @@ async def test_undo_restores_files_of_a_turn_compacted_on_its_first_request(
         assert app.query_one(ChatInput).text == "second edit"
         assert [m["content"] for m in app._history if m["role"] == "user"] == ["first edit"]
         assert app._session.compactions == []
+
+
+async def test_review_actions_after_summary_keep_the_last_snapshot(tmp_path, work, monkeypatch):
+    app = make_app(tmp_path)
+
+    async def summary(messages, model=None):
+        yield {"kind": "content", "chunk": "Edited a.txt"}
+
+    monkeypatch.setattr(app, "_stream_chat", writes([]))
+    monkeypatch.setattr(app, "_stream_summary", summary)
+    async with app.run_test(size=(128, 32)) as pilot:
+        await app._dispatch_command("/pane on")
+        await app._dispatch_command("/tips off")
+        await send(app, pilot, "Edit a.txt")
+        await until(pilot, lambda: app._last_files == 1)
+        assert "1 file changed" in app.query_one(".turn-summary", Label).render().plain
+        await app._dispatch_command("/compact")
+        await pilot.pause()
+        assert app._session.compactions
+        assert app._session.generation.requests == 2  # Excludes the summary.
+        assert await pilot.click("#review-context")
+        await pilot.pause()
+        assert "Edited a.txt" in app.screen.query_one("#details-content").render().plain
+        await pilot.press("escape")
+        assert await pilot.click("#review-diff")
+        await until(pilot, lambda: isinstance(app.screen, DiffViewer))
+        assert "-old\n+new" in app.screen.diff
+
+
+async def test_queued_turn_skips_redundant_workspace_scan(tmp_path, work, monkeypatch):
+    app = make_app(tmp_path)
+    requests, comparisons = [], []
+
+    def compare(base):
+        comparisons.append(base)
+        return 0
+
+    monkeypatch.setattr(app, "_stream_chat", writes(requests))
+    monkeypatch.setattr(app._snapshots, "changed_count", compare)
+    async with app.run_test() as pilot:
+        app._start_turn("write")
+        app._start_turn("write again")
+        await until(pilot, lambda: len(requests) == 4 and not app.is_generating)
+        await app.workers.wait_for_complete()
+        snapshots = [m["snapshot"] for m in app._history if m["role"] == "user"]
+        assert len(snapshots) == 2
+        assert comparisons == [snapshots[-1]]
+        assert app._last_files == 0
+
+
+async def test_pending_file_count_does_not_block_or_overwrite_next_turn(
+    tmp_path, work, monkeypatch
+):
+    app = make_app(tmp_path)
+    started, release, finished = Event(), Event(), Event()
+
+    def compare(base):
+        started.set()
+        release.wait(10)
+        finished.set()
+        return 1
+
+    async def reply(messages):
+        yield {"kind": "content", "chunk": "OK"}
+
+    monkeypatch.setattr(app, "_stream_chat", writes([]))
+    monkeypatch.setattr(app._snapshots, "changed_count", compare)
+    async with app.run_test() as pilot:
+        try:
+            app._start_turn("write")
+            await until(pilot, started.is_set)
+            assert not app.is_generating
+            summary = app.query_one(".turn-summary", Label)
+            assert "1 tool" in summary.render().plain
+            monkeypatch.setattr(app, "_stream_chat", reply)
+            await send(app, pilot, "next")
+            assert app._history[-1]["content"] == "OK"
+            assert not finished.is_set()
+        finally:
+            release.set()
+        await until(pilot, finished.is_set)
+        await app.workers.wait_for_complete()
+        assert app._last_files is None
+        assert "file changed" not in summary.render().plain
+
+
+async def test_quit_during_optional_file_count(tmp_path, work, monkeypatch):
+    app = make_app(tmp_path)
+    started, release = Event(), Event()
+
+    def compare(base):
+        started.set()
+        release.wait(5)
+        return 1
+
+    monkeypatch.setattr(app, "_stream_chat", writes([]))
+    monkeypatch.setattr(app._snapshots, "changed_count", compare)
+    async with app.run_test() as pilot:
+        try:
+            app._start_turn("write")
+            await until(pilot, started.is_set)
+            await pilot.press("ctrl+q")
+        finally:
+            release.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not app.is_running

@@ -4,8 +4,13 @@
 
 ### Added
 
-- Added a [Drove Chat design proposal](docs/proposals/2026-12-17-chat-ux.md)
-  with an interactive preview of command timing, context and session statistics.
+- Added command start times, durations and outcomes to Drove Chat, with
+  **Alt+←** and **Alt+→** to jump between failures. Turn summaries show
+  elapsed time and tools run. With snapshots enabled, Drove counts changed
+  files in the background so queued messages can proceed.
+- Redesigned the **F2** pane with context headroom, the auto-compaction marker,
+  session output and latest generation speed. F2 opens temporary stats on narrow
+  terminals. `/context` shows the threshold and active summary.
 
 ## v0.42.2 (2026-12-17)
 

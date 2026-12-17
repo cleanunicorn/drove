@@ -57,7 +57,9 @@ async def reply(app: ChatApp, pilot, text: str = "hi") -> None:
     await pilot.pause()
 
 
-async def test_meter_is_a_bar_with_exact_counts_in_tooltip_and_info(tmp_path, monkeypatch):
+async def test_meter_shows_usage_and_threshold_with_exact_counts_in_tooltip_and_info(
+    tmp_path, monkeypatch
+):
     known_size(monkeypatch, 8000)
     app = chat_app(tmp_path)
     monkeypatch.setattr(app, "_stream_chat", replies(usage(3000, 200)))
@@ -67,8 +69,7 @@ async def test_meter_is_a_bar_with_exact_counts_in_tooltip_and_info(tmp_path, mo
         await reply(app, pilot)
         assert meter(app).has_class("visible")
         text = meter(app).render().plain
-        assert text == "▰" * 4 + "▱" * 6
-        assert not any(char.isdigit() for char in text) and "%" not in text
+        assert text == "ctx 40% / 80%"
         assert meter(app).tooltip == "3,200 / 8,000 tokens"
         assert not meter(app).has_class("warn")
         assert "Context: 3,200 / 8,000 tokens (40%)" in app._details_text()
@@ -184,7 +185,7 @@ async def test_reselecting_model_refreshes_size_without_resetting_usage(tmp_path
         assert meter(app).tooltip == "23,907 / 64,000 tokens"
 
 
-@pytest.mark.parametrize("used", [500, 1300])  # 1300: the widest meter, "▰…▰ 130%"
+@pytest.mark.parametrize("used", [500, 1300])
 @pytest.mark.parametrize("size", [(40, 20), (44, 20), (80, 24)])
 @pytest.mark.parametrize("theme", ["textual-dark", "textual-light"])
 async def test_meter_fits_beside_the_header_controls(tmp_path, monkeypatch, size, theme, used):
@@ -201,11 +202,11 @@ async def test_meter_fits_beside_the_header_controls(tmp_path, monkeypatch, size
 
 
 @pytest.mark.parametrize(
-    ("used", "warn", "filled"),
-    [(790, False, 8), (800, True, 8), (1000, True, 10), (1300, True, 10)],
+    ("used", "warn"),
+    [(749, False), (750, True), (790, True), (800, True), (1000, True), (1300, True)],
 )
 async def test_near_full_context_is_marked_and_overflow_keeps_real_counts(
-    tmp_path, monkeypatch, used, warn, filled
+    tmp_path, monkeypatch, used, warn
 ):
     known_size(monkeypatch, 1000)
     app = chat_app(tmp_path)
@@ -213,9 +214,8 @@ async def test_near_full_context_is_marked_and_overflow_keeps_real_counts(
     async with app.run_test() as pilot:
         await reply(app, pilot)
         assert meter(app).has_class("warn") is warn
-        bar = "▰" * filled + "▱" * (10 - filled)
         # Near full, the warning is spelled out, not carried by colour alone.
-        assert meter(app).render().plain == (f"{bar} {used / 1000:.0%}" if warn else bar)
+        assert meter(app).render().plain == f"ctx {used / 1000:.0%} / 80%"
         assert meter(app).tooltip == f"{used:,} / 1,000 tokens"
         assert f"({used / 1000:.0%})" in app._details_text()
 
@@ -253,14 +253,14 @@ async def test_missing_or_partial_usage_hides_the_meter(tmp_path, monkeypatch, r
         assert "Context: Not reported" in app._details_text()
 
 
-async def test_known_zero_usage_is_an_empty_bar(tmp_path, monkeypatch):
+async def test_known_zero_usage_is_shown(tmp_path, monkeypatch):
     known_size(monkeypatch, 1000)
     app = chat_app(tmp_path)
     monkeypatch.setattr(app, "_stream_chat", replies(usage(0, 0)))
     async with app.run_test() as pilot:
         await reply(app, pilot)
         assert meter(app).has_class("visible")
-        assert meter(app).render().plain == "▱" * 10
+        assert meter(app).render().plain == "ctx 0% / 80%"
 
 
 async def test_each_reply_replaces_usage_and_stays_visible_while_streaming(tmp_path, monkeypatch):

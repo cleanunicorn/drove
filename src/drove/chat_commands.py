@@ -15,6 +15,7 @@ COMMANDS = {
     "/model": "Switch active model in-place (or Ctrl+N for new chat)",
     "/sessions": "Search and resume conversations across all models",
     "/permissions": "Manage tool rules and Allow all for this conversation",
+    "/context": "Inspect the context window, compaction threshold, and active summary",
     "/info": "Show connection, context, and last-reply details",
     "/new": "Start a new conversation",
     "/clear": "Clear current chat (starts new session)",

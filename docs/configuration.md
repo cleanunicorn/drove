@@ -80,7 +80,7 @@ not the example budget in the next section.
 | `prompt_cache_ttl_seconds` | `3600` | Cache expiry (`0` = never) |
 | `prompt_cache_timeout_seconds` | `60` | Timeout per cache save/restore |
 | `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Chat controls](cli.md#chat-controls) |
-| `tui_theme` | `textual-dark` | TUI theme |
+| `tui_theme` | `drove` | Theme for chat, pickers and the observer |
 | `snapshots` | `true` | Snapshot the chat's working directory before each message for `/undo` and `/diff` — see [Undo file changes](cli.md#undo-file-changes-undo-and-diff) |
 | `snapshots_dir` | `~/.local/share/drove/snapshots` | Private snapshot repositories, one per working directory |
 | `check_updates` | `true` | Check GitHub for a newer drove release on `drove chat` startup (at most once every 24 hours) and prompt to run `drove upgrade` |

@@ -86,6 +86,7 @@ from drove.compaction import (
     worth_summarising,
 )
 from drove.config import (
+    DEFAULT_TUI_THEME,
     ChatHint,
     ChatNotify,
     ChatReasoning,
@@ -126,6 +127,7 @@ from drove.snapshots import (
     SnapshotStore,
     is_snapshot_id,
 )
+from drove.theme import DROVE_THEME
 from drove.tool_policy import (
     Decision,
     Grant,
@@ -167,7 +169,7 @@ from drove.tui.modals import (
     ThemePicker,
 )
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
-from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane, near_threshold
+from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane, heading, near_threshold
 from drove.tui.previews import (
     PERMISSIONS_OFF_CONTROLS_MIN_WIDTH,
     PERMISSIONS_OFF_FULL_MIN_WIDTH,
@@ -422,7 +424,7 @@ class ChatApp(App[None]):
         config_path: Path | None,
         system_prompt: str | None = None,
         resume_session: Session | None = None,
-        theme: str = "textual-dark",
+        theme: str = DEFAULT_TUI_THEME,
         api_key: str | None = None,
         skip_permissions: bool = False,
         project_context: ProjectContext | None = None,
@@ -513,6 +515,7 @@ class ChatApp(App[None]):
                 self._reasoning = dict(config.tui_reasoning)
                 self._thinking_display = config.tui_thinking_display
                 self._pane_wanted = config.tui_side_pane
+        self.register_theme(DROVE_THEME)
         self.theme = theme
         self._session_allowed_tools: set[str] = set()
         self._conversation_rules: frozenset[Grant] | None = None
@@ -596,7 +599,7 @@ class ChatApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
-            brand = BrandLabel(self._brand_text(), id="brand", markup=False)
+            brand = BrandLabel(self._brand_content(), id="brand", markup=False)
             brand.tooltip = self._brand_tooltip()
             yield brand
             if self._skip_permissions:
@@ -614,7 +617,7 @@ class ChatApp(App[None]):
             yield Button(
                 "info", id="chat-details", compact=True, tooltip="Connection and reply details"
             )
-            yield Button("pane", id="toggle-pane", compact=True, tooltip="Side pane · F2")
+            yield Button("F2 pane", id="toggle-pane", compact=True, tooltip="Side pane · F2")
             yield Label("", id="ctx-meter", markup=False)
         with Horizontal(id="session-strip"):
             yield Label("", id="session-title", markup=False)
@@ -661,17 +664,32 @@ class ChatApp(App[None]):
             with Horizontal(id="composer"):
                 yield Label("❯ ", id="prompt-glyph", markup=False)
                 yield ChatInput(id="user-input", placeholder="Message…")
-                yield Button("Send", id="send-message", compact=True, tooltip="Send message")
+                yield Button("Send ↵", id="send-message", compact=True, tooltip="Send message")
                 yield Button("Stop", id="stop-reply", compact=True, tooltip="Stop reply · Esc")
         with Horizontal(id="guidance"):
             yield Label("", id="guidance-label", markup=False)
             yield Button("×", id="dismiss-tip", compact=True, tooltip="Dismiss this tip")
 
         with Horizontal(id="review-actions"):
-            yield Button("Ctrl+O output", id="review-output", compact=True)
-            yield Button("/diff", id="review-diff", compact=True)
-            yield Button("/context", id="review-context", compact=True)
-            yield Button("Alt+← failure", id="review-failure", compact=True)
+            yield Button(
+                Content("Ctrl+O").stylize("bold") + Content("  Output"),
+                id="review-output",
+                compact=True,
+            )
+            yield Button(
+                "/diff", id="review-diff", compact=True, tooltip="Review changes in the workspace"
+            )
+            yield Button(
+                "/context",
+                id="review-context",
+                compact=True,
+                tooltip="Inspect context and compaction",
+            )
+            yield Button(
+                Content("Alt+←").stylize("bold") + Content("  Previous failure"),
+                id="review-failure",
+                compact=True,
+            )
 
     def action_show_details(self) -> None:
         self._learn_hint("details")
@@ -740,7 +758,9 @@ class ChatApp(App[None]):
 
     def action_toggle_pane(self) -> None:
         if self.size.width < PANE_MIN_WIDTH:
-            self.push_screen(ChatDetails(self._stats_text, title="Session stats"))
+            self.push_screen(
+                ChatDetails(self._stats_text, title="Session stats", classes="session-stats")
+            )
         else:
             self._set_pane(not self._pane_wanted)
 
@@ -808,11 +828,8 @@ class ChatApp(App[None]):
             messages=sum(1 for m in self._history if m.get("role") in {"user", "assistant"}),
             queued=len(self._queue),
             allow_all=self._allow_all,
-            last_reply_at=(
-                f"{self._last_reply_outcome} {self._last_reply_at:%H:%M:%S}"
-                if self._last_reply_at is not None
-                else None
-            ),
+            outcome=self._last_reply_outcome,
+            last_reply_at=self._last_reply_at.strftime("%H:%M:%S") if self._last_reply_at else None,
             ttft=f"{self._last_ttft:.2f}s" if self._last_ttft is not None else None,
             speed=self._format_speed(),
             completion_tokens=self._last_request_usage.get("completion_tokens"),
@@ -928,7 +945,7 @@ class ChatApp(App[None]):
     def on_resize(self, event: events.Resize) -> None:
         self.set_class(
             event.size.width
-            < (PERMISSIONS_OFF_CONTROLS_MIN_WIDTH if self._skip_permissions else 50),
+            < (PERMISSIONS_OFF_CONTROLS_MIN_WIDTH if self._skip_permissions else 60),
             "narrow",
         )
         for badge in self.query("#permissions-off"):
@@ -1176,8 +1193,10 @@ class ChatApp(App[None]):
                 model=msg_model,
                 thinking_display=self._thinking_display,
             )
-            if msg.get("tool_calls") and not content and not msg.get("thinking"):
-                bubble.add_class("tool-only")
+            if msg.get("tool_calls"):
+                bubble.add_class("has-tools")
+                if not content and not msg.get("thinking"):
+                    bubble.add_class("tool-only")
             await self.query_one("#messages").mount(bubble)
 
             thinking = msg.get("thinking", "")
@@ -1583,6 +1602,12 @@ class ChatApp(App[None]):
         if self.has_class("compact"):
             return self._model.rsplit("/", 1)[-1] + (f" · {summary}" if summary else "")
         return f"drove · {self._model}" + (f" · {summary}" if summary else "")
+
+    def _brand_content(self) -> Content:
+        brand = Content(self._brand_text())
+        if self.has_class("compact"):
+            return brand
+        return brand.stylize("bold $text-accent", 0, 5).stylize("$text-muted", 5, 8)
 
     def _brand_tooltip(self) -> str:
         summary = self._reasoning_summary()
@@ -3444,6 +3469,7 @@ class ChatApp(App[None]):
                     self._commit_draft(turn)
                     successful = True
                     break
+                turn.bubble.add_class("has-tools")
                 if not turn.record.get("content") and not turn.record.get("thinking"):
                     turn.bubble.add_class("tool-only")
                 had_tool_calls = True
@@ -3569,13 +3595,15 @@ class ChatApp(App[None]):
     def _show_turn_summary(self, turn: ChatTurn, duration: float) -> None:
         if turn.bubble is None or not turn.bubble.is_mounted or not self.is_running:
             return
-        parts = [
-            f"{self._last_reply_outcome} {datetime.now():%H:%M:%S}",
-            format_duration(duration),
-        ]
+        outcome, style = {
+            "Ended": ("✓ Finished", "$text-success"),
+            "Failed": ("✗ Failed", "$text-error"),
+            "Stopped": ("⊘ Stopped", "$text-warning"),
+        }.get(self._last_reply_outcome, (self._last_reply_outcome, "$text-muted"))
+        parts = [f"{datetime.now():%H:%M:%S}", format_duration(duration)]
         if turn.tool_count:
             parts.append(f"{turn.tool_count} tool{'s' if turn.tool_count != 1 else ''}")
-        text = " · ".join(parts)
+        text = Content(outcome).stylize("bold " + style) + Content("  " + " · ".join(parts))
         summary = Label(text, markup=False, classes="turn-summary")
         turn.bubble.mount(summary)
         self._scroll_to_bottom()
@@ -3594,7 +3622,7 @@ class ChatApp(App[None]):
                 exit_on_error=False,
             )
 
-    async def _update_file_count(self, base: str, summary: Label, text: str) -> None:
+    async def _update_file_count(self, base: str, summary: Label, text: Content) -> None:
         """Fill in the optional count without delaying turn completion or queue dispatch."""
         if self._snapshots is None:
             return
@@ -3605,7 +3633,7 @@ class ChatApp(App[None]):
         if not self.is_running or not summary.is_attached:
             return
         self._last_files = count
-        summary.update(f"{text} · {count} file{'s' if count != 1 else ''} changed")
+        summary.update(text + Content(f" · {count} file{'s' if count != 1 else ''} changed"))
         self._update_pane()
         self._refresh_details()
         self._scroll_to_bottom(output=False)
@@ -4086,25 +4114,32 @@ class ChatApp(App[None]):
             return f"{self._last_speed:.1f} {suffix}"
         return None
 
-    def _stats_text(self) -> str:
+    def _stats_text(self) -> Content:
         state = self._pane_state()
-        lines = [
-            state.title or "New conversation",
-            state.gauge(),
-            state.context_lines(),
-            state.distance,
-            self._generation_text(),
-            f"{state.turns} turns · {state.compactions} compactions",
-            "── Latest chat request ──",
-            state.reply().plain,
-            "── Workspace ──",
-            state.location,
+        distance = Content(state.distance)
+        if state.warning or state.compact_status:
+            distance = distance.stylize("$text-warning")
+        lines: list[str | Content] = [
+            Content(state.title or "New conversation").stylize("bold"),
+            Content(state.location).stylize("$text-muted"),
+            Content("\n") + state.metrics(),
+            Content("\n") + heading("Context"),
+            state.usage(),
+            state.bar(),
+            state.setting(),
+            distance,
+            Content("\n") + heading("Last request"),
+            state.reply(),
+            Content("\n") + state.session_heading(),
+            state.counts(),
+            Content(self._generation_coverage()).stylize("$text-muted"),
+            Content("\n") + heading("Workspace"),
             state.model,
             state.reasoning,
             state.workspace(),
-            "Use /context for summary details.",
+            Content("/context for summary details").stylize("$text-muted"),
         ]
-        return "\n".join(filter(None, lines))
+        return Content("\n").join(filter(None, lines))
 
     def _context_details(self) -> str:
         state = self._pane_state()
@@ -4137,12 +4172,15 @@ class ChatApp(App[None]):
             lines.extend(["\n── Active summary ──", summary])
         return "\n".join(filter(None, lines))
 
+    def _generation_coverage(self) -> str:
+        stats = self._session.generation
+        legacy = " · earlier usage unknown" if stats.legacy else ""
+        return f"{stats.reported}/{stats.requests} chat requests reported{legacy}"
+
     def _generation_text(self) -> str:
         stats = self._session.generation
         scope = " since fork" if stats.since_fork else ""
-        legacy = " · earlier usage unknown" if stats.legacy else ""
-        coverage = f"{stats.reported}/{stats.requests} chat requests reported{legacy}"
-        return f"Generated{scope}: {stats.display} ({coverage})"
+        return f"Generated{scope}: {stats.display} ({self._generation_coverage()})"
 
     def _details_text(self) -> str:
         speed = self._format_speed(for_details=True) or "Not available"
@@ -4250,7 +4288,7 @@ class ChatApp(App[None]):
             full += f" · {summary}"
         room = brand.content_size.width
         self.set_class(room > 0 and cell_len(full) > room, "compact")
-        brand.update(self._brand_text())
+        brand.update(self._brand_content())
         brand.tooltip = self._brand_tooltip()
         for meta in self.query("#welcome-meta"):
             assert isinstance(meta, Label)
@@ -4322,7 +4360,12 @@ class ChatApp(App[None]):
         if not self.has_class("pane-on"):
             self.query_one("#session-title", Label).update(self._session.title)
             speed = self._format_speed()
-            self.query_one("#session-rate", Label).update(f"Last {speed}" if speed else "F2 stats")
+            rate = Content(self._session.generation.display).stylize("$text-success")
+            if speed:
+                rate += Content("  " + speed).stylize("$text-primary")
+            if not self.has_class("wide"):
+                rate += Content("  F2").stylize("$text-muted")
+            self.query_one("#session-rate", Label).update(rate)
         self._update_context_meter()
         self._refresh_details()
         self._update_pane()

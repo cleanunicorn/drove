@@ -239,8 +239,8 @@ with **pi**, **opencode**, or **Kilo Code**, including context, vision, tools an
 reasoning capabilities.
 
 Press **F2** in [Drove Chat](./docs/cli.md#chat-model-selection) to see context
-headroom, generated tokens and the latest generation speed. Expand a command to
-inspect its timing and output. This example uses a scripted session.
+headroom, generated tokens and generation speed. Expand a command to inspect
+its timing and output. This scripted session uses the default `drove` theme.
 
 ![Drove Chat showing a failed upload test, a successful rerun, command times and the session pane](./assets/chat-tui.png)
 

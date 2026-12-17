@@ -64,6 +64,49 @@ def test_middle_truncate_keeps_both_ends():
     assert "…" in cut
 
 
+def test_metrics_fit_large_totals_and_distinguish_partial_reports():
+    state = PaneState(
+        model="m", generated="≥ 123,456,789 tok", speed="3.0 chunks/s received", since_fork=True
+    )
+    rows = state.metrics().plain.splitlines()
+    assert len(rows) == 2 and all(len(row) == 30 for row in rows)
+    assert rows[0].startswith("Since fork") and rows[0].endswith("≥ 123,456,789 tok")
+    assert rows[1].endswith("3.0 chunks/s received")
+    state.speed = None
+    assert state.metrics().plain.endswith("—")
+
+
+async def test_stats_fit_a_wide_terminal_and_move_to_the_strip_when_hidden(tmp_path):
+    app = chat_app(tmp_path)
+    async with app.run_test(size=(132, 30)) as pilot:
+        app._session.name = "Retry rate-limited uploads"
+        app._session.generation.record(12533)
+        app._last_gen_tps = 46.2
+        app._set_context_length(32768)
+        app._record_usage({"prompt_tokens": 24832, "completion_tokens": 128})
+        app._update_status()
+        await settle(pilot)
+        assert "12,533 tok" in text(app, "#session-rate")
+        assert "46.2 tok/s" in text(app, "#session-rate")
+        await pilot.press("f2")
+        state = app._pane_state()
+        state.last_reply_at = "14:09:25"
+        state.ttft = "0.63s"
+        state.completion_tokens = 128
+        state.files = 2
+        pane(app).show(state)
+        await settle(pilot)
+        assert not app.query_one("#session-strip").display
+        assert text(app, "#pane-metrics").splitlines()[1].split() == [
+            "12,533",
+            "tok",
+            "46.2",
+            "tok/s",
+        ]
+        assert app.query_one("#pane-metrics").region.bottom <= app.query_one("#pane-gauge").region.y
+        assert pane(app).max_scroll_y == 0
+
+
 async def test_pane_is_hidden_by_default_and_f2_shows_it_on_wide_terminals(tmp_path):
     app = chat_app(tmp_path)
     async with app.run_test(size=WIDE) as pilot:
@@ -166,8 +209,9 @@ async def test_gauge_states_unknown_and_warning(tmp_path, monkeypatch):
 
         gauge = app.query_one("#pane-gauge", Label)
         assert gauge.display and gauge.has_class("-warn")
-        assert text(app, "#pane-gauge").endswith(" 89%")
-        assert text(app, "#pane-context").startswith("890 / 1,000 tokens")
+        assert len(text(app, "#pane-gauge")) == 30
+        assert text(app, "#pane-gauge").index("┃") == 24
+        assert text(app, "#pane-context").split() == ["890", "/", "1,000", "89%"]
         assert "40 tok" in text(app, "#pane-reply")
         assert "2 messages" in text(app, "#pane-counts")
         assert text(app, "#pane-reply").startswith("Ended ")
@@ -352,7 +396,7 @@ async def test_side_pane_shows_server_reported_prompt_and_generation_tok_per_sec
                 await pilot.pause()
         await settle(pilot)
 
-        reply = text(app, "#pane-reply")
+        reply = text(app, "#pane-metrics")
         assert "42.5 tok/s" in reply
         assert "chunks/s" not in reply
         assert "Last reply speed: 312.4 in · 42.5 out tok/s" in app._details_text()
@@ -404,7 +448,7 @@ async def test_side_pane_shows_generation_only_tok_per_second(
                 await pilot.pause()
         await settle(pilot)
 
-        reply = text(app, "#pane-reply")
+        reply = text(app, "#pane-metrics")
         assert expected in reply
         assert "chunks/s" not in reply
 
@@ -431,7 +475,7 @@ async def test_side_pane_falls_back_to_chunks_per_second_without_tokens_or_timin
                 await pilot.pause()
         await settle(pilot)
 
-        reply = text(app, "#pane-reply")
+        reply = text(app, "#pane-metrics")
         # The three chunks arrived in one second. Exclude the second spent saving.
         assert "3.0 chunks/s received" in reply
         assert "tok/s" not in reply
@@ -463,7 +507,7 @@ async def test_failed_reply_clears_previous_tok_per_second(tmp_path, monkeypatch
             while app.is_generating:
                 await pilot.pause()
         await settle(pilot)
-        assert "50.0 tok/s" in text(app, "#pane-reply")
+        assert "50.0 tok/s" in text(app, "#pane-metrics")
 
         app._start_turn("second")
         async with asyncio.timeout(3):
@@ -471,7 +515,7 @@ async def test_failed_reply_clears_previous_tok_per_second(tmp_path, monkeypatch
                 await pilot.pause()
         await settle(pilot)
         assert app._last_prompt_tps is None and app._last_gen_tps is None
-        assert "tok/s" not in text(app, "#pane-reply")
+        assert "tok/s" not in text(app, "#pane-metrics")
 
 
 async def test_tool_turn_without_post_tool_text_does_not_use_tool_wait_as_gen_elapsed(
@@ -507,7 +551,7 @@ async def test_tool_turn_without_post_tool_text_does_not_use_tool_wait_as_gen_el
                 await pilot.pause()
         await settle(pilot)
         assert app._last_gen_tps is None
-        assert "tok/s" not in text(app, "#pane-reply")
+        assert "tok/s" not in text(app, "#pane-metrics")
 
 
 async def test_tool_turn_shows_generation_speed_without_cached_prompt_speed(tmp_path, monkeypatch):
@@ -543,7 +587,7 @@ async def test_tool_turn_shows_generation_speed_without_cached_prompt_speed(tmp_
             while app.is_generating:
                 await pilot.pause()
         await settle(pilot)
-        reply = text(app, "#pane-reply")
+        reply = text(app, "#pane-metrics")
         assert app._last_prompt_tps is None
         assert "50.0 tok/s" in reply
         assert " in " not in reply
@@ -581,7 +625,7 @@ async def test_tool_call_request_shows_its_stats_while_the_turn_runs(tmp_path, m
             # The tool-call request's own figures, before the model's next request answers.
             reply = text(app, "#pane-reply")
             assert reply.startswith("Tool calls ")
-            assert "45.0 tok/s" in reply
+            assert "45.0 tok/s" in text(app, "#pane-metrics")
             assert "20 tok" in reply
             assert app.is_generating
         finally:
@@ -592,8 +636,9 @@ async def test_tool_call_request_shows_its_stats_while_the_turn_runs(tmp_path, m
         await settle(pilot)
         reply = text(app, "#pane-reply")
         assert reply.startswith("Ended ")
-        [speed] = [line for line in reply.split("\n") if "tok/s" in line]
-        assert speed.split() == ["Generation", "30.0", "tok/s"]
+        metrics = text(app, "#pane-metrics")
+        assert "Last speed" in metrics
+        assert metrics.endswith("30.0 tok/s")
         assert "5 tok" in reply
 
 
@@ -619,7 +664,7 @@ async def run_tool_rounds(app, pilot, waiting, release) -> str:
         async with asyncio.timeout(3):
             await waiting.wait()
         await settle(pilot)
-        return text(app, "#pane-reply")
+        return text(app, "#pane-reply") + "\n" + text(app, "#pane-metrics")
     finally:
         release.set()
         async with asyncio.timeout(3):
@@ -746,7 +791,7 @@ async def test_later_tool_round_hides_cached_prompt_speed(tmp_path, monkeypatch)
 
     def execute(*args, **kwargs):
         # Each tool runs after its request's stats were published.
-        seen.append(text(app, "#pane-reply"))
+        seen.append(text(app, "#pane-metrics"))
         return "ok"
 
     monkeypatch.setattr(app, "_stream_chat", stream)
@@ -786,7 +831,7 @@ async def test_failure_after_a_tool_round_clears_its_interim_stats(tmp_path, mon
         await settle(pilot)
         reply = text(app, "#pane-reply")
         assert reply.startswith("Failed ")
-        assert "tok/s" not in reply and "tokens" not in reply
+        assert "tok/s" not in text(app, "#pane-metrics") and "Output" not in reply
 
 
 async def test_stop_after_a_tool_round_clears_its_interim_stats(tmp_path, monkeypatch):
@@ -811,7 +856,7 @@ async def test_stop_after_a_tool_round_clears_its_interim_stats(tmp_path, monkey
         async with asyncio.timeout(3):
             await waiting.wait()
         await settle(pilot)
-        assert "45.0 tok/s" in text(app, "#pane-reply")
+        assert "45.0 tok/s" in text(app, "#pane-metrics")
 
         app.action_stop_generation()
         async with asyncio.timeout(3):
@@ -820,7 +865,7 @@ async def test_stop_after_a_tool_round_clears_its_interim_stats(tmp_path, monkey
         await settle(pilot)
         reply = text(app, "#pane-reply")
         assert reply.startswith("Stopped ")
-        assert "tok/s" not in reply and "chunks/s" not in reply and "tokens" not in reply
+        assert "/s" not in text(app, "#pane-metrics") and "Output" not in reply
 
 
 async def test_gauge_marks_an_estimate_after_compaction(tmp_path):
@@ -831,9 +876,9 @@ async def test_gauge_marks_an_estimate_after_compaction(tmp_path):
         state = PaneState(model="m", context_used=300, context_estimated=True, context_total=1000)
         pane(app).show(state)
         await settle(pilot)
-        assert text(app, "#pane-context").startswith(
-            "~300 / 1,000 tokens\nEstimated after compaction"
-        )
+        count, note = text(app, "#pane-context").splitlines()
+        assert count.split() == ["~300", "/", "1,000", "30%"]
+        assert note == "Estimated after compaction"
         assert app.query_one("#pane-gauge").display
 
 
@@ -867,9 +912,13 @@ async def test_narrow_stats_leave_preference_and_draft_untouched(tmp_path):
         area.insert("not sent yet")
         await pilot.pause()
         app._set_context_length(32768)
+        app._session.generation.record(128)
+        app._last_gen_tps = 46.2
         app._record_usage({"prompt_tokens": 24832, "completion_tokens": 128})
         await pilot.press("f2")
         details = app.screen.query_one("#details-content", Label)
+        assert "128 tok" in details.render().plain and "46.2 tok/s" in details.render().plain
+        assert app._pane_state().bar().plain in details.render().plain
         assert "1,255 tok to threshold" in details.render().plain
         app._record_usage({"prompt_tokens": 26215, "completion_tokens": 0})
         app._update_status()
@@ -915,12 +964,12 @@ async def test_request_totals_survive_resume_and_undo_but_reset_on_fork(tmp_path
         app._start_turn("first")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert "12 tok" in text(app, "#pane-generated")
+        assert "12 tok" in text(app, "#pane-metrics")
         assert app._context_shown() == 105
         app._start_turn("second")
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert "≥ 12 tok" in text(app, "#pane-generated")
+        assert "≥ 12 tok" in text(app, "#pane-metrics")
         assert "2/3 chat requests reported" in app._details_text()
         assert app._context_shown() is None
         await app._undo(1)

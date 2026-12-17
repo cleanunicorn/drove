@@ -464,6 +464,30 @@ async def test_paced_markdown_follows_only_until_user_scrolls(app, monkeypatch, 
         assert container.scroll_y == (0 if manual_scroll else container.max_scroll_y)
 
 
+async def test_drove_is_default_across_terminal_apps(app, tmp_path):
+    from drove.cli.quant_picker import QuantPicker
+    from drove.config import load_config
+    from drove.model_picker import ModelPickerApp
+    from drove.observe_tui import ObserveApp
+
+    app._config_path = tmp_path / "config.toml"
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app.theme == "drove"
+        assert app.screen.styles.background.hex.lower() == "#11141a"
+        await app._dispatch_command("/theme textual-light")
+        await app._dispatch_command("/theme drove")
+    saved = load_config(app._config_path).tui_theme
+    assert saved == "drove"
+    for screen in (
+        ChatApp("http://127.0.0.1:8080", "model", tmp_path, None, theme=saved),
+        ModelPickerApp([]),
+        QuantPicker([], None),
+        ObserveApp(tmp_path),
+    ):
+        assert screen.current_theme == app.current_theme
+
+
 async def test_theme_save_writes_only_theme(app, monkeypatch, tmp_path):
     import tomllib
 

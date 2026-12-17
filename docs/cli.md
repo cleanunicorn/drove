@@ -389,16 +389,19 @@ next reply reports real counts. A resume starts from the context use saved with 
 session; sessions saved before this, or after a model switch or `/undo`, have none
 and show no meter until the next reply.
 
-On terminals at least 120 columns wide, **F2**, the **pane** button or `/pane`
+On terminals at least 120 columns wide, **F2**, the **F2 pane** button or `/pane`
 toggles the side pane. The pane replaces the header meter and keeps the composer
 focused. `/pane on` and `/pane off` set the saved preference (`tui_side_pane`)
 at any width. In a narrower split, **F2** opens temporary statistics. **Esc** or
 **F2** closes them without changing your layout or draft.
 
-The pane starts with the conversation title and working directory. The gauge spans
-the model's full window, with a marker at the configured threshold. The distance
-below it is the token count to that marker, or the remaining window capacity
-when automatic compaction is off. `/context` shows the exact threshold, what the
+The pane puts **Generated** and **Last speed** together below the conversation
+title and working directory. **Last speed** covers the most recent chat request.
+When the pane is hidden, the title strip shows both readings if there's room.
+The segmented gauge spans the model's full window. A marker shows when
+auto-compaction will trigger. The number below shows how many tokens remain
+until that point, or how much space is left in the window if auto-compaction
+is off. `/context` shows the exact threshold, what the
 latest compaction archived and the active summary. [Compaction checks](#compacting-the-context)
 run after replies and tool batches. Pending tool output can advance a check.
 
@@ -408,7 +411,7 @@ survives compaction, model changes, resume and undo. A fork counts from the fork
 point. A leading `≥` means some requests lacked usage or the session predates
 these counters. Info shows how many requests reported a count.
 
-**Latest chat request** shows the last request's outcome, generation rate and
+**Last request** shows the last request's outcome, end time and
 output count, plus the time to the first token of the entire turn. **Workspace**
 shows snapshot and permission settings. When a turn runs a write or shell tool
 with snapshots enabled, Drove counts changes since the pre-turn snapshot in
@@ -980,12 +983,13 @@ After a tool call, the final request's prompt is mostly cached. If generation
 speed is unavailable, **chunks/s received** counts streamed text and reasoning
 events per second for that request only, excluding tool waits.
 
-`/theme` opens a theme list beside the chat: ↑/↓ applies each highlighted theme
-live so you can see it on the conversation, Enter keeps and saves it, and Esc
-restores the theme you started with. `/theme NAME` applies immediately. If saving
-its configuration fails, a warning explains that the change applies only to this
-session; with no configuration path, the TUI explicitly reports that the theme was
-not saved.
+`/theme` opens a theme list beside the chat. Use ↑/↓ to preview a theme, Enter
+to save it or Esc to restore the previous one. `/theme NAME` applies immediately.
+The default `drove` theme uses a dark slate background with mint token totals,
+blue generation speed and amber context warnings. If you have a saved theme,
+use `/theme drove` to switch to the default. The saved theme also applies to
+the model and download pickers and the observer. If Drove cannot save the
+setting, it warns you and keeps the theme for the current session.
 
 ## Config management
 

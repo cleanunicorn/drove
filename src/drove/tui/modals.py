@@ -9,6 +9,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical
+from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Label, OptionList
 from textual.widgets.option_list import Option
@@ -495,12 +496,18 @@ class ChatDetails(ModalScreen[None]):
 
     BINDINGS = [Binding("escape,enter,f2", "close", "Close")]
 
-    def __init__(self, details: str | Callable[[], str], *, title: str = "Chat info") -> None:
-        super().__init__()
+    def __init__(
+        self,
+        details: str | Callable[[], str | Content],
+        *,
+        title: str = "Chat info",
+        classes: str | None = None,
+    ) -> None:
+        super().__init__(classes=classes)
         self.heading = title
         self.details = details
 
-    def _text(self) -> str:
+    def _text(self) -> str | Content:
         return self.details() if callable(self.details) else self.details
 
     def refresh_details(self) -> None:

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from drove.downloader import DownloadPlan, FileStatus
 
 from drove.backend import BACKEND_ASR, BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
+from drove.config import DEFAULT_TUI_THEME
 from drove.gguf import inspect_gguf_model, uses_sliding_window_attention
 from drove.hardware import (
     detect_hardware,
@@ -536,7 +537,7 @@ def _select_quant_variant(
     plan: DownloadPlan,
     name_override: str | None,
     models_dir: Path,
-    theme: str = "textual-dark",
+    theme: str = DEFAULT_TUI_THEME,
 ) -> str | None:
     """Apply a selected preview only after confirmation; preserve scripted defaults."""
     from drove.cli.quant_picker import ALL_VARIANTS, build_candidates

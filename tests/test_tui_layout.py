@@ -33,7 +33,7 @@ def chat(tmp_path: Path, theme: str = "textual-dark") -> ChatApp:
 
 
 @pytest.mark.parametrize("size", [(44, 20), (60, 24), (80, 24), (120, 40)])
-@pytest.mark.parametrize("theme", ["textual-dark", "textual-light"])
+@pytest.mark.parametrize("theme", ["textual-dark", "textual-light", "drove"])
 async def test_controls_fit_and_welcome_yields_to_conversation(tmp_path, size, theme):
     app = chat(tmp_path, theme)
     async with app.run_test(size=size) as pilot:
@@ -758,6 +758,19 @@ async def test_header_widens_back_to_the_full_brand_on_resize(tmp_path):
         assert app.query_one("#brand", Label).render().plain == f"drove · {LONG_MODEL}"
 
 
+async def test_small_header_reserves_space_for_the_model_beside_context(tmp_path):
+    app = ChatApp("http://localhost:8080", LONG_MODEL, tmp_path, None)
+    async with app.run_test(size=(50, 20)) as pilot:
+        app._set_context_length(32768)
+        app._record_usage({"prompt_tokens": 24832, "completion_tokens": 128})
+        app._update_status()
+        await pilot.pause()
+        assert app.query_one("#ctx-meter").display
+        assert app.query_one("#brand").content_size.width >= len("Qwen3-Coder")
+        for selector in ("#chat-details", "#new-chat", "#ctx-meter"):
+            assert app.screen.region.contains_region(app.query_one(selector).region)
+
+
 async def test_tips_wait_while_an_approval_owns_enter_and_escape(tmp_path):
     app = chat(tmp_path)
     async with app.run_test() as pilot:
@@ -814,8 +827,8 @@ def _contrast(a, b) -> float:
     return (high + 0.05) / (low + 0.05)
 
 
-@pytest.mark.parametrize("theme", ["textual-dark", "textual-light"])
-async def test_role_headings_stay_readable_on_both_themes(tmp_path, theme):
+@pytest.mark.parametrize("theme", ["textual-dark", "textual-light", "drove"])
+async def test_role_headings_stay_readable_across_themes(tmp_path, theme):
     session = new_session("a")
     session.messages = [
         {"role": "user", "content": "Question"},

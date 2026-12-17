@@ -7,6 +7,8 @@
 - Added a [Drove Chat design proposal](docs/proposals/2026-12-17-chat-ux.md)
   with an interactive preview of command timing, context and session statistics.
 
+## v0.42.2 (2026-12-17)
+
 ### Fixed
 
 - Selecting text with the mouse in chat copies it to the clipboard again.

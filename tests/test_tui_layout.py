@@ -406,10 +406,8 @@ async def test_transcript_drag_selection_is_copied_with_input_focused(tmp_path, 
         composer.insert("my draft")
         composer.select_all()
 
-        await pilot.mouse_down(assistant, offset=(2, 1))
-        await pilot.hover(assistant, offset=(6, 1))
-        await pilot.mouse_up(assistant, offset=(6, 1))
-        await pilot.pause()
+        x, y = assistant.region.offset
+        await drag(pilot, (x + 2, y + 1), (x + 6, y + 1))
         selected = app.screen.get_selected_text()
         assert selected
         copied.assert_called_once_with(selected)  # mouse release copies before any shortcut
@@ -427,33 +425,48 @@ async def test_transcript_drag_selection_is_copied_with_input_focused(tmp_path, 
         copied.assert_called_with("my draft")
 
 
+async def drag(pilot, start, end):
+    """Drag between screen cells through App.on_event, as a terminal driver does.
+
+    Pilot's own mouse methods bypass App.on_event, where auto-copy is armed.
+    """
+    for event_type, (x, y) in [(MouseDown, start), (MouseMove, end), (MouseUp, end)]:
+        pilot.app.post_message(event_type(None, x, y, 0, 0, 1, False, False, False, x, y))
+        await pilot.pause()
+
+
 async def drag_content(pilot, widget, start, end):
-    """Drag between content cells, independent of a widget's padding/border."""
+    """Drag between content cells (end cell included), independent of padding/border."""
     x, y = widget.content_region.offset
-    await pilot.mouse_down(offset=(x + start[0], y + start[1]))
-    await pilot.hover(offset=(x + end[0], y + end[1]))
-    await pilot.mouse_up(offset=(x + end[0], y + end[1]))
-    await pilot.pause()
+    await drag(pilot, (x + start[0], y + start[1]), (x + end[0], y + end[1]))
 
 
 @pytest.mark.parametrize(
     ("role", "content", "selector", "start", "end", "expected"),
     [
-        ("user", "First question", ".message-body", (0, 0), (5, 0), "First"),
-        ("assistant", "A **bold** answer", "MarkdownParagraph", (2, 0), (6, 0), "bold"),
+        ("user", "First question", ".message-body", (0, 0), (4, 0), "First"),
+        ("assistant", "A **bold** answer", "MarkdownParagraph", (2, 0), (5, 0), "bold"),
         (
             "assistant",
             "```python\nalpha = 1\nbeta = 2\n```",
             "MarkdownFence Label",
             (2, 0),
-            (4, 1),
+            (3, 1),
             "pha = 1\nbeta",
         ),
         (
             "user",
             "First question\nSecond line",
             ".message-body",
-            (6, 1),
+            (6, 0),
+            (5, 1),
+            "question\nSecond",
+        ),
+        (  # dragged backwards
+            "user",
+            "First question\nSecond line",
+            ".message-body",
+            (5, 1),
             (6, 0),
             "question\nSecond",
         ),
@@ -483,7 +496,7 @@ async def test_click_and_empty_selection_do_not_copy(tmp_path, monkeypatch):
         user, _ = await wait_for_messages(pilot, app, 2)
         monkeypatch.setattr(app, "copy_to_clipboard", copied)
         body = user.query_one(".message-body")
-        await drag_content(pilot, body, (0, 0), (5, 0))
+        await drag_content(pilot, body, (0, 0), (4, 0))
         copied.assert_called_once_with("First")
         copied.reset_mock()
         await pilot.click(body)
@@ -500,7 +513,7 @@ async def test_editable_input_drags_do_not_copy_or_recopy_old_selection(tmp_path
     async with app.run_test(size=(100, 40)) as pilot:
         user, _ = await wait_for_messages(pilot, app, 2)
         monkeypatch.setattr(app, "copy_to_clipboard", copied)
-        await drag_content(pilot, user.query_one(".message-body"), (0, 0), (5, 0))
+        await drag_content(pilot, user.query_one(".message-body"), (0, 0), (4, 0))
         copied.assert_called_once_with("First")
         copied.reset_mock()
         composer = app.query_one(ChatInput)
@@ -534,7 +547,7 @@ async def test_modal_and_inline_readonly_views_auto_copy(tmp_path, monkeypatch):
 
         # Welcome screen read-only text copies silently and keeps composer focused.
         welcome_title = app.query_one("#welcome-title", Label)
-        await drag_content(pilot, welcome_title, (0, 0), (5, 0))
+        await drag_content(pilot, welcome_title, (0, 0), (4, 0))
         copied.assert_called_once_with("drove")
         notifications.assert_not_called()
         assert isinstance(app.focused, ChatInput)
@@ -552,7 +565,7 @@ async def test_modal_and_inline_readonly_views_auto_copy(tmp_path, monkeypatch):
         slot.add_class("visible")
         await pilot.pause()
         diff_label = approval.query_one("#tool-diff", Label)
-        await drag_content(pilot, diff_label, (0, 0), (6, 0))
+        await drag_content(pilot, diff_label, (0, 0), (5, 0))
         copied.assert_called_once_with("+added")
         assert app.focused is not None and approval in app.focused.ancestors_with_self
         copied.reset_mock()
@@ -561,7 +574,7 @@ async def test_modal_and_inline_readonly_views_auto_copy(tmp_path, monkeypatch):
         await pilot.click("#chat-details")
         await pilot.pause()
         details_title = app.screen.query_one("#details-title", Label)
-        await drag_content(pilot, details_title, (0, 0), (4, 0))
+        await drag_content(pilot, details_title, (0, 0), (3, 0))
         copied.assert_called_once_with("Chat")
         assert app.screen is not app.screen_stack[0]
         assert app.screen.focused is not None
@@ -578,7 +591,7 @@ async def test_modal_and_inline_readonly_views_auto_copy(tmp_path, monkeypatch):
         app.push_screen(DiffViewer("Changes · +1 -1", "@@ -1 +1 @@\n-old\n+new"))
         await pilot.pause()
         diff_content = app.screen.query_one("#diff-content", Label)
-        await drag_content(pilot, diff_content, (0, 1), (4, 1))
+        await drag_content(pilot, diff_content, (0, 1), (3, 1))
         copied.assert_called_once_with("-old")
         notifications.assert_not_called()
 
@@ -614,7 +627,7 @@ async def test_scrollbar_drag_does_not_copy_old_selection(tmp_path, monkeypatch)
         transcript.scroll_home(animate=False)
         await pilot.pause()
         monkeypatch.setattr(app, "copy_to_clipboard", copied)
-        await drag_content(pilot, bubbles[0].query_one(".message-body"), (0, 0), (7, 0))
+        await drag_content(pilot, bubbles[0].query_one(".message-body"), (0, 0), (6, 0))
         copied.assert_called_once_with("Message")
         copied.reset_mock()
         scrollbar = transcript.vertical_scrollbar
@@ -642,10 +655,7 @@ async def test_selection_extending_outside_transcript_copies_readonly_text_only(
         monkeypatch.setattr(app, "copy_to_clipboard", copied)
         x, y = user.query_one(".message-body").content_region.offset
         end_x, end_y = status.content_region.offset
-        await pilot.mouse_down(offset=(x, y))
-        await pilot.hover(offset=(end_x + 7, end_y))
-        await pilot.mouse_up(offset=(end_x + 7, end_y))
-        await pilot.pause()
+        await drag(pilot, (x, y), (end_x + 7, end_y))
         assert status in app.screen.selections
         copied.assert_called_once()
         copied_text = copied.call_args.args[0]
@@ -665,13 +675,14 @@ async def test_fast_drag_copies_before_mouse_down_bubbles(tmp_path, monkeypatch,
         x, y = user.query_one(".message-body").content_region.offset
         # A real terminal may queue the whole gesture before the widget's MouseDown
         # has bubbled back to the app. Do not pause between incoming input events.
-        for event_type, position in [(MouseDown, x), (MouseMove, x + 5), (MouseUp, x + 5)]:
+        for event_type, position in [(MouseDown, x), (MouseMove, x + 4), (MouseUp, x + 4)]:
             app.post_message(
                 event_type(None, position, y, 0, 0, button, False, False, False, position, y)
             )
         await pilot.pause()
         assert app.screen.get_selected_text() == "First"
         copied.assert_called_once_with("First")
+        assert app._selection_screen is None  # the bubbled press must not re-arm the copy
 
 
 async def test_mouse_selection_across_messages_copies_exact_text(tmp_path, monkeypatch):
@@ -688,10 +699,7 @@ async def test_mouse_selection_across_messages_copies_exact_text(tmp_path, monke
         monkeypatch.setattr(app, "copy_to_clipboard", copied)
         x, y = first.query_one(".message-body").content_region.offset
         end_x, end_y = second.query_one(".message-body").content_region.offset
-        await pilot.mouse_down(offset=(x + 6, y))
-        await pilot.hover(offset=(end_x + 6, end_y))
-        await pilot.mouse_up(offset=(end_x + 6, end_y))
-        await pilot.pause()
+        await drag(pilot, (x + 6, y), (end_x + 6, end_y))
         selected = app.screen.get_selected_text()
         assert selected is not None
         # Textual includes blank container separators; their position may vary for
@@ -709,7 +717,7 @@ async def test_expanded_reasoning_selection_copies(tmp_path, monkeypatch):
         assistant.query_one(Collapsible).collapsed = False
         await pilot.pause()
         monkeypatch.setattr(app, "copy_to_clipboard", copied)
-        await drag_content(pilot, assistant.query_one(f"#thinking-{id(assistant)}"), (0, 0), (9, 0))
+        await drag_content(pilot, assistant.query_one(f"#thinking-{id(assistant)}"), (0, 0), (8, 0))
         assert app.screen.get_selected_text() == "Reasoning"
         copied.assert_called_once_with("Reasoning")
 

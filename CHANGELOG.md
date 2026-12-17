@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.43.0 (2026-12-17)
+
 ### Added
 
 - Added command start times, durations and outcomes to Drove Chat, with

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.42.1 (2026-12-17)
+
 ### Fixed
 
 - A model download no longer hangs forever after a network change. A transfer

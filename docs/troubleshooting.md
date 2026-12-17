@@ -93,6 +93,21 @@ Increase the client's timeout too. Other backend endpoints use a 300-second
 proxy read timeout. For long CPU speech jobs, try a shorter input or a faster
 device. Check backend logs if the process exited during a request.
 
+## A model download pauses or retries
+
+A download that receives no data for 60 seconds, for example after switching
+networks or waking from sleep, restarts on its own and resumes from the
+partial file. The file is shown as `(retrying)` meanwhile. After six attempts
+in a row without progress it stops and prints the command to resume.
+
+Any data counts, so a slow but working connection is not restarted. If a
+network often pauses for over a minute and then recovers by itself, allow
+longer pauses before a restart:
+
+```bash
+DROVE_DOWNLOAD_STALL_TIMEOUT=300 drove models download unsloth/Qwen3-8B-GGUF:Q4_K_M
+```
+
 ## A configuration change has no effect
 
 - Run `drove config` to check the selected file and effective global values.

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A model download no longer hangs forever after a network change. A transfer
+  that receives no data for 60 seconds (`DROVE_DOWNLOAD_STALL_TIMEOUT`) is
+  restarted and resumes, and dropped connections are retried with backoff
+  instead of failing the download.
+
 ## v0.42.0 (2026-12-16)
 
 ### Fixed

@@ -461,3 +461,129 @@ def test_clef_requires_support_files_only_when_selected(monkeypatch):
     with pytest.raises(ValueError, match="joint_head.safetensors"):
         resolve_download("org/other", backend="clef")
     assert not resolve_download("netprojects/Clef-2-GGUF", backend="llama").is_clef
+
+
+# ── recovery from network changes ─────────────────────────────────────────────
+
+
+def test_transfer_retry_is_shown_and_download_completes(tmp_path, monkeypatch):
+    plan = DownloadPlan("org/repo", {"model.gguf": 10}, "model", False)
+    events = []
+
+    def fetch(repo_id, filename, local_dir, report, on_retry):
+        report(0, 0, False)
+        report(4, 4, False)
+        on_retry(TimeoutError("no data received for 120s"))
+        report(4, 0, True)
+        report(10, 6, False)
+        path = plan.destination(tmp_path) / filename
+        path.write_bytes(b"x" * 10)
+        return str(path)
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fetcher():
+        yield fetch
+
+    monkeypatch.setattr("drove.downloader._fetcher", fetcher)
+    plan.execute(tmp_path, event_cb=events.append)
+    states = [e.state for e in events if e.state != "progress"]
+    assert states == ["new", "retrying", "resumed", "complete"]
+    assert events[-1].completed == 10
+
+
+def test_child_transfer_reports_progress_and_network_liveness(monkeypatch):
+    from huggingface_hub import constants
+    from huggingface_hub.utils import _http
+
+    from drove.downloader import _HTTP_CHUNK_SIZE, _child_transfer
+
+    monkeypatch.setattr(constants, "DOWNLOAD_CHUNK_SIZE", 10 * 1024 * 1024)
+    monkeypatch.setattr(_http, "_WARNED_TOPICS", set())
+
+    sent = []
+
+    def download(*, repo_id, filename, local_dir, tqdm_class):
+        with tqdm_class(initial=3, total=10) as bar:
+            bar.update_transfer(5)  # Network bytes before any payload: alive, not progress.
+            bar.update(7)
+        return "/models/x.gguf"
+
+    monkeypatch.setattr("drove.downloader.hf_hub_download", download)
+    send = lambda p, alive: sent.append((p, alive))  # noqa: E731
+    assert _child_transfer(send, "o/r", "x", "/m", set()) == "/models/x.gguf"
+    assert sent == [
+        (("progress", 3, 0, True), False),
+        (("alive",), True),
+        (("progress", 10, 7, False), True),
+    ]
+    # Small HTTP chunks keep a slow but healthy link reporting within the stall timeout.
+    assert constants.DOWNLOAD_CHUNK_SIZE == _HTTP_CHUNK_SIZE
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ConnectionResetError("reset"), True),
+        (TimeoutError("slow"), True),
+        (RuntimeError("CAS Client Error: Reqwest Error: error sending request"), True),
+        (RuntimeError("Data processing error: connection closed before message completed"), True),
+        (RuntimeError("operation timed out"), True),
+        (RuntimeError("CAS Client Error: File not found for hash: abc"), False),
+        (RuntimeError("Auth error: invalid token"), False),
+        (RuntimeError("Format error: bad shard"), False),
+        (OSError("Consistency check failed: file should be of size 10"), True),
+        (OSError(28, "No space left on device"), False),
+        (ValueError("bad"), False),
+        (KeyboardInterrupt(), False),
+    ],
+)
+def test_only_network_failures_are_retried(error, expected):
+    from drove.downloader import _transient
+
+    assert _transient(error) is expected
+
+
+def test_http_failures_retry_only_server_side():
+    import httpx
+    from huggingface_hub.errors import HfHubHTTPError
+
+    from drove.downloader import _transient
+
+    def http_error(status):
+        request = httpx.Request("GET", "https://huggingface.co/x")
+        return HfHubHTTPError("error", response=httpx.Response(status, request=request))
+
+    assert _transient(httpx.ReadError("gone"))
+    assert _transient(http_error(503))
+    assert _transient(http_error(429))
+    assert not _transient(http_error(404))
+    assert not _transient(http_error(401))
+
+
+def test_restarted_worker_does_not_repeat_hub_warnings(monkeypatch, caplog):
+    """Hub prints each server warning once per process; a new worker must not repeat it."""
+    import httpx
+    from huggingface_hub.utils import _http
+
+    from drove.downloader import _child_transfer
+
+    monkeypatch.setattr(_http, "_WARNED_TOPICS", set())
+    response = httpx.Response(200, headers={"X-HF-Warning": "unauthenticated; Set a HF_TOKEN"})
+
+    def download(**kwargs):
+        _http._warn_on_warning_headers(response)
+        return "/models/x.gguf"
+
+    monkeypatch.setattr("drove.downloader.hf_hub_download", download)
+    sent = []
+    with caplog.at_level("WARNING", logger="huggingface_hub"):
+        _child_transfer(lambda p, alive: sent.append(p), "o/r", "x", "/m", set())
+        first = caplog.text.count("HF_TOKEN")
+        # The parent records what the first worker reported, and seeds the next one.
+        seen = {p[1] for p in sent if p[0] == "warned"}
+        _child_transfer(lambda p, alive: sent.append(p), "o/r", "x", "/m", seen)
+    assert seen == {"unauthenticated"}
+    assert first == 1
+    assert caplog.text.count("HF_TOKEN") == 1

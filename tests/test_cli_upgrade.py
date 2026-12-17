@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -13,10 +14,12 @@ import pytest
 from click import unstyle
 from typer.testing import CliRunner
 
+from drove import checkout
 from drove.cli import upgrade as upgrade_mod
 from drove.cli.main import app
 
 UV = "/fake/bin/uv"
+COMMIT = "745f0c1e0c4cceb1a2ee42a3edc659d9f563488a"
 
 UV_SUCCESS_STDERR = """\
 Resolved 43 packages in 800ms
@@ -46,9 +49,12 @@ class FakeRun:
         self.calls: list[list[str]] = []
         self.returncode = returncode
         self.stderr = stderr
+        self.remote = f"{COMMIT}\tHEAD\n"
 
     def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(cmd))
+        if cmd[:2] == ["git", "ls-remote"]:
+            return subprocess.CompletedProcess(cmd, self.returncode, self.remote, "")
         if cmd[1:] == ["--version"]:
             return subprocess.CompletedProcess(cmd, 0, "drove 0.28.0\n", "")
         return subprocess.CompletedProcess(cmd, self.returncode, "", self.stderr)
@@ -185,6 +191,167 @@ def test_installed_revision_comes_from_the_added_package_line() -> None:
 
 
 # ── the command ─────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def git_install(tmp_path: Path, env: dict[str, Any]) -> Path:
+    receipt = _write_receipt(
+        tmp_path,
+        '[tool]\nrequirements = [{ name = "drove", git = "https://example.test/drove.git" }]\n',
+    )
+    env["receipt"] = receipt
+    metadata = receipt.parent / "lib/python3.14/site-packages/drove-0.27.0.dist-info"
+    metadata.mkdir(parents=True)
+    origin = metadata / "direct_url.json"
+    origin.write_text(json.dumps({"vcs_info": {"vcs": "git", "commit_id": COMMIT}}))
+    return origin
+
+
+def test_upgrade_skips_current_git_install(git_install: Path, env: dict[str, Any]) -> None:
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert "already up to date" in _output(result)
+    assert "Restart" not in result.output
+    assert env["run"].calls == [
+        ["git", "ls-remote", "--", "https://example.test/drove.git", "HEAD"]
+    ]
+
+
+@pytest.mark.parametrize("remote", ["", "invalid\tHEAD\n", f"{COMMIT[:-1]}b\tHEAD\n"])
+def test_upgrade_installs_when_head_differs_or_is_unknown(
+    git_install: Path, env: dict[str, Any], remote: str
+) -> None:
+    env["run"].remote = remote
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert len(env["run"].installs) == 1
+
+
+def test_upgrade_continues_after_remote_timeout(git_install: Path, env: dict[str, Any]) -> None:
+    with patch.object(
+        upgrade_mod.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 10)
+    ) as run:
+        result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert run.call_args_list[0].args[0][:2] == ["git", "ls-remote"]
+    assert len(env["run"].installs) == 1
+
+
+def test_upgrade_tolerates_invalid_install_metadata(git_install: Path, env: dict[str, Any]) -> None:
+    git_install.write_text("invalid json")
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert len(env["run"].installs) == 1
+
+
+@pytest.mark.parametrize(
+    "args", [["--force"], ["--ref", "v0.27.0"], ["--extras", "asr"], ["--repo", "https://x/d"]]
+)
+def test_upgrade_honors_explicit_install_requests(
+    git_install: Path, env: dict[str, Any], args: list[str]
+) -> None:
+    result = CliRunner().invoke(app, ["upgrade", *args])
+    assert result.exit_code == 0, result.output
+    assert len(env["run"].installs) == 1
+
+
+def test_upgrade_dry_run_does_not_query_remote(git_install: Path, env: dict[str, Any]) -> None:
+    result = CliRunner().invoke(app, ["upgrade", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert "tool install" in result.output
+    assert env["run"].calls == []
+
+
+@pytest.fixture
+def checkout_install(tmp_path: Path, env: dict[str, Any]) -> Path:
+    receipt = _write_receipt(
+        tmp_path, '[tool]\nrequirements = [{ name = "drove", directory = "/src/drove" }]\n'
+    )
+    env["receipt"] = receipt
+    metadata = receipt.parent / "lib/python3.14/site-packages/drove-0.27.0.dist-info"
+    metadata.mkdir(parents=True)
+    return metadata / checkout.REVISION_FILE
+
+
+def test_checkout_upgrade_skips_matching_untagged_commit(
+    checkout_install: Path, env: dict[str, Any]
+) -> None:
+    checkout_install.write_text(COMMIT + "\n")
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert "already up to date" in _output(result)
+    assert "installing from GitHub" not in _output(result)
+    assert env["run"].calls == [["git", "ls-remote", "--", upgrade_mod.DEFAULT_REPO_URL, "HEAD"]]
+
+
+@pytest.mark.parametrize("recorded", [None, "invalid", "a" * 40])
+def test_checkout_upgrade_never_infers_installed_commit_from_release_tag(
+    checkout_install: Path, env: dict[str, Any], recorded: str | None
+) -> None:
+    if recorded:
+        checkout_install.write_text(recorded)
+    env["run"].remote += f"{COMMIT}\trefs/tags/v0.27.0\n"
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert "installing from GitHub" in _output(result)
+    assert len(env["run"].installs) == 1
+
+
+def test_local_repo_install_records_commit_for_next_upgrade(
+    checkout_install: Path, env: dict[str, Any], tmp_path: Path
+) -> None:
+    with patch("drove.checkout.clean_revision", return_value=COMMIT):
+        result = CliRunner().invoke(app, ["upgrade", "--repo", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert checkout_install.read_text().strip() == COMMIT
+    current = CliRunner().invoke(app, ["upgrade"])
+    assert current.exit_code == 0, current.output
+    assert "already up to date" in _output(current)
+    assert len(env["run"].installs) == 1
+
+
+def test_record_checkout_requires_a_stable_clean_revision(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    tool = tmp_path / "tool"
+    metadata = tool / "lib/python3.14/site-packages/drove-0.27.0.dist-info"
+    metadata.mkdir(parents=True)
+    stamp = metadata / checkout.REVISION_FILE
+    assert checkout.clean_revision(source) is None
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(source), *args], text=True).strip()
+
+    git("init", "-q")
+    tracked = source / "tracked"
+    tracked.write_text("original")
+    git("add", "tracked")
+    git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    )
+    head = git("rev-parse", "HEAD")
+    assert checkout.clean_revision(source) == head
+    checkout.record_checkout(tool, source, "a" * 40)
+    assert not stamp.exists()
+
+    tracked.write_text("dirty")
+    checkout.record_checkout(tool, source, head)
+    assert not stamp.exists()
+    tracked.write_text("original")
+    checkout.record_checkout(tool, source, head)
+    assert stamp.read_text().strip() == head
+
+    (source / "untracked").touch()
+    assert checkout.clean_revision(source) is None
+    assert stamp.read_text().strip() == head
 
 
 def test_upgrade_reinstalls_with_the_receipts_extras_python_and_with_packages(

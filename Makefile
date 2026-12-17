@@ -38,8 +38,16 @@ install:
 		echo "[drove] uv installed."; \
 	fi; \
 	if [ -n "$(DROVE_EXTRAS)" ]; then spec='.[$(DROVE_EXTRAS)]'; else spec='.'; fi; \
+	revision=""; \
+	if changes="$$(git status --porcelain --untracked-files=normal 2>/dev/null)" && [ -z "$$changes" ]; then \
+		revision="$$(git rev-parse --verify HEAD 2>/dev/null || true)"; \
+	fi; \
 	echo "[drove] installing drove ($$spec) with Python $(DROVE_PYTHON) ..."; \
 	uv tool install --force --reinstall-package drove --python "$(DROVE_PYTHON)" "$$spec"; \
+	if [ -n "$$revision" ]; then \
+		"$$(uv tool dir)/drove/bin/python" -I -m drove.checkout "$$revision" || \
+			echo "[drove] warning: could not record checkout revision." >&2; \
+	fi; \
 	uv_bin="$$(uv tool dir --bin 2>/dev/null || echo "$$HOME/.local/bin")"; \
 	case ":$$PATH:" in \
 		*":$$uv_bin:"*) echo "[drove] drove installed: $$($$uv_bin/drove --version 2>/dev/null || echo ok)" ;; \

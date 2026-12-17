@@ -238,6 +238,13 @@ Prefer another agent? `drove integrate pi|opencode|kilo` registers your local mo
 with **pi**, **opencode**, or **Kilo Code**, including context, vision, tools and
 reasoning capabilities.
 
+**[Drove Chat design preview](./docs/proposals/2026-12-17-chat-ux.md)**
+
+This prototype shows a failed test and its successful rerun alongside the
+session's token usage and distance to auto-compaction. It uses simulated data.
+
+![Wide Drove Chat prototype showing command start times and durations, test output, and a side pane with context usage, generated tokens and generation speed](./assets/chat-preview.png)
+
 ### `drove tune` — the auto-config
 
 Detects your GPU, VRAM, RAM and CPU topology and picks settings for you.

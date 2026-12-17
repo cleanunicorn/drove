@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from weakref import WeakSet
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -32,7 +31,9 @@ from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Button, Input, Label, OptionList, TextArea
+from textual.widgets.input import Selection as InputSelection
 from textual.widgets.option_list import Option
+from textual.widgets.text_area import Selection as AreaSelection
 from textual.worker import Worker
 
 from drove.chat_commands import (
@@ -493,7 +494,6 @@ class ChatApp(App[None]):
         self._warnings: deque[str] = deque(maxlen=WARNINGS_KEPT)
         self._completed_hints: set[ChatHint] = set()
         self._hint_save_failed = False
-        self._selection_screens: WeakSet[Screen[Any]] = WeakSet()
         self._selection_screen: Screen[Any] | None = None
         self._auto_compact = True
         self._auto_compact_threshold = 0.8
@@ -811,25 +811,45 @@ class ChatApp(App[None]):
                 exit_on_error=False,
             )
 
-    def _subscribe_screen_selection(self, screen: Screen[Any]) -> None:
-        if screen in self._selection_screens:
-            return
-        self._selection_screens.add(screen)
-        screen.text_selection_started_signal.subscribe(
-            self, self._on_selection_started, immediate=True
-        )
-
     def _is_readonly_selection_target(self, widget: Widget | None) -> bool:
         return (
             widget is not None and widget.allow_select and not isinstance(widget, (Input, TextArea))
         )
 
-    def _on_selection_started(self, screen: Screen[Any]) -> None:
-        try:
-            widget, _ = screen.get_widget_at(*self.mouse_position)
-        except NoWidget:
-            widget = None
-        self._selection_screen = screen if self._is_readonly_selection_target(widget) else None
+    async def on_event(self, event: events.Event) -> None:
+        # Arm auto-copy when a press lands on read-only text (TextSelected follows every
+        # mouse-up). Textual 8.2.6+ no longer publishes text_selection_started_signal.
+        # Forwarded presses bubble back here, possibly after the release: skip them.
+        if (
+            isinstance(event, events.MouseDown)
+            and not event.is_forwarded
+            and not self.mouse_captured
+        ):
+            screen = self.screen
+            try:
+                widget, _ = screen.get_widget_at(event.screen_x, event.screen_y)
+            except NoWidget:
+                widget = None
+            if self._is_readonly_selection_target(widget):
+                self._selection_screen = screen
+                self._drop_editor_selections(screen)
+            else:
+                self._selection_screen = None
+        await super().on_event(event)
+
+    @staticmethod
+    def _drop_editor_selections(screen: Screen[Any]) -> None:
+        # Textual collapsed editor selections when a screen selection began, so a later
+        # Ctrl+C copies the transcript text, not a stale draft. 8.2.6 lost that; restore it.
+        # set_reactive skips the selection watchers, which would clear the new drag too.
+        for area in screen.query(TextArea):
+            if not area.selection.is_empty:
+                area.set_reactive(TextArea.selection, AreaSelection.cursor(area.selection.end))
+                area.refresh()
+        for line in screen.query(Input):
+            if not line.selection.is_empty:
+                line.set_reactive(Input.selection, InputSelection.cursor(line.selection.end))
+                line.refresh()
 
     def on_text_selected(self, event: events.TextSelected) -> None:
         screen, self._selection_screen = self._selection_screen, None
@@ -888,8 +908,6 @@ class ChatApp(App[None]):
         self._update_status()
 
     def on_mount(self) -> None:
-        self._subscribe_screen_selection(self.screen)
-        self.screen_change_signal.subscribe(self, self._subscribe_screen_selection, immediate=True)
         self.title = "drove chat"
         self.watch(self.query_one(Transcript), "new_below", self._on_new_below, init=False)
         self._tool_timer = self.set_interval(0.1, self._tick_tool, pause=True)

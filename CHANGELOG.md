@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Selecting text with the mouse in chat copies it to the clipboard again.
+  Textual 8.2.6 stopped signalling the start of a selection, so the copy never
+  ran, and a draft selected in the composer was no longer dropped when a
+  transcript selection began. drove now requires Textual 8.2.8 or later.
+
 ## v0.42.1 (2026-12-17)
 
 ### Fixed

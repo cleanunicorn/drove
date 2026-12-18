@@ -116,6 +116,11 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
 
     if name == "read_file" and isinstance(parsed.get("path"), str):
         path = middle_truncate(" ".join(parsed["path"].split()), 48)
+        start_line = parsed.get("start_line")
+        end_line = parsed.get("end_line")
+        if type(start_line) is int and start_line > 0:
+            span = f":L{start_line}-{end_line}" if type(end_line) is int else f":L{start_line}…"
+            return f"{path}{span}"
         offset = parsed.get("offset")
         limit = parsed.get("limit")
         if type(offset) is int and offset > 0:
@@ -325,7 +330,7 @@ def read_outcome(result: str) -> str:
         return "removed"
     if result.endswith(TRUNCATION_NOTICE):
         return "truncated"
-    content = re.sub(r"\n\[more lines: continue with offset=\d+\]\Z", "", result)
+    content = re.sub(r"\n\[more lines: [^\]]+\]\Z", "", result)
     count = len(content.splitlines())
     return f"{count} line{'s' if count != 1 else ''}"
 

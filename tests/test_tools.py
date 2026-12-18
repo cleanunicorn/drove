@@ -179,7 +179,7 @@ def test_file_content_that_starts_with_error_is_not_a_failure(tmp_path: Path) ->
 
     result = execute_tool("read_file", json.dumps({"path": str(path)}))
 
-    assert result == "Error: this is just file content"
+    assert result == "1| Error: this is just file content"
     assert not isinstance(result, ToolFailure)
 
 
@@ -441,10 +441,12 @@ def test_read_file_defaults_to_200_lines_and_says_where_to_continue(tmp_path: Pa
     second = execute_tool("read_file", json.dumps({"path": str(path), "offset": 200}))
     tail = execute_tool("read_file", json.dumps({"path": str(path), "offset": 400, "limit": 500}))
 
-    assert first.startswith("line 0\n") and "line 199\n" in first and "line 200" not in first
-    assert first.endswith("[more lines: continue with offset=200]")
-    assert second.startswith("line 200\n")
-    assert tail.endswith("line 499\n")
+    assert (
+        first.startswith("1| line 0\n") and "200| line 199\n" in first and "line 200" not in first
+    )
+    assert first.endswith("[more lines: showing 1-200 of 500; continue with offset=200]")
+    assert second.startswith("201| line 200\n")
+    assert tail.endswith("500| line 499\n")
 
 
 def test_read_file_bounds_a_single_huge_line(tmp_path: Path) -> None:
@@ -512,7 +514,9 @@ def test_relative_paths_resolve_against_the_context_cwd(tmp_path: Path) -> None:
     (tmp_path / "here.txt").write_text("found")
     context = ToolContext(cwd=tmp_path, read_roots=(tmp_path.resolve(),))
 
-    assert execute_tool("read_file", json.dumps({"path": "here.txt"}), context=context) == "found"
+    assert (
+        execute_tool("read_file", json.dumps({"path": "here.txt"}), context=context) == "1| found"
+    )
 
 
 # ── search_files (AC6) ──────────────────────────────────────────────────────────
@@ -545,7 +549,7 @@ def test_search_checks_the_name_before_reading_content(tmp_path: Path, opened) -
 
     result = _search(tmp_path, name_pattern="*.py", content_query="needle")
 
-    assert result == "match.py"
+    assert result == "match.py:1: needle"
     assert opened == ["match.py"]
 
 
@@ -559,7 +563,7 @@ def test_search_skips_binary_oversized_and_undecodable_files(tmp_path: Path, ope
 
     result = _search(tmp_path, content_query="needle")
 
-    assert result.splitlines()[0] == "text.txt"
+    assert result.splitlines()[0] == "text.txt:1: has needle"
     assert "[skipped 3 binary, oversized or undecodable files]" in result
     assert "big.txt" not in opened  # the size check comes before any read
 
@@ -583,8 +587,8 @@ def test_search_skips_content_outside_the_approved_roots(tmp_path: Path) -> None
 
     result = _search(cwd, context, content_query="needle")
 
-    assert result.splitlines()[0] == "own.txt"
-    assert "link.txt" not in result.splitlines()
+    assert result.splitlines()[0] == "own.txt:1: needle"
+    assert not any(line.startswith("link.txt") for line in result.splitlines())
     assert "outside the approved directories" in result
 
 
@@ -1199,3 +1203,64 @@ def test_post_edit_syntax_sensor_warns_on_broken_python_json_and_toml(tmp_path: 
     )
     assert toml_res.startswith("Successfully wrote")
     assert "Warning: syntax error" in toml_res
+
+
+def test_read_file_start_end_line_and_edit_file_strips_copied_line_numbers(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "sample.py"
+    target.write_text("alpha = 1\nbeta = 2\ngamma = 3\ndelta = 4\n")
+
+    ranged = execute_tool(
+        "read_file",
+        json.dumps({"path": str(target), "start_line": 2, "end_line": 3}),
+    )
+    assert ranged.splitlines()[0] == "2| beta = 2"
+    assert ranged.splitlines()[1] == "3| gamma = 3"
+
+    # Model accidentally pasted "2| beta = 2\n3| gamma = 3" from read_file into edit_file.
+    edited = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "old_string": "2| beta = 2\n3| gamma = 3",
+                "new_string": "beta = 20\ngamma = 30",
+            }
+        ),
+    )
+    assert not isinstance(edited, ToolFailure)
+    assert target.read_text() == "alpha = 1\nbeta = 20\ngamma = 30\ndelta = 4\n"
+
+
+def test_search_and_list_skip_regenerable_and_gitignored_dirs_and_support_regex(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "src" / "core.py").write_text("def run_agent():\n    return items[0](\n")
+    (repo / ".venv" / "lib").mkdir(parents=True)
+    (repo / ".venv" / "lib" / "pkg.py").write_text("def run_agent(): pass\n")
+    (repo / "node_modules" / "dep").mkdir(parents=True)
+    (repo / "node_modules" / "dep" / "index.js").write_text("function run_agent() {}\n")
+    (repo / "build_out").mkdir()
+    (repo / "build_out" / "gen.py").write_text("def run_agent(): pass\n")
+    (repo / ".gitignore").write_text("build_out/\n")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+
+    listed = execute_tool("list_files", json.dumps({"path": str(repo), "recursive": True}))
+    assert "src/core.py" in listed.splitlines()
+    assert not any(
+        ".venv" in ln or "node_modules" in ln or "build_out" in ln for ln in listed.splitlines()
+    )
+
+    # Regex query with line numbers
+    regex_hits = _search(repo, content_query=r"def\s+run_\w+", case_sensitive=False)
+    assert regex_hits == "src/core.py:1: def run_agent():"
+
+    # Unbalanced regex syntax ("items[0](") gracefully falls back to literal substring search.
+    literal_fallback = _search(repo, content_query="items[0](")
+    assert literal_fallback == "src/core.py:2:     return items[0]("

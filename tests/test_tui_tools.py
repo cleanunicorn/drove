@@ -628,7 +628,7 @@ async def test_an_approved_outside_read_runs_within_its_scope(tmp_path, monkeypa
     async with app.run_test() as pilot:
         app._start_turn("go")
         await until(pilot, lambda: len(requests) == 2)
-    assert requests[1][-1]["content"] == "inner"
+    assert requests[1][-1]["content"] == "1| inner"
 
 
 @pytest.mark.parametrize("skip_permissions", [False, True])

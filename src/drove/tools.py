@@ -10,6 +10,7 @@ import io
 import json
 import math
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -43,8 +44,8 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "read_file",
             "description": (
-                "Read the contents of a file from disk."
-                " For large files, use offset and limit to read a range of lines."
+                "Read the contents of a file from disk with 1-based line numbers."
+                " For large files, pass start_line/end_line (1-based) or offset/limit."
             ),
             "parameters": {
                 "type": "object",
@@ -55,11 +56,19 @@ TOOL_DEFINITIONS = [
                     },
                     "offset": {
                         "type": "integer",
-                        "description": "Line to start from (0-based, default 0).",
+                        "description": "Line offset to start from (0-based, default 0).",
                     },
                     "limit": {
                         "type": "integer",
                         "description": "Max lines to read (default: 200).",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "1-based start line (alternative to offset).",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "1-based inclusive end line (alternative to limit).",
                     },
                 },
                 "required": ["path"],
@@ -144,7 +153,10 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List files and directories in a given path.",
+            "description": (
+                "List files and directories in a given path."
+                " Recursive listings skip .gitignore and build/cache folders by default."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -155,6 +167,10 @@ TOOL_DEFINITIONS = [
                     "recursive": {
                         "type": "boolean",
                         "description": "Whether to list subdirectories recursively.",
+                    },
+                    "include_ignored": {
+                        "type": "boolean",
+                        "description": "Include gitignored and cache/venv directories.",
                     },
                 },
             },
@@ -206,7 +222,10 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "search_files",
-            "description": "Search for files by name pattern or content string.",
+            "description": (
+                "Search files by glob name_pattern and/or regex/text content_query."
+                " Returns path:line: match snippets and skips gitignored/cache dirs by default."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -220,11 +239,30 @@ TOOL_DEFINITIONS = [
                     },
                     "content_query": {
                         "type": "string",
-                        "description": "Substring to search for within file contents.",
+                        "description": "Regex or literal text to find inside files.",
+                    },
+                    "regex": {
+                        "type": "boolean",
+                        "description": (
+                            "Treat content_query strictly as regex (true) or literal (false)."
+                            " Omit to auto-fallback to literal on invalid regex syntax."
+                        ),
+                    },
+                    "case_sensitive": {
+                        "type": "boolean",
+                        "description": "Case-sensitive content match (default: true).",
+                    },
+                    "context_lines": {
+                        "type": "integer",
+                        "description": "Surrounding lines of context per match (0-5, default: 0).",
                     },
                     "recursive": {
                         "type": "boolean",
-                        "description": "Whether to search recursively.",
+                        "description": "Whether to search recursively (default: true).",
+                    },
+                    "include_ignored": {
+                        "type": "boolean",
+                        "description": "Include gitignored and cache/venv directories.",
                     },
                 },
             },
@@ -258,8 +296,30 @@ OriginApproval = Callable[[str, bool], bool]
 
 _READ_CHUNK = 4096
 _READ_DEFAULT_LINES = 200
+_READ_MAX_TOTAL_COUNT = 100_000
 _SEARCH_MAX_FILE_BYTES = 1024 * 1024  # content queries skip larger files
 _SEARCH_BINARY_SAMPLE = 8192  # a NUL byte in this prefix marks a file as binary
+_SEARCH_LINE_MAX_CHARS = 300
+_SEARCH_MAX_MATCHES_PER_FILE = 50
+_GIT_LIST_TIMEOUT = 5.0
+_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        "dist",
+        "build",
+        "target",
+        "site-packages",
+    }
+)
+_LINE_NUM_PREFIX_RE = re.compile(r"^\s*\d+\|\s?(.*)$")
 _SHELL_DEFAULT_TIMEOUT = 30
 _SHELL_MAX_TIMEOUT = 600
 # How often a stoppable command checks whether it was asked to stop.
@@ -405,6 +465,20 @@ def _read_file(args: dict[str, Any], context: ToolContext) -> str:
     path = _path_arg(args, context, "")
     offset = _count_arg(args, "offset", 0)
     limit = _count_arg(args, "limit", _READ_DEFAULT_LINES)
+    if args.get("start_line") is not None:
+        start_line = _count_arg(args, "start_line", 1)
+        if start_line < 1:
+            raise _Refused("Error: start_line must be >= 1")
+        offset = start_line - 1
+    if args.get("end_line") is not None:
+        end_line = _count_arg(args, "end_line", offset + 1)
+        if end_line < offset + 1:
+            raise _Refused("Error: end_line must be >= start_line")
+        limit = end_line - offset
+    numbered = args.get("numbered", True)
+    if not isinstance(numbered, bool):
+        raise _Refused("Error: numbered must be a boolean")
+
     _check_roots(path, context)  # first, so missing paths outside the roots are not revealed
     if not path.exists():
         return ToolFailure(f"Error: file not found: {path}")
@@ -413,29 +487,46 @@ def _read_file(args: dict[str, Any], context: ToolContext) -> str:
 
     lines: list[str] = []
     used = read = 0
+    at_line_start = True
+    more = False
+    extra_lines = 0
+    capped_total = False
     try:
         with path.open(encoding="utf-8", errors="replace") as f:
             for _ in range(offset):
                 if not _skip_line(f):
                     break
             while read < limit:
+                prefix = f"{offset + read + 1}| " if (numbered and at_line_start) else ""
+                budget = max(1, TOOL_OUTPUT_LIMIT - used - len(prefix) + 1)
                 # Never read more than the cap, even from a file that is one huge line.
-                line = f.readline(TOOL_OUTPUT_LIMIT - used + 1)
+                line = f.readline(budget)
                 if not line:
                     return "".join(lines)
-                lines.append(line)
-                used += len(line)
+                piece = prefix + line
+                lines.append(piece)
+                used += len(piece.encode("utf-8", errors="surrogatepass"))
                 if used > TOOL_OUTPUT_LIMIT:
                     return _mark_truncated("".join(lines))
-                if line.endswith("\n"):
+                at_line_start = line.endswith("\n")
+                if at_line_start:
                     read += 1
-            more = f.read(1) != ""
+            while _skip_line(f):
+                more = True
+                extra_lines += 1
+                if extra_lines >= _READ_MAX_TOTAL_COUNT:
+                    capped_total = True
+                    break
     except OSError as e:
         return ToolFailure(f"Error reading file: {e}")
 
     text = "".join(lines)
     if more:
-        text += f"\n[more lines: continue with offset={offset + read}]"
+        total = f"{offset + read + extra_lines}{'+' if capped_total else ''}"
+        text += (
+            f"\n[more lines: showing {offset + 1}-{offset + read} of {total}; "
+            f"continue with offset={offset + read}]"
+        )
     return text
 
 
@@ -620,7 +711,40 @@ def _closest_snippet(file_lines: list[str], old_lines: list[str]) -> str:
     return f"Closest section (lines {lo + 1}-{hi}):\n{body}"
 
 
+def _strip_copied_line_numbers(text: str, old: str, new: str) -> tuple[str, str]:
+    """Strip ``LINE| `` prefixes if the model copied numbered ``read_file`` lines into ``old``."""
+    if old in text:
+        return old, new
+    old_lines = old.splitlines(keepends=True)
+    non_empty_old = [ln for ln in old_lines if ln.strip()]
+    if not non_empty_old or not all(_LINE_NUM_PREFIX_RE.match(ln) for ln in non_empty_old):
+        return old, new
+    # Never strip if the underlying file itself actually uses 'N| ' prefixes.
+    sample_file = [ln for ln in text.splitlines()[:20] if ln.strip()]
+    if sample_file and all(_LINE_NUM_PREFIX_RE.match(ln) for ln in sample_file):
+        return old, new
+
+    def strip_lines(raw: str) -> str:
+        out: list[str] = []
+        for ln in raw.splitlines(keepends=True):
+            ending = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
+            m = _LINE_NUM_PREFIX_RE.match(ln.rstrip("\r\n"))
+            out.append((m.group(1) if m else ln.rstrip("\r\n")) + ending)
+        return "".join(out)
+
+    cleaned_old = strip_lines(old)
+    new_lines = new.splitlines(keepends=True)
+    non_empty_new = [ln for ln in new_lines if ln.strip()]
+    cleaned_new = (
+        strip_lines(new)
+        if non_empty_new and all(_LINE_NUM_PREFIX_RE.match(ln) for ln in non_empty_new)
+        else new
+    )
+    return cleaned_old, cleaned_new
+
+
 def _apply_one_edit(text: str, old: str, new: str, replace_all: bool, display_path: str) -> str:
+    old, new = _strip_copied_line_numbers(text, old, new)
     if old == new:
         raise _Refused(f"Error: old_string and new_string are identical in {display_path}")
 
@@ -797,9 +921,48 @@ def _edit_file(args: dict[str, Any], context: ToolContext) -> str:
     return msg
 
 
+def _git_unignored_files(path: Path) -> list[str] | None:
+    """Relative file paths under *path* according to git (respecting .gitignore), or None."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        inside = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=path,
+            env=env,
+            capture_output=True,
+            timeout=_GIT_LIST_TIMEOUT,
+            check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip() != b"true":
+            return None
+        listing = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=path,
+            env=env,
+            capture_output=True,
+            timeout=_GIT_LIST_TIMEOUT,
+            check=False,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return None
+    if listing.returncode != 0:
+        return None
+    rel_files: list[str] = []
+    for raw in listing.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = os.fsdecode(raw)
+        if any(part in _SKIP_DIRS for part in Path(rel).parts):
+            continue
+        rel_files.append(rel)
+    return rel_files
+
+
 def _list_files(args: dict[str, Any], context: ToolContext) -> str:
     path = _path_arg(args, context, ".")
-    recursive = args.get("recursive", False)
+    recursive = bool(args.get("recursive", False))
+    include_ignored = bool(args.get("include_ignored", False))
 
     _check_roots(path, context)  # first, so missing paths outside the roots are not revealed
     if not path.exists():
@@ -810,8 +973,7 @@ def _list_files(args: dict[str, Any], context: ToolContext) -> str:
     entries: list[str] = []
     used = 0
     try:
-        # os.walk does not descend into symlinked directories.
-        for entry in _walk_entries(path, bool(recursive)):
+        for entry in _walk_entries(path, recursive, include_ignored=include_ignored):
             entries.append(entry)
             used += len(entry) + 1
             if used > TOOL_OUTPUT_LIMIT:
@@ -821,12 +983,26 @@ def _list_files(args: dict[str, Any], context: ToolContext) -> str:
         return ToolFailure(f"Error listing files: {e}")
 
 
-def _walk_entries(path: Path, recursive: bool) -> Iterator[str]:
+def _walk_entries(path: Path, recursive: bool, *, include_ignored: bool = False) -> Iterator[str]:
     if not recursive:
         for entry in path.iterdir():
             yield entry.name + ("/" if entry.is_dir() else "")
         return
+    if not include_ignored and (git_files := _git_unignored_files(path)) is not None:
+        seen_dirs: set[str] = set()
+        for rel in git_files:
+            parts = Path(rel).parts
+            for depth in range(1, len(parts)):
+                d_str = "/".join(parts[:depth]) + "/"
+                if d_str not in seen_dirs:
+                    seen_dirs.add(d_str)
+                    yield d_str
+            if (path / rel).exists() or (path / rel).is_symlink():
+                yield rel
+        return
     for root, dirs, files in os.walk(path):
+        if not include_ignored:
+            dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         root_path = Path(root)
         for d in dirs:
             yield str((root_path / d).relative_to(path)) + "/"
@@ -1303,30 +1479,120 @@ def _read_body(response: httpx.Response) -> str:
     return _mark_truncated(text) if truncated else text
 
 
+def _iter_search_candidates(
+    path: Path, *, recursive: bool, include_ignored: bool
+) -> Iterator[Path]:
+    if not recursive:
+        yield from sorted(path.iterdir(), key=lambda p: p.name)
+        return
+    if not include_ignored and (git_files := _git_unignored_files(path)) is not None:
+        for rel in sorted(git_files):
+            yield path / rel
+        return
+    found: list[Path] = []
+    for root, dirs, files in os.walk(path):
+        if not include_ignored:
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
+        else:
+            dirs.sort()
+        root_path = Path(root)
+        for name in sorted(files):
+            found.append(root_path / name)
+    yield from found
+
+
+def _compile_content_matcher(
+    query: str, *, regex_mode: bool | None, case_sensitive: bool
+) -> re.Pattern[str]:
+    flags = 0 if case_sensitive else re.IGNORECASE
+    if regex_mode is False:
+        return re.compile(re.escape(query), flags)
+    try:
+        return re.compile(query, flags)
+    except re.error as exc:
+        if regex_mode is True:
+            raise _Refused(f"Error: invalid regular expression {query!r}: {exc}") from exc
+        return re.compile(re.escape(query), flags)
+
+
+def _clip_search_line(line: str) -> str:
+    return line[:_SEARCH_LINE_MAX_CHARS] + "…" if len(line) > _SEARCH_LINE_MAX_CHARS else line
+
+
+def _format_file_matches(
+    rel: str, content: str, pattern: re.Pattern[str], context_lines: int
+) -> list[str]:
+    lines = content.splitlines()
+    hit_indices = [idx for idx, line in enumerate(lines) if pattern.search(line)]
+    if not hit_indices:
+        return []
+    extra = max(0, len(hit_indices) - _SEARCH_MAX_MATCHES_PER_FILE)
+    kept = hit_indices[:_SEARCH_MAX_MATCHES_PER_FILE]
+    if context_lines <= 0:
+        out = [f"{rel}:{idx + 1}: {_clip_search_line(lines[idx])}" for idx in kept]
+    else:
+        hit_set = set(kept)
+        shown_indices: set[int] = set()
+        for idx in kept:
+            for k in range(max(0, idx - context_lines), min(len(lines), idx + context_lines + 1)):
+                shown_indices.add(k)
+        out = []
+        prev = -2
+        for idx in sorted(shown_indices):
+            if prev >= 0 and idx > prev + 1:
+                out.append("--")
+            sep = ":" if idx in hit_set else "-"
+            out.append(f"{rel}{sep}{idx + 1}{sep} {_clip_search_line(lines[idx])}")
+            prev = idx
+    if extra:
+        out.append(f"{rel}: … (+{extra} more matches in file)")
+    return out
+
+
 def _search_files(args: dict[str, Any], context: ToolContext) -> str:
     path = _path_arg(args, context, ".")
     name_pattern = args.get("name_pattern")
     content_query = args.get("content_query")
-    recursive = args.get("recursive", True)
+    recursive = bool(args.get("recursive", True))
+    include_ignored = bool(args.get("include_ignored", False))
+    case_sensitive = args.get("case_sensitive", True)
+    regex_mode = args.get("regex")
+    context_lines = min(_count_arg(args, "context_lines", 0), 5)
+
     for key, value in (("name_pattern", name_pattern), ("content_query", content_query)):
         if value is not None and not isinstance(value, str):
             return ToolFailure(f"Error: {key} must be a string")
+    if not isinstance(case_sensitive, bool):
+        return ToolFailure("Error: case_sensitive must be a boolean")
+    if regex_mode is not None and not isinstance(regex_mode, bool):
+        return ToolFailure("Error: regex must be a boolean")
 
     _check_roots(path, context)  # first, so missing paths outside the roots are not revealed
     if not path.exists():
         return ToolFailure(f"Error: path not found: {path}")
 
+    matcher = (
+        _compile_content_matcher(
+            content_query, regex_mode=regex_mode, case_sensitive=case_sensitive
+        )
+        if content_query
+        else None
+    )
+
     results: list[str] = []
     used = skipped = outside = 0
     truncated = False
     try:
-        for p in path.rglob("*") if recursive else path.iterdir():
+        for p in _iter_search_candidates(
+            path, recursive=recursive, include_ignored=include_ignored
+        ):
             # The name is checked first, so non-matching files are never opened.
             if name_pattern and not fnmatch.fnmatch(p.name, name_pattern):
                 continue
             if not p.is_file():
                 continue
-            if content_query:
+            rel = str(p.relative_to(path))
+            if matcher is not None:
                 if context.read_roots is not None and not _within_roots(p, context.read_roots):
                     outside += 1
                     continue
@@ -1334,13 +1600,18 @@ def _search_files(args: dict[str, Any], context: ToolContext) -> str:
                 if content is None:
                     skipped += 1
                     continue
-                if content_query not in content:
+                entries = _format_file_matches(rel, content, matcher, context_lines)
+                if not entries:
                     continue
-            entry = str(p.relative_to(path))
-            results.append(entry)
-            used += len(entry) + 1
-            if used > TOOL_OUTPUT_LIMIT:
-                truncated = True
+            else:
+                entries = [rel]
+            for entry in entries:
+                results.append(entry)
+                used += len(entry.encode("utf-8", errors="surrogatepass")) + 1
+                if used > TOOL_OUTPUT_LIMIT:
+                    truncated = True
+                    break
+            if truncated:
                 break
     except Exception as e:
         return ToolFailure(f"Error searching files: {e}")

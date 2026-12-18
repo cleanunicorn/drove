@@ -13,7 +13,7 @@ from typing import Any
 
 from markdown_it import MarkdownIt
 
-from drove.compaction import TOOL_OUTPUT_DROPPED
+from drove.compaction import is_masked_tool_output
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_output, join_tool_path
 from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
 from drove.tui.pane import middle_truncate
@@ -326,7 +326,7 @@ def compute_edit_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | Non
 
 def read_outcome(result: str) -> str:
     """Count file content only, excluding pagination and truncation notices."""
-    if result == TOOL_OUTPUT_DROPPED:
+    if is_masked_tool_output(result):
         return "removed"
     if result.endswith(TRUNCATION_NOTICE):
         return "truncated"

@@ -75,6 +75,7 @@ from drove.compaction import (
     CompactionKind,
     apply_summary,
     drop_tool_outputs,
+    mask_old_observations,
     outgoing_message,
     past_threshold,
     pending_tokens,
@@ -3862,14 +3863,32 @@ class ChatApp(App[None]):
         return True
 
     async def _compact_in_turn(self, turn: ChatTurn, *, forced: bool = False) -> bool:
-        """Summarise a running turn's history before its next request; True if it did.
+        """Compact a running turn's history before its next request; True if it did.
 
-        Everything but the latest tool call and its results is summarised, and the
-        turn's user message is carried after the summary. *forced* (the endpoint
-        rejected the request as too long) summarises the latest call too, for the
-        most room, and never skips; otherwise it is skipped when that would free too
-        little to matter. A stop during the summary stops the turn.
+        Tier-1 observation masking replaces bulky tool outputs older than recent steps
+        when that brings estimated context below the threshold without an extra LLM call.
+        Otherwise everything but the latest tool call and its results is summarised, and
+        the turn's user message is carried after the summary. *forced* summarises the
+        latest call too. A stop during the summary stops the turn.
         """
+        if not forced and self._context_length is not None and self._context_length > 0:
+            masked, saved_tokens = mask_old_observations(turn.history)
+            if masked.archived and saved_tokens > 0:
+                estimate = self._estimate_compaction(masked.history)
+                limit = threshold_tokens(self._context_length, self._auto_compact_threshold)
+                if estimate is not None and estimate[1] < limit:
+                    count = len(masked.archived)
+                    await self._commit_compaction(
+                        "tools",
+                        masked.history,
+                        masked.archived,
+                        None,
+                        f"Auto-masked {count} older tool output{'s' * (count != 1)} mid-reply",
+                        "the saved session keeps them",
+                    )
+                    turn.history = self._history
+                    return True
+
         cut = turn_summary_span(turn.history, keep_latest=not forced)
         if cut is None or not (forced or worth_summarising(turn.history, cut.span)):
             return False

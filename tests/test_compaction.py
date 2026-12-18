@@ -604,3 +604,58 @@ async def test_stream_accepts_both_reasoning_content_and_reasoning_deltas():
         {"kind": "thinking", "chunk": "part2"},
         {"kind": "content", "chunk": "done"},
     ]
+
+
+def test_mask_old_observations_leaves_breadcrumbs_keeps_recent_six_and_reverts():
+    from drove.compaction import mask_old_observations
+
+    history: list[dict] = [{"role": "user", "content": "refactor module"}]
+    for idx in range(8):
+        cid = f"call_{idx}"
+        history.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": f"src/mod_{idx}.py"}),
+                        },
+                    }
+                ],
+            }
+        )
+        history.append(
+            {
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": "".join(f"{line}| code {idx}\n" for line in range(1, 61)),
+            }
+        )
+
+    compaction, tokens_saved = mask_old_observations(history)
+    assert len(compaction.archived) == 2
+    assert tokens_saved > 150
+    tool_msgs = [m for m in compaction.history if m["role"] == "tool"]
+    assert "read_file" in tool_msgs[0]["content"] and "src/mod_0.py" in tool_msgs[0]["content"]
+    assert "60 lines" in tool_msgs[0]["content"]
+    assert "src/mod_1.py" in tool_msgs[1]["content"]
+    # Latest 6 tool outputs remain verbatim.
+    for kept_msg in tool_msgs[2:]:
+        assert kept_msg["content"].startswith("1| code ")
+    assert_paired(compaction.history)
+
+    # Second pass does not re-archive already-masked entries.
+    again, _ = mask_old_observations(compaction.history)
+    assert again.archived == []
+
+    # revert_compaction restores exact original tool outputs for /undo.
+    restored = revert_compaction(
+        compaction.history,
+        {"kind": "tools", "messages": compaction.archived},
+        previous_summary=None,
+    )
+    assert restored == history

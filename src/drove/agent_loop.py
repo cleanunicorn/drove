@@ -16,10 +16,12 @@ from drove.compaction import (
     Compaction,
     apply_summary,
     drop_tool_outputs,
+    mask_old_observations,
     past_threshold,
     pending_tokens,
     summary_request,
     summary_span,
+    threshold_tokens,
     turn_summary_span,
     worth_summarising,
 )
@@ -379,12 +381,23 @@ class AgentLoop:
         return str(result), status
 
     async def _compact(self, *, forced: bool = False) -> bool:
-        """Summarise all but the latest tool call, carrying the task; True if it did.
+        """Compact mid-turn: Tier-1 observation masking first, else Tier-2 LLM summary.
 
         *forced* (the endpoint rejected the request as too long) summarises the latest
-        call too, for the most room, and never skips; otherwise it is skipped when that
-        would free too little to matter.
+        call too, for the most room, and never skips; otherwise lightweight observation
+        masking runs first when masking older tool results drops context below the
+        threshold without an extra LLM summary call.
         """
+        if not forced and self.context_length is not None and self.context_length > 0:
+            masked, saved_tokens = mask_old_observations(self.history)
+            used_now = (_context_used(self.last_usage) or 0) + pending_tokens(self.history)
+            limit = threshold_tokens(self.context_length, self.run.auto_compact_threshold)
+            if masked.archived and saved_tokens > 0 and used_now - saved_tokens < limit:
+                count = self._archive(masked, None)
+                self.out.progress(f"masked {count} older tool outputs")
+                await self.out.event("compaction", messages=count)
+                return True
+
         cut = turn_summary_span(self.history, keep_latest=not forced)
         if cut is None or not (forced or worth_summarising(self.history, cut.span)):
             return False

@@ -571,3 +571,47 @@ def test_headless_loads_remembered_project_context_user_skills_and_reasoning(env
     assert stream.options[0] == {"reasoning_effort": "medium"}
     # Reading from the user's skill directory is pre-authorized without skip_permissions.
     assert "Audit steps." in stream.requests[1][-1]["content"]
+
+
+def test_headless_auto_compaction_masks_older_observations_before_llm_summary(
+    tmp_path: Path,
+) -> None:
+    # 7 tool steps before threshold is crossed: Tier-1 observation masking frees c1's
+    # 2000-char (~500-token) output, bringing 750 + 500 - ~480 < 800 without any summary LLM call!
+    low = {"prompt_tokens": 200, "completion_tokens": 10}
+    near = {"prompt_tokens": 740, "completion_tokens": 10}
+    steps = [_tool(f"c{i}", low) for i in range(1, 7)] + [_tool("c7", near), _text("finished")]
+    stream = FakeStream(*steps)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    run = HeadlessRun(
+        base_url="http://127.0.0.1:8080",
+        model="m",
+        task="multi-step edit",
+        sessions_dir=tmp_path / "sessions",
+        cwd=tmp_path,
+        skip_permissions=True,
+        json_output=True,
+        auto_compact=True,
+        auto_compact_threshold=0.8,
+    )
+
+    async def context_length(base_url: str, api_key: str | None, model: str) -> int:
+        return 1000
+
+    with (
+        patch("drove.headless.stream_chat_events", stream),
+        patch("drove.headless.execute_tool", lambda *a, **kw: "x" * 2000),
+        patch("drove.headless.fetch_context_length", context_length),
+    ):
+        code = asyncio.run(run_headless(run, stdout=stdout, stderr=stderr))
+
+    assert code == 0
+    # Exactly 8 model requests (7 tool steps + 1 final answer) — NO extra LLM summary request!
+    assert len(stream.requests) == 8
+    final_req = stream.requests[-1]
+    c1_tool = next(m for m in final_req if m.get("tool_call_id") == "c1")
+    c7_tool = next(m for m in final_req if m.get("tool_call_id") == "c7")
+    assert c1_tool["content"].startswith("[Tool output masked from context:")
+    assert c7_tool["content"] == "x" * 2000
+    saved = latest_session(tmp_path / "sessions", "m")
+    assert saved is not None and saved.compactions[0]["kind"] == "tools"

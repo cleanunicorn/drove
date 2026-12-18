@@ -29,8 +29,12 @@ from drove.chat_images import content_text
 
 CompactionKind = Literal["summary", "tools"]
 
-# Most recent tool results kept verbatim by a tool compaction.
+# Most recent tool results kept verbatim by a manual /compact tools command.
 KEEP_TOOL_RESULTS = 2
+# Most recent tool observations kept verbatim by automatic Tier-1 observation masking.
+KEEP_RECENT_OBSERVATIONS = 6
+# Minimum character length of an older tool observation worth masking automatically.
+MIN_MASKABLE_OBSERVATION_CHARS = 300
 # Per-item character budget in the summary request, so a context that is already
 # nearly full does not overflow again while being summarised.
 TOOL_RESULT_PREVIEW = 2000
@@ -42,6 +46,7 @@ MIN_SUMMARY_SHARE = 0.25
 
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
+TOOL_OUTPUT_MASKED_PREFIX = "[Tool output masked from context:"
 # Marks the copy of a turn's user message carried after a mid-turn summary; the
 # original is archived, so exports and replays of the full conversation skip it.
 RESTATED = "restated"
@@ -179,6 +184,13 @@ def turn_summary_span(history: list[dict[str, Any]], *, keep_latest: bool = True
     return TurnCut(slice(start, cut), users[-1])
 
 
+def is_masked_tool_output(content: object) -> bool:
+    """True when *content* is a manual or automatic masked tool-output placeholder."""
+    return isinstance(content, str) and (
+        content == TOOL_OUTPUT_DROPPED or content.startswith(TOOL_OUTPUT_MASKED_PREFIX)
+    )
+
+
 def revert_compaction(
     history: list[dict[str, Any]], record: dict[str, Any], previous_summary: str | None
 ) -> list[dict[str, Any]]:
@@ -194,7 +206,7 @@ def revert_compaction(
         originals = {m.get("tool_call_id"): m for m in archived}
         return [
             originals.get(m.get("tool_call_id"), m)
-            if m.get("role") == "tool" and m.get("content") == TOOL_OUTPUT_DROPPED
+            if m.get("role") == "tool" and is_masked_tool_output(m.get("content"))
             else m
             for m in history
         ]
@@ -319,7 +331,95 @@ def drop_tool_outputs(
     for index in older:
         message = history[index]
         content = message.get("content")
-        if isinstance(content, str) and len(content) > len(TOOL_OUTPUT_DROPPED):
+        if (
+            isinstance(content, str)
+            and not is_masked_tool_output(content)
+            and len(content) > len(TOOL_OUTPUT_DROPPED)
+        ):
             archived.append(message)
             rewritten[index] = {**message, "content": TOOL_OUTPUT_DROPPED}
     return Compaction(rewritten, archived)
+
+
+def _observation_breadcrumb(call_info: tuple[str, str] | None, content: str) -> str:
+    line_count = len(content.splitlines()) or 1
+    label = "tool"
+    target = ""
+    if call_info is not None:
+        name, raw_args = call_info
+        label = name or "tool"
+        try:
+            args = json.loads(raw_args)
+        except ValueError:
+            args = None
+        if isinstance(args, dict):
+            raw_target = (
+                args.get("path")
+                or args.get("command")
+                or args.get("content_query")
+                or args.get("url")
+            )
+            if isinstance(raw_target, str) and raw_target.strip():
+                flat = " ".join(raw_target.split())
+                target = f" {flat[:47]}…" if len(flat) > 48 else f" {flat}"
+    exit_note = ""
+    if label == "shell_execute":
+        _, sep, code = content.rpartition("Return code:")
+        if sep and code.strip().splitlines():
+            exit_code = code.strip().splitlines()[0].strip()
+            if exit_code.removeprefix("-").isdigit():
+                exit_note = f"exit {exit_code}, "
+    lines_label = f"{line_count} line{'s' if line_count != 1 else ''}"
+    return (
+        f"{TOOL_OUTPUT_MASKED_PREFIX} {label}{target} ({exit_note}{lines_label})."
+        " Re-read or re-run if needed.]"
+    )
+
+
+def mask_old_observations(
+    history: list[dict[str, Any]],
+    keep_results: int = KEEP_RECENT_OBSERVATIONS,
+    min_chars: int = MIN_MASKABLE_OBSERVATION_CHARS,
+) -> tuple[Compaction, int]:
+    """Replace bulky tool outputs older than *keep_results* with 1-line breadcrumbs.
+
+    Returns ``(Compaction, estimated_tokens_saved)``. Preserves conversation structure,
+    user messages, assistant reasoning/tool calls, and recent observations verbatim.
+    """
+    calls_by_id: dict[str, tuple[str, str]] = {}
+    for message in history:
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls", []):
+                if isinstance(call, dict) and isinstance(call.get("id"), str):
+                    fn = call.get("function", {})
+                    if isinstance(fn, dict):
+                        calls_by_id[call["id"]] = (
+                            str(fn.get("name", "")),
+                            str(fn.get("arguments", "")),
+                        )
+
+    tools = [i for i, message in enumerate(history) if message.get("role") == "tool"]
+    older = tools[: max(len(tools) - keep_results, 0)]
+    rewritten = list(history)
+    archived: list[dict[str, Any]] = []
+    chars_saved = 0
+    for index in older:
+        message = history[index]
+        content = message.get("content")
+        if (
+            not isinstance(content, str)
+            or is_masked_tool_output(content)
+            or len(content) < min_chars
+        ):
+            continue
+        call_id = message.get("tool_call_id")
+        stub = _observation_breadcrumb(
+            calls_by_id.get(call_id) if isinstance(call_id, str) else None,
+            content,
+        )
+        if len(stub) >= len(content):
+            continue
+        archived.append(message)
+        rewritten[index] = {**message, "content": stub}
+        chars_saved += len(content) - len(stub)
+    return Compaction(rewritten, archived), chars_saved // CHARS_PER_TOKEN

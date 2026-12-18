@@ -498,7 +498,9 @@ What each backend does with these fields:
   `enable_thinking` only works when the model's template reads it (Qwen3-style
   templates do); other templates ignore it and keep thinking. Thinking is shown
   when llama-server returns it as `reasoning_content`.
-- **MLX models** ignore both fields and use the model's default template.
+- **MLX models** forward `chat_template_kwargs` (such as `enable_thinking`) to
+  templates that accept them and parse `<think>` blocks into `reasoning_content`;
+  `reasoning_effort` is ignored.
 - **Remote OpenAI-compatible endpoints** accept `reasoning_effort` for reasoning
   models; strict APIs may reject `chat_template_kwargs`, so leave thinking on there.
 
@@ -747,7 +749,7 @@ To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips`, `/pane`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
+`/tips`, `/pane`, `/plan`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
 `/image` take no arguments; `/new implementation plan` is rejected without changing
 the conversation.
 
@@ -1303,8 +1305,9 @@ Each model entry carries its full setup:
 - **vision** — an `mmproj` projector is present and not disabled with
   `--no-mmproj`;
 - **tool calling** and **reasoning** — read from the chat template llama-server
-  will use (the GGUF one, or a `--chat-template[-file]` override); `--no-jinja`
-  turns both off and `--reasoning-budget 0` turns reasoning off.
+  (GGUF or a `--chat-template[-file]` override) or the MLX tokenizer will use;
+  `--no-jinja` turns both off and `--reasoning-budget 0` turns reasoning off for
+  llama-server.
 
 With no model names, every chat model is added (speech-to-text and
 text-to-speech models are skipped) and models drove no longer has are removed from the provider. A

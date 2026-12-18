@@ -135,3 +135,12 @@ def test_edit_file_target_and_diff_preview(tmp_path: Path) -> None:
     assert summarize_result("edit_file", "Successfully edited calc.py", diff_stat=diff[0]) == (
         "edited (+2 -1)"
     )
+
+
+def test_read_outcome_handles_total_lines_footer_empty_file_and_middle_truncation() -> None:
+    from drove.tool_policy import TRUNCATION_NOTICE
+    from drove.tui.previews import read_outcome
+
+    assert read_outcome("1| a\n2| b\n3| c\n[total lines: 3]") == "3 lines"
+    assert read_outcome("[total lines: 0]") == "0 lines"
+    assert read_outcome(f"1| a\n{TRUNCATION_NOTICE}\n[total lines: 999]") == "truncated"

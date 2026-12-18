@@ -259,17 +259,31 @@ def past_threshold(used: int | None, pending: int, total: int | None, threshold:
     return used + pending >= threshold_tokens(total, threshold)
 
 
+_LOCAL_ONLY_KEYS = frozenset(
+    {"thinking", "summary", "model", "stopped", "snapshot", "automated_check", "restated"}
+)
+
+
+def outgoing_payload_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Outgoing message dicts stripped of local-only persistence metadata."""
+    return [
+        {k: v for k, v in msg.items() if k not in _LOCAL_ONLY_KEYS}
+        for msg in outgoing_messages(messages)
+    ]
+
+
 def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
     """Whether ``history[span]`` holds enough of the text for a mid-turn summary to pay.
 
     When the kept tool call dominates, summarising after every call gains little.
     """
+    outgoing = outgoing_payload_messages(history)
 
     def chars(messages: list[dict[str, Any]]) -> int:
-        return len(json.dumps([_without_tool_runs(m) for m in messages], ensure_ascii=False))
+        return len(json.dumps(messages, ensure_ascii=False))
 
-    total = chars(history)
-    return total > 0 and chars(history[span]) >= MIN_SUMMARY_SHARE * total
+    total = chars(outgoing)
+    return total > 0 and chars(outgoing[span]) >= MIN_SUMMARY_SHARE * total
 
 
 def _clip(text: str, limit: int) -> str:
@@ -445,9 +459,17 @@ def automatic_mask(
     if used is None or total is None or total <= 0:
         return None
     current = used + pending_tokens(history)
-    if current < threshold_tokens(total, masking_threshold(summary_threshold)):
+    mask_limit = threshold_tokens(total, masking_threshold(summary_threshold))
+    if current < mask_limit:
         return None
+    summary_limit = threshold_tokens(total, summary_threshold)
     masked, saved = mask_old_observations(history)
-    if saved > 0 and current - saved < threshold_tokens(total, summary_threshold):
-        return masked
-    return None
+    if saved <= 0 or current - saved >= summary_limit:
+        return None
+    # Below summary_limit, require masking to either drop below mask_limit or save a
+    # meaningful batch so we do not bust the KV cache on every single tool step.
+    if current < summary_limit:
+        min_batch = max(1, int(0.05 * total))
+        if current - saved >= mask_limit and saved < min_batch:
+            return None
+    return masked

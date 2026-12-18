@@ -361,8 +361,16 @@ class SnapshotStore:
         """Compare shell edits without storing another copy of the user's files."""
         self._check_enabled()
         versions: dict[str, tuple[int, int, int, int]] = {}
-        with self._locked(), self._temp_index() as index:
+        self._ensure_repo()
+        fd, name = tempfile.mkstemp(prefix="index-", dir=self.repo)
+        os.close(fd)
+        index = Path(name)
+        index.unlink(missing_ok=True)
+        try:
             self._select(self._env(index), versions=versions)
+        finally:
+            Path(f"{index}.empty").unlink(missing_ok=True)
+            index.unlink(missing_ok=True)
         return versions
 
     def _select(

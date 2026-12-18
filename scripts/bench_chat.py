@@ -69,20 +69,34 @@ def matches(root: Path, expected: dict[str, str]) -> bool:
 
 def patch(before: Path, after: Path) -> str:
     changes = []
-    for path in sorted(after.rglob("*")):
-        if not path.is_file():
-            continue
-        name = path.relative_to(after)
+    rel_paths = {
+        p.relative_to(before)
+        for p in before.rglob("*")
+        if p.is_file() and ".git" not in p.relative_to(before).parts
+    } | {
+        p.relative_to(after)
+        for p in after.rglob("*")
+        if p.is_file() and ".git" not in p.relative_to(after).parts
+    }
+    for name in sorted(rel_paths):
         original = before / name
-        old = original.read_bytes() if original.exists() else b""
-        new = path.read_bytes()
+        updated = after / name
+        old_exists = original.is_file()
+        new_exists = updated.is_file()
+        old = original.read_bytes() if old_exists else b""
+        new = updated.read_bytes() if new_exists else b""
         if old == new:
             continue
+        try:
+            old_text = old.decode("utf-8")
+            new_text = new.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
         for line in difflib.unified_diff(
-            old.decode().splitlines(True),
-            new.decode().splitlines(True),
-            f"a/{name}" if original.exists() else "/dev/null",
-            f"b/{name}",
+            old_text.splitlines(True),
+            new_text.splitlines(True),
+            f"a/{name}" if old_exists else "/dev/null",
+            f"b/{name}" if new_exists else "/dev/null",
         ):
             changes.append(
                 line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
@@ -103,7 +117,11 @@ async def evaluate(
             source = snapshots / case["instance_id"]
             if source.parent != snapshots or source.name in ("", "..") or source.is_symlink():
                 raise ValueError("Invalid snapshot path")
-            if any(p.is_symlink() for p in source.rglob("*")):
+            if any(
+                p.is_symlink()
+                for p in source.rglob("*")
+                if ".git" not in p.relative_to(source).parts
+            ):
                 raise ValueError("Use source snapshots without symlinks")
             shutil.copytree(source, root, ignore=shutil.ignore_patterns(".git"))
         tools = [

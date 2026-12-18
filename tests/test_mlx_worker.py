@@ -1313,3 +1313,65 @@ def test_mlx_parser_handles_single_character_chunks_and_malformed_calls():
     assert [call["function"]["name"] for call in calls] == ["first", "second"]
     assert "".join(d.get("reasoning_content", "") for d in deltas) == "plan"
     assert "".join(d.get("content", "") for d in deltas) == "<tool_call>invalid</tool_call>tail<"
+
+
+def test_mlx_parser_handles_multi_xml_null_args_empty_unclosed_and_prose_prefix():
+    from drove.workers.mlx_worker import _ChatStreamParser, _extract_tool_schemas
+
+    schemas = _extract_tool_schemas(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "properties": {
+                            "path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "flag": {"type": ["boolean", "null"]},
+                        }
+                    },
+                },
+            }
+        ]
+    )
+    parser = _ChatStreamParser(parse_tools=True, tool_schemas=schemas)
+    raw = (
+        "Prose mentioning <tool_call> tag then "
+        '<tool_call>{"name":"ping","arguments":null}</tool_call>'
+        "<tool_call>"
+        "<function=read_file><parameter=path>123</parameter><parameter=flag>True</parameter></function>"
+        "<function=read_file><parameter=path>456</parameter><parameter=flag>False</parameter></function>"
+        "</tool_call>"
+        "<tool_call>"
+    )
+    deltas = [d for ch in raw for d in parser.feed(ch)] + parser.flush()
+    calls = [c for d in deltas for c in d.get("tool_calls", [])]
+    assert [c["function"]["name"] for c in calls] == ["ping", "read_file", "read_file"]
+    assert json.loads(calls[0]["function"]["arguments"]) == {}
+    assert json.loads(calls[1]["function"]["arguments"]) == {"path": "123", "flag": True}
+    assert json.loads(calls[2]["function"]["arguments"]) == {"path": "456", "flag": False}
+    content = "".join(d.get("content", "") for d in deltas)
+    assert "Prose mentioning <tool_call> tag then " in content
+    assert content.endswith("<tool_call>")
+
+
+def test_mlx_chat_template_kwargs_not_gated_on_tools_and_filters_reserved():
+    from drove.workers.mlx_worker import MlxLmRuntime
+
+    seen: list[dict[str, Any]] = []
+
+    class FakeTokenizer:
+        chat_template = "{% if enable_thinking %}<think>{% endif %}"
+
+        def apply_chat_template(self, messages, **kwargs):
+            seen.append(kwargs)
+            return [1, 2, 3]
+
+    rt = MlxLmRuntime.__new__(MlxLmRuntime)
+    rt._tokenizer = FakeTokenizer()
+    tokens = rt._apply_chat_template(
+        [{"role": "user", "content": "hi"}],
+        chat_template_kwargs={"enable_thinking": False, "tokenize": False, "chat_template": "evil"},
+    )
+    assert tokens == [1, 2, 3]
+    assert seen == [{"tokenize": True, "add_generation_prompt": True, "enable_thinking": False}]

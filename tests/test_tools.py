@@ -1422,3 +1422,84 @@ def test_read_file_totals_at_eof(tmp_path, text, offset, total):
     path.write_text(text)
     result = execute_tool("read_file", json.dumps({"path": str(path), "offset": offset}))
     assert result.endswith(f"[total lines: {total}]")
+
+
+def test_edit_file_fuzzy_deletion_omits_stray_blank_line(tmp_path: Path) -> None:
+    target = tmp_path / "sample.py"
+    target.write_text("a = 1\nb = 2  \nc = 3\n", encoding="utf-8")
+    ctx = ToolContext(cwd=tmp_path)
+    res = execute_tool(
+        "edit_file",
+        json.dumps({"path": "sample.py", "old_string": "b = 2\n", "new_string": ""}),
+        context=ctx,
+    )
+    assert not isinstance(res, ToolFailure), res
+    assert target.read_text(encoding="utf-8") == "a = 1\nc = 3\n"
+
+
+def test_edit_file_stage3_preserves_tab_indentation(tmp_path: Path) -> None:
+    target = tmp_path / "Makefile"
+    target.write_text("all:\n\t\techo old\n\t\techo keep\n", encoding="utf-8")
+    ctx = ToolContext(cwd=tmp_path)
+    res = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": "Makefile",
+                "old_string": "    echo old\n    echo keep",
+                "new_string": "    echo new\n    echo keep",
+            }
+        ),
+        context=ctx,
+    )
+    assert not isinstance(res, ToolFailure), res
+    assert target.read_text(encoding="utf-8") == "all:\n\t\techo new\n\t\techo keep\n"
+
+
+def test_read_file_counts_final_line_without_trailing_newline(tmp_path: Path) -> None:
+    target = tmp_path / "no_nl.txt"
+    target.write_text("".join(f"line {i}\n" for i in range(1, 201)) + "line 201", encoding="utf-8")
+    res = execute_tool(
+        "read_file", json.dumps({"path": "no_nl.txt"}), context=ToolContext(cwd=tmp_path)
+    )
+    assert "[more lines: showing 1-200 of 201; continue with offset=200]" in res
+
+
+def test_search_files_accepts_single_file_path(tmp_path: Path) -> None:
+    target = tmp_path / "mod.py"
+    target.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    res = execute_tool(
+        "search_files",
+        json.dumps({"path": "mod.py", "content_query": "alpha"}),
+        context=ToolContext(cwd=tmp_path),
+    )
+    assert "mod.py:1: def alpha():" in res
+
+
+def test_file_staleness_check_resolves_dotdot_paths(tmp_path: Path) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    target = sub / "a.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    ctx = ToolContext(cwd=tmp_path)
+    assert not isinstance(
+        execute_tool("read_file", json.dumps({"path": "sub/a.py"}), context=ctx), ToolFailure
+    )
+    target.write_text("x = 999\n", encoding="utf-8")
+    res = execute_tool(
+        "edit_file",
+        json.dumps({"path": "sub/../sub/a.py", "old_string": "x = 999", "new_string": "x = 2"}),
+        context=ctx,
+    )
+    assert isinstance(res, ToolFailure)
+    assert "changed since the last read or edit" in res
+
+
+def test_tools_reject_nul_bytes_in_path_and_workdir(tmp_path: Path) -> None:
+    ctx = ToolContext(cwd=tmp_path)
+    r1 = execute_tool("read_file", json.dumps({"path": "a\x00b.txt"}), context=ctx)
+    r2 = execute_tool(
+        "shell_execute", json.dumps({"command": "echo hi", "workdir": "sub\x00dir"}), context=ctx
+    )
+    assert isinstance(r1, ToolFailure) and "NUL" in r1
+    assert isinstance(r2, ToolFailure) and "NUL" in r2

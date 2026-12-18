@@ -653,3 +653,23 @@ def test_command_groups_are_exact_local_and_scoped(tree):
     assert decide("shell_execute", '{"command":"git status","workdir":".."}', ctx).prompt
     assert not command_grants(cwd, groups, True)
     assert command_grants(cwd, ["pytest"], False)
+
+
+def test_explore_codebase_on_single_file_scopes_grant_to_that_file(tree) -> None:
+    target = tree["outside"] / "secret.txt"
+    target.write_text("secret")
+    ctx = PolicyContext(cwd=tree["cwd"], remote_endpoint=False)
+    dec = decide("explore_codebase", json.dumps({"path": str(target), "question": "q"}), ctx)
+    assert dec.prompt and dec.grant == Grant("explore_codebase", directory=str(target.resolve()))
+    roots = read_roots("explore_codebase", ctx, dec.grant)
+    assert target.resolve() in roots
+    assert tree["outside"].resolve() not in roots
+
+
+def test_permissions_modal_renders_explore_codebase_grant(tree) -> None:
+    from drove.permissions import PermissionsModal
+
+    grant = Grant("explore_codebase", directory=str(tree["outside"]))
+    modal = PermissionsModal(frozenset({grant}), False, tree["cwd"], False)
+    row = modal._row(grant)
+    assert "Explore codebase" in row

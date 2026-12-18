@@ -257,6 +257,12 @@ def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | No
             body.append(f"… (+{len(new_lines) - DIFF_MAX_LINES} more lines)\n")
         return stat, "".join(header + body).rstrip("\n")
 
+    return _format_unified_diff(old_lines, new_lines, display)
+
+
+def _format_unified_diff(
+    old_lines: list[str], new_lines: list[str], display: str
+) -> tuple[str, str]:
     diff_iter = list(
         difflib.unified_diff(
             old_lines,
@@ -268,7 +274,6 @@ def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | No
     )
     if not diff_iter:
         return "unchanged", f"--- a/{display}\n+++ b/{display}\n(no changes)"
-
     added = sum(1 for line in diff_iter if line.startswith("+") and not line.startswith("+++"))
     removed = sum(1 for line in diff_iter if line.startswith("-") and not line.startswith("---"))
     stat = f"+{added} -{removed}"
@@ -315,33 +320,16 @@ def compute_edit_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | Non
     except _Refused:
         return None
 
-    diff_iter = list(
-        difflib.unified_diff(
-            old_lines,
-            updated.splitlines(keepends=True),
-            fromfile=f"a/{display}",
-            tofile=f"b/{display}",
-            n=3,
-        )
-    )
-    if not diff_iter:
-        return "unchanged", f"--- a/{display}\n+++ b/{display}\n(no changes)"
-    added = sum(1 for line in diff_iter if line.startswith("+") and not line.startswith("+++"))
-    removed = sum(1 for line in diff_iter if line.startswith("-") and not line.startswith("---"))
-    stat = f"+{added} -{removed}"
-    shown = [line if line.endswith("\n") else line + "\n" for line in diff_iter[:DIFF_MAX_LINES]]
-    if len(diff_iter) > DIFF_MAX_LINES:
-        shown.append(f"… (+{len(diff_iter) - DIFF_MAX_LINES} more diff lines)\n")
-    return stat, "".join(shown).rstrip("\n")
+    return _format_unified_diff(old_lines, updated.splitlines(keepends=True), display)
 
 
 def read_outcome(result: str) -> str:
     """Count file content only, excluding pagination and truncation notices."""
     if is_masked_tool_output(result):
         return "removed"
-    if result.endswith(TRUNCATION_NOTICE):
+    if TRUNCATION_NOTICE in result:
         return "truncated"
-    content = re.sub(r"\n\[more lines: [^\]]+\]\Z", "", result)
+    content = re.sub(r"(?:^|\n)\[(?:more|total) lines: [^\]]+\]\Z", "", result)
     count = len(content.splitlines())
     return f"{count} line{'s' if count != 1 else ''}"
 

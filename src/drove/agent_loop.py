@@ -306,7 +306,9 @@ class AgentLoop:
             self.history, self.plan_mode, self.session, self.run.sessions_dir
         )
         options = dict(self.request_options)
-        if not self.plan_mode and self.external and self.external.definitions:
+        if not allow_tools:
+            options.pop("tools", None)
+        elif not self.plan_mode and self.external and self.external.definitions:
             options["tools"] = [*TOOL_DEFINITIONS, *self.external.definitions]
         stream = self.stream(
             base_url=self.run.base_url,
@@ -441,16 +443,25 @@ class AgentLoop:
             background_owner=owner,
         )
         if name == "explore_codebase":
-            return await run_explore_subagent(
-                arguments,
-                context,
-                base_url=base_url,
-                model=model,
-                api_key=api_key,
-                request_options=options,
-                stream=stream,
-                execute=execute,
+            explore_task = asyncio.create_task(
+                run_explore_subagent(
+                    arguments,
+                    context,
+                    base_url=base_url,
+                    model=model,
+                    api_key=api_key,
+                    request_options=options,
+                    stream=stream,
+                    execute=execute,
+                )
             )
+            if track:
+                track(explore_task)
+            try:
+                return await explore_task
+            finally:
+                if track:
+                    track(None)
         task = asyncio.create_task(
             asyncio.to_thread(
                 execute,
@@ -713,6 +724,16 @@ class AgentLoop:
             self.finish_tool_history(self)
             raise
 
+    def _can_run_shell(self) -> bool:
+        if self.plan_mode:
+            return False
+        return (
+            self.approve is not None
+            or self.run.skip_permissions
+            or self.policy.allow_all
+            or any(g.tool == "shell_execute" for g in self.policy.grants)
+        )
+
     async def _turn(self) -> None:
         if self.context_length is None and (self.run.auto_compact or self.approve):
             self.context_length = await self.context_size(
@@ -726,6 +747,7 @@ class AgentLoop:
 
         async def advance() -> None:
             self.save()
+            self._new_record()
             if (
                 self.run.auto_compact
                 and not self.compact_failed
@@ -736,8 +758,8 @@ class AgentLoop:
                     masking_threshold(self.run.auto_compact_threshold),
                 )
             ):
-                await self._compact()
-            self._new_record()
+                if await self._compact():
+                    self.save()
 
         await self.drive_turn(
             self,
@@ -747,6 +769,7 @@ class AgentLoop:
             advance=advance,
             stopped=lambda: self.interrupted,
             finished=lambda: self.stop_reason != "end_turn",
+            can_run_shell=self._can_run_shell(),
         )
         self.reply = self.record["content"]
 
@@ -760,6 +783,7 @@ class AgentLoop:
         advance: Callable[[], Awaitable[None]],
         stopped: Callable[[], bool],
         finished: Callable[[], bool],
+        can_run_shell: bool = True,
     ) -> None:
         """Own call ordering, history and verification across all chat front ends."""
         nudged = False
@@ -772,7 +796,7 @@ class AgentLoop:
                 commit()
                 if nudged:
                     return
-                reminder = await state.verification.reminder()
+                reminder = await state.verification.reminder(can_run_shell=can_run_shell)
                 if not reminder:
                     return
                 nudged = True
@@ -844,13 +868,17 @@ async def run_explore_subagent(
         sessions_dir=context.cwd,  # The child never persists its session.
         api_key=api_key,
         system_prompt=_EXPLORE_SYSTEM_PROMPT,
+        auto_compact=True,
         request_options={**(request_options or {}), "tools": EXPLORE_TOOL_DEFINITIONS},
     )
     child = _ExploreLoop(run, _SilentOutput(), stream=stream, execute=execute)
     child.context = ToolContext(
         cwd=context.cwd, read_roots=context.read_roots, stop=context.stop, write_roots=()
     )
-    await child.prompt(run.task)
+    try:
+        await child.prompt(run.task)
+    except Exception as exc:
+        return ToolFailure(f"Error: explore_codebase failed: {_chat_error(exc, base_url)}")
     return child.reply.strip() or "(Subagent finished without returning findings.)"
 
 
@@ -882,9 +910,9 @@ class _ExploreLoop(AgentLoop):
             {
                 "role": "user",
                 "content": "Limit reached. Summarise findings with file paths and lines.",
+                "automated_check": True,
             }
         )
-        self.request_options.pop("tools", None)
         await self._stream(allow_tools=False)
         return {}
 

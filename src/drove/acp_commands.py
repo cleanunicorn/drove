@@ -72,7 +72,7 @@ class SlashCommands:
             msg.get("role") != "system" for msg in self.agent.history
         )
 
-    def _sync_context(self) -> None:
+    def _sync_context(self, *, save: bool = True) -> None:
         skills = self.project.skills(include_project=self.include_project)
         roots = tuple(dict.fromkeys(skill.directory for skill in skills))
         self.agent.policy = replace(self.agent.policy, skill_roots=roots)
@@ -84,10 +84,11 @@ class SlashCommands:
             updated = [{"role": "system", "content": content}] if content else []
             if updated != self.agent.history:
                 self.agent.history = updated
-                self.agent.save()
+                if save:
+                    self.agent.save()
 
-    async def advertise(self) -> None:
-        self._sync_context()
+    async def advertise(self, *, save: bool = True) -> None:
+        self._sync_context(save=save)
         commands: list[dict[str, Any]] = []
         for name, (description, hint) in _BUILTINS.items():
             commands.append(
@@ -195,19 +196,27 @@ class SlashCommands:
             used = _context_used(self.agent.last_usage)
             limit = self.agent.context_length
             context = f"{used if used is not None else 'unknown'} of {limit or 'unknown'}"
+            plan = "on (read-only)" if self.agent.plan_mode else "off"
             return (
                 f"Model: {self.run.model}\nSession: {self.chat.id}\nDirectory: {self.run.cwd}\n"
-                f"Endpoint: {self.run.base_url}\nContext tokens: {context}\n{self._auto()}"
+                f"Endpoint: {self.run.base_url}\nContext tokens: {context}\n"
+                f"Plan mode: {plan}\n{self._auto()}"
             )
         if name == "permissions":
+            plan_prefix = (
+                "Plan mode is active (read-only: write_file, edit_file, shell_execute, and"
+                " MCP tools are blocked). "
+                if self.agent.plan_mode
+                else ""
+            )
             if self.run.skip_permissions:
-                return "All tool calls run without approval."
+                return f"{plan_prefix}All tool calls run without approval."
             mode = (
                 "Workspace file edits auto-approved; other tool approvals enabled."
                 if self.run.accept_edits
                 else "Tool approvals enabled."
             )
-            return f"{mode} {len(self.agent.policy.grants)} active grants."
+            return f"{plan_prefix}{mode} {len(self.agent.policy.grants)} active grants."
         if name == "plan":
             token = arg.lower()
             if token not in ("", "on", "off"):

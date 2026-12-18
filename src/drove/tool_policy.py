@@ -446,11 +446,7 @@ def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext) -> Decisio
         return _NO_PROMPT
     try:
         target = resolve_path(value, ctx.cwd)
-        scope = (
-            target.parent
-            if name in {"read_file", "explore_codebase"} and not target.is_dir()
-            else target
-        )
+        scope = target.parent if name == "read_file" and not target.is_dir() else target
     except OSError, RuntimeError:
         return Decision(prompt=True, reason=f"Could not resolve {value!r}.")
     grant = Grant(name, directory=str(scope))

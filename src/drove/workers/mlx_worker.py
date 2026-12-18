@@ -402,16 +402,29 @@ class MlxLmRuntime:
             extra: dict[str, Any] = {}
             if tools and supports_tools:
                 extra["tools"] = tools
-            if chat_template_kwargs and supports_tools:
-                extra.update(chat_template_kwargs)
+            if chat_template_kwargs:
+                extra.update(_filter_chat_template_kwargs(chat_template_kwargs))
             try:
                 tokens = self._tokenizer.apply_chat_template(
                     prepared, tokenize=True, add_generation_prompt=True, **extra
                 )
             except TypeError:
-                tokens = self._tokenizer.apply_chat_template(
-                    prepared, tokenize=True, add_generation_prompt=True
-                )
+                if "tools" in extra and len(extra) > 1:
+                    try:
+                        tokens = self._tokenizer.apply_chat_template(
+                            prepared,
+                            tokenize=True,
+                            add_generation_prompt=True,
+                            tools=extra["tools"],
+                        )
+                    except TypeError:
+                        tokens = self._tokenizer.apply_chat_template(
+                            prepared, tokenize=True, add_generation_prompt=True
+                        )
+                else:
+                    tokens = self._tokenizer.apply_chat_template(
+                        prepared, tokenize=True, add_generation_prompt=True
+                    )
             return [int(t) for t in tokens]
         rendered = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
         return self.encode_text(rendered + "\nassistant:")
@@ -678,7 +691,7 @@ async def _read_json_object(request: Request) -> dict[str, Any]:
     return body
 
 
-async def _tokenize(lock: asyncio.Lock, fn: Callable[[], list[int]]) -> list[int]:
+async def _tokenize[T](lock: asyncio.Lock, fn: Callable[[], T]) -> T:
     """Tokenize off the event loop, one request at a time; template rejections are HTTP 400."""
     try:
         async with lock:
@@ -783,6 +796,32 @@ def _timings(last: GenerationStep, elapsed: float) -> dict[str, float | int]:
     }
 
 
+_RESERVED_CHAT_TEMPLATE_KWARGS = frozenset(
+    {
+        "conversation",
+        "tools",
+        "documents",
+        "chat_template",
+        "add_generation_prompt",
+        "continue_final_message",
+        "tokenize",
+        "padding",
+        "truncation",
+        "max_length",
+        "return_tensors",
+        "return_dict",
+        "return_assistant_tokens_mask",
+        "tokenizer_kwargs",
+    }
+)
+
+
+def _filter_chat_template_kwargs(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    return {k: v for k, v in raw.items() if k not in _RESERVED_CHAT_TEMPLATE_KWARGS}
+
+
 _XML_FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
 _XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.DOTALL)
 
@@ -830,6 +869,25 @@ def _call_format_chat(
     return engine.format_chat(messages, **kw)
 
 
+def _schema_type(spec: dict[str, Any]) -> str | None:
+    raw_type = spec.get("type")
+    if isinstance(raw_type, str):
+        return None if raw_type == "null" else raw_type
+    if isinstance(raw_type, list):
+        for item in raw_type:
+            if isinstance(item, str) and item != "null":
+                return item
+    for union_key in ("anyOf", "oneOf"):
+        variants = spec.get(union_key)
+        if isinstance(variants, list):
+            for variant in variants:
+                if isinstance(variant, dict):
+                    resolved = _schema_type(variant)
+                    if resolved is not None:
+                        return resolved
+    return None
+
+
 def _extract_tool_schemas(raw_tools: Any) -> dict[tuple[str, str], str]:
     schemas: dict[tuple[str, str], str] = {}
     if not isinstance(raw_tools, list):
@@ -845,8 +903,10 @@ def _extract_tool_schemas(raw_tools: Any) -> dict[tuple[str, str], str]:
         if not isinstance(name, str) or not isinstance(props, dict):
             continue
         for p_name, spec in props.items():
-            if isinstance(spec, dict) and isinstance(spec.get("type"), str):
-                schemas[(name, p_name)] = spec["type"]
+            if isinstance(spec, dict):
+                resolved = _schema_type(spec)
+                if resolved is not None:
+                    schemas[(name, p_name)] = resolved
     return schemas
 
 
@@ -865,6 +925,12 @@ def _strip_single_outer_newline(text: str) -> str:
 def _coerce_xml_param(value: str, expected_type: str | None) -> Any:
     if expected_type == "string":
         return value
+    if expected_type == "boolean":
+        low = value.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
     if expected_type in {"integer", "number", "boolean", "array", "object"}:
         try:
             return json.loads(value.strip())
@@ -880,9 +946,9 @@ def _coerce_xml_param(value: str, expected_type: str | None) -> Any:
     return value
 
 
-def _parse_single_tool_call(
+def _parse_tool_calls(
     raw_inner: str, tool_schemas: dict[tuple[str, str], str]
-) -> tuple[str, str] | None:
+) -> list[tuple[str, str]]:
     stripped = raw_inner.strip()
     if stripped.startswith("```"):
         lines = stripped.splitlines()
@@ -893,20 +959,27 @@ def _parse_single_tool_call(
     except ValueError:
         obj = None
     if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"].strip():
-        raw_args = obj.get("arguments", obj.get("parameters", {}))
+        raw_args = obj.get("arguments")
+        if raw_args is None:
+            raw_args = obj.get("parameters")
+        if raw_args is None:
+            raw_args = {}
         args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
-        return obj["name"].strip(), args_str
+        return [(obj["name"].strip(), args_str)]
 
-    xml_match = _XML_FUNC_RE.search(raw_inner)
-    if xml_match is not None:
-        func_name = xml_match.group(1).strip()
-        args_dict: dict[str, Any] = {}
-        for pm in _XML_PARAM_RE.finditer(xml_match.group(2)):
-            p_name = pm.group(1).strip()
-            p_val = _strip_single_outer_newline(pm.group(2))
-            args_dict[p_name] = _coerce_xml_param(p_val, tool_schemas.get((func_name, p_name)))
-        return func_name, json.dumps(args_dict)
-    return None
+    matches = list(_XML_FUNC_RE.finditer(raw_inner))
+    if matches and not raw_inner[: matches[0].start()].strip():
+        calls: list[tuple[str, str]] = []
+        for xml_match in matches:
+            func_name = xml_match.group(1).strip()
+            args_dict: dict[str, Any] = {}
+            for pm in _XML_PARAM_RE.finditer(xml_match.group(2)):
+                p_name = pm.group(1).strip()
+                p_val = _strip_single_outer_newline(pm.group(2))
+                args_dict[p_name] = _coerce_xml_param(p_val, tool_schemas.get((func_name, p_name)))
+            calls.append((func_name, json.dumps(args_dict)))
+        return calls
+    return []
 
 
 def _partial_tag_suffix(text: str, tags: tuple[str, ...]) -> int:
@@ -1003,38 +1076,51 @@ class _ChatStreamParser:
                     self._buf = self._buf[pos + len("</tool_call>") :]
                     self._trim_leading_newline = True
                     self._state = "text"
-                    deltas.append(self._emit_tool_or_text(raw_inner, closed=True))
+                    deltas.extend(self._emit_tool_or_text(raw_inner, closed=True))
                     continue
                 break
 
         return deltas
 
-    def _emit_tool_or_text(self, raw_inner: str, *, closed: bool) -> dict[str, Any]:
-        parsed = _parse_single_tool_call(raw_inner, self._tool_schemas)
-        if parsed is not None:
-            name, args_json = parsed
-            tc = {
-                "index": self._tool_index,
-                "id": f"call_{uuid.uuid4().hex[:16]}",
-                "type": "function",
-                "function": {"name": name, "arguments": args_json},
-            }
-            self._tool_index += 1
+    def _emit_tool_or_text(self, raw_inner: str, *, closed: bool) -> list[dict[str, Any]]:
+        parsed = _parse_tool_calls(raw_inner, self._tool_schemas)
+        if parsed:
+            tcs: list[dict[str, Any]] = []
+            for name, args_json in parsed:
+                tcs.append(
+                    {
+                        "index": self._tool_index,
+                        "id": f"call_{uuid.uuid4().hex[:16]}",
+                        "type": "function",
+                        "function": {"name": name, "arguments": args_json},
+                    }
+                )
+                self._tool_index += 1
             self.has_tool_calls = True
-            return {"tool_calls": [tc]}
+            return [{"tool_calls": tcs}]
+        nested = raw_inner.find("<tool_call>")
+        if nested != -1:
+            prefix = f"<tool_call>{raw_inner[:nested]}"
+            rest = raw_inner[nested + len("<tool_call>") :]
+            return [{"content": prefix}, *self._emit_tool_or_text(rest, closed=closed)]
         suffix = "</tool_call>" if closed else ""
-        return {"content": f"<tool_call>{raw_inner}{suffix}"}
+        return [{"content": f"<tool_call>{raw_inner}{suffix}"}]
 
     def flush(self) -> list[dict[str, Any]]:
         self._consume_leading_newline()
         if not self._buf:
+            if self._state == "tool_call":
+                self._state = "text"
+                return [{"content": "<tool_call>"}]
             return []
         rem = self._buf
         self._buf = ""
         if self._state == "think":
+            self._state = "text"
             return [{"reasoning_content": rem}]
         if self._state == "tool_call":
-            return [self._emit_tool_or_text(rem, closed=False)]
+            self._state = "text"
+            return self._emit_tool_or_text(rem, closed=False)
         return [{"content": rem}]
 
 
@@ -1161,15 +1247,16 @@ def create_mlx_app(
             else None
         )
         parsed = parse_sampling(body, ("max_tokens", "max_completion_tokens"))
-        prompt_tokens = await _tokenize(
-            tokenize_lock,
-            lambda: _call_format_chat(
+
+        def _encode_and_check_think() -> tuple[list[int], bool]:
+            tokens = _call_format_chat(
                 engine, messages, tools=raw_tools, chat_template_kwargs=raw_tmpl_kw
-            ),
-        )
+            )
+            opens_think_fn = getattr(engine, "prompt_opens_think", None)
+            return tokens, bool(callable(opens_think_fn) and opens_think_fn(tokens))
+
+        prompt_tokens, initial_think = await _tokenize(tokenize_lock, _encode_and_check_think)
         params = build_params(parsed, len(prompt_tokens), DEFAULT_CHAT_MAX_TOKENS)
-        opens_think_fn = getattr(engine, "prompt_opens_think", None)
-        initial_think = bool(callable(opens_think_fn) and opens_think_fn(prompt_tokens))
         parse_tools = bool(raw_tools)
         tool_schemas = _extract_tool_schemas(raw_tools)
 

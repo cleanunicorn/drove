@@ -673,10 +673,10 @@ def test_headless_accept_edits_writes_inside_workspace_only(env, tmp_path: Path)
         _call("write_file", {"path": str(outside), "content": "nope"}, "c3"),
         _call("shell_execute", {"command": "echo hi"}, "c4"),
         _text("Completed workspace edits"),
-        _text("Verification was unavailable."),
     )
     result = _invoke(env, stream, "m", "--accept-edits", "-p", "edit notes")
     assert result.exit_code == 0, result.stderr
+    assert result.stdout == "Completed workspace edits\n"
     assert (work / "notes.txt").read_text() == "beta\n"
     assert not outside.exists()
     final_msgs = stream.requests[-1]
@@ -765,7 +765,7 @@ def test_verification_reminder_sent_only_once(env):
         _text("Done"),
         _text("No tests available."),
     )
-    result = _invoke(env, stream, "m", "--accept-edits", "-p", "edit")
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "edit")
     assert result.exit_code == 0
     assert len(stream.requests) == 4
     assert stream.requests[3][-1]["automated_check"]
@@ -811,3 +811,27 @@ def test_new_edit_after_check_reopens_verification(env):
     result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "edit")
     assert result.exit_code == 0, result.stderr
     assert stream.requests[-1][-1]["content"].startswith("[Verification]")
+
+
+def test_explore_codebase_error_returns_tool_failure_without_crashing_parent(env) -> None:
+    calls = 0
+
+    async def flaky_stream(**kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "p1",
+                "name": "explore_codebase",
+                "arguments": json.dumps({"question": "Where is main?"}),
+            }
+            return
+        if calls == 2:
+            raise RuntimeError("backend 503")
+        yield {"kind": "content", "chunk": "Recovered after explore failure."}
+
+    result = _invoke(env, flaky_stream, "m", "-p", "find main")
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == "Recovered after explore failure.\n"

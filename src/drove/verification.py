@@ -22,10 +22,11 @@ def _verification_command(call: dict[str, str]) -> bool:
         return False
     return bool(
         re.search(
-            r"(?:^|&&|;|\|\|)\s*(?:uv run |poetry run |python[0-9.]* -m )?"
-            r"(?:pytest|unittest|ruff check|mypy|go test|cargo (?:test|check)"
-            r"|make (?:test|check|lint)"
-            r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check)(?:\s|$)",
+            r"(?:^|&&|;|\|\|)\s*(?:uv run |poetry run |npx |bunx |python[0-9.]* -m )?"
+            r"(?:pytest|unittest|ruff check|mypy|pyright|flake8|vitest|jest|tsc|eslint"
+            r"|go test|cargo (?:test|check)|make (?:test|check|lint)"
+            r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check"
+            r"|python[0-9.]* [^\s]*test[^\s]*)(?:\s|$)",
             str(args.get("command", "")),
         )
     )
@@ -71,7 +72,7 @@ class TurnVerification:
             pass
         return result
 
-    async def reminder(self) -> str | None:
+    async def reminder(self, *, can_run_shell: bool = True) -> str | None:
         if self.touched:
             errors = await asyncio.to_thread(
                 lambda: [
@@ -80,7 +81,7 @@ class TurnVerification:
             )
             if errors:
                 return "[Automated syntax check] " + " ".join(errors)
-        if self.needs_check:
+        if self.needs_check and can_run_shell:
             return (
                 "[Verification] Files changed without a subsequent check. "
                 "Run a focused check if permitted, or explain what remains unverified."

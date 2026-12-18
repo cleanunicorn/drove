@@ -28,7 +28,11 @@ from drove.compaction import past_threshold
 from drove.config import Config, add_allowed_tool, load_config
 from drove.sessions import find_session, relocate_session
 from drove.tool_policy import Decision, join_tool_path, parse_grants
-from drove.tools import stop_background_tasks
+from drove.tools import (
+    _Refused,
+    parse_edit_specs,
+    stop_background_tasks,
+)
 from drove.tui.previews import _context_used
 from drove.tui.stream import ContextOverflowError, _chat_error
 
@@ -72,19 +76,16 @@ def _tool(cwd: Path, id: str, name: str, arguments: str) -> Json:
             info["locations"] = [{"path": path}]
             if name == "write_file" and isinstance(args.get("content"), str):
                 info["content"] = [{"type": "diff", "path": path, "newText": args["content"]}]
-            elif (
-                name == "edit_file"
-                and isinstance(args.get("old_string"), str)
-                and isinstance(args.get("new_string"), str)
-            ):
-                info["content"] = [
-                    {
-                        "type": "diff",
-                        "path": path,
-                        "oldText": args["old_string"],
-                        "newText": args["new_string"],
-                    }
-                ]
+            elif name == "edit_file":
+                try:
+                    specs = parse_edit_specs(args)
+                except _Refused:
+                    specs = []
+                if specs:
+                    info["content"] = [
+                        {"type": "diff", "path": path, "oldText": old, "newText": new}
+                        for old, new, _ in specs
+                    ]
         detail = args.get("command") or args.get("question") or path or args.get("url")
         if isinstance(detail, str):
             info["title"] = f"{name} {detail}"
@@ -306,10 +307,13 @@ class Conversation:
 
 
 class Server:
-    def __init__(self, path: Path, skip: bool, *, accept_edits: bool = False) -> None:
+    def __init__(
+        self, path: Path, skip: bool, *, accept_edits: bool = False, plan_mode: bool = False
+    ) -> None:
         self.path = path
         self.skip = skip
         self.accept_edits = accept_edits
+        self.plan_mode = plan_mode
         self.sessions: dict[str, Conversation] = {}
         self.opening: set[str] = set()
         self.conn: Connection
@@ -348,6 +352,7 @@ class Server:
             grants=parse_grants(config.allowed_tools),
             skip_permissions=self.skip,
             accept_edits=self.accept_edits,
+            plan_mode=self.plan_mode,
             ruff_check=config.chat_ruff_check,
             command_groups=tuple(config.chat_command_groups.get(str(cwd), ())),
             snapshots_dir=config.snapshots_dir if config.snapshots else None,
@@ -366,11 +371,16 @@ class Server:
             await chat.tools.start(servers, cwd)
             if method == "session/new":
                 result["sessionId"] = chat.id
+                chat.commands.apply_reasoning()
+                await chat.commands.advertise(save=False)
                 chat.agent.save()
             elif method == "session/load":
                 await chat.replay()
-            chat.commands.apply_reasoning()
-            await chat.commands.advertise()
+                chat.commands.apply_reasoning()
+                await chat.commands.advertise()
+            else:
+                chat.commands.apply_reasoning()
+                await chat.commands.advertise()
         except BaseException:
             await chat.tools.close()
             raise
@@ -432,8 +442,10 @@ class Server:
             raise RequestError(-32602, str(exc)) from exc
 
 
-async def serve(path: Path, skip: bool, *, accept_edits: bool = False) -> None:
-    server = Server(path, skip, accept_edits=accept_edits)
+async def serve(
+    path: Path, skip: bool, *, accept_edits: bool = False, plan_mode: bool = False
+) -> None:
+    server = Server(path, skip, accept_edits=accept_edits, plan_mode=plan_mode)
     reader, writer = await stdio_streams(limit=32 * 1024 * 1024)
     async with Connection(server.handle, writer, reader, listening=False) as conn:
         server.conn = conn

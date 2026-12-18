@@ -697,3 +697,28 @@ def test_verification_prompt_preserves_the_original_turn_when_compacting():
     result = apply_summary(history, cut.span, "gist", cut.carried)
     assert result.history[1]["snapshot"] == history[0]["snapshot"]
     assert result.history[-1]["automated_check"]
+
+
+def test_automatic_mask_avoids_single_observation_thrashing_below_summary_threshold():
+    from drove.compaction import automatic_mask
+
+    # 1 old observation saving ~100 tokens (< 5% of 10,000 = 500) while staying above 70%
+    # should not thrash the prefix KV cache below the 85% summary limit.
+    history = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 500} for i in range(7)] + [
+        {"role": "assistant", "content": "working"}
+    ]
+    assert automatic_mask(history, 7500, 10000, 0.85) is None
+    # Once at the summary threshold, even a small mask is taken to avoid LLM summarization.
+    assert automatic_mask(history, 8500, 10000, 0.85) is not None
+
+
+def test_worth_summarising_ignores_stripped_prior_turn_thinking():
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "short", "thinking": "t" * 5000},
+        {"role": "user", "content": "new question"},
+        {"role": "assistant", "content": "c" * 2000},
+    ]
+    # Span [1:3] has almost no outgoing text once prior-turn thinking is stripped.
+    assert not worth_summarising(history, slice(1, 3))

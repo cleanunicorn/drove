@@ -75,7 +75,7 @@ from drove.compaction import (
     automatic_mask,
     drop_tool_outputs,
     masking_threshold,
-    outgoing_message,
+    outgoing_payload_messages,
     past_threshold,
     pending_tokens,
     revert_compaction,
@@ -376,7 +376,7 @@ def _output_tail(output: str) -> str:
 
 def _request_chars(history: list[dict[str, Any]]) -> int:
     """Characters *history* adds to a request, to scale and extend token estimates."""
-    return len(json.dumps([outgoing_message(m) for m in history], ensure_ascii=False))
+    return len(json.dumps(outgoing_payload_messages(history), ensure_ascii=False))
 
 
 class ChatApp(App[None]):
@@ -1194,7 +1194,10 @@ class ChatApp(App[None]):
                 continuation=(
                     role == "assistant"
                     and position > 0
-                    and self._history[position - 1]["role"] == "tool"
+                    and (
+                        self._history[position - 1]["role"] == "tool"
+                        or bool(self._history[position - 1].get("automated_check"))
+                    )
                     and not msg.get("stopped")
                 ),
                 model=msg_model,
@@ -1409,6 +1412,7 @@ class ChatApp(App[None]):
         elif cmd == "/plan":
             token = arg.lower()
             self._plan_mode = not self._plan_mode if not token else token == "on"
+            self._update_status()
             if self._plan_mode:
                 await self._show_note(
                     "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
@@ -3083,7 +3087,7 @@ class ChatApp(App[None]):
 
     async def _run_tool_call(
         self, turn: ChatTurn, call: dict[str, str], entry: ToolCallEntry | None = None
-    ) -> str | None:
+    ) -> str:
         diff_fn = (
             compute_write_diff
             if call["name"] == "write_file"
@@ -3488,7 +3492,15 @@ class ChatApp(App[None]):
                 )
                 self._last_ttft = t_first - t_start if t_first is not None else None
                 self._last_reply_at = datetime.now()
-                self._last_reply_outcome = "Tool calls" if tool_calls else "Ended"
+                self._last_reply_outcome = (
+                    "Max tokens"
+                    if stop_reason == "max_tokens"
+                    else "Refused"
+                    if stop_reason == "refusal"
+                    else "Tool calls"
+                    if tool_calls
+                    else "Ended"
+                )
                 self._update_status()
                 if tool_calls and stop_reason == "end_turn":
                     turn.bubble.add_class("has-tools")
@@ -3505,8 +3517,6 @@ class ChatApp(App[None]):
             async def execute(index: int, call: dict[str, str]) -> tuple[str, str]:
                 entry = entries.get(index)
                 result = await self._run_tool_call(turn, call, entry)
-                if result is None:
-                    raise asyncio.CancelledError
                 self._scroll_to_bottom()
                 return result, entry.state if entry else "done"
 
@@ -3618,6 +3628,8 @@ class ChatApp(App[None]):
             "Ended": ("✓ Finished", "$text-success"),
             "Failed": ("✗ Failed", "$text-error"),
             "Stopped": ("⊘ Stopped", "$text-warning"),
+            "Max tokens": ("⊘ Max tokens", "$text-warning"),
+            "Refused": ("✗ Refused", "$text-error"),
         }.get(self._last_reply_outcome, (self._last_reply_outcome, "$text-muted"))
         parts = [f"{datetime.now():%H:%M:%S}", format_duration(duration)]
         if turn.tool_count:
@@ -4268,6 +4280,8 @@ class ChatApp(App[None]):
             f"Session: {self._session.id}",
             f"Context messages: {len(self._history)}",
             self._project_details(),
+            f"Plan mode: {'on (read-only)' if self._plan_mode else 'off'}",
+            f"Accept edits: {'on (workspace)' if self._accept_edits else 'off'}",
             f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}",
         ]
         context_lines = [f"Context: {context}", f"Auto-compaction: {auto_compact}"]
@@ -4376,7 +4390,13 @@ class ChatApp(App[None]):
             else:
                 self._activity_timer.resume()
         self._update_activity_meta()
-        parts = ["Allow all tools · this conversation"] if self._allow_all else []
+        parts: list[str] = []
+        if self._plan_mode:
+            parts.append("Plan mode (read-only)")
+        if self._allow_all:
+            parts.append("Allow all tools · this conversation")
+        elif self._accept_edits and not self._skip_permissions:
+            parts.append("Accept edits · workspace")
         if self._shell_context:
             count = len(self._shell_context)
             plural = "" if count == 1 else "s"

@@ -521,3 +521,22 @@ async def test_acp_shell_edit_requests_verification(tmp_path, endpoint):
         assert (workspace / "note.txt").read_text() == "edited\n"
         assert len(requests) == 3
         assert requests[-1]["messages"][-1]["content"].startswith("[Verification]")
+
+
+def test_acp_tool_emits_diffs_for_multi_edit(tmp_path: Path) -> None:
+    from drove.acp import _tool
+
+    args = json.dumps(
+        {
+            "path": "a.py",
+            "edits": [
+                {"old_string": "x = 1", "new_string": "x = 2"},
+                {"old_string": "y = 3", "new_string": "y = 4"},
+            ],
+        }
+    )
+    info = _tool(tmp_path, "c1", "edit_file", args)
+    assert info["content"] == [
+        {"type": "diff", "path": str(tmp_path / "a.py"), "oldText": "x = 1", "newText": "x = 2"},
+        {"type": "diff", "path": str(tmp_path / "a.py"), "oldText": "y = 3", "newText": "y = 4"},
+    ]

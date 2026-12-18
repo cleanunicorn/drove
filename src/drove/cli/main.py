@@ -831,6 +831,13 @@ def acp(
             help="Auto-approve write_file and edit_file inside the working directory.",
         ),
     ] = False,
+    plan: Annotated[
+        bool,
+        typer.Option(
+            "--plan",
+            help="Start in read-only plan mode (blocks write_file, edit_file, shell_execute).",
+        ),
+    ] = False,
 ) -> None:
     """Run drove's chat agent over the Agent Client Protocol on stdio."""
     import asyncio
@@ -838,5 +845,10 @@ def acp(
     from drove.acp import serve
 
     asyncio.run(
-        serve(ctx.obj["config_path"], dangerously_skip_permissions, accept_edits=accept_edits)
+        serve(
+            ctx.obj["config_path"],
+            dangerously_skip_permissions,
+            accept_edits=accept_edits,
+            plan_mode=plan,
+        )
     )

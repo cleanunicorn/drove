@@ -26,7 +26,7 @@ async def test_benchmark_checks_edits_and_sums_usage(tmp_path):
     case = bench["CASES"][0]
     args = case, "test", "http://localhost:8080"
     row = await bench["evaluate"](*args, context_length=8192, stream=stream)
-    assert row["passed"] and row["usage"]["completion_tokens"] == 30
+    assert row["passed"] and row["usage"]["completion_tokens"] == 20
     assert row["tool_calls"] == 1
     source = tmp_path / case["instance_id"]
     source.mkdir()
@@ -68,3 +68,18 @@ def test_swe_scoring_distinguishes_empty_patches_from_errors_and_test_failures()
         "incomplete",
     ]
     assert scores[0]["usage"]["total_tokens"] == 23
+
+
+def test_bench_patch_handles_deleted_and_binary_files(tmp_path: Path):
+    before = tmp_path / "before"
+    after = tmp_path / "after"
+    before.mkdir()
+    after.mkdir()
+    (before / "gone.py").write_text("x = 1\n")
+    (before / "bin.dat").write_bytes(b"\xff\xfe\x00")
+    (after / "bin.dat").write_bytes(b"\xff\xfe\x01")
+    (after / "added.py").write_text("y = 2\n")
+    diff = bench["patch"](before, after)
+    assert "--- a/gone.py" in diff and "+++ /dev/null" in diff
+    assert "--- /dev/null" in diff and "+++ b/added.py" in diff
+    assert "bin.dat" not in diff

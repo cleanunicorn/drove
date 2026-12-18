@@ -15,7 +15,7 @@ from markdown_it import MarkdownIt
 
 from drove.compaction import TOOL_OUTPUT_DROPPED
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_output, join_tool_path
-from drove.tools import _clamp_timeout
+from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
 from drove.tui.pane import middle_truncate
 
 TOOL_DENIED = "Error: Tool execution denied by user."
@@ -103,6 +103,15 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
         if isinstance(content, str):
             lines = len(content.splitlines()) or (1 if content else 0)
             return f"{path} ({lines} lines)"
+        return path
+
+    if name == "edit_file" and isinstance(parsed.get("path"), str):
+        path = middle_truncate(" ".join(parsed["path"].split()), 44)
+        if diff_stat:
+            return f"{path} ({diff_stat})"
+        edits = parsed.get("edits")
+        if isinstance(edits, list) and edits:
+            return f"{path} ({len(edits)} edits)"
         return path
 
     if name == "read_file" and isinstance(parsed.get("path"), str):
@@ -253,6 +262,63 @@ def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | No
     return stat, "".join(shown).rstrip("\n")
 
 
+def compute_edit_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | None:
+    """Build a ``(stat, unified_diff)`` preview for ``edit_file`` before disk mutation."""
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_path = parsed.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        specs = parse_edit_specs(parsed)
+    except _Refused:
+        return None
+
+    display = raw_path.strip()
+    in_cwd = False
+    old_lines: list[str] | None = None
+    if cwd is not None:
+        in_cwd, old_lines = _read_safe_cwd_file(raw_path, cwd)
+    if not in_cwd or old_lines is None:
+        body: list[str] = [f"+++ b/{display}\n"]
+        for old, new, _ in specs:
+            body.extend(f"-{ln}\n" for ln in old.splitlines())
+            body.extend(f"+{ln}\n" for ln in new.splitlines())
+        shown = body[:DIFF_MAX_LINES]
+        if len(body) > DIFF_MAX_LINES:
+            shown.append(f"… (+{len(body) - DIFF_MAX_LINES} more lines)\n")
+        return f"{len(specs)} edit{'s' if len(specs) != 1 else ''}", "".join(shown).rstrip("\n")
+
+    original = "".join(old_lines)
+    try:
+        updated = apply_edits_to_text(original, specs, display)
+    except _Refused:
+        return None
+
+    diff_iter = list(
+        difflib.unified_diff(
+            old_lines,
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{display}",
+            tofile=f"b/{display}",
+            n=3,
+        )
+    )
+    if not diff_iter:
+        return "unchanged", f"--- a/{display}\n+++ b/{display}\n(no changes)"
+    added = sum(1 for line in diff_iter if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff_iter if line.startswith("-") and not line.startswith("---"))
+    stat = f"+{added} -{removed}"
+    shown = [line if line.endswith("\n") else line + "\n" for line in diff_iter[:DIFF_MAX_LINES]]
+    if len(diff_iter) > DIFF_MAX_LINES:
+        shown.append(f"… (+{len(diff_iter) - DIFF_MAX_LINES} more diff lines)\n")
+    return stat, "".join(shown).rstrip("\n")
+
+
 def read_outcome(result: str) -> str:
     """Count file content only, excluding pagination and truncation notices."""
     if result == TOOL_OUTPUT_DROPPED:
@@ -284,6 +350,8 @@ def summarize_result(name: str, result: str, *, diff_stat: str | None = None) ->
             return code_line
     if name == "write_file" and diff_stat and result.startswith("Successfully"):
         return f"saved ({diff_stat})"
+    if name == "edit_file" and diff_stat and result.startswith("Successfully"):
+        return f"edited ({diff_stat})"
     flat = " ".join(result.splitlines()).strip()
     if len(flat) > 100:
         return flat[:99] + "…"

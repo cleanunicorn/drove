@@ -1023,3 +1023,179 @@ def test_a_command_that_closed_its_pipes_still_times_out(tmp_path: Path) -> None
     tool_result = _shell("exec >/dev/null 2>&1; sleep 30", timeout=1)
     assert time.monotonic() - started < 5
     assert tool_result == "Error: command timed out after 1 seconds"
+
+
+# ── edit_file: exact, fuzzy, multi-edit, and post-edit syntax sensor ──────────
+
+
+def test_edit_file_exact_single_and_multi_edit_returns_diff(tmp_path: Path) -> None:
+    target = tmp_path / "mod.py"
+    target.write_text("def add(a, b):\n    return a - b\n\ndef mul(a, b):\n    return a * b\n")
+
+    res = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "old_string": "    return a - b",
+                "new_string": "    return a + b",
+            }
+        ),
+    )
+    assert not isinstance(res, ToolFailure)
+    assert res.startswith("Successfully edited")
+    assert "-    return a - b" in res and "+    return a + b" in res
+    assert "return a + b" in target.read_text()
+
+    multi = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "edits": [
+                    {
+                        "old_string": "def add(a, b):",
+                        "new_string": "def add(a: int, b: int) -> int:",
+                    },
+                    {
+                        "old_string": "def mul(a, b):",
+                        "new_string": "def mul(a: int, b: int) -> int:",
+                    },
+                ],
+            }
+        ),
+    )
+    assert not isinstance(multi, ToolFailure)
+    updated = target.read_text()
+    assert "def add(a: int, b: int) -> int:" in updated
+    assert "def mul(a: int, b: int) -> int:" in updated
+
+
+def test_edit_file_rejects_ambiguous_match_with_line_numbers_unless_replace_all(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "dup.py"
+    target.write_text("x = 1\ny = 2\nx = 1\n")
+
+    ambiguous = execute_tool(
+        "edit_file",
+        json.dumps({"path": str(target), "old_string": "x = 1", "new_string": "x = 9"}),
+    )
+    assert isinstance(ambiguous, ToolFailure)
+    assert "2 locations" in ambiguous and "1" in ambiguous and "3" in ambiguous
+    assert target.read_text() == "x = 1\ny = 2\nx = 1\n"
+
+    replaced = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "old_string": "x = 1",
+                "new_string": "x = 9",
+                "replace_all": True,
+            }
+        ),
+    )
+    assert not isinstance(replaced, ToolFailure)
+    assert target.read_text() == "x = 9\ny = 2\nx = 9\n"
+
+
+def test_edit_file_fuzzy_matches_crlf_trailing_spaces_and_shifted_indentation(
+    tmp_path: Path,
+) -> None:
+    crlf = tmp_path / "win.py"
+    crlf.write_bytes(b"def greet():   \r\n    return 'hi'\r\n")
+    res_crlf = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(crlf),
+                "old_string": "def greet():\n    return 'hi'",
+                "new_string": "def greet():\n    return 'hello'",
+            }
+        ),
+    )
+    assert not isinstance(res_crlf, ToolFailure)
+    assert crlf.read_bytes() == b"def greet():\r\n    return 'hello'\r\n"
+
+    indented = tmp_path / "cls.py"
+    indented.write_text(
+        "class Worker:\n"
+        "    def run(self):\n"
+        "        value = self.compute()\n"
+        "        return value + 1\n"
+    )
+    # Model omitted one level of leading indentation in old_string and new_string.
+    res_indent = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(indented),
+                "old_string": "def run(self):\n    value = self.compute()\n    return value + 1",
+                "new_string": "def run(self):\n    value = self.compute()\n    return value + 2",
+            }
+        ),
+    )
+    assert not isinstance(res_indent, ToolFailure)
+    assert indented.read_text() == (
+        "class Worker:\n"
+        "    def run(self):\n"
+        "        value = self.compute()\n"
+        "        return value + 2\n"
+    )
+
+
+def test_edit_file_miss_shows_closest_numbered_lines_and_respects_write_roots(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "app.py"
+    target.write_text("def process_order(order_id):\n    return fetch(order_id)\n")
+
+    miss = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "old_string": "def process_order(id):\n    return load(id)",
+                "new_string": "def process_order(id):\n    return None",
+            }
+        ),
+    )
+    assert isinstance(miss, ToolFailure)
+    assert "not found" in miss
+    assert "1| def process_order(order_id):" in miss
+
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside_res = execute_tool(
+        "edit_file",
+        json.dumps({"path": str(target), "old_string": "fetch", "new_string": "load"}),
+        context=ToolContext(cwd=tmp_path, write_roots=(allowed.resolve(),)),
+    )
+    assert isinstance(outside_res, ToolFailure)
+    assert "outside the approved write directories" in outside_res
+
+
+def test_post_edit_syntax_sensor_warns_on_broken_python_json_and_toml(tmp_path: Path) -> None:
+    py_file = tmp_path / "bad.py"
+    py_file.write_text("def ok():\n    return 1\n")
+    py_res = execute_tool(
+        "edit_file",
+        json.dumps({"path": str(py_file), "old_string": "return 1", "new_string": "return ("}),
+    )
+    assert not isinstance(py_res, ToolFailure)
+    assert "Warning: syntax error" in py_res
+
+    json_res = execute_tool(
+        "write_file",
+        json.dumps({"path": str(tmp_path / "bad.json"), "content": '{"a": }'}),
+    )
+    assert json_res.startswith("Successfully wrote")
+    assert "Warning: syntax error" in json_res
+
+    toml_res = execute_tool(
+        "write_file",
+        json.dumps({"path": str(tmp_path / "bad.toml"), "content": "key = [1, 2"}),
+    )
+    assert toml_res.startswith("Successfully wrote")
+    assert "Warning: syntax error" in toml_res

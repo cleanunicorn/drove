@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import codecs
+import difflib
 import fnmatch
 import io
 import json
@@ -15,6 +17,7 @@ import socket
 import subprocess
 import threading
 import time
+import tomllib
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -68,7 +71,8 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "write_file",
             "description": (
-                "Write content to a file on disk. Creates parent directories automatically."
+                "Create a new file or replace an entire file on disk. Creates parent directories"
+                " automatically. Prefer edit_file when modifying part of an existing file."
             ),
             "parameters": {
                 "type": "object",
@@ -83,6 +87,56 @@ TOOL_DEFINITIONS = [
                     },
                 },
                 "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": (
+                "Make surgical text replacements in an existing file. Pass old_string and"
+                " new_string for one change, or edits for multiple changes in one call."
+                " Returns a unified diff and any syntax warnings."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute or relative path to the file to edit.",
+                    },
+                    "old_string": {
+                        "type": "string",
+                        "description": (
+                            "Existing text to replace (include surrounding lines for uniqueness)."
+                        ),
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "Replacement text.",
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace every occurrence of old_string (default: false).",
+                    },
+                    "edits": {
+                        "type": "array",
+                        "description": (
+                            "Multiple sequential {old_string, new_string, replace_all?} edits."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": {"type": "string"},
+                                "new_string": {"type": "string"},
+                                "replace_all": {"type": "boolean"},
+                            },
+                            "required": ["old_string", "new_string"],
+                        },
+                    },
+                },
+                "required": ["path"],
             },
         },
     },
@@ -291,6 +345,8 @@ def _dispatch(
             return _read_file(args, context)
         elif name == "write_file":
             return _write_file(args, context)
+        elif name == "edit_file":
+            return _edit_file(args, context)
         elif name == "list_files":
             return _list_files(args, context)
         elif name == "shell_execute":
@@ -393,24 +449,352 @@ def _skip_line(f: IO[str]) -> bool:
             return True
 
 
+def _check_write_scope(path: Path, context: ToolContext) -> None:
+    if context.write_roots is not None and not _within_roots(path, context.write_roots):
+        raise _Refused(f"Error: {path} resolves outside the approved write directories")
+
+
+def _check_syntax(path: Path, content: str) -> str | None:
+    """Validate syntax for Python, JSON, and TOML files; return a warning or None."""
+    suffix = path.suffix.lower()
+    if suffix in {".py", ".pyi"}:
+        try:
+            ast.parse(content, filename=str(path))
+        except SyntaxError as exc:
+            loc = f"line {exc.lineno}" if exc.lineno else "unknown line"
+            return (
+                f"Warning: syntax error in {path.name} ({loc}): {exc.msg}. Fix it before finishing."
+            )
+    elif suffix == ".json":
+        try:
+            json.loads(content)
+        except json.JSONDecodeError as exc:
+            return (
+                f"Warning: syntax error in {path.name} (line {exc.lineno}, col {exc.colno}): "
+                f"{exc.msg}. Fix it before finishing."
+            )
+    elif suffix == ".toml":
+        try:
+            tomllib.loads(content)
+        except tomllib.TOMLDecodeError as exc:
+            return f"Warning: syntax error in {path.name}: {exc}. Fix it before finishing."
+    return None
+
+
 def _write_file(args: dict[str, Any], context: ToolContext) -> str:
     path = _path_arg(args, context, "")
     content = args.get("content", "")
     if not isinstance(content, str):
         return ToolFailure("Error: content must be a string")
 
-    def check_scope() -> None:
-        if context.write_roots is not None and not _within_roots(path, context.write_roots):
-            raise _Refused(f"Error: {path} resolves outside the approved write directories")
-
-    check_scope()
+    _check_write_scope(path, context)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        check_scope()
+        _check_write_scope(path, context)
         path.write_text(content, encoding="utf-8")
     except OSError as e:
         return ToolFailure(f"Error writing file: {e}")
-    return f"Successfully wrote {len(content)} bytes to {path}"
+    msg = f"Successfully wrote {len(content)} bytes to {path}"
+    if warning := _check_syntax(path, content):
+        msg += f"\n{warning}"
+    return msg
+
+
+def parse_edit_specs(args: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    """Extract ``(old_string, new_string, replace_all)`` tuples from ``edit_file`` args."""
+    raw_edits = args.get("edits")
+    if raw_edits is not None:
+        if not isinstance(raw_edits, list) or not raw_edits:
+            raise _Refused(
+                "Error: edits must be a non-empty list of {old_string, new_string} objects"
+            )
+        specs: list[tuple[str, str, bool]] = []
+        for item in raw_edits:
+            if not isinstance(item, dict):
+                raise _Refused("Error: each entry in edits must be an object")
+            old = item.get("old_string")
+            new = item.get("new_string")
+            rep = item.get("replace_all", False)
+            if not isinstance(old, str) or not isinstance(new, str) or not isinstance(rep, bool):
+                raise _Refused(
+                    "Error: each edit needs string old_string/new_string and bool replace_all"
+                )
+            if not old:
+                raise _Refused("Error: old_string in edits must not be empty")
+            specs.append((old, new, rep))
+        return specs
+
+    old = args.get("old_string")
+    new = args.get("new_string")
+    rep = args.get("replace_all", False)
+    if not isinstance(old, str) or not isinstance(new, str):
+        raise _Refused("Error: edit_file requires old_string and new_string (or an edits list)")
+    if not isinstance(rep, bool):
+        raise _Refused("Error: replace_all must be a boolean")
+    if not old:
+        raise _Refused("Error: old_string must not be empty; use write_file to create a new file")
+    return [(old, new, rep)]
+
+
+def _leading_spaces(line: str) -> int:
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def _dedent_block(lines: list[str]) -> tuple[int, list[str]]:
+    indents = [_leading_spaces(ln) for ln in lines if ln.strip()]
+    base = min(indents) if indents else 0
+    out: list[str] = []
+    for ln in lines:
+        if not ln.strip():
+            out.append("")
+        else:
+            expanded = ln.expandtabs(4).rstrip(" \t\r\n")
+            out.append(expanded[base:])
+    return base, out
+
+
+def _reindent_lines(lines: list[str], delta: int) -> list[str]:
+    if delta == 0:
+        return lines
+    adjusted: list[str] = []
+    for ln in lines:
+        if not ln.strip():
+            adjusted.append("")
+        elif delta > 0:
+            adjusted.append((" " * delta) + ln)
+        else:
+            remove = min(-delta, len(ln) - len(ln.lstrip(" ")))
+            adjusted.append(ln[remove:])
+    return adjusted
+
+
+def _ambiguous_error(display_path: str, line_numbers: list[int]) -> _Refused:
+    shown = ", ".join(str(n) for n in line_numbers[:10])
+    more = f" (+{len(line_numbers) - 10} more)" if len(line_numbers) > 10 else ""
+    return _Refused(
+        f"Error: old_string matched {len(line_numbers)} locations in {display_path} "
+        f"(lines {shown}{more}). Include more surrounding lines to make it unique, "
+        "or set replace_all=true."
+    )
+
+
+def _closest_snippet(file_lines: list[str], old_lines: list[str]) -> str:
+    if not file_lines:
+        return "(file is empty)"
+    target = [ln.strip() for ln in old_lines if ln.strip()]
+    if not target:
+        end = min(len(file_lines), 10)
+        body = "\n".join(f"{i + 1}| {file_lines[i].rstrip('\r\n')}" for i in range(end))
+        return f"First lines (1-{end}):\n{body}"
+
+    win_len = max(1, min(len(old_lines), len(file_lines)))
+    file_stripped = [ln.strip() for ln in file_lines]
+    # Narrow candidates on large files via exact stripped-line hits before SequenceMatcher.
+    anchors = {ln for ln in target if len(ln) >= 4}
+    candidates: list[int] = []
+    if len(file_lines) > 400 and anchors:
+        for idx, stripped in enumerate(file_stripped):
+            if stripped in anchors:
+                start = max(0, idx - win_len)
+                stop = min(len(file_lines) - win_len + 1, idx + 2)
+                candidates.extend(range(start, stop))
+        candidates = sorted(set(candidates))
+    if not candidates:
+        step = max(1, (len(file_lines) - win_len + 1) // 400)
+        candidates = list(range(0, max(1, len(file_lines) - win_len + 1), step))
+
+    best_idx = 0
+    best_score = -1.0
+    needle = "\n".join(ln.strip() for ln in old_lines)
+    for start in candidates:
+        chunk = "\n".join(file_stripped[start : start + win_len])
+        score = difflib.SequenceMatcher(None, needle, chunk).ratio()
+        if score > best_score:
+            best_score = score
+            best_idx = start
+
+    lo = max(0, best_idx - 2)
+    hi = min(len(file_lines), best_idx + win_len + 2)
+    body = "\n".join(f"{i + 1}| {file_lines[i].rstrip('\r\n')}" for i in range(lo, hi))
+    return f"Closest section (lines {lo + 1}-{hi}):\n{body}"
+
+
+def _apply_one_edit(text: str, old: str, new: str, replace_all: bool, display_path: str) -> str:
+    if old == new:
+        raise _Refused(f"Error: old_string and new_string are identical in {display_path}")
+
+    # Stage 1: Exact substring match.
+    positions: list[int] = []
+    pos = 0
+    while (found := text.find(old, pos)) != -1:
+        positions.append(found)
+        pos = found + len(old)
+    if positions:
+        if len(positions) > 1 and not replace_all:
+            lines = [text.count("\n", 0, p) + 1 for p in positions]
+            raise _ambiguous_error(display_path, lines)
+        return text.replace(old, new) if replace_all else text.replace(old, new, 1)
+
+    crlf_count = text.count("\r\n")
+    lf_only = text.count("\n") - crlf_count
+    eol = "\r\n" if crlf_count > lf_only else "\n"
+
+    file_lines = text.splitlines(keepends=True)
+    old_norm = old.replace("\r\n", "\n")
+    if old_norm.endswith("\n"):
+        old_norm = old_norm[:-1]
+    old_lines = old_norm.split("\n")
+    new_norm = new.replace("\r\n", "\n")
+    if new_norm.endswith("\n") and not old.replace("\r\n", "\n").endswith("\n"):
+        pass
+    elif new_norm.endswith("\n"):
+        new_norm = new_norm[:-1]
+    new_lines = new_norm.split("\n")
+    win = len(old_lines)
+
+    if win <= len(file_lines):
+        # Stage 2: Line-ending and trailing-whitespace normalized match.
+        old_rstripped = [ln.rstrip(" \t") for ln in old_lines]
+        file_rstripped = [ln.rstrip(" \t\r\n") for ln in file_lines]
+        stage2_hits: list[int] = []
+        idx = 0
+        while idx <= len(file_lines) - win:
+            if file_rstripped[idx : idx + win] == old_rstripped:
+                stage2_hits.append(idx)
+                idx += win if replace_all else 1
+            else:
+                idx += 1
+        if stage2_hits:
+            if len(stage2_hits) > 1 and not replace_all:
+                raise _ambiguous_error(display_path, [i + 1 for i in stage2_hits])
+            result_lines = list(file_lines)
+            for start in reversed(stage2_hits):
+                tail_has_eol = result_lines[start + win - 1].endswith(("\n", "\r"))
+                rep_block = [
+                    ln + (eol if (k < len(new_lines) - 1 or tail_has_eol) else "")
+                    for k, ln in enumerate(new_lines)
+                ]
+                result_lines[start : start + win] = rep_block
+            return "".join(result_lines)
+
+        # Stage 3: Indentation-shifted block match (relative block structure preserved).
+        if any(ln.strip() for ln in old_lines):
+            old_base, old_dedented = _dedent_block(old_lines)
+            stage3_hits: list[tuple[int, int]] = []
+            idx = 0
+            while idx <= len(file_lines) - win:
+                win_base, win_dedented = _dedent_block(file_lines[idx : idx + win])
+                if win_dedented == old_dedented:
+                    stage3_hits.append((idx, win_base - old_base))
+                    idx += win if replace_all else 1
+                else:
+                    idx += 1
+            if stage3_hits:
+                if len(stage3_hits) > 1 and not replace_all:
+                    raise _ambiguous_error(display_path, [i + 1 for i, _ in stage3_hits])
+                result_lines = list(file_lines)
+                for start, delta in reversed(stage3_hits):
+                    tail_has_eol = result_lines[start + win - 1].endswith(("\n", "\r"))
+                    shifted = _reindent_lines(new_lines, delta)
+                    rep_block = [
+                        ln + (eol if (k < len(shifted) - 1 or tail_has_eol) else "")
+                        for k, ln in enumerate(shifted)
+                    ]
+                    result_lines[start : start + win] = rep_block
+                return "".join(result_lines)
+
+        # Stage 4: Unique trimmed-line anchor match (requires >=2 non-empty lines).
+        if sum(1 for ln in old_lines if ln.strip()) >= 2:
+            old_trimmed = [ln.strip() for ln in old_lines]
+            file_trimmed = [ln.strip() for ln in file_lines]
+            stage4_hits = [
+                i
+                for i in range(len(file_lines) - win + 1)
+                if file_trimmed[i : i + win] == old_trimmed
+            ]
+            if len(stage4_hits) > 1:
+                raise _ambiguous_error(display_path, [i + 1 for i in stage4_hits])
+            if len(stage4_hits) == 1:
+                start = stage4_hits[0]
+                first_non_empty = next((k for k, ln in enumerate(old_lines) if ln.strip()), 0)
+                delta = _leading_spaces(file_lines[start + first_non_empty]) - _leading_spaces(
+                    old_lines[first_non_empty]
+                )
+                tail_has_eol = file_lines[start + win - 1].endswith(("\n", "\r"))
+                shifted = _reindent_lines(new_lines, delta)
+                rep_block = [
+                    ln + (eol if (k < len(shifted) - 1 or tail_has_eol) else "")
+                    for k, ln in enumerate(shifted)
+                ]
+                result_lines = list(file_lines)
+                result_lines[start : start + win] = rep_block
+                return "".join(result_lines)
+
+    hint = _closest_snippet(file_lines, old_lines)
+    raise _Refused(f"Error: old_string not found in {display_path}. {hint}")
+
+
+def apply_edits_to_text(text: str, specs: list[tuple[str, str, bool]], display_path: str) -> str:
+    """Apply one or more ``(old_string, new_string, replace_all)`` edits to *text*."""
+    current = text
+    for old, new, replace_all in specs:
+        current = _apply_one_edit(current, old, new, replace_all, display_path)
+    return current
+
+
+def _format_edit_diff(
+    original: str, updated: str, display_path: str, max_lines: int = 80
+) -> tuple[str, str]:
+    diff_lines = list(
+        difflib.unified_diff(
+            original.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{display_path}",
+            tofile=f"b/{display_path}",
+            n=3,
+        )
+    )
+    added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    stat = f"+{added} -{removed}"
+    shown = [ln if ln.endswith("\n") else ln + "\n" for ln in diff_lines[:max_lines]]
+    if len(diff_lines) > max_lines:
+        shown.append(f"… (+{len(diff_lines) - max_lines} more diff lines)\n")
+    return stat, "".join(shown).rstrip("\n")
+
+
+def _edit_file(args: dict[str, Any], context: ToolContext) -> str:
+    path = _path_arg(args, context, "")
+    specs = parse_edit_specs(args)
+    _check_write_scope(path, context)
+    if not path.exists():
+        return ToolFailure(f"Error: file not found: {path}")
+    if not path.is_file():
+        return ToolFailure(f"Error: not a file: {path}")
+
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        return ToolFailure(f"Error reading file: {e}")
+    try:
+        original = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ToolFailure(f"Error: {path} is not valid UTF-8 text")
+
+    display = args.get("path", str(path))
+    updated = apply_edits_to_text(original, specs, str(display))
+    try:
+        _check_write_scope(path, context)
+        path.write_bytes(updated.encode("utf-8"))
+    except OSError as e:
+        return ToolFailure(f"Error writing file: {e}")
+
+    stat, patch = _format_edit_diff(original, updated, str(display))
+    msg = f"Successfully edited {path} ({stat})\n{patch}"
+    if warning := _check_syntax(path, updated):
+        msg += f"\n{warning}"
+    return msg
 
 
 def _list_files(args: dict[str, Any], context: ToolContext) -> str:

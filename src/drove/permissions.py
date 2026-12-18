@@ -15,6 +15,7 @@ TOOLS = (
     ("List files", "list_files"),
     ("Search files", "search_files"),
     ("Write file", "write_file"),
+    ("Edit file", "edit_file"),
     ("Shell command", "shell_execute"),
     ("Fetch URL", "fetch_url"),
 )

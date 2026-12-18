@@ -129,6 +129,7 @@ from drove.snapshots import (
 )
 from drove.theme import DROVE_THEME
 from drove.tool_policy import (
+    WRITE_TOOLS,
     Decision,
     Grant,
     PolicyContext,
@@ -182,6 +183,7 @@ from drove.tui.previews import (
     ToolOutputTail,
     _compact_tokens,
     _context_used,
+    compute_edit_diff,
     compute_write_diff,
 )
 from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
@@ -3067,9 +3069,16 @@ class ChatApp(App[None]):
     async def _run_tool_call(
         self, turn: ChatTurn, call: dict[str, str], entry: ToolCallEntry | None = None
     ) -> str | None:
-        diff = (
-            await asyncio.to_thread(compute_write_diff, call["arguments"], self._cwd)
+        diff_fn = (
+            compute_write_diff
             if call["name"] == "write_file"
+            else compute_edit_diff
+            if call["name"] == "edit_file"
+            else None
+        )
+        diff = (
+            await asyncio.to_thread(diff_fn, call["arguments"], self._cwd)
+            if diff_fn is not None
             else None
         )
         assert turn.bubble is not None
@@ -3094,7 +3103,7 @@ class ChatApp(App[None]):
             turn.tool_output = ToolOutputTail()
             entry.start()
             turn.tool_count += 1
-            turn.may_change_files |= call["name"] in {"write_file", "shell_execute"}
+            turn.may_change_files |= call["name"] in {*WRITE_TOOLS, "shell_execute"}
             self._tool_seconds = 0
             self._tool_timer.resume()
             self._update_status()
@@ -3133,7 +3142,7 @@ class ChatApp(App[None]):
             cwd=self._cwd,
             read_roots=None if policy.allow_all else read_roots(name, policy, grant),
             write_roots=(Path(grant.directory),)
-            if name == "write_file" and grant is not None and grant.directory is not None
+            if name in WRITE_TOOLS and grant is not None and grant.directory is not None
             else None,
             approved_origins=origins,
             internal_origins=internal_origins,
@@ -3269,6 +3278,8 @@ class ChatApp(App[None]):
         grant = decision.grant if decision.scoped_choices else None
         if diff is None and name == "write_file":
             diff = await asyncio.to_thread(compute_write_diff, arguments, self._cwd)
+        elif diff is None and name == "edit_file":
+            diff = await asyncio.to_thread(compute_edit_diff, arguments, self._cwd)
         approval = InlineToolApproval(
             name,
             arguments,

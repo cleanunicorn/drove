@@ -38,6 +38,7 @@ _KINDS = {
     "list_files": "search",
     "search_files": "search",
     "write_file": "edit",
+    "edit_file": "edit",
     "shell_execute": "execute",
     "fetch_url": "fetch",
 }
@@ -69,6 +70,19 @@ def _tool(cwd: Path, id: str, name: str, arguments: str) -> Json:
             info["locations"] = [{"path": path}]
             if name == "write_file" and isinstance(args.get("content"), str):
                 info["content"] = [{"type": "diff", "path": path, "newText": args["content"]}]
+            elif (
+                name == "edit_file"
+                and isinstance(args.get("old_string"), str)
+                and isinstance(args.get("new_string"), str)
+            ):
+                info["content"] = [
+                    {
+                        "type": "diff",
+                        "path": path,
+                        "oldText": args["old_string"],
+                        "newText": args["new_string"],
+                    }
+                ]
         detail = args.get("command") or path or args.get("url")
         if isinstance(detail, str):
             info["title"] = f"{name} {detail}"

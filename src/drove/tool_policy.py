@@ -25,8 +25,9 @@ TOOL_OUTPUT_LIMIT = 64 * 1024
 TRUNCATION_NOTICE = "\n… [output truncated]"
 
 READ_TOOLS = frozenset({"read_file", "list_files", "search_files"})
+WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 #: Tools that ask per call by default; only the conversation editor can grant them.
-PER_CALL_TOOLS = frozenset({"shell_execute", "write_file"})
+PER_CALL_TOOLS = frozenset({"shell_execute", *WRITE_TOOLS})
 
 _GRANT_VERSION = 1
 

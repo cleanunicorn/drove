@@ -25,6 +25,7 @@ from drove.compaction import (
 )
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.tool_policy import (
+    WRITE_TOOLS,
     Decision,
     Grant,
     PolicyContext,
@@ -319,7 +320,7 @@ class AgentLoop:
             cwd=self.run.cwd,
             read_roots=read_roots(name, self.policy, grant),
             write_roots=(Path(grant.directory),)
-            if name == "write_file" and grant is not None and grant.directory is not None
+            if name in WRITE_TOOLS and grant is not None and grant.directory is not None
             else None,
             approved_origins=origins,
             internal_origins=internal_origins,

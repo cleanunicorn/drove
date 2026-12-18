@@ -47,7 +47,7 @@ _DROVE_ONLY_FIELDS = frozenset(
 
 #: Boolean keys llama-server exposes as a ``--flag`` / ``--no-flag`` pair, where
 #: ``false`` must emit the negated flag instead of omitting the argument.
-_NEGATABLE_FIELDS = frozenset({"cache_prompt", "context_shift"})
+_NEGATABLE_FIELDS = frozenset({"cache_prompt", "context_shift", "repack"})
 
 #: Keys whose llama-server flag is not the snake_case → --kebab-case default.
 _FLAG_OVERRIDES = {
@@ -115,8 +115,14 @@ _TUNING_VALUE_FLAGS = {
     "--ubatch-size": "ubatch_size",
     "-np": "n_parallel",
     "--parallel": "n_parallel",
+    "-t": "threads",
+    "--threads": "threads",
     "-tb": "threads_batch",
     "--threads-batch": "threads_batch",
+    "-C": "cpu_mask",
+    "--cpu-mask": "cpu_mask",
+    "--cpu-strict": "cpu_strict",
+    "--poll": "poll",
     "-ts": "tensor_split",
     "--tensor-split": "tensor_split",
     "-ctxcp": "ctx_checkpoints",
@@ -182,6 +188,9 @@ _TUNING_SWITCH_FLAGS = {
     "--no-cache-prompt": ("cache_prompt", False),
     "-cmoe": ("cpu_moe", True),
     "--cpu-moe": ("cpu_moe", True),
+    "--repack": ("repack", True),
+    "-nr": ("repack", False),
+    "--no-repack": ("repack", False),
 }
 SPECULATIVE_CONFIG_KEYS = ("spec_type", "model_draft", "spec_ngram_size_n", "spec_ngram_size_m")
 
@@ -236,7 +245,10 @@ def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
             "batch_size",
             "ubatch_size",
             "n_parallel",
+            "threads",
             "threads_batch",
+            "cpu_strict",
+            "poll",
             "ctx_checkpoints",
             "fit_ctx",
             "cache_reuse",
@@ -327,6 +339,9 @@ class ModelConfig(BaseModel):
     # Performance
     threads: int | None = None
     threads_batch: int | None = None
+    cpu_mask: str | None = None
+    cpu_strict: int | None = Field(default=None, ge=0, le=1)
+    poll: int | None = Field(default=None, ge=0, le=100)
 
     # Flash attention (on, off, auto)
     flash_attn: str | None = None
@@ -361,6 +376,7 @@ class ModelConfig(BaseModel):
     lazy_mode: Literal["auto", "on", "off"] | None = None
     mlock: bool | None = None
     no_warmup: bool | None = None
+    repack: bool | None = None
 
     @field_validator("lazy_mode", "fit", mode="before")
     @classmethod
@@ -653,6 +669,8 @@ def _coerce_config_value(key: str, value: str) -> Any:
         "override_tensor",
         "fit",
         "fit_ctx",
+        "cpu_strict",
+        "poll",
         "ple",
     }:
         raw: Any = value
@@ -685,6 +703,14 @@ def _coerce_config_value(key: str, value: str) -> Any:
         #   drove models config mymodel extra_args "--lora /path/a.gguf"
         return shlex.split(value)
     return value
+
+
+def coerce_model_config_value(key: str, value: str) -> Any:
+    """Coerce and validate a CLI string for *key* on ``ModelConfig``."""
+    coerced = _coerce_config_value(key, value)
+    if isinstance(coerced, bool):
+        return getattr(ModelConfig.model_validate({key: value}), key)
+    return coerced
 
 
 GLOBAL_CONFIG_FILENAME = "_global.toml"

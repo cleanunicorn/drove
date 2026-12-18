@@ -256,6 +256,11 @@ back with `--profile auto`. Plan for another machine with `--vram 24GiB` or
 `drove models config` key away, or passed straight to `llama-server` via `extra_args`
 ([Managing models](./docs/models.md)).
 
+For a GGUF model, run `drove tune qwen --bench --fix ctx_size --bench-output results.json`
+to measure settings on your own hardware while preserving context length.
+See [Benchmark a GGUF model](./docs/cli.md#benchmark-a-gguf-model) for
+requirements, selective sweeps and how to read the report.
+
 ### `drove observe` — observability
 
 Turn on request logging with `drove config observe true`, then browse every

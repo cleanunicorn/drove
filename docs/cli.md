@@ -16,7 +16,7 @@ the command; subcommand options follow it.
 | `drove logo [STYLE]` | Preview the [CLI logos](../README.md#cli-logos) | Omit `STYLE` for the gallery or use `block` for the animated bison |
 | `drove runtime` | [Manage private llama.cpp builds](./runtimes.md) | `install`, `build`, `list`, `doctor`, `outdated`, `update`, `rebuild`, `rollback`, `pin`, `unpin`, `gc`, `remove` |
 | `drove doctor` | Inspect hardware, GPU/Metal limits, backends, and effective budgets | — |
-| `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--profile`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
+| `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--profile`, `--bench`, `--bench-vars`, `--fix`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--dangerously-skip-permissions` |
@@ -96,6 +96,7 @@ drove tune qwen4 --profile coding --apply   # prioritize one long coding session
 drove tune --all --profile throughput       # preview concurrent serving
 drove tune qwen4 --kv-quant --apply         # persist per-model sidecar with 8-bit KV cache
 drove tune --all --apply                    # persist sidecar tuning for all GGUF, Clef and MLX models
+drove tune qwen4 --bench --fix ctx_size=65536 --apply  # benchmark variables while keeping ctx_size fixed
 drove tune qwen4 --vram 24GiB               # simulate a 24 GiB Linux GPU workstation
 drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon Mac
 ```
@@ -106,6 +107,12 @@ drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon M
 | `--all` | Run per-model tuning across all installed GGUF, Clef and MLX models. |
 | `--apply` | Write recommended settings to `config.toml` (host mode) or model sidecar TOML(s) (`MODEL` or `--all`). |
 | `--kv-quant` | Recommend 8-bit KV cache quantization (`cache_type_k`/`cache_type_v = "q8_0"` on GGUF when Flash Attention allows V quantization; `mlx_kv_bits = 8` on MLX). |
+| `-F, --fix KEY[=VALUE]` | Keep parameter(s) fixed during per-model tuning and benchmarking (e.g. `--fix ctx_size` or `--fix ctx_size=65536`; repeatable). |
+| `--bench` | Empirically benchmark GGUF model parameters with `llama-bench` (and `llama-completion` for MoE GPU caches) to find faster settings. |
+| `--bench-wait SECONDS` | Wait up to this long before each benchmark for the configured Drove server to have no loaded models or active requests. Default `0` skips the check. |
+| `--bench-vars GROUPS` | Comma-separated variable groups to sweep (`moe`, `load`, `kv`, `batch`, `threads`, `moe_cache`, or `all`; default `all`). |
+| `--bench-prompt N` / `--bench-gen N` / `--bench-reps N` | Prompt tokens (`-p`, default `256`), generated tokens (`-n`, default `64`), and repetitions (`-r`, default `1` after warmup) for `--bench`. |
+| `--bench-output PATH` | Write structured JSON benchmark results to `PATH`. |
 | `--keep-loaded` | Host mode only: set `idle_timeout_seconds = 0` so loaded models stay warm until evicted. |
 | `--memory SIZE` | Simulate system or unified RAM (e.g. `64GiB`, `128GiB`). |
 | `--vram SIZE` | Simulate discrete Linux GPU VRAM (e.g. `12GiB`, `24GiB`, `48GiB`). |
@@ -122,6 +129,56 @@ or n-gram setting, and it does not write `fit = "on"` while a host-wide
 `cpu_moe`, `n_cpu_moe`, or `override_tensor` is set. See
 [Tune a model automatically](./models.md#tune-a-model-automatically) for the
 underlying MoE, PLE/Engram, MTP, `--fit`, and MLX heuristics.
+
+### Benchmark a GGUF model
+
+Install `llama-bench` alongside `llama-server` or on your PATH. Use a matching
+`llama-completion` build for MoE GPU cache trials. Run `drove models list` and
+replace `qwen4` below with the name of an installed GGUF model.
+
+```bash
+# Quick preview of the CPU and batch settings at the current context size
+drove tune qwen4 --bench-vars threads,batch --fix ctx_size
+
+# Try all applicable groups, with up to 5 minutes for idle eviction
+drove tune qwen4 --bench --bench-wait 300 --fix ctx_size --bench-output results.json
+
+# Save the verified recommendation from a new run at a specific context size
+drove tune qwen4 --bench --fix ctx_size=32768 --bench-reps 3 --apply
+```
+
+Check for other GPU jobs before starting. The wait option relies on Drove's
+normal idle eviction and cannot detect independent servers. With idle eviction
+disabled, release loaded models first. A timeout stops that benchmark.
+Use `--all` in place of a model to benchmark GGUF models sequentially.
+The JSON report lists sweeps that measured a baseline and at least one
+successful alternative in `completed_groups`. If every requested sweep fails
+or is skipped, or end-to-end verification fails, `verified` is false and the
+command exits with an error without writing settings for that model.
+A partial run can still verify improvements from completed groups. A slower
+combined candidate keeps the profile baseline. Repeat `--fix` to hold more settings constant. Without `--apply`,
+the run previews changes and leaves model settings untouched.
+
+The baseline includes the tuning profile and fixed values. Each sweep starts
+from the previous winner. Memory estimates, fixed parameters and runtime
+capabilities can limit the candidates. For example, repacking is tested on CPU
+and quantized V cache requires Flash Attention. Check the JSON trials to see
+which combinations actually ran.
+
+With partial expert offload, the MoE cache sweep compares the existing
+placement with full CPU expert offload plus GPU caching when memory allows.
+Use `--fix n_cpu_moe` to preserve partial placement. The report explains when
+that constraint prevents a cache comparison.
+
+`llama-bench` uses short prompt and generation tests. When `threads_batch`
+differs from `threads`, verification runs prefill and generation separately
+with their respective thread counts. A fixed context sets the
+memory budget for candidate selection. For MoE GPU caching, `llama-completion`
+allocates the configured context and measures a fixed sample prompt. Neither
+test fills the entire context. The effective tokens per second estimate uses
+the profile's prompt and generation mix. For `auto`, that means 2,048 input
+tokens and 256 output tokens. Compare the separate generation rates for
+streaming speed.
 
 ## Chat model selection
 

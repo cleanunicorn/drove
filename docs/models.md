@@ -208,6 +208,9 @@ drove tune qwen4 --kv-quant --apply
 # Plan a sidecar for a different target host
 drove tune qwen4 --vram 24GiB
 drove tune qwen4 --platform macos --memory 128GiB
+
+# Benchmark candidate parameters empirically while keeping ctx_size fixed
+drove tune qwen4 --bench --fix ctx_size=65536 --apply
 ```
 
 For GGUF and Apple Silicon MLX models, the plan includes `ctx_size` when the

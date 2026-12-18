@@ -105,22 +105,41 @@ def _without_tool_runs(message: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in message.items() if k != "tool_runs"}
 
 
-def outgoing_message(message: dict[str, Any]) -> dict[str, Any]:
+def outgoing_message(message: dict[str, Any], *, keep_thinking: bool = False) -> dict[str, Any]:
     """Return *message* as the endpoint should see it.
 
     The summary is joined to the content, and tool calls whose arguments are not a
-    JSON object carry ``{}`` instead (the saved message keeps the original).
+    JSON object carry ``{}`` instead (the saved message keeps the original). When
+    *keep_thinking* is True (assistant steps inside the active user turn), non-empty
+    saved ``thinking`` is exposed as ``reasoning_content`` so interleaved-thinking
+    templates retain reasoning continuity and prefix KV-cache alignment.
     """
     message = _without_tool_runs(message)
     calls = message.get("tool_calls")
     if isinstance(calls, list) and calls:
         message = {**message, "tool_calls": [_outgoing_call(call) for call in calls]}
+    if keep_thinking and message.get("role") == "assistant" and "reasoning_content" not in message:
+        thinking = message.get("thinking")
+        if isinstance(thinking, str) and thinking:
+            message = {**message, "reasoning_content": thinking}
     summary = message.get("summary")
     if not isinstance(summary, str):
         return message
     base = message.get("content") or ""
     block = summary_block(summary)
     return {**message, "content": f"{base}\n\n{block}" if base else block}
+
+
+def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Transform *messages* for an outgoing chat request, keeping active-turn reasoning."""
+    last_user = -1
+    for index, msg in enumerate(messages):
+        if msg.get("role") == "user":
+            last_user = index
+    return [
+        outgoing_message(msg, keep_thinking=last_user >= 0 and index > last_user)
+        for index, msg in enumerate(messages)
+    ]
 
 
 def _start(history: list[dict[str, Any]]) -> int:

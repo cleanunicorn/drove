@@ -9,14 +9,16 @@ from typing import Any
 
 import httpx
 
-from drove.compaction import RESTATED, outgoing_message
+from drove.compaction import RESTATED, outgoing_messages
 from drove.tools import TOOL_DEFINITIONS
 
-# UI-only metadata recorded on saved messages (assistant model/stopped, user file
-# snapshot id, the restated mark on a user message carried past a mid-turn summary);
-# never forwarded to the endpoint. A compaction summary is joined into
-# its message's content by outgoing_message().
-_LOCAL_MESSAGE_KEYS = frozenset({"stopped", "model", "summary", "snapshot", "typed", RESTATED})
+# UI-only metadata recorded on saved messages (assistant model/stopped/thinking, user
+# file snapshot id, the restated mark on a user message carried past a mid-turn
+# summary); never forwarded to the endpoint. Active-turn thinking is mapped to
+# reasoning_content and a compaction summary is joined into content by outgoing_messages().
+_LOCAL_MESSAGE_KEYS = frozenset(
+    {"stopped", "model", "summary", "snapshot", "typed", "thinking", RESTATED}
+)
 
 
 class ContextOverflowError(RuntimeError):
@@ -109,8 +111,8 @@ async def stream_chat_events(
     payload: dict[str, Any] = {
         "model": model,
         "messages": [
-            {k: v for k, v in outgoing_message(msg).items() if k not in _LOCAL_MESSAGE_KEYS}
-            for msg in messages
+            {k: v for k, v in msg.items() if k not in _LOCAL_MESSAGE_KEYS}
+            for msg in outgoing_messages(messages)
         ],
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -214,8 +216,8 @@ async def stream_chat_events(
                         yield {"kind": "stop_reason", "reason": "refusal"}
                         yield {"kind": "content", "chunk": delta["refusal"]}
 
-                    reasoning = delta.get("reasoning_content", "")
-                    if reasoning:
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    if isinstance(reasoning, str) and reasoning:
                         yield {"kind": "thinking", "chunk": reasoning}
 
                     content = delta.get("content", "")

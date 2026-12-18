@@ -536,3 +536,71 @@ def test_summary_share_counts_an_existing_summary_once_and_ignores_tool_clocks()
     # About a third of the actual text is in the span. Counting either the
     # local metadata or a second copy of the summary would put it below 25%.
     assert worth_summarising(history, cut.span)
+
+
+async def test_active_turn_thinking_maps_to_reasoning_content_and_prior_turns_strip_it():
+    seen: list[dict] = []
+    real = httpx.AsyncClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "first reply", "thinking": "old chain of thought"},
+        {"role": "user", "content": "fix foo.py"},
+        {
+            "role": "assistant",
+            "content": "",
+            "thinking": "inspect foo.py before editing",
+            "tool_calls": [call("c1", '{"path": "foo.py"}')],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "def foo(): pass"},
+    ]
+    async for _ in stream_chat_events(
+        base_url="http://x",
+        model="m",
+        messages=messages,
+        client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+    ):
+        pass
+
+    sent = seen[0]["messages"]
+    assert "thinking" not in sent[2]
+    assert "reasoning_content" not in sent[2]
+    assert sent[2] == {"role": "assistant", "content": "first reply"}
+    assert "thinking" not in sent[4]
+    assert sent[4]["reasoning_content"] == "inspect foo.py before editing"
+    # Saved history records keep their original "thinking" field untouched.
+    assert messages[2]["thinking"] == "old chain of thought"
+    assert messages[4]["thinking"] == "inspect foo.py before editing"
+
+
+async def test_stream_accepts_both_reasoning_content_and_reasoning_deltas():
+    real = httpx.AsyncClient
+    body = (
+        'data: {"choices":[{"delta":{"reasoning_content":"part1 "}}]}\n\n'
+        'data: {"choices":[{"delta":{"reasoning":"part2"}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"done"}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=body)
+
+    events = [
+        e
+        async for e in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+        )
+    ]
+    assert events == [
+        {"kind": "thinking", "chunk": "part1 "},
+        {"kind": "thinking", "chunk": "part2"},
+        {"kind": "content", "chunk": "done"},
+    ]

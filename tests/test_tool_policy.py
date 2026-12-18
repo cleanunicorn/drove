@@ -569,3 +569,25 @@ def test_a_symlink_out_of_a_skill_directory_asks(tree) -> None:
     (skill / "link.txt").symlink_to(secret)
     ctx = PolicyContext(cwd=tree["cwd"], remote_endpoint=False, skill_roots=(skill,))
     assert decide("read_file", target_args("read_file", str(skill / "link.txt")), ctx).prompt
+
+
+def test_shell_workdir_scopes_grants_to_resolved_directory(tree) -> None:
+    cwd = tree["cwd"]
+    sub = cwd / "sub"
+    root_grant = Grant("shell_execute", directory=str(cwd), command="pytest")
+    sub_grant = Grant("shell_execute", directory=str(sub), command="pytest")
+    ctx_root = context(cwd, grants=frozenset({root_grant}))
+    ctx_sub = context(cwd, grants=frozenset({sub_grant}))
+
+    # Root grant does not cover running pytest in sub via workdir.
+    dec = decide("shell_execute", json.dumps({"command": "pytest", "workdir": "sub"}), ctx_root)
+    assert dec.prompt and dec.grant == sub_grant
+    # Sub grant covers workdir="sub", but not root cwd or symlink escape.
+    assert not decide(
+        "shell_execute", json.dumps({"command": "pytest", "workdir": "sub"}), ctx_sub
+    ).prompt
+    assert decide("shell_execute", json.dumps({"command": "pytest"}), ctx_sub).prompt
+    esc = decide("shell_execute", json.dumps({"command": "pytest", "workdir": "escape"}), ctx_sub)
+    assert esc.prompt and esc.grant == Grant(
+        "shell_execute", directory=str(tree["outside"]), command="pytest"
+    )

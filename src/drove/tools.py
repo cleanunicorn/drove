@@ -20,6 +20,7 @@ import threading
 import time
 import tomllib
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,7 @@ from drove.tool_policy import (
     TOOL_OUTPUT_LIMIT,
     TRUNCATION_NOTICE,
     canonical_origin,
+    cap_middle_output,
     cap_output,
     is_blocked_address,
     join_tool_path,
@@ -195,6 +197,13 @@ TOOL_DEFINITIONS = [
                     "timeout": {
                         "type": "integer",
                         "description": "Execution timeout in seconds (1-600, default: 30).",
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": (
+                            "Directory to run the command in (relative to working directory or"
+                            " absolute; default: working directory)."
+                        ),
                     },
                 },
                 "required": ["command"],
@@ -1019,6 +1028,20 @@ def _clamp_timeout(value: object) -> float:
     return min(max(value, 1), _SHELL_MAX_TIMEOUT)
 
 
+def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
+    raw = args.get("workdir")
+    if raw is None:
+        return context.cwd
+    if not isinstance(raw, str) or not raw.strip():
+        raise _Refused("Error: workdir must be a non-empty string")
+    target = join_tool_path(raw, context.cwd)
+    if not target.exists():
+        raise _Refused(f"Error: workdir not found: {target}")
+    if not target.is_dir():
+        raise _Refused(f"Error: workdir is not a directory: {target}")
+    return target.resolve()
+
+
 def _shell_execute(
     args: dict[str, Any], context: ToolContext, on_output: OutputCallback | None = None
 ) -> str:
@@ -1029,15 +1052,14 @@ def _shell_execute(
 
     if not command or not isinstance(command, str):
         return ToolFailure("Error: no command provided")
+    run_cwd = _resolve_workdir(args, context)
 
     if args.get("background", False):
-        return _start_background(command, timeout, context.cwd, context.background_owner)
+        return _start_background(command, timeout, run_cwd, context.background_owner)
 
     seen = _OutputSoFar(on_output)
     try:
-        stdout, stderr, returncode = _run_streaming(
-            command, timeout, seen, context.cwd, context.stop
-        )
+        stdout, stderr, returncode = _run_streaming(command, timeout, seen, run_cwd, context.stop)
     except CommandStopped:
         partial = seen.text() or "(no output)"
         return ToolStopped(f"Error: the user stopped the command.\nOutput so far:\n{partial}")
@@ -1045,9 +1067,9 @@ def _shell_execute(
         return ToolFailure(f"Error: command timed out after {timeout:g} seconds")
     except Exception as e:
         return ToolFailure(f"Error executing command: {e}")
-    output = f"STDOUT:\n{cap_output(stdout, _STDOUT_LIMIT)}"
+    output = f"STDOUT:\n{cap_middle_output(stdout, _STDOUT_LIMIT)}"
     if stderr:
-        output += f"\nSTDERR:\n{cap_output(stderr, _STDERR_LIMIT)}"
+        output += f"\nSTDERR:\n{cap_middle_output(stderr, _STDERR_LIMIT)}"
     output += f"\nReturn code: {returncode}"
     return output if returncode == 0 else ToolFailure(output)
 
@@ -1215,8 +1237,8 @@ def _run_background(
         stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
         update = {
             "status": "finished",
-            "output": cap_output(stdout, _STDOUT_LIMIT),
-            "error": cap_output(stderr, _STDERR_LIMIT),
+            "output": cap_middle_output(stdout, _STDOUT_LIMIT),
+            "error": cap_middle_output(stderr, _STDERR_LIMIT),
             "returncode": returncode,
         }
     except CommandStopped:
@@ -1292,8 +1314,10 @@ def _run_streaming(
         env={**os.environ, "PYTHONUNBUFFERED": "1"},
     )
     assert proc.stdout is not None and proc.stderr is not None
-    streams: dict[IO[bytes], list[str]] = {proc.stdout: [], proc.stderr: []}
-    kept = dict.fromkeys(streams, 0)
+    streams: dict[IO[bytes], _BoundedHeadTail] = {
+        proc.stdout: _BoundedHeadTail(),
+        proc.stderr: _BoundedHeadTail(),
+    }
     decoders = {
         stream: io.IncrementalNewlineDecoder(
             codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True
@@ -1314,9 +1338,7 @@ def _run_streaming(
                     text = decoders[source].decode(chunk, final=not chunk)
                     if text:
                         # Keep draining past the limit so the command never blocks on a pipe.
-                        if kept[source] < TOOL_OUTPUT_LIMIT:
-                            streams[source].append(text[: TOOL_OUTPUT_LIMIT - kept[source]])
-                            kept[source] += len(text)
+                        streams[source].append(text)
                         if on_output is not None:
                             on_output(text)
         while (returncode := proc.poll()) is None:
@@ -1334,7 +1356,36 @@ def _run_streaming(
         _kill_group(proc)  # descendants that let go of the pipes but are still running
         proc.stdout.close()
         proc.stderr.close()
-    return "".join(streams[proc.stdout]), "".join(streams[proc.stderr]), returncode
+    return streams[proc.stdout].text(), streams[proc.stderr].text(), returncode
+
+
+class _BoundedHeadTail:
+    """Keep the first and most recent *window* bytes of a stream with bounded memory."""
+
+    def __init__(self, window: int = TOOL_OUTPUT_LIMIT) -> None:
+        self._window = window
+        self._head: list[str] = []
+        self._head_bytes = 0
+        self._tail: deque[tuple[str, int]] = deque()
+        self._tail_bytes = 0
+
+    def append(self, text: str) -> None:
+        size = len(text.encode("utf-8", errors="surrogatepass"))
+        if self._head_bytes < self._window:
+            self._head.append(text)
+            self._head_bytes += size
+            return
+        self._tail.append((text, size))
+        self._tail_bytes += size
+        while len(self._tail) > 1 and self._tail_bytes - self._tail[0][1] >= self._window:
+            _, dropped = self._tail.popleft()
+            self._tail_bytes -= dropped
+
+    def text(self) -> str:
+        head = "".join(self._head)
+        if not self._tail:
+            return head
+        return head + "".join(chunk for chunk, _ in self._tail)
 
 
 def _time_left(

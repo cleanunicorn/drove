@@ -1264,3 +1264,47 @@ def test_search_and_list_skip_regenerable_and_gitignored_dirs_and_support_regex(
     # Unbalanced regex syntax ("items[0](") gracefully falls back to literal substring search.
     literal_fallback = _search(repo, content_query="items[0](")
     assert literal_fallback == "src/core.py:2:     return items[0]("
+
+
+def test_shell_execute_preserves_head_and_tail_tracebacks_on_huge_logs() -> None:
+    code = (
+        "import sys\n"
+        "sys.stdout.write('START_HEADER\\n')\n"
+        "sys.stdout.write('middle_line\\n' * 12000)\n"
+        "sys.stdout.write('FINAL_TRACEBACK_SUMMARY\\n')\n"
+    )
+    res = _shell(_python(code), timeout=15)
+    assert "START_HEADER" in res
+    assert "FINAL_TRACEBACK_SUMMARY" in res
+    assert TRUNCATION_NOTICE in res
+    assert _within_cap(res)
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_shell_execute_workdir_runs_in_resolved_subdirectory(
+    tmp_path: Path, background: bool
+) -> None:
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    ctx = ToolContext(cwd=tmp_path)
+    res = execute_tool(
+        "shell_execute",
+        json.dumps({"command": "pwd", "workdir": "pkg", "background": background}),
+        context=ctx,
+    )
+    if background:
+        task_id = res.rsplit(": ", 1)[1]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            res = execute_tool("check_background_task", json.dumps({"task_id": task_id}))
+            if "running" not in res:
+                break
+            time.sleep(0.01)
+    assert str(sub.resolve()) in res
+
+    missing = execute_tool(
+        "shell_execute",
+        json.dumps({"command": "pwd", "workdir": "does_not_exist"}),
+        context=ctx,
+    )
+    assert isinstance(missing, ToolFailure)

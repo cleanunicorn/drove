@@ -51,6 +51,28 @@ def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     return type(text)(head + TRUNCATION_NOTICE)
 
 
+def cap_middle_output(text: str, limit: int = TOOL_OUTPUT_LIMIT, *, head_ratio: float = 0.6) -> str:
+    """Cut *text* to at most *limit* UTF-8 bytes, keeping both head and tail around a notice."""
+    data = text.encode("utf-8", errors="surrogatepass")
+    if len(data) <= limit:
+        return text
+    marker = f"{TRUNCATION_NOTICE}\n"
+    marker_bytes = len(marker.encode("utf-8"))
+    if limit <= marker_bytes:
+        return cap_output(text, limit)
+    budget = limit - marker_bytes
+    head_len = int(budget * head_ratio)
+    tail_len = budget - head_len
+    head = data[:head_len].decode("utf-8", errors="ignore")
+    raw_tail = data[-tail_len:] if tail_len > 0 else b""
+    # Advance past any leading UTF-8 continuation bytes so no character is split.
+    start = 0
+    while start < len(raw_tail) and 0x80 <= raw_tail[start] < 0xC0:
+        start += 1
+    tail = raw_tail[start:].decode("utf-8", errors="ignore")
+    return type(text)(f"{head}{marker}{tail}")
+
+
 def cap_tool_messages(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copy *messages* with every tool result capped; other messages are kept as is."""
     capped = []
@@ -343,8 +365,18 @@ def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
     command = args.get("command") if isinstance(args, dict) else None
     if not valid_command(command):
         return Decision(prompt=True)
+    assert isinstance(args, dict)
+    workdir = args.get("workdir")
+    if workdir is not None:
+        if not isinstance(workdir, str) or not workdir.strip() or "\x00" in workdir:
+            return Decision(prompt=True)
+        try:
+            cwd_str = str(resolve_path(workdir, ctx.cwd))
+        except OSError, RuntimeError:
+            return Decision(prompt=True, reason=f"Could not resolve {workdir!r}.")
+    else:
+        cwd_str = str(ctx.cwd.resolve())
     normalized = normalize_command(command)
-    cwd_str = str(ctx.cwd.resolve())
     # Check existing grants for this exact command and directory
     for grant in ctx.grants:
         if (

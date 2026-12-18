@@ -66,8 +66,11 @@ class AgentRun:
     sessions_dir: Path
     api_key: str | None = None
     system_prompt: str | None = None
+    context: str | None = None
     resume_session: Session | None = None
     grants: frozenset[Grant] = frozenset()
+    skill_roots: tuple[Path, ...] = ()
+    request_options: dict[str, Any] = field(default_factory=dict)
     skip_permissions: bool = False
     json_output: bool = False
     auto_compact: bool = False
@@ -147,11 +150,22 @@ class AgentLoop:
             session.endpoint = endpoint
             self.history = cap_tool_messages(session.messages)
         else:
-            session = new_session(run.model, run.system_prompt, endpoint=endpoint, cwd=run.cwd)
+            session = new_session(
+                run.model,
+                run.system_prompt,
+                endpoint=endpoint,
+                context=run.context,
+                cwd=run.cwd,
+            )
             self.history = list(session.messages)
         self.session = session
         self.policy = PolicyContext(
-            run.cwd, not is_local_endpoint(run.base_url), run.grants, False, False
+            run.cwd,
+            not is_local_endpoint(run.base_url),
+            run.grants,
+            False,
+            False,
+            skill_roots=run.skill_roots,
         )
         self.record: dict[str, Any] = {}
         self.committed = False
@@ -160,7 +174,7 @@ class AgentLoop:
         # The latest reply's usage, for the auto-compaction threshold.
         self.last_usage: dict[str, int] = {}
         self.context_length: int | None = None
-        self.request_options: dict[str, Any] = {}
+        self.request_options: dict[str, Any] = dict(run.request_options)
         # A failed or empty summary turns auto-compaction off for the rest of the run.
         self.compact_failed = False
         self.interrupted = False

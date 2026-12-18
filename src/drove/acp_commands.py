@@ -20,9 +20,10 @@ from drove.config import (
     save_chat_reasoning,
     set_config_value,
     user_commands_dir,
+    user_instructions_path,
     user_skills_dir,
 )
-from drove.project_context import discover_project_context
+from drove.project_context import compose_system_prompt, discover_project_context
 from drove.sessions import validate_session_name
 from drove.tui.previews import _context_used
 from drove.tui.stream import _chat_error
@@ -55,6 +56,7 @@ class SlashCommands:
         self.show_thinking = True
         self.project = discover_project_context(
             self.run.cwd,
+            user_instructions=user_instructions_path(chat.path),
             user_commands=user_commands_dir(chat.path),
             user_skills=user_skills_dir(chat.path),
             include_environment=False,
@@ -63,11 +65,27 @@ class SlashCommands:
         self.include_project = self.project.remembered == "always"
         self.entries = custom_entries(self.project, self.include_project, reserved=_RESERVED)
 
-    async def advertise(self) -> None:
-        roots = tuple(
-            entry.directory for entry in self.entries.values() if isinstance(entry, Skill)
+    def _has_turns(self) -> bool:
+        return bool(self.agent.session.compactions) or any(
+            msg.get("role") != "system" for msg in self.agent.history
         )
+
+    def _sync_context(self) -> None:
+        skills = self.project.skills(include_project=self.include_project)
+        roots = tuple(dict.fromkeys(skill.directory for skill in skills))
         self.agent.policy = replace(self.agent.policy, skill_roots=roots)
+        if not self._has_turns():
+            content = compose_system_prompt(
+                self.agent.session.system_prompt,
+                self.project.text(include_project=self.include_project),
+            )
+            updated = [{"role": "system", "content": content}] if content else []
+            if updated != self.agent.history:
+                self.agent.history = updated
+                self.agent.save()
+
+    async def advertise(self) -> None:
+        self._sync_context()
         commands: list[dict[str, Any]] = []
         for name, (description, hint) in _BUILTINS.items():
             commands.append(

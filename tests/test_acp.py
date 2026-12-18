@@ -467,3 +467,5 @@ async def test_custom_commands_and_project_trust(tmp_path, endpoint):
         await slash(c, sid, "/project")
         assert requests[-1]["messages"][-1]["content"] == "/thinking off"
         assert "chat_template_kwargs" not in requests[-1]
+        assert requests[0]["messages"][0]["role"] == "system"
+        assert "checks: Check code" in requests[0]["messages"][0]["content"]

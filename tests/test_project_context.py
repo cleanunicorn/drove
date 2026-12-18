@@ -146,3 +146,14 @@ def test_estimate_tokens_rounds_up():
     assert estimate_tokens(0) == 0
     assert estimate_tokens(1) == 1
     assert estimate_tokens(8) == 2
+
+
+def test_coding_guidelines_appear_after_environment_and_before_instructions(tmp_path):
+    root = _repo(tmp_path)
+    (root / "AGENTS.md").write_text("repo rule")
+    ctx = discover_project_context(root, include_coding_prompt=True, today=TODAY)
+    text = ctx.text(include_project=True)
+    assert text is not None
+    assert "# Coding guidelines" in text
+    assert "edit_file" in text and "read_file" in text
+    assert text.index("# Environment") < text.index("# Coding guidelines") < text.index("repo rule")

@@ -44,9 +44,11 @@ class FakeStream:
     def __init__(self, *scripts: Script | Exception) -> None:
         self.scripts = list(scripts)
         self.requests: list[list[dict[str, Any]]] = []
+        self.options: list[dict[str, Any]] = []
 
     def __call__(self, **kwargs: Any) -> AsyncGenerator[dict[str, Any]]:
         self.requests.append([dict(m) for m in kwargs["messages"]])
+        self.options.append(dict(kwargs.get("request_options") or {}))
         script = self.scripts.pop(0)
         return self._events(script)
 
@@ -544,3 +546,28 @@ def test_headless_resume_keeps_chat_metrics_current(env):
     assert resumed.generation.display == "10 tok"
     assert resumed.generation.requests == 2
     assert resumed.context_tokens == 58
+
+
+def test_headless_loads_remembered_project_context_user_skills_and_reasoning(env) -> None:
+    work = env["work"]
+    (work / ".git").mkdir()
+    (work / "AGENTS.md").write_text("Always run make test.")
+    user_skill = env["config"].parent / "skills" / "audit" / "SKILL.md"
+    user_skill.parent.mkdir(parents=True)
+    user_skill.write_text("---\nname: audit\ndescription: Audit code\n---\nAudit steps.")
+    env["config"].write_text(
+        env["config"].read_text()
+        + f'\n[chat_project_context]\n"{work.resolve()}" = "always"\n'
+        + '\n[tui_reasoning.m]\neffort = "medium"\n'
+    )
+    stream = FakeStream(_call("read_file", {"path": str(user_skill)}), _text("Done"))
+    result = _invoke(env, stream, "m", "--coding-prompt", "-p", "check")
+    assert result.exit_code == 0, result.stderr
+    system_msg = stream.requests[0][0]
+    assert system_msg["role"] == "system"
+    assert "# Coding guidelines" in system_msg["content"]
+    assert "Always run make test." in system_msg["content"]
+    assert "audit: Audit code" in system_msg["content"]
+    assert stream.options[0] == {"reasoning_effort": "medium"}
+    # Reading from the user's skill directory is pre-authorized without skip_permissions.
+    assert "Audit steps." in stream.requests[1][-1]["content"]

@@ -33,6 +33,43 @@ INSTRUCTION_NAMES = ("AGENTS.md", "CLAUDE.md")
 INSTRUCTIONS_LIMIT = 64 * 1024
 TRUNCATED_NOTICE = "\n… [instructions truncated]"
 
+CODING_GUIDELINES = "\n".join(
+    [
+        "# Coding guidelines",
+        "",
+        (
+            "- Locate before reading: use `search_files` (regex/text with line numbers) or"
+            " `list_files` to pinpoint files and line ranges, then `read_file` with"
+            " `start_line`/`end_line` around the target."
+        ),
+        (
+            "- Read before editing: always inspect the relevant lines of an existing file with"
+            " `read_file` before modifying it. Never copy `LINE| ` prefixes into `edit_file` or"
+            " `write_file`."
+        ),
+        (
+            "- Surgical edits: prefer `edit_file` (with enough surrounding lines to keep"
+            " `old_string` unique, or `edits` for multiple hunks) over rewriting whole files;"
+            " reserve `write_file` for new or tiny files."
+        ),
+        (
+            "- Self-heal on errors: if `edit_file` or `write_file` reports a syntax warning or"
+            " `old_string not found`, inspect the reported line snippet and fix it immediately"
+            " before moving on. Never repeat an identical failing tool call; change your approach"
+            " or re-read the file."
+        ),
+        (
+            "- Verify changes: after editing code, run focused tests, typechecks, or linters via"
+            " `shell_execute` when permitted, and fix regressions before concluding."
+        ),
+        (
+            "- Safe workspace hygiene: match existing project style, avoid unrelated edits, and"
+            " never run destructive git commands (`git reset --hard`, `git checkout --`,"
+            " force-push) unless explicitly asked."
+        ),
+    ]
+)
+
 
 @dataclass(frozen=True)
 class InstructionFile:
@@ -58,12 +95,15 @@ class ProjectContext:
     project_commands: tuple[CustomCommand, ...] = ()
     user_skills: tuple[Skill, ...] = ()
     project_skills: tuple[Skill, ...] = ()
+    coding_guidelines: str | None = None
 
     def text(self, *, include_project: bool) -> str | None:
         """The context block, with project instructions and skills only when *include_project*."""
         parts: list[str] = []
         if self.environment:
             parts.append(self.environment)
+        if self.coding_guidelines:
+            parts.append(self.coding_guidelines)
         if self.user_file is not None:
             parts.append(_file_section("User instructions", self.user_file.path, self.user_file))
         if include_project:
@@ -187,6 +227,7 @@ def discover_project_context(
     user_commands: Path | None = None,
     user_skills: Path | None = None,
     include_environment: bool = True,
+    include_coding_prompt: bool = False,
     remembered: Mapping[str, ProjectContextChoice] | None = None,
     today: date | None = None,
 ) -> ProjectContext:
@@ -244,4 +285,5 @@ def discover_project_context(
         project_commands=tuple(project_commands(root)),
         user_skills=tuple(discover_skills(user_skills.expanduser(), "user") if user_skills else ()),
         project_skills=tuple(project_skills(root)),
+        coding_guidelines=CODING_GUIDELINES if include_coding_prompt else None,
     )

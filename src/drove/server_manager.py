@@ -1318,6 +1318,8 @@ class ServerManager:
             self._config.auto_tune
             and self._hardware.is_linux
             and preferred
+            and merged.cpu_mask is None
+            and merged.cpu_strict is None
             and merged.threads is not None
             and 0 < merged.threads <= len(preferred)
             and (merged.threads_batch is None or 0 < merged.threads_batch <= len(preferred))

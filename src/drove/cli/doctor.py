@@ -13,9 +13,43 @@ import typer
 from rich.text import Text
 
 from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
+from drove.bench import (
+    BENCH_GROUPS,
+    BenchReport,
+    benchmark_model_settings,
+    parse_bench_groups,
+    parse_fixed_params,
+    resolve_sibling_binary,
+)
+from drove.cli.bench import (
+    BenchOptions as _BenchOptions,
+)
+from drove.cli.bench import (
+    discover_bench_flags as _bench_flags,
+)
+from drove.cli.bench import (
+    print_bench_summary as _print_bench_summary,
+)
+from drove.cli.bench import (
+    wait_for_idle_server as _wait_for_idle_server,
+)
+from drove.cli.bench import (
+    write_bench_output as _write_bench_output,
+)
 from drove.cli.logo import banner
 from drove.cli.models import complete_model_name
-from drove.cli.output import console, error, fields, heading, hint, section, success, table, warning
+from drove.cli.output import (
+    console,
+    error,
+    fields,
+    heading,
+    hint,
+    info,
+    section,
+    success,
+    table,
+    warning,
+)
 from drove.config import Config, ConfigError, parse_size, set_config_value
 from drove.gguf import GGUFModelProfile, inspect_gguf_model
 from drove.hardware import (
@@ -390,14 +424,27 @@ def _tune_mlx_model(
     kv_quant: bool,
     workload: Workload,
     apply: bool,
+    fixed_keys: set[str] | None = None,
+    fixed_values: dict[str, Any] | None = None,
 ) -> bool:
     """Preview or write MLX per-model tuning settings; return True when changes apply."""
+    locked = set(fixed_keys or ())
+    pinned = dict(fixed_values or {})
+    locked.update(pinned.keys())
+
     weight_bytes = estimate_primary_memory(primary, current_cfg)
     rec = recommend_mlx_settings(hw, weight_bytes, kv_quant=kv_quant)
     rec_settings = dict(rec.settings)
     rec_reasons = dict(rec.reasons)
-    previous = current_cfg.tuned_keys
+    previous = current_cfg.tuned_keys - locked
     sidecar_dict = {k: v for k, v in current_cfg.to_dict().items() if k not in previous}
+    sidecar_dict.update(pinned)
+    for fkey in locked - pinned.keys():
+        rec_settings.pop(fkey, None)
+        rec_reasons.pop(fkey, None)
+    for fkey, fval in pinned.items():
+        rec_settings[fkey] = fval
+        rec_reasons[fkey] = "Pinned via --fix"
     kept: dict[str, str] = {}
     if sidecar_dict.get("model_draft", global_dict.get("model_draft")):
         rec_settings.pop("mlx_kv_bits", None)
@@ -435,8 +482,9 @@ def _tune_mlx_model(
             draft=draft,
         )
         if context := workload_context(context, workload, mlx=True):
-            rec_settings["ctx_size"], rec_reasons["ctx_size"] = context
-    managed = {k: v for k, v in rec_settings.items() if k == "ctx_size"}
+            if "ctx_size" not in locked:
+                rec_settings["ctx_size"], rec_reasons["ctx_size"] = context
+    managed = {k: v for k, v in rec_settings.items() if k == "ctx_size" and k not in locked}
     if "ctx_size" in previous and "ctx_size" not in managed:
         if hw.is_apple_silicon or "ctx_size" in global_dict:
             rec_settings["ctx_size"] = None
@@ -484,7 +532,8 @@ def _tune_mlx_model(
         out.print(plan_table)
 
     pending_writes = {k: v for k, v in rec_settings.items() if getattr(current_cfg, k, None) != v}
-    if not pending_writes and workload == current_cfg.workload:
+    pinned_unmanaged = bool(locked & current_cfg.tuned_keys)
+    if not pending_writes and not pinned_unmanaged and workload == current_cfg.workload:
         if rec_settings:
             hint(out, f"Already tuned; {sidecar_path} matches all recommended settings.")
         else:
@@ -631,6 +680,10 @@ def _tune_model(
     kv_quant: bool,
     workload: Workload | None,
     apply: bool,
+    fixed_keys: set[str] | None = None,
+    fixed_values: dict[str, Any] | None = None,
+    bench_opts: _BenchOptions | None = None,
+    bench_reports: list[BenchReport] | None = None,
     resolved: tuple[Path, ModelConfig, ModelConfig, str] | None = None,
     device_cache: dict[str, dict[str, int]] | None = None,
 ) -> bool:
@@ -657,13 +710,24 @@ def _tune_model(
             )
             raise typer.Exit(1) from None
 
+    locked = set(fixed_keys or ())
+    pinned = dict(fixed_values or {})
+    locked.update(pinned.keys())
+    b_opts = bench_opts or _BenchOptions()
+
     if backend == BACKEND_CLEF:
+        if b_opts.enabled:
+            warning(f"Skipping Clef decision model '{model_name}' during benchmarking.")
+            return False
         return _tune_clef_model(
             conf, hw, model_name, primary, current_cfg, global_cfg, simulated=simulated, apply=apply
         )
     global_dict = global_cfg.to_dict()
     workload = workload or current_cfg.workload
     if backend == BACKEND_MLX:
+        if b_opts.enabled:
+            warning(f"Skipping MLX model '{model_name}' (llama-bench targets GGUF).")
+            return False
         return _tune_mlx_model(
             conf.models_dir,
             hw,
@@ -674,6 +738,8 @@ def _tune_model(
             kv_quant=kv_quant,
             workload=workload,
             apply=apply,
+            fixed_keys=locked,
+            fixed_values=pinned,
         )
     if backend != BACKEND_LLAMA:
         warning(
@@ -683,8 +749,9 @@ def _tune_model(
         return False
 
     # Same precedence as the server: sidecar > _global.toml > config.toml [llama_server].
-    previous = current_cfg.tuned_keys
+    previous = current_cfg.tuned_keys - locked
     sidecar_dict = {k: v for k, v in current_cfg.to_dict().items() if k not in previous}
+    sidecar_dict.update(pinned)
     effective_extra_args = sidecar_dict.get("extra_args", global_cfg.extra_args) or ()
     try:
         raw_ple = sidecar_dict.get("ple", global_dict.get("ple")) or []
@@ -733,6 +800,13 @@ def _tune_model(
         caps = detect_llama_capabilities(selected)
 
     raw_overrides = raw_llama_tuning_overrides(effective_extra_args)
+    for key in pinned.keys() & raw_overrides.keys():
+        if pinned[key] != raw_overrides[key]:
+            error(
+                f"--fix {key} conflicts with extra_args for {model_name}.",
+                next_step="Remove the conflicting raw flag or use its value.",
+            )
+            raise typer.Exit(1)
     placement = {**global_dict, **sidecar_dict, **raw_overrides}
     device = placement.get("device")
     devices: tuple[int, ...] = ()
@@ -1024,8 +1098,105 @@ def _tune_model(
         managed["fit"] = rec_settings["fit"]
     rec_settings.update(plan.settings)
     rec_reasons.update(plan.reasons)
+    for fkey in sorted(locked - pinned.keys()):
+        rec_settings.pop(fkey, None)
+        rec_reasons.pop(fkey, None)
+        cleared_reasons.pop(fkey, None)
+        if fkey not in sidecar_dict and fkey not in host_explicit and fkey not in host_defaults:
+            notes.append(f"--fix {fkey}: not currently set; keeping it unset.")
+    for fkey, fval in pinned.items():
+        rec_settings[fkey] = fval
+        rec_reasons[fkey] = "Pinned via --fix"
+        cleared_reasons.pop(fkey, None)
+    for fkey in locked:
+        managed.pop(fkey, None)
     for key in sorted(previous - rec_settings.keys()):
         cleared_reasons[key] = "Remove previous tuning so inherited or runtime settings apply"
+
+    bench_report: BenchReport | None = None
+    if b_opts.enabled:
+        bench_bin = resolve_sibling_binary(selected, "llama-bench")
+        if bench_bin is None:
+            error(
+                "llama-bench binary not found alongside llama-server or on PATH.",
+                next_step="Install llama.cpp (make install-llama) or add llama-bench to PATH.",
+            )
+            raise typer.Exit(1)
+        if b_opts.wait_seconds:
+            _wait_for_idle_server(conf, b_opts.wait_seconds)
+        completion_bin = resolve_sibling_binary(selected, "llama-completion")
+        bench_baseline: dict[str, Any] = {
+            **(host_defaults if conf.auto_tune else {}),
+            **{k: v for k, v in llama_set.items() if v is not None},
+            **global_dict,
+            **{k: v for k, v in sidecar_dict.items() if k not in cleared_reasons},
+            **rec_settings,
+            **raw_overrides,
+            **pinned,
+        }
+        if effective_fit == "on":
+            bench_baseline.pop("n_gpu_layers", None)
+        # Only the parsed tuning overrides belong in reports. Raw server arguments
+        # can include credentials and are never forwarded to either benchmark.
+        bench_baseline.pop("extra_args", None)
+        bench_locked = locked | raw_overrides.keys() | (host_explicit.keys() - sidecar_dict.keys())
+        bench_report = benchmark_model_settings(
+            model_name=model_name,
+            model_path=primary,
+            profile=profile,
+            hw=hw,
+            caps=caps,
+            workload=workload,
+            baseline_settings=bench_baseline,
+            llama_bench_bin=bench_bin,
+            bench_flags=_bench_flags(bench_bin),
+            llama_completion_bin=completion_bin,
+            fixed_keys=bench_locked,
+            fixed_values=pinned,
+            groups=b_opts.groups,
+            n_prompt=b_opts.n_prompt,
+            n_gen=b_opts.n_gen,
+            repetitions=b_opts.repetitions,
+            timeout_seconds=b_opts.timeout_seconds,
+            progress_cb=info,
+        )
+        if bench_reports is not None:
+            bench_reports.append(bench_report)
+        if not bench_report.verified:
+            for note in bench_report.notes:
+                warning(note)
+            error(
+                f"Benchmark verification failed for {model_name}. No settings written.",
+                next_step="Check free memory and llama.cpp compatibility, then retry.",
+            )
+            raise typer.Exit(1)
+        notes.extend(bench_report.notes)
+        for bkey, bval in bench_report.changed_settings.items():
+            rec_settings[bkey] = bval
+            rec_reasons[bkey] = bench_report.reasons.get(bkey, "Empirically faster in llama-bench")
+            cleared_reasons.pop(bkey, None)
+            kept.pop(bkey, None)
+            managed.pop(bkey, None)
+        for ckey in bench_report.cleared_keys:
+            rec_settings.pop(ckey, None)
+            rec_reasons.pop(ckey, None)
+            kept.pop(ckey, None)
+            managed.pop(ckey, None)
+            if getattr(current_cfg, ckey, None) is not None:
+                cleared_reasons[ckey] = "Cleared by empirical benchmark plan"
+        if bench_report.changed_settings.get("cpu_moe") is True or (
+            bench_report.changed_settings.get("n_cpu_moe") is not None
+        ):
+            for fit_key in ("fit", "fit_target", "fit_ctx"):
+                rec_settings.pop(fit_key, None)
+                rec_reasons.pop(fit_key, None)
+                kept.pop(fit_key, None)
+                managed.pop(fit_key, None)
+                if getattr(current_cfg, fit_key, None) is not None and fit_key not in raw_overrides:
+                    cleared_reasons[fit_key] = (
+                        "Cleared because empirical MoE offload conflicts with --fit"
+                    )
+
     for key in (WORKLOAD_KEYS | host_defaults.keys()) & effective.keys():
         if key in rec_settings or key in kept or key in cleared_reasons:
             continue
@@ -1068,6 +1239,7 @@ def _tune_model(
         "moe_cache_cpu_share",
         "load_mode",
         "lazy_mode",
+        "repack",
         "override_tensor",
         "fit",
         "fit_target",
@@ -1082,6 +1254,9 @@ def _tune_model(
         "cache_type_v",
         "spec_type",
         "threads",
+        "cpu_mask",
+        "cpu_strict",
+        "poll",
         "flash_attn",
         "cache_reuse",
         "cache_ram",
@@ -1126,6 +1301,8 @@ def _tune_model(
         )
         plan_table.add_row(Text(key), Text(cur_label), Text(rec_label), Text(reason))
     out.print(plan_table)
+    if bench_report is not None:
+        _print_bench_summary(out, bench_report)
 
     for note in notes:
         warning(note)
@@ -1147,7 +1324,8 @@ def _tune_model(
 
     pending_writes = {k: v for k, v in rec_settings.items() if getattr(current_cfg, k, None) != v}
     changed_profile = workload != current_cfg.workload
-    if not pending_writes and not cleared_reasons and not changed_profile:
+    pinned_unmanaged = bool(locked & current_cfg.tuned_keys)
+    if not pending_writes and not cleared_reasons and not changed_profile and not pinned_unmanaged:
         if rec_settings:
             hint(out, f"Already tuned; {sidecar_path} matches all recommended settings.")
         else:
@@ -1188,6 +1366,10 @@ def _tune_all_models(
     kv_quant: bool,
     workload: Workload | None,
     apply: bool,
+    fixed_keys: set[str] | None = None,
+    fixed_values: dict[str, Any] | None = None,
+    bench_opts: _BenchOptions | None = None,
+    bench_reports: list[BenchReport] | None = None,
 ) -> None:
     """Preview or apply per-model tuning across every installed GGUF and MLX model."""
     global_cfg = _load_global_cfg_or_exit(conf.models_dir)
@@ -1225,6 +1407,10 @@ def _tune_all_models(
                 kv_quant=kv_quant,
                 workload=workload,
                 apply=apply,
+                fixed_keys=fixed_keys,
+                fixed_values=fixed_values,
+                bench_opts=bench_opts,
+                bench_reports=bench_reports,
                 resolved=(entry.primary, cfg, global_cfg, backend),
                 device_cache=device_cache,
             ):
@@ -1324,6 +1510,86 @@ def tune(
             ),
         ),
     ] = False,
+    fix: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--fix",
+            "-F",
+            help=(
+                "Keep model parameter(s) fixed during tuning and benchmarking "
+                "(e.g. --fix ctx_size or --fix ctx_size=65536; repeatable)."
+            ),
+        ),
+    ] = None,
+    bench: Annotated[
+        bool,
+        typer.Option(
+            "--bench",
+            help=(
+                "Benchmark GGUF model parameters with llama-bench (and llama-completion for "
+                "MoE GPU caches) to find faster settings."
+            ),
+        ),
+    ] = False,
+    bench_wait: Annotated[
+        int,
+        typer.Option(
+            "--bench-wait",
+            min=0,
+            metavar="SECONDS",
+            help="Wait for Drove to release loaded models before benchmarking.",
+        ),
+    ] = 0,
+    bench_vars: Annotated[
+        str | None,
+        typer.Option(
+            "--bench-vars",
+            help=(
+                "Comma-separated variable groups to benchmark: "
+                "moe, load, kv, batch, threads, moe_cache, or all (default: all)."
+            ),
+        ),
+    ] = None,
+    bench_prompt: Annotated[
+        int | None,
+        typer.Option(
+            "--bench-prompt",
+            min=32,
+            help="Prompt token count (-p) for llama-bench prefill measurement (default: 256).",
+        ),
+    ] = None,
+    bench_gen: Annotated[
+        int | None,
+        typer.Option(
+            "--bench-gen",
+            min=16,
+            help="Generated token count (-n) for decode throughput measurement (default: 64).",
+        ),
+    ] = None,
+    bench_reps: Annotated[
+        int | None,
+        typer.Option(
+            "--bench-reps",
+            min=1,
+            help="Repetitions (-r) per llama-bench test configuration after warmup (default: 1).",
+        ),
+    ] = None,
+    bench_timeout: Annotated[
+        int | None,
+        typer.Option(
+            "--bench-timeout",
+            min=30,
+            metavar="SECONDS",
+            help="Timeout per benchmark subprocess invocation in seconds (default: 600).",
+        ),
+    ] = None,
+    bench_output: Annotated[
+        Path | None,
+        typer.Option(
+            "--bench-output",
+            help="Optional path to write a JSON report of all empirical benchmark trials.",
+        ),
+    ] = None,
     apply: Annotated[
         bool,
         typer.Option(
@@ -1354,6 +1620,53 @@ def tune(
             next_step="Run it separately: drove tune --keep-loaded --apply",
         )
         raise typer.Exit(1)
+    if fix and model is None and not all_models:
+        error(
+            "--fix pins per-model parameters and requires a MODEL or --all.",
+            next_step="Example: drove tune <model> --fix ctx_size=65536",
+        )
+        raise typer.Exit(1)
+    bench_enabled = (
+        bench
+        or bench_wait > 0
+        or bench_vars is not None
+        or bench_output is not None
+        or bench_prompt is not None
+        or bench_gen is not None
+        or bench_reps is not None
+        or bench_timeout is not None
+    )
+    if bench_enabled and model is None and not all_models:
+        error(
+            "--bench requires a MODEL or --all.",
+            next_step="Example: drove tune <model> --bench --fix ctx_size=65536",
+        )
+        raise typer.Exit(1)
+
+    fixed_keys: set[str] = set()
+    fixed_values: dict[str, Any] = {}
+    if fix:
+        try:
+            fixed_keys, fixed_values = parse_fixed_params(fix)
+        except ValueError as exc:
+            error(str(exc), next_step="Example: --fix ctx_size or --fix ctx_size=65536")
+            raise typer.Exit(1) from None
+
+    try:
+        parsed_groups = parse_bench_groups(bench_vars)
+    except ValueError as exc:
+        error(str(exc), next_step=f"Valid groups: {', '.join(BENCH_GROUPS)}, all")
+        raise typer.Exit(1) from None
+
+    bench_opts = _BenchOptions(
+        enabled=bench_enabled,
+        wait_seconds=bench_wait,
+        groups=parsed_groups,
+        n_prompt=256 if bench_prompt is None else bench_prompt,
+        n_gen=64 if bench_gen is None else bench_gen,
+        repetitions=1 if bench_reps is None else bench_reps,
+        timeout_seconds=600.0 if bench_timeout is None else float(bench_timeout),
+    )
     banner()
     detected = detect_hardware(diagnostic_binary(conf))
 
@@ -1403,6 +1716,13 @@ def tune(
         or vram is not None
         or wired_limit_mb is not None
     )
+    if bench_opts.enabled and simulated:
+        error(
+            "--bench measures live hardware and cannot be combined with simulated "
+            "--memory, --vram, --platform, or --wired-limit-mb overrides.",
+            next_step="Remove simulated hardware flags to benchmark this host.",
+        )
+        raise typer.Exit(1)
     gpu_backend: GpuBackend | None
     if os_name == "Darwin" and arch == "arm64":
         gpu_backend = "metal"
@@ -1422,6 +1742,7 @@ def tune(
         else (None if simulated and os_name != detected.os_name else detected.perf_cores),
         eff_cores=detected.eff_cores if not simulated else None,
         logical_cpus=detected.logical_cpus if not simulated else None,
+        preferred_cpus=detected.preferred_cpus if not simulated else (),
         wired_limit_mb=wired_limit_mb if wired_limit_mb is not None else detected.wired_limit_mb,
         gpu_backend=gpu_backend,
         gpu_name=detected.gpu_name if not simulated else None,
@@ -1430,18 +1751,46 @@ def tune(
         gpu_count=detected.gpu_count if vram is None and target_vram else int(target_vram > 0),
     )
 
+    bench_reports: list[BenchReport] = []
     if all_models:
-        _tune_all_models(
-            conf, hw, simulated=simulated, kv_quant=kv_quant, workload=workload, apply=apply
-        )
+        try:
+            _tune_all_models(
+                conf,
+                hw,
+                simulated=simulated,
+                kv_quant=kv_quant,
+                workload=workload,
+                apply=apply,
+                fixed_keys=fixed_keys,
+                fixed_values=fixed_values,
+                bench_opts=bench_opts,
+                bench_reports=bench_reports,
+            )
+        finally:
+            if bench_reports:
+                _write_bench_output(bench_output, bench_reports, multi=True)
         return
 
     if model is not None:
         # Per-model settings (PLE/Engram lazy loading in particular) depend only on
         # RAM and VRAM, so they apply on hosts without host-wide tuning too.
-        _tune_model(
-            conf, hw, model, simulated=simulated, kv_quant=kv_quant, workload=workload, apply=apply
-        )
+        try:
+            _tune_model(
+                conf,
+                hw,
+                model,
+                simulated=simulated,
+                kv_quant=kv_quant,
+                workload=workload,
+                apply=apply,
+                fixed_keys=fixed_keys,
+                fixed_values=fixed_values,
+                bench_opts=bench_opts,
+                bench_reports=bench_reports,
+            )
+        finally:
+            if bench_reports:
+                _write_bench_output(bench_output, bench_reports, multi=False)
         return
 
     if not hw.is_tunable:

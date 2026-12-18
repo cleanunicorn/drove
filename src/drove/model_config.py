@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal, cast, get_args, get_origin
 
 import tomli_w
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
 from drove.atomic_write import write_text_atomic
 from drove.backend import BACKEND_MLX, detect_backend
@@ -47,7 +47,7 @@ _DROVE_ONLY_FIELDS = frozenset(
 
 #: Boolean keys llama-server exposes as a ``--flag`` / ``--no-flag`` pair, where
 #: ``false`` must emit the negated flag instead of omitting the argument.
-_NEGATABLE_FIELDS = frozenset({"cache_prompt", "context_shift"})
+_NEGATABLE_FIELDS = frozenset({"cache_prompt", "context_shift", "repack"})
 
 #: Keys whose llama-server flag is not the snake_case → --kebab-case default.
 _FLAG_OVERRIDES = {
@@ -115,8 +115,14 @@ _TUNING_VALUE_FLAGS = {
     "--ubatch-size": "ubatch_size",
     "-np": "n_parallel",
     "--parallel": "n_parallel",
+    "-t": "threads",
+    "--threads": "threads",
     "-tb": "threads_batch",
     "--threads-batch": "threads_batch",
+    "-C": "cpu_mask",
+    "--cpu-mask": "cpu_mask",
+    "--cpu-strict": "cpu_strict",
+    "--poll": "poll",
     "-ts": "tensor_split",
     "--tensor-split": "tensor_split",
     "-ctxcp": "ctx_checkpoints",
@@ -182,6 +188,9 @@ _TUNING_SWITCH_FLAGS = {
     "--no-cache-prompt": ("cache_prompt", False),
     "-cmoe": ("cpu_moe", True),
     "--cpu-moe": ("cpu_moe", True),
+    "--repack": ("repack", True),
+    "-nr": ("repack", False),
+    "--no-repack": ("repack", False),
 }
 SPECULATIVE_CONFIG_KEYS = ("spec_type", "model_draft", "spec_ngram_size_n", "spec_ngram_size_m")
 
@@ -236,7 +245,10 @@ def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
             "batch_size",
             "ubatch_size",
             "n_parallel",
+            "threads",
             "threads_batch",
+            "cpu_strict",
+            "poll",
             "ctx_checkpoints",
             "fit_ctx",
             "cache_reuse",
@@ -327,6 +339,9 @@ class ModelConfig(BaseModel):
     # Performance
     threads: int | None = None
     threads_batch: int | None = None
+    cpu_mask: str | None = None
+    cpu_strict: int | None = Field(default=None, ge=0, le=1)
+    poll: int | None = Field(default=None, ge=0, le=100)
 
     # Flash attention (on, off, auto)
     flash_attn: str | None = None
@@ -361,6 +376,7 @@ class ModelConfig(BaseModel):
     lazy_mode: Literal["auto", "on", "off"] | None = None
     mlock: bool | None = None
     no_warmup: bool | None = None
+    repack: bool | None = None
 
     @field_validator("lazy_mode", "fit", mode="before")
     @classmethod
@@ -618,6 +634,22 @@ def _validate_drove_key(key: str, value: str) -> None:
 
 # List-valued keys set from one CLI string; each entry becomes its own flag.
 _LIST_CONFIG_KEYS = frozenset({"override_tensor", "ple"})
+# Integer keys that must be strictly positive when set via CLI / --fix.
+_POSITIVE_INT_KEYS = frozenset(
+    {"ctx_size", "threads", "threads_batch", "batch_size", "ubatch_size", "n_parallel"}
+)
+
+
+def _parse_bool_cli(key: str, value: str) -> bool:
+    """Strictly parse a CLI boolean string, raising a concise ValueError on typos."""
+    lowered = value.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid boolean for '{key}': '{value}'. Expected true/false, yes/no, on/off, or 1/0."
+    )
 
 
 def _coerce_config_value(key: str, value: str) -> Any:
@@ -653,6 +685,8 @@ def _coerce_config_value(key: str, value: str) -> Any:
         "override_tensor",
         "fit",
         "fit_ctx",
+        "cpu_strict",
+        "poll",
         "ple",
     }:
         raw: Any = value
@@ -662,7 +696,11 @@ def _coerce_config_value(key: str, value: str) -> Any:
             # patterns are regexes whose backslashes must survive, and paths may
             # contain spaces.
             raw = [item.strip() for item in value.split(",") if item.strip()]
-        validated = ModelConfig.model_validate({key: raw})
+        try:
+            validated = ModelConfig.model_validate({key: raw})
+        except ValidationError as exc:
+            first = exc.errors()[0]["msg"] if exc.errors() else str(exc)
+            raise ValueError(f"Invalid value for '{key}': '{value}' ({first}).") from None
         return getattr(validated, key)
 
     annotation = fields[key].annotation
@@ -675,9 +713,12 @@ def _coerce_config_value(key: str, value: str) -> Any:
     inner = args[0] if args else annotation
 
     if inner is bool:
-        return value.lower() in ("1", "true", "yes")
+        return _parse_bool_cli(key, value)
     if inner is int:
-        return int(value)
+        parsed = int(value)
+        if key in _POSITIVE_INT_KEYS and parsed <= 0:
+            raise ValueError(f"Invalid value for '{key}': must be greater than 0 (got {parsed}).")
+        return parsed
     if inner is float:
         return float(value)
     if get_origin(inner) is list:
@@ -685,6 +726,11 @@ def _coerce_config_value(key: str, value: str) -> Any:
         #   drove models config mymodel extra_args "--lora /path/a.gguf"
         return shlex.split(value)
     return value
+
+
+def coerce_model_config_value(key: str, value: str) -> Any:
+    """Coerce and validate a CLI string for *key* on ``ModelConfig``."""
+    return _coerce_config_value(key, value)
 
 
 GLOBAL_CONFIG_FILENAME = "_global.toml"

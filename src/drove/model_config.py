@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal, cast, get_args, get_origin
 
 import tomli_w
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
 from drove.atomic_write import write_text_atomic
 from drove.backend import BACKEND_MLX, detect_backend
@@ -634,6 +634,22 @@ def _validate_drove_key(key: str, value: str) -> None:
 
 # List-valued keys set from one CLI string; each entry becomes its own flag.
 _LIST_CONFIG_KEYS = frozenset({"override_tensor", "ple"})
+# Integer keys that must be strictly positive when set via CLI / --fix.
+_POSITIVE_INT_KEYS = frozenset(
+    {"ctx_size", "threads", "threads_batch", "batch_size", "ubatch_size", "n_parallel"}
+)
+
+
+def _parse_bool_cli(key: str, value: str) -> bool:
+    """Strictly parse a CLI boolean string, raising a concise ValueError on typos."""
+    lowered = value.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid boolean for '{key}': '{value}'. Expected true/false, yes/no, on/off, or 1/0."
+    )
 
 
 def _coerce_config_value(key: str, value: str) -> Any:
@@ -680,7 +696,11 @@ def _coerce_config_value(key: str, value: str) -> Any:
             # patterns are regexes whose backslashes must survive, and paths may
             # contain spaces.
             raw = [item.strip() for item in value.split(",") if item.strip()]
-        validated = ModelConfig.model_validate({key: raw})
+        try:
+            validated = ModelConfig.model_validate({key: raw})
+        except ValidationError as exc:
+            first = exc.errors()[0]["msg"] if exc.errors() else str(exc)
+            raise ValueError(f"Invalid value for '{key}': '{value}' ({first}).") from None
         return getattr(validated, key)
 
     annotation = fields[key].annotation
@@ -693,9 +713,12 @@ def _coerce_config_value(key: str, value: str) -> Any:
     inner = args[0] if args else annotation
 
     if inner is bool:
-        return value.lower() in ("1", "true", "yes")
+        return _parse_bool_cli(key, value)
     if inner is int:
-        return int(value)
+        parsed = int(value)
+        if key in _POSITIVE_INT_KEYS and parsed <= 0:
+            raise ValueError(f"Invalid value for '{key}': must be greater than 0 (got {parsed}).")
+        return parsed
     if inner is float:
         return float(value)
     if get_origin(inner) is list:
@@ -707,10 +730,7 @@ def _coerce_config_value(key: str, value: str) -> Any:
 
 def coerce_model_config_value(key: str, value: str) -> Any:
     """Coerce and validate a CLI string for *key* on ``ModelConfig``."""
-    coerced = _coerce_config_value(key, value)
-    if isinstance(coerced, bool):
-        return getattr(ModelConfig.model_validate({key: value}), key)
-    return coerced
+    return _coerce_config_value(key, value)
 
 
 GLOBAL_CONFIG_FILENAME = "_global.toml"

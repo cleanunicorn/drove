@@ -112,6 +112,7 @@ drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon M
 | `--bench-wait SECONDS` | Wait up to this long before each benchmark for the configured Drove server to have no loaded models or active requests. Default `0` skips the check. |
 | `--bench-vars GROUPS` | Comma-separated variable groups to sweep (`moe`, `load`, `kv`, `batch`, `threads`, `moe_cache`, or `all`; default `all`). |
 | `--bench-prompt N` / `--bench-gen N` / `--bench-reps N` | Prompt tokens (`-p`, default `256`), generated tokens (`-n`, default `64`), and repetitions (`-r`, default `1` after warmup) for `--bench`. |
+| `--bench-timeout SECONDS` | Timeout per benchmark subprocess invocation in seconds (default `600`, minimum `30`). |
 | `--bench-output PATH` | Write structured JSON benchmark results to `PATH`. |
 | `--keep-loaded` | Host mode only: set `idle_timeout_seconds = 0` so loaded models stay warm until evicted. |
 | `--memory SIZE` | Simulate system or unified RAM (e.g. `64GiB`, `128GiB`). |

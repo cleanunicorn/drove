@@ -439,6 +439,9 @@ def build_llama_bench_command(
         else (1 if auto_mask is not None else 0)
     )
 
+    def supports(*flags: str) -> bool:
+        return bench_flags is None or any(f in bench_flags for f in flags)
+
     cmd = [
         bench_bin,
         "-m",
@@ -453,8 +456,6 @@ def build_llama_bench_command(
         str(max(0, n_gen)),
         "-ngl",
         fmt_vals("n_gpu_layers", ngl),
-        "-ncmoe",
-        ncmoe_arg,
         "-b",
         fmt_vals("batch_size", batch_default),
         "-ub",
@@ -467,26 +468,33 @@ def build_llama_bench_command(
         fmt_vals("flash_attn", fa_default),
         "-t",
         fmt_vals("threads", threads_default),
-        "-C",
-        fmt_vals("cpu_mask", mask_default, _normalize_mask),
-        "--cpu-strict",
-        fmt_vals("cpu_strict", strict_default, lambda v: "1" if bool(int(v)) else "0"),
-        "--poll",
-        fmt_vals("poll", poll_default),
     ]
-    if bench_flags is None or "-lm" in bench_flags:
+    if supports("-ncmoe", "--n-cpu-moe"):
+        cmd.extend(["-ncmoe", ncmoe_arg])
+    if supports("-C", "--cpu-mask"):
+        cmd.extend(["-C", fmt_vals("cpu_mask", mask_default, _normalize_mask)])
+    if supports("--cpu-strict"):
+        cmd.extend(
+            [
+                "--cpu-strict",
+                fmt_vals("cpu_strict", strict_default, lambda v: "1" if bool(int(v)) else "0"),
+            ]
+        )
+    if supports("--poll"):
+        cmd.extend(["--poll", fmt_vals("poll", poll_default)])
+    if supports("-lm", "--load-mode"):
         cmd.extend(["-lm", fmt_vals("load_mode", lm_default)])
-    if bench_flags is None or "-lzm" in bench_flags:
+    if supports("-lzm", "--lazy-mode"):
         cmd.extend(["-lzm", fmt_vals("lazy_mode", lzm_default)])
-    if bench_flags is None or "--repack" in bench_flags:
+    if supports("--repack", "-nr"):
         cmd.extend(
             ["--repack", fmt_vals("repack", repack_default, lambda v: "1" if bool(v) else "0")]
         )
     if no_warmup:
         cmd.append("--no-warmup")
-    if base.get("fit_target"):
+    if base.get("fit_target") and supports("-fitt", "--fit-target"):
         cmd.extend(["-fitt", str(base["fit_target"]).replace(",", "/")])
-    if base.get("fit_ctx"):
+    if base.get("fit_ctx") and supports("-fitc", "--fit-ctx"):
         cmd.extend(["-fitc", str(base["fit_ctx"])])
     if base.get("split_mode"):
         cmd.extend(["-sm", str(base["split_mode"])])
@@ -497,7 +505,7 @@ def build_llama_bench_command(
     if base.get("tensor_split"):
         cmd.extend(["-ts", str(base["tensor_split"]).replace(",", "/")])
     overrides = base.get("override_tensor")
-    if overrides:
+    if overrides and supports("-ot", "--override-tensor"):
         joined = ";".join(overrides) if isinstance(overrides, (list, tuple)) else str(overrides)
         cmd.extend(["-ot", joined])
     return cmd
@@ -916,6 +924,54 @@ class _BenchmarkRun:
         return parsed[0], parsed[1], None
 
 
+def _record_paired_stage[K](
+    run: _BenchmarkRun,
+    *,
+    stage: str,
+    by_cand: Mapping[K, Mapping[str, float]],
+    base_key: K,
+    best_key: K,
+    label_fn: Callable[[K], str],
+    params_fn: Callable[[K], dict[str, Any]],
+    updates: dict[str, Any],
+    ordered_keys: Iterable[K] | None = None,
+) -> None:
+    """Build trial records and append a ``BenchStageSummary`` for a paired pp/tg sweep."""
+    keys = list(ordered_keys) if ordered_keys is not None else list(by_cand.keys())
+    trials = tuple(
+        BenchTrial(
+            stage=stage,
+            runner="llama-bench",
+            label=label_fn(k),
+            params=params_fn(k),
+            pp_tps=by_cand[k]["pp"],
+            tg_tps=by_cand[k]["tg"],
+            score=score_throughput(by_cand[k]["pp"], by_cand[k]["tg"], run.workload),
+            is_baseline=(k == base_key),
+            is_winner=(k == best_key),
+        )
+        for k in keys
+    )
+    base_m = by_cand[base_key]
+    win_m = by_cand[best_key]
+    run.stages.append(
+        BenchStageSummary(
+            stage=stage,
+            runner="llama-bench",
+            baseline_label=label_fn(base_key),
+            winner_label=label_fn(best_key),
+            baseline_pp_tps=base_m["pp"],
+            baseline_tg_tps=base_m["tg"],
+            baseline_score=score_throughput(base_m["pp"], base_m["tg"], run.workload),
+            winner_pp_tps=win_m["pp"],
+            winner_tg_tps=win_m["tg"],
+            winner_score=score_throughput(win_m["pp"], win_m["tg"], run.workload),
+            updates=updates,
+            trials=trials,
+        )
+    )
+
+
 def _sweep_moe(run: _BenchmarkRun) -> None:
     if not (
         run.can_change_offload
@@ -925,77 +981,61 @@ def _sweep_moe(run: _BenchmarkRun) -> None:
     ):
         return
     cutoffs = _candidate_ncmoe_cutoffs(run.hw, run.profile, run.working, run.effective_ctx)
-    if len(cutoffs) > 1:
-        run.notify(f"Benchmarking MoE layer offload cutoffs ({', '.join(map(str, cutoffs))}) ...")
-        all_cut = _all_moe_block_cutoff(run.profile)
-        base_cut = (
-            all_cut
-            if run.working.get("cpu_moe") is True
-            else int(run.working.get("n_cpu_moe") or 0)
-        )
-        rows, err = run.bench_rows(run.working, {"n_cpu_moe": cutoffs})
-        if rows:
-            by_cut = _paired_rates(rows, lambda r: int(r.get("n_cpu_moe", 0)))
-            if base_cut in by_cut and len(by_cut) > 1:
-                base_metrics = by_cut[base_cut]
-                base_score = score_throughput(base_metrics["pp"], base_metrics["tg"], run.workload)
-                best_cut, best_score = _best_candidate(by_cut, base_cut, run.workload)
-                trials = tuple(
-                    BenchTrial(
-                        stage="moe",
-                        runner="llama-bench",
-                        label=f"n_cpu_moe={c}",
-                        params={"n_cpu_moe": c},
-                        pp_tps=m["pp"],
-                        tg_tps=m["tg"],
-                        score=score_throughput(m["pp"], m["tg"], run.workload),
-                        is_baseline=(c == base_cut),
-                        is_winner=(c == best_cut),
-                    )
-                    for c, m in sorted(by_cut.items())
-                )
-                updates: dict[str, Any] = {}
-                if best_cut != base_cut:
-                    if best_cut >= all_cut and run.caps.cpu_moe:
-                        updates = {"cpu_moe": True, "n_cpu_moe": None}
-                        run.working["cpu_moe"] = True
-                        run.working.pop("n_cpu_moe", None)
-                        run.reasons["cpu_moe"] = (
-                            f"llama-bench: full CPU MoE offload ({best_score:.1f} eff tok/s)"
-                        )
-                    else:
-                        updates = {
-                            "n_cpu_moe": best_cut,
-                            "cpu_moe": None,
-                            "moe_cache_mib": None,
-                            "moe_cache_cpu_share": None,
-                        }
-                        run.working["n_cpu_moe"] = best_cut
-                        for k in ("cpu_moe", "moe_cache_mib", "moe_cache_cpu_share"):
-                            run.working.pop(k, None)
-                        win_m = by_cut[best_cut]
-                        run.reasons["n_cpu_moe"] = (
-                            f"llama-bench: offload {best_cut} MoE block(s) "
-                            f"({win_m['pp']:.1f} pp / {win_m['tg']:.1f} tg tok/s)"
-                        )
-                run.stages.append(
-                    BenchStageSummary(
-                        stage="moe",
-                        runner="llama-bench",
-                        baseline_label=f"n_cpu_moe={base_cut}",
-                        winner_label=f"n_cpu_moe={best_cut}",
-                        baseline_pp_tps=base_metrics["pp"],
-                        baseline_tg_tps=base_metrics["tg"],
-                        baseline_score=base_score,
-                        winner_pp_tps=by_cut[best_cut]["pp"],
-                        winner_tg_tps=by_cut[best_cut]["tg"],
-                        winner_score=best_score,
-                        updates=updates,
-                        trials=trials,
-                    )
-                )
-        elif err:
+    if len(cutoffs) <= 1:
+        return
+    run.notify(f"Benchmarking MoE layer offload cutoffs ({', '.join(map(str, cutoffs))}) ...")
+    all_cut = _all_moe_block_cutoff(run.profile)
+    base_cut = (
+        all_cut if run.working.get("cpu_moe") is True else int(run.working.get("n_cpu_moe") or 0)
+    )
+    rows, err = run.bench_rows(run.working, {"n_cpu_moe": cutoffs})
+    if not rows:
+        if err:
             run.notes.append(f"MoE cutoff sweep skipped ({err}).")
+        return
+    by_cut = _paired_rates(rows, lambda r: int(r.get("n_cpu_moe", 0)))
+    if base_cut not in by_cut:
+        run.notes.append("MoE cutoff sweep skipped: missing baseline timings.")
+        return
+    if len(by_cut) <= 1:
+        run.notes.append("MoE cutoff sweep skipped: no comparable alternative timings.")
+        return
+    best_cut, best_score = _best_candidate(by_cut, base_cut, run.workload)
+    updates: dict[str, Any] = {}
+    if best_cut != base_cut:
+        if best_cut >= all_cut and run.caps.cpu_moe:
+            updates = {"cpu_moe": True, "n_cpu_moe": None}
+            run.working["cpu_moe"] = True
+            run.working.pop("n_cpu_moe", None)
+            run.reasons["cpu_moe"] = (
+                f"llama-bench: full CPU MoE offload ({best_score:.1f} eff tok/s)"
+            )
+        else:
+            updates = {
+                "n_cpu_moe": best_cut,
+                "cpu_moe": None,
+                "moe_cache_mib": None,
+                "moe_cache_cpu_share": None,
+            }
+            run.working["n_cpu_moe"] = best_cut
+            for k in ("cpu_moe", "moe_cache_mib", "moe_cache_cpu_share"):
+                run.working.pop(k, None)
+            win_m = by_cut[best_cut]
+            run.reasons["n_cpu_moe"] = (
+                f"llama-bench: offload {best_cut} MoE block(s) "
+                f"({win_m['pp']:.1f} pp / {win_m['tg']:.1f} tg tok/s)"
+            )
+    _record_paired_stage(
+        run,
+        stage="moe",
+        by_cand=by_cut,
+        base_key=base_cut,
+        best_key=best_cut,
+        label_fn=lambda c: f"n_cpu_moe={c}",
+        params_fn=lambda c: {"n_cpu_moe": c},
+        updates=updates,
+        ordered_keys=sorted(by_cut),
+    )
 
 
 def _sweep_load(run: _BenchmarkRun) -> None:
@@ -1035,86 +1075,70 @@ def _sweep_load(run: _BenchmarkRun) -> None:
             repack_cands.append(not cur_repack)
 
     combos = [(lm, lzm, rpk) for lm in lm_cands for lzm in lzm_cands for rpk in repack_cands]
-    if len(combos) > 1:
-        run.notify(f"Benchmarking load/lazy/repack modes ({len(combos)} combinations) ...")
-        sweep_args: dict[str, Iterable[Any]] = {}
-        if len(lm_cands) > 1:
-            sweep_args["load_mode"] = lm_cands
-        if len(lzm_cands) > 1:
-            sweep_args["lazy_mode"] = lzm_cands
-        if len(repack_cands) > 1:
-            sweep_args["repack"] = [1 if r else 0 for r in repack_cands]
+    if len(combos) <= 1:
+        return
+    run.notify(f"Benchmarking load/lazy/repack modes ({len(combos)} combinations) ...")
+    sweep_args: dict[str, Iterable[Any]] = {}
+    if len(lm_cands) > 1:
+        sweep_args["load_mode"] = lm_cands
+    if len(lzm_cands) > 1:
+        sweep_args["lazy_mode"] = lzm_cands
+    if len(repack_cands) > 1:
+        sweep_args["repack"] = [1 if r else 0 for r in repack_cands]
 
-        rows, err = run.bench_rows(run.working, sweep_args)
-        if rows:
-            by_combo = _paired_rates(
-                rows,
-                lambda r: (
-                    str(r.get("load_mode") or cur_lm),
-                    str(r.get("lazy_mode") or cur_lzm),
-                    bool(r.get("repack", cur_repack)),
-                ),
-            )
-            base_load = (cur_lm, cur_lzm, cur_repack)
-            if base_load in by_combo and len(by_combo) > 1:
-                base_m = by_combo[base_load]
-                base_sc = score_throughput(base_m["pp"], base_m["tg"], run.workload)
-                best_load, best_sc = _best_candidate(by_combo, base_load, run.workload)
-                trials = tuple(
-                    BenchTrial(
-                        stage="load",
-                        runner="llama-bench",
-                        label=f"load_mode={lk[0]}, lazy_mode={lk[1]}, repack={lk[2]}",
-                        params={"load_mode": lk[0], "lazy_mode": lk[1], "repack": lk[2]},
-                        pp_tps=m["pp"],
-                        tg_tps=m["tg"],
-                        score=score_throughput(m["pp"], m["tg"], run.workload),
-                        is_baseline=(lk == base_load),
-                        is_winner=(lk == best_load),
-                    )
-                    for lk, m in by_combo.items()
-                )
-                updates: dict[str, Any] = {}
-                win_m = by_combo[best_load]
-                if best_load[0] != cur_lm and "load_mode" not in run.locked:
-                    updates["load_mode"] = best_load[0]
-                    run.working["load_mode"] = best_load[0]
-                    run.reasons["load_mode"] = (
-                        f"llama-bench: load_mode={best_load[0]} "
-                        f"({win_m['pp']:.1f} pp / {win_m['tg']:.1f} tg tok/s)"
-                    )
-                if best_load[1] != cur_lzm and "lazy_mode" not in run.locked:
-                    updates["lazy_mode"] = best_load[1]
-                    run.working["lazy_mode"] = best_load[1]
-                    run.reasons["lazy_mode"] = f"llama-bench: lazy_mode={best_load[1]}"
-                if best_load[2] != cur_repack and "repack" not in run.locked:
-                    updates["repack"] = best_load[2]
-                    run.working["repack"] = best_load[2]
-                    run.reasons["repack"] = f"llama-bench: repack={best_load[2]}"
-                base_load_lbl = (
-                    f"load_mode={base_load[0]}, lazy_mode={base_load[1]}, repack={base_load[2]}"
-                )
-                win_load_lbl = (
-                    f"load_mode={best_load[0]}, lazy_mode={best_load[1]}, repack={best_load[2]}"
-                )
-                run.stages.append(
-                    BenchStageSummary(
-                        stage="load",
-                        runner="llama-bench",
-                        baseline_label=base_load_lbl,
-                        winner_label=win_load_lbl,
-                        baseline_pp_tps=base_m["pp"],
-                        baseline_tg_tps=base_m["tg"],
-                        baseline_score=base_sc,
-                        winner_pp_tps=by_combo[best_load]["pp"],
-                        winner_tg_tps=by_combo[best_load]["tg"],
-                        winner_score=best_sc,
-                        updates=updates,
-                        trials=trials,
-                    )
-                )
-        elif err:
+    rows, err = run.bench_rows(run.working, sweep_args)
+    if not rows:
+        if err:
             run.notes.append(f"Load-mode sweep skipped ({err}).")
+        return
+    by_combo = _paired_rates(
+        rows,
+        lambda r: (
+            str(r.get("load_mode") or cur_lm),
+            str(r.get("lazy_mode") or cur_lzm),
+            bool(r.get("repack", cur_repack)),
+        ),
+    )
+    base_load = (cur_lm, cur_lzm, cur_repack)
+    if base_load not in by_combo and cur_lm == "auto":
+        # llama-bench may report resolved "mmap" in JSONL when invoked with -lm auto.
+        mmap_base = ("mmap", cur_lzm, cur_repack)
+        if mmap_base in by_combo:
+            base_load = mmap_base
+    if base_load not in by_combo:
+        run.notes.append("Load-mode sweep skipped: missing baseline timings.")
+        return
+    if len(by_combo) <= 1:
+        run.notes.append("Load-mode sweep skipped: no comparable alternative timings.")
+        return
+    best_load, _ = _best_candidate(by_combo, base_load, run.workload)
+    updates: dict[str, Any] = {}
+    win_m = by_combo[best_load]
+    if best_load[0] != base_load[0] and "load_mode" not in run.locked:
+        updates["load_mode"] = best_load[0]
+        run.working["load_mode"] = best_load[0]
+        run.reasons["load_mode"] = (
+            f"llama-bench: load_mode={best_load[0]} "
+            f"({win_m['pp']:.1f} pp / {win_m['tg']:.1f} tg tok/s)"
+        )
+    if best_load[1] != base_load[1] and "lazy_mode" not in run.locked:
+        updates["lazy_mode"] = best_load[1]
+        run.working["lazy_mode"] = best_load[1]
+        run.reasons["lazy_mode"] = f"llama-bench: lazy_mode={best_load[1]}"
+    if best_load[2] != base_load[2] and "repack" not in run.locked:
+        updates["repack"] = best_load[2]
+        run.working["repack"] = best_load[2]
+        run.reasons["repack"] = f"llama-bench: repack={best_load[2]}"
+    _record_paired_stage(
+        run,
+        stage="load",
+        by_cand=by_combo,
+        base_key=base_load,
+        best_key=best_load,
+        label_fn=lambda lk: f"load_mode={lk[0]}, lazy_mode={lk[1]}, repack={lk[2]}",
+        params_fn=lambda lk: {"load_mode": lk[0], "lazy_mode": lk[1], "repack": lk[2]},
+        updates=updates,
+    )
 
 
 def _sweep_kv(run: _BenchmarkRun) -> None:
@@ -1166,8 +1190,9 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
         if "f16" in ctv_cands and "off" not in fa_cands:
             fa_cands.append("off")
 
-    kv_rows = []
-    err_on = None
+    kv_rows: list[dict[str, Any]] = []
+    err_on: str | None = None
+    err_off: str | None = None
     if len(ctk_cands) > 1 or len(ctv_cands) > 1 or len(fa_cands) > 1:
         run.notify("Benchmarking KV cache precision and Flash Attention ...")
         on_fa = [fa for fa in fa_cands if fa != "off"]
@@ -1184,7 +1209,7 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
             )
             kv_rows.extend(r_on)
         if "off" in fa_cands and "f16" in ctv_cands:
-            r_off, _ = run.bench_rows(
+            r_off, err_off = run.bench_rows(
                 run.working,
                 {
                     "cache_type_k": ctk_cands,
@@ -1194,78 +1219,62 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
             )
             kv_rows.extend(r_off)
 
-    if kv_rows:
-        by_kv = _paired_rates(
-            kv_rows,
-            lambda r: (
-                str(r.get("type_k") or cur_ctk),
-                str(r.get("type_v") or cur_ctv),
-                _normalize_flash_attn_json(r.get("flash_attn", cur_fa)),
-            ),
+    if not kv_rows:
+        if err := err_on or err_off:
+            run.notes.append(f"KV/Flash-Attention sweep skipped ({err}).")
+        return
+    by_kv = _paired_rates(
+        kv_rows,
+        lambda r: (
+            str(r.get("type_k") or cur_ctk),
+            str(r.get("type_v") or cur_ctv),
+            _normalize_flash_attn_json(r.get("flash_attn", cur_fa)),
+        ),
+    )
+    if len(by_kv) <= 1:
+        run.notes.append("KV sweep skipped: no comparable alternative timings.")
+        return
+    base_kv = (cur_ctk, cur_ctv, cur_fa)
+    if base_kv not in by_kv and cur_fa == "auto":
+        # llama-bench JSONL reports flash_attn as 0/1 ("off"/"on"), never "auto".
+        for resolved_fa in ("on", "off"):
+            if (cur_ctk, cur_ctv, resolved_fa) in by_kv:
+                base_kv = (cur_ctk, cur_ctv, resolved_fa)
+                break
+    if base_kv not in by_kv:
+        run.notes.append("KV sweep skipped: missing baseline timings.")
+        return
+    best_kv, _ = _best_candidate(by_kv, base_kv, run.workload)
+    updates: dict[str, Any] = {}
+    win_kv_m = by_kv[best_kv]
+    if best_kv[0] != base_kv[0] and "cache_type_k" not in run.locked:
+        updates["cache_type_k"] = best_kv[0]
+        run.working["cache_type_k"] = best_kv[0]
+        run.reasons["cache_type_k"] = (
+            f"llama-bench: cache_type_k={best_kv[0]} "
+            f"({win_kv_m['pp']:.1f} pp / {win_kv_m['tg']:.1f} tg tok/s)"
         )
-        if len(by_kv) > 1:
-            base_fa_norm = "on" if cur_fa == "auto" and ("q8_0" in (cur_ctk, cur_ctv)) else cur_fa
-            base_kv = (cur_ctk, cur_ctv, cur_fa)
-            if base_kv not in by_kv:
-                base_kv = (cur_ctk, cur_ctv, base_fa_norm)
-            if base_kv not in by_kv:
-                run.notes.append("KV sweep skipped: missing baseline timings.")
-                return
-            base_m = by_kv[base_kv]
-            base_sc = score_throughput(base_m["pp"], base_m["tg"], run.workload)
-            best_kv, best_sc = _best_candidate(by_kv, base_kv, run.workload)
-            trials = tuple(
-                BenchTrial(
-                    stage="kv",
-                    runner="llama-bench",
-                    label=f"ctk={kk[0]}, ctv={kk[1]}, fa={kk[2]}",
-                    params={"cache_type_k": kk[0], "cache_type_v": kk[1], "flash_attn": kk[2]},
-                    pp_tps=m["pp"],
-                    tg_tps=m["tg"],
-                    score=score_throughput(m["pp"], m["tg"], run.workload),
-                    is_baseline=(kk == base_kv),
-                    is_winner=(kk == best_kv),
-                )
-                for kk, m in by_kv.items()
-            )
-            updates = {}
-            win_kv_m = by_kv[best_kv]
-            if best_kv[0] != cur_ctk and "cache_type_k" not in run.locked:
-                updates["cache_type_k"] = best_kv[0]
-                run.working["cache_type_k"] = best_kv[0]
-                run.reasons["cache_type_k"] = (
-                    f"llama-bench: cache_type_k={best_kv[0]} "
-                    f"({win_kv_m['pp']:.1f} pp / {win_kv_m['tg']:.1f} tg tok/s)"
-                )
-            if best_kv[1] != cur_ctv and "cache_type_v" not in run.locked:
-                updates["cache_type_v"] = best_kv[1]
-                run.working["cache_type_v"] = best_kv[1]
-                run.reasons["cache_type_v"] = (
-                    f"llama-bench: cache_type_v={best_kv[1]} "
-                    f"({win_kv_m['pp']:.1f} pp / {win_kv_m['tg']:.1f} tg tok/s)"
-                )
-            if best_kv[2] != cur_fa and "flash_attn" not in run.locked:
-                updates["flash_attn"] = best_kv[2]
-                run.working["flash_attn"] = best_kv[2]
-                run.reasons["flash_attn"] = f"llama-bench: flash_attn={best_kv[2]}"
-            run.stages.append(
-                BenchStageSummary(
-                    stage="kv",
-                    runner="llama-bench",
-                    baseline_label=f"ctk={base_kv[0]}, ctv={base_kv[1]}, fa={base_kv[2]}",
-                    winner_label=f"ctk={best_kv[0]}, ctv={best_kv[1]}, fa={best_kv[2]}",
-                    baseline_pp_tps=base_m["pp"],
-                    baseline_tg_tps=base_m["tg"],
-                    baseline_score=base_sc,
-                    winner_pp_tps=win_kv_m["pp"],
-                    winner_tg_tps=win_kv_m["tg"],
-                    winner_score=best_sc,
-                    updates=updates,
-                    trials=trials,
-                )
-            )
-    elif err_on:
-        run.notes.append(f"KV/Flash-Attention sweep skipped ({err_on}).")
+    if best_kv[1] != base_kv[1] and "cache_type_v" not in run.locked:
+        updates["cache_type_v"] = best_kv[1]
+        run.working["cache_type_v"] = best_kv[1]
+        run.reasons["cache_type_v"] = (
+            f"llama-bench: cache_type_v={best_kv[1]} "
+            f"({win_kv_m['pp']:.1f} pp / {win_kv_m['tg']:.1f} tg tok/s)"
+        )
+    if best_kv[2] != base_kv[2] and "flash_attn" not in run.locked:
+        updates["flash_attn"] = best_kv[2]
+        run.working["flash_attn"] = best_kv[2]
+        run.reasons["flash_attn"] = f"llama-bench: flash_attn={best_kv[2]}"
+    _record_paired_stage(
+        run,
+        stage="kv",
+        by_cand=by_kv,
+        base_key=base_kv,
+        best_key=best_kv,
+        label_fn=lambda kk: f"ctk={kk[0]}, ctv={kk[1]}, fa={kk[2]}",
+        params_fn=lambda kk: {"cache_type_k": kk[0], "cache_type_v": kk[1], "flash_attn": kk[2]},
+        updates=updates,
+    )
 
 
 def _sweep_batch(run: _BenchmarkRun) -> None:
@@ -1290,80 +1299,68 @@ def _sweep_batch(run: _BenchmarkRun) -> None:
     pp_cap = 1024 if (run.profile.is_moe and run.is_discrete_gpu) else 2048
     pp_tokens = min(run.effective_ctx, max(run.n_prompt, min(max(ub_cands), pp_cap)))
     valid_pairs = [(b, ub) for b in b_cands for ub in ub_cands if ub <= b]
-    if len(valid_pairs) > 1:
-        run.notify(f"Benchmarking batch & ubatch sizes (pp{pp_tokens}) ...")
-        rows, err = run.bench_rows(
-            run.working,
-            {"batch_size": b_cands, "ubatch_size": ub_cands},
-            pp=pp_tokens,
-            tg=0,
-        )
-        if rows:
-            by_pair: dict[tuple[int, int], float] = {}
-            for r in rows:
-                b = int(r.get("n_batch", cur_b))
-                ub = int(r.get("n_ubatch", cur_ub))
-                if ub <= b and int(r.get("n_prompt", 0)) > 0 and float(r["avg_ts"]) > 0:
-                    by_pair[(b, ub)] = float(r["avg_ts"])
-            base_pair = (cur_b, cur_ub)
-            if base_pair in by_pair and len(by_pair) > 1:
-                base_pp = by_pair[base_pair]
-                best_pair = base_pair
-                best_pp = base_pp
-                # Prefer keeping cur_b when prefill throughput ties across logical batch sizes.
-                ordered_pairs = sorted(
-                    by_pair.items(),
-                    key=lambda item: (item[0][0] != cur_b, item[0][0], item[0][1]),
-                )
-                for pair, pp_val in ordered_pairs:
-                    if pp_val > best_pp * (1.0 + MIN_RELATIVE_GAIN):
-                        best_pair = pair
-                        best_pp = pp_val
-                trials = tuple(
-                    BenchTrial(
-                        stage="batch",
-                        runner="llama-bench",
-                        label=f"batch_size={pair[0]}, ubatch_size={pair[1]}",
-                        params={"batch_size": pair[0], "ubatch_size": pair[1]},
-                        pp_tps=pp_val,
-                        tg_tps=0.0,
-                        score=pp_val,
-                        is_baseline=(pair == base_pair),
-                        is_winner=(pair == best_pair),
-                    )
-                    for pair, pp_val in sorted(by_pair.items())
-                )
-                updates = {}
-                if best_pair[0] != cur_b and "batch_size" not in run.locked:
-                    updates["batch_size"] = best_pair[0]
-                    run.working["batch_size"] = best_pair[0]
-                    run.reasons["batch_size"] = (
-                        f"llama-bench: batch_size={best_pair[0]} ({best_pp:.1f} pp tok/s)"
-                    )
-                if best_pair[1] != cur_ub and "ubatch_size" not in run.locked:
-                    updates["ubatch_size"] = best_pair[1]
-                    run.working["ubatch_size"] = best_pair[1]
-                    run.reasons["ubatch_size"] = (
-                        f"llama-bench: ubatch_size={best_pair[1]} ({best_pp:.1f} pp tok/s)"
-                    )
-                run.stages.append(
-                    BenchStageSummary(
-                        stage="batch",
-                        runner="llama-bench",
-                        baseline_label=f"batch_size={base_pair[0]}, ubatch_size={base_pair[1]}",
-                        winner_label=f"batch_size={best_pair[0]}, ubatch_size={best_pair[1]}",
-                        baseline_pp_tps=base_pp,
-                        baseline_tg_tps=0.0,
-                        baseline_score=base_pp,
-                        winner_pp_tps=best_pp,
-                        winner_tg_tps=0.0,
-                        winner_score=best_pp,
-                        updates=updates,
-                        trials=trials,
-                    )
-                )
-        elif err:
+    if len(valid_pairs) <= 1:
+        return
+    run.notify(f"Benchmarking batch & ubatch sizes (pp{pp_tokens}) ...")
+    rows, err = run.bench_rows(
+        run.working,
+        {"batch_size": b_cands, "ubatch_size": ub_cands},
+        pp=pp_tokens,
+        tg=0,
+    )
+    if not rows:
+        if err:
             run.notes.append(f"Batch-size sweep skipped ({err}).")
+        return
+    by_pair: dict[tuple[int, int], float] = {}
+    for r in rows:
+        b = int(r.get("n_batch", cur_b))
+        ub = int(r.get("n_ubatch", cur_ub))
+        if ub <= b and int(r.get("n_prompt", 0)) > 0 and float(r["avg_ts"]) > 0:
+            by_pair[(b, ub)] = float(r["avg_ts"])
+    base_pair = (cur_b, cur_ub)
+    if base_pair not in by_pair:
+        run.notes.append("Batch-size sweep skipped: missing baseline timings.")
+        return
+    if len(by_pair) <= 1:
+        run.notes.append("Batch-size sweep skipped: no comparable alternative timings.")
+        return
+    base_pp = by_pair[base_pair]
+    best_pair = base_pair
+    best_pp = base_pp
+    # Prefer keeping cur_b when prefill throughput ties across logical batch sizes.
+    ordered_pairs = sorted(
+        by_pair.items(),
+        key=lambda item: (item[0][0] != cur_b, item[0][0], item[0][1]),
+    )
+    for pair, pp_val in ordered_pairs:
+        if pp_val > best_pp * (1.0 + MIN_RELATIVE_GAIN):
+            best_pair = pair
+            best_pp = pp_val
+    updates: dict[str, Any] = {}
+    if best_pair[0] != cur_b and "batch_size" not in run.locked:
+        updates["batch_size"] = best_pair[0]
+        run.working["batch_size"] = best_pair[0]
+        run.reasons["batch_size"] = (
+            f"llama-bench: batch_size={best_pair[0]} ({best_pp:.1f} pp tok/s)"
+        )
+    if best_pair[1] != cur_ub and "ubatch_size" not in run.locked:
+        updates["ubatch_size"] = best_pair[1]
+        run.working["ubatch_size"] = best_pair[1]
+        run.reasons["ubatch_size"] = (
+            f"llama-bench: ubatch_size={best_pair[1]} ({best_pp:.1f} pp tok/s)"
+        )
+    _record_paired_stage(
+        run,
+        stage="batch",
+        by_cand={pair: {"pp": pp_val, "tg": 0.0} for pair, pp_val in by_pair.items()},
+        base_key=base_pair,
+        best_key=best_pair,
+        label_fn=lambda p: f"batch_size={p[0]}, ubatch_size={p[1]}",
+        params_fn=lambda p: {"batch_size": p[0], "ubatch_size": p[1]},
+        updates=updates,
+        ordered_keys=sorted(by_pair),
+    )
 
 
 def _sweep_threads(run: _BenchmarkRun) -> None:
@@ -1438,6 +1435,8 @@ def _sweep_threads(run: _BenchmarkRun) -> None:
                     run.reasons["threads_batch"] = (
                         f"llama-bench: {best_tb} batch threads ({win_pp_t:.1f} pp tok/s)"
                     )
+            else:
+                run.notes.append("Thread-count sweep skipped: missing baseline timings.")
         elif err:
             run.notes.append(f"Thread-count sweep skipped ({err}).")
 
@@ -1473,31 +1472,26 @@ def _sweep_threads(run: _BenchmarkRun) -> None:
 
     if len(poll_cands) > 1 or len(affinity_modes) > 1:
         run.notify("Benchmarking CPU affinity and thread polling ...")
-        # Sweep masks/strict/poll in a single llama-bench invocation so weights load once.
-        masks_sweep = list(dict.fromkeys(m for m, _ in affinity_modes))
-        stricts_sweep = list(dict.fromkeys(s for _, s in affinity_modes))
+        # Run one invocation per valid (mask, strict) pair instead of their Cartesian product
+        # so invalid pairs like (0x0, strict=1) are never benchmarked.
         probe = dict(run.working)
         probe["threads"] = eff_t
-        aff_rows, affinity_error = run.bench_rows(
-            probe,
-            {
-                "cpu_mask": masks_sweep,
-                "cpu_strict": stricts_sweep,
-                "poll": poll_cands,
-            },
-        )
-        if affinity_error:
-            run.notes.append(f"CPU affinity sweep skipped ({affinity_error}).")
-        valid_aff_pairs = set(affinity_modes)
-        aff_rows = [
-            r
-            for r in aff_rows
-            if (
-                _normalize_mask(r.get("cpu_mask", "0x0")),
-                1 if bool(r.get("cpu_strict", False)) else 0,
+        aff_rows: list[dict[str, Any]] = []
+        affinity_errors: list[str] = []
+        for mask_val, strict_val in affinity_modes:
+            mode_rows, mode_err = run.bench_rows(
+                probe,
+                {
+                    "cpu_mask": [mask_val],
+                    "cpu_strict": [strict_val],
+                    "poll": poll_cands,
+                },
             )
-            in valid_aff_pairs
-        ]
+            if mode_err:
+                affinity_errors.append(mode_err)
+            aff_rows.extend(mode_rows)
+        if not aff_rows and affinity_errors:
+            run.notes.append(f"CPU affinity sweep skipped ({affinity_errors[0]}).")
         if aff_rows:
             by_aff = _paired_rates(
                 aff_rows,
@@ -1508,7 +1502,9 @@ def _sweep_threads(run: _BenchmarkRun) -> None:
                 ),
             )
             base_aff = (cur_mask_norm, cur_strict, cur_poll)
-            if base_aff in by_aff and len(by_aff) > 1:
+            if base_aff not in by_aff:
+                run.notes.append("CPU affinity sweep skipped: missing baseline timings.")
+            elif len(by_aff) > 1:
                 base_m = by_aff[base_aff]
                 best_aff, best_sc = _best_candidate(by_aff, base_aff, run.workload)
                 for ak, m in by_aff.items():
@@ -1551,7 +1547,12 @@ def _sweep_threads(run: _BenchmarkRun) -> None:
                         run.reasons["cpu_mask"] = f"llama-bench: pinned mask {best_aff[0]}"
                 if base_pp_t == 0.0:
                     base_pp_t, base_tg_t = base_m["pp"], base_m["tg"]
-                win_pp_t, win_tg_t = by_aff[best_aff]["pp"], by_aff[best_aff]["tg"]
+                win_tg_t = by_aff[best_aff]["tg"]
+                if eff_tb == eff_t or win_pp_t == 0.0:
+                    win_pp_t = by_aff[best_aff]["pp"]
+                elif best_aff != base_aff and base_m["pp"] > 0:
+                    # Preserve the split threads_batch prefill rate scaled by affinity/poll delta.
+                    win_pp_t = win_pp_t * (by_aff[best_aff]["pp"] / base_m["pp"])
 
     if trials_list:
         b_sc = score_throughput(base_pp_t, base_tg_t, run.workload)
@@ -1645,9 +1646,13 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
         can_none, can_dio = _can_pin_host_weights(
             run.hw, run.profile, best, available_ram_bytes=run.available_ram_bytes
         )
+        cur_mode = best.get("load_mode")
         for mode, ok in (("none", can_none), ("dio", can_dio), ("mmap", True)):
-            if ok and mode != best.get("load_mode"):
-                measure({**best, "load_mode": mode})
+            if not ok or mode == cur_mode:
+                continue
+            if mode == "mmap" and cur_mode in (None, "auto"):
+                continue
+            measure({**best, "load_mode": mode})
 
     # Static partial offload and dynamic caching use mutually exclusive placement flags.
     cache_cfg = {**best, "cpu_moe": True}
@@ -1779,10 +1784,18 @@ def _verify(
     )
     run.notify("Measuring end-to-end baseline vs tuned configuration ...")
     baseline = _measure_end_to_end(run, initial, use_completion)
+    if baseline[2] <= 0:
+        if run.working != initial:
+            run.notes.append(
+                "Baseline end-to-end verification failed; keeping baseline configuration."
+            )
+            run.working = dict(initial)
+            run.reasons.clear()
+        return baseline, (0.0, 0.0, 0.0)
     if run.working == initial:
         return baseline, baseline
     final = _measure_end_to_end(run, run.working, use_completion)
-    if baseline[2] <= 0 or final[2] < baseline[2]:
+    if final[2] < baseline[2]:
         run.notes.append(
             "Combined candidate settings failed to match baseline in end-to-end verification; "
             "keeping baseline configuration."
@@ -1860,13 +1873,54 @@ def benchmark_model_settings(
         locked=locked,
     )
     if bench_flags is not None:
-        for key, flag in (("load_mode", "-lm"), ("lazy_mode", "-lzm"), ("repack", "--repack")):
-            if flag not in bench_flags:
-                if "load" in run.enabled_groups or key in run.working:
+        flag_checks: tuple[tuple[str, tuple[str, ...], str], ...] = (
+            ("n_cpu_moe", ("-ncmoe", "--n-cpu-moe"), "moe"),
+            ("load_mode", ("-lm", "--load-mode"), "load"),
+            ("lazy_mode", ("-lzm", "--lazy-mode"), "load"),
+            ("repack", ("--repack", "-nr"), "load"),
+            ("cpu_mask", ("-C", "--cpu-mask"), "threads"),
+            ("cpu_strict", ("--cpu-strict",), "threads"),
+            ("poll", ("--poll",), "threads"),
+        )
+        for key, flags, group_name in flag_checks:
+            if not any(f in bench_flags for f in flags):
+                if group_name in run.enabled_groups or key in run.working:
                     run.notes.append(
-                        f"llama-bench does not support {flag}. Skipping {key} measurements."
+                        f"llama-bench does not support {flags[0]}. Skipping {key} measurements."
                     )
                 locked.add(key)
+
+    if (
+        run.is_discrete_gpu
+        and run.profile.is_moe
+        and initial_baseline.get("moe_cache_mib")
+        and run.llama_completion_bin is None
+    ):
+        run.notes.append(
+            "Cannot verify MoE GPU cache settings: llama-completion binary not found "
+            "alongside llama-server or on PATH."
+        )
+        return BenchReport(
+            model_name=model_name,
+            workload=workload,
+            llama_bench_bin=llama_bench_bin,
+            llama_completion_bin=None,
+            fixed_keys=requested_locks,
+            fixed_values=pinned_vals,
+            baseline_settings=dict(baseline_settings),
+            recommended_settings=dict(initial_baseline),
+            changed_settings={},
+            cleared_keys=(),
+            reasons={},
+            baseline_pp_tps=0.0,
+            baseline_tg_tps=0.0,
+            baseline_score=0.0,
+            final_pp_tps=0.0,
+            final_tg_tps=0.0,
+            final_score=0.0,
+            stages=(),
+            notes=tuple(run.notes),
+        )
 
     for name in BENCH_GROUPS:
         if name not in run.enabled_groups:

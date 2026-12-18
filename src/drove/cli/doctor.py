@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import shutil
 import subprocess
-import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-import httpx
 import typer
 from rich.text import Text
 
-from drove.atomic_write import write_text_atomic
 from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
 from drove.bench import (
     BENCH_GROUPS,
@@ -24,6 +20,21 @@ from drove.bench import (
     parse_bench_groups,
     parse_fixed_params,
     resolve_sibling_binary,
+)
+from drove.cli.bench import (
+    BenchOptions as _BenchOptions,
+)
+from drove.cli.bench import (
+    discover_bench_flags as _bench_flags,
+)
+from drove.cli.bench import (
+    print_bench_summary as _print_bench_summary,
+)
+from drove.cli.bench import (
+    wait_for_idle_server as _wait_for_idle_server,
+)
+from drove.cli.bench import (
+    write_bench_output as _write_bench_output,
 )
 from drove.cli.logo import banner
 from drove.cli.models import complete_model_name
@@ -429,9 +440,8 @@ def _tune_mlx_model(
     sidecar_dict = {k: v for k, v in current_cfg.to_dict().items() if k not in previous}
     sidecar_dict.update(pinned)
     for fkey in locked - pinned.keys():
-        if fkey in sidecar_dict or fkey in global_dict:
-            rec_settings.pop(fkey, None)
-            rec_reasons.pop(fkey, None)
+        rec_settings.pop(fkey, None)
+        rec_reasons.pop(fkey, None)
     for fkey, fval in pinned.items():
         rec_settings[fkey] = fval
         rec_reasons[fkey] = "Pinned via --fix"
@@ -472,7 +482,8 @@ def _tune_mlx_model(
             draft=draft,
         )
         if context := workload_context(context, workload, mlx=True):
-            rec_settings["ctx_size"], rec_reasons["ctx_size"] = context
+            if "ctx_size" not in locked:
+                rec_settings["ctx_size"], rec_reasons["ctx_size"] = context
     managed = {k: v for k, v in rec_settings.items() if k == "ctx_size" and k not in locked}
     if "ctx_size" in previous and "ctx_size" not in managed:
         if hw.is_apple_silicon or "ctx_size" in global_dict:
@@ -658,107 +669,6 @@ def _selected_device_sizes(totals: dict[str, int], device: str | None) -> tuple[
     if len(set(names)) != len(names) or any(name not in totals for name in names):
         return ()
     return tuple(totals[name] for name in names)
-
-
-def _print_bench_summary(out: Any, report: BenchReport) -> None:
-    """Render empirical stage results and end-to-end speedup into *out*."""
-    section(out, "Empirical benchmark")
-    delta_pct = report.speedup_pct
-    delta_sign = "+" if delta_pct >= 0 else ""
-    fields(
-        out,
-        [
-            ("llama-bench", report.llama_bench_bin),
-            *(
-                [("llama-completion", report.llama_completion_bin)]
-                if report.llama_completion_bin
-                else []
-            ),
-            *([("Pinned (--fix)", ", ".join(report.fixed_keys))] if report.fixed_keys else []),
-            (
-                "Baseline speed",
-                f"{report.baseline_pp_tps:.1f} pp tok/s · {report.baseline_tg_tps:.1f} tg tok/s "
-                f"({report.baseline_score:.1f} eff tok/s)",
-            ),
-            (
-                "Tuned speed",
-                f"{report.final_pp_tps:.1f} pp tok/s · {report.final_tg_tps:.1f} tg tok/s "
-                f"({report.final_score:.1f} eff tok/s · {delta_sign}{delta_pct:.1f}%)",
-            ),
-        ],
-    )
-    if report.stages:
-        stage_table = table("STAGE", "RUNNER", "WINNER", "PP (tok/s)", "TG (tok/s)", "GAIN")
-        stage_table.columns[0].style = "cyan"
-        for st in report.stages:
-            gain = st.speedup_pct
-            gain_str = f"+{gain:.1f}%" if gain > 0.05 else "0.0% (kept)"
-            tg_str = f"{st.winner_tg_tps:.1f}" if st.winner_tg_tps > 0 else "—"
-            stage_table.add_row(
-                Text(st.stage),
-                Text(st.runner),
-                Text(st.winner_label),
-                Text(f"{st.winner_pp_tps:.1f}"),
-                Text(tg_str),
-                Text(gain_str),
-            )
-        out.print(stage_table)
-
-
-def _bench_flags(binary: str) -> set[str] | None:
-    """Discover optional switches on the benchmark executable itself."""
-    try:
-        help_result = subprocess.run(
-            [binary, "--help"], capture_output=True, text=True, errors="replace", timeout=10
-        )
-    except OSError, subprocess.SubprocessError:
-        return None
-    help_text = help_result.stdout + "\n" + help_result.stderr
-    flags = {token.rstrip(",") for token in help_text.split() if token.startswith("-")}
-    return flags if "-m" in flags or "--model" in flags else None
-
-
-def _wait_for_idle_server(conf: Config, seconds: int) -> None:
-    """Wait for normal idle eviction without interrupting serving requests."""
-    host = conf.listen_host.strip("[]")
-    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    if ":" in host:
-        host = f"[{host}]"
-    deadline = time.monotonic() + seconds
-    info("Waiting for the Drove server to release loaded models ...")
-    while True:
-        try:
-            response = httpx.get(
-                f"http://{host}:{conf.listen_port}/status", timeout=2.0, trust_env=False
-            )
-            response.raise_for_status()
-            status = response.json()
-            if status["models"] == [] and status["requests"]["active"] == 0:
-                return
-        except httpx.ConnectError:
-            # No running proxy is the normal case for standalone tuning.
-            return
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            error(f"Cannot check Drove server status: {exc}")
-            raise typer.Exit(1) from exc
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            error(
-                "Timed out waiting for Drove to release models.",
-                next_step="Check drove server status and the idle timeout, then retry.",
-            )
-            raise typer.Exit(1)
-        time.sleep(min(5.0, remaining))
-
-
-@dataclass(frozen=True)
-class _BenchOptions:
-    enabled: bool = False
-    wait_seconds: int = 0
-    groups: tuple[str, ...] = BENCH_GROUPS
-    n_prompt: int = 256
-    n_gen: int = 64
-    repetitions: int = 1
 
 
 def _tune_model(
@@ -1188,11 +1098,12 @@ def _tune_model(
         managed["fit"] = rec_settings["fit"]
     rec_settings.update(plan.settings)
     rec_reasons.update(plan.reasons)
-    for fkey in locked - pinned.keys():
-        if fkey in sidecar_dict or fkey in host_explicit or fkey in host_defaults:
-            rec_settings.pop(fkey, None)
-            rec_reasons.pop(fkey, None)
-            cleared_reasons.pop(fkey, None)
+    for fkey in sorted(locked - pinned.keys()):
+        rec_settings.pop(fkey, None)
+        rec_reasons.pop(fkey, None)
+        cleared_reasons.pop(fkey, None)
+        if fkey not in sidecar_dict and fkey not in host_explicit and fkey not in host_defaults:
+            notes.append(f"--fix {fkey}: not currently set; keeping it unset.")
     for fkey, fval in pinned.items():
         rec_settings[fkey] = fval
         rec_reasons[fkey] = "Pinned via --fix"
@@ -1246,6 +1157,7 @@ def _tune_model(
             n_prompt=b_opts.n_prompt,
             n_gen=b_opts.n_gen,
             repetitions=b_opts.repetitions,
+            timeout_seconds=b_opts.timeout_seconds,
             progress_cb=info,
         )
         if bench_reports is not None:
@@ -1272,6 +1184,18 @@ def _tune_model(
             managed.pop(ckey, None)
             if getattr(current_cfg, ckey, None) is not None:
                 cleared_reasons[ckey] = "Cleared by empirical benchmark plan"
+        if bench_report.changed_settings.get("cpu_moe") is True or (
+            bench_report.changed_settings.get("n_cpu_moe") is not None
+        ):
+            for fit_key in ("fit", "fit_target", "fit_ctx"):
+                rec_settings.pop(fit_key, None)
+                rec_reasons.pop(fit_key, None)
+                kept.pop(fit_key, None)
+                managed.pop(fit_key, None)
+                if getattr(current_cfg, fit_key, None) is not None and fit_key not in raw_overrides:
+                    cleared_reasons[fit_key] = (
+                        "Cleared because empirical MoE offload conflicts with --fit"
+                    )
 
     for key in (WORKLOAD_KEYS | host_defaults.keys()) & effective.keys():
         if key in rec_settings or key in kept or key in cleared_reasons:
@@ -1627,29 +1551,38 @@ def tune(
         ),
     ] = None,
     bench_prompt: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--bench-prompt",
             min=32,
-            help="Prompt token count (-p) for llama-bench prefill measurement.",
+            help="Prompt token count (-p) for llama-bench prefill measurement (default: 256).",
         ),
-    ] = 256,
+    ] = None,
     bench_gen: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--bench-gen",
             min=16,
-            help="Generated token count (-n) for decode throughput measurement.",
+            help="Generated token count (-n) for decode throughput measurement (default: 64).",
         ),
-    ] = 64,
+    ] = None,
     bench_reps: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--bench-reps",
             min=1,
-            help="Repetitions (-r) per llama-bench test configuration (after warmup).",
+            help="Repetitions (-r) per llama-bench test configuration after warmup (default: 1).",
         ),
-    ] = 1,
+    ] = None,
+    bench_timeout: Annotated[
+        int | None,
+        typer.Option(
+            "--bench-timeout",
+            min=30,
+            metavar="SECONDS",
+            help="Timeout per benchmark subprocess invocation in seconds (default: 600).",
+        ),
+    ] = None,
     bench_output: Annotated[
         Path | None,
         typer.Option(
@@ -1693,11 +1626,17 @@ def tune(
             next_step="Example: drove tune <model> --fix ctx_size=65536",
         )
         raise typer.Exit(1)
-    if (
-        (bench or bench_wait > 0 or bench_vars is not None or bench_output is not None)
-        and model is None
-        and not all_models
-    ):
+    bench_enabled = (
+        bench
+        or bench_wait > 0
+        or bench_vars is not None
+        or bench_output is not None
+        or bench_prompt is not None
+        or bench_gen is not None
+        or bench_reps is not None
+        or bench_timeout is not None
+    )
+    if bench_enabled and model is None and not all_models:
         error(
             "--bench requires a MODEL or --all.",
             next_step="Example: drove tune <model> --bench --fix ctx_size=65536",
@@ -1719,14 +1658,14 @@ def tune(
         error(str(exc), next_step=f"Valid groups: {', '.join(BENCH_GROUPS)}, all")
         raise typer.Exit(1) from None
 
-    bench_enabled = bench or bench_wait > 0 or bench_vars is not None or bench_output is not None
     bench_opts = _BenchOptions(
         enabled=bench_enabled,
         wait_seconds=bench_wait,
         groups=parsed_groups,
-        n_prompt=bench_prompt,
-        n_gen=bench_gen,
-        repetitions=bench_reps,
+        n_prompt=256 if bench_prompt is None else bench_prompt,
+        n_gen=64 if bench_gen is None else bench_gen,
+        repetitions=1 if bench_reps is None else bench_reps,
+        timeout_seconds=600.0 if bench_timeout is None else float(bench_timeout),
     )
     banner()
     detected = detect_hardware(diagnostic_binary(conf))
@@ -1929,26 +1868,3 @@ def tune(
         f"Applied {len(rows)} tuned setting(s) to {cfg_path}.",
         next_step="Inspect with drove config or start drove serve.",
     )
-
-
-def _write_bench_output(
-    output_path: Path | None,
-    reports: list[BenchReport],
-    *,
-    multi: bool,
-) -> None:
-    """Persist structured JSON benchmark reports when ``--bench-output`` is set."""
-    if output_path is None:
-        return
-    payload: Any = (
-        {"models": [r.to_json_dict() for r in reports]}
-        if multi
-        else (reports[0].to_json_dict() if reports else {})
-    )
-    try:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(output_path, json.dumps(payload, indent=2) + "\n")
-    except OSError as exc:
-        error(f"Could not write benchmark report to {output_path}: {exc}")
-        raise typer.Exit(1) from exc
-    success(f"Saved benchmark report to {output_path}.")

@@ -277,8 +277,8 @@ def _fake_bench_runner_factory() -> Any:
             fa_list = parse_opt(cmd, "-fa", "on").split(",")
             poll_list = [int(x) for x in parse_opt(cmd, "--poll", "50").split(",")]
             ncmoe_list = [int(x) for x in parse_opt(cmd, "-ncmoe", "40").split(",")]
-            mask_val = parse_opt(cmd, "-C", "0x0")
-            strict_val = parse_opt(cmd, "--cpu-strict", "0") == "1"
+            mask_list = parse_opt(cmd, "-C", "0x0").split(",")
+            strict_list = [x == "1" for x in parse_opt(cmd, "--cpu-strict", "0").split(",")]
 
             lines: list[str] = []
             for ncmoe in ncmoe_list:
@@ -293,65 +293,67 @@ def _fake_bench_runner_factory() -> Any:
                                         for ctv in ctv_list:
                                             for fa in fa_list:
                                                 for nt in t_list:
-                                                    for pl in poll_list:
-                                                        pp = 600.0
-                                                        tg = 28.0
-                                                        if lm == "none":
-                                                            pp += 180.0
-                                                            tg += 6.0
-                                                        if ub >= 1024:
-                                                            pp += 140.0
-                                                        if (
-                                                            ctk == "q8_0"
-                                                            and ctv == "q8_0"
-                                                            and fa == "on"
-                                                        ):
-                                                            tg += 3.0
-                                                        if nt == 10:
-                                                            tg += 3.5
-                                                        if nt == 18:
-                                                            pp += 90.0
-                                                        if not strict_val and pl == 0:
-                                                            tg += 2.0
-                                                            pp += 30.0
-                                                        fa_int = 1 if fa == "on" else 0
-                                                        base_row = {
-                                                            "n_cpu_moe": ncmoe,
-                                                            "load_mode": lm,
-                                                            "lazy_mode": lzm,
-                                                            "repack": bool(rpk),
-                                                            "n_batch": b,
-                                                            "n_ubatch": ub,
-                                                            "type_k": ctk,
-                                                            "type_v": ctv,
-                                                            "flash_attn": fa_int,
-                                                            "n_threads": nt,
-                                                            "cpu_mask": mask_val,
-                                                            "cpu_strict": strict_val,
-                                                            "poll": pl,
-                                                        }
-                                                        if p_val > 0:
-                                                            lines.append(
-                                                                json.dumps(
-                                                                    {
-                                                                        **base_row,
-                                                                        "n_prompt": p_val,
-                                                                        "n_gen": 0,
-                                                                        "avg_ts": pp,
-                                                                    }
-                                                                )
-                                                            )
-                                                        if n_val > 0:
-                                                            lines.append(
-                                                                json.dumps(
-                                                                    {
-                                                                        **base_row,
-                                                                        "n_prompt": 0,
-                                                                        "n_gen": n_val,
-                                                                        "avg_ts": tg,
-                                                                    }
-                                                                )
-                                                            )
+                                                    for mask_val in mask_list:
+                                                        for strict_val in strict_list:
+                                                            for pl in poll_list:
+                                                                pp = 600.0
+                                                                tg = 28.0
+                                                                if lm == "none":
+                                                                    pp += 180.0
+                                                                    tg += 6.0
+                                                                if ub >= 1024:
+                                                                    pp += 140.0
+                                                                if (
+                                                                    ctk == "q8_0"
+                                                                    and ctv == "q8_0"
+                                                                    and fa == "on"
+                                                                ):
+                                                                    tg += 3.0
+                                                                if nt == 10:
+                                                                    tg += 3.5
+                                                                if nt == 18:
+                                                                    pp += 90.0
+                                                                if not strict_val and pl == 0:
+                                                                    tg += 2.0
+                                                                    pp += 30.0
+                                                                fa_int = 1 if fa == "on" else 0
+                                                                base_row = {
+                                                                    "n_cpu_moe": ncmoe,
+                                                                    "load_mode": lm,
+                                                                    "lazy_mode": lzm,
+                                                                    "repack": bool(rpk),
+                                                                    "n_batch": b,
+                                                                    "n_ubatch": ub,
+                                                                    "type_k": ctk,
+                                                                    "type_v": ctv,
+                                                                    "flash_attn": fa_int,
+                                                                    "n_threads": nt,
+                                                                    "cpu_mask": mask_val,
+                                                                    "cpu_strict": strict_val,
+                                                                    "poll": pl,
+                                                                }
+                                                                if p_val > 0:
+                                                                    lines.append(
+                                                                        json.dumps(
+                                                                            {
+                                                                                **base_row,
+                                                                                "n_prompt": p_val,
+                                                                                "n_gen": 0,
+                                                                                "avg_ts": pp,
+                                                                            }
+                                                                        )
+                                                                    )
+                                                                if n_val > 0:
+                                                                    lines.append(
+                                                                        json.dumps(
+                                                                            {
+                                                                                **base_row,
+                                                                                "n_prompt": 0,
+                                                                                "n_gen": n_val,
+                                                                                "avg_ts": tg,
+                                                                            }
+                                                                        )
+                                                                    )
             return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
 
         # llama-completion
@@ -925,3 +927,322 @@ def test_failed_cache_candidates_do_not_count_as_completed(tmp_path: Path) -> No
     assert report.stages[0].trials[1].error == "allocation failed"
     assert not report.verified
     assert report.changed_settings == {}
+
+
+def test_parse_fixed_params_rejects_non_positive_and_formats_concise_errors() -> None:
+    for bad in ("ctx_size=0", "threads=-2", "batch_size=0", "repack=typo", "poll=999"):
+        with pytest.raises(ValueError) as exc_info:
+            parse_fixed_params([bad])
+        assert "\n" not in str(exc_info.value)
+
+
+def test_kv_sweep_handles_flash_attn_auto_and_reports_off_error(tmp_path: Path) -> None:
+    report = _simulate_sweeps(
+        tmp_path,
+        ("kv",),
+        {"flash_attn": "auto", "cache_type_k": "f16", "cache_type_v": "f16", "ctx_size": 8192},
+    )
+    assert report.verified
+    assert report.completed_groups == ("kv",)
+    assert report.changed_settings["cache_type_k"] == "q8_0"
+    assert report.changed_settings["cache_type_v"] == "q8_0"
+    assert not any("missing baseline" in note for note in report.notes)
+
+    def fail_off(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, "", "fa=off unsupported")
+
+    failed = _simulate_sweeps(
+        tmp_path,
+        ("kv",),
+        {"flash_attn": "off", "cache_type_k": "f16", "cache_type_v": "f16"},
+        runner=fail_off,
+        locked={"flash_attn", "cache_type_v"},
+    )
+    assert not failed.verified
+    assert any("fa=off unsupported" in note for note in failed.notes)
+
+
+def test_affinity_sweep_avoids_invalid_pairs_and_preserves_split_threads_pp(
+    tmp_path: Path,
+) -> None:
+    fake = _fake_bench_runner_factory()
+    aff_pairs: list[tuple[str, str]] = []
+
+    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if "-C" in cmd and "--cpu-strict" in cmd:
+            mask = cmd[cmd.index("-C") + 1]
+            strict = cmd[cmd.index("--cpu-strict") + 1]
+            assert "," not in mask and "," not in strict
+            assert not (mask == "0x0" and strict == "1")
+            assert not (mask != "0x0" and strict == "0")
+            aff_pairs.append((mask, strict))
+        return fake(cmd, timeout)
+
+    # threads=12, threads_batch=12 locked so max(eff_t, eff_tb) <= 12 enables both affinity modes.
+    report = _simulate_sweeps(
+        tmp_path,
+        ("threads",),
+        {"threads": 10, "threads_batch": 10, "poll": 50},
+        runner=runner,
+        locked={"threads", "threads_batch"},
+    )
+    assert report.verified
+    assert ("0xfff", "1") in aff_pairs and ("0x0", "0") in aff_pairs
+    assert report.changed_settings["cpu_strict"] == 0
+    assert report.changed_settings["poll"] == 0
+
+    # When threads != threads_batch (10 vs 18), stage winner_pp_tps must preserve the 18-thread pp.
+    split_report = _simulate_sweeps(
+        tmp_path,
+        ("threads",),
+        {"threads": 12, "threads_batch": 12, "poll": 50},
+    )
+    threads_stage = split_report.stages[0]
+    assert split_report.recommended_settings["threads"] == 10
+    assert split_report.recommended_settings["threads_batch"] == 18
+    assert threads_stage.winner_pp_tps > 690.0
+
+
+def test_bench_gates_optional_flags_on_bench_flags(tmp_path: Path) -> None:
+    cmd = build_llama_bench_command(
+        "llama-bench",
+        tmp_path / "model.gguf",
+        _moe_profile(),
+        _rtx_3080_host(),
+        {
+            "fit_target": "1024",
+            "fit_ctx": 8192,
+            "override_tensor": ["per_layer_token_embd=CPU"],
+            "n_cpu_moe": 20,
+        },
+        bench_flags={"-m", "-b", "-ub", "-t", "-fa", "-ctk", "-ctv"},
+    )
+    for absent in ("-fitt", "-fitc", "-ncmoe", "-C", "--cpu-strict", "--poll", "-ot", "-lm"):
+        assert absent not in cmd
+
+
+def test_verify_skips_final_on_baseline_fail_and_fails_fast_without_completion(
+    tmp_path: Path,
+) -> None:
+    fake = _fake_bench_runner_factory()
+    verify_calls = 0
+
+    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        nonlocal verify_calls
+        if "," not in cmd[cmd.index("-ub") + 1]:
+            verify_calls += 1
+            return subprocess.CompletedProcess(cmd, 1, "", "baseline OOM")
+        return fake(cmd, timeout)
+
+    report = benchmark_model_settings(
+        model_name="dense",
+        model_path=tmp_path / "dense.gguf",
+        profile=GGUFModelProfile(ModelMetadata(context_length=32768, block_count=32), 4 * GIB),
+        hw=_rtx_3080_host(),
+        caps=_full_caps(),
+        workload="auto",
+        baseline_settings={"batch_size": 2048, "ubatch_size": 512, "n_gpu_layers": -1},
+        llama_bench_bin="llama-bench",
+        groups=("batch",),
+        runner=runner,
+    )
+    assert not report.verified
+    assert verify_calls == 1
+    assert report.changed_settings == {}
+
+    # Fail fast when cached MoE verification requires llama-completion but binary is missing.
+    calls = 0
+
+    def should_not_run(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    missing_comp = benchmark_model_settings(
+        model_name="moe",
+        model_path=tmp_path / "moe.gguf",
+        profile=_moe_profile(),
+        hw=_rtx_3080_host(),
+        caps=_full_caps(),
+        workload="auto",
+        baseline_settings={"cpu_moe": True, "moe_cache_mib": 3584},
+        llama_bench_bin="llama-bench",
+        llama_completion_bin=None,
+        groups=("batch",),
+        runner=should_not_run,
+    )
+    assert not missing_comp.verified
+    assert calls == 0
+    assert any("llama-completion binary not found" in note for note in missing_comp.notes)
+
+
+def test_load_sweep_matches_auto_as_mmap_and_moe_cache_skips_redundant_mmap(
+    tmp_path: Path,
+) -> None:
+    fake = _fake_bench_runner_factory()
+    comp_load_modes: list[str] = []
+
+    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        res = fake(cmd, timeout)
+        if Path(cmd[0]).name == "llama-bench":
+            # Simulate llama-bench resolving -lm auto to "mmap" in JSONL output.
+            replaced = res.stdout.replace('"load_mode": "auto"', '"load_mode": "mmap"')
+            return subprocess.CompletedProcess(cmd, res.returncode, replaced, res.stderr)
+        if "--load-mode" in cmd:
+            comp_load_modes.append(cmd[cmd.index("--load-mode") + 1])
+        else:
+            comp_load_modes.append("auto")
+        return res
+
+    report = benchmark_model_settings(
+        model_name="moe",
+        model_path=tmp_path / "moe.gguf",
+        profile=_moe_profile(),
+        hw=_rtx_3080_host(),
+        caps=_full_caps(),
+        workload="auto",
+        baseline_settings={
+            "cpu_moe": True,
+            "moe_cache_mib": 3584,
+            "ctx_size": 8192,
+            "lazy_mode": "on",
+        },
+        llama_bench_bin="llama-bench",
+        llama_completion_bin="llama-completion",
+        groups=("load", "moe_cache"),
+        available_ram_bytes=48 * GIB,
+        runner=runner,
+    )
+    assert report.verified
+    assert "load" in report.completed_groups
+    assert report.changed_settings["load_mode"] == "none"
+
+    # When baseline load_mode is unset/auto and "none"/"dio" don't fit, moe_cache should not
+    # redundantly re-test "mmap".
+    comp_load_modes.clear()
+    benchmark_model_settings(
+        model_name="moe",
+        model_path=tmp_path / "moe.gguf",
+        profile=_moe_profile(),
+        hw=_rtx_3080_host(),
+        caps=_full_caps(),
+        workload="auto",
+        baseline_settings={
+            "cpu_moe": True,
+            "moe_cache_mib": 3584,
+            "ctx_size": 8192,
+            "lazy_mode": "on",
+        },
+        llama_bench_bin="llama-bench",
+        llama_completion_bin="llama-completion",
+        groups=("load", "moe_cache"),
+        available_ram_bytes=8 * GIB,
+        runner=runner,
+    )
+    assert "mmap" not in comp_load_modes
+
+
+def test_cli_bench_flags_fit_conflict_bare_fix_unset_and_all_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "moe-fit"
+    model_dir.mkdir(parents=True)
+    primary = model_dir / "moe-fit.gguf"
+    primary.write_bytes(b"GGUF")
+    save_model_config(primary, ModelConfig(fit="on", fit_target="1024", fit_ctx=8192))
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for exe_name in ("llama-server", "llama-bench", "llama-completion"):
+        exe = bin_dir / exe_name
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+    set_config_value("llama_server_bin", str(bin_dir / "llama-server"), cfg_path)
+
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin="": _rtx_3080_host())
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: _moe_profile())
+    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda _bin="": _full_caps())
+
+    runner = CliRunner()
+    # --bench-prompt without MODEL or --all must error instead of being silently ignored.
+    no_model = runner.invoke(app, ["-c", str(cfg_path), "tune", "--bench-prompt", "512"])
+    assert no_model.exit_code == 1
+    assert "requires a MODEL or --all" in no_model.output
+
+    # Bare --fix on an unset key keeps it unset rather than writing heuristic value.
+    unset_fix = runner.invoke(
+        app, ["-c", str(cfg_path), "tune", "moe-fit", "--fix", "ctx_size", "--apply"]
+    )
+    assert unset_fix.exit_code == 0, unset_fix.output
+    assert load_model_config(primary).ctx_size is None
+    assert "keeping it unset" in unset_fix.output
+
+    # Reset sidecar to fit="on" before verifying that empirical MoE offload clears fit flags,
+    # and verify --bench-prompt / --bench-timeout enable benchmarking without requiring --bench.
+    save_model_config(primary, ModelConfig(fit="on", fit_target="1024", fit_ctx=8192))
+    import drove.bench as bench_mod
+
+    seen_kwargs: dict[str, Any] = {}
+    orig_bench = bench_mod.benchmark_model_settings
+
+    def moe_winning_bench(**kwargs: Any) -> BenchReport:
+        seen_kwargs.update(kwargs)
+        fake = _fake_bench_runner_factory()
+
+        def moe_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            if Path(cmd[0]).name == "llama-completion" and "--n-cpu-moe" in cmd:
+                out = (
+                    "llama_perf_context_print: prompt eval time = 100.00 ms / 260 tokens "
+                    "(0.38 ms per token, 2000.00 tokens per second)\n"
+                    "llama_perf_context_print:        eval time = 1000.00 ms / 128 runs   "
+                    "(7.81 ms per token, 120.00 tokens per second)\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+            res = fake(cmd, timeout)
+            if Path(cmd[0]).name == "llama-bench" and "-ncmoe" in cmd:
+                lines = []
+                for line in res.stdout.splitlines():
+                    row = json.loads(line)
+                    if 0 < int(row.get("n_cpu_moe", 0)) < 40:
+                        row["avg_ts"] = row["avg_ts"] * 1.5
+                    lines.append(json.dumps(row))
+                return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
+            return res
+
+        return orig_bench(**kwargs, runner=moe_runner)
+
+    monkeypatch.setattr("drove.cli.doctor.benchmark_model_settings", moe_winning_bench)
+    report_path = tmp_path / "all-report.json"
+    res = runner.invoke(
+        app,
+        [
+            "-c",
+            str(cfg_path),
+            "tune",
+            "--all",
+            "--bench-vars",
+            "moe",
+            "--bench-prompt",
+            "512",
+            "--bench-timeout",
+            "900",
+            "--bench-output",
+            str(report_path),
+            "--apply",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen_kwargs["n_prompt"] == 512
+    assert seen_kwargs["timeout_seconds"] == 900.0
+    saved = load_model_config(primary)
+    assert saved.n_cpu_moe is not None and 0 < saved.n_cpu_moe < 40
+    assert saved.fit is None
+    assert saved.fit_target is None
+    assert saved.fit_ctx is None
+    all_payload = json.loads(report_path.read_text())
+    assert "models" in all_payload and len(all_payload["models"]) == 1

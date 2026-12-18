@@ -41,7 +41,7 @@ from drove.tool_policy import (
     url_port,
 )
 
-TOOL_DEFINITIONS = [
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -329,7 +329,61 @@ TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "explore_codebase",
+            "description": (
+                "Run a bounded, read-only exploration subagent to search and inspect files"
+                " in an isolated context window, returning only a concise summary with file"
+                " paths and line numbers. Use for broad repository questions so large raw"
+                " file reads do not clutter the main conversation."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Specific question to answer about the codebase.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Directory or file path to focus exploration on"
+                            " (default: working directory)."
+                        ),
+                    },
+                },
+                "required": ["question"],
+            },
+        },
+    },
 ]
+
+EXPLORE_READ_TOOL_NAMES = frozenset({"read_file", "list_files", "search_files"})
+EXPLORE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    d for d in TOOL_DEFINITIONS if d["function"]["name"] in EXPLORE_READ_TOOL_NAMES
+]
+PLAN_MODE_BLOCKED_TOOLS = frozenset({"write_file", "edit_file", "shell_execute"})
+PLAN_MODE_NOTE = (
+    "[Plan mode active — read-only] Explore the codebase using read_file, search_files,"
+    " list_files, explore_codebase, and todo_write, then present a concrete step-by-step plan."
+    " Do NOT call write_file, edit_file, or shell_execute until plan mode is turned off."
+)
+PLAN_MODE_DENIED = (
+    "Error: Plan mode is active (read-only). File edits and shell commands are disabled; use"
+    " read_file, search_files, list_files, explore_codebase, or todo_write to design the plan,"
+    " or ask the user to run /plan off to implement."
+)
+
+
+def with_plan_mode_note(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a shallow copy of *messages* with the read-only plan mode note in system prompt."""
+    if messages and messages[0].get("role") == "system":
+        existing = messages[0].get("content") or ""
+        updated_first = {**messages[0], "content": f"{existing}\n\n{PLAN_MODE_NOTE}".strip()}
+        return [updated_first, *messages[1:]]
+    return [{"role": "system", "content": PLAN_MODE_NOTE}, *messages]
 
 
 #: Receives decoded output while a foreground shell command runs (on its worker thread).
@@ -522,6 +576,11 @@ def _dispatch(
             return _check_background_task(args, context.background_owner)
         elif name == "todo_write":
             return _todo_write(args, context)
+        elif name == "explore_codebase":
+            validated = validate_explore_args(arguments, context)
+            if isinstance(validated, ToolFailure):
+                return validated
+            return ToolFailure("Error: explore_codebase requires an active chat session")
         else:
             return ToolFailure(f"Error: unknown tool '{name}'")
     except _Refused as refusal:
@@ -1869,3 +1928,24 @@ def _todo_write(args: dict[str, Any], context: ToolContext) -> str:
         glyph = _TODO_STATUS_GLYPHS[item["status"]]
         lines.append(f"- {glyph} {index}. {item['content']}")
     return "\n".join(lines)
+
+
+def validate_explore_args(arguments: str, context: ToolContext) -> tuple[str, Path] | ToolFailure:
+    """Validate ``explore_codebase`` arguments and enforce ``context.read_roots``."""
+    try:
+        args = json.loads(arguments)
+    except json.JSONDecodeError:
+        return ToolFailure(f"Error: invalid JSON arguments: {arguments}")
+    if not isinstance(args, dict):
+        return ToolFailure(f"Error: arguments must be a JSON object: {arguments}")
+    question = args.get("question")
+    if not isinstance(question, str) or not question.strip():
+        return ToolFailure("Error: question must be a non-empty string")
+    try:
+        target = _path_arg(args, context, ".")
+        _check_roots(target, context)
+    except _Refused as refusal:
+        return ToolFailure(str(refusal))
+    if not target.exists():
+        return ToolFailure(f"Error: path not found: {target}")
+    return question.strip(), target

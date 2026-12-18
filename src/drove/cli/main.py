@@ -321,6 +321,20 @@ def chat(
             ),
         ),
     ] = False,
+    accept_edits: Annotated[
+        bool,
+        typer.Option(
+            "--accept-edits",
+            help="Auto-approve write_file and edit_file inside the working directory.",
+        ),
+    ] = False,
+    plan_mode: Annotated[
+        bool,
+        typer.Option(
+            "--plan",
+            help="Start in read-only planning mode (blocks file edits and shell commands).",
+        ),
+    ] = False,
     task: Annotated[
         str | None,
         typer.Option(
@@ -436,6 +450,8 @@ def chat(
             resume=resume,
             continued=resume_session,
             skip_permissions=dangerously_skip_permissions,
+            accept_edits=accept_edits,
+            plan_mode=plan_mode,
             json_output=json_output,
             coding_prompt=bool(coding_prompt),
         )
@@ -483,6 +499,8 @@ def chat(
         theme=config.tui_theme,
         api_key=api_key,
         skip_permissions=dangerously_skip_permissions,
+        accept_edits=accept_edits,
+        plan_mode=plan_mode,
         project_context=project_context,
         notify=config.chat_notify,
         notify_after_seconds=config.chat_notify_after_seconds,
@@ -508,6 +526,8 @@ def _chat_headless(
     resume: bool,
     continued: Session | None = None,
     skip_permissions: bool,
+    accept_edits: bool = False,
+    plan_mode: bool = False,
     json_output: bool,
     coding_prompt: bool = False,
 ) -> NoReturn:
@@ -580,6 +600,8 @@ def _chat_headless(
         skill_roots=skill_roots,
         request_options=req_options,
         skip_permissions=skip_permissions,
+        accept_edits=accept_edits,
+        plan_mode=plan_mode,
         json_output=json_output,
         auto_compact=config.tui_auto_compact,
         auto_compact_threshold=config.tui_auto_compact_threshold,
@@ -799,10 +821,19 @@ def acp(
             help="Allow every tool call without asking the client.",
         ),
     ] = False,
+    accept_edits: Annotated[
+        bool,
+        typer.Option(
+            "--accept-edits",
+            help="Auto-approve write_file and edit_file inside the working directory.",
+        ),
+    ] = False,
 ) -> None:
     """Run drove's chat agent over the Agent Client Protocol on stdio."""
     import asyncio
 
     from drove.acp import serve
 
-    asyncio.run(serve(ctx.obj["config_path"], dangerously_skip_permissions))
+    asyncio.run(
+        serve(ctx.obj["config_path"], dangerously_skip_permissions, accept_edits=accept_edits)
+    )

@@ -153,6 +153,12 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
         done = sum(1 for t in todos if t.get("status") == "completed")
         return f"{done}/{len(todos)} completed" if todos else "cleared"
 
+    if name == "explore_codebase" and isinstance(parsed.get("question"), str):
+        q = _truncate(parsed["question"], TOOL_ARGUMENTS_PREVIEW)
+        if isinstance(parsed.get("path"), str) and parsed["path"] not in {"", "."}:
+            return f"{q} (in {_truncate(parsed['path'], 24)})"
+        return q
+
     return _preview_arguments(arguments)
 
 

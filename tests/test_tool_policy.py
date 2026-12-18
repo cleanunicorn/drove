@@ -591,3 +591,48 @@ def test_shell_workdir_scopes_grants_to_resolved_directory(tree) -> None:
     assert esc.prompt and esc.grant == Grant(
         "shell_execute", directory=str(tree["outside"]), command="pytest"
     )
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+def test_accept_edits_allows_workspace_writes_on_local_endpoint_only(tree, tool: str) -> None:
+    cwd = tree["cwd"]
+    local_ctx = PolicyContext(cwd=cwd, remote_endpoint=False, accept_edits=True)
+    remote_ctx = PolicyContext(cwd=cwd, remote_endpoint=True, accept_edits=True)
+
+    in_args = json.dumps(
+        {"path": "sub/file.py", "content": "x", "old_string": "a", "new_string": "b"}
+    )
+    dec = decide(tool, in_args, local_ctx)
+    assert not dec.prompt
+    assert dec.grant == Grant(tool, directory=str(cwd))
+
+    # Outside workspace or symlink escape still prompts.
+    out_args = json.dumps({"path": str(tree["outside"] / "x.py")})
+    assert decide(tool, out_args, local_ctx).prompt
+    escape_args = json.dumps({"path": "escape/x.py"})
+    assert decide(tool, escape_args, local_ctx).prompt
+
+    # Shell commands and remote endpoints still prompt.
+    assert decide("shell_execute", json.dumps({"command": "ls"}), local_ctx).prompt
+    assert decide(tool, in_args, remote_ctx).prompt
+
+
+def test_explore_codebase_follows_read_policy(tree) -> None:
+    cwd = tree["cwd"]
+    local_ctx = PolicyContext(cwd=cwd, remote_endpoint=False)
+    remote_ctx = PolicyContext(cwd=cwd, remote_endpoint=True)
+
+    assert not decide(
+        "explore_codebase", json.dumps({"question": "Where is main?"}), local_ctx
+    ).prompt
+    assert not decide(
+        "explore_codebase", json.dumps({"question": "Check sub", "path": "sub"}), local_ctx
+    ).prompt
+    outside_dec = decide(
+        "explore_codebase",
+        json.dumps({"question": "Check outside", "path": str(tree["outside"])}),
+        local_ctx,
+    )
+    assert outside_dec.prompt
+    assert outside_dec.grant == Grant("explore_codebase", directory=str(tree["outside"]))
+    assert decide("explore_codebase", json.dumps({"question": "Where is main?"}), remote_ctx).prompt

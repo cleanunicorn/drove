@@ -24,7 +24,7 @@ import httpx
 TOOL_OUTPUT_LIMIT = 64 * 1024
 TRUNCATION_NOTICE = "\n… [output truncated]"
 
-READ_TOOLS = frozenset({"read_file", "list_files", "search_files"})
+READ_TOOLS = frozenset({"read_file", "list_files", "search_files", "explore_codebase"})
 WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 #: Tools that ask per call by default; only the conversation editor can grant them.
 PER_CALL_TOOLS = frozenset({"shell_execute", *WRITE_TOOLS})
@@ -271,6 +271,7 @@ class PolicyContext:
     # Resolved directories of the skills listed to the model: reads there never ask on a
     # local endpoint, like the working directory.
     skill_roots: tuple[Path, ...] = ()
+    accept_edits: bool = False
 
 
 @dataclass(frozen=True)
@@ -319,6 +320,14 @@ def decide(
     if name == "shell_execute":
         return _decide_shell(arguments, ctx)
     if name in PER_CALL_TOOLS:
+        if ctx.accept_edits and not ctx.remote_endpoint and name in WRITE_TOOLS:
+            try:
+                args = json.loads(arguments)
+                if isinstance(args, dict) and isinstance(args.get("path"), str):
+                    if resolve_path(args["path"], ctx.cwd).is_relative_to(ctx.cwd):
+                        return Decision(prompt=False, grant=Grant(name, directory=str(ctx.cwd)))
+            except ValueError, OSError, RuntimeError:
+                pass
         if ctx.managed:
             try:
                 args = json.loads(arguments)
@@ -395,12 +404,20 @@ def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
 
 
 def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext) -> Decision:
+    if name == "explore_codebase":
+        question = args.get("question")
+        if not isinstance(question, str) or not question.strip():
+            return _NO_PROMPT
     value = args.get("path", "" if name == "read_file" else ".")
     if not isinstance(value, str):
         return _NO_PROMPT
     try:
         target = resolve_path(value, ctx.cwd)
-        scope = target.parent if name == "read_file" and not target.is_dir() else target
+        scope = (
+            target.parent
+            if name in {"read_file", "explore_codebase"} and not target.is_dir()
+            else target
+        )
     except OSError, RuntimeError:
         return Decision(prompt=True, reason=f"Could not resolve {value!r}.")
     grant = Grant(name, directory=str(scope))

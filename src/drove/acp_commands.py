@@ -43,6 +43,7 @@ _BUILTINS = {
     "save": ("Save the Drove session", ""),
     "rename": ("Name the saved Drove session", "NAME"),
     "permissions": ("Show tool permission mode and grant count", ""),
+    "plan": ("Toggle or set read-only planning mode", "[on|off]"),
 }
 _RESERVED = frozenset(f"/{name}" for name in _BUILTINS)
 
@@ -200,7 +201,23 @@ class SlashCommands:
         if name == "permissions":
             if self.run.skip_permissions:
                 return "All tool calls run without approval."
-            return f"Tool approvals enabled. {len(self.agent.policy.grants)} active grants."
+            mode = (
+                "Workspace file edits auto-approved; other tool approvals enabled."
+                if self.run.accept_edits
+                else "Tool approvals enabled."
+            )
+            return f"{mode} {len(self.agent.policy.grants)} active grants."
+        if name == "plan":
+            token = arg.lower()
+            if token not in ("", "on", "off"):
+                return "Use /plan, /plan on, or /plan off."
+            self.agent.plan_mode = not self.agent.plan_mode if not token else token == "on"
+            if self.agent.plan_mode:
+                return (
+                    "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
+                    " blocked). Use /plan off when ready to implement."
+                )
+            return "Plan mode is off. Edits and shell commands follow normal tool permissions."
         if name == "save":
             self.agent.save()
             return f"Saved session {self.chat.id}."

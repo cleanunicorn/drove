@@ -37,10 +37,12 @@ _KINDS = {
     "read_file": "read",
     "list_files": "search",
     "search_files": "search",
+    "explore_codebase": "search",
     "write_file": "edit",
     "edit_file": "edit",
     "shell_execute": "execute",
     "fetch_url": "fetch",
+    "todo_write": "other",
 }
 
 
@@ -83,7 +85,7 @@ def _tool(cwd: Path, id: str, name: str, arguments: str) -> Json:
                         "newText": args["new_string"],
                     }
                 ]
-        detail = args.get("command") or path or args.get("url")
+        detail = args.get("command") or args.get("question") or path or args.get("url")
         if isinstance(detail, str):
             info["title"] = f"{name} {detail}"
     return info
@@ -301,9 +303,10 @@ class Conversation:
 
 
 class Server:
-    def __init__(self, path: Path, skip: bool) -> None:
+    def __init__(self, path: Path, skip: bool, *, accept_edits: bool = False) -> None:
         self.path = path
         self.skip = skip
+        self.accept_edits = accept_edits
         self.sessions: dict[str, Conversation] = {}
         self.opening: set[str] = set()
         self.conn: Connection
@@ -341,6 +344,7 @@ class Server:
             resume_session=saved,
             grants=parse_grants(config.allowed_tools),
             skip_permissions=self.skip,
+            accept_edits=self.accept_edits,
             auto_compact=config.tui_auto_compact,
             auto_compact_threshold=config.tui_auto_compact_threshold,
         )
@@ -422,8 +426,8 @@ class Server:
             raise RequestError(-32602, str(exc)) from exc
 
 
-async def serve(path: Path, skip: bool) -> None:
-    server = Server(path, skip)
+async def serve(path: Path, skip: bool, *, accept_edits: bool = False) -> None:
+    server = Server(path, skip, accept_edits=accept_edits)
     reader, writer = await stdio_streams(limit=32 * 1024 * 1024)
     async with Connection(server.handle, writer, reader, listening=False) as conn:
         server.conn = conn

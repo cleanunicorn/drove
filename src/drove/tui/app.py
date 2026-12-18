@@ -145,6 +145,8 @@ from drove.tool_policy import (
     read_roots,
 )
 from drove.tools import (
+    PLAN_MODE_BLOCKED_TOOLS,
+    PLAN_MODE_DENIED,
     OriginApproval,
     ToolContext,
     ToolFailure,
@@ -153,6 +155,7 @@ from drove.tools import (
     UserCommandResult,
     background_tasks_running,
     stop_background_tasks,
+    with_plan_mode_note,
 )
 from drove.tui.approval import (
     _ALLOW_CHOICES,
@@ -431,6 +434,8 @@ class ChatApp(App[None]):
         theme: str = DEFAULT_TUI_THEME,
         api_key: str | None = None,
         skip_permissions: bool = False,
+        accept_edits: bool = False,
+        plan_mode: bool = False,
         project_context: ProjectContext | None = None,
         notify: ChatNotify = "bell",
         notify_after_seconds: float = 30,
@@ -527,6 +532,8 @@ class ChatApp(App[None]):
         # --dangerously-skip-permissions: approve every call for the whole app run. Never
         # reset by /new, /model or loading a session, and never saved to allowed_tools.
         self._skip_permissions = skip_permissions
+        self._accept_edits = accept_edits
+        self._plan_mode = plan_mode
         self._cwd = Path.cwd().resolve()
         # File snapshots before each user message, for /undo and /diff; None = off.
         self._snapshots = (
@@ -1302,6 +1309,7 @@ class ChatApp(App[None]):
             "/undo",
             "/diff",
             "/pane",
+            "/plan",
             "/rename",
             "/export",
             "/image",
@@ -1326,6 +1334,8 @@ class ChatApp(App[None]):
             return "Use /undo to rewind your last message, or /undo N for the last N."
         if cmd == "/pane" and arg not in {"", "on", "off"}:
             return "Use /pane to toggle the side pane, or /pane on or /pane off."
+        if cmd == "/plan" and arg.lower() not in {"", "on", "off"}:
+            return "Use /plan to toggle planning mode, or /plan on or /plan off."
         if cmd == "/diff" and arg not in {"", "all"}:
             return "Use /diff for changes since your last message, or /diff all for the session."
         if cmd == "/rename":
@@ -1400,6 +1410,18 @@ class ChatApp(App[None]):
             await self._show_diff(everything=arg == "all")
         elif cmd == "/pane":
             self._set_pane(not self._pane_wanted if not arg else arg == "on")
+        elif cmd == "/plan":
+            token = arg.lower()
+            self._plan_mode = not self._plan_mode if not token else token == "on"
+            if self._plan_mode:
+                await self._show_note(
+                    "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
+                    " blocked). Use /plan off when ready to implement."
+                )
+            else:
+                await self._show_note(
+                    "Plan mode is off. Edits and shell commands follow normal tool permissions."
+                )
         elif cmd == "/tips":
             self._completed_hints = set(self._HINTS) if arg == "off" else set()
             self._save_hint_progress()
@@ -3100,6 +3122,12 @@ class ChatApp(App[None]):
                 turn.tool_count += 1
                 entry.finish(str(blocked), "failed")
                 return str(blocked)
+            if self._plan_mode and call["name"] in PLAN_MODE_BLOCKED_TOOLS:
+                entry.start()
+                turn.tool_count += 1
+                guard.record(call["name"], call["arguments"], failed=True)
+                entry.finish(PLAN_MODE_DENIED, "failed")
+                return PLAN_MODE_DENIED
             allowed = await self._tool_allowed(call["name"], call["arguments"])
             if turn.stop_requested:
                 return None
@@ -3160,6 +3188,20 @@ class ChatApp(App[None]):
             approve_origin=self._origin_approver(turn),
             stop=stop,
         )
+        if name == "explore_codebase":
+            from drove.agent_loop import run_explore_subagent
+
+            active_model = turn.model if turn.model else self._model
+            return await run_explore_subagent(
+                arguments,
+                context,
+                base_url=self._base_url,
+                model=active_model,
+                api_key=self._api_key,
+                request_options=self._reasoning_options(active_model),
+                stream=lambda **kw: stream_chat_events(client_factory=_tui.httpx.AsyncClient, **kw),
+                execute=_tui.execute_tool,
+            )
         task = asyncio.create_task(
             asyncio.to_thread(
                 _tui.execute_tool, name, arguments, on_output=on_output, context=context
@@ -3209,6 +3251,7 @@ class ChatApp(App[None]):
             self._allow_all,
             self._conversation_rules is not None,
             skill_roots=self._skill_roots(),
+            accept_edits=self._accept_edits,
         )
 
     def _skill_roots(self) -> tuple[Path, ...]:
@@ -3691,6 +3734,8 @@ class ChatApp(App[None]):
         active_model = (
             self._turn.model if self._turn is not None and self._turn.model else self._model
         )
+        if self._plan_mode:
+            messages = with_plan_mode_note(messages)
         if referenced_assets(messages):
             session = self._turn.session if self._turn is not None else self._session
 

@@ -41,6 +41,10 @@ from drove.tool_policy import (
     read_roots,
 )
 from drove.tools import (
+    EXPLORE_READ_TOOL_NAMES,
+    EXPLORE_TOOL_DEFINITIONS,
+    PLAN_MODE_BLOCKED_TOOLS,
+    PLAN_MODE_DENIED,
     TOOL_DEFINITIONS,
     OriginApproval,
     ToolContext,
@@ -49,6 +53,8 @@ from drove.tools import (
     check_file_syntax,
     execute_tool,
     resolve_edited_path,
+    validate_explore_args,
+    with_plan_mode_note,
 )
 from drove.tui.previews import _context_used
 from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
@@ -78,6 +84,8 @@ class AgentRun:
     skill_roots: tuple[Path, ...] = ()
     request_options: dict[str, Any] = field(default_factory=dict)
     skip_permissions: bool = False
+    accept_edits: bool = False
+    plan_mode: bool = False
     json_output: bool = False
     auto_compact: bool = False
     auto_compact_threshold: float = 0.8
@@ -172,7 +180,9 @@ class AgentLoop:
             False,
             False,
             skill_roots=run.skill_roots,
+            accept_edits=run.accept_edits,
         )
+        self.plan_mode = run.plan_mode
         self.record: dict[str, Any] = {}
         self.committed = False
         self.reply = ""
@@ -218,7 +228,9 @@ class AgentLoop:
     async def _stream(self) -> dict[int, dict[str, str]]:
         tool_calls: dict[int, dict[str, str]] = {}
         usage: dict[str, int] = {}
-        messages: list[dict[str, Any]] = self.history
+        messages: list[dict[str, Any]] = (
+            with_plan_mode_note(self.history) if self.plan_mode else self.history
+        )
         if referenced_assets(messages):
             # A resumed session's images are references to files beside it; send their data.
             session, sessions_dir = self.session, self.run.sessions_dir
@@ -324,6 +336,11 @@ class AgentLoop:
         if loop_guard is not None and (blocked := loop_guard.check(name, arguments)) is not None:
             await self.out.event("tool_running", id=call["id"])
             return await self._tool_result(call, blocked)
+        if self.plan_mode and name in PLAN_MODE_BLOCKED_TOOLS:
+            await self.out.event("tool_running", id=call["id"])
+            if loop_guard is not None:
+                loop_guard.record(name, arguments, failed=True)
+            return await self._tool_result(call, ToolFailure(PLAN_MODE_DENIED))
         server = self.external.server(name) if self.external else None
         decision = decide(name, arguments, self.policy, mcp_server=server)
         if not await self._allowed(call, decision):
@@ -358,6 +375,21 @@ class AgentLoop:
             stop=stop,
             background_owner=self.session.id if self.approve else None,
         )
+        if name == "explore_codebase":
+            result = await run_explore_subagent(
+                arguments,
+                context,
+                base_url=self.run.base_url,
+                model=self.run.model,
+                api_key=self.run.api_key,
+                request_options=self.request_options,
+                stream=self.stream,
+                execute=self.execute,
+            )
+            text, status = await self._tool_result(call, result)
+            if loop_guard is not None:
+                loop_guard.record(name, arguments, failed=(status != "done"))
+            return text, status
         # A started tool cannot be undone: on interrupt, kill a running shell command,
         # wait for the tool and keep its real result, as the TUI does, so a resumed
         # session never misstates what ran.
@@ -579,3 +611,117 @@ class AgentLoop:
             ):
                 await self._compact()
             self._new_record()
+
+
+_EXPLORE_MAX_STEPS = 8
+_EXPLORE_SYSTEM_PROMPT = (
+    "You are a fast, read-only codebase exploration subagent. Answer the question using"
+    " search_files, list_files, and read_file. Be concise and cite exact file paths, line"
+    " numbers, and symbol names so the parent agent does not need to re-read whole files."
+)
+
+
+async def run_explore_subagent(
+    arguments: str,
+    context: ToolContext,
+    *,
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    request_options: dict[str, Any] | None = None,
+    stream: Callable[..., Any] = stream_chat_events,
+    execute: Callable[..., str] = execute_tool,
+) -> str:
+    """Run an isolated read-only subagent turn and return only its final findings."""
+    validated = validate_explore_args(arguments, context)
+    if isinstance(validated, ToolFailure):
+        return validated
+    question, target = validated
+    scope_note = (
+        f"Focus on `{target}` (working directory: `{context.cwd}`)."
+        if target.resolve() != context.cwd.resolve()
+        else f"Working directory: `{context.cwd}`."
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _EXPLORE_SYSTEM_PROMPT},
+        {"role": "user", "content": f"{scope_note}\n\nQuestion: {question}"},
+    ]
+    child_ctx = ToolContext(cwd=context.cwd, read_roots=context.read_roots, stop=context.stop)
+    guard = ToolLoopGuard()
+    base_opts = dict(request_options or {})
+
+    for step in range(_EXPLORE_MAX_STEPS + 1):
+        allow_tools = step < _EXPLORE_MAX_STEPS
+        if not allow_tools:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Exploration step limit reached. Summarise your findings concisely with"
+                        " exact file paths and line numbers."
+                    ),
+                }
+            )
+        opts = {**base_opts, "tools": EXPLORE_TOOL_DEFINITIONS} if allow_tools else dict(base_opts)
+        chunks: list[str] = []
+        thinking_chunks: list[str] = []
+        tool_calls: dict[int, dict[str, str]] = {}
+        events_gen = stream(
+            base_url=base_url,
+            model=model,
+            messages=messages,
+            api_key=api_key,
+            **({"tools": False} if not allow_tools else {}),
+            **({"request_options": opts} if opts else {}),
+        )
+        async with aclosing(events_gen) as events:
+            async for event in events:
+                kind = event["kind"]
+                if kind == "content":
+                    chunks.append(event["chunk"])
+                elif kind == "thinking":
+                    thinking_chunks.append(event["chunk"])
+                elif kind == "tool_call" and allow_tools:
+                    tc = tool_calls.setdefault(
+                        event["index"], {"id": "", "name": "", "arguments": ""}
+                    )
+                    for key in ("id", "name"):
+                        if event.get(key):
+                            tc[key] = event[key]
+                    tc["arguments"] += event.get("arguments", "")
+
+        text = "".join(chunks).strip()
+        if not tool_calls or not allow_tools:
+            return text or "(Subagent finished without returning findings.)"
+
+        ordered = [tool_calls[idx] for idx in sorted(tool_calls)]
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(chunks),
+            "tool_calls": [
+                {
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                }
+                for tc in ordered
+            ],
+        }
+        if thinking_chunks:
+            assistant_msg["thinking"] = "".join(thinking_chunks)
+        messages.append(assistant_msg)
+
+        for tc in ordered:
+            t_name, t_args = tc["name"], tc["arguments"]
+            if t_name not in EXPLORE_READ_TOOL_NAMES:
+                obs: str = ToolFailure(f"Error: subagent is read-only and cannot call '{t_name}'")
+            elif (blocked := guard.check(t_name, t_args)) is not None:
+                obs = blocked
+            else:
+                obs = await asyncio.to_thread(execute, t_name, t_args, context=child_ctx)
+                guard.record(t_name, t_args, failed=isinstance(obs, ToolFailure))
+            messages.append(
+                {"role": "tool", "tool_call_id": tc["id"], "content": cap_output(str(obs))}
+            )
+
+    return "(Subagent finished without returning findings.)"

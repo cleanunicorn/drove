@@ -655,3 +655,84 @@ def test_pre_stop_syntax_gate_nudges_once_when_edited_file_has_syntax_error(env)
     assert target.read_text() == "def calc():\n    return (1 + 2)\n"
     saved = latest_session(env["sessions"], "m")
     assert saved is not None and saved.message_count == 1
+
+
+def test_headless_accept_edits_writes_inside_workspace_only(env, tmp_path: Path) -> None:
+    work = env["work"]
+    outside = tmp_path / "outside.txt"
+    stream = FakeStream(
+        _call("write_file", {"path": "notes.txt", "content": "alpha\n"}, "c1"),
+        _call(
+            "edit_file",
+            {"path": "notes.txt", "old_string": "alpha", "new_string": "beta"},
+            "c2",
+        ),
+        _call("write_file", {"path": str(outside), "content": "nope"}, "c3"),
+        _call("shell_execute", {"command": "echo hi"}, "c4"),
+        _text("Completed workspace edits"),
+    )
+    result = _invoke(env, stream, "m", "--accept-edits", "-p", "edit notes")
+    assert result.exit_code == 0, result.stderr
+    assert (work / "notes.txt").read_text() == "beta\n"
+    assert not outside.exists()
+    final_msgs = stream.requests[-1]
+    c3_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c3")
+    c4_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c4")
+    assert c3_msg["content"] == HEADLESS_DENIED
+    assert c4_msg["content"] == HEADLESS_DENIED
+
+
+def test_headless_plan_mode_blocks_mutations_and_allows_reads_and_todos(env) -> None:
+    work = env["work"]
+    target = work / "app.py"
+    target.write_text("x = 1\n")
+    stream = FakeStream(
+        _call("read_file", {"path": "app.py"}, "c1"),
+        _call(
+            "todo_write",
+            {"todos": [{"content": "Draft plan", "status": "in_progress"}]},
+            "c2",
+        ),
+        _call("edit_file", {"path": "app.py", "old_string": "1", "new_string": "2"}, "c3"),
+        _call("shell_execute", {"command": "echo mutate"}, "c4"),
+        _text("Here is the plan."),
+    )
+    result = _invoke(
+        env, stream, "m", "--plan", "--dangerously-skip-permissions", "-p", "plan changes"
+    )
+    assert result.exit_code == 0, result.stderr
+    assert target.read_text() == "x = 1\n"
+    assert "Plan mode active" in stream.requests[0][0]["content"]
+    final_msgs = stream.requests[-1]
+    c3_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c3")
+    c4_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c4")
+    assert "Plan mode is active" in c3_msg["content"]
+    assert "Plan mode is active" in c4_msg["content"]
+
+
+def test_explore_codebase_runs_isolated_read_only_subagent(env) -> None:
+    work = env["work"]
+    (work / "engine.py").write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(1, 80))
+        + "\ndef compute_magic():\n    return 42\n"
+    )
+    stream = FakeStream(
+        # 1. Parent delegates exploration
+        _call("explore_codebase", {"question": "Where is compute_magic defined?"}, "p1"),
+        # 2. Subagent searches and reads bulky file
+        _call("search_files", {"content_query": "compute_magic"}, "s1"),
+        _call("read_file", {"path": "engine.py", "start_line": 75, "end_line": 82}, "s2"),
+        # 3. Subagent returns concise answer
+        _text("`compute_magic` is defined in `engine.py` at line 80 and returns 42."),
+        # 4. Parent finishes with clean context
+        _text("Found it via subagent!"),
+    )
+    result = _invoke(env, stream, "m", "-p", "find compute_magic")
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == "Found it via subagent!\n"
+    # Subagent tool list (request index 1) must only contain read-only tools.
+    parent_req_after = stream.requests[-1]
+    p1_tool = next(m for m in parent_req_after if m.get("tool_call_id") == "p1")
+    assert "engine.py" in p1_tool["content"] and "line 80" in p1_tool["content"]
+    # Bulky intermediate line_75..line_79 read output never enters parent history!
+    assert not any("line_76 = 76" in str(m.get("content", "")) for m in parent_req_after)

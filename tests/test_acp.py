@@ -271,6 +271,7 @@ def test_bb_merge_remove(tmp_path):
             assert agents[0] == other
             if not flags:
                 assert agents[1]["supportsManualCompaction"] is True
+                assert agents[1]["permissionCli"]["workspaceWrite"] == ["--accept-edits"]
                 assert agents[1]["permissionCli"]["insertAfterArgs"] == 1
         assert agents == [other]
 
@@ -469,3 +470,25 @@ async def test_custom_commands_and_project_trust(tmp_path, endpoint):
         assert "chat_template_kwargs" not in requests[-1]
         assert requests[0]["messages"][0]["role"] == "system"
         assert "checks: Check code" in requests[0]["messages"][0]["content"]
+
+
+async def test_acp_plan_slash_command_blocks_writes_until_disabled(tmp_path, endpoint):
+    replies, requests = endpoint
+    replies.extend(
+        [
+            call("write_file", path="out.txt", content="hello"),
+            {"content": "Planned without writing."},
+            call("write_file", path="out.txt", content="hello"),
+            {"content": "Wrote file."},
+        ]
+    )
+    async with agent(tmp_path, "--accept-edits") as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        assert "plan" in advertised(c)
+        assert "Plan mode is on" in await slash(c, sid, "/plan on")
+        await c.prompt(sid)
+        assert not (tmp_path / "out.txt").exists()
+        assert "Plan mode is active" in requests[1]["messages"][-1]["content"]
+        assert "Plan mode is off" in await slash(c, sid, "/plan off")
+        await c.prompt(sid)
+        assert (tmp_path / "out.txt").read_text() == "hello"

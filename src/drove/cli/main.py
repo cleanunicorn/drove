@@ -453,7 +453,7 @@ def chat(
             accept_edits=accept_edits,
             plan_mode=plan_mode,
             json_output=json_output,
-            coding_prompt=bool(coding_prompt),
+            coding_prompt=config.chat_coding_prompt if coding_prompt is None else coding_prompt,
         )
         return
     if model is None:
@@ -577,7 +577,7 @@ def _chat_headless(
         user_instructions=user_instructions_path(config_path),
         user_commands=user_commands_dir(config_path),
         user_skills=user_skills_dir(config_path),
-        include_environment=coding_prompt and config.chat_environment_context,
+        include_environment=config.chat_environment_context,
         include_coding_prompt=coding_prompt,
         remembered=config.chat_project_context,
     )
@@ -603,6 +603,9 @@ def _chat_headless(
         accept_edits=accept_edits,
         plan_mode=plan_mode,
         json_output=json_output,
+        ruff_check=config.chat_ruff_check,
+        command_groups=tuple(config.chat_command_groups.get(str(cwd), ())),
+        snapshots_dir=config.snapshots_dir if config.snapshots else None,
         auto_compact=config.tui_auto_compact,
         auto_compact_threshold=config.tui_auto_compact_threshold,
         cwd=cwd,

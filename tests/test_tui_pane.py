@@ -210,7 +210,7 @@ async def test_gauge_states_unknown_and_warning(tmp_path, monkeypatch):
         gauge = app.query_one("#pane-gauge", Label)
         assert gauge.display and gauge.has_class("-warn")
         assert len(text(app, "#pane-gauge")) == 30
-        assert text(app, "#pane-gauge").index("┃") == 24
+        assert text(app, "#pane-gauge").index("┃") == 26
         assert text(app, "#pane-context").split() == ["890", "/", "1,000", "89%"]
         assert "40 tok" in text(app, "#pane-reply")
         assert "2 messages" in text(app, "#pane-counts")
@@ -919,8 +919,8 @@ async def test_narrow_stats_leave_preference_and_draft_untouched(tmp_path):
         details = app.screen.query_one("#details-content", Label)
         assert "128 tok" in details.render().plain and "46.2 tok/s" in details.render().plain
         assert app._pane_state().bar().plain in details.render().plain
-        assert "1,255 tok to threshold" in details.render().plain
-        app._record_usage({"prompt_tokens": 26215, "completion_tokens": 0})
+        assert "2,893 tok to threshold" in details.render().plain
+        app._record_usage({"prompt_tokens": 27853, "completion_tokens": 0})
         app._update_status()
         assert "Threshold reached" in details.render().plain
         await pilot.press("escape")
@@ -934,7 +934,7 @@ async def test_narrow_stats_leave_preference_and_draft_untouched(tmp_path):
         await app._dispatch_command("/context")
         await pilot.pause()
         info = app.screen.query_one("#details-content", Label).render().plain
-        assert "Threshold at 26,215" in info
+        assert "Threshold at 27,853" in info
         assert "Keep [bold]literal[/bold] constraints" in info
 
 

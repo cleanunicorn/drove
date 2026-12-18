@@ -36,6 +36,7 @@ TRUNCATED_NOTICE = "\n… [instructions truncated]"
 CODING_GUIDELINES = "\n".join(
     [
         "# Coding guidelines",
+        "- If the task is ambiguous in a way that changes the result, ask before editing.",
         "",
         (
             "- Locate before reading: use `search_files` (regex/text with line numbers) or"

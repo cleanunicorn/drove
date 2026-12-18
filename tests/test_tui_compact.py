@@ -540,7 +540,7 @@ def tool_calling_chat(*steps: tuple[str | None, dict]):
     return stream
 
 
-def auto_app(tmp_path: Path, monkeypatch) -> ChatApp:
+def auto_app(tmp_path: Path, monkeypatch, *, turns: int = 4) -> ChatApp:
     async def lookup(base_url, api_key, model):
         return 1000
 
@@ -548,7 +548,7 @@ def auto_app(tmp_path: Path, monkeypatch) -> ChatApp:
         return "r" * 600
 
     monkeypatch.setattr("drove.tui.fetch_context_length", lookup)
-    app = resumed_app(tmp_path / "sessions", config_path=config_file(tmp_path, True))
+    app = resumed_app(tmp_path / "sessions", turns=turns, config_path=config_file(tmp_path, True))
     monkeypatch.setattr(app, "_run_tool_call", run_tool)
     return app
 
@@ -812,7 +812,8 @@ async def test_saved_estimate_counts_pending_tool_output(tmp_path, monkeypatch):
 
 
 async def test_mid_turn_compaction_is_skipped_when_the_kept_call_dominates(tmp_path, monkeypatch):
-    app = auto_app(tmp_path, monkeypatch)
+    # One old turn stays below 25% of a capped 20 KiB observation.
+    app = auto_app(tmp_path, monkeypatch, turns=1)
 
     async def huge_tool(turn, call, entry=None):
         return "r" * 200_000

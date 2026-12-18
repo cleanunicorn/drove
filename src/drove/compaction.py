@@ -56,7 +56,8 @@ SUMMARY_INSTRUCTIONS = (
     "task. Keep the user's goals and constraints, decisions made, facts learned, file "
     "paths, commands, code identifiers, errors, what has been done so far, and the "
     "open tasks and next step. Omit pleasantries and anything superseded. Write "
-    "concise Markdown, under 800 words, and reply with the summary only."
+    "concise Markdown, under 800 words, and reply with the summary only. "
+    "Use headings Goal, Constraints, Changes, Verification, and Next steps."
 )
 
 
@@ -139,7 +140,7 @@ def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Transform *messages* for an outgoing chat request, keeping active-turn reasoning."""
     last_user = -1
     for index, msg in enumerate(messages):
-        if msg.get("role") == "user":
+        if msg.get("role") == "user" and not msg.get("automated_check"):
             last_user = index
     return [
         outgoing_message(msg, keep_thinking=last_user >= 0 and index > last_user)
@@ -174,7 +175,11 @@ def turn_summary_span(history: list[dict[str, Any]], *, keep_latest: bool = True
     summary. None when that would replace nothing but the user message itself.
     """
     start = _start(history)
-    users = [i for i in range(start, len(history)) if history[i].get("role") == "user"]
+    users = [
+        i
+        for i in range(start, len(history))
+        if history[i].get("role") == "user" and not history[i].get("automated_check")
+    ]
     if not users:
         return None
     steps = [i for i in range(users[-1], len(history)) if history[i].get("role") == "assistant"]
@@ -240,6 +245,11 @@ def pending_tokens(history: list[dict[str, Any]]) -> int:
 def threshold_tokens(total: int, threshold: float) -> int:
     """First integer token count that reaches the configured fraction."""
     return math.ceil(threshold * total)
+
+
+def masking_threshold(summary_threshold: float) -> float:
+    """Try local masking at 70%, or earlier if the user set a lower summary limit."""
+    return min(0.70, summary_threshold)
 
 
 def past_threshold(used: int | None, pending: int, total: int | None, threshold: float) -> bool:
@@ -423,3 +433,21 @@ def mask_old_observations(
         rewritten[index] = {**message, "content": stub}
         chars_saved += len(content) - len(stub)
     return Compaction(rewritten, archived), chars_saved // CHARS_PER_TOKEN
+
+
+def automatic_mask(
+    history: list[dict[str, Any]],
+    used: int | None,
+    total: int | None,
+    summary_threshold: float,
+) -> Compaction | None:
+    """Choose local masking only when it can keep the next request below summary size."""
+    if used is None or total is None or total <= 0:
+        return None
+    current = used + pending_tokens(history)
+    if current < threshold_tokens(total, masking_threshold(summary_threshold)):
+        return None
+    masked, saved = mask_old_observations(history)
+    if saved > 0 and current - saved < threshold_tokens(total, summary_threshold):
+        return masked
+    return None

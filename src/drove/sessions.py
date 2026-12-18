@@ -25,7 +25,7 @@ from drove.chat_images import (
     referenced_assets,
     sniff_image,
 )
-from drove.compaction import RESTATED
+from drove.compaction import RESTATED, CompactionKind
 from drove.model_store import is_within, validate_model_name
 from drove.project_context import compose_system_prompt
 from drove.tool_policy import cap_tool_messages
@@ -149,6 +149,18 @@ class Session:
         now = datetime.now().isoformat(timespec="seconds")
         self.created_at = created_at or now
         self.updated_at = updated_at or now
+
+    def record_compaction(
+        self, kind: CompactionKind, archived: list[dict[str, Any]], summary: str | None
+    ) -> None:
+        self.compactions.append(
+            {
+                "kind": kind,
+                "at": datetime.now().isoformat(timespec="seconds"),
+                "messages": archived,
+                **({"summary": summary} if summary is not None else {}),
+            }
+        )
 
     def _all_messages(self) -> Iterator[dict[str, Any]]:
         """Archived then live messages: compactions archive the oldest turns first.

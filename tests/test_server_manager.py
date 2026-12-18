@@ -2890,3 +2890,16 @@ async def test_invalid_flash_attn_in_sidecar_fails_before_eviction(tmp_path: Pat
 
     stop.assert_not_awaited()
     assert list(manager._instances) == ["other"]
+
+
+def test_qwen_template_defaults_respect_explicit_flags(tmp_path):
+    config = make_config(tmp_path)
+    manager = ServerManager(config)
+    model = make_model(config, "Qwen4")
+    args = manager._build_args(model, ModelConfig(), 8081)
+    assert "--jinja" in args and args[args.index("--reasoning-format") + 1] == "deepseek"
+    flags = ["--jinja", "--reasoning-format=none"]
+    override = manager._build_args(model, ModelConfig(extra_args=flags), 8081)
+    assert override.count("--jinja") == 1 and "--reasoning-format" not in override
+    disabled = manager._build_args(model, ModelConfig(extra_args=["--no-jinja"]), 8081)
+    assert "--jinja" not in disabled and "--reasoning-format" not in disabled

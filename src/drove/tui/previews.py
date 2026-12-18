@@ -14,7 +14,7 @@ from typing import Any
 from markdown_it import MarkdownIt
 
 from drove.compaction import is_masked_tool_output
-from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_output, join_tool_path
+from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_prefix, join_tool_path
 from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
 from drove.tui.pane import middle_truncate
 
@@ -429,7 +429,7 @@ class ToolOutputTail:
                 self._full += text
                 self._full_bytes += len(text.encode("utf-8", errors="surrogatepass"))
                 if self._full_bytes > self._full_limit:
-                    self._full = cap_output(self._full, self._full_limit)
+                    self._full = cap_prefix(self._full, self._full_limit)
                     self._full_cut = True
             self._dirty = True
 

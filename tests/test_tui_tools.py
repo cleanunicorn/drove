@@ -13,7 +13,7 @@ from textual.widgets import Button, Collapsible, Label
 
 from drove import tools
 from drove.sessions import Session, new_session
-from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, Grant
+from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, Grant, cap_output
 from drove.tools import ToolFailure
 from drove.tui import (
     TOOL_DENIED,
@@ -276,8 +276,8 @@ async def test_shell_output_streams_into_the_running_entry_bounded(tmp_path, mon
             await until(pilot, lambda: not app.is_generating)
             assert entry.state == "done"
             assert not entry.has_class("-streaming")
-            # The preview is presentation only: the model receives everything.
-            assert requests[1][-1]["content"] == full
+            # The model receives the capped result independently of the live preview.
+            assert requests[1][-1]["content"] == cap_output(full)
     finally:
         flood.set()
         release.set()
@@ -628,7 +628,7 @@ async def test_an_approved_outside_read_runs_within_its_scope(tmp_path, monkeypa
     async with app.run_test() as pilot:
         app._start_turn("go")
         await until(pilot, lambda: len(requests) == 2)
-    assert requests[1][-1]["content"] == "1| inner"
+    assert requests[1][-1]["content"] == "1| inner\n[total lines: 1]"
 
 
 @pytest.mark.parametrize("skip_permissions", [False, True])
@@ -721,7 +721,7 @@ async def test_input_stays_responsive_during_a_five_second_shell_tool(tmp_path, 
 async def test_saved_session_never_holds_a_tool_result_over_the_cap(tmp_path, monkeypatch):
     app = chat_app(tmp_path)
     requests: list = []
-    huge = "ü" * TOOL_OUTPUT_LIMIT  # 128 KiB of UTF-8
+    huge = "ü" * TOOL_OUTPUT_LIMIT  # twice the byte limit
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests))
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: huge)
 
@@ -733,7 +733,7 @@ async def test_saved_session_never_holds_a_tool_result_over_the_cap(tmp_path, mo
     messages = json.loads(saved.read_text())["messages"]
     [tool_message] = [m for m in messages if m["role"] == "tool"]
     assert len(tool_message["content"].encode("utf-8")) <= TOOL_OUTPUT_LIMIT
-    assert tool_message["content"].endswith(TRUNCATION_NOTICE)
+    assert TRUNCATION_NOTICE in tool_message["content"]
     assert len(requests[1][-1]["content"].encode("utf-8")) <= TOOL_OUTPUT_LIMIT
 
 
@@ -793,7 +793,7 @@ async def test_sessions_loaded_from_the_picker_cap_old_oversized_tool_results(
 
     [tool_message] = [m for m in requests[0] if m["role"] == "tool"]
     assert len(tool_message["content"].encode("utf-8")) <= TOOL_OUTPUT_LIMIT
-    assert tool_message["content"].endswith(TRUNCATION_NOTICE)
+    assert TRUNCATION_NOTICE in tool_message["content"]
 
 
 @pytest.mark.parametrize("how", ["stop", "quit"])
@@ -990,7 +990,8 @@ async def test_skip_permissions_runs_write_shell_and_fetch_without_a_dialog(tmp_
 
     async with app.run_test() as pilot:
         app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 4)
+        await until(pilot, lambda: len(requests) == 5)
+        assert requests[-1][-1]["automated_check"]
         assert not any(isinstance(s, ToolConfirmationModal) for s in app.screen_stack)
 
     assert shown == []
@@ -1013,7 +1014,8 @@ async def test_without_the_flag_each_gated_call_still_asks(tmp_path, monkeypatch
 
     async with app.run_test() as pilot:
         app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 4)
+        await until(pilot, lambda: len(requests) == 5)
+        assert requests[-1][-1]["automated_check"]
         assert not app.query("#permissions-off")
 
     assert all(isinstance(prompt, InlineToolApproval) for prompt in shown)
@@ -1080,7 +1082,7 @@ async def test_skip_permissions_indicator_stays_in_the_header(tmp_path, monkeypa
         app._context_length = 1000
         app._update_status()
         await pilot.pause()
-        assert app.query_one("#ctx-meter", Label).render().plain == "ctx 50% / 80%"
+        assert app.query_one("#ctx-meter", Label).render().plain == "ctx 50% / 85%"
         badge = app.query_one("#chat-header #permissions-off", Label)
         assert badge.render().plain == (
             PERMISSIONS_OFF_SHORT_LABEL
@@ -1404,3 +1406,18 @@ async def test_timed_row_uses_the_execution_outcome(
         entry.finish(result, state)
         await pilot.pause()
         assert outcome in title(entry)
+
+
+async def test_tui_syntax_gate_retries_only_once(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    app = chat_app(tmp_path)
+    app._accept_edits = True
+    requests: list = []
+    args = json.dumps({"path": "broken.py", "content": "def broken("})
+    monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "write_file", args))
+    async with app.run_test() as pilot:
+        app._start_turn("write")
+        await until(pilot, lambda: not app.is_generating)
+        assert len(requests) == 3
+        assert "[Automated syntax check]" in requests[-1][-1]["content"]
+        assert "broken.py" in requests[-1][-1]["content"]

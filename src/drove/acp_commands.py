@@ -60,7 +60,8 @@ class SlashCommands:
             user_instructions=user_instructions_path(chat.path),
             user_commands=user_commands_dir(chat.path),
             user_skills=user_skills_dir(chat.path),
-            include_environment=False,
+            include_environment=config.chat_environment_context,
+            include_coding_prompt=config.chat_coding_prompt,
             remembered=config.chat_project_context,
         )
         self.include_project = self.project.remembered == "always"

@@ -659,3 +659,41 @@ def test_mask_old_observations_leaves_breadcrumbs_keeps_recent_six_and_reverts()
         previous_summary=None,
     )
     assert restored == history
+
+
+def test_automatic_mask_precedes_summary_and_respects_user_threshold():
+    from drove.compaction import automatic_mask
+
+    history = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 800} for i in range(7)] + [
+        {"role": "assistant", "content": "finished"}
+    ]
+    assert automatic_mask(history, 699, 1000, 0.85) is None
+    masked = automatic_mask(history, 700, 1000, 0.85)
+    assert masked is not None and masked.archived == history[:1]
+    assert masked.history[1:] == history[1:]
+    assert automatic_mask(history, 600, 1000, 0.6) is not None
+    assert automatic_mask(history, 1100, 1000, 0.85) is None
+
+
+def test_verification_prompt_preserves_the_original_turn_when_compacting():
+    from drove.compaction import outgoing_messages
+
+    history = running_turn(2)
+    history[1]["thinking"] = "active"
+    history.extend(
+        [
+            {"role": "assistant", "content": "Done"},
+            {
+                "role": "user",
+                "content": "[Verification] Check",
+                "automated_check": True,
+                "restated": True,
+            },
+        ]
+    )
+    assert outgoing_messages(history)[1]["reasoning_content"] == "active"
+    cut = turn_summary_span(history)
+    assert cut is not None and cut.carried == 0
+    result = apply_summary(history, cut.span, "gist", cut.carried)
+    assert result.history[1]["snapshot"] == history[0]["snapshot"]
+    assert result.history[-1]["automated_check"]

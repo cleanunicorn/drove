@@ -252,6 +252,7 @@ class Conversation:
                 self.agent.stop_reason == "end_turn"
                 and run.auto_compact
                 and not self.agent.compact_failed
+                and not await self.agent.try_mask()
                 and past_threshold(
                     _context_used(self.agent.last_usage),
                     0,
@@ -276,6 +277,8 @@ class Conversation:
 
     async def replay(self) -> None:
         for msg in self.agent.history:
+            if msg.get("automated_check"):
+                continue
             role = msg["role"]
             if role == "tool":
                 output = msg.get("content") or ""
@@ -345,6 +348,9 @@ class Server:
             grants=parse_grants(config.allowed_tools),
             skip_permissions=self.skip,
             accept_edits=self.accept_edits,
+            ruff_check=config.chat_ruff_check,
+            command_groups=tuple(config.chat_command_groups.get(str(cwd), ())),
+            snapshots_dir=config.snapshots_dir if config.snapshots else None,
             auto_compact=config.tui_auto_compact,
             auto_compact_threshold=config.tui_auto_compact_threshold,
         )

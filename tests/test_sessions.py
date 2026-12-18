@@ -545,7 +545,7 @@ def test_saved_tool_results_are_capped_and_other_messages_kept(tmp_path: Path) -
     user, tool = json.loads(path.read_text())["messages"]
     assert user["content"] == huge
     assert len(tool["content"].encode("utf-8")) <= TOOL_OUTPUT_LIMIT
-    assert tool["content"].endswith(TRUNCATION_NOTICE)
+    assert TRUNCATION_NOTICE in tool["content"]
     assert session.messages[1]["content"] == huge  # the live history is not rewritten
 
 

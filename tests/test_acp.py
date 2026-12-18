@@ -149,6 +149,7 @@ async def test_stream_write_switch_restart_and_load(tmp_path, endpoint):
     replies.extend(
         [
             call("write_file", path="file", content="hello"),
+            {"content": "draft"},
             {"reasoning_content": "think", "content": "done"},
             {"content": "again"},
         ]
@@ -160,6 +161,7 @@ async def test_stream_write_switch_restart_and_load(tmp_path, endpoint):
         await c.request("session/set_model", sessionId=sid, modelId="alpha")
         assert await c.prompt(sid, "once") == {"stopReason": "end_turn"}
         assert requests[0]["model"] == "alpha"
+        assert requests[2]["messages"][-1]["content"].startswith("[Verification]")
         assert (tmp_path / "file").read_text() == "hello"
         assert [o["optionId"] for o in c.permissions[0]["options"]] == ["once", "deny"]
         assert c.permissions[0]["toolCall"]["content"][0]["newText"] == "hello"
@@ -185,6 +187,7 @@ async def test_stream_write_switch_restart_and_load(tmp_path, endpoint):
         await c.request("session/close", sessionId=sid)
         await c.request("session/load", **params)
         assert c.updates[0]["sessionUpdate"] == "user_message_chunk"
+        assert sum(u["sessionUpdate"] == "user_message_chunk" for u in c.updates) == 2
         assert any(u["sessionUpdate"] == "tool_call" for u in c.updates)
 
 
@@ -252,6 +255,11 @@ server.run()
         assert requests[0]["tools"][-1]["function"]["name"] == "mcp__other__echo"
         assert requests[1]["messages"][-1]["content"] == "FIRST"
         assert requests[2]["messages"][-1]["content"] == "NEXT"
+        replies.extend([call("mcp__bb-bridge__echo", word="blocked"), {"content": "done"}])
+        await slash(c, sid, "/plan on")
+        await c.prompt(sid)
+        assert not any(t["function"]["name"].startswith("mcp__") for t in requests[3]["tools"])
+        assert "Plan mode is active" in requests[4]["messages"][-1]["content"]
         await c.request("session/close", sessionId=sid)
 
 
@@ -296,7 +304,7 @@ async def test_resource_image_and_refusal(tmp_path, endpoint):
         await c.request("session/close", sessionId=sid)
         await c.request("session/resume", cwd=str(tmp_path), sessionId=sid)
         assert await c.prompt(sid) == {"stopReason": "end_turn"}
-        assert requests[1]["messages"][0]["content"] == content
+        assert requests[1]["messages"][1]["content"] == content
 
 
 def test_bb_rejects_malformed_config(tmp_path):
@@ -339,7 +347,7 @@ async def test_local_commands_first_prompt_and_resume(tmp_path, endpoint):
         )
         assert "beta" in c.updates[-1]["content"]["text"]
         assert "/compact" in await slash(c, sid, "/help")
-        assert "80%" in await slash(c, sid, "/autocompact")
+        assert "85%" in await slash(c, sid, "/autocompact")
         assert "Use /autocompact" in await slash(c, sid, "/autocompact 110%")
         assert "75%" in await slash(c, sid, "/autocompact 75%")
         assert "off" in await slash(c, sid, "/autocompact off")
@@ -350,7 +358,9 @@ async def test_local_commands_first_prompt_and_resume(tmp_path, endpoint):
         assert "Unknown command" in await slash(c, sid, "/not-a-command")
         assert not requests
         await slash(c, sid, "//info")
-        assert requests[0]["messages"] == [{"role": "user", "content": header + "\n/info"}]
+        system, user = requests[0]["messages"]
+        assert system["role"] == "system" and "# Coding guidelines" in system["content"]
+        assert user == {"role": "user", "content": header + "\n/info"}
         await slash(c, sid, "/?")  # not a command name, so it reaches the model
         assert requests[1]["messages"][-1] == {"role": "user", "content": "/?"}
         assert "15 of 4096" in await slash(c, sid, "/info")
@@ -492,3 +502,22 @@ async def test_acp_plan_slash_command_blocks_writes_until_disabled(tmp_path, end
         assert "Plan mode is off" in await slash(c, sid, "/plan off")
         await c.prompt(sid)
         assert (tmp_path / "out.txt").read_text() == "hello"
+
+
+async def test_acp_shell_edit_requests_verification(tmp_path, endpoint):
+    replies, requests = endpoint
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    replies.extend(
+        [
+            call("shell_execute", command="echo edited > note.txt"),
+            {"content": "Finished"},
+            {"content": "Unchecked"},
+        ]
+    )
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(workspace)))["sessionId"]
+        assert await c.prompt(sid, "once") == {"stopReason": "end_turn"}
+        assert (workspace / "note.txt").read_text() == "edited\n"
+        assert len(requests) == 3
+        assert requests[-1]["messages"][-1]["content"].startswith("[Verification]")

@@ -1325,7 +1325,16 @@ class ServerManager:
         ):
             mask = sum(1 << cpu for cpu in preferred)
             args.extend(["--cpu-mask", hex(mask), "--cpu-strict", "1"])
-        args.extend(merged.to_llama_args())
+        options = merged.to_llama_args()
+        # Qwen chat needs templates and a separate reasoning channel. Respect
+        # explicit flags, including --flag=value and templates disabled by users.
+        flags = {arg.partition("=")[0] for arg in options}
+        if "qwen" in model_path.name.lower() and "--no-jinja" not in flags:
+            if "--jinja" not in flags:
+                args.append("--jinja")
+            if "--reasoning-format" not in flags:
+                args.extend(["--reasoning-format", "deepseek"])
+        args.extend(options)
         return args
 
     def _effective_model_config(self, model_path: Path) -> ModelConfig:

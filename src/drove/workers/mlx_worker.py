@@ -20,7 +20,8 @@ Serves ``mlx-lm`` models directly on Apple Silicon unified memory with:
 - Optional disk prompt-cache persistence across idle shutdowns
 - Optional speculative decoding with a local MLX draft model
 
-Text only: tool calls are not parsed and image/audio content parts are rejected.
+Text only: `<think>` reasoning and Qwen JSON/XML `<tool_call>` blocks are parsed,
+while image/audio content parts are rejected.
 """
 
 from __future__ import annotations
@@ -28,10 +29,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -366,15 +369,18 @@ class MlxLmRuntime:
 
     # ── Tokenization ──────────────────────────────────────────────────────────
 
-    def format_chat(self, messages: list[dict[str, Any]]) -> list[int]:
-        """Render and tokenize a chat; template failures surface as ``ValueError``.
-
-        Request ``tools`` are never rendered: this worker cannot parse tool calls
-        out of the output, so a model told it may call tools would hand the
-        client raw tool-call markup as plain text.
-        """
+    def format_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> list[int]:
+        """Render and tokenize a chat; template failures surface as ``ValueError``."""
         try:
-            return self._apply_chat_template(messages)
+            return self._apply_chat_template(
+                messages, tools=tools, chat_template_kwargs=chat_template_kwargs
+            )
         except ValueError:
             raise
         except Exception as exc:
@@ -382,14 +388,43 @@ class MlxLmRuntime:
                 raise ValueError(f"Chat template error: {exc}") from exc
             raise
 
-    def _apply_chat_template(self, messages: list[dict[str, Any]]) -> list[int]:
+    def _apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> list[int]:
         if hasattr(self._tokenizer, "apply_chat_template"):
-            tokens = self._tokenizer.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=True
-            )
+            tmpl = getattr(self._tokenizer, "chat_template", None)
+            supports_tools = isinstance(tmpl, str) and ("tools" in tmpl or "tool_call" in tmpl)
+            prepared = _prepare_template_messages(messages) if supports_tools else messages
+            extra: dict[str, Any] = {}
+            if tools and supports_tools:
+                extra["tools"] = tools
+            if chat_template_kwargs and supports_tools:
+                extra.update(chat_template_kwargs)
+            try:
+                tokens = self._tokenizer.apply_chat_template(
+                    prepared, tokenize=True, add_generation_prompt=True, **extra
+                )
+            except TypeError:
+                tokens = self._tokenizer.apply_chat_template(
+                    prepared, tokenize=True, add_generation_prompt=True
+                )
             return [int(t) for t in tokens]
         rendered = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
         return self.encode_text(rendered + "\nassistant:")
+
+    def prompt_opens_think(self, prompt_tokens: list[int]) -> bool:
+        decode = getattr(self._tokenizer, "decode", None)
+        if not callable(decode) or not prompt_tokens:
+            return False
+        try:
+            tail = str(decode(prompt_tokens[-4:])).rstrip()
+        except Exception:
+            return False
+        return tail.endswith("<think>")
 
     def encode_text(self, prompt: str) -> list[int]:
         encoded = self._tokenizer.encode(prompt)
@@ -748,6 +783,261 @@ def _timings(last: GenerationStep, elapsed: float) -> dict[str, float | int]:
     }
 
 
+_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
+_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.DOTALL)
+
+
+def _prepare_template_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Decode JSON-string ``tool_calls[*].function.arguments`` into dicts for Jinja templates."""
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        tcs = msg.get("tool_calls")
+        if not isinstance(tcs, list):
+            out.append(msg)
+            continue
+        new_tcs: list[dict[str, Any]] = []
+        for tc in tcs:
+            if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+                new_tcs.append(tc)
+                continue
+            fn = tc["function"]
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    decoded = json.loads(raw_args)
+                    if isinstance(decoded, dict):
+                        fn = {**fn, "arguments": decoded}
+                except ValueError:
+                    pass
+            new_tcs.append({**tc, "function": fn})
+        out.append({**msg, "tool_calls": new_tcs})
+    return out
+
+
+def _call_format_chat(
+    engine: MlxEngine,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None,
+    chat_template_kwargs: dict[str, Any] | None,
+) -> list[int]:
+    params = inspect.signature(engine.format_chat).parameters
+    kw: dict[str, Any] = {}
+    if "tools" in params and tools:
+        kw["tools"] = tools
+    if "chat_template_kwargs" in params and chat_template_kwargs:
+        kw["chat_template_kwargs"] = chat_template_kwargs
+    return engine.format_chat(messages, **kw)
+
+
+def _extract_tool_schemas(raw_tools: Any) -> dict[tuple[str, str], str]:
+    schemas: dict[tuple[str, str], str] = {}
+    if not isinstance(raw_tools, list):
+        return schemas
+    for entry in raw_tools:
+        if not isinstance(entry, dict):
+            continue
+        function = entry.get("function")
+        fn = function if isinstance(function, dict) else entry
+        name = fn.get("name")
+        params = fn.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        if not isinstance(name, str) or not isinstance(props, dict):
+            continue
+        for p_name, spec in props.items():
+            if isinstance(spec, dict) and isinstance(spec.get("type"), str):
+                schemas[(name, p_name)] = spec["type"]
+    return schemas
+
+
+def _strip_single_outer_newline(text: str) -> str:
+    if text.startswith("\r\n"):
+        text = text[2:]
+    elif text.startswith("\n"):
+        text = text[1:]
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    return text
+
+
+def _coerce_xml_param(value: str, expected_type: str | None) -> Any:
+    if expected_type == "string":
+        return value
+    if expected_type in {"integer", "number", "boolean", "array", "object"}:
+        try:
+            return json.loads(value.strip())
+        except ValueError:
+            return value
+    if "\n" not in value:
+        try:
+            parsed = json.loads(value.strip())
+            if isinstance(parsed, (int, float, bool, list, dict)):
+                return parsed
+        except ValueError:
+            pass
+    return value
+
+
+def _parse_single_tool_call(
+    raw_inner: str, tool_schemas: dict[tuple[str, str], str]
+) -> tuple[str, str] | None:
+    stripped = raw_inner.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            stripped = "\n".join(lines[1:-1]).strip()
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"].strip():
+        raw_args = obj.get("arguments", obj.get("parameters", {}))
+        args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+        return obj["name"].strip(), args_str
+
+    xml_match = _XML_FUNC_RE.search(raw_inner)
+    if xml_match is not None:
+        func_name = xml_match.group(1).strip()
+        args_dict: dict[str, Any] = {}
+        for pm in _XML_PARAM_RE.finditer(xml_match.group(2)):
+            p_name = pm.group(1).strip()
+            p_val = _strip_single_outer_newline(pm.group(2))
+            args_dict[p_name] = _coerce_xml_param(p_val, tool_schemas.get((func_name, p_name)))
+        return func_name, json.dumps(args_dict)
+    return None
+
+
+def _partial_tag_suffix(text: str, tags: tuple[str, ...]) -> int:
+    max_hold = 0
+    for tag in tags:
+        upper = min(len(text), len(tag) - 1)
+        for length in range(upper, max_hold, -1):
+            if text.endswith(tag[:length]):
+                max_hold = length
+                break
+    return max_hold
+
+
+class _ChatStreamParser:
+    """Incremental parser for `<think>` reasoning and Qwen JSON/XML `<tool_call>` blocks."""
+
+    def __init__(
+        self,
+        *,
+        parse_tools: bool,
+        tool_schemas: dict[tuple[str, str], str],
+        initial_think: bool = False,
+    ) -> None:
+        self._parse_tools = parse_tools
+        self._tool_schemas = tool_schemas
+        self._state = "think" if initial_think else "text"
+        self._buf = ""
+        self._trim_leading_newline = False
+        self._tool_index = 0
+        self.has_tool_calls = False
+
+    def _consume_leading_newline(self) -> bool:
+        if not self._trim_leading_newline or not self._buf:
+            return False
+        if self._buf == "\r":
+            return True  # wait for possible '\n'
+        if self._buf.startswith("\r\n"):
+            self._buf = self._buf[2:]
+        elif self._buf.startswith("\n"):
+            self._buf = self._buf[1:]
+        self._trim_leading_newline = False
+        return False
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        if not chunk:
+            return []
+        self._buf += chunk
+        deltas: list[dict[str, Any]] = []
+        open_tags = ("<think>", "<tool_call>") if self._parse_tools else ("<think>",)
+
+        while self._buf:
+            if self._state == "text":
+                if self._consume_leading_newline() or not self._buf:
+                    break
+                earliest: tuple[int, str] | None = None
+                for tag in open_tags:
+                    pos = self._buf.find(tag)
+                    if pos != -1 and (earliest is None or pos < earliest[0]):
+                        earliest = (pos, tag)
+                if earliest is not None:
+                    pos, tag = earliest
+                    if pos > 0:
+                        deltas.append({"content": self._buf[:pos]})
+                    self._buf = self._buf[pos + len(tag) :]
+                    self._state = "think" if tag == "<think>" else "tool_call"
+                    continue
+                hold = _partial_tag_suffix(self._buf, open_tags)
+                ready = self._buf[: len(self._buf) - hold]
+                self._buf = self._buf[len(self._buf) - hold :]
+                if ready:
+                    deltas.append({"content": ready})
+                break
+
+            if self._state == "think":
+                pos = self._buf.find("</think>")
+                if pos != -1:
+                    if pos > 0:
+                        deltas.append({"reasoning_content": self._buf[:pos]})
+                    self._buf = self._buf[pos + len("</think>") :]
+                    self._trim_leading_newline = True
+                    self._state = "text"
+                    continue
+                hold = _partial_tag_suffix(self._buf, ("</think>",))
+                ready = self._buf[: len(self._buf) - hold]
+                self._buf = self._buf[len(self._buf) - hold :]
+                if ready:
+                    deltas.append({"reasoning_content": ready})
+                break
+
+            if self._state == "tool_call":
+                pos = self._buf.find("</tool_call>")
+                if pos != -1:
+                    raw_inner = self._buf[:pos]
+                    self._buf = self._buf[pos + len("</tool_call>") :]
+                    self._trim_leading_newline = True
+                    self._state = "text"
+                    deltas.append(self._emit_tool_or_text(raw_inner, closed=True))
+                    continue
+                break
+
+        return deltas
+
+    def _emit_tool_or_text(self, raw_inner: str, *, closed: bool) -> dict[str, Any]:
+        parsed = _parse_single_tool_call(raw_inner, self._tool_schemas)
+        if parsed is not None:
+            name, args_json = parsed
+            tc = {
+                "index": self._tool_index,
+                "id": f"call_{uuid.uuid4().hex[:16]}",
+                "type": "function",
+                "function": {"name": name, "arguments": args_json},
+            }
+            self._tool_index += 1
+            self.has_tool_calls = True
+            return {"tool_calls": [tc]}
+        suffix = "</tool_call>" if closed else ""
+        return {"content": f"<tool_call>{raw_inner}{suffix}"}
+
+    def flush(self) -> list[dict[str, Any]]:
+        self._consume_leading_newline()
+        if not self._buf:
+            return []
+        rem = self._buf
+        self._buf = ""
+        if self._state == "think":
+            return [{"reasoning_content": rem}]
+        if self._state == "tool_call":
+            return [self._emit_tool_or_text(rem, closed=False)]
+        return [{"content": rem}]
+
+
 def create_mlx_app(
     engine: MlxEngine,
     model_name: str = "mlx",
@@ -864,11 +1154,24 @@ def create_mlx_app(
     async def chat_completions(request: Request) -> Response:
         body = await _read_json_object(request)
         messages = _normalize_messages(body.get("messages"))
-        # ``tools`` are ignored (see MlxLmRuntime.format_chat): the model answers in
-        # plain text, which keeps clients that always send tools (drove chat) working.
+        raw_tools = body.get("tools") if isinstance(body.get("tools"), list) else None
+        raw_tmpl_kw = (
+            body.get("chat_template_kwargs")
+            if isinstance(body.get("chat_template_kwargs"), dict)
+            else None
+        )
         parsed = parse_sampling(body, ("max_tokens", "max_completion_tokens"))
-        prompt_tokens = await _tokenize(tokenize_lock, lambda: engine.format_chat(messages))
+        prompt_tokens = await _tokenize(
+            tokenize_lock,
+            lambda: _call_format_chat(
+                engine, messages, tools=raw_tools, chat_template_kwargs=raw_tmpl_kw
+            ),
+        )
         params = build_params(parsed, len(prompt_tokens), DEFAULT_CHAT_MAX_TOKENS)
+        opens_think_fn = getattr(engine, "prompt_opens_think", None)
+        initial_think = bool(callable(opens_think_fn) and opens_think_fn(prompt_tokens))
+        parse_tools = bool(raw_tools)
+        tool_schemas = _extract_tool_schemas(raw_tools)
 
         resp_model = str(body.get("model") or model_name)
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -885,26 +1188,67 @@ def create_mlx_app(
                     "choices": [choice],
                 }
 
-            return sse_response(
-                prompt_tokens,
-                params,
-                wrap=wrap,
-                text_choice=lambda text: {
-                    "index": 0,
-                    "delta": {"content": text},
-                    "finish_reason": None,
-                },
-                final_choice=lambda reason: {"index": 0, "delta": {}, "finish_reason": reason},
-                preamble=[
-                    {
-                        "index": 0,
-                        "delta": {"role": "assistant", "content": ""},
-                        "finish_reason": None,
-                    }
-                ],
-            )
+            async def chat_events() -> AsyncIterator[bytes]:
+                yield _sse(
+                    wrap(
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": ""},
+                            "finish_reason": None,
+                        }
+                    )
+                )
+                stream_parser = _ChatStreamParser(
+                    parse_tools=parse_tools,
+                    tool_schemas=tool_schemas,
+                    initial_think=initial_think,
+                )
+                started = time.perf_counter()
+                last = GenerationStep("", len(prompt_tokens), 0, 0.0, "stop")
+                async with aclosing(
+                    stream_generation(engine, lock, prompt_tokens, params)
+                ) as steps:
+                    async for item in steps:
+                        last = item
+                        for delta in stream_parser.feed(item.text):
+                            yield _sse(wrap({"index": 0, "delta": delta, "finish_reason": None}))
+                for delta in stream_parser.flush():
+                    yield _sse(wrap({"index": 0, "delta": delta, "finish_reason": None}))
+                reason = last.finish_reason or "stop"
+                if stream_parser.has_tool_calls and reason == "stop":
+                    reason = "tool_calls"
+                final = wrap({"index": 0, "delta": {}, "finish_reason": reason})
+                final["usage"] = _usage(last)
+                final["timings"] = _timings(last, time.perf_counter() - started)
+                yield _sse(final)
+                yield b"data: [DONE]\n\n"
+
+            return _GenerationStreamingResponse(chat_events(), media_type="text/event-stream")
 
         text, last, elapsed = await collect(prompt_tokens, params)
+        full_parser = _ChatStreamParser(
+            parse_tools=parse_tools,
+            tool_schemas=tool_schemas,
+            initial_think=initial_think,
+        )
+        all_deltas = [*full_parser.feed(text), *full_parser.flush()]
+        content_out = "".join(d["content"] for d in all_deltas if "content" in d)
+        reasoning_out = "".join(
+            d["reasoning_content"] for d in all_deltas if "reasoning_content" in d
+        )
+        tool_calls_out = [
+            {k: v for k, v in tc.items() if k != "index"}
+            for d in all_deltas
+            for tc in d.get("tool_calls", [])
+        ]
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": content_out}
+        if reasoning_out:
+            assistant_msg["reasoning_content"] = reasoning_out
+        if tool_calls_out:
+            assistant_msg["tool_calls"] = tool_calls_out
+        reason = last.finish_reason or "stop"
+        if tool_calls_out and reason == "stop":
+            reason = "tool_calls"
         return JSONResponse(
             {
                 "id": completion_id,
@@ -914,8 +1258,8 @@ def create_mlx_app(
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": text},
-                        "finish_reason": last.finish_reason or "stop",
+                        "message": assistant_msg,
+                        "finish_reason": reason,
                     }
                 ],
                 "usage": _usage(last),

@@ -1,4 +1,4 @@
-"""Shared multi-turn chat loop for headless and ACP clients."""
+"""Shared multi-turn chat loop for the TUI, headless and ACP clients."""
 
 import asyncio
 import concurrent.futures
@@ -6,7 +6,6 @@ import threading
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -16,17 +15,18 @@ from drove.compaction import (
     RESTATED,
     Compaction,
     apply_summary,
+    automatic_mask,
     drop_tool_outputs,
-    mask_old_observations,
+    masking_threshold,
     past_threshold,
     pending_tokens,
     summary_request,
     summary_span,
-    threshold_tokens,
     turn_summary_span,
     worth_summarising,
 )
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
+from drove.snapshots import SnapshotStore
 from drove.tool_policy import (
     WRITE_TOOLS,
     Decision,
@@ -34,6 +34,7 @@ from drove.tool_policy import (
     PolicyContext,
     cap_output,
     cap_tool_messages,
+    command_grants,
     decide,
     fetch_origins,
     is_local_endpoint,
@@ -47,17 +48,18 @@ from drove.tools import (
     PLAN_MODE_DENIED,
     TOOL_DEFINITIONS,
     OriginApproval,
+    OutputCallback,
     ToolContext,
     ToolFailure,
     ToolLoopGuard,
-    check_file_syntax,
+    ToolStopped,
     execute_tool,
-    resolve_edited_path,
     validate_explore_args,
     with_plan_mode_note,
 )
 from drove.tui.previews import _context_used
 from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
+from drove.verification import TurnVerification
 
 HEADLESS_DENIED = (
     "Error: Tool call denied. drove chat is running non-interactively (-p), so nobody "
@@ -83,18 +85,41 @@ class AgentRun:
     grants: frozenset[Grant] = frozenset()
     skill_roots: tuple[Path, ...] = ()
     request_options: dict[str, Any] = field(default_factory=dict)
+    snapshots_dir: Path | None = None
     skip_permissions: bool = False
     accept_edits: bool = False
+    ruff_check: bool = False
+    command_groups: tuple[str, ...] = ()
     plan_mode: bool = False
     json_output: bool = False
     auto_compact: bool = False
-    auto_compact_threshold: float = 0.8
+    auto_compact_threshold: float = 0.85
     cwd: Path = field(default_factory=lambda: Path.cwd().resolve())
 
 
 type Call = dict[str, str]
 type Approval = Literal["once", "session", "always", "deny"]
 type Approve = Callable[[Call, Decision], Awaitable[Approval]]
+
+
+def accumulate_delta(record: dict[str, Any], calls: dict[int, Call], event: dict[str, Any]) -> None:
+    """Merge a partial assistant response, including fragmented tool arguments."""
+    kind = event["kind"]
+    if kind in {"content", "thinking"}:
+        record[kind] = record.get(kind, "") + event["chunk"]
+    elif kind == "tool_call":
+        call = calls.setdefault(event["index"], {"id": "", "name": "", "arguments": ""})
+        for key in ("id", "name"):
+            if event.get(key):
+                call[key] = event[key]
+        call["arguments"] += event.get("arguments", "")
+
+
+class TurnState(Protocol):
+    verification: TurnVerification
+    committed: bool
+    history: list[dict[str, Any]]
+    record: dict[str, Any]
 
 
 class Output(Protocol):
@@ -148,6 +173,7 @@ class AgentLoop:
         context_size: Callable[..., Awaitable[int | None]] = fetch_context_length,
     ) -> None:
         self.run = run
+        self.file_versions: dict[Path, tuple[int, int, int, int]] = {}
         self.approve = approve
         self.external = external
         self.stream = stream
@@ -173,10 +199,11 @@ class AgentLoop:
             )
             self.history = list(session.messages)
         self.session = session
+        remote = not is_local_endpoint(run.base_url)
         self.policy = PolicyContext(
             run.cwd,
-            not is_local_endpoint(run.base_url),
-            run.grants,
+            remote,
+            run.grants | command_grants(run.cwd, run.command_groups, remote),
             False,
             False,
             skill_roots=run.skill_roots,
@@ -194,6 +221,8 @@ class AgentLoop:
         # A failed or empty summary turns auto-compaction off for the rest of the run.
         self.compact_failed = False
         self.interrupted = False
+        self.snapshots = SnapshotStore(run.snapshots_dir, run.cwd) if run.snapshots_dir else None
+        self.verification = TurnVerification()
 
     def _new_record(self) -> None:
         self.record = {"role": "assistant", "content": ""}
@@ -208,16 +237,17 @@ class AgentLoop:
             self.history.append(self.record)
             self.committed = True
 
-    def _finish_tool_history(self) -> None:
+    @staticmethod
+    def finish_tool_history(state: TurnState) -> None:
         """Give every tool call of the last assistant message a result, so the history
         stays a valid request when the session is resumed."""
-        if not self.committed:
+        if not state.committed:
             return
-        start = next(i for i, msg in enumerate(self.history) if msg is self.record)
-        done = {m.get("tool_call_id") for m in self.history[start + 1 :] if m["role"] == "tool"}
-        for call in self.record.get("tool_calls", []):
+        start = next(i for i, msg in enumerate(state.history) if msg is state.record)
+        done = {m.get("tool_call_id") for m in state.history[start + 1 :] if m["role"] == "tool"}
+        for call in state.record.get("tool_calls", []):
             if call["id"] not in done:
-                self.history.append(
+                state.history.append(
                     {"role": "tool", "tool_call_id": call["id"], "content": _NOT_RUN}
                 )
 
@@ -225,65 +255,78 @@ class AgentLoop:
         self.session.messages = list(self.history)
         save_session(self.run.sessions_dir, self.session)
 
-    async def _stream(self) -> dict[int, dict[str, str]]:
-        tool_calls: dict[int, dict[str, str]] = {}
+    @staticmethod
+    async def consume_stream(
+        stream: Any,
+        record: dict[str, Any],
+        session: Session,
+        present: Callable[[dict[str, Any], dict[int, Call]], Awaitable[None]],
+    ) -> tuple[dict[int, Call], dict[str, int], str]:
+        """Accumulate one request, including usage for interrupted generations."""
+        calls: dict[int, Call] = {}
         usage: dict[str, int] = {}
-        messages: list[dict[str, Any]] = (
-            with_plan_mode_note(self.history) if self.plan_mode else self.history
+        reason = "end_turn"
+        received = False
+        session.context_tokens = None
+        try:
+            async with aclosing(stream) as events:
+                async for event in events:
+                    kind = event["kind"]
+                    accumulate_delta(record, calls, event)
+                    if kind in {"content", "thinking", "tool_call", "usage"}:
+                        received = True
+                    if kind == "usage":
+                        usage.update(event["usage"])
+                    elif kind == "stop_reason":
+                        reason = event["reason"]
+                    await present(event, calls)
+            received = True
+            session.context_tokens = _context_used(usage)
+        finally:
+            if received:
+                session.generation.record(usage.get("completion_tokens"))
+        return calls, usage, reason
+
+    @staticmethod
+    async def prepare_messages(
+        history: list[dict[str, Any]],
+        plan_mode: bool,
+        session: Session,
+        sessions_dir: Path,
+    ) -> list[dict[str, Any]]:
+        messages = with_plan_mode_note(history) if plan_mode else history
+        if not referenced_assets(messages):
+            return messages
+        return await asyncio.to_thread(
+            payload_messages, messages, lambda asset: read_asset(sessions_dir, session, asset)
         )
-        if referenced_assets(messages):
-            # A resumed session's images are references to files beside it; send their data.
-            session, sessions_dir = self.session, self.run.sessions_dir
-            messages = await asyncio.to_thread(
-                payload_messages,
-                messages,
-                lambda asset: read_asset(sessions_dir, session, asset),
-            )
+
+    async def _stream(self, *, allow_tools: bool = True) -> dict[int, Call]:
+        messages = await self.prepare_messages(
+            self.history, self.plan_mode, self.session, self.run.sessions_dir
+        )
         options = dict(self.request_options)
-        if self.external and self.external.definitions:
+        if not self.plan_mode and self.external and self.external.definitions:
             options["tools"] = [*TOOL_DEFINITIONS, *self.external.definitions]
         stream = self.stream(
             base_url=self.run.base_url,
             model=self.run.model,
             messages=messages,
+            **({} if allow_tools else {"tools": False}),
             **({"request_options": options} if options else {}),
             api_key=self.run.api_key,
         )
-        # These sessions also open in the TUI. Keep one report per chat request,
-        # including partial responses, but skip a rejection before any output.
-        received = False
-        self.session.context_tokens = None
-        try:
-            async with aclosing(stream) as events:
-                async for event in events:
-                    kind = event["kind"]
-                    if kind in {"content", "thinking", "tool_call", "usage"}:
-                        received = True
-                    if kind == "context_length":
-                        self.context_length = event["context_length"]
-                    elif kind == "usage":
-                        usage.update(event["usage"])
-                    elif kind == "stop_reason":
-                        self.stop_reason = event["reason"]
-                    elif kind == "thinking":
-                        self.record["thinking"] = self.record.get("thinking", "") + event["chunk"]
-                        await self.out.event("thinking", delta=event["chunk"])
-                    elif kind == "content":
-                        self.record["content"] += event["chunk"]
-                        await self.out.event("text", delta=event["chunk"])
-                    elif kind == "tool_call":
-                        call = tool_calls.setdefault(
-                            event["index"], {"id": "", "name": "", "arguments": ""}
-                        )
-                        for key in ("id", "name"):
-                            if event.get(key):
-                                call[key] = event[key]
-                        call["arguments"] += event.get("arguments", "")
-            received = True
-            self.session.context_tokens = _context_used(usage)
-        finally:
-            if received:
-                self.session.generation.record(usage.get("completion_tokens"))
+
+        async def present(event: dict[str, Any], calls: dict[int, Call]) -> None:
+            kind = event["kind"]
+            if kind == "context_length":
+                self.context_length = event["context_length"]
+            elif kind in {"thinking", "content"}:
+                await self.out.event("text" if kind == "content" else kind, delta=event["chunk"])
+
+        tool_calls, usage, self.stop_reason = await self.consume_stream(
+            stream, self.record, self.session, present
+        )
         self.last_usage = usage
         if usage:
             for key, value in usage.items():
@@ -327,98 +370,188 @@ class AgentLoop:
 
         return approve
 
-    async def _run_tool(
-        self, call: dict[str, str], loop_guard: ToolLoopGuard | None = None
+    @staticmethod
+    async def dispatch(
+        call: Call,
+        guard: ToolLoopGuard | None,
+        plan_mode: bool,
+        authorize: Callable[[], Awaitable[bool]],
+        run: Callable[[], Awaitable[str]],
+        *,
+        verification: TurnVerification,
+        cwd: Path,
+        snapshots: SnapshotStore | None,
+        external: bool = False,
+        denied: str,
     ) -> tuple[str, str]:
-        """Run or deny one call; returns its result text and status."""
-        name, arguments = call["name"], call["arguments"]
-        await self.out.event("tool_start", id=call["id"], name=name, arguments=arguments)
-        if loop_guard is not None and (blocked := loop_guard.check(name, arguments)) is not None:
-            await self.out.event("tool_running", id=call["id"])
-            return await self._tool_result(call, blocked)
-        if self.plan_mode and name in PLAN_MODE_BLOCKED_TOOLS:
-            await self.out.event("tool_running", id=call["id"])
-            if loop_guard is not None:
-                loop_guard.record(name, arguments, failed=True)
-            return await self._tool_result(call, ToolFailure(PLAN_MODE_DENIED))
-        server = self.external.server(name) if self.external else None
-        decision = decide(name, arguments, self.policy, mcp_server=server)
-        if not await self._allowed(call, decision):
-            why = f" ({decision.reason})" if decision.reason else ""
-            self.out.note(f"denied {name} {_preview(arguments)}: needs approval{why}")
-            await self.out.event("tool_end", id=call["id"], name=name, status="denied")
-            if loop_guard is not None:
-                loop_guard.record(name, arguments, failed=True)
-            return (
-                "Error: Tool call denied by user." if self.approve else HEADLESS_DENIED
-            ), "denied"
-        await self.out.event("tool_running", id=call["id"])
-        if server is not None and self.external:
-            result = await self.external.call(name, arguments)
-            text, status = await self._tool_result(call, result)
-            if loop_guard is not None:
-                loop_guard.record(name, arguments, failed=(status != "done"))
-            return text, status
-        self.out.progress(f"running {name} {_preview(arguments)}")
-        grant = decision.grant
-        origins, internal_origins = fetch_origins(self.policy, grant)
-        stop = threading.Event()
+        """Apply the same guard, plan restrictions and outcome accounting in every client."""
+        name, args = call["name"], call["arguments"]
+        if guard and (blocked := guard.check(name, args)) is not None:
+            return blocked, "failed"
+        if plan_mode and (name in PLAN_MODE_BLOCKED_TOOLS or external):
+            result, status = PLAN_MODE_DENIED, "failed"
+        elif not await authorize():
+            result, status = denied, "denied"
+        else:
+            result = cap_output(await verification.execute(call, run, cwd, snapshots))
+            status = (
+                "interrupted"
+                if isinstance(result, ToolStopped)
+                else ("failed" if isinstance(result, ToolFailure) else "done")
+            )
+        if guard:
+            guard.record(name, args, failed=status != "done")
+        return str(result), status
+
+    @staticmethod
+    async def execute_local(
+        name: str,
+        arguments: str,
+        *,
+        policy: PolicyContext,
+        grant: Grant | None,
+        versions: dict[Path, tuple[int, int, int, int]],
+        ruff_check: bool,
+        approve_origin: OriginApproval,
+        stop: threading.Event,
+        base_url: str,
+        model: str,
+        api_key: str | None,
+        options: dict[str, Any],
+        stream: Callable[..., Any],
+        execute: Callable[..., str],
+        interrupted: Callable[[], None],
+        owner: str | None = None,
+        on_output: OutputCallback | None = None,
+        track: Callable[[asyncio.Task[str] | None], None] | None = None,
+    ) -> str:
+        origins, internal = fetch_origins(policy, grant)
         context = ToolContext(
-            cwd=self.run.cwd,
-            read_roots=read_roots(name, self.policy, grant),
+            cwd=policy.cwd,
+            ruff_check=ruff_check,
+            file_versions=versions,
+            read_roots=None if policy.allow_all else read_roots(name, policy, grant),
             write_roots=(Path(grant.directory),)
             if name in WRITE_TOOLS and grant is not None and grant.directory is not None
             else None,
             approved_origins=origins,
-            internal_origins=internal_origins,
-            approve_origin=self._redirect(call, stop),
+            internal_origins=internal,
+            approve_origin=approve_origin,
             stop=stop,
-            background_owner=self.session.id if self.approve else None,
+            background_owner=owner,
         )
         if name == "explore_codebase":
-            result = await run_explore_subagent(
+            return await run_explore_subagent(
                 arguments,
                 context,
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                request_options=options,
+                stream=stream,
+                execute=execute,
+            )
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                execute,
+                name,
+                arguments,
+                context=context,
+                **({"on_output": on_output} if on_output else {}),
+            )
+        )
+        if track:
+            track(task)
+        try:
+            # Keep the actual result even when a client interrupts a running tool.
+            while True:
+                try:
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if task.cancelled():
+                        raise
+                    stop.set()
+                    interrupted()
+        finally:
+            if track:
+                track(None)
+
+    async def _run_tool(
+        self, call: Call, loop_guard: ToolLoopGuard | None = None
+    ) -> tuple[str, str]:
+        name, arguments = call["name"], call["arguments"]
+        await self.out.event("tool_start", id=call["id"], name=name, arguments=arguments)
+        server = self.external.server(name) if self.external else None
+        grant = None
+        running = False
+
+        async def authorize() -> bool:
+            nonlocal grant
+            decision = decide(name, arguments, self.policy, mcp_server=server)
+            grant = decision.grant
+            if await self._allowed(call, decision):
+                return True
+            why = f" ({decision.reason})" if decision.reason else ""
+            self.out.note(f"denied {name} {_preview(arguments)}: needs approval{why}")
+            return False
+
+        def interrupted() -> None:
+            if not self.interrupted:
+                self.out.note(f"interrupted; waiting for {name} to finish")
+            self.interrupted = True
+
+        async def run() -> str:
+            nonlocal running
+            running = True
+            await self.out.event("tool_running", id=call["id"])
+            if server is not None and self.external:
+                return await self.external.call(name, arguments)
+            self.out.progress(f"running {name} {_preview(arguments)}")
+            stop = threading.Event()
+            return await self.execute_local(
+                name,
+                arguments,
+                policy=self.policy,
+                grant=grant,
+                versions=self.file_versions,
+                ruff_check=self.run.ruff_check,
+                approve_origin=self._redirect(call, stop),
+                stop=stop,
                 base_url=self.run.base_url,
                 model=self.run.model,
                 api_key=self.run.api_key,
-                request_options=self.request_options,
+                options=self.request_options,
                 stream=self.stream,
                 execute=self.execute,
+                interrupted=interrupted,
+                owner=self.session.id if self.approve else None,
             )
-            text, status = await self._tool_result(call, result)
-            if loop_guard is not None:
-                loop_guard.record(name, arguments, failed=(status != "done"))
-            return text, status
-        # A started tool cannot be undone: on interrupt, kill a running shell command,
-        # wait for the tool and keep its real result, as the TUI does, so a resumed
-        # session never misstates what ran.
-        task = asyncio.ensure_future(
-            asyncio.to_thread(self.execute, name, arguments, context=context)
-        )
+
         try:
-            while True:
-                try:
-                    result = await asyncio.shield(task)
-                    break
-                except asyncio.CancelledError:
-                    if task.done() and task.cancelled():
-                        raise
-                    stop.set()
-                    if not self.interrupted:
-                        self.out.note(f"interrupted; waiting for {name} to finish")
-                    self.interrupted = True
-        except BaseException:
+            result, status = await self.dispatch(
+                call,
+                loop_guard,
+                self.plan_mode,
+                authorize,
+                run,
+                external=server is not None,
+                cwd=self.run.cwd,
+                snapshots=self.snapshots,
+                verification=self.verification,
+                denied="Error: Tool call denied by user." if self.approve else HEADLESS_DENIED,
+            )
+        except Exception:
             await self.out.event("tool_end", id=call["id"], name=name, status="failed")
             raise
-        text, status = await self._tool_result(call, result)
-        if loop_guard is not None:
-            loop_guard.record(name, arguments, failed=(status != "done"))
-        return text, status
+        if status == "denied":
+            await self.out.event("tool_end", id=call["id"], name=name, status=status)
+            return result, status
+        if not running:
+            await self.out.event("tool_running", id=call["id"])
+        return await self._tool_result(call, result, status)
 
-    async def _tool_result(self, call: Call, result: str) -> tuple[str, str]:
+    async def _tool_result(self, call: Call, result: str, status: str) -> tuple[str, str]:
         name = call["name"]
-        status = "failed" if isinstance(result, ToolFailure) else "done"
         self.out.progress(f"{name} {status}")
         await self.out.event(
             "tool_end",
@@ -429,29 +562,57 @@ class AgentLoop:
         )
         return str(result), status
 
-    async def _compact(self, *, forced: bool = False) -> bool:
-        """Compact mid-turn: Tier-1 observation masking first, else Tier-2 LLM summary.
-
-        *forced* (the endpoint rejected the request as too long) summarises the latest
-        call too, for the most room, and never skips; otherwise lightweight observation
-        masking runs first when masking older tool results drops context below the
-        threshold without an extra LLM summary call.
-        """
-        if not forced and self.context_length is not None and self.context_length > 0:
-            masked, saved_tokens = mask_old_observations(self.history)
-            used_now = (_context_used(self.last_usage) or 0) + pending_tokens(self.history)
-            limit = threshold_tokens(self.context_length, self.run.auto_compact_threshold)
-            if masked.archived and saved_tokens > 0 and used_now - saved_tokens < limit:
-                count = self._archive(masked, None)
-                self.out.progress(f"masked {count} older tool outputs")
-                await self.out.event("compaction", messages=count)
-                return True
-
-        cut = turn_summary_span(self.history, keep_latest=not forced)
-        if cut is None or not (forced or worth_summarising(self.history, cut.span)):
+    async def try_mask(self) -> bool:
+        masked = automatic_mask(
+            self.history,
+            _context_used(self.last_usage),
+            self.context_length,
+            self.run.auto_compact_threshold,
+        )
+        if masked is None:
             return False
+        count = self._archive(masked, None)
+        self.out.progress(f"masked {count} older tool outputs")
+        await self.out.event("compaction", messages=count)
+        return True
+
+    @staticmethod
+    async def compact_turn(
+        history: list[dict[str, Any]],
+        *,
+        forced: bool,
+        try_mask: Callable[[], Awaitable[bool]],
+        above_threshold: Callable[[], bool],
+        summarise: Callable[[slice, int | None], Awaitable[bool]],
+    ) -> bool:
+        """Prefer local masking. On overflow include the last tool batch in the summary."""
+        if not forced:
+            if await try_mask():
+                return True
+            if not above_threshold():
+                return False
+        cut = turn_summary_span(history, keep_latest=not forced)
+        if cut is None or not (forced or worth_summarising(history, cut.span)):
+            return False
+        return await summarise(cut.span, cut.carried)
+
+    async def _compact(self, *, forced: bool = False) -> bool:
+        return await self.compact_turn(
+            self.history,
+            forced=forced,
+            try_mask=self.try_mask,
+            above_threshold=lambda: past_threshold(
+                _context_used(self.last_usage),
+                pending_tokens(self.history),
+                self.context_length,
+                self.run.auto_compact_threshold,
+            ),
+            summarise=self._summarise_turn,
+        )
+
+    async def _summarise_turn(self, span: slice, carried: int | None) -> bool:
         try:
-            result, summary = await self._summarise(cut.span, cut.carried)
+            result, summary = await self._summarise(span, carried)
         except Exception as exc:
             return self._compact_failed(f"Could not compact: {_chat_error(exc, self.run.base_url)}")
         count = self._archive(result, summary)
@@ -472,40 +633,40 @@ class AgentLoop:
         result, summary = await self._summarise(span)
         return self._archive(result, summary)
 
+    @staticmethod
+    async def collect_summary(events: Any, set_context: Callable[[int], None]) -> str:
+        chunks: list[str] = []
+        async for event in events:
+            if event["kind"] == "context_length":
+                set_context(event["context_length"])
+            elif event["kind"] == "stop_reason":
+                raise ValueError("The model could not finish the summary.")
+            elif event["kind"] == "content":
+                chunks.append(event["chunk"])
+        return "".join(chunks).strip()
+
     async def _summarise(self, span: slice, carried: int | None = None) -> tuple[Compaction, str]:
         self.out.progress("compacting the conversation")
-        chunks: list[str] = []
+        options = {k: v for k, v in self.request_options.items() if k != "tools"}
         stream = self.stream(
             base_url=self.run.base_url,
             model=self.run.model,
             messages=summary_request(self.history, span),
             api_key=self.run.api_key,
             tools=False,
-            **({"request_options": self.request_options} if self.request_options else {}),
+            **({"request_options": options} if options else {}),
         )
         async with aclosing(stream) as events:
-            async for event in events:
-                if event["kind"] == "context_length":
-                    self.context_length = event["context_length"]
-                elif event["kind"] == "stop_reason":
-                    raise ValueError("The model could not finish the summary.")
-                if event["kind"] == "content":
-                    chunks.append(event["chunk"])
-        summary = "".join(chunks).strip()
+            summary = await self.collect_summary(
+                events, lambda size: setattr(self, "context_length", size)
+            )
         if not summary:
             raise ValueError("The model returned an empty summary.")
         return apply_summary(self.history, span, summary, carried), summary
 
     def _archive(self, result: Compaction, summary: str | None) -> int:
         self.history = result.history
-        self.session.compactions.append(
-            {
-                "kind": "summary" if summary else "tools",
-                "at": datetime.now().isoformat(timespec="seconds"),
-                **({"summary": summary} if summary else {}),
-                "messages": result.archived,
-            }
-        )
+        self.session.record_compaction("summary" if summary else "tools", result.archived, summary)
         self.last_usage = {}
         self.session.context_tokens = None
         return len(result.archived)
@@ -515,14 +676,23 @@ class AgentLoop:
         self.compact_failed = True
         return False
 
-    async def _reply(self) -> dict[int, dict[str, str]]:
-        """Stream one reply; a request rejected as too long is compacted and resent once."""
+    @staticmethod
+    async def with_overflow_retry(
+        request: Callable[[], Awaitable[dict[int, Call]]],
+        recover: Callable[[], Awaitable[bool]],
+    ) -> dict[int, Call]:
         try:
-            return await self._stream()
+            return await request()
         except ContextOverflowError:
-            if not self.run.auto_compact or not await self._compact(forced=True):
+            if not await recover():
                 raise
-        return await self._stream()
+        return await request()
+
+    async def _reply(self) -> dict[int, Call]:
+        async def recover() -> bool:
+            return self.run.auto_compact and await self._compact(forced=True)
+
+        return await self.with_overflow_retry(self._stream, recover)
 
     async def prompt(self, content: str | list[dict[str, str]]) -> None:
         self.stop_reason = "end_turn"
@@ -540,7 +710,7 @@ class AgentLoop:
                 self._commit()
             elif self.record.get("content") or self.record.get("thinking"):
                 self._commit()
-            self._finish_tool_history()
+            self.finish_tool_history(self)
             raise
 
     async def _turn(self) -> None:
@@ -548,56 +718,13 @@ class AgentLoop:
             self.context_length = await self.context_size(
                 self.run.base_url, self.run.api_key, self.run.model
             )
-        loop_guard = ToolLoopGuard()
-        touched_files: list[Path] = []
-        syntax_nudged = False
-        while True:
-            tool_calls = await self._reply()
-            if not tool_calls or self.stop_reason != "end_turn":
-                if not tool_calls and self.stop_reason == "end_turn" and not syntax_nudged:
-                    errors = [
-                        err
-                        for path in touched_files
-                        if (err := check_file_syntax(path)) is not None
-                    ]
-                    if errors:
-                        syntax_nudged = True
-                        self._commit()
-                        self.history.append(
-                            {
-                                "role": "user",
-                                "content": "[Automated syntax check] " + " ".join(errors),
-                                RESTATED: True,
-                            }
-                        )
-                        self.save()
-                        self._new_record()
-                        continue
-                self._commit()
-                self.reply = self.record["content"]
-                return
-            order = sorted(tool_calls)
-            calls = [tool_calls[index] for index in order]
-            self.record["tool_calls"] = [
-                {
-                    "id": call["id"],
-                    "type": "function",
-                    "function": {"name": call["name"], "arguments": call["arguments"]},
-                }
-                for call in calls
-            ]
-            self._commit()
-            for call in calls:
-                result, status = await self._run_tool(call, loop_guard)
-                if status == "done":
-                    edited = resolve_edited_path(call["name"], call["arguments"], self.run.cwd)
-                    if edited is not None and edited not in touched_files:
-                        touched_files.append(edited)
-                self.history.append(
-                    {"role": "tool", "tool_call_id": call["id"], "content": cap_output(result)}
-                )
-                if self.interrupted:
-                    raise asyncio.CancelledError
+        self.verification = TurnVerification()
+        guard = ToolLoopGuard()
+
+        async def execute(index: int, call: Call) -> tuple[str, str]:
+            return await self._run_tool(call, guard)
+
+        async def advance() -> None:
             self.save()
             if (
                 self.run.auto_compact
@@ -606,11 +733,78 @@ class AgentLoop:
                     _context_used(self.last_usage),
                     pending_tokens(self.history),
                     self.context_length,
-                    self.run.auto_compact_threshold,
+                    masking_threshold(self.run.auto_compact_threshold),
                 )
             ):
                 await self._compact()
             self._new_record()
+
+        await self.drive_turn(
+            self,
+            reply=self._reply,
+            commit=self._commit,
+            execute=execute,
+            advance=advance,
+            stopped=lambda: self.interrupted,
+            finished=lambda: self.stop_reason != "end_turn",
+        )
+        self.reply = self.record["content"]
+
+    @staticmethod
+    async def drive_turn(
+        state: TurnState,
+        *,
+        reply: Callable[[], Awaitable[dict[int, Call]]],
+        commit: Callable[[], None],
+        execute: Callable[[int, Call], Awaitable[tuple[str, str]]],
+        advance: Callable[[], Awaitable[None]],
+        stopped: Callable[[], bool],
+        finished: Callable[[], bool],
+    ) -> None:
+        """Own call ordering, history and verification across all chat front ends."""
+        nudged = False
+        while True:
+            calls = await reply()
+            if finished():
+                commit()
+                return
+            if not calls:
+                commit()
+                if nudged:
+                    return
+                reminder = await state.verification.reminder()
+                if not reminder:
+                    return
+                nudged = True
+                state.history.append(
+                    {
+                        "role": "user",
+                        "content": reminder,
+                        "automated_check": True,
+                        RESTATED: True,
+                    }
+                )
+            else:
+                ordered = sorted(calls.items())
+                state.record["tool_calls"] = [
+                    {
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {"name": call["name"], "arguments": call["arguments"]},
+                    }
+                    for _, call in ordered
+                ]
+                commit()
+                for index, call in ordered:
+                    if stopped():
+                        raise asyncio.CancelledError
+                    result, _ = await execute(index, call)
+                    state.history.append(
+                        {"role": "tool", "tool_call_id": call["id"], "content": cap_output(result)}
+                    )
+                    if stopped():
+                        raise asyncio.CancelledError
+            await advance()
 
 
 _EXPLORE_MAX_STEPS = 8
@@ -642,86 +836,68 @@ async def run_explore_subagent(
         if target.resolve() != context.cwd.resolve()
         else f"Working directory: `{context.cwd}`."
     )
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _EXPLORE_SYSTEM_PROMPT},
-        {"role": "user", "content": f"{scope_note}\n\nQuestion: {question}"},
-    ]
-    child_ctx = ToolContext(cwd=context.cwd, read_roots=context.read_roots, stop=context.stop)
-    guard = ToolLoopGuard()
-    base_opts = dict(request_options or {})
+    run = AgentRun(
+        base_url=base_url,
+        model=model,
+        task=f"{scope_note}\n\nQuestion: {question}",
+        cwd=context.cwd,
+        sessions_dir=context.cwd,  # The child never persists its session.
+        api_key=api_key,
+        system_prompt=_EXPLORE_SYSTEM_PROMPT,
+        request_options={**(request_options or {}), "tools": EXPLORE_TOOL_DEFINITIONS},
+    )
+    child = _ExploreLoop(run, _SilentOutput(), stream=stream, execute=execute)
+    child.context = ToolContext(
+        cwd=context.cwd, read_roots=context.read_roots, stop=context.stop, write_roots=()
+    )
+    await child.prompt(run.task)
+    return child.reply.strip() or "(Subagent finished without returning findings.)"
 
-    for step in range(_EXPLORE_MAX_STEPS + 1):
-        allow_tools = step < _EXPLORE_MAX_STEPS
-        if not allow_tools:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "Exploration step limit reached. Summarise your findings concisely with"
-                        " exact file paths and line numbers."
-                    ),
-                }
-            )
-        opts = {**base_opts, "tools": EXPLORE_TOOL_DEFINITIONS} if allow_tools else dict(base_opts)
-        chunks: list[str] = []
-        thinking_chunks: list[str] = []
-        tool_calls: dict[int, dict[str, str]] = {}
-        events_gen = stream(
-            base_url=base_url,
-            model=model,
-            messages=messages,
-            api_key=api_key,
-            **({"tools": False} if not allow_tools else {}),
-            **({"request_options": opts} if opts else {}),
+
+class _SilentOutput:
+    async def event(self, kind: str, **data: Any) -> None:
+        pass
+
+    def progress(self, message: str) -> None:
+        pass
+
+    def note(self, message: str) -> None:
+        pass
+
+
+class _ExploreLoop(AgentLoop):
+    """Ephemeral child with a strict read allowlist and one final answer request."""
+
+    context: ToolContext
+    steps = 0
+
+    def save(self) -> None:
+        pass
+
+    async def _reply(self) -> dict[int, Call]:
+        self.steps += 1
+        if self.steps <= _EXPLORE_MAX_STEPS:
+            return await super()._reply()
+        self.history.append(
+            {
+                "role": "user",
+                "content": "Limit reached. Summarise findings with file paths and lines.",
+            }
         )
-        async with aclosing(events_gen) as events:
-            async for event in events:
-                kind = event["kind"]
-                if kind == "content":
-                    chunks.append(event["chunk"])
-                elif kind == "thinking":
-                    thinking_chunks.append(event["chunk"])
-                elif kind == "tool_call" and allow_tools:
-                    tc = tool_calls.setdefault(
-                        event["index"], {"id": "", "name": "", "arguments": ""}
-                    )
-                    for key in ("id", "name"):
-                        if event.get(key):
-                            tc[key] = event[key]
-                    tc["arguments"] += event.get("arguments", "")
+        self.request_options.pop("tools", None)
+        await self._stream(allow_tools=False)
+        return {}
 
-        text = "".join(chunks).strip()
-        if not tool_calls or not allow_tools:
-            return text or "(Subagent finished without returning findings.)"
-
-        ordered = [tool_calls[idx] for idx in sorted(tool_calls)]
-        assistant_msg: dict[str, Any] = {
-            "role": "assistant",
-            "content": "".join(chunks),
-            "tool_calls": [
-                {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
-                }
-                for tc in ordered
-            ],
-        }
-        if thinking_chunks:
-            assistant_msg["thinking"] = "".join(thinking_chunks)
-        messages.append(assistant_msg)
-
-        for tc in ordered:
-            t_name, t_args = tc["name"], tc["arguments"]
-            if t_name not in EXPLORE_READ_TOOL_NAMES:
-                obs: str = ToolFailure(f"Error: subagent is read-only and cannot call '{t_name}'")
-            elif (blocked := guard.check(t_name, t_args)) is not None:
-                obs = blocked
-            else:
-                obs = await asyncio.to_thread(execute, t_name, t_args, context=child_ctx)
-                guard.record(t_name, t_args, failed=isinstance(obs, ToolFailure))
-            messages.append(
-                {"role": "tool", "tool_call_id": tc["id"], "content": cap_output(str(obs))}
-            )
-
-    return "(Subagent finished without returning findings.)"
+    async def _run_tool(
+        self, call: Call, loop_guard: ToolLoopGuard | None = None
+    ) -> tuple[str, str]:
+        name, args = call["name"], call["arguments"]
+        if name not in EXPLORE_READ_TOOL_NAMES:
+            return f"Error: subagent is read-only and cannot call '{name}'", "failed"
+        if loop_guard and (blocked := loop_guard.check(name, args)):
+            return blocked, "failed"
+        result = await asyncio.to_thread(self.execute, name, args, context=self.context)
+        failed = isinstance(result, ToolFailure)
+        if loop_guard:
+            loop_guard.record(name, args, failed=failed)
+        return result, "failed" if failed else "done"

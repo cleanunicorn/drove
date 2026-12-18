@@ -214,7 +214,7 @@ def test_run_is_saved_and_resume_continues_it(env) -> None:
     saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
     assert saved is not None
     roles = [m["role"] for m in saved.messages]
-    assert roles == ["user", "assistant", "tool", "assistant"]
+    assert roles == ["system", "user", "assistant", "tool", "assistant"]
     assert saved.messages[-1]["content"] == "One"
     assert saved.messages[-1]["thinking"] == "hmm"
 
@@ -237,7 +237,7 @@ def test_continue_picks_up_this_directorys_headless_run(env) -> None:
     second = FakeStream(_text("Two"))
     result = _invoke(env, second, "-c", "-p", "next")
     assert result.exit_code == 0, result.output
-    assert [m["content"] for m in second.requests[0]] == ["first", "One", "next"]
+    assert [m["content"] for m in second.requests[0][1:]] == ["first", "One", "next"]
     continued = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
     assert continued is not None and continued.id == saved.id
 
@@ -259,7 +259,10 @@ def test_resume_without_a_session_cannot_start(env) -> None:
 def test_system_prompt_starts_the_saved_session(env) -> None:
     stream = FakeStream(_text("ok"))
     assert _invoke(env, stream, "m", "-s", "Be brief.", "-p", "hi").exit_code == 0
-    assert stream.requests[0][0] == {"role": "system", "content": "Be brief."}
+    system = stream.requests[0][0]
+    assert system["role"] == "system"
+    assert system["content"].startswith("Be brief.\n\n")
+    assert "# Coding guidelines" in system["content"]
 
 
 @pytest.mark.parametrize(
@@ -305,7 +308,7 @@ def test_stream_error_exits_1_and_keeps_partial_history(env, json_output) -> Non
         assert result.stdout == ""
     saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
     assert saved is not None
-    assert [m["role"] for m in saved.messages] == ["user", "assistant", "tool"]
+    assert [m["role"] for m in saved.messages] == ["system", "user", "assistant", "tool"]
 
 
 def test_unreachable_server_is_actionable(env) -> None:
@@ -670,6 +673,7 @@ def test_headless_accept_edits_writes_inside_workspace_only(env, tmp_path: Path)
         _call("write_file", {"path": str(outside), "content": "nope"}, "c3"),
         _call("shell_execute", {"command": "echo hi"}, "c4"),
         _text("Completed workspace edits"),
+        _text("Verification was unavailable."),
     )
     result = _invoke(env, stream, "m", "--accept-edits", "-p", "edit notes")
     assert result.exit_code == 0, result.stderr
@@ -736,3 +740,74 @@ def test_explore_codebase_runs_isolated_read_only_subagent(env) -> None:
     assert "engine.py" in p1_tool["content"] and "line 80" in p1_tool["content"]
     # Bulky intermediate line_75..line_79 read output never enters parent history!
     assert not any("line_76 = 76" in str(m.get("content", "")) for m in parent_req_after)
+
+
+def test_exploration_child_cannot_write_or_recurse(env):
+    stream = FakeStream(
+        _call("explore_codebase", {"question": "Inspect the repo"}, "p1"),
+        _call("write_file", {"path": "bad", "content": "bad"}, "s1"),
+        _call("explore_codebase", {"question": "Recurse"}, "s2"),
+        _text("Read only"),
+        _text("Done"),
+    )
+    result = _invoke(env, stream, "m", "--accept-edits", "-p", "inspect")
+    assert result.exit_code == 0
+    assert not (env["work"] / "bad").exists()
+    assert "read-only" in stream.requests[2][-1]["content"]
+    assert "read-only" in stream.requests[3][-1]["content"]
+    assert stream.requests[4][-1]["content"] == "Read only"
+
+
+def test_verification_reminder_sent_only_once(env):
+    stream = FakeStream(
+        _call("write_file", {"path": "a", "content": "one"}, "a"),
+        _call("write_file", {"path": "b", "content": "two"}, "b"),
+        _text("Done"),
+        _text("No tests available."),
+    )
+    result = _invoke(env, stream, "m", "--accept-edits", "-p", "edit")
+    assert result.exit_code == 0
+    assert len(stream.requests) == 4
+    assert stream.requests[3][-1]["automated_check"]
+    assert stream.requests[3][-1]["content"].startswith("[Verification]")
+    assert "[Verification]" not in str(stream.requests[2])
+    assert result.stdout == "No tests available.\n"
+
+
+def test_shell_edit_triggers_verification_at_stop(env, tmp_path):
+    with env["config"].open("a") as f:
+        f.write(f'snapshots_dir = "{tmp_path / "snapshots"}"\n')
+    stream = FakeStream(
+        _call("shell_execute", {"command": "echo x > created.txt"}),
+        _text("Done"),
+        _text("Unverified"),
+    )
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "write")
+    assert result.exit_code == 0, result.stderr
+    assert (env["work"] / "created.txt").exists()
+    assert stream.requests[-1][-1]["content"].startswith("[Verification]")
+    assert result.stdout == "Unverified\n"
+
+
+def test_verification_applies_only_to_preceding_edits(env):
+    stream = FakeStream(
+        _call("write_file", {"path": "a", "content": "one"}, "a"),
+        _call("shell_execute", {"command": "python -m unittest"}, "b"),
+        _text("Checked"),
+    )
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "edit")
+    assert result.exit_code == 0, result.stderr
+    assert len(stream.requests) == 3
+    assert result.stdout == "Checked\n"
+
+
+def test_new_edit_after_check_reopens_verification(env):
+    stream = FakeStream(
+        _call("shell_execute", {"command": "python -m unittest"}, "a"),
+        _call("shell_execute", {"command": "echo x > created.txt"}, "b"),
+        _text("Done"),
+        _text("Unchecked"),
+    )
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "edit")
+    assert result.exit_code == 0, result.stderr
+    assert stream.requests[-1][-1]["content"].startswith("[Verification]")

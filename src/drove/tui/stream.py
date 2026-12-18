@@ -17,7 +17,7 @@ from drove.tools import TOOL_DEFINITIONS
 # summary); never forwarded to the endpoint. Active-turn thinking is mapped to
 # reasoning_content and a compaction summary is joined into content by outgoing_messages().
 _LOCAL_MESSAGE_KEYS = frozenset(
-    {"stopped", "model", "summary", "snapshot", "typed", "thinking", RESTATED}
+    {"stopped", "model", "summary", "snapshot", "typed", "thinking", "automated_check", RESTATED}
 )
 
 

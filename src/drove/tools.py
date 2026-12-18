@@ -16,6 +16,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import tomllib
@@ -23,6 +24,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from itertools import batched
 from pathlib import Path
 from typing import IO, Any
 
@@ -35,6 +37,7 @@ from drove.tool_policy import (
     canonical_origin,
     cap_middle_output,
     cap_output,
+    cap_prefix,
     is_blocked_address,
     join_tool_path,
     normalize_command,
@@ -423,8 +426,8 @@ _SHELL_MAX_TIMEOUT = 600
 # How often a stoppable command checks whether it was asked to stop.
 _STOP_POLL_SECONDS = 0.05
 # What a shell result keeps of each stream; both shares and the frame fit the output cap.
-_STDOUT_LIMIT = 40 * 1024
-_STDERR_LIMIT = 20 * 1024
+_STDOUT_LIMIT = 13 * 1024
+_STDERR_LIMIT = 6 * 1024
 _MAX_BACKGROUND_RUNNING = 4
 _MAX_BACKGROUND_FINISHED = 16
 _BACKGROUND_RETENTION_SECONDS = 600.0
@@ -463,6 +466,8 @@ class ToolContext:
     approve_origin: OriginApproval | None = None
     stop: threading.Event | None = None
     background_owner: str | None = None
+    ruff_check: bool = False
+    file_versions: dict[Path, tuple[int, int, int, int]] = field(default_factory=dict)
 
 
 class _Refused(Exception):
@@ -547,6 +552,35 @@ def execute_tool(
     return cap_output(_dispatch(name, arguments, on_output, context or ToolContext()))
 
 
+def _version(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _file_call(name: str, args: dict[str, Any], context: ToolContext) -> str:
+    path = _path_arg(args, context, "").absolute()
+    if name == "read_file":
+        _check_roots(path, context)
+    else:
+        _check_write_scope(path, context)
+    before = _version(path)
+    if name != "read_file" and context.file_versions.get(path, before) != before:
+        return ToolFailure(
+            f"Error: {path} changed since the last read or edit. "
+            "Use read_file again before editing."
+        )
+    operation = {"read_file": _read_file, "edit_file": _edit_file, "write_file": _write_file}[name]
+    result = operation(args, context)
+    if not isinstance(result, ToolFailure):
+        version = before if name == "read_file" else _version(path)
+        if version is not None:
+            context.file_versions[path] = version
+    return result
+
+
 def _dispatch(
     name: str, arguments: str, on_output: OutputCallback | None, context: ToolContext
 ) -> str:
@@ -558,12 +592,8 @@ def _dispatch(
         return ToolFailure(f"Error: arguments must be a JSON object: {arguments}")
 
     try:
-        if name == "read_file":
-            return _read_file(args, context)
-        elif name == "write_file":
-            return _write_file(args, context)
-        elif name == "edit_file":
-            return _edit_file(args, context)
+        if name in {"read_file", "write_file", "edit_file"}:
+            return _file_call(name, args, context)
         elif name == "list_files":
             return _list_files(args, context)
         elif name == "shell_execute":
@@ -589,7 +619,7 @@ def _dispatch(
 
 def _mark_truncated(text: str) -> str:
     """*text* within the output cap, always ending with the truncation notice."""
-    return cap_output(text + TRUNCATION_NOTICE)
+    return cap_prefix(text + TRUNCATION_NOTICE)
 
 
 def _path_arg(args: dict[str, Any], context: ToolContext, default: str) -> Path:
@@ -650,48 +680,44 @@ def _read_file(args: dict[str, Any], context: ToolContext) -> str:
         return ToolFailure(f"Error: not a file: {path}")
 
     lines: list[str] = []
-    used = read = 0
-    at_line_start = True
-    more = False
-    extra_lines = 0
-    capped_total = False
+    used = skipped = read = extra = 0
+    truncated = False
     try:
         with path.open(encoding="utf-8", errors="replace") as f:
-            for _ in range(offset):
-                if not _skip_line(f):
-                    break
+            while skipped < offset and _skip_line(f):
+                skipped += 1
             while read < limit:
-                prefix = f"{offset + read + 1}| " if (numbered and at_line_start) else ""
-                budget = max(1, TOOL_OUTPUT_LIMIT - used - len(prefix) + 1)
-                # Never read more than the cap, even from a file that is one huge line.
-                line = f.readline(budget)
+                prefix = f"{skipped + read + 1}| " if numbered else ""
+                # Bound allocations even for a single multi-megabyte line.
+                line = f.readline(TOOL_OUTPUT_LIMIT - used + 1)
                 if not line:
-                    return "".join(lines)
+                    break
+                read += 1
                 piece = prefix + line
                 lines.append(piece)
                 used += len(piece.encode("utf-8", errors="surrogatepass"))
                 if used > TOOL_OUTPUT_LIMIT:
-                    return _mark_truncated("".join(lines))
-                at_line_start = line.endswith("\n")
-                if at_line_start:
-                    read += 1
-            while _skip_line(f):
-                more = True
-                extra_lines += 1
-                if extra_lines >= _READ_MAX_TOTAL_COUNT:
-                    capped_total = True
+                    truncated = True
+                    if not line.endswith("\n"):
+                        _skip_line(f)
                     break
+            while extra < _READ_MAX_TOTAL_COUNT and _skip_line(f):
+                extra += 1
     except OSError as e:
         return ToolFailure(f"Error reading file: {e}")
 
+    total = f"{skipped + read + extra}{'+' if extra == _READ_MAX_TOTAL_COUNT else ''}"
     text = "".join(lines)
-    if more:
-        total = f"{offset + read + extra_lines}{'+' if capped_total else ''}"
-        text += (
-            f"\n[more lines: showing {offset + 1}-{offset + read} of {total}; "
-            f"continue with offset={offset + read}]"
+    if extra and not truncated:
+        footer = (
+            f"\n[more lines: showing {skipped + 1}-{skipped + read} of {total}; "
+            f"continue with offset={skipped + read}]"
         )
-    return text
+    else:
+        footer = f"[total lines: {total}]"
+        if text and not text.endswith("\n"):
+            footer = "\n" + footer
+    return cap_prefix(text, TOOL_OUTPUT_LIMIT - len(footer)) + footer
 
 
 def _skip_line(f: IO[str]) -> bool:
@@ -736,6 +762,36 @@ def _check_syntax(path: Path, content: str) -> str | None:
     return None
 
 
+def _edit_diagnostics(path: Path, content: str, context: ToolContext) -> str | None:
+    warning = _check_syntax(path, content)
+    if warning or not context.ruff_check or path.suffix.lower() not in {".py", ".pyi"}:
+        return warning
+    # Feed the exact edit on stdin. Ignore project configuration and never apply fixes.
+    try:
+        proc = subprocess.run(
+            [
+                "ruff",
+                "check",
+                "--isolated",
+                "--no-cache",
+                "--output-format=concise",
+                "--stdin-filename",
+                path.name,
+                "-",
+            ],
+            input=content,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Ruff unavailable: {exc}"
+    if proc.returncode:
+        return "Ruff diagnostics:\n" + (proc.stdout or proc.stderr).strip()[:2000]
+    return None
+
+
 def check_file_syntax(path: Path) -> str | None:
     """Validate syntax of an existing on-disk file; None when valid or unchecked."""
     if not path.is_file():
@@ -777,7 +833,7 @@ def _write_file(args: dict[str, Any], context: ToolContext) -> str:
     except OSError as e:
         return ToolFailure(f"Error writing file: {e}")
     msg = f"Successfully wrote {len(content)} bytes to {path}"
-    if warning := _check_syntax(path, content):
+    if warning := _edit_diagnostics(path, content, context):
         msg += f"\n{warning}"
     return msg
 
@@ -1107,7 +1163,7 @@ def _edit_file(args: dict[str, Any], context: ToolContext) -> str:
 
     stat, patch = _format_edit_diff(original, updated, str(display))
     msg = f"Successfully edited {path} ({stat})\n{patch}"
-    if warning := _check_syntax(path, updated):
+    if warning := _edit_diagnostics(path, updated, context):
         msg += f"\n{warning}"
     return msg
 
@@ -1174,9 +1230,33 @@ def _list_files(args: dict[str, Any], context: ToolContext) -> str:
         return ToolFailure(f"Error listing files: {e}")
 
 
+def _shallow_entries(path: Path, include_ignored: bool) -> Iterator[Path]:
+    """Filter immediate children without enumerating every file in the repo."""
+    if include_ignored:
+        yield from path.iterdir()
+        return
+    entries = [p for p in path.iterdir() if p.name not in _SKIP_DIRS]
+    ignored: set[bytes] = set()
+    if entries:
+        try:
+            proc = subprocess.run(
+                ["git", "check-ignore", "--stdin", "-z"],
+                cwd=path,
+                env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                input=b"".join(os.fsencode(p.name) + b"\0" for p in entries),
+                capture_output=True,
+                timeout=_GIT_LIST_TIMEOUT,
+            )
+            if proc.returncode == 0:
+                ignored.update(proc.stdout.split(b"\0"))
+        except OSError, subprocess.TimeoutExpired:
+            pass
+    yield from (p for p in entries if os.fsencode(p.name) not in ignored)
+
+
 def _walk_entries(path: Path, recursive: bool, *, include_ignored: bool = False) -> Iterator[str]:
     if not recursive:
-        for entry in path.iterdir():
+        for entry in _shallow_entries(path, include_ignored):
             yield entry.name + ("/" if entry.is_dir() else "")
         return
     if not include_ignored and (git_files := _git_unignored_files(path)) is not None:
@@ -1239,19 +1319,20 @@ def _shell_execute(
     if args.get("background", False):
         return _start_background(command, timeout, run_cwd, context.background_owner)
 
-    seen = _OutputSoFar(on_output)
+    seen = _OutputSoFar(on_output, spill=True)
     try:
         stdout, stderr, returncode = _run_streaming(command, timeout, seen, run_cwd, context.stop)
     except CommandStopped:
-        partial = seen.text() or "(no output)"
+        partial = (seen.text() or "(no output)") + seen.log_note()
         return ToolStopped(f"Error: the user stopped the command.\nOutput so far:\n{partial}")
     except subprocess.TimeoutExpired:
-        return ToolFailure(f"Error: command timed out after {timeout:g} seconds")
+        return ToolFailure(f"Error: command timed out after {timeout:g} seconds" + seen.log_note())
     except Exception as e:
-        return ToolFailure(f"Error executing command: {e}")
+        return ToolFailure(f"Error executing command: {e}" + seen.log_note())
     output = f"STDOUT:\n{cap_middle_output(stdout, _STDOUT_LIMIT)}"
     if stderr:
         output += f"\nSTDERR:\n{cap_middle_output(stderr, _STDERR_LIMIT)}"
+    output += seen.log_note(keep=TRUNCATION_NOTICE in output)
     output += f"\nReturn code: {returncode}"
     return output if returncode == 0 else ToolFailure(output)
 
@@ -1266,20 +1347,52 @@ class _OutputSoFar:
     Forwards each chunk to *forward*; stops keeping once past the stdout cap.
     """
 
-    def __init__(self, forward: OutputCallback | None = None) -> None:
+    def __init__(self, forward: OutputCallback | None = None, *, spill: bool = False) -> None:
+        self._spill = spill
+        self._log: IO[str] | None = None
+        self._log_size = 0
+        self._incomplete = False
         self._forward = forward
         self._chunks: list[str] = []
         self._size = 0
 
     def __call__(self, text: str) -> None:
+        if self._spill and not self._incomplete:
+            self._log_size += len(text.encode("utf-8"))
+            try:
+                if self._log_size > 64 * 1024 * 1024:
+                    self._incomplete = True
+                elif self._log is not None:
+                    self._log.write(text)
+                elif self._log_size > _STDERR_LIMIT:
+                    self._log = tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", prefix="drove-", suffix=".log", delete=False
+                    )
+                    self._log.writelines(self._chunks)
+                    self._log.write(text)
+            except OSError:
+                self._incomplete = True
         if self._size <= _STDOUT_LIMIT:
             self._chunks.append(text)
             self._size += len(text)
         if self._forward is not None:
             self._forward(text)
 
+    def log_note(self, *, keep: bool = True) -> str:
+        if self._log is None:
+            return "\n[Log unavailable]" if self._incomplete else ""
+        try:
+            self._log.close()
+            if not keep:
+                Path(self._log.name).unlink(missing_ok=True)
+                return ""
+        except OSError:
+            self._incomplete = True
+        label = "Partial" if self._incomplete else "Full"
+        return f"\n[{label} log: {self._log.name}]"
+
     def text(self) -> str:
-        return cap_output("".join(self._chunks), _STDOUT_LIMIT)
+        return cap_prefix("".join(self._chunks), _STDOUT_LIMIT)
 
 
 #: What one user command keeps of its output, leaving room for its framing in the cap.
@@ -1349,7 +1462,7 @@ def run_user_command(
             on_output(text)
 
     def result(returncode: int | None, status: str, note: str = "") -> UserCommandResult:
-        output = cap_output("".join(chunks), USER_COMMAND_OUTPUT_LIMIT) + note
+        output = cap_prefix("".join(chunks), USER_COMMAND_OUTPUT_LIMIT) + note
         return UserCommandResult(command, output, returncode, status, timeout)
 
     try:
@@ -1414,7 +1527,7 @@ def _run_background(
     task_id: str, command: str, timeout: float, cwd: Path, stop: threading.Event
 ) -> None:
     update: dict[str, Any]
-    seen = _OutputSoFar()
+    seen = _OutputSoFar(spill=True)
     try:
         stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
         update = {
@@ -1436,6 +1549,10 @@ def _run_background(
         }
     except Exception as e:
         update = {"status": "failed", "error": str(e)}
+    truncated = any(TRUNCATION_NOTICE in update.get(k, "") for k in ("output", "error"))
+    note = seen.log_note(keep=truncated or update["status"] != "finished")
+    if note:
+        update["output"] = update.get("output", "") + note
     update["finished_at"] = time.monotonic()
     with _background_lock:
         if task_id in _background_tasks:
@@ -1716,7 +1833,7 @@ def _iter_search_candidates(
     path: Path, *, recursive: bool, include_ignored: bool
 ) -> Iterator[Path]:
     if not recursive:
-        yield from sorted(path.iterdir(), key=lambda p: p.name)
+        yield from sorted(_shallow_entries(path, include_ignored), key=lambda p: p.name)
         return
     if not include_ignored and (git_files := _git_unignored_files(path)) is not None:
         for rel in sorted(git_files):
@@ -1782,6 +1899,38 @@ def _format_file_matches(
     return out
 
 
+def _rg_matches(files: list[Path], pattern: re.Pattern[str]) -> set[Path] | None:
+    """Prefilter approved files in batches. Python formats and verifies the hits."""
+    if len(files) < 16 or not shutil.which("rg") or pattern.flags & re.IGNORECASE:
+        return None
+    # Fall back for Python-specific constructs or non-line-local expressions.
+    if any(token in pattern.pattern for token in ("(?", "\\", "\n", "\r", "^", "$")):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "rg",
+                "--no-config",
+                "--files-with-matches",
+                "--null",
+                "--text",
+                "--max-filesize",
+                str(_SEARCH_MAX_FILE_BYTES),
+                "-e",
+                pattern.pattern,
+                "--",
+                *(str(p) for p in files),
+            ],
+            capture_output=True,
+            timeout=_GIT_LIST_TIMEOUT,
+        )
+    except OSError, ValueError, subprocess.TimeoutExpired:
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    return {Path(os.fsdecode(raw)) for raw in proc.stdout.split(b"\0") if raw}
+
+
 def _search_files(args: dict[str, Any], context: ToolContext) -> str:
     path = _path_arg(args, context, ".")
     name_pattern = args.get("name_pattern")
@@ -1816,19 +1965,36 @@ def _search_files(args: dict[str, Any], context: ToolContext) -> str:
     used = skipped = outside = 0
     truncated = False
     try:
-        for p in _iter_search_candidates(
+        candidates = _iter_search_candidates(
             path, recursive=recursive, include_ignored=include_ignored
-        ):
-            # The name is checked first, so non-matching files are never opened.
-            if name_pattern and not fnmatch.fnmatch(p.name, name_pattern):
-                continue
-            if not p.is_file():
-                continue
-            rel = str(p.relative_to(path))
-            if matcher is not None:
-                if context.read_roots is not None and not _within_roots(p, context.read_roots):
+        )
+
+        def approved() -> Iterator[Path]:
+            nonlocal outside
+            for candidate in candidates:
+                if name_pattern and not fnmatch.fnmatch(candidate.name, name_pattern):
+                    continue
+                if (
+                    matcher
+                    and context.read_roots is not None
+                    and not _within_roots(candidate, context.read_roots)
+                ):
                     outside += 1
                     continue
+                if candidate.is_file():
+                    yield candidate
+
+        def matching() -> Iterator[Path]:
+            if matcher is None:
+                yield from approved()
+                return
+            for batch in batched(approved(), 128):
+                hits = _rg_matches(list(batch), matcher)
+                yield from (p for p in batch if hits is None or p in hits)
+
+        for p in matching():
+            rel = str(p.relative_to(path))
+            if matcher is not None:
                 content = _searchable_text(p)
                 if content is None:
                     skipped += 1

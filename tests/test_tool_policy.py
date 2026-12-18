@@ -65,10 +65,11 @@ def test_cap_is_measured_in_utf8_bytes_including_the_notice(char: str) -> None:
     capped = cap_output(char * (TOOL_OUTPUT_LIMIT + 1))
 
     assert len(capped.encode("utf-8")) <= TOOL_OUTPUT_LIMIT
-    assert capped.endswith(TRUNCATION_NOTICE)
-    body = capped.removesuffix(TRUNCATION_NOTICE)
+    start, end = capped.split(TRUNCATION_NOTICE + "\n")
+    assert len(start) / (len(start) + len(end)) == pytest.approx(0.6, abs=0.001)
+    body = start + end
     assert set(body) == {char}  # no broken multibyte character at the cut
-    assert len(body.encode()) > TOOL_OUTPUT_LIMIT - len(TRUNCATION_NOTICE.encode()) - 4
+    assert len(body.encode()) > TOOL_OUTPUT_LIMIT - len(TRUNCATION_NOTICE.encode()) - 8
 
 
 def test_text_exactly_at_the_limit_is_kept_whole() -> None:
@@ -636,3 +637,19 @@ def test_explore_codebase_follows_read_policy(tree) -> None:
     assert outside_dec.prompt
     assert outside_dec.grant == Grant("explore_codebase", directory=str(tree["outside"]))
     assert decide("explore_codebase", json.dumps({"question": "Where is main?"}), remote_ctx).prompt
+
+
+def test_command_groups_are_exact_local_and_scoped(tree):
+    from drove.tool_policy import command_grants
+
+    cwd = tree["cwd"]
+    groups = ["git", "ruff"]
+    grants = command_grants(cwd, groups, False)
+    ctx = context(cwd, grants=grants)
+    for command in ("git diff --stat", "git status", "ruff check ."):
+        assert not decide("shell_execute", json.dumps({"command": command}), ctx).prompt
+    for command in ("pytest", "git status; echo boom", "ruff check --fix", "git diff --output=x"):
+        assert decide("shell_execute", json.dumps({"command": command}), ctx).prompt
+    assert decide("shell_execute", '{"command":"git status","workdir":".."}', ctx).prompt
+    assert not command_grants(cwd, groups, True)
+    assert command_grants(cwd, ["pytest"], False)

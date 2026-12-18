@@ -1,0 +1,88 @@
+"""One verification decision at the end of each tool-using turn."""
+
+import asyncio
+import json
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from drove.snapshots import SnapshotError, SnapshotStore
+from drove.tools import ToolFailure, check_file_syntax, resolve_edited_path
+
+
+def _verification_command(call: dict[str, str]) -> bool:
+    if call["name"] != "shell_execute":
+        return False
+    try:
+        args = json.loads(call["arguments"])
+    except ValueError:
+        return False
+    if not isinstance(args, dict) or args.get("background"):
+        return False
+    return bool(
+        re.search(
+            r"(?:^|&&|;|\|\|)\s*(?:uv run |poetry run |python[0-9.]* -m )?"
+            r"(?:pytest|unittest|ruff check|mypy|go test|cargo (?:test|check)"
+            r"|make (?:test|check|lint)"
+            r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check)(?:\s|$)",
+            str(args.get("command", "")),
+        )
+    )
+
+
+@dataclass
+class TurnVerification:
+    touched: set[Path] = field(default_factory=set)
+    needs_check: bool = False
+
+    async def execute(
+        self,
+        call: dict[str, str],
+        run: Callable[[], Awaitable[str]],
+        cwd: Path,
+        snapshots: SnapshotStore | None,
+    ) -> str:
+        """Observe only approved operations, in their actual execution order."""
+        if call["name"] != "shell_execute":
+            result = await run()
+            if not isinstance(result, ToolFailure):
+                path = resolve_edited_path(call["name"], call["arguments"], cwd)
+                if path is not None:
+                    self.touched.add(path)
+                    self.needs_check = True
+            return result
+        if _verification_command(call):
+            result = await run()
+            # A failing test ran too. Permission errors and invalid arguments did not.
+            if not isinstance(result, ToolFailure) or "\nReturn code:" in result:
+                self.needs_check = False
+            return result
+        if self.needs_check or snapshots is None or snapshots.disabled:
+            return await run()
+        try:
+            before = await asyncio.to_thread(snapshots.workspace_version)
+        except SnapshotError, OSError:
+            return await run()
+        result = await run()
+        try:
+            self.needs_check = before != await asyncio.to_thread(snapshots.workspace_version)
+        except SnapshotError, OSError:
+            pass
+        return result
+
+    async def reminder(self) -> str | None:
+        if self.touched:
+            errors = await asyncio.to_thread(
+                lambda: [
+                    error for path in sorted(self.touched) if (error := check_file_syntax(path))
+                ]
+            )
+            if errors:
+                return "[Automated syntax check] " + " ".join(errors)
+        if self.needs_check:
+            return (
+                "[Verification] Files changed without a subsequent check. "
+                "Run a focused check if permitted, or explain what remains unverified."
+            )
+        return None

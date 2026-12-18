@@ -147,8 +147,8 @@ def test_large_output_on_both_streams_does_not_deadlock() -> None:
     # Both pipes are drained to the end (the command exits 0), but only a capped
     # share of each stream is kept.
     assert result.endswith("Return code: 0")
-    assert result.count("o") >= 30_000
-    assert result.count("e") >= 10_000
+    assert result.count("o") >= 13_000
+    assert result.count("e") >= 6_000
     assert result.count(TRUNCATION_NOTICE) == 2
     assert len(result.encode()) <= TOOL_OUTPUT_LIMIT
 
@@ -179,7 +179,7 @@ def test_file_content_that_starts_with_error_is_not_a_failure(tmp_path: Path) ->
 
     result = execute_tool("read_file", json.dumps({"path": str(path)}))
 
-    assert result == "1| Error: this is just file content"
+    assert result == "1| Error: this is just file content\n[total lines: 1]"
     assert not isinstance(result, ToolFailure)
 
 
@@ -446,7 +446,7 @@ def test_read_file_defaults_to_200_lines_and_says_where_to_continue(tmp_path: Pa
     )
     assert first.endswith("[more lines: showing 1-200 of 500; continue with offset=200]")
     assert second.startswith("201| line 200\n")
-    assert tail.endswith("500| line 499\n")
+    assert tail.endswith("500| line 499\n[total lines: 500]")
 
 
 def test_read_file_bounds_a_single_huge_line(tmp_path: Path) -> None:
@@ -456,7 +456,7 @@ def test_read_file_bounds_a_single_huge_line(tmp_path: Path) -> None:
     result = execute_tool("read_file", json.dumps({"path": str(path)}))
 
     assert _within_cap(result)
-    assert result.endswith(TRUNCATION_NOTICE)
+    assert TRUNCATION_NOTICE in result and result.endswith("[total lines: 1]")
 
 
 @pytest.mark.parametrize(
@@ -515,7 +515,8 @@ def test_relative_paths_resolve_against_the_context_cwd(tmp_path: Path) -> None:
     context = ToolContext(cwd=tmp_path, read_roots=(tmp_path.resolve(),))
 
     assert (
-        execute_tool("read_file", json.dumps({"path": "here.txt"}), context=context) == "1| found"
+        execute_tool("read_file", json.dumps({"path": "here.txt"}), context=context)
+        == "1| found\n[total lines: 1]"
     )
 
 
@@ -1257,6 +1258,10 @@ def test_search_and_list_skip_regenerable_and_gitignored_dirs_and_support_regex(
         ".venv" in ln or "node_modules" in ln or "build_out" in ln for ln in listed.splitlines()
     )
 
+    shallow = execute_tool("list_files", json.dumps({"path": str(repo)}))
+    assert shallow.splitlines() == [".gitignore", "src/"]
+    assert _search(repo, recursive=False) == ".gitignore"
+
     # Regex query with line numbers
     regex_hits = _search(repo, content_query=r"def\s+run_\w+", case_sensitive=False)
     assert regex_hits == "src/core.py:1: def run_agent():"
@@ -1355,3 +1360,65 @@ def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell(
     for _ in range(5):
         assert shell_guard.check("shell_execute", '{"command": "pytest"}') is None
         shell_guard.record("shell_execute", '{"command": "pytest"}', failed=False)
+
+
+def test_ruff_diagnostics_are_opt_in_and_never_fix_files(tmp_path):
+    args = json.dumps({"path": "example.py", "content": "import os\n"})
+    ctx = ToolContext(cwd=tmp_path)
+    assert "F401" not in execute_tool("write_file", args, context=ctx)
+    ctx.ruff_check = True
+    assert "F401" in execute_tool("write_file", args, context=ctx)
+    edit = json.dumps({"path": "example.py", "old_string": "os", "new_string": "sys"})
+    assert "F401" in execute_tool("edit_file", edit, context=ctx)
+    assert (tmp_path / "example.py").read_text() == "import sys\n"
+
+
+def test_stale_read_refuses_edit_until_reread(tmp_path):
+    ctx = ToolContext(cwd=tmp_path)
+    target = tmp_path / "module.py"
+    target.write_text("x = 1\n")
+    read = '{"path":"module.py"}'
+    edit = '{"path":"module.py","old_string":"x = 1","new_string":"x = 2"}'
+    execute_tool("read_file", read, context=ctx)
+    target.write_text("x = 1\ny = 3\n")
+    assert "changed since" in execute_tool("edit_file", edit, context=ctx)
+    assert "changed since" in execute_tool("write_file", read, context=ctx)
+    assert target.read_text() == "x = 1\ny = 3\n"
+    execute_tool("read_file", read, context=ctx)
+    assert "Successfully" in execute_tool("edit_file", edit, context=ctx)
+    assert target.read_text() == "x = 2\ny = 3\n"
+
+
+def test_shell_spills_complete_private_log(tmp_path):
+    cmd = _python("print('first' + 'x'*90000 + 'last')")
+    result = execute_tool(
+        "shell_execute", json.dumps({"command": cmd}), context=ToolContext(cwd=tmp_path)
+    )
+    assert TOOL_OUTPUT_LIMIT == 20480 and _within_cap(result)
+    path = Path(result.split("[Full log: ")[1].rsplit("]", 1)[0])
+    try:
+        assert path.stat().st_mode & 0o077 == 0
+        assert path.read_text() == "first" + "x" * 90000 + "last\n"
+    finally:
+        path.unlink()
+
+
+def test_search_fast_path_and_fallback_agree(tmp_path, monkeypatch):
+    for i in range(20):
+        (tmp_path / f"item{i}").write_text(f"value {i}\n")
+    args = json.dumps({"content_query": "value 1[0-9]", "regex": True})
+    ctx = ToolContext(cwd=tmp_path)
+    fast = execute_tool("search_files", args, context=ctx)
+    monkeypatch.setattr(tools.shutil, "which", lambda name: None)
+    assert fast == execute_tool("search_files", args, context=ctx)
+    assert len(fast.splitlines()) == 10
+
+
+@pytest.mark.parametrize(
+    "text,offset,total", [("", 0, 0), ("one\ntwo", 1, 2), ("one\ntwo\n", 9, 2)]
+)
+def test_read_file_totals_at_eof(tmp_path, text, offset, total):
+    path = tmp_path / "data"
+    path.write_text(text)
+    result = execute_tool("read_file", json.dumps({"path": str(path), "offset": offset}))
+    assert result.endswith(f"[total lines: {total}]")

@@ -19,9 +19,9 @@ the command; subcommand options follow it.
 | `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--profile`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
 | `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
-| `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--dangerously-skip-permissions` |
+| `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--accept-edits`, `--dangerously-skip-permissions` |
 | `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |
-| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -250,10 +250,12 @@ A new `drove chat` conversation starts with one system message. It holds, in ord
 1. the `--system` text, if given;
 2. an environment block: working directory, git root, OS and date (turn it off
    with `chat_environment_context = false`);
-3. your own instructions from `AGENTS.md` beside the config file
+3. built-in coding guidelines, unless disabled with `--no-coding-prompt` or
+   `chat_coding_prompt = false`;
+4. your own instructions from `AGENTS.md` beside the config file
    (`~/.config/drove/AGENTS.md` by default), always loaded when present;
-4. the project's instruction files, only if you agree;
-5. a `# Skills` list, one line per skill (see [Custom commands and
+5. the project's instruction files, only if you agree;
+6. a `# Skills` list, one line per skill (see [Custom commands and
    skills](#custom-commands-and-skills)).
 
 Project instruction files are looked up from the git root (or the working
@@ -567,8 +569,8 @@ the full output of every tool entry in the transcript, and again to fold them al
 the choice lasts for the rest of the run, so new calls and sessions loaded with
 `/sessions` open the same way; it is not saved between launches. To open just one
 entry, Tab to its title and press Enter, or click the title (which moves focus to it). Expanded, a finished entry
-shows its arguments and exactly the result the model received, capped at 64 KiB and
-ending in `… [output truncated]` when it was cut. A running `shell_execute` shows its
+shows its arguments and the result, capped at 20 KiB. A truncation notice marks
+where content was omitted. A running `shell_execute` shows its
 raw output from the start as it arrives, under **Output so far**, up to the same
 limit; past it, the last few lines appear below so progress stays visible. The
 model's result, which adds the `STDOUT:`/`STDERR:` sections and return code,
@@ -581,7 +583,7 @@ Tool confirmations dock inline directly above the composer so the conversation
 transcript stays visible and scrollable while you decide. Shortcuts are **y**
 (allow once), **n** or **Esc** (deny once), **s** (allow this scope for the
 session), **a** (save this scope), and **g** (allow all tools for this chat).
-`write_file` approvals and completed entries include a unified diff preview
+`write_file` and `edit_file` approvals and completed entries include a unified diff preview
 against any existing regular UTF-8 file inside the working directory alongside
 the exact literal arguments; paths outside the working directory or traversing
 symlinks show only the proposed content without probing disk.
@@ -620,11 +622,11 @@ changing one in this editor overrides it for this conversation only, and a new
 conversation restores the saved default.
 Later **Allow for session** or **Allow always** approvals (directory, origin or exact
 shell command) join the active rules; **Allow always** also updates the saved config.
-Write rules exist only in the editor; `write_file` approvals are never saved.
+The rule editor keeps file write approvals in the current conversation only.
 
 What asks for approval by default (before editor overrides or Allow all):
 
-- `read_file`, `list_files` and `search_files` run without asking inside the
+- `read_file`, `list_files`, `search_files` and `explore_codebase` run without asking inside the
   directory `drove chat` was started in and inside the directory of each skill
   listed to the model, and ask for anything outside them. Paths are
   resolved first, so `..`, `~` and symlinks that lead out ask too; a recursive search or
@@ -632,12 +634,12 @@ What asks for approval by default (before editor overrides or Allow all):
   talks to a server that is not this machine (`--endpoint`, or `--host` other than
   `localhost`/a loopback address), every read asks, once per call.
 - `shell_execute` asks unless the exact command has a session or saved grant for the
-  chat's working directory. The dialog shows the command and directory covered by
+  resolved command directory (`workdir` defaults to the chat directory). The dialog shows the command and directory covered by
   **s**/**a**. Surrounding spaces, tabs and newlines are removed before approval
   and execution; all remaining characters must match, including shell operators.
   Background calls follow the same rule; timeout and background settings do not
   change the command scope. A grant never covers another directory or a subdirectory.
-- `write_file` asks on every call. The inline prompt offers allow once, deny once or
+- `write_file` and `edit_file` ask on every call by default. The inline prompt offers allow once, deny once or
   allow all tools for this chat.
 - `fetch_url` asks once per origin: scheme, host and port, so `https://example.com`
   does not cover `http://example.com` or `https://example.com:8443`. It fetches only
@@ -656,6 +658,32 @@ are ignored. Shell grants apply with both local and remote endpoints, so the out
 of an approved command may be sent to a remote model. An approved command can still
 behave differently if files or programs it uses change (for example, `make test`).
 
+For trusted projects, you can grant groups of exact commands in your Drove
+config. Use the resolved working directory as the key. These grants apply
+only to local endpoints in that exact directory.
+
+```toml
+[chat_command_groups]
+"/home/me/project" = ["git", "ruff"]
+```
+
+- `git` allows `git status` with or without `--short`, plus `git diff` alone
+  or with one of `--stat`, `--check`, `--cached`, or `--staged`.
+- `ruff` allows `ruff check` and `ruff format --check`, optionally followed by `.`.
+- `pytest` separately enables `pytest` and `python -m pytest`, with or without
+  `-q`. Only enable this for trusted code. Tests run with your permissions.
+
+Other arguments and shell operators still require approval. Git and Ruff
+can use project configuration, including external commands or fixes.
+
+**`--accept-edits` auto-approves workspace file edits on a local endpoint.** With it,
+`write_file` and `edit_file` calls whose resolved target stays inside the working
+directory run without asking, while writes outside the working directory, shell
+commands, remote endpoints and URL fetches continue to prompt as usual. Use `/plan`
+(or `--plan`) to enter read-only planning mode, where `write_file`, `edit_file` and
+`shell_execute` are blocked while `read_file`, `search_files`, `list_files`,
+`explore_codebase` and `todo_write` remain available.
+
 **`--dangerously-skip-permissions` skips every approval prompt above.** With it, the
 model can run shell commands, write or overwrite files, read outside the working
 directory and fetch HTTP(S) URLs, internal addresses included, without asking.
@@ -668,11 +696,38 @@ loading a session, it saves nothing to `allowed_tools`, and the chat header show
 **⚠ permissions off** (shortened to **UNSAFE** in narrow terminals) for as long as
 it is on. Start `drove chat` without the flag to be asked again.
 
-Limits: every tool result is cut to 64 KiB with an `… [output truncated]` notice before
-it reaches the model or a saved session. `read_file` returns 200 lines unless `limit`
-says otherwise and ends with the `offset` to continue from. `search_files` matches the
-file name first and skips content in files over 1 MiB, binary or non-UTF-8 files. Shell
-timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
+Tool results are capped at 20 KiB. Long shell output keeps the beginning and
+end of each stream so the model can see final errors. Truncated shell results
+include a private temporary log path for the interleaved output. Logs can
+contain secrets. Remove them when finished. Output beyond 64 MiB per command
+is omitted from the log and the path is labelled partial. Reading a log
+outside the workspace requires the usual read approval.
+
+`read_file` returns up to 200 numbered lines by default and accepts inclusive,
+1-based `start_line` and `end_line` ranges. It reports the file's line count
+even for empty files and reads that reach the end. A trailing `+` marks a
+lower bound when the scan reaches 100,000 additional lines. Omit the line
+numbers and count footer from `edit_file` replacements.
+If a file changes after the last read or edit in the session, read it again
+before retrying a refused edit. Both edit tools check Python, JSON and TOML
+syntax. When the model tries to finish, Drove checks edited files again.
+It sends at most one follow-up per turn, prioritizing syntax errors. If edits
+have no subsequent recognized check, it asks the model to run a focused check
+or explain what remains unverified. A failed check still counts as an attempt.
+This reminder does not grant permission to execute commands.
+
+With snapshots enabled, the TUI, ACP and headless chat also compare file
+metadata before and after foreground shell commands to detect edits. This uses
+the snapshot file selection rules and creates no extra undo commits. Changes
+made later by background jobs can go undetected. Test command recognition is
+heuristic, so custom checks may still trigger a reminder.
+
+Set `chat_ruff_check = true` to include Ruff diagnostics for Python when Ruff is on PATH. `search_files`
+supports regex matches with surrounding lines and respects Git ignore rules.
+For batches of files, Drove can use ripgrep (`rg`) to find candidates. Python
+handles unsupported patterns and formats the matches.
+
+Shell timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
 anything still running in it when the command ends or times out is killed: use
 `"background": true` for long-running jobs. At most four background tasks run at once
 under the same timeout; their results stay available to `check_background_task` for ten
@@ -699,7 +754,7 @@ the conversation.
 ### Undo file changes: /undo and /diff
 
 Before each message you send, `drove chat` snapshots the files in its working
-directory, so you can take back what the model's `write_file` and
+directory, so you can take back what the model's `write_file`, `edit_file` and
 `shell_execute` calls changed:
 
 - `/undo` restores the files to how they were before your last message, rewinds
@@ -758,7 +813,7 @@ tool's runner, not your login shell, so aliases and shell-specific syntax are
 unavailable), with stdin read from `/dev/null`. The transcript shows the command
 and its output as it arrives; **Esc** stops it and kills everything it started.
 It is stopped after 600 seconds. The command line, its exit status and its
-output (stdout and stderr interleaved, capped at 60 KiB per command and 64 KiB
+output (stdout and stderr interleaved, capped at 19 KiB per command and 20 KiB
 together) are added in front of your **next message**, not sent on their own;
 the status row counts outputs waiting to go. Failed and timed-out commands are
 shared too; a command you stop with Esc is not. `/new`, `/clear`, a new-chat
@@ -836,16 +891,19 @@ stops it and leaves the conversation unchanged. `/compact` requires the current
 reply to finish or stop. A failed or empty summary leaves the conversation unchanged
 and pauses queued messages.
 
-Chat compacts automatically by default, once the context reaches 80% of the model's
-context length. `/autocompact off` disables it, `/autocompact on` turns it back on,
+By default, at 70% context use, chat tries to replace older bulky tool results
+with short descriptions. It keeps the latest six results intact and archives
+the originals in the session. If the estimated context would still reach 85%,
+chat requests a summary instead. A lower custom summary threshold also moves
+the first masking attempt down to that threshold. `/autocompact off` disables it, `/autocompact on` turns it back on,
 `/autocompact 0.8` or `/autocompact 80%` turns it on at that threshold (as does
 `/autocompact on 75%`), and `/autocompact` with no arguments shows the current setting.
 The choice is saved to `tui_auto_compact` (default `true`) and
-`tui_auto_compact_threshold` (default `0.8`) in [Configuration](configuration.md), so it
+`tui_auto_compact_threshold` (default `0.85`) in [Configuration](configuration.md), so it
 applies to every later chat session and to `drove chat -p` (unless a
 `DROVE_TUI_AUTO_COMPACT` or `DROVE_TUI_AUTO_COMPACT_THRESHOLD` environment variable
 overrides it); to change it outside a chat, run `drove config tui_auto_compact false`. It is
-checked at two points:
+checked during and after replies.
 
 - **During a reply**, after each round of tool calls: when the last reported usage plus
   an estimate of the new tool output (about four characters per token) reaches that
@@ -856,7 +914,7 @@ checked at two points:
   of the conversation's text. If the summary fails or comes back empty, the reply carries
   on uncompacted and auto-compaction stays off until the reply ends. Esc during the
   summary stops the reply.
-- **After a reply** whose reported usage reaches the threshold, chat runs `/compact`
+- **After a reply** that still exceeds the threshold after masking, chat runs `/compact`
   before sending any queued message.
 - **When the endpoint rejects a request as longer than the context**, chat summarises
   everything up to your message for this turn, including the latest tool results, and
@@ -899,7 +957,8 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   if it needs no approval (for example, reads in the working directory with a local
   endpoint), a saved `allowed_tools` grant covers it, or
   `--dangerously-skip-permissions` is set. That means, without the flag:
-  `write_file` is always denied (it cannot be saved as a grant), `shell_execute` runs
+  `write_file` and `edit_file` require `--accept-edits` and a local endpoint
+  for writes inside the workspace. Other writes are denied. `shell_execute` runs
   only commands saved with **a** for the exact command and working directory, and
   every read is denied with a remote endpoint. A `fetch_url` redirect to an origin
   without a grant is refused the same way.
@@ -926,6 +985,39 @@ waits for any other tool to finish (stderr says so), keeps its real result, and 
 further calls or model requests. An interrupted or failed
 run still saves what it has, with every tool call given a result, so `-r` can
 continue it.
+
+### Coding benchmark
+
+From a source checkout with a running local server, run
+`uv run python scripts/bench_chat.py MODEL`. Each task starts with a fresh
+temporary directory. The two built-in checks compare Python syntax trees
+without executing generated code. Each JSON line reports the outcome, tool
+calls and endpoint-reported token usage. A failed check exits nonzero.
+
+For SWE-bench Lite, supply `--instances cases.jsonl --snapshots DIR`.
+Each line needs `instance_id` and `problem_statement`. Put clean source trees
+at the corresponding base commits in `DIR/INSTANCE_ID`, without symlinks.
+The runner copies each tree, allows local file edits and produces UTF-8
+unified diffs in `model_patch`. Use the SWE-bench evaluator to score those
+predictions. Generating a patch alone does not establish a pass.
+The default per-task timeout is 300 seconds. Set `--timeout SECONDS` for
+slower models. Shell calls receive no approval.
+Set `--context-length TOKENS` to match a fixed server context window. Automatic
+compaction is enabled. Results list compaction events and include usage
+reported for summary requests.
+
+To score predictions, use complete SWE-bench Lite instance records including
+the test patch and grading fields. The scorer uses Docker and the official
+SWE-bench harness. Run it on a machine prepared for executing untrusted code.
+
+```bash
+uv run python scripts/bench_chat.py MODEL --instances cases.jsonl --snapshots DIR > predictions.jsonl
+uv run --script scripts/score_chat.py cases.jsonl predictions.jsonl evaluation
+```
+
+Use a new output directory for each run. `evaluation/scores.json` pairs test
+outcomes with usage and call counts. Empty patches, infrastructure errors and
+failed tests are reported separately. Any unsolved task exits nonzero.
 
 ## Chat presentation and copying
 
@@ -1137,12 +1229,14 @@ ID and working directory.
 
 The same tool policy and automatic compaction settings apply as in headless
 chat. The client can approve or deny calls, grant eligible scopes for the
-session, or save them to `allowed_tools`. File writes require approval each
-time. Only connect trusted clients. A client can launch stdio MCP servers
+session, or save them to `allowed_tools`. File writes require approval unless
+the client grants workspace writes or full permissions. In `/plan on` mode the
+agent blocks edits, shell commands and MCP calls, including `bb-bridge`. Only connect trusted clients. A client can launch stdio MCP servers
 as your user, and tools from the server named `bb-bridge` run automatically.
 Other MCP tools ask before each call unless you approve that tool for the
-session. bb’s full permission mode passes `--dangerously-skip-permissions`
-after `acp`, allowing all tool calls without confirmation. Use it only in
+session. bb’s workspace-write mode passes `--accept-edits`, and bb’s full
+permission mode passes `--dangerously-skip-permissions`
+after `acp`, allowing all tool calls without confirmation. Use full mode only in
 an isolated environment.
 
 ### Slash commands in ACP
@@ -1162,6 +1256,7 @@ one so the updated agent can advertise its commands.
 | `/thinking` | Pass `on` or `off` to control model thinking. Use `show` or `hide` to control future thought chunks sent to this client. |
 | `/skills` | List enabled skills. Use `/skills project` to enable this project’s commands and skills for this connection. |
 | `/permissions` | Show approval mode and the number of active grants. |
+| `/plan` | Toggle or set (`on` / `off`) read-only planning mode, blocking file edits and shell commands. |
 | `/save`, `/rename NAME` | Save or rename the Drove session. The client manages its own thread title. |
 
 The terminal chat aliases for these commands work here too (`/status`, `/perms`,

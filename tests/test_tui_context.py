@@ -69,7 +69,7 @@ async def test_meter_shows_usage_and_threshold_with_exact_counts_in_tooltip_and_
         await reply(app, pilot)
         assert meter(app).has_class("visible")
         text = meter(app).render().plain
-        assert text == "ctx 40% / 80%"
+        assert text == "ctx 40% / 85%"
         assert meter(app).tooltip == "3,200 / 8,000 tokens"
         assert not meter(app).has_class("warn")
         assert "Context: 3,200 / 8,000 tokens (40%)" in app._details_text()
@@ -104,7 +104,7 @@ async def test_reply_updates_the_window_in_the_open_chat(tmp_path, monkeypatch):
         assert "23,907 / 64,000" in app.query_one("#pane-context", Label).render().plain
         assert meter(app).tooltip == "23,907 / 64,000 tokens"
         assert "23,907 / 64,000 tokens (37%)" in app._details_text()
-        remaining_to_threshold = 51_200 - 23_907
+        remaining_to_threshold = 54_400 - 23_907
         assert not app._should_auto_compact(pending=remaining_to_threshold - 1)
         assert app._should_auto_compact(pending=remaining_to_threshold)
 
@@ -203,7 +203,7 @@ async def test_meter_fits_beside_the_header_controls(tmp_path, monkeypatch, size
 
 @pytest.mark.parametrize(
     ("used", "warn"),
-    [(749, False), (750, True), (790, True), (800, True), (1000, True), (1300, True)],
+    [(749, False), (799, False), (800, True), (850, True), (1000, True), (1300, True)],
 )
 async def test_near_full_context_is_marked_and_overflow_keeps_real_counts(
     tmp_path, monkeypatch, used, warn
@@ -215,7 +215,7 @@ async def test_near_full_context_is_marked_and_overflow_keeps_real_counts(
         await reply(app, pilot)
         assert meter(app).has_class("warn") is warn
         # Near full, the warning is spelled out, not carried by colour alone.
-        assert meter(app).render().plain == f"ctx {used / 1000:.0%} / 80%"
+        assert meter(app).render().plain == f"ctx {used / 1000:.0%} / 85%"
         assert meter(app).tooltip == f"{used:,} / 1,000 tokens"
         assert f"({used / 1000:.0%})" in app._details_text()
 
@@ -260,7 +260,7 @@ async def test_known_zero_usage_is_shown(tmp_path, monkeypatch):
     async with app.run_test() as pilot:
         await reply(app, pilot)
         assert meter(app).has_class("visible")
-        assert meter(app).render().plain == "ctx 0% / 80%"
+        assert meter(app).render().plain == "ctx 0% / 85%"
 
 
 async def test_each_reply_replaces_usage_and_stays_visible_while_streaming(tmp_path, monkeypatch):

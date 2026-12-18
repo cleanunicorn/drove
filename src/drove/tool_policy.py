@@ -21,7 +21,7 @@ from typing import Any, TypeGuard
 import httpx
 
 #: Every tool result is cut to this many UTF-8 bytes, notice included.
-TOOL_OUTPUT_LIMIT = 64 * 1024
+TOOL_OUTPUT_LIMIT = 20 * 1024
 TRUNCATION_NOTICE = "\n… [output truncated]"
 
 READ_TOOLS = frozenset({"read_file", "list_files", "search_files", "explore_codebase"})
@@ -37,7 +37,7 @@ def normalize_command(command: str) -> str:
     return command.strip(" \t\n")
 
 
-def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
+def cap_prefix(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     """Cut *text* to at most *limit* UTF-8 bytes, ending with a truncation notice.
 
     Keeps the type of *text* (a :class:`~drove.tools.ToolFailure` stays one), never
@@ -46,9 +46,16 @@ def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     data = text.encode("utf-8", errors="surrogatepass")
     if len(data) <= limit:
         return text
-    keep = max(limit - len(TRUNCATION_NOTICE.encode("utf-8")), 0)
+    if limit < len(TRUNCATION_NOTICE.encode()):
+        return type(text)(data[: max(0, limit)].decode("utf-8", errors="ignore"))
+    keep = limit - len(TRUNCATION_NOTICE.encode())
     head = data[:keep].decode("utf-8", errors="ignore")
     return type(text)(head + TRUNCATION_NOTICE)
+
+
+def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
+    """Keep the start and end of complete observations, including final diagnostics."""
+    return cap_middle_output(text, limit)
 
 
 def cap_middle_output(text: str, limit: int = TOOL_OUTPUT_LIMIT, *, head_ratio: float = 0.6) -> str:
@@ -59,7 +66,7 @@ def cap_middle_output(text: str, limit: int = TOOL_OUTPUT_LIMIT, *, head_ratio: 
     marker = f"{TRUNCATION_NOTICE}\n"
     marker_bytes = len(marker.encode("utf-8"))
     if limit <= marker_bytes:
-        return cap_output(text, limit)
+        return cap_prefix(text, limit)
     budget = limit - marker_bytes
     head_len = int(budget * head_ratio)
     tail_len = budget - head_len
@@ -252,6 +259,32 @@ def parse_grant(token: str) -> Grant | None:
             return None
         return Grant(tool, origin=origin, internal=data.get("internal") is True)
     return None
+
+
+# Expand groups into exact grants so the editor can revoke individual commands.
+_COMMAND_GROUPS = {
+    "git": (
+        "git status",
+        "git status --short",
+        "git diff",
+        "git diff --stat",
+        "git diff --check",
+        "git diff --cached",
+        "git diff --staged",
+    ),
+    "ruff": ("ruff check", "ruff check .", "ruff format --check", "ruff format --check ."),
+    "pytest": ("pytest", "pytest -q", "python -m pytest", "python -m pytest -q"),
+}
+
+
+def command_grants(cwd: Path, groups: Iterable[str], remote: bool) -> frozenset[Grant]:
+    if remote:
+        return frozenset()
+    return frozenset(
+        Grant("shell_execute", directory=str(cwd), command=cmd)
+        for group in groups
+        for cmd in _COMMAND_GROUPS.get(group, ())
+    )
 
 
 def parse_grants(tokens: Iterable[str]) -> frozenset[Grant]:

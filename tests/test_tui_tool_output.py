@@ -77,7 +77,7 @@ async def test_ctrl_o_shows_all_200_lines_of_every_entry_then_folds_them(tmp_pat
         composer = app.query_one(ChatInput)
         composer.insert("half-written draft")
         entries = list(app.query(ToolCallEntry))
-        # Folded entries don't build their 64 KiB bodies until first opened.
+        # Folded entries don't build their 20 KiB bodies until first opened.
         assert all(body(entry).render().plain == "" for entry in entries)
 
         await pilot.press("ctrl+o")
@@ -275,7 +275,7 @@ async def test_expanded_result_is_what_the_model_received_with_the_truncation_no
         await pilot.press("ctrl+o")
         await pilot.pause()
         sent = requests[1][-1]["content"]
-        assert sent.endswith(TRUNCATION_NOTICE)
+        assert TRUNCATION_NOTICE in sent
         assert len(sent.encode()) <= TOOL_OUTPUT_LIMIT
         assert entry.result == sent
         assert body(entry).render().plain == f"$ make test\n{sent}"

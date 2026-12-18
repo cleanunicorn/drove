@@ -231,15 +231,16 @@ def describe_model(config: Config, name: str, primary: Path) -> ModelSpec | None
         ctx = total_ctx or FALLBACK_CONTEXT
         known_ctx = total_ctx if total_ctx and total_ctx > 0 else None
         reasoning = any(m in (mlx_template or "") for m in _REASONING_MARKERS)
-        # The MLX worker is text-only: it neither parses tool calls nor accepts
-        # image parts, whatever the template or processor files suggest.
+        tool_call = any(m in (mlx_template or "") for m in _TOOL_MARKERS)
+        # The MLX worker parses <think> and <tool_call> tags for templates that use them,
+        # while staying text-only (image/audio parts are rejected).
         return ModelSpec(
             id=name,
             name=f"{name} (drove)",
             context_window=ctx,
             max_output=_output_budget(ctx),
             vision=False,
-            tool_call=False,
+            tool_call=tool_call,
             reasoning=reasoning,
             known_context_window=known_ctx,
         )

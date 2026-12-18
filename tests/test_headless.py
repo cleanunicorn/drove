@@ -615,3 +615,43 @@ def test_headless_auto_compaction_masks_older_observations_before_llm_summary(
     assert c7_tool["content"] == "x" * 2000
     saved = latest_session(tmp_path / "sessions", "m")
     assert saved is not None and saved.compactions[0]["kind"] == "tools"
+
+
+def test_doom_loop_breaker_intercepts_third_identical_failing_call(env) -> None:
+    bad_edit = {"path": "missing.py", "old_string": "a", "new_string": "b"}
+    stream = FakeStream(
+        _call("edit_file", bad_edit, "c1"),
+        _call("edit_file", bad_edit, "c2"),
+        _call("edit_file", bad_edit, "c3"),
+        _text("Stopped looping"),
+    )
+    result = _invoke(env, stream, "m", "-p", "fix missing", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    third_tool_msg = stream.requests[3][-1]["content"]
+    assert "Loop detected" in third_tool_msg
+
+
+def test_pre_stop_syntax_gate_nudges_once_when_edited_file_has_syntax_error(env) -> None:
+    work = env["work"]
+    target = work / "calc.py"
+    target.write_text("def calc():\n    return 1\n")
+    stream = FakeStream(
+        _call(
+            "edit_file",
+            {"path": "calc.py", "old_string": "return 1", "new_string": "return ("},
+            "c1",
+        ),
+        _text("Done!"),  # premature stop while calc.py has a syntax error
+        _call(
+            "edit_file",
+            {"path": "calc.py", "old_string": "return (", "new_string": "return (1 + 2)"},
+            "c2",
+        ),
+        _text("Fixed syntax and done!"),
+    )
+    result = _invoke(env, stream, "m", "-p", "update calc", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    assert result.stdout == "Fixed syntax and done!\n"
+    assert target.read_text() == "def calc():\n    return (1 + 2)\n"
+    saved = latest_session(env["sessions"], "m")
+    assert saved is not None and saved.message_count == 1

@@ -148,6 +148,7 @@ from drove.tools import (
     OriginApproval,
     ToolContext,
     ToolFailure,
+    ToolLoopGuard,
     ToolStopped,
     UserCommandResult,
     background_tasks_running,
@@ -3091,11 +3092,19 @@ class ChatApp(App[None]):
             entry.set_diff(diff)
         turn.tool_entry = entry
         self._scroll_to_bottom()
+        guard: ToolLoopGuard = getattr(turn, "_loop_guard", None) or ToolLoopGuard()
+        setattr(turn, "_loop_guard", guard)
         try:
+            if (blocked := guard.check(call["name"], call["arguments"])) is not None:
+                entry.start()
+                turn.tool_count += 1
+                entry.finish(str(blocked), "failed")
+                return str(blocked)
             allowed = await self._tool_allowed(call["name"], call["arguments"])
             if turn.stop_requested:
                 return None
             if not allowed:
+                guard.record(call["name"], call["arguments"], failed=True)
                 entry.finish(TOOL_DENIED, "denied")
                 return TOOL_DENIED
             await self._await_snapshot(turn)
@@ -3118,6 +3127,7 @@ class ChatApp(App[None]):
                 state = "interrupted"
             else:
                 state = "failed" if isinstance(result, ToolFailure) else "done"
+            guard.record(call["name"], call["arguments"], failed=(state != "done"))
             entry.finish(str(result), state)
             return str(result)
         finally:

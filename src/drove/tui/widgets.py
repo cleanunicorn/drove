@@ -266,6 +266,7 @@ class ToolCallEntry(Vertical):
             "edit_file": "Edit",
             "list_files": "List",
             "search_files": "Find",
+            "todo_write": "Plan",
         }.get(self.tool_name, self.tool_name)
         outcome = {
             "running": "running",

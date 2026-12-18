@@ -148,6 +148,11 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
     if name == "fetch_url" and isinstance(parsed.get("url"), str):
         return _truncate(parsed["url"], TOOL_ARGUMENTS_PREVIEW)
 
+    if name == "todo_write" and isinstance(parsed.get("todos"), list):
+        todos = [t for t in parsed["todos"] if isinstance(t, dict)]
+        done = sum(1 for t in todos if t.get("status") == "completed")
+        return f"{done}/{len(todos)} completed" if todos else "cleared"
+
     return _preview_arguments(arguments)
 
 

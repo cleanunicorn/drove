@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol
 from drove.chat_images import payload_messages, referenced_assets
 from drove.chat_models import fetch_context_length
 from drove.compaction import (
+    RESTATED,
     Compaction,
     apply_summary,
     drop_tool_outputs,
@@ -44,7 +45,10 @@ from drove.tools import (
     OriginApproval,
     ToolContext,
     ToolFailure,
+    ToolLoopGuard,
+    check_file_syntax,
     execute_tool,
+    resolve_edited_path,
 )
 from drove.tui.previews import _context_used
 from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
@@ -311,23 +315,33 @@ class AgentLoop:
 
         return approve
 
-    async def _run_tool(self, call: dict[str, str]) -> tuple[str, str]:
+    async def _run_tool(
+        self, call: dict[str, str], loop_guard: ToolLoopGuard | None = None
+    ) -> tuple[str, str]:
         """Run or deny one call; returns its result text and status."""
         name, arguments = call["name"], call["arguments"]
         await self.out.event("tool_start", id=call["id"], name=name, arguments=arguments)
+        if loop_guard is not None and (blocked := loop_guard.check(name, arguments)) is not None:
+            await self.out.event("tool_running", id=call["id"])
+            return await self._tool_result(call, blocked)
         server = self.external.server(name) if self.external else None
         decision = decide(name, arguments, self.policy, mcp_server=server)
         if not await self._allowed(call, decision):
             why = f" ({decision.reason})" if decision.reason else ""
             self.out.note(f"denied {name} {_preview(arguments)}: needs approval{why}")
             await self.out.event("tool_end", id=call["id"], name=name, status="denied")
+            if loop_guard is not None:
+                loop_guard.record(name, arguments, failed=True)
             return (
                 "Error: Tool call denied by user." if self.approve else HEADLESS_DENIED
             ), "denied"
         await self.out.event("tool_running", id=call["id"])
         if server is not None and self.external:
             result = await self.external.call(name, arguments)
-            return await self._tool_result(call, result)
+            text, status = await self._tool_result(call, result)
+            if loop_guard is not None:
+                loop_guard.record(name, arguments, failed=(status != "done"))
+            return text, status
         self.out.progress(f"running {name} {_preview(arguments)}")
         grant = decision.grant
         origins, internal_origins = fetch_origins(self.policy, grant)
@@ -365,7 +379,10 @@ class AgentLoop:
         except BaseException:
             await self.out.event("tool_end", id=call["id"], name=name, status="failed")
             raise
-        return await self._tool_result(call, result)
+        text, status = await self._tool_result(call, result)
+        if loop_guard is not None:
+            loop_guard.record(name, arguments, failed=(status != "done"))
+        return text, status
 
     async def _tool_result(self, call: Call, result: str) -> tuple[str, str]:
         name = call["name"]
@@ -499,9 +516,31 @@ class AgentLoop:
             self.context_length = await self.context_size(
                 self.run.base_url, self.run.api_key, self.run.model
             )
+        loop_guard = ToolLoopGuard()
+        touched_files: list[Path] = []
+        syntax_nudged = False
         while True:
             tool_calls = await self._reply()
             if not tool_calls or self.stop_reason != "end_turn":
+                if not tool_calls and self.stop_reason == "end_turn" and not syntax_nudged:
+                    errors = [
+                        err
+                        for path in touched_files
+                        if (err := check_file_syntax(path)) is not None
+                    ]
+                    if errors:
+                        syntax_nudged = True
+                        self._commit()
+                        self.history.append(
+                            {
+                                "role": "user",
+                                "content": "[Automated syntax check] " + " ".join(errors),
+                                RESTATED: True,
+                            }
+                        )
+                        self.save()
+                        self._new_record()
+                        continue
                 self._commit()
                 self.reply = self.record["content"]
                 return
@@ -517,7 +556,11 @@ class AgentLoop:
             ]
             self._commit()
             for call in calls:
-                result, _status = await self._run_tool(call)
+                result, status = await self._run_tool(call, loop_guard)
+                if status == "done":
+                    edited = resolve_edited_path(call["name"], call["arguments"], self.run.cwd)
+                    if edited is not None and edited not in touched_files:
+                        touched_files.append(edited)
                 self.history.append(
                     {"role": "tool", "tool_call_id": call["id"], "content": cap_output(result)}
                 )

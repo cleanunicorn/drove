@@ -29,6 +29,7 @@ from typing import IO, Any
 import httpx
 
 from drove.tool_policy import (
+    READ_TOOLS,
     TOOL_OUTPUT_LIMIT,
     TRUNCATION_NOTICE,
     canonical_origin,
@@ -294,6 +295,40 @@ TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_write",
+            "description": (
+                "Create or update a structured task checklist to track progress on multi-step"
+                " coding tasks. Pass the full updated list each time."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "description": "Ordered list of checklist items.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {
+                                    "type": "string",
+                                    "description": "Short imperative description of the step.",
+                                },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "completed"],
+                                },
+                            },
+                            "required": ["content", "status"],
+                        },
+                    }
+                },
+                "required": ["todos"],
+            },
+        },
+    },
 ]
 
 
@@ -383,6 +418,65 @@ class _Refused(Exception):
 # Background tasks by ID, guarded by _background_lock
 _background_tasks: dict[str, dict[str, Any]] = {}
 _background_lock = threading.Lock()
+_todos_by_owner: dict[str, list[dict[str, str]]] = {}
+_todos_lock = threading.Lock()
+_MAX_TODO_OWNERS = 64
+_TODO_STATUS_GLYPHS = {"completed": "[x]", "in_progress": "[~]", "pending": "[ ]"}
+
+
+class ToolLoopGuard:
+    """Per-turn repetition circuit breaker for open-weight tool loops."""
+
+    MAX_IDENTICAL_FAILURES = 2
+    MAX_CONSECUTIVE_IDENTICAL = 3
+
+    def __init__(self) -> None:
+        self._failures: dict[tuple[str, str], int] = {}
+        self._last_sig: tuple[str, str] | None = None
+        self._streak = 0
+
+    @staticmethod
+    def _normalize(arguments: str) -> str:
+        try:
+            parsed = json.loads(arguments)
+            return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        except ValueError:
+            return arguments.strip()
+
+    def check(self, name: str, arguments: str) -> ToolFailure | None:
+        sig = (name, self._normalize(arguments))
+        fails = self._failures.get(sig, 0)
+        if fails >= self.MAX_IDENTICAL_FAILURES:
+            return ToolFailure(
+                f"Error: Loop detected — {name} already failed {fails} times with these exact"
+                " arguments. Stop repeating this call: inspect the error or surrounding file lines"
+                " and try a different approach."
+            )
+        if (
+            name in READ_TOOLS
+            and self._last_sig == sig
+            and self._streak >= self.MAX_CONSECUTIVE_IDENTICAL
+        ):
+            return ToolFailure(
+                f"Error: Loop detected — {name} was called {self._streak} times in a row with"
+                " identical arguments. Use the result already in context or advance to the next"
+                " step."
+            )
+        return None
+
+    def record(self, name: str, arguments: str, *, failed: bool) -> None:
+        sig = (name, self._normalize(arguments))
+        if self._last_sig == sig:
+            self._streak += 1
+        else:
+            self._last_sig = sig
+            self._streak = 1
+        if failed:
+            self._failures[sig] = self._failures.get(sig, 0) + 1
+        else:
+            self._failures.pop(sig, None)
+            if name in {"write_file", "edit_file", "shell_execute"}:
+                self._failures.clear()
 
 
 def execute_tool(
@@ -426,6 +520,8 @@ def _dispatch(
             return _search_files(args, context)
         elif name == "check_background_task":
             return _check_background_task(args, context.background_owner)
+        elif name == "todo_write":
+            return _todo_write(args, context)
         else:
             return ToolFailure(f"Error: unknown tool '{name}'")
     except _Refused as refusal:
@@ -579,6 +675,33 @@ def _check_syntax(path: Path, content: str) -> str | None:
         except tomllib.TOMLDecodeError as exc:
             return f"Warning: syntax error in {path.name}: {exc}. Fix it before finishing."
     return None
+
+
+def check_file_syntax(path: Path) -> str | None:
+    """Validate syntax of an existing on-disk file; None when valid or unchecked."""
+    if not path.is_file():
+        return None
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError, UnicodeDecodeError:
+        return None
+    return _check_syntax(path, content)
+
+
+def resolve_edited_path(name: str, arguments: str, cwd: Path) -> Path | None:
+    """Resolved path targeted by ``write_file`` or ``edit_file``, or None."""
+    if name not in {"write_file", "edit_file"}:
+        return None
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return None
+    if not isinstance(args, dict) or not isinstance(args.get("path"), str) or not args["path"]:
+        return None
+    try:
+        return join_tool_path(args["path"], cwd).resolve()
+    except OSError, RuntimeError:
+        return None
 
 
 def _write_file(args: dict[str, Any], context: ToolContext) -> str:
@@ -1712,3 +1835,37 @@ def _check_background_task(args: dict[str, Any], owner: str | None) -> str:
         if "returncode" in task:
             res += f"Return code: {task['returncode']}\n"
     return res
+
+
+def _todo_write(args: dict[str, Any], context: ToolContext) -> str:
+    raw_todos = args.get("todos")
+    if not isinstance(raw_todos, list):
+        return ToolFailure("Error: todos must be a list of {content, status} objects")
+    validated: list[dict[str, str]] = []
+    for index, item in enumerate(raw_todos, start=1):
+        if not isinstance(item, dict):
+            return ToolFailure(f"Error: todo item {index} must be an object")
+        content = item.get("content")
+        status = item.get("status")
+        if not isinstance(content, str) or not content.strip():
+            return ToolFailure(f"Error: todo item {index} needs a non-empty content string")
+        if not isinstance(status, str) or status not in _TODO_STATUS_GLYPHS:
+            return ToolFailure(
+                f"Error: todo item {index} status must be pending, in_progress, or completed"
+            )
+        validated.append({"content": content.strip(), "status": status})
+
+    owner = context.background_owner or str(context.cwd)
+    with _todos_lock:
+        if owner not in _todos_by_owner and len(_todos_by_owner) >= _MAX_TODO_OWNERS:
+            _todos_by_owner.pop(next(iter(_todos_by_owner)))
+        _todos_by_owner[owner] = validated
+
+    if not validated:
+        return "Todo list cleared (0 items)."
+    done = sum(1 for item in validated if item["status"] == "completed")
+    lines = [f"Todo list updated ({done}/{len(validated)} completed):"]
+    for index, item in enumerate(validated, start=1):
+        glyph = _TODO_STATUS_GLYPHS[item["status"]]
+        lines.append(f"- {glyph} {index}. {item['content']}")
+    return "\n".join(lines)

@@ -1308,3 +1308,50 @@ def test_shell_execute_workdir_runs_in_resolved_subdirectory(
         context=ctx,
     )
     assert isinstance(missing, ToolFailure)
+
+
+def test_todo_write_tracks_progress_and_validates_items(tmp_path: Path) -> None:
+    ctx = ToolContext(cwd=tmp_path, background_owner="sess-1")
+    res = execute_tool(
+        "todo_write",
+        json.dumps(
+            {
+                "todos": [
+                    {"content": "Inspect module", "status": "completed"},
+                    {"content": "Patch parser", "status": "in_progress"},
+                    {"content": "Run pytest", "status": "pending"},
+                ]
+            }
+        ),
+        context=ctx,
+    )
+    assert not isinstance(res, ToolFailure)
+    assert "1/3 completed" in res
+    assert "[x] 1. Inspect module" in res
+    assert "[~] 2. Patch parser" in res
+    assert "[ ] 3. Run pytest" in res
+
+    bad = execute_tool(
+        "todo_write",
+        json.dumps({"todos": [{"content": "x", "status": "unknown"}]}),
+        context=ctx,
+    )
+    assert isinstance(bad, ToolFailure)
+
+
+def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell() -> None:
+    from drove.tools import ToolLoopGuard
+
+    guard = ToolLoopGuard()
+    read_args = '{"path": "a.py"}'
+    for _ in range(3):
+        assert guard.check("read_file", read_args) is None
+        guard.record("read_file", read_args, failed=False)
+    blocked = guard.check("read_file", '{"path":"a.py"}')
+    assert isinstance(blocked, ToolFailure)
+    assert "Loop detected" in blocked
+
+    shell_guard = ToolLoopGuard()
+    for _ in range(5):
+        assert shell_guard.check("shell_execute", '{"command": "pytest"}') is None
+        shell_guard.record("shell_execute", '{"command": "pytest"}', failed=False)

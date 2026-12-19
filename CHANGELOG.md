@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.45.0 (2026-12-19)
+
 ### Added
 
 - Upgraded the Drove Chat coding harness for open-weight models (Qwen3 /

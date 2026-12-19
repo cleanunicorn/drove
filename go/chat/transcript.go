@@ -471,7 +471,8 @@ func (t *Transcript) Mouse(m tea.MouseMsg) Action {
 	if m.Y >= t.height && !t.Selecting() {
 		return Action{}
 	}
-	if m.Action == tea.MouseActionPress && m.Button == tea.MouseButtonLeft {
+	press := m.Action == tea.MouseActionPress && m.Button == tea.MouseButtonLeft
+	if press {
 		t.focus = transcriptPart{}
 	}
 	// A drag may end on the composer or status row. Never copy text that
@@ -484,21 +485,23 @@ func (t *Transcript) Mouse(m tea.MouseMsg) Action {
 	}
 	m.X -= 2 // left margin and focus indicator
 	m.Y += t.top
-	click := !outside && t.Selecting() && m.Action == tea.MouseActionRelease && t.selection.anchor == (cell{m.X, m.Y})
+	click := t.Selecting() && m.Action == tea.MouseActionRelease && t.selection.anchor == (cell{m.X, m.Y})
 	action := t.selection.Mouse(m, t.lines)
-	if action.Kind != "" || !click {
+	if action.Kind != "" || outside || (!click && !press) {
 		return action
 	}
 	for _, item := range t.targets {
-		if item.thinking {
+		if item.thinking || item.row > m.Y {
 			continue
 		}
 		r := t.cache[item.id]
-		if r.toggle >= 0 && item.row+r.toggle == m.Y {
+		if click && r.toggle >= 0 && item.row+r.toggle == m.Y {
 			return t.toggle(item.index)
 		}
+		// Code buttons act on press. Auto-follow can move the header
+		// between press and release even when the pointer stays still.
 		for i, header := range r.headers {
-			if item.row+header.row == m.Y {
+			if press && item.row+header.row == m.Y {
 				return t.headerClick(r, i, m.X)
 			}
 		}

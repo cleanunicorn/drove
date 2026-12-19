@@ -166,7 +166,7 @@ func (m *client) menuFiles(files []string) {
 	page.filter()
 }
 
-func (m *client) menuCheckpoints(captions []string) {
+func (m *client) menuCheckpoints(list Action) {
 	page := m.menu.current()
 	if page == nil || page.kind != "checkpoints" {
 		return
@@ -177,11 +177,15 @@ func (m *client) menuCheckpoints(captions []string) {
 	}
 	if m.frame.Busy || m.frame.Pane.Queued > 0 || m.submitting != "" {
 		items = append(items, option("Wait for pending turns before rewinding", "", "", ""))
-	} else {
-		for i, caption := range captions {
+	} else if list.ID != "" {
+		for i, caption := range list.Values {
 			cmd := fmt.Sprintf("/undo %d", i+1)
-			items = append(items, option(caption, "Prepare "+cmd, "prepare", cmd))
+			item := option(caption, "Prepare "+cmd, "prepare", cmd)
+			item.action.ID = list.ID
+			items = append(items, item)
 		}
+	} else if len(list.Values) > 0 {
+		items = append(items, option("Update the controller to prepare a rewind", "", "", ""))
 	}
 	page.items = items
 	page.filter()
@@ -196,9 +200,9 @@ func (m *client) subMenu(kind string) Action {
 		return Action{Kind: "files"}
 	case "checkpoints":
 		m.menu.push(kind, "Checkpoints", nil)
-		m.menuCheckpoints(nil)
+		m.menuCheckpoints(Action{})
 		if !m.frame.Busy && m.frame.Pane.Queued == 0 && m.submitting == "" {
-			return Action{Kind: "checkpoints"}
+			return Action{Kind: "checkpoints", Value: "bound"}
 		}
 	case "dashboard":
 		m.menu.push(kind, "Live inference", nil)
@@ -354,7 +358,11 @@ func (m *client) chooseItem(a Action) Action {
 		m.lastEdit = time.Now()
 		return m.composer.insertPath(a.Value)
 	case "prepare":
-		return m.prepareDraft(a.Value)
+		result := m.prepareDraft(a.Value)
+		if result.Kind == "" {
+			m.composer.checkpoint = a.ID
+		}
+		return result
 	case "layout":
 		m.compact = !m.compact
 	default:

@@ -12,17 +12,26 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+// Span is measured in seconds from the first streamed delta on the controller.
+// The final snapshot includes deltas coalesced with the completion frame.
+type requestStream struct {
+	ID, Events, Elapsed, Quiet int
+	Active                     bool
+	Span                       float64
+}
+
 // Keep only the counters and 60 stream samples. Frames can also
 // contain large transcript updates, which the dashboard never needs.
 type dashboard struct {
-	model, activity string
-	pane            PaneState
-	streaming       bool
-	elapsed, quiet  int
-	pulse, baseline int
-	since           time.Time
-	rates           []float64
-	bar             progress.Model
+	model, activity          string
+	pane                     PaneState
+	streaming                bool
+	elapsed, quiet           int
+	request, pulse, baseline int
+	sampledAt                float64
+	since                    time.Time
+	rates                    []float64
+	bar                      progress.Model
 }
 
 func (d *dashboard) Observe(f Frame) {
@@ -35,9 +44,21 @@ func (d *dashboard) observeAt(f Frame, now time.Time) {
 		*d = dashboard{}
 	}
 	d.model, d.activity, d.pane = f.Model, f.Activity, f.Pane
+	if s := f.Stream; s != nil {
+		if d.request != s.ID {
+			// A second request can begin before Go sees the previous one end.
+			d.request = s.ID
+			d.rates = d.rates[:0]
+			d.baseline, d.sampledAt = 1, 0
+		}
+		d.pulse, d.streaming = s.Events, s.Active
+		d.elapsed, d.quiet = s.Elapsed, s.Quiet
+		d.sample(s.Span)
+		return
+	}
+
+	// Older controllers only expose a turn pulse while an activity is visible.
 	d.elapsed, d.quiet = f.Elapsed, f.Quiet
-	// The controller hides the phase and pulse while a tool runs. Never
-	// include those pauses in the next sample, or count a shell as a model.
 	if !f.Busy || f.Phase == "" {
 		d.streaming = false
 		return
@@ -53,18 +74,21 @@ func (d *dashboard) observeAt(f Frame, now time.Time) {
 		return
 	}
 	if d.since.IsZero() {
-		d.baseline, d.since = f.Pulse, now
+		d.baseline, d.since, d.sampledAt = f.Pulse, now, 0
 		return
 	}
-	// Pulse counts streamed deltas, including reasoning and tool arguments.
-	// Count deltas across coalesced frames, separate from reported tokens.
-	if elapsed := now.Sub(d.since); elapsed >= time.Second {
+	d.sample(now.Sub(d.since).Seconds())
+}
+
+func (d *dashboard) sample(span float64) {
+	// Keep the event count for shorter streams without extrapolating a rate.
+	if elapsed := span - d.sampledAt; elapsed >= 1 {
 		if len(d.rates) == 60 {
 			copy(d.rates, d.rates[1:])
 			d.rates = d.rates[:len(d.rates)-1]
 		}
-		d.rates = append(d.rates, float64(d.pulse-d.baseline)/elapsed.Seconds())
-		d.baseline, d.since = d.pulse, now
+		d.rates = append(d.rates, float64(d.pulse-d.baseline)/elapsed)
+		d.baseline, d.sampledAt = d.pulse, span
 	}
 }
 

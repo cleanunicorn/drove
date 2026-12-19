@@ -126,6 +126,34 @@ func TestComposerMention(t *testing.T) {
 	}
 }
 
+func TestShellPathCompletionAfterQuotedArguments(t *testing.T) {
+	var c Composer
+	c.SetFiles([]string{"first's $file", "second path"})
+	typeDraft(&c, "!diff @first")
+	composerKey(&c, tea.KeyTab)
+	typeDraft(&c, "@second")
+	composerKey(&c, tea.KeyEnter)
+	if got, want := c.Text(), `!diff 'first'\''s $file' 'second path' `; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	for _, prefix := range []string{`!cat "a b" `, `!!cat a\ b `, `!cat '\' `, `!cat a\\ `} {
+		c.SetText(prefix)
+		if a := c.insertPath("next file"); a.Kind != "" || c.Text() != prefix+"'next file' " {
+			t.Errorf("could not insert after %q: %v", prefix, a)
+		}
+	}
+}
+
+func TestShellPathCompletionGuards(t *testing.T) {
+	for _, prefix := range []string{`!cat "open `, `!!cat 'open `, `!cat trailing\`, `!cat \"'open `, "!cat `echo ", `!cat $(echo `, `!cat <<END`, "!echo # '\ncat '"} {
+		var c Composer
+		c.SetText(prefix)
+		if a := c.insertPath("file name"); a.Kind != "toast" || c.Text() != prefix {
+			t.Errorf("inserted into unsafe shell context %q: %v", prefix, a)
+		}
+	}
+}
+
 func TestComposerRecall(t *testing.T) {
 	var c Composer
 	c.Configure(nil, []string{"old", "one\ntwo\nthree"})

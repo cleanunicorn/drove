@@ -37,6 +37,8 @@ from drove.update_check import UpdateInfo
 
 PROTOCOL_VERSION = 2
 
+CheckpointKey = tuple[str, tuple[tuple[int, str | None], ...]]
+
 
 @dataclass
 class Submission:
@@ -142,6 +144,8 @@ class GoChat(ChatApp):
         self._dialog_number = 0
         self.stop_count = 0
         self._session_command = ""
+        self._checkpoint_key: CheckpointKey | None = None
+        self._checkpoint_generation = 0
         self._sampling: dict[str, dict[str, float]] = {}
         self._restore_task: asyncio.Task[Any] | None = None
         self._ticking = False
@@ -274,6 +278,7 @@ class GoChat(ChatApp):
         return None
 
     async def _reset_transcript(self) -> None:
+        self._checkpoint_key = None
         self.items.clear()
         self._finished_tools.clear()
         self._event("reset")
@@ -430,13 +435,24 @@ class GoChat(ChatApp):
         self._sampling.setdefault(self._model, {})[name] = number
         self.notify(f"{name} set to {number} for {self._model}.")
 
-    def _checkpoint_labels(self) -> list[str]:
+    def _checkpoint_targets(self) -> list[dict[str, Any]]:
+        return [m for m in self._session.user_messages() if not m.get("automated_check")]
+
+    def _checkpoint_identity(self, targets: list[dict[str, Any]]) -> CheckpointKey:
+        # Compare original messages, not captions (which can repeat or be truncated).
+        # Only the listing generation crosses the socket.
+        return self._session.id, tuple((id(m), m.get("snapshot")) for m in targets)
+
+    def _list_checkpoints(self) -> None:
         """One caption per /undo target, including originals archived by compaction."""
+        targets = self._checkpoint_targets()
+        key = self._checkpoint_identity(targets)
+        if self._checkpoint_key != key:
+            self._checkpoint_key = key
+            self._checkpoint_generation += 1
         snapshots = self._snapshot_off_reason() is None
         labels = []
-        for msg in self._session.user_messages():
-            if msg.get("automated_check"):
-                continue
+        for msg in reversed(targets):
             text = msg.get("typed")
             if not isinstance(text, str):
                 text = content_text(msg.get("content"), images=False)
@@ -445,18 +461,37 @@ class GoChat(ChatApp):
             files = snapshots and is_snapshot_id(msg.get("snapshot"))
             scope = "Files + chat" if files else "Chat only"
             labels.append(f"{scope} · {one_line(text, 80) or '[image]'}")
-        labels.reverse()
-        return labels
+        self._event("checkpoints", ID=str(self._checkpoint_generation), Values=labels)
+
+    def _valid_checkpoint(self, token: str, text: str) -> bool:
+        if self.is_generating or self._queue or self.dialogs or self._model_picker_open:
+            return False
+        if not self._checkpoint_key or token != str(self._checkpoint_generation):
+            return False
+        targets = self._checkpoint_targets()
+        if self._checkpoint_identity(targets) != self._checkpoint_key:
+            return False
+        parts = text.split()
+        return (len(parts) == 1 and bool(targets)) or (
+            len(parts) == 2 and parts[1].isdecimal() and 0 < int(parts[1]) <= len(targets)
+        )
 
     async def _copy_native(self, text: str) -> None:
         await run_system_clipboard(text, system_clipboard_commands())
 
-    async def _dispatch_command(self, text: str) -> None:
+    async def _dispatch_command(self, text: str, *, checkpoint: str | None = None) -> None:
         if self.closed.is_set() or self._quit_requested:
             return
         # A restore or directory scan can yield to the socket reader. Do not
         # let a second session change race an in-flight restore or picker.
         command = self._resolve_alias(text).split(maxsplit=1)[0].lower()
+        # Recheck at execution. A session switch or an entire turn may have
+        # completed while the terminal was still showing the original draft.
+        if checkpoint is not None and (
+            command != "/undo" or not self._valid_checkpoint(checkpoint, text)
+        ):
+            self.notify("Checkpoint changed. Reopen Checkpoints to choose again.")
+            return
         if command not in {"/undo", "/model", "/sessions", "/fork", "/new", "/clear"}:
             await super()._dispatch_command(text)
             return
@@ -535,8 +570,10 @@ class GoChat(ChatApp):
         elif (
             self.dialogs
             or self._quit_requested
-            or (kind in {"submit", "command", "resume"} and stop_count != self.stop_count)
-            or (self._session_command and kind in {"submit", "command", "resume"})
+            or (
+                kind in {"submit", "command", "resume", "rewind"}
+                and (stop_count != self.stop_count or self._session_command)
+            )
         ):
             if self._session_command and not self.dialogs:
                 self.notify(f"Wait for {self._session_command} to finish.")
@@ -561,6 +598,8 @@ class GoChat(ChatApp):
                 self._restore_draft(draft.text)
         elif kind == "command":
             self._start_job(self._dispatch_command(value))
+        elif kind == "rewind" and value.strip():
+            self._start_job(self._dispatch_command(value, checkpoint=action.get("ID") or ""))
         elif kind == "stop":
             self.stop_count += 1
             if self._queue:
@@ -578,7 +617,10 @@ class GoChat(ChatApp):
         elif kind == "files":
             self._start_job(self._files_for_client(), group="files", exclusive=True)
         elif kind == "checkpoints":
-            self._event("checkpoints", Values=self._checkpoint_labels())
+            if value != "bound":
+                self.notify("Update the Go client to prepare a rewind.")
+            elif not (self.is_generating or self._queue or self._session_command):
+                self._list_checkpoints()
         elif kind == "takeback" and self._queue:
             prompt = self._queue.pop()
             self._restore_draft(prompt.typed or prompt.text)
@@ -706,6 +748,22 @@ class GoChat(ChatApp):
     def _palettes(self) -> dict[str, Any]:
         return {name: _palette(theme) for name, theme in self.available_themes.items()}
 
+    def _stream_data(self, now: float) -> dict[str, int | float | bool]:
+        # The activity label can hide a stream while arguments are generated.
+        # Freeze the counters and time at completion even if no live frame was sent.
+        stream = self._request_stream
+        if stream is None:
+            return {}
+        end = now if stream.finished is None else stream.finished
+        return {
+            "ID": stream.number,
+            "Active": stream.finished is None,
+            "Events": stream.events,
+            "Span": end - stream.first_event if stream.first_event is not None else 0,
+            "Elapsed": int(end - stream.started),
+            "Quiet": int(end - stream.last_event) if stream.last_event is not None else 0,
+        }
+
     def frame(self) -> dict[str, Any]:
         """Emit a small status update and only the changed suffix of the transcript."""
         self.changed.clear()
@@ -724,6 +782,7 @@ class GoChat(ChatApp):
             "Cwd": self._short_cwd(),
             "Theme": self.theme,
             "Activity": activity,
+            "Stream": self._stream_data(now),
             "Status": "  ·  ".join(status),
             "Busy": self.is_generating or self._shell_run is not None,
             "Phase": phase.phase if phase else "",

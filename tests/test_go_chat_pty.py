@@ -20,6 +20,7 @@ import pytest
 
 from drove.input_history import load_history
 from drove.sessions import latest_session, new_session, save_session
+from drove.snapshots import SnapshotStore
 
 pytestmark = pytest.mark.skipif(not os.environ.get("DROVE_CHAT_BIN"), reason="no Go chat binary")
 CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -135,6 +136,9 @@ def chat(tmp_path, request):
         "DROVE_CHECK_UPDATES": "false",
         "DROVE_CHAT_NOTIFY": "off",
     }
+    if getattr(request, "param", None) == "snapshots":
+        env["DROVE_SNAPSHOTS"] = "true"
+        env["DROVE_SNAPSHOTS_DIR"] = str(tmp_path / "snapshots")
     with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         server.requests = []
         server.release = threading.Event()
@@ -276,6 +280,42 @@ def test_go_palette_while_streaming_and_checkpoint_preview(chat):
     chat.send("\r")
     chat.expect("ReplyNumber2")
     assert chat.requests[1]["messages"][-1]["content"] == "draft"
+
+
+@pytest.mark.parametrize("chat", ["snapshots"], indirect=True)
+def test_go_checkpoint_cannot_restore_another_session_workspace(chat, tmp_path):
+    endpoint = f"http://127.0.0.1:{chat.server.server_port}"
+    other = new_session("bench", cwd=chat.cwd, endpoint=endpoint)
+    other.name = "OtherSession"
+    marker = chat.cwd / "marker.txt"
+    marker.write_text("OtherSession workspace")
+    snapshot = SnapshotStore(tmp_path / "snapshots", chat.cwd).snapshot()
+    other.messages = [
+        {"role": "user", "content": "OtherQuestion", "snapshot": snapshot},
+        {"role": "assistant", "content": "OtherReply"},
+    ]
+    save_session(tmp_path / "sessions", other)
+    marker.write_text("Current workspace")
+    chat.send("ThisQuestion\r")
+    chat.expect("Finished")
+    chat.send("\x10checkpoints\r")
+    chat.expect("Files + chat · ThisQuestion")
+    chat.send("ThisQuestion\r")
+    chat.expect("❯ /undo 1")
+    chat.send("\x10/sessions\r")
+    chat.expect("Saved conversations")
+    chat.send("OtherSession\r")
+    chat.expect("OtherReply")
+    chat.expect("Message…")
+    chat.send("\r\x10checkpoints\r")
+    chat.expect("Files + chat · OtherQuestion")
+    assert marker.read_text() == "Current workspace"
+    # A fresh selection and explicit confirmation can still restore this snapshot.
+    chat.send("OtherQuestion\r")
+    chat.expect("❯ /undo 1")
+    chat.send("\r")
+    chat.expect("Rewound")
+    assert marker.read_text() == "OtherSession workspace"
 
 
 def test_go_palette_workspace_path(chat):
@@ -445,6 +485,20 @@ def test_go_chat_quitting_during_approval_never_runs_the_tool(chat, quit_key):
     assert chat.process.wait(timeout=5) == 0
     assert not (chat.cwd / "approval.txt").exists()
     assert len(chat.requests) == 1
+
+
+def test_palette_search_immediately_after_approval_cannot_grant_tools(chat):
+    chat.send("ask\r")
+    chat.expect("Approve write_file")
+    chat.send("\x10")
+    chat.expect("Tab to review")
+    for i, letter in enumerate("toggle", start=1):
+        chat.send(letter)
+        chat.expect("❯ " + "toggle"[:i])
+    chat.send("\r\tn")
+    chat.expect("ReplyNumber2")
+    assert not (chat.cwd / "approval.txt").exists()
+    assert "denied by user" in chat.requests[1]["messages"][-1]["content"]
 
 
 def test_approval_during_follow_up_typing(chat):

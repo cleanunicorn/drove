@@ -7,26 +7,96 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/cellbuf"
 	"github.com/muesli/termenv"
 )
 
-func codeClick(t *testing.T, m *client, label, button string) Action {
+func codeButton(t *testing.T, m *client, label, button string) tea.MouseMsg {
 	t.Helper()
 	view := ansi.Strip(m.View())
 	for y, line := range strings.Split(view, "\n") {
 		if x := strings.Index(line, button); x >= 0 && strings.Contains(line, label) {
-			msg := tea.MouseMsg{Button: tea.MouseButtonLeft, X: ansi.StringWidth(line[:x]), Y: y}
-			press := m.mouse(msg)
-			msg.Action = tea.MouseActionRelease
-			release := m.mouse(msg)
-			if press.Kind != "" {
-				return press
-			}
-			return release
+			return tea.MouseMsg{Button: tea.MouseButtonLeft, X: ansi.StringWidth(line[:x]), Y: y}
 		}
 	}
 	t.Fatalf("no %s control for %s in %q", button, label, view)
-	return Action{}
+	return tea.MouseMsg{}
+}
+
+func codeClick(t *testing.T, m *client, label, button string) Action {
+	t.Helper()
+	msg := codeButton(t, m, label, button)
+	press := m.mouse(msg)
+	msg.Action = tea.MouseActionRelease
+	release := m.mouse(msg)
+	if press.Kind != "" {
+		return press
+	}
+	return release
+}
+
+func TestCodeButtonsDuringAutoFollow(t *testing.T) {
+	for _, button := range []string{"Copy", "Expand"} {
+		t.Run(button, func(t *testing.T) {
+			m := &client{width: 53, height: 12}
+			f := chatFrame()
+			f.Busy, f.Entries[1].Active = true, true
+			f.Entries[1].Body = strings.Repeat("padding\n", 14) + "\n~~~go\nfirst()\n~~~\n\nmore..."
+			m.apply(f)
+			msg := codeButton(t, m, "go", button)
+			top := m.transcript.top
+			press := m.mouse(msg)
+			f.Entries[1].Body += "\n\nnew line"
+			m.apply(f)
+			m.View()
+			msg.Action = tea.MouseActionRelease
+			if release := m.mouse(msg); release.Kind != "" {
+				t.Fatalf("stationary release acted as a drag: %#v", release)
+			}
+			if button == "Copy" {
+				if m.transcript.top == top || press.Kind != "copy" || press.ID != "code" || press.Value != "first()\n" {
+					t.Fatalf("wrong copy as transcript scrolled: %#v", press)
+				}
+			} else if press.Kind != "" || !m.transcript.ViewingCode() {
+				t.Fatalf("expected the viewer to open without copying: %#v", press)
+			}
+		})
+	}
+}
+
+func TestCodeViewerCannotCapturePendingPaste(t *testing.T) {
+	for _, source := range []string{"clipboard", "image check"} {
+		t.Run(source, func(t *testing.T) {
+			m, out := editorClient()
+			f := chatFrame()
+			f.Entries[1].Body = "~~~go\nfirst()\n~~~"
+			m.apply(f)
+			m.composer.SetText("review ")
+			value := "notes"
+			if source == "clipboard" {
+				m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
+			} else {
+				value = "missing.png"
+				m.Update(pasteText(value))
+				check := readAction(t, out, "paste")
+				f.Events = []Action{{Kind: "paste-result", ID: check.ID, Value: value}}
+			}
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" and tests")})
+			m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			codeClick(t, m, "go", "Expand")
+			if m.transcript.ViewingCode() || out.Len() != 0 {
+				t.Fatal("viewer or submission overtook the paste")
+			}
+			if source == "clipboard" {
+				m.Update(pasted(value))
+			} else {
+				m.apply(f)
+			}
+			if sent := readAction(t, out, "submit"); sent.Value != "review "+value+" and tests" || out.Len() != 0 {
+				t.Fatalf("lost buffered input: %#v", sent)
+			}
+		})
+	}
 }
 
 func TestTranscriptCodeControlsDuringStream(t *testing.T) {
@@ -174,6 +244,29 @@ func TestTranscriptCodeViewport(t *testing.T) {
 	tr.Blur()
 	if tr.Capturing() || tr.ViewingCode() {
 		t.Fatal("blur kept viewer open")
+	}
+}
+
+func TestCodeViewerWrappedColorSurvivesScroll(t *testing.T) {
+	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	var tr Transcript
+	tr.expandCode(codeBlock{"python", "# " + strings.Repeat("x", 50) + "\nvalue = 1"})
+	tr.viewer.wrap = true
+	grid := cellbuf.NewBuffer(21, 4)
+	render := func(row int) cellbuf.Style {
+		cellbuf.SetContent(grid, tr.View(21, 4, Palette{Dark: true, Background: "#11141a", Text: "#eeeeee"}))
+		cell := grid.Cell(tr.viewer.gutter, row)
+		if cell.Rune != 'x' {
+			t.Fatalf("expected wrapped comment, got %q", cell.Rune)
+		}
+		return cell.Style
+	}
+	before := render(2)
+	transcriptKey(t, &tr, tea.KeyDown)
+	after := render(1)
+	if before.Fg == nil || !before.Equal(&after) {
+		t.Fatalf("wrapped comment changed style at top of viewport: %v to %v", before, after)
 	}
 }
 

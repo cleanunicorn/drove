@@ -68,8 +68,9 @@ In an approval prompt, scroll to review the full arguments or diff.
 the displayed scope for this session and **a** saves it. **g** allows
 all tools for this chat, including file changes, commands and private
 URL fetches. Bracketed paste cannot grant approval.
-If a request arrives while you're typing or a draft is restored during
-an approval prompt, you can keep typing in the composer.
+If a request arrives while you're typing, a draft is restored during
+an approval prompt, or you press **Ctrl+P** during approval, keystrokes
+stay in the composer.
 **Tab** moves focus to the request before grant shortcuts become active.
 **Esc** still denies it. You can also click a choice.
 
@@ -96,11 +97,12 @@ keeps your draft and leaves the reply running.
 - **Checkpoints** offers `/diff` and `/diff all`. Once queued and active
   turns finish, select a prompt to prepare `/undo N`. Check the command
   before pressing **Enter**. It rewinds the chat and can restore files
-  when the selected prompt has an available snapshot.
+  when the selected prompt has an available snapshot. If you change
+  conversations or start another turn, select a fresh checkpoint.
 - **Live inference dashboard** samples stream events per second. Events
-  can include reasoning and tool arguments. Short replies may finish
-  before the first sample. The last request shows reported usage, speed,
-  first-token latency and cost when available.
+  include reasoning, reply text and tool arguments. Streams shorter than
+  a second show an event count without a rate. The last request shows
+  reported usage, speed, first-token latency and cost when available.
 - **Model parameters** lets you set temperature or top P for chat
   requests to the current model. Choose a preset or type a value.
   **Use model default** removes an override. These overrides clear on

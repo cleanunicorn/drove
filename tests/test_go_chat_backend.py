@@ -255,11 +255,55 @@ async def test_checkpoints_list_undo_targets_on_demand_without_rewinding(
     async with running(session=session, snapshots_dir=root) as chat:
         before = json.dumps(session.to_dict())
         assert not any(e["Kind"] == "checkpoints" for e in chat.frame()["Events"])
-        await chat.handle({"Kind": "checkpoints"})
+        await chat.handle({"Kind": "checkpoints", "Value": "bound"})
         scope = "Files + chat" if snapshots else "Chat only"
         expected = ["Chat only · explain [redacted]", "Chat only · [image]", f"{scope} · add tests"]
-        assert chat.frame()["Events"] == [{"Kind": "checkpoints", "Value": "", "Values": expected}]
+        [listing] = chat.frame()["Events"]
+        assert listing["Kind"] == "checkpoints" and listing["ID"]
+        assert listing["Values"] == expected
         assert json.dumps(session.to_dict()) == before
+
+
+@pytest.mark.parametrize("change", ["/fork", "same question", "snapshot"])
+async def test_prepared_rewind_rechecks_the_target_at_dispatch(running, change):
+    async with running() as chat:
+        await submit(chat, "same question")
+        await chat.handle({"Kind": "checkpoints", "Value": "bound"})
+        [listing] = chat.frame()["Events"]
+        rewind = {"Kind": "rewind", "ID": listing["ID"], "Value": "/undo 1"}
+        # The command is queued. Change the target before its job starts.
+        await chat.handle(rewind)
+        if change == "snapshot":
+            next(chat._session.user_messages())["snapshot"] = "b" * 40
+        elif change == "/fork":
+            await chat._dispatch_command("/fork")
+        else:
+            await chat.handle({"Kind": "submit", "Value": change})
+        await idle(chat)
+        frame = chat.frame()
+        assert any("Reopen Checkpoints" in e["Value"] for e in frame["Events"])
+        assert not any(e["Kind"] == "draft" for e in frame["Events"])
+        count = chat._session.message_count
+        assert count == (2 if change == "same question" else 1)
+        await chat.handle({"Kind": "checkpoints", "Value": "bound"})
+        [updated] = chat.frame()["Events"]
+        assert updated["ID"] != listing["ID"]
+        await chat.handle(rewind)
+        await idle(chat)
+        assert chat._session.message_count == count
+        await chat.handle({**rewind, "ID": updated["ID"]})
+        await idle(chat)
+        assert chat._session.message_count == count - 1
+
+
+async def test_unbound_checkpoint_actions_cannot_rewind(running):
+    async with running() as chat:
+        await submit(chat, "original prompt")
+        await chat.handle({"Kind": "checkpoints"})
+        assert not any(e["Kind"] == "checkpoints" for e in chat.frame()["Events"])
+        await chat.handle({"Kind": "rewind", "Value": "/undo 1"})
+        await idle(chat)
+        assert chat._session.message_count == 1
 
 
 async def test_compaction_keeps_displayed_history_and_saves_summary(running, monkeypatch, tmp_path):
@@ -593,3 +637,65 @@ async def test_restore_cannot_switch_session_or_race_shutdown(running, monkeypat
         finish.set()
         await asyncio.wait_for(quit_task, 2)
         assert chat.closed.is_set()
+
+
+async def test_dashboard_counts_tool_arguments_and_freezes_at_approval(running):
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def stream(messages):
+        if messages[-1]["role"] == "tool":
+            yield {"kind": "content", "chunk": "done"}
+            return
+        yield {
+            "kind": "tool_call",
+            "index": 0,
+            "id": "c1",
+            "name": "write_file",
+            "arguments": '{"path":"test.txt",',
+        }
+        yield {"kind": "tool_call", "index": 0, "arguments": '"content":'}
+        entered.set()
+        await finish.wait()
+        yield {"kind": "tool_call", "index": 0, "arguments": '"text"}'}
+
+    async with running(stream=stream) as chat:
+        await chat.handle({"Kind": "submit", "Value": "edit"})
+        await asyncio.wait_for(entered.wait(), 2)
+        frame = chat.frame()
+        assert frame["Activity"].startswith("Preparing write_file") and not frame["Phase"]
+        live = frame["Stream"]
+        assert live["Active"] and live["Events"] == 2
+
+        finish.set()
+        await until(lambda: chat.dialogs)
+        frame = chat.frame()
+        finished = frame["Stream"]
+        assert not finished["Active"] and finished["ID"] == live["ID"]
+        assert finished["Events"] == 3 and finished["Span"] >= live["Span"]
+        assert chat.frame()["Stream"] == finished
+        follow_up = (await answer(chat, frame["Dialog"], "deny-once"))["Stream"]
+        assert follow_up["ID"] != finished["ID"]
+        assert not follow_up["Active"] and follow_up["Events"] == 1
+
+
+async def test_dashboard_keeps_coalesced_final_burst_and_resets(running):
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def stream(messages):
+        yield {"kind": "thinking", "chunk": "first"}
+        entered.set()
+        await finish.wait()
+        for i in range(10):
+            yield {"kind": "content", "chunk": str(i)}
+
+    async with running(stream=stream) as chat:
+        await chat.handle({"Kind": "submit", "Value": "burst"})
+        await asyncio.wait_for(entered.wait(), 2)
+        live = chat.frame()["Stream"]
+        assert live["Active"] and live["Events"] == 1
+        finish.set()
+        await idle(chat)
+        # No delivery between the last ten deltas and the idle frame.
+        done = chat.frame()["Stream"]
+        assert done["ID"] == live["ID"] and done["Events"] == 11 and not done["Active"]
+        assert (await submit(chat, "/new"))["Stream"] == {}

@@ -185,6 +185,11 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 		case "panel":
 			return m.panel.Mouse(local)
 		case "transcript":
+			// A code viewer would consume the editor's buffered keys when
+			// the clipboard read or image check returns. Keep wheel scrolling.
+			if m.paste.active() && press {
+				return Action{}
+			}
 			return m.transcript.Mouse(local)
 		case "pane-body":
 			if press && local.X == 0 && m.frame.Dialog == nil {

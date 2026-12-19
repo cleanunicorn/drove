@@ -28,6 +28,8 @@ type menuPage struct {
 	custom                 menuItem
 	matches                []int
 	row, top, size, firstY int
+	pasting                bool
+	afterPaste             []tea.KeyMsg
 }
 
 type menuItem struct {
@@ -177,6 +179,48 @@ func (page *menuPage) move(delta int) {
 	page.row = max(0, min(page.row+delta, len(page.matches)-1))
 }
 
+// Keep clipboard I/O off the update loop. A page is unique to one visit,
+// so a late reply cannot reach a reopened menu, draft or approval prompt.
+type menuPasted struct {
+	page *menuPage
+	msg  tea.Msg
+}
+
+func (m *client) menuClipboard() tea.Cmd {
+	page := m.menu.current()
+	page.pasting = true
+	return func() tea.Msg { return menuPasted{page, textinput.Paste()} }
+}
+
+func (m *client) menuClipboardResult(result menuPasted) tea.Cmd {
+	page := m.menu.current()
+	if page == nil || page != result.page || !page.pasting || m.quitting {
+		return nil
+	}
+	keys := page.afterPaste
+	page.pasting, page.afterPaste = false, nil
+	before := strings.TrimSpace(page.input.Value())
+	page.input, _ = page.input.Update(result.msg)
+	m.lastEdit = time.Now()
+	pasted := strings.TrimSpace(page.input.Value()) != before
+	var cmds []tea.Cmd
+	if pasted {
+		page.filter()
+	} else {
+		cmds = append(cmds, m.toast("Nothing pasted · Check the selection before pressing Enter"))
+	}
+	for _, k := range keys {
+		if m.menu.current() != page {
+			break
+		}
+		if !pasted && k.Type == tea.KeyEnter {
+			continue
+		}
+		cmds = append(cmds, m.dispatch(m.menuKey(k)))
+	}
+	return tea.Batch(cmds...)
+}
+
 func (m *client) menuKey(k tea.KeyMsg) Action {
 	page := m.menu.current()
 	switch {
@@ -185,6 +229,10 @@ func (m *client) menuKey(k tea.KeyMsg) Action {
 	case k.Type == tea.KeyEsc:
 		m.menu.back()
 	case page.kind == "dashboard":
+	case page.pasting:
+		page.afterPaste = append(page.afterPaste, k)
+	case k.Type == tea.KeyCtrlV && !k.Paste && !k.Alt:
+		return Action{Kind: "palette-clipboard"}
 	case k.Type == tea.KeyUp || k.Type == tea.KeyShiftTab:
 		page.move(-1)
 	case k.Type == tea.KeyDown || k.Type == tea.KeyTab:
@@ -215,6 +263,9 @@ func (m *client) menuMouse(mouse tea.MouseMsg) Action {
 		if press {
 			m.menu = launcher{}
 		}
+		return Action{}
+	}
+	if page.pasting {
 		return Action{}
 	}
 	switch mouse.Button {
@@ -324,6 +375,9 @@ func (page *menuPage) view(width, height int, p Palette) string {
 			hint = "Enter choose · Effort and thinking settings are saved · Esc back"
 		case "sampling":
 			hint = "Enter apply for this model until exit · Esc back"
+		}
+		if page.pasting {
+			hint = "Reading clipboard… · Esc back"
 		}
 		add(tint(p.Muted, hint))
 	}

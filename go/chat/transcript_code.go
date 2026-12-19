@@ -10,6 +10,7 @@ import (
 	glam "github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/cellbuf"
 )
 
 // Positions are terminal cells relative to the rendered message. Keep the
@@ -61,13 +62,13 @@ func (t *Transcript) headerClick(r renderedEntry, index, x int) Action {
 	if !h.copyHit(x) && !h.actionHit(x, "Expand") {
 		return Action{}
 	}
+	t.selection.Clear()
 	// Read the original segments only on demand. A streamed block may be
 	// incomplete and the displayed lines have already lost tabs and CRs.
 	blocks := codeBlocks(r.entry.Body)
 	if len(blocks) != len(r.headers) {
 		return Action{Kind: "toast", Value: "Could not locate this code block. Use Ctrl+B to choose one."}
 	}
-	t.selection.Clear()
 	if h.copyHit(x) {
 		return blocks[index].copy()
 	}
@@ -222,7 +223,13 @@ func (v *codeViewer) reflow(width int) {
 		}
 	}
 	v.port.Width = width
-	v.port.SetContent(strings.Join(lines, "\n"))
+	content := strings.Join(lines, "\n")
+	if strings.ContainsRune(content, '\x1b') {
+		// The viewport can start mid-token. Carry active colors across
+		// existing newlines without adding word breaks to the code.
+		content = cellbuf.Wrap(content, len(content), "")
+	}
+	v.port.SetContent(content)
 	v.port.SetYOffset(offset)
 	v.port.SetXOffset(0)
 	v.port.SetHorizontalStep(4)

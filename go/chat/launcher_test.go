@@ -71,6 +71,29 @@ func TestPaletteApprovalPreemptsMenu(t *testing.T) {
 	}
 }
 
+func TestPaletteShortcutJustAfterApproval(t *testing.T) {
+	m, out := editorClient()
+	f := chatFrame()
+	f.Dialog = &Dialog{Kind: "approval", ID: "request", Inline: true, Rows: []Choice{{ID: "all", Key: "g", Label: "Allow all"}}}
+	m.apply(f)
+	if m.reviewRequired {
+		t.Fatal("expected an idle editor with an active approval")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	for _, r := range "toggle" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.reviewRequired || out.Len() != 0 || m.composer.Text() != "toggle" {
+		t.Fatal("search reached an approval", out, m.composer.Text())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	if a := readAction(t, out, "answer"); a.ID != "request" || a.Value != "all" {
+		t.Fatal("deliberate decision failed", a)
+	}
+}
+
 func TestOutlineAndMessageActions(t *testing.T) {
 	m, out := editorClient()
 	f := chatFrame()
@@ -124,13 +147,16 @@ func TestPaletteFilesAndCheckpoints(t *testing.T) {
 	m.composer.SetText("")
 	launch(m, "checkpoints")
 	readAction(t, out, "checkpoints")
-	f.Events = []Action{{Kind: "checkpoints", Values: []string{"Chat only · latest", "Files + chat · previous"}}}
+	f.Events = []Action{{Kind: "checkpoints", ID: "listing", Values: []string{"Chat only · latest", "Files + chat · previous"}}}
 	m.apply(f)
 	choose(m, "previous")
 	if m.composer.Text() != "/undo 2" || out.Len() != 0 {
 		t.Fatal("rewind should need explicit submission")
 	}
-	m.composer.SetText("")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if a := readAction(t, out, "rewind"); a.ID != "listing" || a.Value != "/undo 2" {
+		t.Fatal(a)
+	}
 	launch(m, "checkpoints")
 	readAction(t, out, "checkpoints")
 	m.apply(f)
@@ -145,6 +171,68 @@ func TestPaletteFilesAndCheckpoints(t *testing.T) {
 	m.apply(f)
 	if strings.Contains(ansi.Strip(m.View()), "previous") || out.Len() != 0 {
 		t.Fatal("offered a queued rewind")
+	}
+}
+
+func TestPreparedRewindExpiresWithoutDisplacingOtherDrafts(t *testing.T) {
+	for _, event := range []string{"reset", "busy", "queued"} {
+		t.Run(event, func(t *testing.T) {
+			m, out := editorClient()
+			launch(m, "checkpoints")
+			if a := readAction(t, out, "checkpoints"); a.Value != "bound" {
+				t.Fatal(a)
+			}
+			f := chatFrame()
+			f.Events = []Action{{Kind: "checkpoints", ID: "old", Values: []string{"Files + chat · previous"}}}
+			m.apply(f)
+			choose(m, "previous")
+			if m.composer.Text() != "/undo 1" {
+				t.Fatal(m.composer.Text())
+			}
+			f.Events = nil
+			switch event {
+			case "reset":
+				f.Events = []Action{{Kind: "reset"}}
+			case "busy":
+				f.Busy = true
+			case "queued":
+				f.Pane.Queued = 1
+			}
+			m.apply(f)
+			m.Update(tea.KeyMsg{Type: tea.KeyCtrlZ})
+			m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+			if out.Len() != 0 || m.composer.Text() != "" {
+				t.Fatal("retained a stale checkpoint", out, m.composer.Text())
+			}
+			m.composer.SetText("ordinary draft")
+			m.apply(chatFrame())
+			m.apply(f)
+			if m.composer.Text() != "ordinary draft" {
+				t.Fatal("cleared unrelated text")
+			}
+		})
+	}
+}
+
+func TestPreparedRewindKeepsBindingThroughEdits(t *testing.T) {
+	m, out := editorClient()
+	m.chooseItem(Action{Kind: "prepare", ID: "listing", Value: "/undo 1"})
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	m.Update(pasteText("different draft"))
+	m.apply(Frame{Version: protocolVersion, Events: []Action{{Kind: "reset"}}})
+	if m.composer.Text() != "different draft" {
+		t.Fatal("cleared unrelated text")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlZ})
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlZ})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if a := readAction(t, out, "rewind"); a.ID == "listing" || a.Value != "/undo 1" {
+		t.Fatal("restored a live rewind from the old session", a)
+	}
+	m.Update(pasteText("/undo 2"))
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if a := readAction(t, out, "submit"); a.Value != "/undo 2" {
+		t.Fatal("manual command did not submit", a)
 	}
 }
 
@@ -322,5 +410,63 @@ func TestTimerNoticePreservesPaletteSelection(t *testing.T) {
 	choose(m, "")
 	if !m.clocks.StopwatchActive() || out.Len() > 0 {
 		t.Fatal("timer expiration changed the next action")
+	}
+}
+
+func TestPalettePasteHoldsEnterAndFollowingEdits(t *testing.T) {
+	m, out := editorClient()
+	f := chatFrame()
+	f.Sampling = map[string]float64{"temperature": 0.95}
+	m.apply(f)
+	m.composer.SetText("draft")
+	launch(m, "parameters")
+	choose(m, "temperature")
+	page := m.menu.current()
+	m.View()
+	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlV}); cmd == nil {
+		t.Fatal("clipboard read was dropped")
+	}
+	r := m.menu.bounds
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: r.x + 6, Y: r.y + page.firstY})
+	choose(m, "5")
+	if out.Len() != 0 || page.input.Value() != "" || m.menu.current() != page {
+		t.Fatal("Enter or click activated a preset during paste")
+	}
+	m.Update(menuPasted{page, pasteText("0.3")})
+	if a := readAction(t, out, "sampling"); a.Value != "0.35" || a.ID != "temperature" || m.composer.Text() != "draft" {
+		t.Fatal("paste and edits applied out of order", a, m.composer.Text())
+	}
+}
+
+func TestPalettePasteRejectsEmptyAndLateResults(t *testing.T) {
+	m, out := editorClient()
+	launch(m, "timer")
+	page := m.menu.current()
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
+	choose(m, "")
+	m.Update(menuPasted{page, pasteText(" ")})
+	if m.clocks.TimerActive() || m.menu.current() != page {
+		t.Fatal("empty clipboard activated a timer")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
+	choose(m, "")
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	choose(m, "")
+	next := m.menu.current()
+	if next == nil || next == page || next.kind != "timer" {
+		t.Fatal("did not reopen the timer")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
+	choose(m, "")
+	m.Update(menuPasted{page, pasteText("12s")})
+	if !next.pasting || next.input.Value() != "" || m.clocks.TimerActive() {
+		t.Fatal("late result reached a different page")
+	}
+	f := chatFrame()
+	f.Dialog = &Dialog{Kind: "approval", ID: "request", Title: "Review", Inline: true, Rows: []Choice{{ID: "all", Key: "g", Label: "Allow all"}}}
+	m.apply(f)
+	m.Update(menuPasted{next, pasteText("g")})
+	if out.Len() != 0 || m.composer.Text() != "" || !m.reviewRequired || m.clocks.TimerActive() {
+		t.Fatal("late paste escaped into an approval or the composer")
 	}
 }

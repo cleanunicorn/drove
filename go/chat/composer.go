@@ -61,6 +61,8 @@ type Composer struct {
 	history []string
 	back    int // distance from end of history, zero for the unsent draft
 	saved   string
+	// Keep the listing ID through local edits, undo and history navigation.
+	checkpoint string
 
 	commands   []Command
 	files      []string
@@ -99,6 +101,25 @@ func editText(value string) string {
 func (c *Composer) SetText(value string) {
 	c.setDraft(value)
 	c.back, c.saved = 0, ""
+	c.checkpoint = ""
+}
+
+func (c *Composer) preparedRewind() bool {
+	if c.checkpoint == "" {
+		return false
+	}
+	words := strings.Fields(c.text)
+	return len(words) > 0 && (strings.EqualFold(words[0], "/undo") || strings.EqualFold(words[0], "/rewind"))
+}
+
+func (c *Composer) invalidateCheckpoint() {
+	if c.preparedRewind() {
+		c.SetText("")
+	} else if c.checkpoint != "" {
+		// An unrelated edit may still have the old command in its undo stack.
+		// Never let a restored command become an ordinary unguarded submit.
+		c.checkpoint = "expired"
+	}
 }
 
 func (c *Composer) setDraft(value string) {
@@ -405,6 +426,34 @@ func (c *Composer) complete() Action {
 	return Action{}
 }
 
+// A path can follow closed quotes, including a previous file completion.
+// Decline complex shell syntax whose quoting is ambiguous here.
+func canQuoteShellPath(prefix string) bool {
+	var quote byte
+	for i := 0; i < len(prefix); i++ {
+		ch := prefix[i]
+		switch {
+		case ch == quote:
+			quote = 0
+		case quote == '\'':
+			continue
+		case ch == '\\':
+			i++
+			if i == len(prefix) {
+				return false
+			}
+		case ch == '`' || ch == '$':
+			return false
+		case quote == 0 && (ch == '\'' || ch == '"'):
+			quote = ch
+		case quote == 0 && (ch == '#' || strings.HasPrefix(prefix[i:], "<<")):
+			// Comments and here-documents change how quotes are parsed.
+			return false
+		}
+	}
+	return quote == 0
+}
+
 // Both @ completion and the workspace picker insert untrusted file names.
 // Submission trims the whole draft before interpreting shell and slash commands.
 func (c *Composer) insertPath(name string) Action {
@@ -422,7 +471,7 @@ func (c *Composer) insertPath(name string) Action {
 	case strings.HasPrefix(prefix, "!"):
 		// Treat each path as one shell word. Avoid guessing how to escape
 		// inside an existing quoted string, substitution or escape sequence.
-		if strings.ContainsAny(before, "'\"\\`$") {
+		if !canQuoteShellPath(before) {
 			c.dismiss()
 			return Action{Kind: "toast", Value: "Insert paths outside shell quotes and substitutions"}
 		}
@@ -461,8 +510,12 @@ func (c *Composer) accept(tab bool) Action {
 	if text == "" && !c.HasImages {
 		return Action{}
 	}
+	action := Action{Kind: "submit", Value: text}
+	if c.preparedRewind() {
+		action.Kind, action.ID = "rewind", c.checkpoint
+	}
 	c.SetText("")
-	return Action{Kind: "submit", Value: text}
+	return action
 }
 
 // Route only possible image drops to the controller, which validates paths

@@ -65,6 +65,7 @@ type Frame struct {
 	Status, Activity, Phase, Hint, Thinking string
 	Busy, ShowPane, Follow, Tools           bool
 	Elapsed, Quiet, Pulse, Start            int
+	Stream                                  *requestStream
 	Pane                                    PaneState
 	Sampling                                map[string]float64
 	Palettes                                map[string]Palette

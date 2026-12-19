@@ -104,3 +104,37 @@ func TestDashboardReportedMetrics(t *testing.T) {
 		t.Fatal(view)
 	}
 }
+
+func TestDashboardRequestSnapshots(t *testing.T) {
+	var d dashboard
+	// Activity hides the phase and pulse when the model streams tool arguments.
+	f := Frame{Busy: true, Activity: "Preparing write_file…", Stream: &requestStream{
+		ID: 1, Active: true, Events: 13, Span: 1.5, Elapsed: 3,
+	}}
+	d.Observe(f)
+	view := ansi.Strip(d.View(68, 18, Palette{}))
+	for _, want := range []string{"Live stream · 13 events", "8.0 events/s", "3s elapsed"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q: %s", want, view)
+		}
+	}
+	// The final events can arrive with the approval, even with no live frame.
+	f.Activity = "Awaiting approval"
+	f.Stream = &requestStream{ID: 1, Events: 20, Span: 2.5}
+	d.Observe(f)
+	d.Observe(f)
+	if d.streaming || d.pulse != 20 || len(d.rates) != 2 || d.rates[1] != 7 {
+		t.Fatal(d.streaming, d.pulse, d.rates)
+	}
+	// A short request coalesced entirely into an idle frame still has an
+	// accurate count. A larger count must not keep the previous rate graph.
+	d.Observe(Frame{Stream: &requestStream{ID: 2, Events: 23, Span: 0.01}})
+	view = ansi.Strip(d.View(68, 18, Palette{}))
+	if !strings.Contains(view, "Last stream · 23 events") || !strings.Contains(view, "No samples") || len(d.rates) != 0 {
+		t.Fatal(view)
+	}
+	d.Observe(Frame{Stream: &requestStream{}})
+	if d.pulse != 0 || len(d.rates) != 0 {
+		t.Fatal("stream retained across a reset")
+	}
+}

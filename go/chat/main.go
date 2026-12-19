@@ -108,11 +108,12 @@ func (m *client) apply(f Frame) tea.Cmd {
 	if f.Entries != nil {
 		m.entries = append(m.entries[:f.Start], f.Entries...)
 	}
-	if page := m.menu.current(); page != nil && page.kind == "checkpoints" &&
-		((f.Busy && !m.frame.Busy) || f.Pane.Queued > m.frame.Pane.Queued) {
-		// /undo N is relative to the latest turn. Never retain a list
-		// of targets across a turn that could change those positions.
-		m.menu = launcher{}
+	if (f.Busy && !m.frame.Busy) || f.Pane.Queued > m.frame.Pane.Queued {
+		// Both the list and any prepared /undo N are relative to the latest turn.
+		if page := m.menu.current(); page != nil && page.kind == "checkpoints" {
+			m.menu = launcher{}
+		}
+		m.composer.invalidateCheckpoint()
 	}
 	m.frame = f
 	m.panel.Set(f.Dialog)
@@ -145,7 +146,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 			m.composer.SetFiles(e.Values)
 			m.menuFiles(e.Values)
 		case "checkpoints":
-			m.menuCheckpoints(e.Values)
+			m.menuCheckpoints(e)
 		case "history", "draft":
 			// Preserve follow-up edits on a rejected submit. A buffered
 			// Enter must not execute a newly restored command prefix.
@@ -167,6 +168,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 			fmt.Fprint(os.Stdout, "\a")
 		case "reset":
 			m.paste.interrupt()
+			m.composer.invalidateCheckpoint()
 			m.transcript = Transcript{}
 			m.dashboard = dashboard{}
 			m.menu = launcher{}
@@ -198,6 +200,8 @@ func (m *client) dispatch(a Action) tea.Cmd {
 	case "palette":
 		m.openMenu()
 		return nil
+	case "palette-clipboard":
+		return m.menuClipboard()
 	case "timer-start", "timer-toggle", "timer-clear", "stopwatch-start", "stopwatch-toggle", "stopwatch-clear":
 		return m.clocks.Action(a.Kind, a.Value)
 	case "preview":
@@ -271,6 +275,12 @@ func (m *client) dispatch(a Action) tea.Cmd {
 func (m *client) key(k tea.KeyMsg) Action {
 	if k.Type == tea.KeyCtrlQ || (k.Type == tea.KeyCtrlC && (m.frame.Dialog == nil || m.frame.Dialog.Inline)) {
 		return Action{Kind: "quit"}
+	}
+	// An approval can arrive just before the palette shortcut. Keep the
+	// search keystrokes out of the approval until the user tabs to it.
+	if k.Type == tea.KeyCtrlP && m.frame.Dialog != nil && m.frame.Dialog.Kind == "approval" {
+		m.reviewRequired = true
+		return Action{}
 	}
 	if m.paste.active() && k.Type != tea.KeyEsc && (m.frame.Dialog == nil || m.reviewRequired) {
 		m.paste.keys = append(m.paste.keys, k)
@@ -374,6 +384,8 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case pasted:
 		return m, m.clipboardResult(string(v))
+	case menuPasted:
+		return m, m.menuClipboardResult(v)
 	case tea.KeyMsg:
 		m.hovered = ""
 		if !m.quitting && m.frame.Version != 0 {

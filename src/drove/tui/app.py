@@ -329,6 +329,18 @@ _IN_TURN_COMPACT_OFF = "Auto-compaction is off for the rest of this reply."
 
 
 @dataclass
+class RequestStream:
+    """Counters for one chat request, retained through completion until the next request."""
+
+    number: int
+    started: float = field(default_factory=time.monotonic)
+    first_event: float | None = None
+    last_event: float | None = None
+    finished: float | None = None
+    events: int = 0
+
+
+@dataclass
 class ChatTurn:
     session: Session
     history: list[dict[str, Any]]
@@ -486,6 +498,8 @@ class ChatApp(App[None]):
         self._last_prompt_tps: float | None = None
         self._last_gen_tps: float | None = None
         self._last_ttft: float | None = None
+        self._request_number = 0
+        self._request_stream: RequestStream | None = None
         self._last_usage: dict[str, Any] = {}
         # Compaction invalidates the context reading but preserves request metrics.
         self._last_request_usage: dict[str, Any] = {}
@@ -3575,6 +3589,9 @@ class ChatApp(App[None]):
                         await self._show_preparing(turn, entries, event["index"], tc)
                     self._scroll_to_bottom()
 
+                # Tool follow-ups and overflow retries are separate streams within a turn.
+                self._request_number += 1
+                self._request_stream = stream = RequestStream(self._request_number)
                 try:
                     tool_calls, usage, stop_reason = await AgentLoop.consume_stream(
                         self._stream_chat(turn.history),
@@ -3588,6 +3605,7 @@ class ChatApp(App[None]):
                     self._drop_preparing(turn)
                     raise
                 finally:
+                    stream.finished = time.monotonic()
                     await turn.bubble.finish_text()
                     if turn.tool_entry is None:
                         self._tool_clock(False)
@@ -4248,6 +4266,7 @@ class ChatApp(App[None]):
 
     def _reset_last_reply_metrics(self) -> None:
         self._clear_request_rate()
+        self._request_stream = None
         self._last_ttft = self._last_reply_at = None
         self._cancel_file_count()
         self._last_files = None
@@ -4633,6 +4652,11 @@ class ChatApp(App[None]):
         # The plain clock, not drove.tui.time: tests script that one call by call.
         turn.last_event_at = time.monotonic()
         turn.pulse += 1
+        if (stream := self._request_stream) is not None:
+            if stream.first_event is None:
+                stream.first_event = turn.last_event_at
+            stream.last_event = turn.last_event_at
+            stream.events += 1
         if turn.phase != phase:
             turn.phase = phase
             self._update_status()

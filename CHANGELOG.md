@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `DROVE_INVENTORY_IMPL=compare` to check the optional reader while
+  retaining Python output for `drove models list`.
 - Added a standalone Go model inventory reader and direct comparisons with
   Python on Linux and macOS CI for the [migration experiment](go/README.md).
 

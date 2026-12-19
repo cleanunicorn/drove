@@ -251,8 +251,10 @@ def list_models(
     ] = False,
 ) -> None:
     """List all downloaded models."""
+    from drove.cli.inventory import list_inventory
+
     models_dir = _models_dir(ctx)
-    models, hidden = ModelStore(models_dir).inventory()
+    models, hidden = list_inventory(models_dir)
 
     out = console()
     heading(out, "Models", str(models_dir) if verbose else None)

@@ -33,6 +33,8 @@ def _config_in_tmp(
     from drove.config import Config
 
     config = tmp_path_factory.mktemp("config") / "config.toml"
+    monkeypatch.delenv("DROVE_INVENTORY_IMPL", raising=False)
+    monkeypatch.delenv("DROVE_GO_HELPER", raising=False)
     monkeypatch.setenv("DROVE_CONFIG", str(config))
     monkeypatch.setitem(Config.model_config, "toml_file", str(config))
 

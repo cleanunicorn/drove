@@ -146,7 +146,14 @@ func (t *Transcript) findKey(k tea.KeyMsg) Action {
 }
 
 func (t *Transcript) pickerKey(k tea.KeyMsg) Action {
+	if k.Paste {
+		return Action{}
+	}
 	n := len(t.blocks)
+	if k.Type == tea.KeyRight || k.String() == "v" {
+		t.expandCode(t.blocks[t.blockIndex])
+		return Action{}
+	}
 	switch k.Type {
 	case tea.KeyEsc:
 		t.blocks = nil
@@ -161,7 +168,7 @@ func (t *Transcript) pickerKey(k tea.KeyMsg) Action {
 	case tea.KeyEnter:
 		block := t.blocks[t.blockIndex]
 		t.blocks = nil
-		return Action{Kind: "copy", Value: block.code, ID: "code"}
+		return block.copy()
 	}
 	return Action{}
 }
@@ -170,6 +177,10 @@ func (t *Transcript) pickerBounds() (top, count int) {
 	count = min(len(t.blocks), max(1, t.height-2))
 	return max(0, t.blockIndex-count+1), count
 }
+
+const pickerActions = "  Copy  Expand "
+
+func (t *Transcript) pickerActionsVisible() bool { return t.width >= 36 }
 
 func (t *Transcript) pickerMouse(m tea.MouseMsg) Action {
 	if m.Button == tea.MouseButtonWheelUp {
@@ -184,6 +195,9 @@ func (t *Transcript) pickerMouse(m tea.MouseMsg) Action {
 	}
 	if top, count := t.pickerBounds(); m.Button == tea.MouseButtonLeft && m.Action == tea.MouseActionPress && row >= 0 && row < count {
 		t.blockIndex = top + row
+		if t.pickerActionsVisible() && m.X >= t.width-len(" Expand ") {
+			return t.pickerKey(tea.KeyMsg{Type: tea.KeyRight})
+		}
 		return t.pickerKey(tea.KeyMsg{Type: tea.KeyEnter})
 	}
 	return Action{}
@@ -208,11 +222,14 @@ func (t *Transcript) pickerView() string {
 		if t.height > 1 {
 			row++
 		}
-		line := clean(fmt.Sprintf(" %d · %s   %s", top+i+1, lang, preview))
+		line := strings.ReplaceAll(clean(fmt.Sprintf(" %d · %s   %s", top+i+1, lang, preview)), "\t", "    ")
+		if t.pickerActionsVisible() {
+			line = fit(line, t.width-len(pickerActions)) + pickerActions
+		}
 		rows[row] = lipgloss.NewStyle().Reverse(top+i == t.blockIndex).Render(line)
 	}
 	if t.height > 2 {
-		rows[t.height-1] = "↑/↓ choose · Enter copy · Esc cancel"
+		rows[t.height-1] = "↑/↓ choose · Enter copy · v expand · Esc cancel"
 	}
 	for i, line := range rows {
 		rows[i] = ansi.Truncate(line, t.width, "…")

@@ -405,15 +405,42 @@ func (c *Composer) complete() Action {
 	return Action{}
 }
 
+// Both @ completion and the workspace picker insert untrusted file names.
+// Submission trims the whole draft before interpreting shell and slash commands.
+func (c *Composer) insertPath(name string) Action {
+	start, end := c.selection()
+	if pos, _, ok := c.mention(); ok && start == end {
+		start = pos
+	}
+	name = editText(name)
+	before := c.text[:start]
+	switch prefix := strings.TrimSpace(before); {
+	case prefix == "":
+		if trimmed := strings.TrimSpace(name); strings.HasPrefix(trimmed, "!") || strings.HasPrefix(trimmed, "/") {
+			name = "./" + name
+		}
+	case strings.HasPrefix(prefix, "!"):
+		// Treat each path as one shell word. Avoid guessing how to escape
+		// inside an existing quoted string, substitution or escape sequence.
+		if strings.ContainsAny(before, "'\"\\`$") {
+			c.dismiss()
+			return Action{Kind: "toast", Value: "Insert paths outside shell quotes and substitutions"}
+		}
+		name = "'" + strings.ReplaceAll(name, "'", "'\\''") + "'"
+	}
+	if prev, _ := utf8.DecodeLastRuneInString(before); start > 0 && !unicode.IsSpace(prev) {
+		name = " " + name
+	}
+	c.replace(start, end, name+" ")
+	c.dismiss()
+	return Action{}
+}
+
 func (c *Composer) accept(tab bool) Action {
 	if c.Completing() {
 		item := c.items[c.highlight]
 		if c.mentioning {
-			if start, _, ok := c.mention(); ok {
-				c.replace(start, c.cursor, editText(item.Name)+" ")
-			}
-			c.dismiss()
-			return Action{}
+			return c.insertPath(item.Name)
 		}
 		lower := strings.ToLower(c.text)
 		exact := item.Name == lower || (slices.Contains(item.Aliases, lower) &&

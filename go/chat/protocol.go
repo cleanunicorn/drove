@@ -66,6 +66,7 @@ type Frame struct {
 	Busy, ShowPane, Follow, Tools           bool
 	Elapsed, Quiet, Pulse, Start            int
 	Pane                                    PaneState
+	Sampling                                map[string]float64
 	Palettes                                map[string]Palette
 	Commands                                []Command
 	History                                 []string

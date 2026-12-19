@@ -256,6 +256,49 @@ def test_go_chat_commands_find_and_history(chat, tmp_path):
     chat.expect("Message…")
 
 
+def test_go_palette_while_streaming_and_checkpoint_preview(chat):
+    chat.send("hold\r")
+    chat.expect("BeforePause")
+    chat.send("draft\x10dashboard\r")
+    chat.expect("Live inference")
+    chat.server.release.set()
+    chat.expect("Last stream")
+    chat.send("\x1b")
+    chat.expect("❯ draft")
+    chat.send("\x10timer\r30s\r")
+    chat.expect("Timer ")
+    chat.send("\x10stopwatch\r")
+    chat.expect("Stopwatch ")
+    chat.send("\x10checkpoints\r")
+    chat.expect("Chat only · hold")
+    chat.send("hold\r")
+    chat.expect("Finish your current draft")
+    chat.send("\r")
+    chat.expect("ReplyNumber2")
+    assert chat.requests[1]["messages"][-1]["content"] == "draft"
+
+
+def test_go_palette_workspace_path(chat):
+    (chat.cwd / "notes.md").write_text("only insert the path")
+    chat.send("review\x10workspace\r")
+    chat.expect("notes.md")
+    chat.send("ntsm\r\r")
+    chat.expect("ReplyNumber1")
+    assert chat.requests[0]["messages"][-1]["content"] == "review notes.md"
+
+
+def test_go_palette_sampling_reaches_chat_and_can_be_reset(chat):
+    chat.send("\x10parameters\rtemperature\r0.35\r")
+    chat.send("\x10parameters\rtop p\r0.94\rfirst\r")
+    chat.expect("Finished")
+    assert chat.requests[0]["temperature"] == 0.35
+    assert chat.requests[0]["top_p"] == 0.94
+    chat.send("\x10parameters\rtemp\r\rsecond\r")
+    chat.expect("ReplyNumber2")
+    assert "temperature" not in chat.requests[1]
+    assert chat.requests[1]["top_p"] == 0.94
+
+
 def test_go_chat_queue_takeback_and_cancel(chat):
     chat.send("hold\r")
     chat.expect("BeforePause")

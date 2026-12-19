@@ -226,6 +226,42 @@ async def test_diff_export_and_undo_restore_workspace_and_escaped_prompt(
         assert "Rewound" in rewound["Entries"][-1]["Body"]
 
 
+@pytest.mark.parametrize("snapshots", [True, False])
+async def test_checkpoints_list_undo_targets_on_demand_without_rewinding(
+    running, tmp_path, snapshots
+):
+    session = new_session("demo", "system", endpoint=ENDPOINT)
+    original = {
+        "role": "user",
+        "content": "private shell output",
+        "typed": "add\n tests",
+        "snapshot": "a" * 40,
+    }
+    session.record_compaction("summary", [original], "summary")
+    image = {"type": "image", "asset": "private.png", "data": "private image bytes"}
+    session.messages.extend(
+        [
+            {**original, "restated": True},
+            {"role": "user", "content": "check", "automated_check": True},
+            {"role": "user", "content": [image]},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "explain private-api-key"}, image],
+                "snapshot": "invalid",
+            },
+        ]
+    )
+    root = tmp_path / "snapshots" if snapshots else None
+    async with running(session=session, snapshots_dir=root) as chat:
+        before = json.dumps(session.to_dict())
+        assert not any(e["Kind"] == "checkpoints" for e in chat.frame()["Events"])
+        await chat.handle({"Kind": "checkpoints"})
+        scope = "Files + chat" if snapshots else "Chat only"
+        expected = ["Chat only · explain [redacted]", "Chat only · [image]", f"{scope} · add tests"]
+        assert chat.frame()["Events"] == [{"Kind": "checkpoints", "Value": "", "Values": expected}]
+        assert json.dumps(session.to_dict()) == before
+
+
 async def test_compaction_keeps_displayed_history_and_saves_summary(running, monkeypatch, tmp_path):
     session = new_session("demo", "system", endpoint=ENDPOINT)
     for n in range(6):
@@ -329,6 +365,79 @@ async def test_theme_reasoning_and_pane_settings_survive_relaunch(running, tmp_p
     async with running() as fresh:
         assert fresh.frame()["Thinking"] == "show"
         assert not fresh.frame()["Tools"]
+
+
+async def sampling(chat, name, value, model="demo"):
+    await chat.handle({"Kind": "sampling", "ID": name, "Value": value, "Values": [model]})
+    frame = chat.frame()
+    assert any(event["Kind"] == "toast" for event in frame["Events"])
+    return frame["Sampling"]
+
+
+async def test_sampling_overrides_only_chat_and_reverts_to_defaults(running, monkeypatch, tmp_path):
+    requests = []
+
+    async def record(**kwargs):
+        requests.append(kwargs["request_options"])
+        yield {"kind": "content", "chunk": "response"}
+
+    monkeypatch.setattr("drove.tui.app.stream_chat_events", record)
+    async with running() as chat:
+        monkeypatch.delattr(chat, "_stream_chat")  # Exercise the real chat request builder.
+        assert chat.frame()["Sampling"] == {}
+        await submit(chat, "default")
+        assert requests == [{}]
+        await submit(chat, "/effort high")
+        config = tmp_path / "config.toml"
+        before = config.read_bytes()
+        assert await sampling(chat, "temperature", "0") == {"temperature": 0}
+        overrides = {"temperature": 0, "top_p": 0.75}
+        assert await sampling(chat, "top_p", "0.75") == overrides
+        assert config.read_bytes() == before
+        await submit(chat, "with overrides")
+        reasoning = {"reasoning_effort": "high"}
+        assert requests[-1] == reasoning | overrides
+        assert [event async for event in chat._stream_summary(chat._history)]
+        assert requests[-1] == reasoning
+        assert await sampling(chat, "temperature", "") == {"top_p": 0.75}
+        assert await sampling(chat, "top_p", "") == {}
+        await submit(chat, "reset")
+        assert requests[-1] == reasoning
+
+
+async def test_sampling_rejects_invalid_busy_and_stale_changes(running, monkeypatch):
+    async def models(*args):
+        return [ChatModel("demo"), ChatModel("second")]
+
+    monkeypatch.setattr("drove.tui.fetch_models_async", models)
+    async with running() as chat:
+        assert await sampling(chat, "temperature", "2") == {"temperature": 2}
+        expected = {"temperature": 2, "top_p": 1}
+        assert await sampling(chat, "top_p", "1") == expected
+        for name, value in [
+            ("model", "1"),
+            ("temperature", "-0.1"),
+            ("temperature", "2.01"),
+            ("temperature", "nan"),
+            ("temperature", "bad"),
+            ("temperature", "0.5_1"),
+            ("top_p", "inf"),
+            ("top_p", "0"),
+            ("top_p", "1.1"),
+        ]:
+            assert await sampling(chat, name, value) == expected
+        await chat.handle({"Kind": "submit", "Value": "busy"})
+        assert chat.is_generating
+        assert await sampling(chat, "temperature", "") == expected
+        await idle(chat)
+        dialog = await open_dialog(chat, "/model", "model")
+        assert (await answer(chat, dialog, "second"))["Sampling"] == {}
+        assert await sampling(chat, "top_p", "0.5") == {}
+        assert await sampling(chat, "top_p", "0.5", "second") == {"top_p": 0.5}
+        dialog = await open_dialog(chat, "/model", "model")
+        assert (await answer(chat, dialog, "demo"))["Sampling"] == expected
+    async with running() as fresh:
+        assert fresh.frame()["Sampling"] == {}
 
 
 def tool_then_reply(requests, name, arguments):

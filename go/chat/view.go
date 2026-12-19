@@ -30,7 +30,7 @@ func filterMotion(model tea.Model, msg tea.Msg) tea.Msg {
 	}
 	m := model.(*client)
 	var target hover
-	if m.frame.Dialog == nil {
+	if m.frame.Dialog == nil && m.menu.current() == nil && !m.resizing {
 		for _, r := range m.regions {
 			if r.contains(mouse.X, mouse.Y) && m.tooltip(r.name) != "" {
 				target = hover(r.name)
@@ -80,6 +80,8 @@ func (m *client) tooltip(name string) string {
 		return "Connection and reply details · /info"
 	case "pane":
 		return "Side pane · F2"
+	case "palette":
+		return "Command palette · Ctrl+P"
 	case "bottom":
 		return "Jump to the newest output and follow it · Ctrl+End"
 	case "send":
@@ -141,6 +143,16 @@ func (m *client) cycle(key tea.KeyMsg) Action {
 }
 
 func (m *client) mouse(mouse tea.MouseMsg) Action {
+	if m.menu.current() != nil {
+		return m.menuMouse(mouse)
+	}
+	if m.resizing {
+		m.resizing = mouse.Action == tea.MouseActionMotion && mouse.Button == tea.MouseButtonLeft
+		if m.resizing {
+			m.paneCols = max(30, min(m.width-mouse.X, m.width/2))
+		}
+		return Action{}
+	}
 	if m.dragging && mouse.Action == tea.MouseActionRelease {
 		m.dragging = false
 		return Action{}
@@ -175,6 +187,10 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 		case "transcript":
 			return m.transcript.Mouse(local)
 		case "pane-body":
+			if press && local.X == 0 && m.frame.Dialog == nil {
+				m.resizing = true
+				return Action{}
+			}
 			if tea.MouseEvent(mouse).IsWheel() {
 				step := 3
 				if mouse.Button == tea.MouseButtonWheelUp {
@@ -303,6 +319,9 @@ func (m *client) header(p Palette) string {
 			}
 			controls += "  " + m.button(l.name, l.label, ansi.StringWidth(controls)+2, 0, a, p)
 		}
+		if m.width >= 90 {
+			controls += "  " + m.button("palette", "Ctrl+P menu", ansi.StringWidth(controls)+2, 0, Action{Kind: "palette"}, p)
+		}
 	}
 	if f.Pane.ContextUsed != nil && m.width > 75 && !(f.ShowPane && m.width >= 120) {
 		used := *f.Pane.ContextUsed
@@ -399,6 +418,9 @@ func (m *client) guidance(y int, p Palette) string {
 	if hint := m.composer.Hint(); hint != "" {
 		return tint(p.Muted, " "+hint)
 	}
+	if m.compact {
+		return ""
+	}
 	if hint := m.frame.Hint; hint != "" {
 		x := max(0, m.width-2)
 		return fit(tint(p.Muted, " "+hint), x) + m.button("dismiss", "×", x, y, Action{Kind: "dismiss"}, p)
@@ -449,6 +471,26 @@ func (m *client) welcome(width, height, y int, p Palette) string {
 	return strings.Join(lines, "\n")
 }
 
+func overlay(rows []string, w, width int, body string) region {
+	block := strings.Split(body, "\n")
+	x, y := (w-width)/2, max(0, (len(rows)-len(block))/2)
+	for i, s := range block {
+		if i+y >= len(rows) {
+			break
+		}
+		line := fit(rows[i+y], w)
+		// Leave a clear cell on either side of the border. Pad the left
+		// cut in case it crossed a double-width glyph.
+		left := fit(ansi.Cut(line, 0, max(0, x-1)), x)
+		right := ""
+		if x+width < w {
+			right = " " + ansi.Cut(line, x+width+1, w)
+		}
+		rows[i+y] = left + fit(s, width) + right
+	}
+	return region{"panel", x, y, width, len(block), Action{}}
+}
+
 func (m *client) View() string {
 	w, h, f := m.width, m.height, m.frame
 	if w <= 0 || h <= 0 || f.Version == 0 {
@@ -457,12 +499,29 @@ func (m *client) View() string {
 	m.regions = nil
 	p := m.palette()
 	rows := make([]string, h)
+	page := m.menu.current()
+	if m.transcript.ViewingCode() && f.Dialog == nil && page == nil {
+		copy(rows, strings.Split(m.transcript.View(w, h, p), "\n"))
+		m.regions = append(m.regions, region{"transcript", 0, 0, w, h, Action{}})
+		if m.notice != "" && h > 2 {
+			rows[h-1] = tint(p.Warn, " "+m.notice)
+		}
+		for i := range rows {
+			rows[i] = fit(rows[i], w)
+		}
+		p.paint(rows)
+		return strings.Join(rows, "\n")
+	}
 	pane := w >= 120 && f.ShowPane
+	cols := paneWidth
+	if m.paneCols > 0 {
+		cols = min(w/2, m.paneCols)
+	}
 	top, bottom := 0, h
 	if h >= 4 {
 		rows[0] = m.header(p)
 		top++
-		if !pane && f.Pane.Title != "" && h >= 24 {
+		if !pane && !m.compact && f.Pane.Title != "" && h >= 24 {
 			right := tint(p.Good, panelLine(f.Pane.Generated+"  "+f.Pane.Speed))
 			if f.Pane.CostUSD != "" {
 				right = tint(p.Accent, f.Pane.CostUSD+"  ") + right
@@ -477,13 +536,13 @@ func (m *client) View() string {
 			top++
 		}
 	}
-	if h >= 8 && (f.Dialog == nil || !f.Dialog.Inline) {
+	if h >= 8 && (m.notice != "" || f.Dialog == nil || !f.Dialog.Inline) {
 		if line := m.guidance(bottom-1, p); line != "" {
 			bottom--
 			rows[bottom] = line
 		}
 	}
-	m.composer.Blurred = (f.Dialog != nil && !m.reviewRequired) || m.transcript.Focused() || m.transcript.Capturing() || m.focus != ""
+	m.composer.Blurred = page != nil || (f.Dialog != nil && !m.reviewRequired) || m.transcript.Focused() || m.transcript.Capturing() || m.focus != ""
 	sendWidth := 0
 	if w >= 32 {
 		sendWidth = 9
@@ -515,7 +574,7 @@ func (m *client) View() string {
 		bottom--
 		rows[bottom] = m.button("resume", " ▸ Resume queued ", 0, bottom, Action{Kind: "resume"}, p)
 	}
-	if bottom-top > 3 {
+	if bottom-top > 3 && !m.compact {
 		bottom--
 		rows[bottom] = tint(p.Muted, strings.Repeat("─", w))
 	}
@@ -533,10 +592,14 @@ func (m *client) View() string {
 		bottom--
 		rows[bottom] = m.activity(bottom, p)
 	}
+	if bottom-top > 1 && (m.clocks.TimerActive() || m.clocks.StopwatchActive()) {
+		bottom--
+		rows[bottom] = " " + m.clocks.View(w-1, p)
+	}
 	if bottom > top {
 		width, height := w, bottom-top
 		if pane {
-			width -= paneWidth
+			width -= cols
 		}
 		body := m.transcript.View(width, height, p)
 		if len(m.entries) == 0 && !m.transcript.Capturing() {
@@ -546,8 +609,8 @@ func (m *client) View() string {
 		}
 		copy(rows[top:bottom], strings.Split(body, "\n"))
 		if pane {
-			m.regions = append(m.regions, region{"pane-body", width, top, paneWidth, height, Action{}})
-			for i, line := range strings.Split(RenderPane(f.Pane, paneWidth, height, m.paneOffset, p), "\n") {
+			m.regions = append(m.regions, region{"pane-body", width, top, cols, height, Action{}})
+			for i, line := range strings.Split(RenderPane(f.Pane, cols, height, m.paneOffset, p), "\n") {
 				rows[top+i] = fit(rows[top+i], width) + line
 			}
 		}
@@ -564,16 +627,22 @@ func (m *client) View() string {
 		if d.Kind == "theme" {
 			width = min(width, 58)
 		}
-		block := strings.Split(m.panel.View(width, max(1, h-2), p), "\n")
-		x, y := (w-width)/2, max(0, (h-len(block))/2)
-		m.regions = append(m.regions, region{"panel", x, y, width, len(block), Action{}})
-		for i, s := range block {
-			if i+y >= h {
-				break
-			}
-			line := fit(rows[i+y], w)
-			rows[i+y] = ansi.Cut(line, 0, x) + fit(s, width) + ansi.Cut(line, x+width, w)
+		m.regions = append(m.regions, overlay(rows, w, width, m.panel.View(width, max(1, h-2), p)))
+	} else if page != nil {
+		width, height := min(w, 78), min(max(1, h-2), 18)
+		if p.Background == "" {
+			// ANSI bright black can be indistinguishable from the
+			// terminal background. Keep menu hints in the default ink.
+			p.Muted = p.Text
 		}
+		var body string
+		if page.kind == "dashboard" {
+			width = min(w, 68)
+			body = m.dashboard.View(width, height, p)
+		} else {
+			body = page.view(width, height, p)
+		}
+		m.menu.bounds = overlay(rows, w, width, body)
 	}
 	m.lines = rows
 	shown := make([]string, h)
@@ -581,7 +650,7 @@ func (m *client) View() string {
 		shown[i] = fit(m.selection.Highlight(row, i), w)
 	}
 	p.paint(shown)
-	if m.hovered != "" && h >= 4 && f.Dialog == nil {
+	if m.hovered != "" && h >= 4 && f.Dialog == nil && page == nil {
 		for _, r := range m.regions {
 			if r.name == string(m.hovered) {
 				shown[1] = lipgloss.NewStyle().Foreground(p.Accent).Background(p.Surface).Render(fit(" "+m.tooltip(r.name), w))

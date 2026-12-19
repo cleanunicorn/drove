@@ -24,7 +24,8 @@ from textual.widgets import Label
 from drove import logo
 from drove.chat_commands import aliases_for
 from drove.chat_extensions import AUTOCOMPLETE_DESCRIPTION_LIMIT, Skill, one_line
-from drove.chat_images import dropped_image_paths
+from drove.chat_images import content_text, dropped_image_paths
+from drove.snapshots import is_snapshot_id
 from drove.tui.app import ChatApp, _output_tail
 from drove.tui.approval import InlineToolApproval, ProjectContextPrompt, UpdatePrompt
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
@@ -141,6 +142,7 @@ class GoChat(ChatApp):
         self._dialog_number = 0
         self.stop_count = 0
         self._session_command = ""
+        self._sampling: dict[str, dict[str, float]] = {}
         self._restore_task: asyncio.Task[Any] | None = None
         self._ticking = False
         self._live_tail = ""
@@ -391,6 +393,61 @@ class GoChat(ChatApp):
         await self._load_files()
         self._event("files", Values=self._files or [])
 
+    def _chat_request_options(self, model: str) -> dict[str, Any]:
+        return super()._chat_request_options(model) | self._sampling.get(model, {})
+
+    def _set_sampling(self, action: dict[str, Any]) -> None:
+        if self.is_generating or self.dialogs or self._session_command:
+            self.notify("Wait for the current action to finish before changing sampling.")
+            return
+        if action.get("Values") != [self._model]:
+            self.notify("Model changed. Reopen model parameters to edit this model.")
+            return
+        name, value = action.get("ID"), action.get("Value")
+        if (
+            name not in ("temperature", "top_p")
+            or not isinstance(value, str)
+            or not value.isascii()
+            or "_" in value
+        ):
+            self.notify("Invalid sampling parameter.")
+            return
+        if value == "":
+            self._sampling.get(self._model, {}).pop(name, None)
+            self.notify(f"{name} reset to the model default.")
+            return
+        try:
+            number = float(value)
+        except ValueError:
+            self.notify(f"Enter a number for {name}.")
+            return
+        if name == "temperature" and not 0 <= number <= 2:
+            self.notify("Temperature must be between 0 and 2.")
+            return
+        if name == "top_p" and not 0 < number <= 1:
+            self.notify("top_p must be greater than 0 and at most 1.")
+            return
+        self._sampling.setdefault(self._model, {})[name] = number
+        self.notify(f"{name} set to {number} for {self._model}.")
+
+    def _checkpoint_labels(self) -> list[str]:
+        """One caption per /undo target, including originals archived by compaction."""
+        snapshots = self._snapshot_off_reason() is None
+        labels = []
+        for msg in self._session.user_messages():
+            if msg.get("automated_check"):
+                continue
+            text = msg.get("typed")
+            if not isinstance(text, str):
+                text = content_text(msg.get("content"), images=False)
+            if self._api_key:
+                text = text.replace(self._api_key, "[redacted]")
+            files = snapshots and is_snapshot_id(msg.get("snapshot"))
+            scope = "Files + chat" if files else "Chat only"
+            labels.append(f"{scope} · {one_line(text, 80) or '[image]'}")
+        labels.reverse()
+        return labels
+
     async def _copy_native(self, text: str) -> None:
         await run_system_clipboard(text, system_clipboard_commands())
 
@@ -466,6 +523,8 @@ class GoChat(ChatApp):
             await self._answer(action)
         elif kind == "paste":
             await self._paste(value, action.get("ID", ""))
+        elif kind == "sampling" and not self._quit_requested:
+            self._set_sampling(action)
         elif kind == "copy":
             self._start_job(
                 self._copy_native(value),
@@ -518,6 +577,8 @@ class GoChat(ChatApp):
                 self.notify("No sent messages yet.")
         elif kind == "files":
             self._start_job(self._files_for_client(), group="files", exclusive=True)
+        elif kind == "checkpoints":
+            self._event("checkpoints", Values=self._checkpoint_labels())
         elif kind == "takeback" and self._queue:
             prompt = self._queue.pop()
             self._restore_draft(prompt.typed or prompt.text)
@@ -617,6 +678,13 @@ class GoChat(ChatApp):
         entries.extend(self._queued_rows.values())
         return entries
 
+    def _custom_help(self) -> str:
+        return (
+            super()._custom_help()
+            + "Ctrl+P command palette · outline, workspace, checkpoints, live stats and timers\n"
+            + "Click Copy or Expand on code blocks · Ctrl+B then v opens the viewer\n"
+        )
+
     def _commands(self) -> list[dict[str, Any]]:
         custom = self._custom_entries()
         descriptions = dict(self._COMMANDS)
@@ -652,6 +720,7 @@ class GoChat(ChatApp):
             "Version": PROTOCOL_VERSION,
             "Model": self._model,
             "Reasoning": self._reasoning_summary(),
+            "Sampling": self._sampling.get(self._model, {}).copy(),
             "Cwd": self._short_cwd(),
             "Theme": self.theme,
             "Activity": activity,

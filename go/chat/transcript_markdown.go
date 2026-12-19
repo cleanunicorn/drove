@@ -9,6 +9,7 @@ import (
 	glam "github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/glamour/styles"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -43,27 +44,30 @@ func codeBlocks(source string) []codeBlock {
 	src := []byte(source)
 	doc := chatMarkdown.Parser().Parse(text.NewReader(src))
 	var blocks []codeBlock
-	content := func(lines *text.Segments) string {
+	walkCode(doc, src, func(language string, lines *text.Segments) {
 		var b strings.Builder
 		for i := 0; i < lines.Len(); i++ {
 			line := lines.At(i)
 			line.ForceNewline = false
 			b.Write(line.Value(src))
 		}
-		return b.String()
-	}
+		blocks = append(blocks, codeBlock{language, b.String()})
+	})
+	return blocks
+}
+
+func walkCode(doc ast.Node, src []byte, visit func(string, *text.Segments)) {
 	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if entering {
 			switch node := n.(type) {
 			case *ast.CodeBlock:
-				blocks = append(blocks, codeBlock{"", content(node.Lines())})
+				visit("", node.Lines())
 			case *ast.FencedCodeBlock:
-				blocks = append(blocks, codeBlock{string(node.Language(src)), content(node.Lines())})
+				visit(string(node.Language(src)), node.Lines())
 			}
 		}
 		return ast.WalkContinue, nil
 	})
-	return blocks
 }
 
 type markdownKey struct {
@@ -73,10 +77,15 @@ type markdownKey struct {
 
 type markdownView struct {
 	renderer renderer.Renderer
-	previous map[markdownKey]string
+	previous map[markdownKey]markdownPart
 }
 
-func (md *markdownView) reset(width int, p Palette) {
+type markdownPart struct {
+	lines   []string
+	headers []codeHeader
+}
+
+func markdownOptions(width int, p Palette) glam.Options {
 	dark := p.Dark
 	if !dark && p.Background != "" {
 		// Older controllers only send the colors.
@@ -120,11 +129,19 @@ func (md *markdownView) reset(width int, p Palette) {
 		formatter = "terminal16m"
 	}
 	style.CodeBlock.Theme = syntax
+	return glam.Options{
+		Styles: style, WordWrap: max(width, 12), ColorProfile: profile,
+		ChromaFormatter: formatter, PreserveNewLines: true,
+	}
+}
+
+func (md *markdownView) reset(width int, p Palette) {
+	options := markdownOptions(width, p)
+	// Reserve a row inside Glamour's layout, including nested quotes and
+	// lists. clean strips NUL from the input before parsing.
+	options.Styles.CodeBlock.BlockPrefix = "\x00\n"
 	md.renderer = renderer.NewRenderer(renderer.WithNodeRenderers(
-		util.Prioritized(glam.NewRenderer(glam.Options{
-			Styles: style, WordWrap: max(width, 12), ColorProfile: profile,
-			ChromaFormatter: formatter, PreserveNewLines: true,
-		}), 1000),
+		util.Prioritized(glam.NewRenderer(options), 1000),
 	))
 	md.previous = nil
 }
@@ -142,19 +159,66 @@ func styledMarkdown(s string) string {
 	})
 }
 
+func transcriptLines(value string, width int) []string {
+	value = strings.ReplaceAll(value, "\t", "    ")
+	return strings.Split(ansi.Hardwrap(value, width, true), "\n")
+}
+
+func layoutMarkdown(value string, doc ast.Node, source []byte, width int, p Palette) markdownPart {
+	value = strings.Trim(value, "\n")
+	var part markdownPart
+	if value == "" {
+		return part
+	}
+	var languages []string
+	if strings.ContainsRune(value, 0) {
+		walkCode(doc, source, func(language string, _ *text.Segments) {
+			languages = append(languages, language)
+		})
+	}
+	if len(languages) == 0 || strings.Count(value, "\x00") != len(languages) {
+		part.lines = transcriptLines(styledMarkdown(value), width)
+		return part
+	}
+	for row := range strings.SplitSeq(value, "\n") {
+		if strings.ContainsRune(row, 0) {
+			line, header := codeHeading(languages[len(part.headers)], width, p, "Expand")
+			header.row = len(part.lines)
+			part.headers = append(part.headers, header)
+			part.lines = append(part.lines, line)
+		} else {
+			row = styledMarkdown(row)
+			// Glamour pads to the full width before tabs expand. Remove
+			// that padding so each tab doesn't produce a blank wrapped row.
+			if strings.ContainsRune(row, '\t') || width < 12 {
+				row = ansi.Truncate(row, ansi.StringWidth(strings.TrimRight(ansi.Strip(row), " ")), "")
+			}
+			if len(part.lines) == 0 && strings.TrimSpace(ansi.Strip(row)) == "" {
+				continue
+			}
+			part.lines = append(part.lines, transcriptLines(row, width)...)
+		}
+	}
+	if n := len(part.lines); n > 0 && strings.TrimSpace(ansi.Strip(part.lines[n-1])) == "" {
+		part.lines = part.lines[:n-1]
+	}
+	return part
+}
+
 // Reparse the whole message so setext headings, table delimiters and link
 // definitions can change earlier markup. Reuse only independently renderable
 // blocks from the previous frame. Re-highlighting every finished fence made
 // long replies expensive in the initial prototype.
-func (md *markdownView) render(source string, active bool) string {
-	src := []byte(clean(source))
+func (md *markdownView) render(r *renderedEntry, width int, p Palette) {
+	active := r.entry.Active
+	src := []byte(clean(r.entry.Body))
 	doc := chatMarkdown.Parser().Parse(text.NewReader(src))
 
-	var cache map[markdownKey]string
+	var cache map[markdownKey]markdownPart
 	if active {
-		cache = make(map[markdownKey]string)
+		cache = make(map[markdownKey]markdownPart)
 	}
-	var parts []string
+	start := len(r.lines)
 	for n := doc.FirstChild(); n != nil; n = doc.FirstChild() {
 		sub := ast.NewDocument()
 		doc.RemoveChild(doc, n)
@@ -177,17 +241,26 @@ func (md *markdownView) render(source string, active bool) string {
 		if !ok {
 			var out bytes.Buffer
 			if err := md.renderer.Render(&out, src, sub); err != nil {
-				return clean(source)
+				r.headers = nil
+				r.lines = append(r.lines[:start], transcriptLines(string(src), width)...)
+				return
 			}
-			part = strings.Trim(styledMarkdown(out.String()), "\n")
+			part = layoutMarkdown(out.String(), sub, src, width, p)
 		}
 		if active && key.kind != 0 {
 			cache[key] = part
 		}
-		if part != "" {
-			parts = append(parts, part)
+		if len(part.lines) == 0 {
+			continue
 		}
+		if len(r.lines) > start {
+			r.lines = append(r.lines, "")
+		}
+		for _, header := range part.headers {
+			header.row += len(r.lines)
+			r.headers = append(r.headers, header)
+		}
+		r.lines = append(r.lines, part.lines...)
 	}
 	md.previous = cache
-	return strings.Join(parts, "\n\n")
 }

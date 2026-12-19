@@ -1701,6 +1701,10 @@ class ChatApp(App[None]):
     def _reasoning_options(self, model: str) -> dict[str, Any]:
         return reasoning_options(*self._reasoning_prefs(model))
 
+    def _chat_request_options(self, model: str) -> dict[str, Any]:
+        """Options for chat replies, separate from summaries and tool requests."""
+        return self._reasoning_options(model)
+
     def _reasoning_summary(self) -> str:
         effort, thinking = self._reasoning_prefs(self._model)
         parts = [] if effort is None else [f"effort {effort}"]
@@ -3833,7 +3837,7 @@ class ChatApp(App[None]):
             messages=messages,
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
-            request_options=self._reasoning_options(active_model),
+            request_options=self._chat_request_options(active_model),
         ):
             yield event
 

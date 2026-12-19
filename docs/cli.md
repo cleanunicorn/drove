@@ -214,6 +214,12 @@ Go renders the model picker and chat. The Python controller still handles
 model requests, tool execution, grants and session files. A disconnected
 client ends the interactive run without switching renderers or replaying a
 turn. Reopen a saved chat with `uv run drove chat --ui python --continue`.
+
+In the Go frontend, press **Ctrl+P** to search commands, browse messages
+and workspace paths, inspect checkpoints or open live inference stats.
+Click **Expand** on a code block to scroll, toggle wrapping and copy its
+original source. The palette also includes timers and a stopwatch.
+
 See the [Go frontend guide](../go/chat/README.md) for a local build,
 keyboard controls, differences and troubleshooting.
 

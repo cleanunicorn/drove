@@ -52,10 +52,11 @@ Omit `--continue` for a new conversation. An explicit `--ui` overrides
 
 | Task | Keyboard |
 | --- | --- |
+| Command palette | **Ctrl+P** opens or closes the palette. Type to filter, move with **↑/↓**, choose with **Enter**, and go back with **Esc**. |
 | Compose | **Enter** sends or queues. **Shift+Enter**, **Alt+Enter** or **Ctrl+J** inserts a newline. **Tab** completes a command or file mention. |
 | Recall | **↑** and **↓** at the first and last lines recall messages. **↑** in an empty composer takes back the latest queued message. **Ctrl+R** searches history. |
 | Navigate | **PgUp/PgDn** scroll. **Ctrl+End** follows output. **Alt+↑/↓** jumps between your messages. **Alt+←/→** selects a failed command. |
-| Find and copy | **Ctrl+F** opens search. **Tab** moves focus. On a focused message **Ctrl+Y** copies text and **Ctrl+B** copies code. |
+| Find and copy | **Ctrl+F** opens search. **Tab** moves focus. On a focused message **Ctrl+Y** copies text and **Ctrl+B** opens the code picker. |
 | Inspect | **F1** shows help. **F2** toggles the side pane at 120 columns or wider and opens stats on smaller terminals. **Ctrl+O** toggles tool output. |
 | Change model | Type `/model` and filter. **Enter** continues the conversation. **Ctrl+N** starts a fresh one. |
 | Manage sessions | Type `/sessions` and filter. **Ctrl+T** switches directory scope. **Ctrl+R** renames. **Ctrl+X** twice deletes the selected conversation. |
@@ -76,6 +77,54 @@ If you press **Enter** immediately after a paste, Go waits for the clipboard
 or file check before sending. If an attachment fails, check your draft and
 press **Enter** again when ready. **Esc** and **Ctrl+Q** remain available
 during image lookups.
+
+### Command palette
+
+Press **Ctrl+P** while composing or while a reply streams. The palette
+searches local actions, slash commands, aliases and available skills.
+Entries marked **Edit** prepare a command in an empty composer for review.
+Press **Enter** in the composer to run it. Closing the palette with **Esc**
+keeps your draft and leaves the reply running.
+
+- **Conversation outline** jumps to a prompt, reply, tool or error.
+  **Message actions** can copy source text, prepare an edit as a new
+  message or bookmark an entry. Search the outline for `bookmark` to
+  find starred entries. Bookmarks clear when the transcript resets.
+- **Workspace explorer** browses folders from the same file list as
+  `@`. Type to search the current folder and its descendants. Choosing
+  a file inserts its path at the cursor. No file contents are attached.
+- **Checkpoints** offers `/diff` and `/diff all`. Once queued and active
+  turns finish, select a prompt to prepare `/undo N`. Check the command
+  before pressing **Enter**. It rewinds the chat and can restore files
+  when the selected prompt has an available snapshot.
+- **Live inference dashboard** samples stream events per second. Events
+  can include reasoning and tool arguments. Short replies may finish
+  before the first sample. The last request shows reported usage, speed,
+  first-token latency and cost when available.
+- **Model parameters** lets you set temperature or top P for chat
+  requests to the current model. Choose a preset or type a value.
+  **Use model default** removes an override. These overrides clear on
+  exit. The existing `/effort` and `/thinking` settings persist, and
+  the thinking display preference applies across models.
+- **Start countdown timer** accepts a preset or a duration such as
+  `30s`, `5m` or `1h15m`. **Start stopwatch** measures elapsed time.
+  Reopen the palette to pause, resume or clear either clock.
+- **Compact layout** hides extra guidance and separators. Drag the
+  side pane's left border to resize it. Layout and clocks last until
+  you exit the Go client.
+
+### Code blocks
+
+Click **Copy** or **Expand** on a block header. From the keyboard,
+open **Code blocks** in the palette to use the focused message or
+find the latest message with code. For multiple blocks, use **↑/↓**
+to choose, **Enter** to copy or **v** to expand.
+
+In the full-screen viewer, **↑/↓** and **PgUp/PgDn** scroll, **←/→**
+pan horizontally, **w** toggles wrapping and **n** toggles line numbers.
+**c** or **Ctrl+Y** copies the original source. **Esc** returns to the
+previous view. Opening a block during a reply captures the code so far.
+Reopen it to see later changes.
 
 ### Permissions editor
 

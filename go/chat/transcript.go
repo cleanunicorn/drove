@@ -27,6 +27,7 @@ type renderedEntry struct {
 	entry    Entry
 	expanded bool
 	lines    []string
+	headers  []codeHeader
 	toggle   int // thinking, tool or cancel-queued control, -1 if absent
 }
 
@@ -48,18 +49,26 @@ type Transcript struct {
 	find               transcriptFind
 	blocks             []codeBlock
 	blockIndex         int
+	viewer             *codeViewer
 	selection          TextSelection
 }
 
-func (t *Transcript) Capturing() bool    { return t.find.open || len(t.blocks) != 0 }
-func (t *Transcript) Focused() bool      { return t.focus.id != "" }
-func (t *Transcript) Selecting() bool    { return t.selection.Dragging() }
+func (t *Transcript) ViewingCode() bool { return t.viewer != nil }
+func (t *Transcript) Capturing() bool   { return t.find.open || len(t.blocks) != 0 || t.ViewingCode() }
+func (t *Transcript) Focused() bool     { return t.focus.id != "" }
+func (t *Transcript) Selecting() bool {
+	if t.ViewingCode() {
+		return t.viewer.selection.Dragging()
+	}
+	return t.selection.Dragging()
+}
 func (t *Transcript) NewBelow() bool     { return t.unseen }
 func (t *Transcript) ScrolledBack() bool { return t.back }
 
 func (t *Transcript) Blur() {
 	t.focus = transcriptPart{}
 	t.blocks = nil
+	t.viewer = nil
 	t.find.close()
 	t.selection.Clear()
 }
@@ -199,17 +208,11 @@ func (t *Transcript) render(e Entry, expanded bool) renderedEntry {
 		style := lipgloss.NewStyle().Bold(true).Foreground(color)
 		r.lines = append(r.lines, style.Render(ansi.Truncate(label, width, "…")))
 	}
-	body := func(value string, markdown bool) {
+	body := func(value string) {
 		if value == "" {
 			return
 		}
-		if markdown {
-			value = t.markdown.render(value, e.Active)
-		} else {
-			value = clean(value)
-		}
-		value = strings.ReplaceAll(value, "\t", "    ")
-		r.lines = append(r.lines, strings.Split(ansi.Hardwrap(value, width, true), "\n")...)
+		r.lines = append(r.lines, transcriptLines(clean(value), width)...)
 	}
 	heading, color := transcriptTitle(e, p)
 	sign := "+ "
@@ -220,10 +223,10 @@ func (t *Transcript) render(e Entry, expanded bool) renderedEntry {
 		r.toggle = 0
 		title(toolTitle(sign+heading, width), color)
 		if expanded {
-			body(e.Body, false)
+			body(e.Body)
 		}
 		if !expanded || !strings.Contains(e.Body, e.Tail) {
-			body(e.Tail, false)
+			body(e.Tail)
 		}
 		return r
 	}
@@ -238,10 +241,14 @@ func (t *Transcript) render(e Entry, expanded bool) renderedEntry {
 		}
 		title(sign+label, p.Muted)
 		if expanded {
-			body(e.Thinking, false)
+			body(e.Thinking)
 		}
 	}
-	body(e.Body, e.Role == "assistant")
+	if e.Role == "assistant" && e.Body != "" {
+		t.markdown.render(&r, width, p)
+	} else {
+		body(e.Body)
+	}
 	if e.Role == "queue" {
 		r.toggle = len(r.lines)
 		title("× cancel queued", p.Warn)
@@ -375,6 +382,9 @@ func (t *Transcript) jump(older bool) {
 }
 
 func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
+	if t.ViewingCode() {
+		return true, t.viewerKey(k)
+	}
 	t.layout()
 	if len(t.blocks) > 0 {
 		return true, t.pickerKey(k)
@@ -443,6 +453,9 @@ func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
 }
 
 func (t *Transcript) Mouse(m tea.MouseMsg) Action {
+	if t.ViewingCode() {
+		return t.viewerMouse(m)
+	}
 	t.layout()
 	if len(t.blocks) > 0 {
 		return t.pickerMouse(m)
@@ -484,6 +497,11 @@ func (t *Transcript) Mouse(m tea.MouseMsg) Action {
 		if r.toggle >= 0 && item.row+r.toggle == m.Y {
 			return t.toggle(item.index)
 		}
+		for i, header := range r.headers {
+			if item.row+header.row == m.Y {
+				return t.headerClick(r, i, m.X)
+			}
+		}
 	}
 	return Action{}
 }
@@ -491,6 +509,9 @@ func (t *Transcript) Mouse(m tea.MouseMsg) Action {
 func (t *Transcript) View(width, height int, p Palette) string {
 	if width < 1 || height < 1 {
 		return ""
+	}
+	if t.ViewingCode() {
+		return t.viewer.view(width, height, p)
 	}
 	if t.width != width || t.palette != p {
 		t.width, t.palette = width, p

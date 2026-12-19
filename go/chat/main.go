@@ -40,6 +40,13 @@ type client struct {
 	transcript     Transcript
 	composer       Composer
 	panel          Panel
+	menu           launcher
+	clocks         clocks
+	dashboard      dashboard
+	bookmarks      map[string]bool
+	compact        bool
+	resizing       bool
+	paneCols       int
 	paneOffset     int
 	selection      TextSelection
 	regions        []region
@@ -84,8 +91,13 @@ func (m *client) apply(f Frame) tea.Cmd {
 	approval := f.Dialog != nil && f.Dialog.Kind == "approval"
 	if dialogChanged {
 		m.reviewRequired = approval && (m.composer.Text() != "" || time.Since(m.lastEdit) < 400*time.Millisecond ||
-			m.transcript.Capturing() || m.frame.Dialog != nil || m.paste.active())
+			m.transcript.Capturing() || m.menu.current() != nil || m.frame.Dialog != nil || m.paste.active())
 		if f.Dialog != nil {
+			m.menu = launcher{}
+			m.resizing, m.dragging = false, false
+			if m.transcript.ViewingCode() {
+				m.transcript.Blur()
+			}
 			m.paste.interrupt()
 		}
 		m.preview = ""
@@ -96,9 +108,18 @@ func (m *client) apply(f Frame) tea.Cmd {
 	if f.Entries != nil {
 		m.entries = append(m.entries[:f.Start], f.Entries...)
 	}
+	if page := m.menu.current(); page != nil && page.kind == "checkpoints" &&
+		((f.Busy && !m.frame.Busy) || f.Pane.Queued > m.frame.Pane.Queued) {
+		// /undo N is relative to the latest turn. Never retain a list
+		// of targets across a turn that could change those positions.
+		m.menu = launcher{}
+	}
 	m.frame = f
 	m.panel.Set(f.Dialog)
 	m.composer.Configure(f.Commands, f.History)
+	if f.Commands != nil {
+		m.refreshMenu()
+	}
 	m.composer.HasImages = len(f.Images) > 0
 	var cmds []tea.Cmd
 	if f.Logo != nil {
@@ -122,6 +143,9 @@ func (m *client) apply(f Frame) tea.Cmd {
 			}
 		case "files":
 			m.composer.SetFiles(e.Values)
+			m.menuFiles(e.Values)
+		case "checkpoints":
+			m.menuCheckpoints(e.Values)
 		case "history", "draft":
 			// Preserve follow-up edits on a rejected submit. A buffered
 			// Enter must not execute a newly restored command prefix.
@@ -144,6 +168,9 @@ func (m *client) apply(f Frame) tea.Cmd {
 		case "reset":
 			m.paste.interrupt()
 			m.transcript = Transcript{}
+			m.dashboard = dashboard{}
+			m.menu = launcher{}
+			m.bookmarks = nil
 			m.paneOffset = 0
 		}
 	}
@@ -152,6 +179,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 	if dialogChanged && approval && m.submitting != "" {
 		m.reviewRequired = true
 	}
+	m.dashboard.Observe(f)
 	m.transcript.Set(m.entries, f.Thinking, f.Tools)
 	if f.Follow {
 		m.transcript.Follow()
@@ -167,6 +195,11 @@ func (m *client) dispatch(a Action) tea.Cmd {
 	switch a.Kind {
 	case "":
 		return nil
+	case "palette":
+		m.openMenu()
+		return nil
+	case "timer-start", "timer-toggle", "timer-clear", "stopwatch-start", "stopwatch-toggle", "stopwatch-clear":
+		return m.clocks.Action(a.Kind, a.Value)
 	case "preview":
 		m.preview = a.Value
 		return nil
@@ -257,11 +290,16 @@ func (m *client) key(k tea.KeyMsg) Action {
 		}
 		return m.panel.Key(k)
 	}
+	if m.menu.current() != nil {
+		return m.menuKey(k)
+	}
 	if m.transcript.Capturing() {
 		_, a := m.transcript.Key(k)
 		return a
 	}
 	switch k.Type {
+	case tea.KeyCtrlP:
+		return Action{Kind: "palette"}
 	case tea.KeyF1:
 		return Action{Kind: "command", Value: "/help"}
 	case tea.KeyF2:
@@ -327,6 +365,9 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.dispatch(Action{Kind: "resize", Value: fmt.Sprintf("%dx%d", m.width, m.height)})
 	case nextPose:
 		return m, m.advanceLogo(int(v))
+	case clockNotice:
+		m.refreshMenu()
+		return m, m.toast(string(v))
 	case dismissToast:
 		if m.toastID == int(v) {
 			m.notice = ""
@@ -345,6 +386,8 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.quitting && m.frame.Version != 0 {
 			return m, m.dispatch(m.mouse(v))
 		}
+	default:
+		return m, m.clocks.Update(msg)
 	}
 	return m, nil
 }

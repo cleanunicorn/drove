@@ -412,8 +412,9 @@ UpdatePrompt .message {
     color: $text-muted;
 }
 #status-bar.visible { display: block; }
+#status-text { width: 1fr; height: 1; overflow: hidden; }
 #activity-pulse { width: 2; color: $text-accent; }
-/* Capped so a long command never pushes the follow button off the row. */
+/* Leave room for the elapsed time after long commands. */
 #activity-label {
     width: auto;
     max-width: 60%;
@@ -424,10 +425,10 @@ UpdatePrompt .message {
 }
 #activity-elapsed { width: auto; margin-right: 2; color: $text-muted; }
 #status-label { width: 1fr; text-overflow: ellipsis; text-wrap: nowrap; }
-/* Follow state: shown only while new output arrives below a scrolled-back view. */
+/* Reserve space for "↓ new output" plus the button's two surrounding spaces. */
 #follow-output {
     display: none;
-    width: auto;
+    width: 14;
     min-width: 0;
     height: 1;
     border: none;

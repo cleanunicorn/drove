@@ -757,6 +757,9 @@ class Transcript(ScrollableContainer):
 
     FOCUS_ON_CLICK = False
 
+    #: Notify the status row only when leaving or reaching the end.
+    scrolled_back: reactive[bool] = reactive(False, repaint=False)
+
     #: New output arrived below a view the user scrolled away from.
     new_below: reactive[bool] = reactive(False)
 
@@ -819,6 +822,12 @@ class Transcript(ScrollableContainer):
         """Return to the end and keep following new output."""
         self.new_below = False
         self.anchor()
+        self.scrolled_back = False
+
+    def on_resize(self) -> None:
+        # A resize can bring the end to us without changing scroll_y.
+        if self.scrolled_back and self.scroll_y >= self.max_scroll_y:
+            self.follow()
 
     def note_output(self) -> None:
         """Record that output was appended; unfolding or resizing does not count."""
@@ -827,11 +836,13 @@ class Transcript(ScrollableContainer):
 
     def _check_unseen(self) -> None:
         if not self.following:
+            self.scrolled_back = True
             self.new_below = True
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
-        if self.new_below and self.following:
+        self.scrolled_back = not self.following
+        if self.new_below and not self.scrolled_back:
             self.new_below = False
 
 

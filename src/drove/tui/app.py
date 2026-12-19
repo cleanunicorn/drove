@@ -654,12 +654,13 @@ class ChatApp(App[None]):
         yield FindBar()
         yield Vertical(id="approval-slot")
         with Horizontal(id="status-bar"):
-            yield Label("", id="activity-pulse", markup=False)
-            yield Label("", id="activity-label", markup=False)
-            yield Label("", id="activity-elapsed", markup=False)
-            yield Label("", id="status-label", markup=False)
+            with Horizontal(id="status-text"):
+                yield Label("", id="activity-pulse", markup=False)
+                yield Label("", id="activity-label", markup=False)
+                yield Label("", id="activity-elapsed", markup=False)
+                yield Label("", id="status-label", markup=False)
             yield Button(
-                "↓ new output",
+                "↓ Bottom",
                 id="follow-output",
                 compact=True,
                 tooltip="Jump to the newest output and follow it · Ctrl+End",
@@ -847,8 +848,8 @@ class ChatApp(App[None]):
         self.run_worker(self._dispatch_command("/help"))
 
     def _on_new_below(self, new_below: bool) -> None:
-        self.query_one("#follow-output", Button).set_class(new_below, "visible")
-        self._update_status()
+        button = self.query_one("#follow-output", Button)
+        button.label = "↓ new output" if new_below else "↓ Bottom"
 
     def _focus_default_target(self) -> None:
         if self._active_approval is not None and self._active_approval.is_mounted:
@@ -971,7 +972,9 @@ class ChatApp(App[None]):
 
     def on_mount(self) -> None:
         self.title = "drove chat"
-        self.watch(self.query_one(Transcript), "new_below", self._on_new_below, init=False)
+        transcript = self.query_one(Transcript)
+        self.watch(transcript, "scrolled_back", self._update_status, init=False)
+        self.watch(transcript, "new_below", self._on_new_below, init=False)
         self._tool_timer = self.set_interval(0.1, self._tick_tool, pause=True)
         # Elapsed seconds tick on the clock; only the two small labels are touched.
         self._activity_timer = self.set_interval(1, self._update_activity_meta, pause=True)
@@ -4414,12 +4417,9 @@ class ChatApp(App[None]):
             bool(self._queue) and not self.is_generating, "visible"
         )
         self.query_one("#status-label", Label).update("  ·  ".join(parts))
-        transcript = self.query_one(Transcript)
-        if transcript.new_below and transcript.following:
-            # Emptied (/new, /clear, a loaded session) or shrunk back to the end.
-            transcript.new_below = False
-        new_below = transcript.new_below
-        self.query_one("#status-bar").set_class(bool(activity or parts or new_below), "visible")
+        scrolled_back = self.query_one(Transcript).scrolled_back
+        self.query_one("#follow-output").set_class(scrolled_back, "visible")
+        self.query_one("#status-bar").set_class(bool(activity or parts or scrolled_back), "visible")
         strip = self.query_one("#session-strip")
         strip.set_class(self._has_turns() or bool(self._session.name), "visible")
         if not self.has_class("pane-on"):
@@ -4467,6 +4467,7 @@ class ChatApp(App[None]):
             return
         turn = self._activity_phase
         glyph = text = ""
+        show_phase = True
         if turn is not None and turn is self._turn:
             now = time.monotonic()
             text = f"{int(now - turn.created_at)}s"
@@ -4481,6 +4482,11 @@ class ChatApp(App[None]):
                 if quiet >= QUIET_AFTER_SECONDS:
                     # A stalled stream must not look busy: say how long nothing arrived.
                     text += f" · no data {quiet}s"
+                    # Keep both the stall duration and the jump button readable.
+                    show_phase = not (
+                        self.has_class("narrow") and self.query_one(Transcript).scrolled_back
+                    )
+        self.query_one("#activity-label").display = show_phase
         if str(pulse.render()) != glyph:
             pulse.update(glyph, layout=False)  # Fixed-width cell, one line on every frame.
         if str(elapsed.render()) != text:
@@ -4492,6 +4498,6 @@ class ChatApp(App[None]):
         """Keep a following transcript at the end; *output* marks newly appended content."""
         container = self.query_one(Transcript)
         if force or (not container.is_anchored and container.scroll_y >= container.max_scroll_y):
-            container.anchor()
+            container.follow()
         if output:
             container.note_output()

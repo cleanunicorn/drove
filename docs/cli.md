@@ -434,10 +434,12 @@ model reports how far a load or a reply has progressed. The context meter is the
 measured fraction, so it is the one gauge: compact in the header, in full in the side
 pane.
 
-The transcript follows new output only while you are at its end. Scroll back during a
-reply and the view stays where you put it; the activity row shows **↓ new output**
-as more arrives below. Click it or press **Ctrl+End** to jump to the newest output and
-follow it again; scrolling back to the end yourself resumes following too.
+Scroll up in a chat and the view stays where you put it. The activity row shows
+**↓ Bottom**, which changes to **↓ new output** when more text arrives below.
+Click the button or press **Ctrl+End** to jump to the end and follow new output
+again. Scrolling back to the end yourself also resumes following. On narrow
+terminals, a stalled reply hides the phase name while the button is visible
+so the elapsed time and stall duration still fit.
 
 Warnings shown as brief notifications (a session or approval that could not be
 saved, for example) are also kept under **Warnings this run** in Info, so they can

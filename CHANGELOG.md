@@ -4,6 +4,8 @@
 
 ### Added
 
+- Benchmarked [Drove Chat and an experimental Go terminal UI](docs/proposals/2026-12-19-tui-benchmark.md)
+  with repeatable tests for typing, scrolling, startup and streaming Markdown.
 - Documented the [inventory benchmark](docs/proposals/2026-12-19-go-inventory.md)
   and added a repeatable comparison of the original CLI, single-scan Python and Go.
 - Added an opt-in Go inventory for `drove models list` with automatic Python

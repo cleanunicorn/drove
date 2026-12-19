@@ -79,6 +79,49 @@ def streaming_app(tmp_path: Path, chunks: int = 8) -> tuple[ChatApp, asyncio.Eve
     return app, more, hold
 
 
+async def test_scroll_to_bottom_button_works_in_an_idle_chat(tmp_path):
+    app = ChatApp("http://localhost:8080", MODEL, tmp_path, None, resume_session=long_session())
+    async with app.run_test(size=(40, 20)) as pilot:
+        transcript = app.query_one(Transcript)
+        follow = app.query_one("#follow-output", Button)
+        await until(pilot, lambda: transcript.is_anchored and transcript.max_scroll_y > 0)
+        await pilot.pause()
+        assert not follow.region
+
+        transcript.scroll_home(animate=False)
+        await pilot.pause()
+        assert not transcript.new_below
+        assert str(follow.label) == "↓ Bottom"
+        assert follow.region and app.screen.region.contains_region(follow.region)
+
+        assert await pilot.click("#follow-output")
+        await pilot.pause()
+        assert transcript.scroll_y == transcript.max_scroll_y
+        assert transcript.following
+        assert not follow.region
+        assert not app.query_one("#status-bar").has_class("visible")
+        assert app.focused is app.query_one("#user-input")
+
+
+async def test_resizing_to_the_last_line_resumes_following(tmp_path):
+    app = ChatApp("http://localhost:8080", MODEL, tmp_path, None, resume_session=long_session())
+    async with app.run_test(size=(80, 25)) as pilot:
+        transcript = app.query_one(Transcript)
+        await until(pilot, lambda: transcript.is_anchored and transcript.max_scroll_y > 3)
+        await pilot.pause()
+        transcript.scroll_relative(y=-3, animate=False, immediate=True)
+        await pilot.pause()
+        assert app.query_one("#follow-output").region
+
+        # Reveal exactly the remaining lines, without changing the scroll offset.
+        remaining = transcript.max_scroll_y - int(transcript.scroll_y)
+        await pilot.resize_terminal(80, 25 + remaining)
+        await pilot.pause()
+        assert transcript.following
+        assert transcript.scroll_y == transcript.max_scroll_y
+        assert not app.query_one("#follow-output").region
+
+
 async def test_output_below_a_scrolled_back_view_is_announced_not_followed(tmp_path):
     app, more, hold = streaming_app(tmp_path)
     async with app.run_test(size=(80, 20)) as pilot:
@@ -92,12 +135,16 @@ async def test_output_below_a_scrolled_back_view_is_announced_not_followed(tmp_p
 
         await scroll_back(app, pilot)
         top = transcript.scroll_y
+        assert follow.has_class("visible")
+        assert str(follow.label) == "↓ Bottom"
         more.set()
         await until(pilot, lambda: transcript.new_below)
         await pilot.pause()
         # The reader keeps their place; the status bar says there is more below.
         assert transcript.scroll_y == top
         assert follow.has_class("visible")
+        assert str(follow.label) == "↓ new output"
+        assert follow.content_region.width >= len(follow.label.plain) + 2
         assert app.query_one("#status-bar").has_class("visible")
 
         await pilot.press("ctrl+end")
@@ -129,14 +176,23 @@ async def test_scrolling_back_to_the_end_resumes_following(tmp_path):
 
 async def test_follow_button_jumps_to_the_newest_output(tmp_path):
     app, more, hold = streaming_app(tmp_path)
-    async with app.run_test(size=(80, 20)) as pilot:
+    async with app.run_test(size=(40, 20)) as pilot:
         transcript = app.query_one(Transcript)
         app._start_turn("Next question")
         await until(pilot, lambda: app.is_generating)
         await scroll_back(app, pilot)
+        # Elapsed time and a stalled-stream notice compete for space on this row.
+        turn = app._turn
+        assert turn is not None and turn.last_event_at is not None
+        turn.created_at -= 26
+        turn.last_event_at -= 17
+        app._update_activity_meta()
+        await pilot.pause()
+        follow = app.query_one("#follow-output", Button)
+        assert follow.region and app.screen.region.contains_region(follow.region)
+        assert app.query_one("#activity-elapsed").region.right <= follow.region.x
         more.set()
         await until(pilot, lambda: transcript.new_below)
-        follow = app.query_one("#follow-output", Button)
         await until(pilot, lambda: follow.region.area > 0)
 
         assert await pilot.click("#follow-output")

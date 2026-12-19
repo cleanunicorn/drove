@@ -1,85 +1,91 @@
-"""Tests for empirical benchmark tuning (drove.bench and `drove tune --bench` / `--fix`)."""
+"""Tests for empirical ``llama-server`` benchmarking and ``drove tune --bench``."""
 
 from __future__ import annotations
 
 import json
-import subprocess
+import os
+import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
+import drove.bench as bench_mod
 from drove.bench import (
     BENCH_GROUPS,
     BenchReport,
-    RunnerFn,
+    ServerTrialResult,
+    _candidate_moe_cache_mibs,
+    _default_server_runner,
     benchmark_model_settings,
-    build_llama_bench_command,
-    build_llama_completion_command,
+    build_harness_benchmark_payload,
+    build_llama_server_command,
     parse_bench_groups,
     parse_fixed_params,
-    parse_llama_bench_jsonl,
-    parse_llama_completion_perf,
-    resolve_sibling_binary,
+    parse_server_timings,
     score_throughput,
 )
-from drove.cli import app
-from drove.config import set_config_value, write_default_config
+from drove.cli.bench import wait_for_idle_server
+from drove.cli.main import app
+from drove.config import Config
 from drove.gguf import GGUFModelProfile, ModelMetadata
 from drove.hardware import HardwareProfile, LlamaServerCapabilities
-from drove.model_config import (
-    ModelConfig,
-    load_model_config,
-    raw_llama_tuning_overrides,
-    save_model_config,
-)
-from tests.hardware_helpers import GIB
+from drove.model_config import load_model_config, raw_llama_tuning_overrides, save_model_config
 
-MIB = 1024**2
+_GIB = 1024**3
+_MIB = 1024**2
+_RUNNER = CliRunner()
 
 
-def _rtx_3080_host() -> HardwareProfile:
+def _linux_rtx_hw(vram_gib: float = 10.0, ram_gib: int = 64) -> HardwareProfile:
     return HardwareProfile(
         os_name="Linux",
         arch="x86_64",
-        total_memory_bytes=60 * GIB,
-        chip_brand="AMD Ryzen 9 3900X 12-Core Processor",
+        total_memory_bytes=ram_gib * _GIB,
         perf_cores=12,
+        eff_cores=0,
         logical_cpus=24,
         preferred_cpus=tuple(range(12)),
         gpu_backend="cuda",
         gpu_name="NVIDIA GeForce RTX 3080",
-        gpu_vram_bytes=10 * GIB,
+        gpu_vram_bytes=int(vram_gib * _GIB),
         gpu_count=1,
     )
 
 
-def _moe_profile() -> GGUFModelProfile:
-    blocks = tuple((idx, 400 * MIB) for idx in range(40))
+def _moe_profile(*, has_ple: bool = True, mmproj_mib: int = 861) -> GGUFModelProfile:
+    meta = ModelMetadata(
+        architecture="qwen4exp",
+        block_count=41,
+        context_length=262144,
+        head_count=16,
+        head_count_kv=4,
+        key_length=256,
+        value_length=256,
+        expert_count=256,
+        expert_used_count=8,
+        has_ple=has_ple,
+    )
+    expert_blocks = tuple((i, 816 * _MIB) for i in range(41))
+    routed = sum(sz for _, sz in expert_blocks)
+    mmproj_bytes = mmproj_mib * _MIB
+    non_expert_core = 3006 * _MIB
+    ple = 20 * _GIB if has_ple else 0
+    active = non_expert_core + routed + mmproj_bytes
     return GGUFModelProfile(
-        metadata=ModelMetadata(
-            architecture="qwen4moe",
-            context_length=131072,
-            block_count=40,
-            expert_count=256,
-            expert_used_count=8,
-            embedding_length=2048,
-            head_count=16,
-            head_count_kv=4,
-            key_length=128,
-            value_length=128,
-            has_ple=True,
-        ),
-        total_bytes=35 * GIB,
-        ple_bytes=16 * GIB,
-        expert_bytes=sum(sz for _, sz in blocks),
-        expert_block_bytes=blocks,
-        has_ple=True,
+        metadata=meta,
+        total_bytes=active + ple,
+        ple_bytes=ple,
+        has_ple=has_ple,
+        expert_bytes=routed,
+        mmproj_bytes=mmproj_bytes,
+        expert_block_bytes=expert_blocks,
     )
 
 
-def _full_caps() -> LlamaServerCapabilities:
+def _caps() -> LlamaServerCapabilities:
     return LlamaServerCapabilities(
         cpu_moe=True,
         n_cpu_moe=True,
@@ -88,1161 +94,733 @@ def _full_caps() -> LlamaServerCapabilities:
         lazy_mode=True,
         override_tensor=True,
         fit=True,
-        fit_target=True,
         fit_ctx=True,
+        fit_target=True,
         ctx_checkpoints=True,
-        tensor_split=True,
-        mlock=True,
-        mmap_mlock=True,
-        probed=True,
+        draft_mtp=True,
     )
 
 
-def test_parse_fixed_params_coerces_values_and_preserves_commas() -> None:
-    keys, values = parse_fixed_params(
-        [
-            "ctx_size=96000",
-            "flash_attn,load-mode",
-            "tensor_split=3,1",
-            "repack=false",
-            "poll=0",
-        ]
+def _flag_value(cmd: list[str], flag: str) -> str | None:
+    for i, tok in enumerate(cmd):
+        if tok == flag and i + 1 < len(cmd):
+            return cmd[i + 1]
+    return None
+
+
+def test_parse_fixed_params_supports_keys_values_and_commas() -> None:
+    keys, vals = parse_fixed_params(
+        ["ctx_size,flash_attn", "tensor_split=3,1", "moe-cache-mib=3584"]
     )
-    assert keys == {"ctx_size", "flash_attn", "load_mode", "tensor_split", "repack", "poll"}
-    assert values == {
-        "ctx_size": 96000,
-        "tensor_split": "3,1",
-        "repack": False,
-        "poll": 0,
-    }
+    assert keys == {"ctx_size", "flash_attn", "tensor_split", "moe_cache_mib"}
+    assert vals == {"tensor_split": "3,1", "moe_cache_mib": 3584}
 
     with pytest.raises(ValueError, match="Unknown or non-tunable"):
-        parse_fixed_params(["tts_voice=female"])
-    with pytest.raises(ValueError, match="Unknown or non-tunable"):
-        parse_fixed_params(["nonexistent_key"])
-    with pytest.raises(ValueError):
-        parse_fixed_params(["repack=typo"])
-    assert parse_fixed_params(["repack=on"])[1] == {"repack": True}
+        parse_fixed_params(["not_a_real_key=1"])
     with pytest.raises(ValueError, match="Missing value"):
         parse_fixed_params(["ctx_size="])
 
 
-def test_parse_bench_groups_supports_all_and_aliases() -> None:
+def test_parse_bench_groups_aliases_and_order() -> None:
     assert parse_bench_groups(None) == BENCH_GROUPS
     assert parse_bench_groups("all") == BENCH_GROUPS
-    assert parse_bench_groups("affinity, cache, ubatch") == ("batch", "threads", "moe_cache")
+    assert parse_bench_groups("cache,threads,load_mode") == ("load", "threads", "moe_cache")
     with pytest.raises(ValueError, match="Unknown benchmark variable group"):
         parse_bench_groups("bogus")
 
 
-def test_resolve_sibling_binary_follows_symlinks(tmp_path: Path) -> None:
-    install_dir = tmp_path / "llama-b13335"
-    install_dir.mkdir()
-    for name in ("llama-server", "llama-bench", "llama-completion"):
-        exe = install_dir / name
-        exe.write_text("#!/bin/sh\nexit 0\n")
-        exe.chmod(0o755)
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    symlink = bin_dir / "llama-server"
-    symlink.symlink_to(install_dir / "llama-server")
-
-    assert resolve_sibling_binary(str(symlink), "llama-bench") == str(install_dir / "llama-bench")
-    assert resolve_sibling_binary(str(symlink), "llama-completion") == str(
-        install_dir / "llama-completion"
-    )
+def test_score_throughput_uses_workload_turn_weights() -> None:
+    assert score_throughput(0.0, 0.0, "coding") == 0.0
+    coding = score_throughput(400.0, 50.0, "coding")
+    chat = score_throughput(400.0, 50.0, "chat")
+    # Coding weights prefill more heavily than chat.
+    assert coding > chat > 50.0
 
 
-def test_model_config_serializes_new_bench_fields() -> None:
-    cfg = ModelConfig(cpu_mask="0xfff", cpu_strict=1, poll=0, repack=False)
-    args = cfg.to_llama_args()
-    assert "--cpu-mask" in args and "0xfff" in args
-    assert "--cpu-strict" in args and "1" in args
-    assert "--poll" in args and "0" in args
-    assert "--no-repack" in args
+def test_build_llama_server_command_matches_server_manager_flags(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "qwen4"
+    model_dir.mkdir(parents=True)
+    model_path = model_dir / "model.gguf"
+    mmproj_path = model_dir / "mmproj-bf16.gguf"
+    ple_path = model_dir / "ple.gguf"
+    draft_path = model_dir / "draft.gguf"
+    for p in (model_path, mmproj_path, ple_path, draft_path):
+        p.write_bytes(b"GGUF")
 
-    cfg_repack = ModelConfig(repack=True)
-    assert "--repack" in cfg_repack.to_llama_args()
-
-    overrides = raw_llama_tuning_overrides(
-        ["-t", "8", "-C", "0xff", "--cpu-strict", "0", "--poll", "100", "-nr"]
-    )
-    assert overrides == {
-        "threads": 8,
-        "cpu_mask": "0xff",
-        "cpu_strict": 0,
-        "poll": 100,
-        "repack": False,
-    }
-
-
-def test_build_llama_bench_and_completion_commands_format_separators(tmp_path: Path) -> None:
-    hw = _rtx_3080_host()
-    profile = _moe_profile()
-    model_file = tmp_path / "m.gguf"
-    base = {
-        "ctx_size": 96000,
-        "cpu_moe": True,
-        "moe_cache_mib": 3584,
-        "moe_cache_cpu_share": 0.5,
-        "tensor_split": "3,1",
-        "device": "CUDA0,CUDA1",
-        "override_tensor": ["per_layer_token_embd=CPU", "blk\\.0\\.=CPU"],
-        "threads": 12,
-        "repack": False,
-    }
-    bench_cmd = build_llama_bench_command(
-        "/bin/llama-bench",
-        model_file,
-        profile,
+    hw = _linux_rtx_hw()
+    cmd = build_llama_server_command(
+        "/usr/local/bin/llama-server",
+        model_path,
         hw,
-        base,
-        {"batch_size": [1024, 2048], "ubatch_size": [512, 1024]},
+        {
+            "ctx_size": 98000,
+            "n_gpu_layers": -1,
+            "threads": 12,
+            "threads_batch": 12,
+            "cpu_moe": True,
+            "moe_cache_mib": 3584,
+            "moe_cache_cpu_share": 0.5,
+            "load_mode": "dio",
+            "lazy_mode": "on",
+            "override_tensor": ["per_layer_token_embd=CPU"],
+            "mmproj": "mmproj-bf16.gguf",
+            "ple": ["ple.gguf"],
+            "model_draft": "draft.gguf",
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q8_0",
+        },
+        port=12345,
+        models_dir=models_dir,
+        auto_tune=True,
+        prompt_cache=True,
+        uses_swa=True,
     )
-    assert bench_cmd[bench_cmd.index("-ncmoe") + 1] == "40"
-    assert bench_cmd[bench_cmd.index("-b") + 1] == "1024,2048"
-    assert bench_cmd[bench_cmd.index("-ub") + 1] == "512,1024"
-    assert bench_cmd[bench_cmd.index("-ts") + 1] == "3/1"
-    assert bench_cmd[bench_cmd.index("-dev") + 1] == "CUDA0/CUDA1"
-    assert bench_cmd[bench_cmd.index("-ot") + 1] == "per_layer_token_embd=CPU;blk\\.0\\.=CPU"
-    assert bench_cmd[bench_cmd.index("--repack") + 1] == "0"
-    assert bench_cmd[bench_cmd.index("-C") + 1] == "0xfff"
 
-    comp_cmd = build_llama_completion_command(
-        "/bin/llama-completion",
-        model_file,
-        hw,
-        {**base, "cache_reuse": 256, "ctx_checkpoints": 32, "cache_prompt": True, "mlock": True},
+    assert cmd[0] == "/usr/local/bin/llama-server"
+    assert _flag_value(cmd, "--model") == str(model_path)
+    assert _flag_value(cmd, "--host") == "127.0.0.1"
+    assert _flag_value(cmd, "--port") == "12345"
+    assert _flag_value(cmd, "--mmproj") == str(mmproj_path)
+    assert _flag_value(cmd, "--ple") == str(ple_path)
+    assert _flag_value(cmd, "--model-draft") == str(draft_path)
+    assert _flag_value(cmd, "--gpu-layers-draft") == "-1"
+    assert "--swa-full" in cmd
+    assert _flag_value(cmd, "--cpu-mask") == "0xfff"
+    assert _flag_value(cmd, "--cpu-strict") == "1"
+    assert _flag_value(cmd, "--moe-cache-mib") == "3584"
+    assert _flag_value(cmd, "--ctx-size") == "98000"
+
+
+def test_build_harness_benchmark_payload_includes_tools_and_deterministic_flags() -> None:
+    payload = build_harness_benchmark_payload(n_prompt=3072, n_gen=64, ctx_size=8192)
+    assert payload["temperature"] == 0.0
+    assert payload["stream"] is False
+    assert payload["cache_prompt"] is False
+    assert "ignore_eos" not in payload
+    assert payload["max_tokens"] == 64
+    assert "tools" in payload and len(payload["tools"]) > 0
+    assert payload["messages"][0]["role"] == "system"
+    assert payload["messages"][1]["role"] == "user"
+
+    small = build_harness_benchmark_payload(n_prompt=256, n_gen=64, ctx_size=2048)
+    assert "tools" not in small
+    assert small["ignore_eos"] is True
+    tiny = build_harness_benchmark_payload(n_prompt=256, n_gen=64, ctx_size=1024)
+    assert tiny["messages"][0]["content"] == "You are a helpful coding assistant."
+
+
+def test_parse_server_timings_direct_and_fallback() -> None:
+    assert parse_server_timings(
+        {"timings": {"prompt_per_second": 210.5, "predicted_per_second": 48.2}}
+    ) == (210.5, 48.2)
+    assert parse_server_timings(
+        {
+            "timings": {
+                "prompt_n": 500,
+                "prompt_ms": 2000.0,
+                "predicted_n": 64,
+                "predicted_ms": 1000.0,
+            }
+        }
+    ) == (250.0, 64.0)
+    assert parse_server_timings({}) is None
+    assert (
+        parse_server_timings({"timings": {"prompt_per_second": 0.0, "predicted_per_second": 50.0}})
+        is None
     )
-    assert "--ctx-size" in comp_cmd and "96000" in comp_cmd
-    assert "--cpu-moe" in comp_cmd
-    assert "--moe-cache-mib" in comp_cmd and "3584" in comp_cmd
-    assert "--moe-cache-cpu-share" in comp_cmd and "0.5" in comp_cmd
-    assert "--ignore-eos" in comp_cmd and "--perf" in comp_cmd
-    for server_only in ("--cache-reuse", "--ctx-checkpoints", "--cache-prompt", "--mlock"):
-        assert server_only not in comp_cmd
 
 
-def test_parse_outputs_and_score_throughput() -> None:
-    jsonl = (
-        "ggml_cuda_init: found 1 CUDA devices\n"
-        '{"n_prompt": 512, "n_gen": 0, "n_threads": 12, "avg_ts": 1200.5}\n'
-        '{"n_prompt": 0, "n_gen": 128, "n_threads": 12, "avg_ts": 42.25}\n'
-    )
-    rows = parse_llama_bench_jsonl(jsonl)
-    assert len(rows) == 2
-    assert rows[0]["avg_ts"] == 1200.5
-    assert rows[1]["avg_ts"] == 42.25
-
-    perf_log = (
-        "llama_perf_context_print:        load time =    2145.12 ms\n"
-        "llama_perf_context_print: prompt eval time =     310.50 ms /   265 tokens "
-        "(    1.17 ms per token,   853.46 tokens per second)\n"
-        "llama_perf_context_print:        eval time =    3120.00 ms /   128 runs   "
-        "(   24.38 ms per token,    41.03 tokens per second)\n"
-    )
-    parsed = parse_llama_completion_perf(perf_log)
-    assert parsed == (853.46, 41.03)
-    assert parse_llama_completion_perf(perf_log.splitlines()[-1]) is None
-
-    # Improving decode (tg) outweighs a tiny prefill (pp) dip on chat/coding turns.
-    assert score_throughput(1000.0, 40.0, "coding") > score_throughput(1050.0, 20.0, "coding")
-
-
-def _fake_bench_runner_factory() -> Any:
-    """Simulate realistic CUDA MoE timings where pinned load_mode=none, ubatch=1024,
-    threads=10, poll=0, and moe_cache_mib=4096 + cpu_share=0.0 outperform baseline."""
-
-    def parse_opt(cmd: list[str], flag: str, default: str = "") -> str:
-        if flag in cmd:
-            idx = cmd.index(flag)
-            if idx + 1 < len(cmd):
-                return cmd[idx + 1]
-        return default
-
-    def runner(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
-        exe = Path(cmd[0]).name
-        if exe == "llama-bench":
-            p_val = int(parse_opt(cmd, "-p", "512"))
-            n_val = int(parse_opt(cmd, "-n", "128"))
-            b_list = [int(x) for x in parse_opt(cmd, "-b", "2048").split(",")]
-            ub_list = [int(x) for x in parse_opt(cmd, "-ub", "512").split(",")]
-            t_list = [int(x) for x in parse_opt(cmd, "-t", "12").split(",")]
-            lm_list = parse_opt(cmd, "-lm", "mmap").split(",")
-            lzm_list = parse_opt(cmd, "-lzm", "on").split(",")
-            rpk_list = [int(x) for x in parse_opt(cmd, "--repack", "1").split(",")]
-            ctk_list = parse_opt(cmd, "-ctk", "q8_0").split(",")
-            ctv_list = parse_opt(cmd, "-ctv", "q8_0").split(",")
-            fa_list = parse_opt(cmd, "-fa", "on").split(",")
-            poll_list = [int(x) for x in parse_opt(cmd, "--poll", "50").split(",")]
-            ncmoe_list = [int(x) for x in parse_opt(cmd, "-ncmoe", "40").split(",")]
-            mask_list = parse_opt(cmd, "-C", "0x0").split(",")
-            strict_list = [x == "1" for x in parse_opt(cmd, "--cpu-strict", "0").split(",")]
-
-            lines: list[str] = []
-            for ncmoe in ncmoe_list:
-                for lm in lm_list:
-                    for lzm in lzm_list:
-                        for rpk in rpk_list:
-                            for b in b_list:
-                                for ub in ub_list:
-                                    if ub > b:
-                                        continue
-                                    for ctk in ctk_list:
-                                        for ctv in ctv_list:
-                                            for fa in fa_list:
-                                                for nt in t_list:
-                                                    for mask_val in mask_list:
-                                                        for strict_val in strict_list:
-                                                            for pl in poll_list:
-                                                                pp = 600.0
-                                                                tg = 28.0
-                                                                if lm == "none":
-                                                                    pp += 180.0
-                                                                    tg += 6.0
-                                                                if ub >= 1024:
-                                                                    pp += 140.0
-                                                                if (
-                                                                    ctk == "q8_0"
-                                                                    and ctv == "q8_0"
-                                                                    and fa == "on"
-                                                                ):
-                                                                    tg += 3.0
-                                                                if nt == 10:
-                                                                    tg += 3.5
-                                                                if nt == 18:
-                                                                    pp += 90.0
-                                                                if not strict_val and pl == 0:
-                                                                    tg += 2.0
-                                                                    pp += 30.0
-                                                                fa_int = 1 if fa == "on" else 0
-                                                                base_row = {
-                                                                    "n_cpu_moe": ncmoe,
-                                                                    "load_mode": lm,
-                                                                    "lazy_mode": lzm,
-                                                                    "repack": bool(rpk),
-                                                                    "n_batch": b,
-                                                                    "n_ubatch": ub,
-                                                                    "type_k": ctk,
-                                                                    "type_v": ctv,
-                                                                    "flash_attn": fa_int,
-                                                                    "n_threads": nt,
-                                                                    "cpu_mask": mask_val,
-                                                                    "cpu_strict": strict_val,
-                                                                    "poll": pl,
-                                                                }
-                                                                if p_val > 0:
-                                                                    lines.append(
-                                                                        json.dumps(
-                                                                            {
-                                                                                **base_row,
-                                                                                "n_prompt": p_val,
-                                                                                "n_gen": 0,
-                                                                                "avg_ts": pp,
-                                                                            }
-                                                                        )
-                                                                    )
-                                                                if n_val > 0:
-                                                                    lines.append(
-                                                                        json.dumps(
-                                                                            {
-                                                                                **base_row,
-                                                                                "n_prompt": 0,
-                                                                                "n_gen": n_val,
-                                                                                "avg_ts": tg,
-                                                                            }
-                                                                        )
-                                                                    )
-            return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
-
-        # llama-completion
-        mib = int(parse_opt(cmd, "--moe-cache-mib", "0"))
-        share = float(parse_opt(cmd, "--moe-cache-cpu-share", "0.0"))
-        lm = parse_opt(cmd, "--load-mode", "mmap")
-        ub = int(parse_opt(cmd, "--ubatch-size", "512"))
-        # Simulate OOM if cache > 4608 MiB at ctx_size=96000
-        if mib > 4608:
-            return subprocess.CompletedProcess(cmd, 1, "", "CUDA error: out of memory")
-        pp = 650.0 + (200.0 if lm == "none" else 0.0) + (120.0 if ub >= 1024 else 0.0)
-        tg = 26.0 + (mib / 512.0) * 3.0 + (8.0 if lm == "none" else 0.0)
-        if lm == "none" and share == 0.0:
-            tg += 5.0
-        elif lm != "none" and share == 0.5:
-            tg += 2.0
-        out = (
-            "llama_perf_context_print: prompt eval time = 200.00 ms / 260 tokens "
-            f"(0.77 ms per token, {pp:.2f} tokens per second)\n"
-            "llama_perf_context_print:        eval time = 2500.00 ms / 128 runs   "
-            f"(19.53 ms per token, {tg:.2f} tokens per second)\n"
-        )
-        return subprocess.CompletedProcess(cmd, 0, out, "")
-
-    return runner
-
-
-def test_benchmark_model_settings_improves_variables_and_honors_fixed_params(
-    tmp_path: Path,
-) -> None:
-    hw = _rtx_3080_host()
-    profile = _moe_profile()
-    caps = _full_caps()
-    baseline = {
-        "ctx_size": 64000,
-        "n_gpu_layers": -1,
-        "flash_attn": "on",
+def test_candidate_moe_cache_mibs_reserves_mmproj_compute_headroom() -> None:
+    hw = _linux_rtx_hw(vram_gib=9.6)
+    with_mmproj = _moe_profile(mmproj_mib=861)
+    without_mmproj = _moe_profile(mmproj_mib=0)
+    settings = {
+        "ctx_size": 98000,
         "cache_type_k": "q8_0",
         "cache_type_v": "q8_0",
-        "batch_size": 2048,
-        "ubatch_size": 512,
-        "threads": 12,
-        "threads_batch": 12,
-        "load_mode": "mmap",
         "lazy_mode": "on",
+        "override_tensor": ["per_layer_token_embd=CPU"],
         "cpu_moe": True,
         "moe_cache_mib": 3584,
-        "moe_cache_cpu_share": 0.5,
-        "override_tensor": ["per_layer_token_embd=CPU"],
     }
+    cands_with = _candidate_moe_cache_mibs(hw, with_mmproj, settings, 98000)
+    cands_without = _candidate_moe_cache_mibs(hw, without_mmproj, settings, 98000)
+    assert max(cands_with) < max(cands_without)
+
+
+def test_default_server_runner_measures_real_http_server_and_diagnoses_oom(tmp_path: Path) -> None:
+    fake_server = tmp_path / "fake_server.py"
+    fake_server.write_text(
+        """
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+if "--oom" in sys.argv:
+    sys.stderr.write(
+        "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 4864.00 MiB "
+        "on device 0: cudaMalloc failed: out of memory\\n"
+    )
+    sys.exit(1)
+
+port = int(sys.argv[sys.argv.index("--port") + 1])
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        if self.path == "/health":
+            self.wfile.write(b'{"status":"ok"}')
+        else:
+            assert self.path == "/props"
+            self.wfile.write(b'{"default_generation_settings": {"n_ctx": 1024}}')
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        data = json.loads(self.rfile.read(length))
+        if self.path == "/apply-template":
+            result = {"prompt": "template" + data["messages"][1]["content"]}
+        elif self.path == "/tokenize":
+            result = {"tokens": [0] * len(data["content"])}
+        else:
+            assert self.path == "/v1/chat/completions"
+            assert "tools" not in data
+            assert len("template" + data["messages"][1]["content"]) == 991
+            result = {
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "timings": {"prompt_per_second": 320.0, "predicted_per_second": 51.5,
+                            "prompt_n": 991, "predicted_n": 32},
+            }
+        body = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ok = _default_server_runner(
+        [sys.executable, str(fake_server), "--port", "0"], 4096, 32, 2, 15.0
+    )
+    assert ok.error is None
+    assert (ok.prompt_n, ok.predicted_n) == (991, 32)
+    assert ok.pp_tps == pytest.approx(320.0)
+    assert ok.tg_tps == pytest.approx(51.5)
+
+    oom = _default_server_runner(
+        [sys.executable, str(fake_server), "--port", "0", "--oom"], 4096, 32, 1, 15.0
+    )
+    assert oom.error is not None
+    assert "out of memory" in oom.error.lower()
+
+
+def test_benchmark_model_settings_rejects_oom_with_mmproj_and_caches_trials(tmp_path: Path) -> None:
+    model_path = tmp_path / "qwen4.gguf"
+    mmproj_path = tmp_path / "mmproj.gguf"
+    model_path.write_bytes(b"GGUF")
+    mmproj_path.write_bytes(b"GGUF")
+
+    calls: list[list[str]] = []
+
+    def fake_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        calls.append(cmd)
+        assert _flag_value(cmd, "--mmproj") == str(mmproj_path)
+        assert payload["cache_prompt"] is False
+
+        cache_mib = int(_flag_value(cmd, "--moe-cache-mib") or "0")
+        # Simulate RTX 3080 with mmproj loaded: >4096 MiB OOMs!
+        if cache_mib > 4096:
+            return ServerTrialResult(0.0, 0.0, "it ran out of memory while loading")
+
+        lm = _flag_value(cmd, "--load-mode") or "mmap"
+        poll = int(_flag_value(cmd, "--poll") or "50")
+        share = float(_flag_value(cmd, "--moe-cache-cpu-share") or "0.5")
+
+        pp = 150.0 + (40.0 if lm == "dio" else 0.0) + (15.0 if poll == 0 else 0.0)
+        tg = 32.0 + (6.0 if lm == "dio" else 0.0) + (5.0 if cache_mib == 4096 else 0.0)
+        if abs(share - 0.25) < 1e-3:
+            tg += 3.0
+        return ServerTrialResult(pp, tg, None)
 
     report = benchmark_model_settings(
-        model_name="qwen4-35b-a3b",
-        model_path=tmp_path / "model.gguf",
-        profile=profile,
-        hw=hw,
-        caps=caps,
+        model_name="qwen4",
+        model_path=model_path,
+        profile=_moe_profile(mmproj_mib=861),
+        hw=_linux_rtx_hw(vram_gib=9.6),
+        caps=_caps(),
         workload="coding",
-        baseline_settings=baseline,
-        llama_bench_bin="/fake/llama-bench",
-        llama_completion_bin="/fake/llama-completion",
-        fixed_keys={"ctx_size", "cache_type_k"},
-        fixed_values={"ctx_size": 96000},
-        available_ram_bytes=48 * GIB,
-        runner=_fake_bench_runner_factory(),
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 98000,
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q8_0",
+            "flash_attn": "on",
+            "batch_size": 2048,
+            "ubatch_size": 512,
+            "threads": 12,
+            "threads_batch": 12,
+            "load_mode": "mmap",
+            "lazy_mode": "on",
+            "cpu_moe": True,
+            "moe_cache_mib": 3584,
+            "moe_cache_cpu_share": 0.5,
+            "override_tensor": ["per_layer_token_embd=CPU"],
+            "mmproj": "mmproj.gguf",
+        },
+        llama_server_bin="/fake/llama-server",
+        models_dir=tmp_path,
+        fixed_keys={"ctx_size", "batch_size", "ubatch_size", "flash_attn", "threads"},
+        groups=("load", "threads", "moe_cache"),
+        available_ram_bytes=48 * _GIB,
+        runner=fake_runner,
     )
 
-    assert report.recommended_settings["ctx_size"] == 96000
-    assert report.recommended_settings["cache_type_k"] == "q8_0"
-    assert report.recommended_settings["load_mode"] == "none"
-    assert report.recommended_settings["ubatch_size"] >= 1024
-    assert report.recommended_settings["threads"] == 10
-    assert report.recommended_settings["threads_batch"] == 18
+    assert report.verified is True
+    assert report.llama_server_bin == "/fake/llama-server"
+    assert all(stage.runner == "llama-server" for stage in report.stages)
+    assert report.recommended_settings["load_mode"] == "dio"
     assert report.recommended_settings["poll"] == 0
-    assert report.recommended_settings["moe_cache_mib"] == 4608
-    assert report.recommended_settings["moe_cache_cpu_share"] == 0.0
+    assert report.recommended_settings["moe_cache_mib"] == 4096
+    assert report.recommended_settings["moe_cache_cpu_share"] == 0.25
+    assert report.recommended_settings["ctx_size"] == 98000
     assert report.final_score > report.baseline_score
-    assert report.speedup_pct > 15.0
+    # Only the fresh baseline and winner may repeat earlier commands.
+    assert len({tuple(c) for c in calls[:-2]}) == len(calls) - 2
+    assert calls[-2] == calls[0]
+    assert calls[-1] in calls[:-2]
 
 
-def test_benchmark_model_settings_reverts_on_end_to_end_regression(tmp_path: Path) -> None:
-    hw = _rtx_3080_host()
-    profile = GGUFModelProfile(ModelMetadata(context_length=32768, block_count=32), 4 * GIB)
-    caps = _full_caps()
-    calls = 0
+@pytest.mark.parametrize("fresh_pp", [180.0, 202.0])
+def test_benchmark_model_settings_rejects_unconfirmed_gain(tmp_path: Path, fresh_pp: float) -> None:
+    model_path = tmp_path / "dense.gguf"
+    model_path.write_bytes(b"GGUF")
 
-    def regressing_runner(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
-        nonlocal calls
-        calls += 1
-        # Stage 1 claims ubatch=1024 is faster, but end-to-end verification sees a drop.
-        ub_arg = cmd[cmd.index("-ub") + 1]
-        rows: list[str] = []
-        for ub_s in ub_arg.split(","):
-            ub = int(ub_s)
-            is_sweep = "," in ub_arg
-            pp = (900.0 if ub == 1024 else 700.0) if is_sweep else (500.0 if ub == 1024 else 750.0)
-            tg = 50.0 if ub != 1024 or is_sweep else 30.0
-            rows.append(
-                json.dumps(
-                    {"n_prompt": 2048, "n_gen": 0, "n_batch": 2048, "n_ubatch": ub, "avg_ts": pp}
-                )
-            )
-            rows.append(
-                json.dumps(
-                    {"n_prompt": 0, "n_gen": 128, "n_batch": 2048, "n_ubatch": ub, "avg_ts": tg}
-                )
-            )
-        return subprocess.CompletedProcess(cmd, 0, "\n".join(rows) + "\n", "")
+    samples: list[tuple[int, int]] = []
 
-    baseline = {"ctx_size": 16384, "batch_size": 2048, "ubatch_size": 512, "n_gpu_layers": -1}
+    def fake_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        poll = int(_flag_value(cmd, "--poll") or "50")
+        samples.append((poll, repetitions))
+        if poll == 0:
+            return ServerTrialResult(300.0 if repetitions == 1 else fresh_pp, 40.0)
+        return ServerTrialResult(200.0, 40.0)
+
     report = benchmark_model_settings(
-        model_name="dense-4b",
-        model_path=tmp_path / "dense.gguf",
-        profile=profile,
-        hw=hw,
-        caps=caps,
-        workload="auto",
-        baseline_settings=baseline,
-        llama_bench_bin="/fake/llama-bench",
-        groups=("batch",),
-        runner=regressing_runner,
+        model_name="dense",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "threads": 12,
+            "threads_batch": 12,
+            "poll": 50,
+            "cpu_strict": 0,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("threads",),
+        fixed_keys={"threads", "threads_batch", "cpu_mask", "cpu_strict"},
+        runner=fake_runner,
     )
-    assert report.recommended_settings["ubatch_size"] == 512
+
+    assert report.recommended_settings["threads"] == 12
     assert report.changed_settings == {}
-    assert any("keeping baseline" in note for note in report.notes)
+    assert samples[-2:] == [(50, 3), (0, 3)]
+    assert samples.count((0, 1)) == 1
+    assert any("failed to beat baseline" in n for n in report.notes)
 
 
-def test_cli_tune_fix_and_bench_writes_sidecar_and_json_report(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_benchmark_model_settings_kv_and_batch_sweeps(tmp_path: Path) -> None:
+    model_path = tmp_path / "model.gguf"
+    model_path.write_bytes(b"GGUF")
+
+    def fake_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        ctk = _flag_value(cmd, "--cache-type-k") or "f16"
+        ub = int(_flag_value(cmd, "--ubatch-size") or "512")
+        pp = 200.0 + (40.0 if ctk == "q8_0" else 0.0) + (50.0 if ub == 1024 else 0.0)
+        tg = 40.0 + (5.0 if ctk == "q8_0" else 0.0)
+        return ServerTrialResult(pp, tg, None)
+
+    report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=24.0),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "cache_type_k": "f16",
+            "cache_type_v": "f16",
+            "flash_attn": "on",
+            "batch_size": 2048,
+            "ubatch_size": 512,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("kv", "batch"),
+        runner=fake_runner,
+    )
+
+    assert report.verified is True
+    assert report.recommended_settings["cache_type_k"] == "q8_0"
+    assert report.recommended_settings["cache_type_v"] == "q8_0"
+    assert report.recommended_settings["ubatch_size"] == 1024
+
+
+@pytest.mark.parametrize("placement", [[], ["--fit", "on", "--n-gpu-layers", "7"]])
+def test_cli_tune_bench_writes_json_and_applies_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: list[str]
 ) -> None:
     models_dir = tmp_path / "models"
-    model_dir = models_dir / "qwen4-35b"
+    model_dir = models_dir / "qwen4"
     model_dir.mkdir(parents=True)
-    primary = model_dir / "qwen4-35b.gguf"
-    primary.write_bytes(b"GGUF")
+    model_path = model_dir / "qwen4.gguf"
+    model_path.write_bytes(b"GGUF")
+
     save_model_config(
-        primary,
-        ModelConfig(ctx_size=64000, batch_size=2048, extra_args=["--api-key", "test-secret"]),
-        workload="coding",
-        tuned={"ctx_size": 64000, "batch_size": 2048},
+        model_path,
+        load_model_config(model_path).model_copy(
+            update={
+                "extra_args": [
+                    "--device",
+                    "CUDA1",
+                    "--split-mode=none",
+                    "--api-key",
+                    "private",
+                    *placement,
+                ]
+            }
+        ),
     )
+    monkeypatch.setattr("drove.cli.doctor.runtime_device_sizes", lambda _: {"CUDA1": 10240})
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for exe_name in ("llama-server", "llama-bench", "llama-completion"):
-        exe = bin_dir / exe_name
-        exe.write_text("#!/bin/sh\nexit 0\n")
-        exe.chmod(0o755)
+    fake_server = tmp_path / "llama-server"
+    fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_server.chmod(0o755)
 
-    cfg_path = tmp_path / "config.toml"
-    write_default_config(cfg_path)
-    set_config_value("models_dir", str(models_dir), cfg_path)
-    set_config_value("auto_tune", True, cfg_path)
-    set_config_value("llama_server_bin", str(bin_dir / "llama-server"), cfg_path)
-
-    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin="": _rtx_3080_host())
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f'models_dir = "{models_dir}"\nllama_server_bin = "{fake_server}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda *_a, **_kw: _linux_rtx_hw())
+    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda *_a, **_kw: _caps())
     monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: _moe_profile())
-    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda _bin="": _full_caps())
-    monkeypatch.setattr("drove.bench._default_runner", _fake_bench_runner_factory())
-    # Patch default runner argument on benchmark_model_settings via monkeypatching _default_runner
-    import drove.bench as bench_mod
+    monkeypatch.setattr("drove.cli.doctor.uses_sliding_window_attention", lambda *_a, **_kw: False)
 
     orig_bench = bench_mod.benchmark_model_settings
 
-    def patched_bench(**kwargs: Any) -> Any:
-        kwargs.setdefault("runner", _fake_bench_runner_factory())
-        kwargs.setdefault("available_ram_bytes", 48 * GIB)
+    def fake_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        assert _flag_value(cmd, "--device") == "CUDA1"
+        assert _flag_value(cmd, "--split-mode") == "none"
+        if placement:
+            assert _flag_value(cmd, "--n-gpu-layers") == "7"
+        assert "private" not in cmd
+        poll = int(_flag_value(cmd, "--poll") or "50")
+        return ServerTrialResult(220.0 if poll == 0 else 180.0, 48.0 if poll == 0 else 40.0, None)
+
+    def patched_bench(**kwargs: Any) -> BenchReport:
+        kwargs["runner"] = fake_runner
         return orig_bench(**kwargs)
 
     monkeypatch.setattr("drove.cli.doctor.benchmark_model_settings", patched_bench)
 
-    (models_dir / "_global.toml").write_text("threads = 12\n")
-    report_path = tmp_path / "bench-report.json"
-    res = CliRunner().invoke(
+    out_json = tmp_path / "bench.json"
+    result = _RUNNER.invoke(
         app,
         [
-            "-c",
-            str(cfg_path),
+            "--config",
+            str(cfg_file),
             "tune",
-            "qwen4-35b",
+            "qwen4",
             "--bench",
+            "--bench-vars",
+            "threads",
             "--fix",
-            "ctx_size=96000",
+            "ctx_size=65536",
             "--bench-output",
-            str(report_path),
+            str(out_json),
             "--apply",
         ],
     )
-    assert res.exit_code == 0, res.output
-    assert "Empirical benchmark" in res.stdout
-    assert report_path.is_file()
-    payload = json.loads(report_path.read_text())
-    assert payload["fixed_values"] == {"ctx_size": 96000}
-    assert payload["speedup_pct"] > 10.0
-    assert "test-secret" not in report_path.read_text()
-    assert payload["recommended_settings"]["threads"] == 12
-    assert load_model_config(primary).threads is None
+    assert result.exit_code == 0, result.output
+    assert "llama-server" in result.output
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "private" not in out_json.read_text(encoding="utf-8")
+    assert data["verified"] is True
+    assert data["llama_server_bin"] == str(fake_server)
 
-    saved = load_model_config(primary)
-    assert saved.ctx_size == 96000
-    assert "ctx_size" not in saved.tuned_keys  # Pinned via --fix, not owned by profile switcher
-    assert saved.load_mode == "none"
-    assert saved.moe_cache_mib == 4608
-    assert saved.moe_cache_cpu_share == 0.0
+    saved = load_model_config(model_path)
+    assert saved.ctx_size == 65536
     assert saved.poll == 0
 
-    # Even if the baseline succeeds, a failed sole sweep must prevent --apply.
-    def failed_sweep(**kwargs: Any) -> BenchReport:
-        fake = _fake_bench_runner_factory()
 
-        def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-            if "-ub" in cmd and "," in cmd[cmd.index("-ub") + 1]:
-                return subprocess.CompletedProcess(cmd, 1, "", "batch sweep failed")
-            return fake(cmd, timeout)
-
-        return orig_bench(**kwargs, runner=runner)
-
-    monkeypatch.setattr("drove.cli.doctor.benchmark_model_settings", failed_sweep)
-    failed = CliRunner().invoke(
-        app,
-        [
-            "-c",
-            str(cfg_path),
-            "tune",
-            "qwen4-35b",
-            "--bench-vars",
-            "batch",
-            "--fix",
-            "ctx_size=4096",
-            "--bench-output",
-            str(report_path),
-            "--apply",
-        ],
-    )
-    assert failed.exit_code == 1
-    assert "batch sweep failed" in failed.output
-    payload = json.loads(report_path.read_text())
-    assert payload["baseline_score"] > 0
-    assert payload["completed_groups"] == []
-    assert payload["verified"] is False
-    assert load_model_config(primary).ctx_size == 96000
-
-    # A failed verification must retain diagnostics without applying the fixed value.
-    def failed_bench(**kwargs: Any) -> Any:
-        kwargs["runner"] = lambda cmd, timeout: subprocess.CompletedProcess(cmd, 1, "", "OOM")
-        return orig_bench(**kwargs)
-
-    monkeypatch.setattr("drove.cli.doctor.benchmark_model_settings", failed_bench)
-    failed = CliRunner().invoke(
-        app,
-        [
-            "-c",
-            str(cfg_path),
-            "tune",
-            "qwen4-35b",
-            "--bench",
-            "--fix",
-            "ctx_size=4096",
-            "--bench-output",
-            str(report_path),
-            "--apply",
-        ],
-    )
-    assert failed.exit_code == 1
-    assert "No settings written" in failed.output
-    assert json.loads(report_path.read_text())["verified"] is False
-    assert load_model_config(primary).ctx_size == 96000
-
-
-def test_cli_tune_validation_and_bare_fix_pinning(
+def test_cli_tune_bench_aborts_without_writing_when_unverified(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     models_dir = tmp_path / "models"
-    model_dir = models_dir / "dense-m"
+    model_dir = models_dir / "qwen4"
     model_dir.mkdir(parents=True)
-    primary = model_dir / "dense-m.gguf"
-    primary.write_bytes(b"GGUF")
+    model_path = model_dir / "qwen4.gguf"
+    model_path.write_bytes(b"GGUF")
     save_model_config(
-        primary,
-        ModelConfig(ctx_size=32768),
-        workload="coding",
-        tuned={"ctx_size": 32768},
+        model_path, load_model_config(model_path).model_copy(update={"ctx_size": 32768})
     )
 
-    cfg_path = tmp_path / "config.toml"
-    write_default_config(cfg_path)
-    set_config_value("models_dir", str(models_dir), cfg_path)
+    fake_server = tmp_path / "llama-server"
+    fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_server.chmod(0o755)
 
-    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin="": _rtx_3080_host())
-    monkeypatch.setattr(
-        "drove.cli.doctor.inspect_gguf_model",
-        lambda *_a, **_kw: GGUFModelProfile(
-            ModelMetadata(context_length=131072, block_count=32), 4 * GIB
-        ),
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f'models_dir = "{models_dir}"\nllama_server_bin = "{fake_server}"\n',
+        encoding="utf-8",
     )
-    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda _bin="": _full_caps())
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda *_a, **_kw: _linux_rtx_hw())
+    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda *_a, **_kw: _caps())
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: _moe_profile())
+    monkeypatch.setattr("drove.cli.doctor.uses_sliding_window_attention", lambda *_a, **_kw: False)
 
-    runner = CliRunner()
-    no_model = runner.invoke(app, ["-c", str(cfg_path), "tune", "--fix", "ctx_size=8192"])
-    assert no_model.exit_code == 1
-    assert "requires a MODEL or --all" in no_model.output
+    def failed_bench(**kwargs: Any) -> BenchReport:
+        return BenchReport(
+            model_name="qwen4",
+            workload="auto",
+            llama_server_bin=str(fake_server),
+            fixed_keys=(),
+            fixed_values={},
+            baseline_settings={},
+            recommended_settings={},
+            changed_settings={},
+            cleared_keys=(),
+            reasons={},
+            baseline_pp_tps=0.0,
+            baseline_tg_tps=0.0,
+            baseline_score=0.0,
+            final_pp_tps=0.0,
+            final_tg_tps=0.0,
+            final_score=0.0,
+            notes=("baseline OOM",),
+        )
 
-    sim_bench = runner.invoke(
-        app, ["-c", str(cfg_path), "tune", "dense-m", "--bench", "--vram", "24GiB"]
-    )
-    assert sim_bench.exit_code == 1
-    assert "cannot be combined with simulated" in sim_bench.output
-
-    save_model_config(primary, ModelConfig(extra_args=["--ctx-size", "8192"]))
-    conflict = runner.invoke(
-        app, ["-c", str(cfg_path), "tune", "dense-m", "--fix", "ctx_size=32768", "--apply"]
-    )
-    assert conflict.exit_code == 1
-    assert "conflicts with extra_args" in conflict.output
-    assert load_model_config(primary).ctx_size is None
-    save_model_config(
-        primary, ModelConfig(ctx_size=32768), workload="coding", tuned={"ctx_size": 32768}
-    )
-
-    # Switching profile to "chat" normally caps ctx_size to 16384; bare --fix ctx_size keeps 32768!
-    pinned = runner.invoke(
-        app,
-        [
-            "-c",
-            str(cfg_path),
-            "tune",
-            "dense-m",
-            "--profile",
-            "chat",
-            "--fix",
-            "ctx_size",
-            "--apply",
-        ],
-    )
-    assert pinned.exit_code == 0, pinned.output
-    saved = load_model_config(primary)
-    assert saved.ctx_size == 32768
-    assert "ctx_size" not in saved.tuned_keys
+    monkeypatch.setattr("drove.cli.doctor.benchmark_model_settings", failed_bench)
+    result = _RUNNER.invoke(app, ["--config", str(cfg_file), "tune", "qwen4", "--bench", "--apply"])
+    assert result.exit_code == 1
+    assert load_model_config(model_path).ctx_size == 32768
 
 
-def test_cache_verification_failure_keeps_baseline(tmp_path: Path) -> None:
-    fake = _fake_bench_runner_factory()
-    batches = set()
-
-    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        if cmd[0] == "llama-completion":
-            return subprocess.CompletedProcess(cmd, 1, "", "out of memory")
-        batches.update(cmd[cmd.index("-b") + 1].split(","))
-        return fake(cmd, timeout)
-
-    report = benchmark_model_settings(
-        model_name="moe",
-        model_path=tmp_path / "model.gguf",
-        profile=_moe_profile(),
-        hw=_rtx_3080_host(),
-        caps=_full_caps(),
-        workload="auto",
-        baseline_settings={
-            "cpu_moe": True,
-            "moe_cache_mib": 4096,
-            "batch_size": 2048,
-            "ubatch_size": 512,
-        },
-        llama_bench_bin="llama-bench",
-        llama_completion_bin="llama-completion",
-        groups=("batch",),
-        runner=runner,
-    )
-    assert {"1024", "2048"} <= batches
-    assert report.changed_settings == {}
-    assert any("out of memory" in note for note in report.notes)
-
-
-def test_wait_for_idle_eviction_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wait_for_idle_server_returns_immediately_when_not_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import httpx
-    import typer
 
-    from drove.cli.doctor import _wait_for_idle_server
-    from drove.config import Config
+    def raise_connect(*_a: Any, **_kw: Any) -> Any:
+        raise httpx.ConnectError("connection refused")
 
-    busy = {"models": [{"name": "active"}], "requests": {"active": 1}}
-    idle = {"models": [], "requests": {"active": 0}}
-    states = iter([busy, idle, busy])
-    sleeps = []
-
-    def status(url: str, **kwargs: Any) -> httpx.Response:
-        return httpx.Response(200, json=next(states), request=httpx.Request("GET", url))
-
-    monkeypatch.setattr(httpx, "get", status)
-    monkeypatch.setattr("time.sleep", sleeps.append)
-    _wait_for_idle_server(Config(), 10)
-    assert sleeps == [5]
-    with pytest.raises(typer.Exit):
-        _wait_for_idle_server(Config(), 0)
+    monkeypatch.setattr("drove.cli.bench.httpx.get", raise_connect)
+    wait_for_idle_server(Config(), 5)
 
 
-def test_bench_omits_unsupported_load_switches(tmp_path: Path) -> None:
-    cmd = build_llama_bench_command(
-        "llama-bench",
-        tmp_path / "model.gguf",
-        _moe_profile(),
-        _rtx_3080_host(),
-        {},
-        bench_flags={"-m", "--repack"},
-    )
-    assert "-lm" not in cmd and "-lzm" not in cmd
-    assert "--repack" in cmd
+def test_sweep_threads_skips_poll_trials_when_poll_locked(tmp_path: Path) -> None:
+    model_path = tmp_path / "dense.gguf"
+    model_path.write_bytes(b"GGUF")
 
+    calls: list[list[str]] = []
 
-def test_nonzero_bench_exit_rejects_partial_results(tmp_path: Path) -> None:
-    fake = _fake_bench_runner_factory()
-
-    def fail(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        rows = fake(cmd, timeout).stdout
-        return subprocess.CompletedProcess(cmd, 1, rows, "runtime failed")
-
-    report = benchmark_model_settings(
-        model_name="test",
-        model_path=tmp_path / "test.gguf",
-        hw=_rtx_3080_host(),
-        profile=_moe_profile(),
-        caps=_full_caps(),
-        workload="auto",
-        baseline_settings={},
-        llama_bench_bin="llama-bench",
-        groups=(),
-        runner=fail,
-    )
-    assert not report.verified
-    assert any("runtime failed" in note for note in report.notes)
-
-
-def _simulate_sweeps(
-    tmp_path: Path,
-    groups: tuple[str, ...],
-    settings: dict[str, Any],
-    *,
-    runner: RunnerFn | None = None,
-    locked: set[str] | None = None,
-) -> BenchReport:
-    return benchmark_model_settings(
-        model_name="test",
-        model_path=tmp_path / "test.gguf",
-        hw=_rtx_3080_host(),
-        profile=_moe_profile(),
-        caps=_full_caps(),
-        workload="auto",
-        baseline_settings=settings,
-        fixed_keys=locked,
-        llama_bench_bin="llama-bench",
-        llama_completion_bin="llama-completion",
-        groups=groups,
-        runner=runner or _fake_bench_runner_factory(),
-    )
-
-
-@pytest.mark.parametrize("with_threads", [False, True])
-def test_failed_batch_sweep_needs_another_successful_comparison(
-    tmp_path: Path,
-    with_threads: bool,
-) -> None:
-    fake = _fake_bench_runner_factory()
-
-    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        if "," in cmd[cmd.index("-ub") + 1]:
-            return subprocess.CompletedProcess(cmd, 1, "", "batch sweep failed")
-        return fake(cmd, timeout)
-
-    groups = ("batch", "threads") if with_threads else ("batch",)
-    report = _simulate_sweeps(tmp_path, groups, {"threads": 12}, runner=runner)
-    assert report.baseline_score > 0
-    assert report.verified is with_threads
-    assert report.to_json_dict()["completed_groups"] == (["threads"] if with_threads else [])
-    assert any("batch sweep failed" in note for note in report.notes)
-
-
-@pytest.mark.parametrize("outcome", ["faster", "slower", "failed"])
-def test_verify_distinct_batch_and_decode_threads(tmp_path: Path, outcome: str) -> None:
-    fake = _fake_bench_runner_factory()
-    calls = []
-
-    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        threads = cmd[cmd.index("-t") + 1]
-        prompt = int(cmd[cmd.index("-p") + 1])
-        gen = int(cmd[cmd.index("-n") + 1])
-        calls.append((threads, prompt, gen))
-        if threads == "18" and gen == 0:
-            if outcome == "failed":
-                return subprocess.CompletedProcess(cmd, 1, "", "prefill failed")
-            if outcome == "slower":
-                return subprocess.CompletedProcess(
-                    cmd, 0, json.dumps({"n_prompt": prompt, "n_gen": 0, "avg_ts": 10.0}), ""
-                )
-        return fake(cmd, timeout)
-
-    settings = {"threads": 12, "threads_batch": 12, "cpu_strict": 0, "poll": 0}
-    report = _simulate_sweeps(
-        tmp_path,
-        ("threads",),
-        settings,
-        runner=runner,
-        locked={"threads", "cpu_mask", "cpu_strict", "poll"},
-    )
-    assert calls[-3:] == [("12", 256, 64), ("18", 256, 0), ("12", 0, 64)]
-    assert report.verified is (outcome != "failed")
-    if outcome == "faster":
-        assert report.changed_settings == {"threads_batch": 18}
-        assert report.final_pp_tps > report.baseline_pp_tps
-        assert report.final_tg_tps == report.baseline_tg_tps
-    else:
-        assert report.recommended_settings == settings
-
-
-def test_partial_moe_competes_with_dynamic_cache(tmp_path: Path) -> None:
-    fake = _fake_bench_runner_factory()
-    commands = []
-
-    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        commands.append(cmd)
-        assert cmd[0] == "llama-completion"
-        if "--moe-cache-mib" in cmd:
-            assert "--cpu-moe" in cmd and "--n-cpu-moe" not in cmd
-        else:
-            assert "--n-cpu-moe" in cmd and "--cpu-moe" not in cmd
-        return fake(cmd, timeout)
-
-    report = _simulate_sweeps(
-        tmp_path,
-        ("moe_cache",),
-        {"n_cpu_moe": 36, "ctx_size": 8192, "lazy_mode": "on"},
-        runner=runner,
-    )
-    assert report.verified
-    assert len(report.stages[0].trials) > 1
-    assert report.changed_settings["cpu_moe"] is True
-    assert report.changed_settings["moe_cache_mib"] == 4608
-    assert report.cleared_keys == ("n_cpu_moe",)
-    assert "--n-cpu-moe" in commands[-2] and "--moe-cache-mib" in commands[-1]
-
-
-@pytest.mark.parametrize("locked", [True, False])
-def test_partial_moe_reports_why_it_cannot_sweep(tmp_path: Path, locked: bool) -> None:
-    report = _simulate_sweeps(
-        tmp_path,
-        ("moe_cache",),
-        {"n_cpu_moe": 36, "ctx_size": 64000},
-        locked={"n_cpu_moe"} if locked else set(),
-    )
-    assert not report.verified
-    assert report.stages == ()
-    assert report.changed_settings == {}
-    reason = "placement is fixed" if locked else "no alternative cache sizes"
-    assert any(reason in note for note in report.notes)
-
-
-def test_failed_cache_candidates_do_not_count_as_completed(tmp_path: Path) -> None:
-    fake = _fake_bench_runner_factory()
-
-    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        if "--moe-cache-mib" in cmd:
-            return subprocess.CompletedProcess(cmd, 1, "", "allocation failed")
-        return fake(cmd, timeout)
-
-    report = _simulate_sweeps(
-        tmp_path,
-        ("moe_cache",),
-        {"n_cpu_moe": 36, "ctx_size": 8192, "lazy_mode": "on"},
-        runner=runner,
-    )
-    assert report.baseline_score > 0
-    assert report.stages[0].trials[1].error == "allocation failed"
-    assert not report.verified
-    assert report.changed_settings == {}
-
-
-def test_parse_fixed_params_rejects_non_positive_and_formats_concise_errors() -> None:
-    for bad in ("ctx_size=0", "threads=-2", "batch_size=0", "repack=typo", "poll=999"):
-        with pytest.raises(ValueError) as exc_info:
-            parse_fixed_params([bad])
-        assert "\n" not in str(exc_info.value)
-
-
-def test_kv_sweep_handles_flash_attn_auto_and_reports_off_error(tmp_path: Path) -> None:
-    report = _simulate_sweeps(
-        tmp_path,
-        ("kv",),
-        {"flash_attn": "auto", "cache_type_k": "f16", "cache_type_v": "f16", "ctx_size": 8192},
-    )
-    assert report.verified
-    assert report.completed_groups == ("kv",)
-    assert report.changed_settings["cache_type_k"] == "q8_0"
-    assert report.changed_settings["cache_type_v"] == "q8_0"
-    assert not any("missing baseline" in note for note in report.notes)
-
-    def fail_off(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, 1, "", "fa=off unsupported")
-
-    failed = _simulate_sweeps(
-        tmp_path,
-        ("kv",),
-        {"flash_attn": "off", "cache_type_k": "f16", "cache_type_v": "f16"},
-        runner=fail_off,
-        locked={"flash_attn", "cache_type_v"},
-    )
-    assert not failed.verified
-    assert any("fa=off unsupported" in note for note in failed.notes)
-
-
-def test_affinity_sweep_avoids_invalid_pairs_and_preserves_split_threads_pp(
-    tmp_path: Path,
-) -> None:
-    fake = _fake_bench_runner_factory()
-    aff_pairs: list[tuple[str, str]] = []
-
-    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        if "-C" in cmd and "--cpu-strict" in cmd:
-            mask = cmd[cmd.index("-C") + 1]
-            strict = cmd[cmd.index("--cpu-strict") + 1]
-            assert "," not in mask and "," not in strict
-            assert not (mask == "0x0" and strict == "1")
-            assert not (mask != "0x0" and strict == "0")
-            aff_pairs.append((mask, strict))
-        return fake(cmd, timeout)
-
-    # threads=12, threads_batch=12 locked so max(eff_t, eff_tb) <= 12 enables both affinity modes.
-    report = _simulate_sweeps(
-        tmp_path,
-        ("threads",),
-        {"threads": 10, "threads_batch": 10, "poll": 50},
-        runner=runner,
-        locked={"threads", "threads_batch"},
-    )
-    assert report.verified
-    assert ("0xfff", "1") in aff_pairs and ("0x0", "0") in aff_pairs
-    assert report.changed_settings["cpu_strict"] == 0
-    assert report.changed_settings["poll"] == 0
-
-    # When threads != threads_batch (10 vs 18), stage winner_pp_tps must preserve the 18-thread pp.
-    split_report = _simulate_sweeps(
-        tmp_path,
-        ("threads",),
-        {"threads": 12, "threads_batch": 12, "poll": 50},
-    )
-    threads_stage = split_report.stages[0]
-    assert split_report.recommended_settings["threads"] == 10
-    assert split_report.recommended_settings["threads_batch"] == 18
-    assert threads_stage.winner_pp_tps > 690.0
-
-
-def test_bench_gates_optional_flags_on_bench_flags(tmp_path: Path) -> None:
-    cmd = build_llama_bench_command(
-        "llama-bench",
-        tmp_path / "model.gguf",
-        _moe_profile(),
-        _rtx_3080_host(),
-        {
-            "fit_target": "1024",
-            "fit_ctx": 8192,
-            "override_tensor": ["per_layer_token_embd=CPU"],
-            "n_cpu_moe": 20,
-        },
-        bench_flags={"-m", "-b", "-ub", "-t", "-fa", "-ctk", "-ctv"},
-    )
-    for absent in ("-fitt", "-fitc", "-ncmoe", "-C", "--cpu-strict", "--poll", "-ot", "-lm"):
-        assert absent not in cmd
-
-
-def test_verify_skips_final_on_baseline_fail_and_fails_fast_without_completion(
-    tmp_path: Path,
-) -> None:
-    fake = _fake_bench_runner_factory()
-    verify_calls = 0
-
-    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        nonlocal verify_calls
-        if "," not in cmd[cmd.index("-ub") + 1]:
-            verify_calls += 1
-            return subprocess.CompletedProcess(cmd, 1, "", "baseline OOM")
-        return fake(cmd, timeout)
+    def fake_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        calls.append(cmd)
+        return ServerTrialResult(200.0, 40.0, None)
 
     report = benchmark_model_settings(
         model_name="dense",
-        model_path=tmp_path / "dense.gguf",
-        profile=GGUFModelProfile(ModelMetadata(context_length=32768, block_count=32), 4 * GIB),
-        hw=_rtx_3080_host(),
-        caps=_full_caps(),
-        workload="auto",
-        baseline_settings={"batch_size": 2048, "ubatch_size": 512, "n_gpu_layers": -1},
-        llama_bench_bin="llama-bench",
-        groups=("batch",),
-        runner=runner,
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "threads": 12,
+            "threads_batch": 12,
+            "poll": 0,
+            "cpu_strict": 0,
+        },
+        llama_server_bin="/fake/llama-server",
+        fixed_keys={"threads", "threads_batch", "poll", "cpu_strict", "cpu_mask"},
+        groups=("threads",),
+        runner=fake_runner,
     )
-    assert not report.verified
-    assert verify_calls == 1
-    assert report.changed_settings == {}
-
-    # Fail fast when cached MoE verification requires llama-completion but binary is missing.
-    calls = 0
-
-    def should_not_run(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
-        nonlocal calls
-        calls += 1
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    missing_comp = benchmark_model_settings(
-        model_name="moe",
-        model_path=tmp_path / "moe.gguf",
-        profile=_moe_profile(),
-        hw=_rtx_3080_host(),
-        caps=_full_caps(),
-        workload="auto",
-        baseline_settings={"cpu_moe": True, "moe_cache_mib": 3584},
-        llama_bench_bin="llama-bench",
-        llama_completion_bin=None,
-        groups=("batch",),
-        runner=should_not_run,
-    )
-    assert not missing_comp.verified
-    assert calls == 0
-    assert any("llama-completion binary not found" in note for note in missing_comp.notes)
+    assert report.stages == ()
+    assert len(calls) == 1  # Only baseline verification, no bogus poll trial.
 
 
-def test_load_sweep_matches_auto_as_mmap_and_moe_cache_skips_redundant_mmap(
-    tmp_path: Path,
-) -> None:
-    fake = _fake_bench_runner_factory()
-    comp_load_modes: list[str] = []
+def test_preserve_safe_runtime_overrides_only(tmp_path: Path) -> None:
+    raw = [
+        "--device",
+        "CUDA1",
+        "--split-mode=none",
+        "--kv-unified-per-slot",
+        "1024",
+        "--kv-unified",
+        "--device-draft",
+        "CUDA0",
+        "--cache-ram",
+        "512",
+        "--swa-full",
+        "--api-key",
+        "private",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+    ]
+    settings = {**raw_llama_tuning_overrides(raw), "extra_args": raw}
+    cmd = build_llama_server_command("server", tmp_path / "Qwen4.gguf", _linux_rtx_hw(), settings)
+    assert _flag_value(cmd, "--host") == "127.0.0.1"
+    assert cmd.count("--host") == cmd.count("--port") == 1
+    assert "private" not in cmd and "--api-key" not in cmd
+    assert _flag_value(cmd, "--device") == "CUDA1"
+    assert _flag_value(cmd, "--split-mode") == "none"
+    assert _flag_value(cmd, "--device-draft") == "CUDA0"
+    assert _flag_value(cmd, "--kv-unified-per-slot") == "1024"
+    assert _flag_value(cmd, "--cache-ram") == "512"
+    assert "--kv-unified" in cmd and "--swa-full" in cmd
+    assert "--jinja" in cmd and _flag_value(cmd, "--reasoning-format") == "deepseek"
 
-    def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        res = fake(cmd, timeout)
-        if Path(cmd[0]).name == "llama-bench":
-            # Simulate llama-bench resolving -lm auto to "mmap" in JSONL output.
-            replaced = res.stdout.replace('"load_mode": "auto"', '"load_mode": "mmap"')
-            return subprocess.CompletedProcess(cmd, res.returncode, replaced, res.stderr)
-        if "--load-mode" in cmd:
-            comp_load_modes.append(cmd[cmd.index("--load-mode") + 1])
-        else:
-            comp_load_modes.append("auto")
-        return res
+
+def test_rendered_prompt_fits_target_and_slot() -> None:
+    def count_tokens(payload: dict[str, Any]) -> int:
+        return (
+            12
+            + sum(len(m["content"]) // 3 for m in payload["messages"])
+            + (1500 if "tools" in payload else 0)
+        )
+
+    for target, slot in [(32, 1024), (512, 8192), (2048, 8192), (3072, 8192), (4096, 1024)]:
+        payload = build_harness_benchmark_payload(
+            n_prompt=target, n_gen=64, ctx_size=slot, count_tokens=count_tokens
+        )
+        assert count_tokens(payload) == min(target, slot - 65)
+        assert ("tools" in payload) == (target == 3072)
+        assert ("ignore_eos" in payload) == ("tools" not in payload)
+    with pytest.raises(ValueError, match="No room"):
+        build_harness_benchmark_payload(n_gen=512, ctx_size=512)
+
+
+def test_batch_uses_workload_score_and_threshold_against_baseline(tmp_path: Path) -> None:
+    def runner(cmd: list[str], *_: Any) -> ServerTrialResult:
+        ub = int(_flag_value(cmd, "--ubatch-size") or "512")
+        batch = int(_flag_value(cmd, "--batch-size") or "2048")
+        if ub == 256:
+            return ServerTrialResult(1300, 20)  # Highest prefill but poor overall.
+        if ub == 1024:
+            return ServerTrialResult(1200, 55)
+        if batch == 4096:
+            return ServerTrialResult(1201, 55)  # Beats runner-up by less than 1.5%.
+        return ServerTrialResult(1000, 50)
 
     report = benchmark_model_settings(
-        model_name="moe",
-        model_path=tmp_path / "moe.gguf",
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
         profile=_moe_profile(),
-        hw=_rtx_3080_host(),
-        caps=_full_caps(),
-        workload="auto",
-        baseline_settings={
-            "cpu_moe": True,
-            "moe_cache_mib": 3584,
-            "ctx_size": 8192,
-            "lazy_mode": "on",
-        },
-        llama_bench_bin="llama-bench",
-        llama_completion_bin="llama-completion",
-        groups=("load", "moe_cache"),
-        available_ram_bytes=48 * GIB,
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"batch_size": 2048, "ubatch_size": 512},
+        llama_server_bin="server",
+        groups=("batch",),
         runner=runner,
     )
-    assert report.verified
-    assert "load" in report.completed_groups
-    assert report.changed_settings["load_mode"] == "none"
+    assert report.changed_settings == {"batch_size": 4096}
+    assert report.final_score == max(t.score for t in report.stages[0].trials)
 
-    # When baseline load_mode is unset/auto and "none"/"dio" don't fit, moe_cache should not
-    # redundantly re-test "mmap".
-    comp_load_modes.clear()
-    benchmark_model_settings(
-        model_name="moe",
-        model_path=tmp_path / "moe.gguf",
+
+@pytest.mark.parametrize("fixed", ["threads", "threads_batch"])
+def test_thread_probes_keep_fixed_count(tmp_path: Path, fixed: str) -> None:
+    other = "threads_batch" if fixed == "threads" else "threads"
+
+    def runner(cmd: list[str], *_: Any) -> ServerTrialResult:
+        assert _flag_value(cmd, "--" + fixed.replace("_", "-")) == "12"
+        n = _flag_value(cmd, "--" + other.replace("_", "-"))
+        return ServerTrialResult(200, 55 if n == "6" else 40)
+
+    report = benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
         profile=_moe_profile(),
-        hw=_rtx_3080_host(),
-        caps=_full_caps(),
-        workload="auto",
-        baseline_settings={
-            "cpu_moe": True,
-            "moe_cache_mib": 3584,
-            "ctx_size": 8192,
-            "lazy_mode": "on",
-        },
-        llama_bench_bin="llama-bench",
-        llama_completion_bin="llama-completion",
-        groups=("load", "moe_cache"),
-        available_ram_bytes=8 * GIB,
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"threads": 12, "threads_batch": 12},
+        llama_server_bin="server",
+        groups=("threads",),
+        fixed_keys={fixed},
         runner=runner,
     )
-    assert "mmap" not in comp_load_modes
+    assert report.changed_settings == {other: 6}
+    assert all(t.params[fixed] == 12 for t in report.stages[0].trials)
+    assert [t.params[other] for t in report.stages[0].trials if t.is_winner] == [6]
 
 
-def test_cli_bench_flags_fit_conflict_bare_fix_unset_and_all_models(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    models_dir = tmp_path / "models"
-    model_dir = models_dir / "moe-fit"
-    model_dir.mkdir(parents=True)
-    primary = model_dir / "moe-fit.gguf"
-    primary.write_bytes(b"GGUF")
-    save_model_config(primary, ModelConfig(fit="on", fit_target="1024", fit_ctx=8192))
+def test_thread_split_must_beat_best_measured_pair(tmp_path: Path) -> None:
+    def runner(cmd: list[str], *_: Any) -> ServerTrialResult:
+        pair = (_flag_value(cmd, "--threads"), _flag_value(cmd, "--threads-batch"))
+        if pair == ("6", "6"):
+            return ServerTrialResult(200, 60)
+        if pair == ("18", "18"):
+            return ServerTrialResult(220, 25)
+        if pair == ("6", "18"):
+            return ServerTrialResult(100, 20)
+        return ServerTrialResult(200, 40)
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for exe_name in ("llama-server", "llama-bench", "llama-completion"):
-        exe = bin_dir / exe_name
-        exe.write_text("#!/bin/sh\nexit 0\n")
-        exe.chmod(0o755)
-
-    cfg_path = tmp_path / "config.toml"
-    write_default_config(cfg_path)
-    set_config_value("models_dir", str(models_dir), cfg_path)
-    set_config_value("llama_server_bin", str(bin_dir / "llama-server"), cfg_path)
-
-    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin="": _rtx_3080_host())
-    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: _moe_profile())
-    monkeypatch.setattr("drove.cli.doctor.detect_llama_capabilities", lambda _bin="": _full_caps())
-
-    runner = CliRunner()
-    # --bench-prompt without MODEL or --all must error instead of being silently ignored.
-    no_model = runner.invoke(app, ["-c", str(cfg_path), "tune", "--bench-prompt", "512"])
-    assert no_model.exit_code == 1
-    assert "requires a MODEL or --all" in no_model.output
-
-    # Bare --fix on an unset key keeps it unset rather than writing heuristic value.
-    unset_fix = runner.invoke(
-        app, ["-c", str(cfg_path), "tune", "moe-fit", "--fix", "ctx_size", "--apply"]
+    report = benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
+        profile=_moe_profile(),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"threads": 12, "threads_batch": 12},
+        llama_server_bin="server",
+        groups=("threads",),
+        runner=runner,
     )
-    assert unset_fix.exit_code == 0, unset_fix.output
-    assert load_model_config(primary).ctx_size is None
-    assert "keeping it unset" in unset_fix.output
+    assert report.changed_settings == {"threads": 6, "threads_batch": 6}
+    assert any(t.params == {"threads": 6, "threads_batch": 18} for t in report.stages[0].trials)
 
-    # Reset sidecar to fit="on" before verifying that empirical MoE offload clears fit flags,
-    # and verify --bench-prompt / --bench-timeout enable benchmarking without requiring --bench.
-    save_model_config(primary, ModelConfig(fit="on", fit_target="1024", fit_ctx=8192))
-    import drove.bench as bench_mod
 
-    seen_kwargs: dict[str, Any] = {}
-    orig_bench = bench_mod.benchmark_model_settings
-
-    def moe_winning_bench(**kwargs: Any) -> BenchReport:
-        seen_kwargs.update(kwargs)
-        fake = _fake_bench_runner_factory()
-
-        def moe_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-            if Path(cmd[0]).name == "llama-completion" and "--n-cpu-moe" in cmd:
-                out = (
-                    "llama_perf_context_print: prompt eval time = 100.00 ms / 260 tokens "
-                    "(0.38 ms per token, 2000.00 tokens per second)\n"
-                    "llama_perf_context_print:        eval time = 1000.00 ms / 128 runs   "
-                    "(7.81 ms per token, 120.00 tokens per second)\n"
-                )
-                return subprocess.CompletedProcess(cmd, 0, out, "")
-            res = fake(cmd, timeout)
-            if Path(cmd[0]).name == "llama-bench" and "-ncmoe" in cmd:
-                lines = []
-                for line in res.stdout.splitlines():
-                    row = json.loads(line)
-                    if 0 < int(row.get("n_cpu_moe", 0)) < 40:
-                        row["avg_ts"] = row["avg_ts"] * 1.5
-                    lines.append(json.dumps(row))
-                return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
-            return res
-
-        return orig_bench(**kwargs, runner=moe_runner)
-
-    monkeypatch.setattr("drove.cli.doctor.benchmark_model_settings", moe_winning_bench)
-    report_path = tmp_path / "all-report.json"
-    res = runner.invoke(
-        app,
-        [
-            "-c",
-            str(cfg_path),
-            "tune",
-            "--all",
-            "--bench-vars",
-            "moe",
-            "--bench-prompt",
-            "512",
-            "--bench-timeout",
-            "900",
-            "--bench-output",
-            str(report_path),
-            "--apply",
-        ],
-    )
-    assert res.exit_code == 0, res.output
-    assert seen_kwargs["n_prompt"] == 512
-    assert seen_kwargs["timeout_seconds"] == 900.0
-    saved = load_model_config(primary)
-    assert saved.n_cpu_moe is not None and 0 < saved.n_cpu_moe < 40
-    assert saved.fit is None
-    assert saved.fit_target is None
-    assert saved.fit_ctx is None
-    all_payload = json.loads(report_path.read_text())
-    assert "models" in all_payload and len(all_payload["models"]) == 1
+def test_live_server_tool_grammar_and_parallel_slots() -> None:
+    model = os.environ.get("DROVE_BENCH_TEST_MODEL")
+    server = shutil.which("llama-server")
+    if not model or not server:
+        pytest.skip("Set DROVE_BENCH_TEST_MODEL to a tool-capable GGUF and install llama-server")
+    for slots, target in [(1, 3072), (4, 512)]:
+        cmd = build_llama_server_command(
+            server,
+            Path(model),
+            _linux_rtx_hw(),
+            {"device": "none", "threads": 2, "ctx_size": 4096, "n_parallel": slots},
+            auto_tune=False,
+        )
+        result = _default_server_runner(cmd, target, 64, 1, 120)
+        assert not result.error, result.error
+        assert result.prompt_n == pytest.approx(target, abs=4)
+        assert result.predicted_n and result.predicted_n >= 16

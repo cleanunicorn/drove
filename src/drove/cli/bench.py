@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import re
-import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,9 +17,6 @@ from drove.bench import BENCH_GROUPS, BenchReport
 from drove.cli.output import error, fields, info, section, success, table
 from drove.config import Config
 
-_BENCH_FLAGS_CACHE: dict[tuple[str, int], set[str]] = {}
-_FLAG_TOKEN_RE = re.compile(r"(?:^|[\s,\[|])(--?[A-Za-z0-9][A-Za-z0-9-]*)")
-
 
 @dataclass(frozen=True)
 class BenchOptions:
@@ -31,7 +25,7 @@ class BenchOptions:
     enabled: bool = False
     wait_seconds: int = 0
     groups: tuple[str, ...] = BENCH_GROUPS
-    n_prompt: int = 256
+    n_prompt: int = 512
     n_gen: int = 64
     repetitions: int = 1
     timeout_seconds: float = 600.0
@@ -45,12 +39,7 @@ def print_bench_summary(out: Any, report: BenchReport) -> None:
     fields(
         out,
         [
-            ("llama-bench", report.llama_bench_bin),
-            *(
-                [("llama-completion", report.llama_completion_bin)]
-                if report.llama_completion_bin
-                else []
-            ),
+            ("llama-server", report.llama_server_bin),
             *([("Pinned (--fix)", ", ".join(report.fixed_keys))] if report.fixed_keys else []),
             (
                 "Baseline speed",
@@ -80,30 +69,6 @@ def print_bench_summary(out: Any, report: BenchReport) -> None:
                 Text(gain_str),
             )
         out.print(stage_table)
-
-
-def discover_bench_flags(binary: str) -> set[str] | None:
-    """Discover optional switches on *binary* once per executable mtime."""
-    cache_key: tuple[str, int] | None = None
-    try:
-        cache_key = (binary, os.stat(binary).st_mtime_ns)
-        if cache_key in _BENCH_FLAGS_CACHE:
-            return _BENCH_FLAGS_CACHE[cache_key]
-    except OSError:
-        pass
-    try:
-        help_result = subprocess.run(
-            [binary, "--help"], capture_output=True, text=True, errors="replace", timeout=10
-        )
-    except OSError, subprocess.SubprocessError:
-        return None
-    help_text = help_result.stdout + "\n" + help_result.stderr
-    flags = set(_FLAG_TOKEN_RE.findall(help_text))
-    if "-m" not in flags and "--model" not in flags:
-        return None
-    if cache_key is not None:
-        _BENCH_FLAGS_CACHE[cache_key] = flags
-    return flags
 
 
 def wait_for_idle_server(conf: Config, seconds: int) -> None:

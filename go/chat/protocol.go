@@ -9,6 +9,9 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+// Version 2 acknowledges submissions and resolves possible image pastes.
+const protocolVersion = 2
+
 type Action struct {
 	Kind, Value, ID string
 	Values          []string

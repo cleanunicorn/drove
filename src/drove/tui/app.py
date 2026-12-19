@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+import httpx
 from rich.cells import cell_len
 from rich.text import Text
 from textual import events
@@ -338,6 +339,7 @@ class ChatTurn:
     # Monotonic time the turn began sending; drives long-turn notifications
     started_at: float | None = None
     stop_requested: bool = False
+    finalizing: bool = False
     record: dict[str, Any] = field(default_factory=lambda: {"role": "assistant", "content": ""})
     committed: bool = False
     bubble: Message | None = None
@@ -1860,7 +1862,7 @@ class ChatApp(App[None]):
                 await self._rename(result)
         except Exception as error:
             await self._show_note(
-                f"Could not generate a title: {_chat_error(error, self._base_url)}"
+                f"Could not generate a title: {_chat_error(error, self._endpoint)}"
             )
         finally:
             self.is_generating = False
@@ -2254,16 +2256,18 @@ class ChatApp(App[None]):
                 self._fill_command(command)
                 if command in self._CONFIRM_BY_NAME:
                     return
-        self._submit_draft(textarea)
+        if command := self._submit_draft(textarea):
+            self._start_job(self._dispatch_command(command))
 
-    def _submit_draft(self, textarea: Draft) -> None:
+    def _submit_draft(self, textarea: Draft) -> str | None:
+        """Submit a message or return the validated command for the client to dispatch."""
         text = textarea.text.strip()
         if not text and not self._attachments:
-            return
+            return None
 
         if self._model_picker_open:
             self._start_job(self._show_note("Finish choosing a model before sending a message."))
-            return
+            return None
 
         self._learn_hint("send")
         self._hide_autocomplete()
@@ -2273,33 +2277,32 @@ class ChatApp(App[None]):
             text = text[1:]
         elif text.startswith("!"):
             self._submit_command(textarea, text)
-            return
+            return None
         elif text.startswith("//"):
             text = text[1:]
         elif text.startswith("/"):
             self._learn_hint("commands")
             if error := self._typed_command_error(text):
                 self._start_job(self._show_note(error))
-                return
+                return None
             text = self._resolve_alias(text)
             custom = self._custom_message(text)
             if custom is None:
                 textarea.clear()
-                self._start_job(self._dispatch_command(text), exclusive=False)
-                return
+                return text
             if not custom:
                 name = text.split(None, 1)[0]
                 self._start_job(
                     self._show_note(f"Nothing to send: the file for {name} is missing or empty.")
                 )
-                return
+                return None
             text = custom
 
         if self._project_prompt is not None:
             # The first message must carry the answer, so hold it in the composer.
             self.notify("Answer the project instructions question first: y load · n skip.")
             self._focus_default_target()
-            return
+            return None
 
         if self._update_prompt is not None:
             self._dismiss_update_prompt()
@@ -2307,10 +2310,10 @@ class ChatApp(App[None]):
         if self._attachments and self._capabilities_model != self._model:
             # Look the model's capabilities up once, then submit again with the answer cached.
             self._start_job(self._submit_after_vision_check(), exclusive=False)
-            return
+            return None
         if self._attachments and self._known_without_vision(self._model):
             self._start_job(self._show_note(self._vision_block(self._model)))
-            return
+            return None
 
         textarea.clear()
         self._record_sent(typed)
@@ -2320,6 +2323,7 @@ class ChatApp(App[None]):
             self._focus_default_target()
         else:
             self._start_turn(text, images)
+        return None
 
     # ── Image attachments ──────────────────────────────────────────────────────
 
@@ -2354,7 +2358,12 @@ class ChatApp(App[None]):
         await self._attach_paths(paths)
 
     async def _attach_paths(self, paths: list[Path]) -> None:
-        added = False
+        if await self._load_attachments(paths) and await self._lacks_vision(self._model):
+            await self._show_note(self._vision_block(self._model))
+
+    async def _load_attachments(self, paths: list[Path]) -> int:
+        """Load the local files separately from the remote capability check."""
+        added = 0
         for path in paths:
             try:
                 image = await asyncio.to_thread(load_image, path)
@@ -2363,10 +2372,9 @@ class ChatApp(App[None]):
                 continue
             self._next_attachment_id += 1
             self._attachments.append((self._next_attachment_id, image))
-            added = True
+            added += 1
         await self._refresh_attachments()
-        if added and await self._lacks_vision(self._model):
-            await self._show_note(self._vision_block(self._model))
+        return added
 
     def _reattach(self, images: Sequence[ImageAttachment]) -> None:
         """Put *images* back in the attachment strip (a message taken back to edit)."""
@@ -2927,8 +2935,13 @@ class ChatApp(App[None]):
             return
         self._learn_hint("stop")
         stop_background_tasks()
-        turn.stop_requested = True
         self._queue_paused = True
+        if turn.finalizing:
+            # The reply has ended. Pause follow-up work without cancelling
+            # the pending snapshot and save or relabelling the reply as stopped.
+            self._update_status()
+            return
+        turn.stop_requested = True
         if self._approval_future is not None and not self._approval_future.done():
             self._approval_future.set_result("deny-once")
         if turn.started and self._generation_worker is not None:
@@ -3641,9 +3654,10 @@ class ChatApp(App[None]):
         except Exception as error:
             self._queue_paused = True
             await self._display_item(
-                self._message_type("error", _chat_error(error, self._base_url))
+                self._message_type("error", _chat_error(error, self._endpoint))
             )
         finally:
+            turn.finalizing = True
             if not successful:
                 self._record_usage({})
             try:
@@ -3673,6 +3687,8 @@ class ChatApp(App[None]):
                     turn.bubble.finish_thinking()
                     if turn.stop_requested:
                         turn.bubble.mark_stopped()
+                if turn.snapshot_task is not None and not turn.snapshot_task.done():
+                    self._update_status()
                 await self._await_snapshot(turn)
                 self._save_turn(turn)
             except Exception as error:
@@ -3705,7 +3721,12 @@ class ChatApp(App[None]):
                         pass
                 if self._quit_requested:
                     self.exit()
-            if not self._quit_requested and successful and not turn.stop_requested:
+            if (
+                successful
+                and not turn.stop_requested
+                and not self._quit_requested
+                and not self._queue_paused
+            ):
                 if self._should_auto_compact(mask=True) and not turn.auto_compact_failed:
                     if not await self._try_mask() and self._should_auto_compact():
                         await self._compact("summary", auto=True)
@@ -3903,7 +3924,7 @@ class ChatApp(App[None]):
         try:
             summary = await self._run_summary(summary_request(history, span), model)
         except Exception as error:
-            reason = f"Could not compact: {_chat_error(error, self._base_url)}"
+            reason = f"Could not compact: {_chat_error(error, self._endpoint)}"
             if in_turn:
                 await self._show_note(f"{reason}\n{_IN_TURN_COMPACT_OFF}")
             else:
@@ -4381,7 +4402,7 @@ class ChatApp(App[None]):
         )
         model = [
             f"Model: {self._model}",
-            f"Endpoint: {self._base_url}",
+            f"Endpoint: {httpx.URL(self._base_url).copy_with(username=None, password=None)}",
             f"Reasoning effort: {effort or 'Not set'}"
             + (" (not sent while thinking is off)" if effort and not thinking else ""),
             f"Thinking: {thinking_state} · display {self._thinking_display}",
@@ -4565,6 +4586,8 @@ class ChatApp(App[None]):
             activity = f"Awaiting approval ({self._active_approval._tool_name})…"
         if self._turn is not None and self._turn.stop_requested:
             activity = "Stopping…"
+        elif self._turn is not None and self._turn.finalizing:
+            activity = "Saving conversation…"
         elif not activity and self._queue_paused and self._queue:
             activity = "Queue paused"
         self._activity_phase = self._turn if phase_text and activity == phase_text else None

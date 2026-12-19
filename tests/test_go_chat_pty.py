@@ -23,6 +23,7 @@ from drove.sessions import latest_session, new_session, save_session
 
 pytestmark = pytest.mark.skipif(not os.environ.get("DROVE_CHAT_BIN"), reason="no Go chat binary")
 CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 
 
 class Endpoint(BaseHTTPRequestHandler):
@@ -32,6 +33,10 @@ class Endpoint(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.server.catalog_waiting is not None:
+            self.server.catalog_waiting.set()
+            self.server.catalog_release.wait(timeout=20)
+            return
         meta = {
             "chat": True,
             "loaded": True,
@@ -94,8 +99,8 @@ class Terminal:
         self.output = ""
         os.write(self.master, keys.encode())
 
-    def expect(self, marker, *, raw=False):
-        deadline = time.monotonic() + 10
+    def expect(self, marker, *, raw=False, timeout=10):
+        deadline = time.monotonic() + timeout
         while marker not in (self.output if raw else CSI.sub("", self.output)):
             if time.monotonic() >= deadline or self.process.poll() is not None:
                 pytest.fail(
@@ -133,6 +138,8 @@ def chat(tmp_path, request):
     with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         server.requests = []
         server.release = threading.Event()
+        server.catalog_waiting = None
+        server.catalog_release = threading.Event()
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         master, slave = os.openpty()
@@ -170,6 +177,7 @@ def chat(tmp_path, request):
                     assert termios.tcgetattr(slave) == original
                 finally:
                     server.release.set()
+                    server.catalog_release.set()
                     if process.poll() is None:
                         os.killpg(process.pid, signal.SIGKILL)
         finally:
@@ -270,8 +278,7 @@ def test_go_chat_queue_takeback_and_cancel(chat):
 
 
 def test_go_chat_files_and_image_paste(chat):
-    image = b"\x89PNG\r\n\x1a\n" + b"\x02" * 32
-    (chat.cwd / "cat image.png").write_bytes(image)
+    (chat.cwd / "cat image.png").write_bytes(base64.b64decode(PNG))
     (chat.cwd / "notes.md").write_text("only insert the path")
     chat.send("\x1b[200~'cat image.png'\x1b[201~")
     chat.expect("cat image.png")
@@ -281,10 +288,76 @@ def test_go_chat_files_and_image_paste(chat):
     chat.expect("ReplyNumber1")
     text, attachment = chat.requests[0]["messages"][-1]["content"]
     assert text == {"type": "text", "text": "inspect notes.md"}
-    assert (
-        attachment["image_url"]["url"]
-        == "data:image/png;base64," + base64.b64encode(image).decode()
-    )
+    assert attachment["image_url"]["url"] == "data:image/png;base64," + PNG
+
+
+def test_go_chat_paste_before_enter_in_queued_message(chat):
+    chat.send("hold\r")
+    chat.expect("BeforePause")
+    # One terminal write. Enter must not overtake the file check in Python.
+    chat.send("review \x1b[200~the missing file foo.png\x1b[201~\r")
+    chat.expect("cancel queued")
+    chat.server.release.set()
+    chat.expect("ReplyNumber2")
+    chat.send("next\r")
+    chat.expect("ReplyNumber3")
+    assert [r["messages"][-1]["content"] for r in chat.requests] == [
+        "hold",
+        "review the missing file foo.png",
+        "next",
+    ]
+
+
+@pytest.mark.parametrize("caption", ["", "inspect"], ids=["image-only", "with-caption"])
+def test_go_chat_image_drop_and_immediate_enter(chat, caption):
+    (chat.cwd / "photo.png").write_bytes(base64.b64decode(PNG))
+    chat.send(caption + "\x1b[200~photo.png\x1b[201~\r")
+    chat.expect("ReplyNumber1")
+    *text, image = chat.requests[0]["messages"][-1]["content"]
+    assert text == ([{"type": "text", "text": caption}] if caption else [])
+    assert image["image_url"]["url"] == "data:image/png;base64," + PNG
+
+
+def test_image_command_precedes_immediate_caption(chat):
+    (chat.cwd / "photo.png").write_bytes(base64.b64decode(PNG))
+    chat.send("/image photo.png\rdescribe it\r")
+    chat.expect("ReplyNumber1")
+    text, image = chat.requests[0]["messages"][-1]["content"]
+    assert text == {"type": "text", "text": "describe it"}
+    assert image["image_url"]["url"] == "data:image/png;base64," + PNG
+
+
+def test_can_deny_tool_during_image_lookup(chat):
+    (chat.cwd / "photo.png").write_bytes(base64.b64decode(PNG))
+    chat.send("interrupt\r")
+    chat.expect("waiting for approval test")
+    chat.server.catalog_waiting = threading.Event()
+    chat.send("\x1b[200~photo.png\x1b[201~")
+    assert chat.server.catalog_waiting.wait(timeout=3)
+    chat.server.release.set()
+    chat.expect("Approve write_file")
+    chat.send("\x1b")
+    chat.expect("ReplyNumber2", timeout=3)
+    assert "denied by user" in chat.requests[1]["messages"][-1]["content"]
+    assert not (chat.cwd / "approval.txt").exists()
+
+
+@pytest.mark.parametrize("key", ["\x1b", "\x11"], ids=["esc", "ctrl-q"])
+def test_go_chat_interrupt_during_vision_lookup(chat, key):
+    (chat.cwd / "photo.png").write_bytes(base64.b64decode(PNG))
+    chat.send("hold\r")
+    chat.expect("BeforePause")
+    chat.server.catalog_waiting = threading.Event()
+    chat.send("\x1b[200~photo.png\x1b[201~")
+    assert chat.server.catalog_waiting.wait(timeout=3)
+    # The catalog request times out after five seconds. Stop and quit must
+    # work while both it and the streaming response are still blocked.
+    chat.send(key)
+    if key == "\x1b":
+        chat.expect("Stopped", timeout=3)
+    else:
+        assert chat.process.wait(timeout=3) == 0
+    assert len(chat.requests) == 1
 
 
 def test_go_chat_shell_output_scope(chat):
@@ -321,11 +394,14 @@ def test_go_chat_tool_approval(chat, decision):
         assert "denied by user" in result["content"]
 
 
-def test_go_chat_quitting_during_approval_never_runs_the_tool(chat):
+@pytest.mark.parametrize("quit_key", ["\x11", "\x03"], ids=["ctrl-q", "ctrl-c"])
+def test_go_chat_quitting_during_approval_never_runs_the_tool(chat, quit_key):
     chat.send("ask\r")
     chat.expect("Approve write_file")
-    chat.quit()
+    chat.send(quit_key)
+    assert chat.process.wait(timeout=5) == 0
     assert not (chat.cwd / "approval.txt").exists()
+    assert len(chat.requests) == 1
 
 
 def test_approval_during_follow_up_typing(chat):

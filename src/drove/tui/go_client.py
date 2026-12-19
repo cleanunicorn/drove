@@ -22,7 +22,7 @@ from textual.widgets import Label
 from drove import logo
 from drove.chat_commands import aliases_for
 from drove.chat_extensions import AUTOCOMPLETE_DESCRIPTION_LIMIT, Skill, one_line
-from drove.chat_images import content_text, dropped_image_paths, user_content
+from drove.chat_images import dropped_image_paths
 from drove.tui.app import ChatApp, _output_tail
 from drove.tui.approval import InlineToolApproval, ProjectContextPrompt, UpdatePrompt
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
@@ -31,6 +31,8 @@ from drove.tui.modals import HistorySearch
 from drove.tui.pane import format_duration
 from drove.tui.widgets import Message, QueuedMessage, ShellCommandEntry, ToolCallEntry
 from drove.update_check import UpdateInfo
+
+PROTOCOL_VERSION = 2
 
 
 @dataclass
@@ -107,12 +109,15 @@ class GoChat(ChatApp):
         self.dialogs: list[Pending] = []
         self.events: list[dict[str, Any]] = []
         self._dialog_number = 0
+        self.stop_count = 0
         self._session_command = ""
         self._restore_task: asyncio.Task[Any] | None = None
         self._ticking = False
         self._live_tail = ""
         self._want_follow = True
         self._last_entries: list[dict[str, Any]] = []
+        self._finished_tools: dict[ToolCallEntry, tuple[bool, dict[str, Any]]] = {}
+        self._queued_rows: dict[int, dict[str, str]] = {}
         self._last_history: list[str] | None = None
         self._last_project: object = object()
         self._last_pane: dict[str, Any] | None = None
@@ -225,15 +230,20 @@ class GoChat(ChatApp):
     async def _discard(self, item: Message) -> None:
         if isinstance(item, ClientMessage):
             self.items.remove(item)
+            for entry in item.tools:
+                self._finished_tools.pop(entry, None)
             self.changed.set()
 
     def _display_queued(self, prompt_id: int, shown: str) -> QueuedMessage | None:
-        # The Go client gets the live queue from the session controller.
+        # Reuse the controller's placeholders. Rebuilding user_content on every
+        # frame would hash the bytes of every queued image again.
+        self._queued_rows[prompt_id] = {"ID": str(prompt_id), "Role": "queue", "Body": shown}
         self.changed.set()
         return None
 
     async def _reset_transcript(self) -> None:
         self.items.clear()
+        self._finished_tools.clear()
         self._event("reset")
         self._scroll_to_bottom(force=True)
 
@@ -355,6 +365,8 @@ class GoChat(ChatApp):
         await run_system_clipboard(text, system_clipboard_commands())
 
     async def _dispatch_command(self, text: str) -> None:
+        if self.closed.is_set() or self._quit_requested:
+            return
         # A restore or directory scan can yield to the socket reader. Do not
         # let a second session change race an in-flight restore or picker.
         command = self._resolve_alias(text).split(maxsplit=1)[0].lower()
@@ -377,13 +389,43 @@ class GoChat(ChatApp):
             self._restore_task = None
 
     async def action_quit(self) -> None:
+        # A concurrent capability check can finish between exit() and the
+        # receiver's cancellation. Never start a turn after quit, even if idle.
+        self._quit_requested = True
+        self._queue_paused = True
         if self._restore_task is not None:
             # Snapshot restoration runs in a thread. Cancelling its await would
             # leave the restored workspace out of sync with the saved session.
             await asyncio.shield(self._restore_task)
         await super().action_quit()
 
-    async def handle(self, action: dict[str, Any]) -> None:
+    async def _paste(self, value: str, token: str) -> None:
+        # A paste may be ordinary prose ending in an image suffix. Resolve it
+        # before accepting further edits, including an image-only Enter.
+        if self.dialogs or self._session_command or self._quit_requested:
+            self._event("paste-rejected", value, ID=token)
+            return
+        paths = await asyncio.to_thread(dropped_image_paths, value, self._cwd)
+        if not paths:
+            self._event("paste-result", value, ID=token)
+            return
+        added = await self._load_attachments(paths)
+        # Release the editor as soon as the chips exist. A failed attachment
+        # must not let a buffered Enter submit an incomplete message.
+        self._event("paste-result" if added == len(paths) else "paste-rejected", ID=token)
+        if added and await self._lacks_vision(self._model):
+            await self._show_note(self._vision_block(self._model))
+
+    async def handle(self, action: dict[str, Any], *, stop_count: int | None = None) -> None:
+        try:
+            await self._handle(action, self.stop_count if stop_count is None else stop_count)
+        finally:
+            if action["Kind"] == "submit" and action.get("ID"):
+                # The editor needs to distinguish an accepted submission from
+                # a draft still in flight when an approval arrives.
+                self._event("submitted", ID=action["ID"])
+
+    async def _handle(self, action: dict[str, Any], stop_count: int) -> None:
         kind, value = action["Kind"], action.get("Value", "")
         if kind == "quit":
             await self.action_quit()
@@ -392,6 +434,8 @@ class GoChat(ChatApp):
             self.terminal = Size(int(width), int(height))
         elif kind in ("answer", "session-delete", "session-rename"):
             await self._answer(action)
+        elif kind == "paste":
+            await self._paste(value, action.get("ID", ""))
         elif kind == "copy":
             self._start_job(
                 self._copy_native(value),
@@ -402,6 +446,7 @@ class GoChat(ChatApp):
         elif (
             self.dialogs
             or self._quit_requested
+            or (kind in {"submit", "command", "resume"} and stop_count != self.stop_count)
             or (self._session_command and kind in {"submit", "command", "resume"})
         ):
             if self._session_command and not self.dialogs:
@@ -413,13 +458,24 @@ class GoChat(ChatApp):
         elif kind == "submit":
             if self._attachments and self._capabilities_model != self._model:
                 await self._lacks_vision(self._model)
+            if self.dialogs or self._quit_requested or stop_count != self.stop_count:
+                self._restore_draft(value)
+                return
             draft = Submission(value)
-            self._submit_draft(draft)
+            if command := self._submit_draft(draft):
+                if command.split(maxsplit=1)[0].lower() == "/image":
+                    # Attach before processing a caption already in the socket.
+                    await self._dispatch_command(command)
+                else:
+                    self._start_job(self._dispatch_command(command))
             if draft.text.strip():
                 self._restore_draft(draft.text)
         elif kind == "command":
             self._start_job(self._dispatch_command(value))
         elif kind == "stop":
+            self.stop_count += 1
+            if self._queue:
+                self._queue_paused = True
             self.action_stop_generation()
         elif kind == "tools":
             self._tool_output_expanded = not self._tool_output_expanded
@@ -444,11 +500,6 @@ class GoChat(ChatApp):
         elif kind == "resume":
             self._queue_paused = False
             await self._dispatch_queued()
-        elif kind == "paste":
-            if paths := dropped_image_paths(value, self._cwd):
-                await self._attach_paths(paths)
-            else:
-                self._event("insert", value)
         elif kind == "remove-image":
             await self._remove_attachment(int(action["ID"]))
         elif kind == "newline":
@@ -463,8 +514,15 @@ class GoChat(ChatApp):
             self._event("history", text)
 
     def _tool_data(self, entry: ToolCallEntry) -> dict[str, Any]:
-        shell = isinstance(entry, ShellCommandEntry)
         active = entry.state in {"preparing", "pending", "running"}
+        # Final output is immutable. Only the timestamp in its title depends
+        # on the terminal width. Active calls still change on every tick.
+        show_time = entry.started_at is not None and self.terminal.width >= 80
+        if not active and (cached := self._finished_tools.get(entry)):
+            if cached[0] == show_time and cached[1]["State"] == entry.state:
+                return cached[1]
+
+        shell = isinstance(entry, ShellCommandEntry)
         body, tail = entry._body_text(), ""
         if isinstance(entry, ShellCommandEntry):
             if entry.state == "running":
@@ -476,9 +534,9 @@ class GoChat(ChatApp):
         title = entry._title_text()
         if entry.duration_ms is not None:
             title += f" · {format_duration(entry.duration_ms / 1000)}"
-        if entry.started_at and self.terminal.width >= 80:
+        if show_time:
             title = f"{entry.started_at:%H:%M:%S}  {title}"
-        return {
+        row = {
             "ID": f"tool-{id(entry)}",
             "Role": "shell" if shell else "tool",
             "Title": title,
@@ -488,6 +546,9 @@ class GoChat(ChatApp):
             "State": entry.state,
             "Active": active,
         }
+        if not active:
+            self._finished_tools[entry] = (show_time, row)
+        return row
 
     def _entries(self) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
@@ -519,14 +580,11 @@ class GoChat(ChatApp):
                         "Title": str(item.summary.content),
                     }
                 )
-        for prompt in self._queue:
-            entries.append(
-                {
-                    "ID": str(prompt.id),
-                    "Role": "queue",
-                    "Body": content_text(user_content(prompt.text, prompt.images)),
-                }
-            )
+        # Enqueue appends to both collections. A shorter queue means a prompt
+        # was sent, cancelled or taken back since the previous frame.
+        if len(self._queued_rows) != len(self._queue):
+            self._queued_rows = {prompt.id: self._queued_rows[prompt.id] for prompt in self._queue}
+        entries.extend(self._queued_rows.values())
         return entries
 
     def _commands(self) -> list[dict[str, Any]]:
@@ -573,7 +631,7 @@ class GoChat(ChatApp):
         now = time.monotonic()
         hint = self._next_hint()
         frame: dict[str, Any] = {
-            "Version": 1,
+            "Version": PROTOCOL_VERSION,
             "Model": self._model,
             "Reasoning": self._reasoning_summary(),
             "Cwd": self._short_cwd(),

@@ -76,6 +76,11 @@ func (t *Transcript) Set(entries []Entry, thinkingDisplay string, toolsExpanded 
 	}
 	overrides := make(map[string]bool)
 	for i, e := range entries {
+		// Hidden and folded reasoning both have expanded=false, but only
+		// folded reasoning renders a row that can be opened.
+		if e.Thinking != "" && thinkingDisplay != t.thinking {
+			delete(t.cache, e.ID)
+		}
 		if value, ok := t.overrides[e.ID]; ok {
 			if (isTool(e) && toolsExpanded == t.toolsExpanded) || (!isTool(e) && thinkingDisplay == t.thinking) {
 				overrides[e.ID] = value

@@ -32,8 +32,10 @@ The install target builds the binary and copies it to
 `~/.local/bin/drove-chat`. Set `DROVE_CHAT_UI=go` in your shell to use it
 for subsequent interactive chats. An absolute `DROVE_CHAT_BIN` overrides
 the installed binary. Choose only a build you trust. It receives the
-conversation and handles approval decisions. Rebuild from the same
-checkout as the Python CLI after updating.
+conversation and handles approval decisions. The private protocol now uses
+version 2 to acknowledge submissions and pastes. After updating the Python
+CLI, rerun `make install-go-chat` from the same checkout or rebuild the
+binary selected by `DROVE_CHAT_BIN`.
 
 To return to Python, quit with **Ctrl+Q** and run the following in the same
 directory. Both frontends use the same session files.
@@ -65,9 +67,15 @@ In an approval prompt, scroll to review the full arguments or diff.
 the displayed scope for this session and **a** saves it. **g** allows
 all tools for this chat, including file changes, commands and private
 URL fetches. Bracketed paste cannot grant approval.
-If a request arrives while you are typing a draft, continue typing safely.
+If a request arrives while you're typing or a draft is restored during
+an approval prompt, you can keep typing in the composer.
 **Tab** moves focus to the request before grant shortcuts become active.
 **Esc** still denies it. You can also click a choice.
+
+If you press **Enter** immediately after a paste, Go waits for the clipboard
+or file check before sending. If an attachment fails, check your draft and
+press **Enter** again when ready. **Esc** and **Ctrl+Q** remain available
+during image lookups.
 
 ### Permissions editor
 
@@ -94,8 +102,9 @@ The Go client needs no listening port. Launch it through `drove chat`.
 An unavailable or incompatible client produces a CLI error. Rebuild it or
 switch to Python. If the terminal disconnects, the controller shuts down
 the turn and does not replay pending work in a different UI. Check saved
-history and file changes before retrying. Unsent drafts and queued
-messages are transient.
+history and file changes before retrying. Quitting while a completed reply
+is being saved waits for its workspace snapshot and session write. Unsent
+drafts and queued messages are transient.
 
 [Integrated terminal measurements](../../docs/proposals/2026-12-19-tui-benchmark.md#integrated-go-client)
 include the Python controller in the timing, CPU and memory figures.

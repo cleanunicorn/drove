@@ -6,8 +6,10 @@ import threading
 import tomllib
 from contextlib import asynccontextmanager
 
+import httpx
 import pytest
 
+from drove.chat_images import ImageAttachment
 from drove.chat_models import ChatModel
 from drove.sessions import load_session, new_session
 from drove.tools import UserCommandResult
@@ -64,13 +66,13 @@ def running(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     @asynccontextmanager
-    async def create(*, session=None, stream=None, **options):
+    async def create(*, session=None, stream=None, endpoint=ENDPOINT, **options):
         async def reply(messages):
             yield {"kind": "thinking", "chunk": "reason"}
             yield {"kind": "content", "chunk": "reply **source**"}
 
         chat = GoChat(
-            ENDPOINT,
+            endpoint,
             "demo",
             tmp_path / "sessions",
             tmp_path / "config.toml",
@@ -115,6 +117,20 @@ async def test_frames_send_only_changed_suffix_and_keep_agent_data_private(runni
         dialog = chat.frame()["Dialog"]
         recalled = await answer(chat, dialog, dialog["Rows"][0]["ID"])
         assert {"Kind": "history", "Value": "//help"} in recalled["Events"]
+
+
+async def test_display_frames_omit_endpoint_credentials(running):
+    def offline(messages):
+        raise httpx.ConnectError("offline")
+
+    url = "http://example:private-password@localhost:8000/deployment"
+    async with running(endpoint=url, stream=offline) as chat:
+        info = await open_dialog(chat, "/info", "details")
+        await answer(chat, info, "")
+        reply = await submit(chat, "hello")
+        for data in (info["Body"], json.dumps(reply["Entries"])):
+            assert "http://localhost:8000/deployment" in data
+            assert "private-password" not in data
 
 
 async def test_session_fork_new_load_and_restore_original(running, tmp_path):
@@ -369,6 +385,33 @@ async def test_paste_attach_remove_and_keep_image_data_out_of_frames(
         assert image["asset"] not in json.dumps(result)
         assert "data:image/png;base64" not in json.dumps(result)
         assert not result["Images"]
+
+
+@pytest.mark.parametrize("kind", ["submit", "resume"])
+async def test_quit_during_submission_check_never_starts_an_image_request(
+    running, monkeypatch, kind
+):
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def lookup(*args):
+        entered.set()
+        await finish.wait()
+        return [ChatModel("demo", capabilities=("vision",))]
+
+    async with running() as chat:
+        images = (ImageAttachment("photo.png", "png", b"private bytes"),)
+        if kind == "resume":
+            chat._enqueue("describe", images=images)
+            chat._queue_paused = True
+        else:
+            chat._reattach(images)
+        monkeypatch.setattr("drove.tui.fetch_models_async", lookup)
+        pending = asyncio.create_task(chat.handle({"Kind": kind, "Value": "describe"}))
+        await asyncio.wait_for(entered.wait(), 2)
+        await chat.handle({"Kind": "quit"})
+        finish.set()
+        await pending
+        assert chat.closed.is_set() and not chat._has_turns()
 
 
 async def test_shared_and_private_shell_results(running, monkeypatch):

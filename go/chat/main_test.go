@@ -11,7 +11,7 @@ import (
 )
 
 func chatFrame() Frame {
-	return Frame{Version: 1, Model: "bench", Theme: "drove", Cwd: "~/demo",
+	return Frame{Version: protocolVersion, Model: "bench", Theme: "drove", Cwd: "~/demo",
 		Pane:    PaneState{Title: "Trial", Generated: "20 tok", Speed: "10 tok/s"},
 		Entries: []Entry{{ID: "a", Role: "user", Body: "question"}, {ID: "b", Role: "assistant", Body: "**answer**"}},
 	}
@@ -22,20 +22,20 @@ func TestFramePatchesAndFocus(t *testing.T) {
 	m.apply(chatFrame())
 	m.View()
 	m.focus = "info"
-	m.apply(Frame{Version: 1, Start: 1, Entries: []Entry{{ID: "b", Role: "assistant", Body: "streaming"}}})
+	m.apply(Frame{Version: protocolVersion, Start: 1, Entries: []Entry{{ID: "b", Role: "assistant", Body: "streaming"}}})
 	if len(m.entries) != 2 || m.entries[1].Body != "streaming" || m.focus != "info" {
 		t.Fatal("lost patch or focused control")
 	}
-	m.apply(Frame{Version: 1, Start: 1, Entries: []Entry{}})
+	m.apply(Frame{Version: protocolVersion, Start: 1, Entries: []Entry{}})
 	if len(m.entries) != 1 {
 		t.Fatal("failed to remove tail")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlF})
-	m.apply(Frame{Version: 1, Events: []Action{{Kind: "focus"}}})
+	m.apply(Frame{Version: protocolVersion, Events: []Action{{Kind: "focus"}}})
 	if !m.transcript.Capturing() {
 		t.Fatal("a completed turn closed find")
 	}
-	m.apply(Frame{Version: 1, Start: 3, Entries: []Entry{}})
+	m.apply(Frame{Version: protocolVersion, Start: 3, Entries: []Entry{}})
 	if m.err == nil {
 		t.Fatal("out of order patch accepted")
 	}
@@ -154,7 +154,7 @@ func TestHistoryAndSlowDraft(t *testing.T) {
 	m := &client{writer: json.NewEncoder(&out), width: 80, height: 25}
 	m.apply(chatFrame())
 	m.composer.SetText("replaced")
-	m.apply(Frame{Version: 1, Events: []Action{{Kind: "history", Value: "old"}}})
+	m.apply(Frame{Version: protocolVersion, Events: []Action{{Kind: "history", Value: "old"}}})
 	if m.composer.Text() != "old" {
 		t.Fatal(m.composer.Text())
 	}
@@ -163,7 +163,7 @@ func TestHistoryAndSlowDraft(t *testing.T) {
 		t.Fatal(out.String())
 	}
 	m.composer.SetText("next")
-	m.apply(Frame{Version: 1, Events: []Action{{Kind: "draft", Value: "rejected"}}})
+	m.apply(Frame{Version: protocolVersion, Events: []Action{{Kind: "draft", Value: "rejected"}}})
 	if m.composer.Text() != "rejected\nnext" {
 		t.Fatal(m.composer.Text())
 	}
@@ -171,7 +171,7 @@ func TestHistoryAndSlowDraft(t *testing.T) {
 
 func TestLogoAndStartupPicker(t *testing.T) {
 	m := &client{width: 100, height: 32}
-	f := Frame{Version: 1, Logo: &Logo{Art: []string{"███"}, Wordmark: []string{"wordmark"}, Block: true, Poses: []pose{{Reveal: 5, MS: 20}}}}
+	f := Frame{Version: protocolVersion, Logo: &Logo{Art: []string{"███"}, Wordmark: []string{"wordmark"}, Block: true, Poses: []pose{{Reveal: 5, MS: 20}}}}
 	m.apply(f)
 	if !strings.Contains(ansi.Strip(m.View()), "wordmark") {
 		t.Fatal("logo missing")

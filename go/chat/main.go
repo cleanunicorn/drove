@@ -23,6 +23,9 @@ type hover string
 type client struct {
 	reviewRequired bool
 	lastEdit       time.Time
+	inputID        uint64
+	submitting     string
+	paste          pendingPaste
 	logo           *Logo
 	pose           int
 	reader         *json.Decoder
@@ -67,7 +70,7 @@ func (m *client) toast(s string) tea.Cmd {
 }
 
 func (m *client) apply(f Frame) tea.Cmd {
-	if f.Version != 1 || f.Start < 0 || f.Start > len(m.entries) {
+	if f.Version != protocolVersion || f.Start < 0 || f.Start > len(m.entries) {
 		m.err = errors.New("incompatible terminal protocol")
 		return tea.Quit
 	}
@@ -77,11 +80,14 @@ func (m *client) apply(f Frame) tea.Cmd {
 	if f.Palettes != nil {
 		m.palettes = f.Palettes
 	}
-	if (f.Dialog == nil) != (m.frame.Dialog == nil) || (f.Dialog != nil && m.frame.Dialog.ID != f.Dialog.ID) {
-		// An approval can arrive in the middle of a word in the next draft.
-		// Require an explicit transfer of focus before accepting grant keys.
-		m.reviewRequired = f.Dialog != nil && f.Dialog.Kind == "approval" && (m.composer.Text() != "" || time.Since(m.lastEdit) < 400*time.Millisecond ||
-			m.transcript.Capturing() || m.frame.Dialog != nil)
+	dialogChanged := (f.Dialog == nil) != (m.frame.Dialog == nil) || (f.Dialog != nil && m.frame.Dialog.ID != f.Dialog.ID)
+	approval := f.Dialog != nil && f.Dialog.Kind == "approval"
+	if dialogChanged {
+		m.reviewRequired = approval && (m.composer.Text() != "" || time.Since(m.lastEdit) < 400*time.Millisecond ||
+			m.transcript.Capturing() || m.frame.Dialog != nil || m.paste.active())
+		if f.Dialog != nil {
+			m.paste.interrupt()
+		}
 		m.preview = ""
 		m.hovered = ""
 		m.focus = ""
@@ -105,21 +111,27 @@ func (m *client) apply(f Frame) tea.Cmd {
 	}
 	for _, e := range f.Events {
 		switch e.Kind {
+		case "submitted":
+			if e.ID == m.submitting {
+				m.submitting = ""
+			}
+		case "paste-result", "paste-rejected":
+			if e.ID != "" && e.ID == m.paste.id {
+				m.composer.Insert(e.Value)
+				cmds = append(cmds, m.finishPaste(e.Kind == "paste-result"))
+			}
 		case "files":
 			m.composer.SetFiles(e.Values)
-		case "history":
-			m.composer.SetText(e.Value)
-			m.transcript.Blur()
-		case "draft":
-			// Preserve text typed while a slow command was being checked.
-			draft := m.composer.Text()
-			if draft != "" {
+		case "history", "draft":
+			// Preserve follow-up edits on a rejected submit. A buffered
+			// Enter must not execute a newly restored command prefix.
+			m.paste.interrupt()
+			if draft := m.composer.Text(); e.Kind == "draft" && (draft != "" || m.paste.active()) {
 				e.Value += "\n" + draft
 			}
 			m.composer.SetText(e.Value)
+			m.reviewRequired = approval
 			m.transcript.Blur()
-		case "insert":
-			m.composer.Insert(e.Value)
 		case "focus":
 			if !m.transcript.Capturing() {
 				m.transcript.Blur()
@@ -130,9 +142,15 @@ func (m *client) apply(f Frame) tea.Cmd {
 		case "bell":
 			fmt.Fprint(os.Stdout, "\a")
 		case "reset":
+			m.paste.interrupt()
 			m.transcript = Transcript{}
 			m.paneOffset = 0
 		}
+	}
+	// Enter clears the editor before Python accepts or restores the draft.
+	// A prompt arriving in that gap must not capture the next typed letter.
+	if dialogChanged && approval && m.submitting != "" {
+		m.reviewRequired = true
 	}
 	m.transcript.Set(m.entries, f.Thinking, f.Tools)
 	if f.Follow {
@@ -166,9 +184,14 @@ func (m *client) dispatch(a Action) tea.Cmd {
 		_, result := m.transcript.Key(tea.KeyMsg{Type: tea.KeyLeft, Alt: true})
 		return m.dispatch(result)
 	case "send":
+		if m.paste.active() {
+			m.paste.keys = append(m.paste.keys, tea.KeyMsg{Type: tea.KeyEnter})
+			return nil
+		}
 		_, a = m.composer.Key(tea.KeyMsg{Type: tea.KeyEnter}, m.frame.Pane.Queued > 0)
 		return m.dispatch(a)
 	case "clipboard":
+		m.paste.reading = true
 		last := m.copied
 		return func() tea.Msg {
 			if s, err := clipboard.ReadAll(); err == nil && s != "" {
@@ -186,7 +209,14 @@ func (m *client) dispatch(a Action) tea.Cmd {
 		fmt.Fprintf(os.Stdout, "\x1b]52;c;%s\a", base64.StdEncoding.EncodeToString([]byte(a.Value)))
 	case "quit":
 		m.quitting = true
+	case "stop":
+		m.paste.interrupt()
+	case "paste":
+		a.ID = m.nextInputID()
+		m.paste.id = a.ID
 	case "submit":
+		a.ID = m.nextInputID()
+		m.submitting = a.ID
 		m.lastEdit = time.Time{}
 		m.focus = ""
 		m.transcript.Blur()
@@ -206,26 +236,26 @@ func (m *client) dispatch(a Action) tea.Cmd {
 }
 
 func (m *client) key(k tea.KeyMsg) Action {
-	if k.Type == tea.KeyCtrlQ {
+	if k.Type == tea.KeyCtrlQ || (k.Type == tea.KeyCtrlC && (m.frame.Dialog == nil || m.frame.Dialog.Inline)) {
 		return Action{Kind: "quit"}
+	}
+	if m.paste.active() && k.Type != tea.KeyEsc && (m.frame.Dialog == nil || m.reviewRequired) {
+		m.paste.keys = append(m.paste.keys, k)
+		return Action{}
 	}
 	if m.frame.Dialog != nil {
 		if m.reviewRequired {
 			switch k.Type {
 			case tea.KeyTab:
 				m.reviewRequired = false
-			case tea.KeyEsc, tea.KeyCtrlC, tea.KeyPgUp, tea.KeyPgDown:
+			case tea.KeyEsc, tea.KeyPgUp, tea.KeyPgDown:
 				return m.panel.Key(k)
-			case tea.KeyRunes, tea.KeySpace, tea.KeyBackspace, tea.KeyDelete, tea.KeyLeft, tea.KeyRight:
-				// Keep typing local. Neither Enter nor a paste can grant a tool.
-				m.composer.Key(k, false)
+			default:
+				m.editLocally(k)
 			}
 			return Action{}
 		}
 		return m.panel.Key(k)
-	}
-	if k.Type == tea.KeyCtrlC {
-		return Action{Kind: "quit"}
 	}
 	if m.transcript.Capturing() {
 		_, a := m.transcript.Key(k)
@@ -302,9 +332,7 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.notice = ""
 		}
 	case pasted:
-		if m.frame.Dialog == nil && v != "" {
-			return m, m.dispatch(m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(v), Paste: true}))
-		}
+		return m, m.clipboardResult(string(v))
 	case tea.KeyMsg:
 		m.hovered = ""
 		if !m.quitting && m.frame.Version != 0 {
@@ -323,7 +351,7 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func run(conn io.ReadWriter) error {
 	m := &client{reader: json.NewDecoder(conn), writer: json.NewEncoder(conn)}
-	if err := m.writer.Encode(Action{Kind: "ready", Value: "1"}); err != nil {
+	if err := m.writer.Encode(Action{Kind: "ready", Value: fmt.Sprint(protocolVersion)}); err != nil {
 		return err
 	}
 	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion(),

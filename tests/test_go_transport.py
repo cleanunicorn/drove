@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 
 from drove.cli.main import app
 from drove.tui.go_client import GoChat
-from drove.tui.go_transport import ClientError, _drive, _shutdown
+from drove.tui.go_transport import ClientError, _drive, _receiver, _shutdown
 
 
 def test_select_go_needs_absolute_binary_and_never_implicitly_runs_python(monkeypatch):
@@ -38,10 +38,66 @@ def test_headless_task_bypasses_terminal_selection(monkeypatch):
 async def test_bad_handshake_starts_no_jobs(tmp_path):
     chat = GoChat("http://localhost:9000", "test", tmp_path, None)
     reader = asyncio.StreamReader()
-    reader.feed_data(b'{"Kind":"ready","Value":"0"}\n')
+    reader.feed_data(b'{"Kind":"ready","Value":"1"}\n')
     with pytest.raises(ClientError, match="Incompatible"):
         await _drive(chat, reader, None, None)
     assert not chat.jobs and not chat.items
+
+
+async def test_quit_waits_for_immediately_preceding_undo(tmp_path, monkeypatch):
+    chat = GoChat("http://localhost:9000", "test", tmp_path, None)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def restore(count):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(chat, "_undo", restore)
+    reader = asyncio.StreamReader()
+    reader.feed_data(b'{"Kind":"submit","Value":"/undo"}\n{"Kind":"quit"}\n')
+    with chat._context():
+        async with asyncio.timeout(3):
+            receiving = asyncio.create_task(_receiver(chat, reader))
+            await started.wait()
+            assert not chat.closed.is_set()
+            release.set()
+            await receiving
+            assert chat.closed.is_set()
+            assert chat._restore_task is None
+
+
+async def test_stop_during_image_lookup_retains_unsent_draft(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x02" * 32)
+    chat = GoChat("http://localhost:9000", "test", tmp_path, None)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fetch(*args):
+        started.set()
+        await release.wait()
+        return []
+
+    monkeypatch.setattr("drove.tui.fetch_models_async", fetch)
+    reader = asyncio.StreamReader()
+    reader.feed_data(b'{"Kind":"paste","Value":"photo.png","ID":"1"}\n')
+    with chat._context():
+        async with asyncio.timeout(3):
+            receiving = asyncio.create_task(_receiver(chat, reader))
+            await started.wait()
+            assert {"Kind": "paste-result", "Value": "", "ID": "1"} in chat.events
+            reader.feed_data(b'{"Kind":"submit","Value":"caption","ID":"2"}\n')
+            # A burst of resize notifications must not block cancellation.
+            reader.feed_data(b'{"Kind":"resize","Value":"120x32"}\n' * 100)
+            reader.feed_data(b'{"Kind":"stop"}\n')
+            while not chat.stop_count:
+                await asyncio.sleep(0)
+            release.set()
+            while not any(e["Kind"] == "submitted" for e in chat.events):
+                await asyncio.sleep(0)
+            assert {"Kind": "draft", "Value": "caption"} in chat.events
+            assert not chat._has_turns() and len(chat._attachments) == 1
+            reader.feed_data(b'{"Kind":"quit"}\n')
+            await receiving
 
 
 async def test_client_disconnect_cancels_stream_and_saves_once(tmp_path, monkeypatch):
@@ -67,10 +123,10 @@ async def test_client_disconnect_cancels_stream_and_saves_once(tmp_path, monkeyp
         task = asyncio.create_task(_drive(chat, reader, writer, None))
         try:
             async with asyncio.timeout(5):
-                tx.write(b'{"Kind":"ready","Value":"1"}\n')
+                tx.write(b'{"Kind":"ready","Value":"2"}\n')
                 initial = await rx.readline()
                 assert b"private-api-key" not in initial
-                assert json.loads(initial)["Version"] == 1
+                assert json.loads(initial)["Version"] == 2
                 tx.write(b'{"Kind":"submit","Value":"a question"}\n')
                 while b"partial" not in await rx.readline():
                     assert not rx.at_eof()

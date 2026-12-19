@@ -22,6 +22,16 @@
 - Made `drove models list` collect models and incomplete downloads in one
   directory scan, including in verbose mode.
 
+### Fixed
+
+- Both chat frontends finish saving a completed reply when you quit during
+  a workspace snapshot.
+- Go chat keeps pastes and subsequent keystrokes in order, protects restored
+  drafts from approval shortcuts and responds to Esc and quit during image
+  lookups. Rebuild the Go client with `make install-go-chat` after updating.
+- Go chat reuses completed tool output and queued image descriptions when
+  preparing screen updates.
+
 ## v0.46.0 (2026-12-19)
 
 ### Changed

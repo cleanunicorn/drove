@@ -62,6 +62,18 @@ func TestTranscriptMarkdownStreamingAndLiteralText(t *testing.T) {
 	}
 }
 
+func TestTranscriptChangesThinkingVisibilityOnCachedReplies(t *testing.T) {
+	var tr Transcript
+	entries := []Entry{{ID: "a", Role: "assistant", Thinking: "detail", Body: "answer"}}
+	for _, mode := range []string{"fold", "hide", "fold"} {
+		tr.Set(entries, mode, false)
+		view := ansi.Strip(tr.View(80, 10, Palette{}))
+		if strings.Contains(view, "thought") != (mode == "fold") || strings.Contains(view, "detail") {
+			t.Fatalf("unexpected %s rendering: %q", mode, view)
+		}
+	}
+}
+
 func TestTranscriptLateLinkDefinitionsAndTables(t *testing.T) {
 	var tr Transcript
 	reply := Entry{ID: "a", Role: "assistant", Active: true, Body: "[docs][site]\n\n| key | value |\n|---|---|\n| foo | bar |\n"}

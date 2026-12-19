@@ -184,6 +184,9 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 				return Action{}
 			}
 		case "composer":
+			if m.paste.active() {
+				return Action{}
+			}
 			if press {
 				m.transcript.Blur()
 				m.focus = ""

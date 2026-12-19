@@ -14,7 +14,7 @@ from typing import Any
 
 from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
-from drove.tui.go_client import GoChat
+from drove.tui.go_client import PROTOCOL_VERSION, GoChat
 
 
 class ClientError(Exception):
@@ -54,16 +54,53 @@ async def _sender(chat: GoChat, writer: asyncio.StreamWriter) -> None:
         # Coalesce deltas while the terminal catches up. The next frame is a
         # complete replacement of the changed suffix, even under back pressure.
         await asyncio.sleep(1 / 60)
-    writer.write(b'{"Version":1,"Bye":true}\n')
+    writer.write(json.dumps({"Version": PROTOCOL_VERSION, "Bye": True}).encode() + b"\n")
     await writer.drain()
 
 
 async def _receiver(chat: GoChat, reader: asyncio.StreamReader) -> None:
-    while not chat.closed.is_set():
-        action = await _read(reader)
-        await chat.handle(action)
-        # Dispatch a newly scheduled command before interpreting the next key.
-        await asyncio.sleep(0)
+    # Keep normal actions in order. Even quit must let a preceding /undo
+    # start first, so that shutdown can wait for its filesystem restore.
+    pending: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue(maxsize=64)
+    checking_images = False
+
+    async def receive() -> None:
+        while not chat.closed.is_set():
+            action = await _read(reader)
+            kind = action["Kind"]
+            if kind == "resize" or (checking_images and kind in {"stop", "quit", "answer"}):
+                await chat.handle(action)
+                if kind == "quit":
+                    return
+            else:
+                await pending.put((chat.stop_count, action))
+            await asyncio.sleep(0)
+
+    async def dispatch() -> None:
+        nonlocal checking_images
+        while not chat.closed.is_set():
+            stop_count, action = await pending.get()
+            # Only these actions can await an image or catalog lookup.
+            # Let cancellation and prompt decisions through during that wait.
+            checking_images = action["Kind"] in {"paste", "submit", "resume"}
+            try:
+                await chat.handle(action, stop_count=stop_count)
+            finally:
+                checking_images = False
+            if action["Kind"] == "quit":
+                return
+            # Start scheduled commands before interpreting the next key.
+            await asyncio.sleep(0)
+
+    tasks = (asyncio.create_task(receive()), asyncio.create_task(dispatch()))
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _drive(
@@ -74,7 +111,7 @@ async def _drive(
 ) -> str | None:
     async with asyncio.timeout(8):
         hello = await _read(reader)
-        if hello.get("Kind") != "ready" or hello.get("Value") != "1":
+        if hello.get("Kind") != "ready" or hello.get("Value") != str(PROTOCOL_VERSION):
             raise ClientError("Incompatible Go chat client. Rebuild with make install-go-chat.")
 
     result: str | None = None

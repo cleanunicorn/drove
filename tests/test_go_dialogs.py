@@ -105,7 +105,10 @@ async def test_permission_draft_is_all_or_nothing(tmp_path):
     assert "remote reads always ask" in adapter.data["Rows"][0]["Label"]
     keep = json.dumps({"id": "0"})
     invalid = json.dumps({"tool": "fetch_url", "scope": "bad", "internal": True})
-    for value in ["{", '{"id":"42"}', invalid]:
+    missing_home = json.dumps(
+        {"tool": "read_file", "scope": "~drove-nonexistent-user/notes", "internal": False}
+    )
+    for value in ["{", '{"id":"42"}', invalid, missing_home]:
         assert await adapter.handle(action("apply", "all", keep, value)) == (False, None)
         assert adapter.data["Hint"]
         assert modal.rules == [rule] and not modal._allow_all

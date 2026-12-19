@@ -107,7 +107,6 @@ def test_model_list_names_hidden_incomplete_downloads(
     (models_dir / "split").mkdir(parents=True)
     (models_dir / "split" / "split-00001-of-00002.gguf").write_bytes(b"GGUF")
     monkeypatch.setenv("DROVE_MODELS_DIR", str(models_dir))
-    monkeypatch.delenv("DROVE_INVENTORY_IMPL", raising=False)
     runner = CliRunner()
     args = ["models", "list"] + (["--verbose"] if verbose else [])
 

@@ -127,13 +127,13 @@ def _read_go(root: Path) -> Inventory:
 
 
 def list_inventory(models_dir: Path) -> Inventory:
-    """Compare only on explicit request. Never pass helper results to other commands."""
+    """Opt into Go for one read. Keep other commands on the normal model store."""
     mode = os.getenv("DROVE_INVENTORY_IMPL", "python")
     store = ModelStore(models_dir)
     if mode == "python":
         return store.inventory()
     try:
-        if mode != "compare":
+        if mode not in {"compare", "go"}:
             raise _HelperError("unknown DROVE_INVENTORY_IMPL")
         candidate = _read_go(models_dir)
     except _HelperError as exc:
@@ -145,6 +145,8 @@ def list_inventory(models_dir: Path) -> Inventory:
     except ValueError, RecursionError:
         reason = "invalid reply"
     else:
+        if mode == "go":
+            return candidate
         original = store.inventory()
         if original != candidate:
             differences = [

@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added an opt-in Go inventory for `drove models list` with automatic Python
+  fallback when the helper fails. Python remains the default.
 - Added `DROVE_INVENTORY_IMPL=compare` to check the optional reader while
   retaining Python output for `drove models list`.
 - Added a standalone Go model inventory reader and direct comparisons with

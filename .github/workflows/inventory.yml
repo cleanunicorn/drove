@@ -42,7 +42,7 @@ jobs:
           go vet ./...
           go test ./...
           go build -o "$RUNNER_TEMP/drove-helper" ./cmd/drove-helper
-      - name: Compare the binary directly against the Python store
+      - name: Compare the binary with Python and test CLI integration
         env:
           DROVE_TEST_GO_HELPER: ${{ runner.temp }}/drove-helper
-        run: uv run --locked pytest tests/test_inventory_parity.py
+        run: uv run --locked pytest tests/test_inventory_parity.py tests/test_cli_inventory.py

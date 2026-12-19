@@ -53,3 +53,30 @@ Only differences and failures produce a warning on stderr. A difference
 reports the affected lists and counts, omitting filenames and paths.
 A download in progress can change the directory between scans. Verify any
 difference on a stable copy before treating it as a bug.
+
+## Use Go for one listing
+
+After building the helper, run the following from the same directory.
+
+```bash
+DROVE_GO_HELPER="$PWD/build/drove-helper" DROVE_INVENTORY_IMPL=go uv run drove models list --verbose
+```
+
+The Python CLI checks the reply before using it. A missing helper, nonzero
+exit, invalid snapshot, reply over 8 MiB or exchange lasting over 10 seconds
+causes a short warning and a fresh Python scan. No partial result is displayed.
+The CLI still uses Python for capability detection, formatting and download
+details. Neither mode changes completion, serving, chat or model mutations.
+
+The inline settings expire after the command. If you exported the variables,
+return to Python immediately with `unset DROVE_INVENTORY_IMPL DROVE_GO_HELPER`
+or override the mode for one command with
+`DROVE_INVENTORY_IMPL=python uv run drove models list`. No service restart,
+cache cleanup or reinstall is needed.
+
+To exercise the helper, rollback and error handling alongside the direct
+comparisons, run
+
+```bash
+DROVE_TEST_GO_HELPER="$PWD/build/drove-helper" uv run pytest tests/test_inventory_parity.py tests/test_cli_inventory.py
+```

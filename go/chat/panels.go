@@ -396,7 +396,7 @@ func (body *panelContent) row(lines []string, selected bool, kind string, index,
 			if i == 0 {
 				lead = "› "
 			}
-			style = lipgloss.NewStyle().Foreground(p.Background).Background(p.Accent).Bold(i == 0)
+			style = lipgloss.NewStyle().Foreground(p.Accent).Reverse(true).Bold(i == 0)
 		}
 		body.hits = append(body.hits, panelHit{0, len(body.lines), width, kind, index})
 		body.lines = append(body.lines, style.Width(width).Render(ansi.Truncate(lead+line, width, "…")))

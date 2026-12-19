@@ -216,6 +216,12 @@ func (m *client) palette() Palette {
 		name = m.preview
 	}
 	p := m.palettes[name]
+	if p.Background == "ansi_default" {
+		// ANSI themes inherit the user's terminal colors. The other fields
+		// are palette indices and should not be replaced with RGB defaults.
+		p.Text, p.Background, p.Surface = "", "", ""
+		return p
+	}
 	// Some Textual palettes use theme-relative CSS colors. Supply terminal
 	// defaults for omitted or non-RGB fields.
 	fallback := func(color *lipgloss.Color, alt lipgloss.Color) {
@@ -237,6 +243,30 @@ func (m *client) palette() Palette {
 func tint(color lipgloss.Color, s string) string {
 	return lipgloss.NewStyle().Foreground(color).Render(s)
 }
+
+// Each widget ends its style with a reset to terminal defaults. Restore the
+// theme at those boundaries, including before spaces added to fill the row.
+// End each row independently because Bubble Tea skips unchanged rows.
+func (p Palette) paint(rows []string) {
+	profile := lipgloss.ColorProfile()
+	fg, bg := profile.Color(string(p.Text)), profile.Color(string(p.Background))
+	if fg == nil || bg == nil {
+		return
+	}
+	fore, back := fg.Sequence(false), bg.Sequence(true)
+	if fore == "" || back == "" {
+		return
+	}
+	base := "\x1b[0;" + fore + ";" + back + "m"
+	restore := strings.NewReplacer(
+		"\x1b[0m", base, "\x1b[m", base,
+		"\x1b[39m", "\x1b["+fore+"m", "\x1b[49m", "\x1b["+back+"m",
+	)
+	for i, row := range rows {
+		rows[i] = base + restore.Replace(strings.TrimSuffix(row, "\x1b[0m")) + "\x1b[0m"
+	}
+}
+
 func fit(s string, w int) string {
 	if w <= 0 {
 		return ""
@@ -547,14 +577,14 @@ func (m *client) View() string {
 	}
 	m.lines = rows
 	shown := make([]string, h)
-	style := lipgloss.NewStyle().Foreground(p.Text).Background(p.Background)
 	for i, row := range rows {
-		shown[i] = style.Render(fit(m.selection.Highlight(row, i), w))
+		shown[i] = fit(m.selection.Highlight(row, i), w)
 	}
+	p.paint(shown)
 	if m.hovered != "" && h >= 4 && f.Dialog == nil {
 		for _, r := range m.regions {
 			if r.name == string(m.hovered) {
-				shown[1] = style.Foreground(p.Accent).Background(p.Surface).Render(fit(" "+m.tooltip(r.name), w))
+				shown[1] = lipgloss.NewStyle().Foreground(p.Accent).Background(p.Surface).Render(fit(" "+m.tooltip(r.name), w))
 				break
 			}
 		}

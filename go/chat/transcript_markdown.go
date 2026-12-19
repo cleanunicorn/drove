@@ -9,6 +9,7 @@ import (
 	glam "github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/glamour/styles"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
@@ -76,24 +77,53 @@ type markdownView struct {
 }
 
 func (md *markdownView) reset(width int, p Palette) {
-	style := styles.DarkStyleConfig
-	if p.Background != "" {
+	dark := p.Dark
+	if !dark && p.Background != "" {
+		// Older controllers only send the colors.
 		r, g, b, _ := p.Background.RGBA()
-		if r+g+b > 3*32767 {
-			style = styles.LightStyleConfig
-		}
+		dark = r+g+b <= 3*32767
+	}
+	style, syntax := styles.LightStyleConfig, "modus-operandi"
+	if dark {
+		style, syntax = styles.DarkStyleConfig, "modus-vivendi"
 	}
 	noMargin := uint(0)
 	style.Document.Margin = &noMargin
 	style.Document.Color = nil
 	if p.Accent != "" {
-		accent := string(p.Accent)
+		accent, surface := string(p.Accent), string(p.Surface)
 		style.Heading.Color = &accent
-		style.LinkText.Color = &accent
+		style.H1.Color, style.H1.BackgroundColor = &accent, nil
+		style.H6.Color = &accent
+		style.LinkText.Color, style.Link.Color = &accent, &accent
+		inline := accent
+		if !dark && p.Text != "" {
+			// Light themes can have a bright accent on a gray surface.
+			inline = string(p.Text)
+		}
+		style.Code.Color, style.Code.BackgroundColor = &inline, &surface
 	}
+	// Glamour registers its bundled syntax colors under a single process-wide
+	// name. Use separate high-contrast Chroma themes so switching or previewing
+	// a theme also recolors code that was already on screen.
+	style.CodeBlock.Chroma = nil
+	style.CodeBlock.Color = nil
+	profile := lipgloss.ColorProfile()
+	formatter := "terminal256"
+	switch {
+	case profile == termenv.Ascii:
+		syntax = ""
+	case p.Background == "" || profile == termenv.ANSI:
+		// Bold and italic tokens inherit the terminal's own foreground.
+		syntax = "bw"
+	case profile == termenv.TrueColor:
+		formatter = "terminal16m"
+	}
+	style.CodeBlock.Theme = syntax
 	md.renderer = renderer.NewRenderer(renderer.WithNodeRenderers(
 		util.Prioritized(glam.NewRenderer(glam.Options{
-			Styles: style, WordWrap: max(width, 12), ColorProfile: lipgloss.ColorProfile(), PreserveNewLines: true,
+			Styles: style, WordWrap: max(width, 12), ColorProfile: profile,
+			ChromaFormatter: formatter, PreserveNewLines: true,
 		}), 1000),
 	))
 	md.previous = nil

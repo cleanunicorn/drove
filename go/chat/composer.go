@@ -690,7 +690,7 @@ func (c *Composer) View(width, maxHeight int, busy bool, p Palette) string {
 	}
 	prompt := lipgloss.NewStyle().Foreground(color).Bold(true).Render("❯ ")
 	cursor := lipgloss.NewStyle().Reverse(true)
-	selected := lipgloss.NewStyle().Foreground(p.Background).Background(p.Accent)
+	selected := lipgloss.NewStyle().Foreground(p.Accent).Reverse(true)
 	a, b := c.selection()
 	k := c.pointAt(c.top, 0)
 	for row := c.top; row < c.top+height; row++ {

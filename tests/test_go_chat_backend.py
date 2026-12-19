@@ -119,6 +119,36 @@ async def test_frames_send_only_changed_suffix_and_keep_agent_data_private(runni
         assert {"Kind": "history", "Value": "//help"} in recalled["Events"]
 
 
+async def test_first_frame_resolves_theme_defaults_and_text_colors(running):
+    async with running(theme="textual-light") as chat:
+        first = chat.frame()
+        palettes = first["Palettes"]
+        light = palettes[first["Theme"]]
+        assert light["Dark"] is False
+        assert light["Text"] == "#1F1F1F" and light["Background"] == "#E0E0E0"
+        assert light["Accent"] == chat.get_css_variables()["text-accent"]
+        dark = palettes["textual-dark"]
+        assert dark["Dark"] is True
+        assert dark["Background"] == "#121212" and dark["Surface"] == "#1E1E1E"
+        assert palettes["drove"]["Accent"] == "#ff916a"
+        assert palettes["drove"]["Muted"] == "#a0abbd"
+        assert "Palettes" not in chat.frame()
+
+
+async def test_ansi_themes_preserve_terminal_defaults_and_color_indices(running):
+    async with running() as chat:
+        palettes = chat.frame()["Palettes"]
+        for name, dark, accent, warning in (
+            ("ansi-dark", True, "2", "3"),
+            ("ansi-light", False, "5", "9"),
+        ):
+            palette = palettes[name]
+            assert palette["Dark"] is dark
+            assert palette["Text"] == palette["Background"] == palette["Surface"] == "ansi_default"
+            assert palette["Accent"] == accent and palette["Warn"] == warning
+            assert palette["Muted"] == "8"
+
+
 async def test_display_frames_omit_endpoint_credentials(running):
     def offline(messages):
         raise httpx.ConnectError("offline")

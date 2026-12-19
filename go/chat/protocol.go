@@ -41,6 +41,7 @@ type Dialog struct {
 
 type Palette struct {
 	Accent, Muted, Good, Warn, Bad, Text, Surface, Background lipgloss.Color
+	Dark                                                      bool
 }
 
 // Strip controls before measuring or styling data from tools and models.

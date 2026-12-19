@@ -14,9 +14,11 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
+from textual.color import Color
 from textual.content import Content
 from textual.geometry import Size
 from textual.screen import ModalScreen
+from textual.theme import Theme
 from textual.widgets import Label
 
 from drove import logo
@@ -94,6 +96,34 @@ def _logo() -> dict[str, Any] | None:
         "Pixel": pixel,
         "Block": name == "block",
         "Poses": poses,
+    }
+
+
+def _palette(theme: Theme) -> dict[str, str | bool]:
+    # Match Textual's defaults and explicit overrides even when no screen is
+    # mounted. Some built-in themes omit the foreground or the background.
+    colors = theme.to_color_system().generate() | theme.variables
+
+    def text_color(name: str) -> str:
+        value = colors[f"text-{name}"]
+        if theme.ansi:
+            index = Color.parse(value).ansi
+            if index is not None and index >= 0:
+                return str(index)  # Lip Gloss uses numeric ANSI color indices.
+        return value
+
+    # Textual's default "auto 60%" needs a concrete substitute in a terminal.
+    muted = theme.variables.get("text-muted", "#a0abbd" if theme.dark else "#616970")
+    return {
+        "Dark": theme.dark,
+        "Accent": text_color("accent"),
+        "Good": text_color("success"),
+        "Warn": text_color("warning"),
+        "Bad": text_color("error"),
+        "Text": theme.foreground or colors["foreground"],
+        "Muted": "8" if theme.ansi else muted,
+        "Surface": theme.surface or colors["surface"],
+        "Background": theme.background or colors["background"],
     }
 
 
@@ -606,19 +636,7 @@ class GoChat(ChatApp):
         ]
 
     def _palettes(self) -> dict[str, Any]:
-        return {
-            name: {
-                "Accent": theme.accent or theme.primary,
-                "Good": theme.success,
-                "Warn": theme.warning,
-                "Bad": theme.error,
-                "Text": theme.foreground,
-                "Muted": theme.variables.get("text-muted", "#a0abbd" if theme.dark else "#616970"),
-                "Surface": theme.surface,
-                "Background": theme.background,
-            }
-            for name, theme in self.available_themes.items()
-        }
+        return {name: _palette(theme) for name, theme in self.available_themes.items()}
 
     def frame(self) -> dict[str, Any]:
         """Emit a small status update and only the changed suffix of the transcript."""

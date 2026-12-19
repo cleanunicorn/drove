@@ -24,6 +24,8 @@
 
 ### Fixed
 
+- Go chat fills the screen with the active theme on startup and while replies
+  stream. Switching between light and dark themes also recolors code blocks.
 - Both chat frontends finish saving a completed reply when you quit during
   a workspace snapshot.
 - Go chat keeps pastes and subsequent keystrokes in order, protects restored

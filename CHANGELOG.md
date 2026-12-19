@@ -4,6 +4,8 @@
 
 ### Added
 
+- Documented the [inventory benchmark](docs/proposals/2026-12-19-go-inventory.md)
+  and added a repeatable comparison of the original CLI, single-scan Python and Go.
 - Added an opt-in Go inventory for `drove models list` with automatic Python
   fallback when the helper fails. Python remains the default.
 - Added `DROVE_INVENTORY_IMPL=compare` to check the optional reader while

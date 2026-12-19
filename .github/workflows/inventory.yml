@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/inventory.yml"
       - "go/**"
+      - "scripts/bench_inventory.py"
       - "src/drove/**"
       - "tests/test*inventory*.py"
       - "tests/test_model_store.py"
@@ -46,3 +47,21 @@ jobs:
         env:
           DROVE_TEST_GO_HELPER: ${{ runner.temp }}/drove-helper
         run: uv run --locked pytest tests/test_inventory_parity.py tests/test_cli_inventory.py
+      - name: Benchmark the three readers on demand
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          BASELINE: 3206bf9c998efb842c075fc932983a732342e157
+        run: |
+          git fetch --depth=1 origin "$BASELINE"
+          mkdir -p "$RUNNER_TEMP/original"
+          git archive "$BASELINE" src | tar -xf - -C "$RUNNER_TEMP/original"
+          uv run --locked python scripts/bench_inventory.py \
+            --original-src "$RUNNER_TEMP/original/src" \
+            --helper "$RUNNER_TEMP/drove-helper" > "$RUNNER_TEMP/inventory.json"
+      - name: Save raw samples and summary
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: inventory-${{ matrix.os }}
+          path: ${{ runner.temp }}/inventory.json
+          if-no-files-found: error

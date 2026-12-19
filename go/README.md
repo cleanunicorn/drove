@@ -80,3 +80,35 @@ comparisons, run
 ```bash
 DROVE_TEST_GO_HELPER="$PWD/build/drove-helper" uv run pytest tests/test_inventory_parity.py tests/test_cli_inventory.py
 ```
+
+## Reproduce the benchmark
+
+From a checkout containing the history of the original Python CLI, build
+the helper above and extract the original sources into a fresh directory.
+
+```bash
+original="$(mktemp -d)"
+git archive 3206bf9c998efb842c075fc932983a732342e157 src | tar -xf - -C "$original"
+uv run --locked python scripts/bench_inventory.py \
+  --original-src "$original/src" --helper "$PWD/build/drove-helper" \
+  --repeats 30 > build/inventory.json
+```
+
+The [benchmark](../scripts/bench_inventory.py) compares the original two scans,
+one Python scan and one Go scan on temporary stores with 0, 10 and 1,000
+model directories. Each contains one four-byte GGUF placeholder. The command
+starts a fresh CLI for every timed listing and rotates the order of the three
+implementations. Output must agree byte for byte and stderr must be empty,
+so a fallback fails the benchmark. The first run is recorded separately.
+Repeated runs share the OS file cache.
+
+The scan-only timings exclude Python imports and rendering but include
+launching the helper, exchanging JSON and validating the response. A separate
+invocation estimates peak combined RSS by sampling the CLI and children.
+Sampling may miss a short-lived child or count shared pages more than once.
+The JSON includes raw samples, medians, nearest-rank p95, environment and
+helper size. Use `--sizes 0 10 --repeats 1` for a quick smoke test.
+
+A manual run of the [Inventory workflow](../.github/workflows/inventory.yml)
+also saves the JSON as a separate artifact per platform. Pull requests run
+the correctness tests and skip the timed benchmark.

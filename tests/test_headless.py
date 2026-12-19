@@ -44,9 +44,11 @@ class FakeStream:
     def __init__(self, *scripts: Script | Exception) -> None:
         self.scripts = list(scripts)
         self.requests: list[list[dict[str, Any]]] = []
+        self.options: list[dict[str, Any]] = []
 
     def __call__(self, **kwargs: Any) -> AsyncGenerator[dict[str, Any]]:
         self.requests.append([dict(m) for m in kwargs["messages"]])
+        self.options.append(dict(kwargs.get("request_options") or {}))
         script = self.scripts.pop(0)
         return self._events(script)
 
@@ -212,7 +214,7 @@ def test_run_is_saved_and_resume_continues_it(env) -> None:
     saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
     assert saved is not None
     roles = [m["role"] for m in saved.messages]
-    assert roles == ["user", "assistant", "tool", "assistant"]
+    assert roles == ["system", "user", "assistant", "tool", "assistant"]
     assert saved.messages[-1]["content"] == "One"
     assert saved.messages[-1]["thinking"] == "hmm"
 
@@ -235,7 +237,7 @@ def test_continue_picks_up_this_directorys_headless_run(env) -> None:
     second = FakeStream(_text("Two"))
     result = _invoke(env, second, "-c", "-p", "next")
     assert result.exit_code == 0, result.output
-    assert [m["content"] for m in second.requests[0]] == ["first", "One", "next"]
+    assert [m["content"] for m in second.requests[0][1:]] == ["first", "One", "next"]
     continued = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
     assert continued is not None and continued.id == saved.id
 
@@ -257,7 +259,10 @@ def test_resume_without_a_session_cannot_start(env) -> None:
 def test_system_prompt_starts_the_saved_session(env) -> None:
     stream = FakeStream(_text("ok"))
     assert _invoke(env, stream, "m", "-s", "Be brief.", "-p", "hi").exit_code == 0
-    assert stream.requests[0][0] == {"role": "system", "content": "Be brief."}
+    system = stream.requests[0][0]
+    assert system["role"] == "system"
+    assert system["content"].startswith("Be brief.\n\n")
+    assert "# Coding guidelines" in system["content"]
 
 
 @pytest.mark.parametrize(
@@ -303,7 +308,7 @@ def test_stream_error_exits_1_and_keeps_partial_history(env, json_output) -> Non
         assert result.stdout == ""
     saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
     assert saved is not None
-    assert [m["role"] for m in saved.messages] == ["user", "assistant", "tool"]
+    assert [m["role"] for m in saved.messages] == ["system", "user", "assistant", "tool"]
 
 
 def test_unreachable_server_is_actionable(env) -> None:
@@ -544,3 +549,289 @@ def test_headless_resume_keeps_chat_metrics_current(env):
     assert resumed.generation.display == "10 tok"
     assert resumed.generation.requests == 2
     assert resumed.context_tokens == 58
+
+
+def test_headless_loads_remembered_project_context_user_skills_and_reasoning(env) -> None:
+    work = env["work"]
+    (work / ".git").mkdir()
+    (work / "AGENTS.md").write_text("Always run make test.")
+    user_skill = env["config"].parent / "skills" / "audit" / "SKILL.md"
+    user_skill.parent.mkdir(parents=True)
+    user_skill.write_text("---\nname: audit\ndescription: Audit code\n---\nAudit steps.")
+    env["config"].write_text(
+        env["config"].read_text()
+        + f'\n[chat_project_context]\n"{work.resolve()}" = "always"\n'
+        + '\n[tui_reasoning.m]\neffort = "medium"\n'
+    )
+    stream = FakeStream(_call("read_file", {"path": str(user_skill)}), _text("Done"))
+    result = _invoke(env, stream, "m", "--coding-prompt", "-p", "check")
+    assert result.exit_code == 0, result.stderr
+    system_msg = stream.requests[0][0]
+    assert system_msg["role"] == "system"
+    assert "# Coding guidelines" in system_msg["content"]
+    assert "Always run make test." in system_msg["content"]
+    assert "audit: Audit code" in system_msg["content"]
+    assert stream.options[0] == {"reasoning_effort": "medium"}
+    # Reading from the user's skill directory is pre-authorized without skip_permissions.
+    assert "Audit steps." in stream.requests[1][-1]["content"]
+
+
+def test_headless_auto_compaction_masks_older_observations_before_llm_summary(
+    tmp_path: Path,
+) -> None:
+    # 7 tool steps before threshold is crossed: Tier-1 observation masking frees c1's
+    # 2000-char (~500-token) output, bringing 750 + 500 - ~480 < 800 without any summary LLM call!
+    low = {"prompt_tokens": 200, "completion_tokens": 10}
+    near = {"prompt_tokens": 740, "completion_tokens": 10}
+    steps = [_tool(f"c{i}", low) for i in range(1, 7)] + [_tool("c7", near), _text("finished")]
+    stream = FakeStream(*steps)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    run = HeadlessRun(
+        base_url="http://127.0.0.1:8080",
+        model="m",
+        task="multi-step edit",
+        sessions_dir=tmp_path / "sessions",
+        cwd=tmp_path,
+        skip_permissions=True,
+        json_output=True,
+        auto_compact=True,
+        auto_compact_threshold=0.8,
+    )
+
+    async def context_length(base_url: str, api_key: str | None, model: str) -> int:
+        return 1000
+
+    with (
+        patch("drove.headless.stream_chat_events", stream),
+        patch("drove.headless.execute_tool", lambda *a, **kw: "x" * 2000),
+        patch("drove.headless.fetch_context_length", context_length),
+    ):
+        code = asyncio.run(run_headless(run, stdout=stdout, stderr=stderr))
+
+    assert code == 0
+    # Exactly 8 model requests (7 tool steps + 1 final answer) — NO extra LLM summary request!
+    assert len(stream.requests) == 8
+    final_req = stream.requests[-1]
+    c1_tool = next(m for m in final_req if m.get("tool_call_id") == "c1")
+    c7_tool = next(m for m in final_req if m.get("tool_call_id") == "c7")
+    assert c1_tool["content"].startswith("[Tool output masked from context:")
+    assert c7_tool["content"] == "x" * 2000
+    saved = latest_session(tmp_path / "sessions", "m")
+    assert saved is not None and saved.compactions[0]["kind"] == "tools"
+
+
+def test_doom_loop_breaker_intercepts_third_identical_failing_call(env) -> None:
+    bad_edit = {"path": "missing.py", "old_string": "a", "new_string": "b"}
+    stream = FakeStream(
+        _call("edit_file", bad_edit, "c1"),
+        _call("edit_file", bad_edit, "c2"),
+        _call("edit_file", bad_edit, "c3"),
+        _text("Stopped looping"),
+    )
+    result = _invoke(env, stream, "m", "-p", "fix missing", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    third_tool_msg = stream.requests[3][-1]["content"]
+    assert "Loop detected" in third_tool_msg
+
+
+def test_pre_stop_syntax_gate_nudges_once_when_edited_file_has_syntax_error(env) -> None:
+    work = env["work"]
+    target = work / "calc.py"
+    target.write_text("def calc():\n    return 1\n")
+    stream = FakeStream(
+        _call(
+            "edit_file",
+            {"path": "calc.py", "old_string": "return 1", "new_string": "return ("},
+            "c1",
+        ),
+        _text("Done!"),  # premature stop while calc.py has a syntax error
+        _call(
+            "edit_file",
+            {"path": "calc.py", "old_string": "return (", "new_string": "return (1 + 2)"},
+            "c2",
+        ),
+        _text("Fixed syntax and done!"),
+    )
+    result = _invoke(env, stream, "m", "-p", "update calc", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    assert result.stdout == "Fixed syntax and done!\n"
+    assert target.read_text() == "def calc():\n    return (1 + 2)\n"
+    saved = latest_session(env["sessions"], "m")
+    assert saved is not None and saved.message_count == 1
+
+
+def test_headless_accept_edits_writes_inside_workspace_only(env, tmp_path: Path) -> None:
+    work = env["work"]
+    outside = tmp_path / "outside.txt"
+    stream = FakeStream(
+        _call("write_file", {"path": "notes.txt", "content": "alpha\n"}, "c1"),
+        _call(
+            "edit_file",
+            {"path": "notes.txt", "old_string": "alpha", "new_string": "beta"},
+            "c2",
+        ),
+        _call("write_file", {"path": str(outside), "content": "nope"}, "c3"),
+        _call("shell_execute", {"command": "echo hi"}, "c4"),
+        _text("Completed workspace edits"),
+    )
+    result = _invoke(env, stream, "m", "--accept-edits", "-p", "edit notes")
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == "Completed workspace edits\n"
+    assert (work / "notes.txt").read_text() == "beta\n"
+    assert not outside.exists()
+    final_msgs = stream.requests[-1]
+    c3_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c3")
+    c4_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c4")
+    assert c3_msg["content"] == HEADLESS_DENIED
+    assert c4_msg["content"] == HEADLESS_DENIED
+
+
+def test_headless_plan_mode_blocks_mutations_and_allows_reads_and_todos(env) -> None:
+    work = env["work"]
+    target = work / "app.py"
+    target.write_text("x = 1\n")
+    stream = FakeStream(
+        _call("read_file", {"path": "app.py"}, "c1"),
+        _call(
+            "todo_write",
+            {"todos": [{"content": "Draft plan", "status": "in_progress"}]},
+            "c2",
+        ),
+        _call("edit_file", {"path": "app.py", "old_string": "1", "new_string": "2"}, "c3"),
+        _call("shell_execute", {"command": "echo mutate"}, "c4"),
+        _text("Here is the plan."),
+    )
+    result = _invoke(
+        env, stream, "m", "--plan", "--dangerously-skip-permissions", "-p", "plan changes"
+    )
+    assert result.exit_code == 0, result.stderr
+    assert target.read_text() == "x = 1\n"
+    assert "Plan mode active" in stream.requests[0][0]["content"]
+    final_msgs = stream.requests[-1]
+    c3_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c3")
+    c4_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c4")
+    assert "Plan mode is active" in c3_msg["content"]
+    assert "Plan mode is active" in c4_msg["content"]
+
+
+def test_explore_codebase_runs_isolated_read_only_subagent(env) -> None:
+    work = env["work"]
+    (work / "engine.py").write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(1, 80))
+        + "\ndef compute_magic():\n    return 42\n"
+    )
+    stream = FakeStream(
+        # 1. Parent delegates exploration
+        _call("explore_codebase", {"question": "Where is compute_magic defined?"}, "p1"),
+        # 2. Subagent searches and reads bulky file
+        _call("search_files", {"content_query": "compute_magic"}, "s1"),
+        _call("read_file", {"path": "engine.py", "start_line": 75, "end_line": 82}, "s2"),
+        # 3. Subagent returns concise answer
+        _text("`compute_magic` is defined in `engine.py` at line 80 and returns 42."),
+        # 4. Parent finishes with clean context
+        _text("Found it via subagent!"),
+    )
+    result = _invoke(env, stream, "m", "-p", "find compute_magic")
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == "Found it via subagent!\n"
+    # Subagent tool list (request index 1) must only contain read-only tools.
+    parent_req_after = stream.requests[-1]
+    p1_tool = next(m for m in parent_req_after if m.get("tool_call_id") == "p1")
+    assert "engine.py" in p1_tool["content"] and "line 80" in p1_tool["content"]
+    # Bulky intermediate line_75..line_79 read output never enters parent history!
+    assert not any("line_76 = 76" in str(m.get("content", "")) for m in parent_req_after)
+
+
+def test_exploration_child_cannot_write_or_recurse(env):
+    stream = FakeStream(
+        _call("explore_codebase", {"question": "Inspect the repo"}, "p1"),
+        _call("write_file", {"path": "bad", "content": "bad"}, "s1"),
+        _call("explore_codebase", {"question": "Recurse"}, "s2"),
+        _text("Read only"),
+        _text("Done"),
+    )
+    result = _invoke(env, stream, "m", "--accept-edits", "-p", "inspect")
+    assert result.exit_code == 0
+    assert not (env["work"] / "bad").exists()
+    assert "read-only" in stream.requests[2][-1]["content"]
+    assert "read-only" in stream.requests[3][-1]["content"]
+    assert stream.requests[4][-1]["content"] == "Read only"
+
+
+def test_verification_reminder_sent_only_once(env):
+    stream = FakeStream(
+        _call("write_file", {"path": "a", "content": "one"}, "a"),
+        _call("write_file", {"path": "b", "content": "two"}, "b"),
+        _text("Done"),
+        _text("No tests available."),
+    )
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "edit")
+    assert result.exit_code == 0
+    assert len(stream.requests) == 4
+    assert stream.requests[3][-1]["automated_check"]
+    assert stream.requests[3][-1]["content"].startswith("[Verification]")
+    assert "[Verification]" not in str(stream.requests[2])
+    assert result.stdout == "No tests available.\n"
+
+
+def test_shell_edit_triggers_verification_at_stop(env, tmp_path):
+    with env["config"].open("a") as f:
+        f.write(f'snapshots_dir = "{tmp_path / "snapshots"}"\n')
+    stream = FakeStream(
+        _call("shell_execute", {"command": "echo x > created.txt"}),
+        _text("Done"),
+        _text("Unverified"),
+    )
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "write")
+    assert result.exit_code == 0, result.stderr
+    assert (env["work"] / "created.txt").exists()
+    assert stream.requests[-1][-1]["content"].startswith("[Verification]")
+    assert result.stdout == "Unverified\n"
+
+
+def test_verification_applies_only_to_preceding_edits(env):
+    stream = FakeStream(
+        _call("write_file", {"path": "a", "content": "one"}, "a"),
+        _call("shell_execute", {"command": "python -m unittest"}, "b"),
+        _text("Checked"),
+    )
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "edit")
+    assert result.exit_code == 0, result.stderr
+    assert len(stream.requests) == 3
+    assert result.stdout == "Checked\n"
+
+
+def test_new_edit_after_check_reopens_verification(env):
+    stream = FakeStream(
+        _call("shell_execute", {"command": "python -m unittest"}, "a"),
+        _call("shell_execute", {"command": "echo x > created.txt"}, "b"),
+        _text("Done"),
+        _text("Unchecked"),
+    )
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "edit")
+    assert result.exit_code == 0, result.stderr
+    assert stream.requests[-1][-1]["content"].startswith("[Verification]")
+
+
+def test_explore_codebase_error_returns_tool_failure_without_crashing_parent(env) -> None:
+    calls = 0
+
+    async def flaky_stream(**kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "p1",
+                "name": "explore_codebase",
+                "arguments": json.dumps({"question": "Where is main?"}),
+            }
+            return
+        if calls == 2:
+            raise RuntimeError("backend 503")
+        yield {"kind": "content", "chunk": "Recovered after explore failure."}
+
+    result = _invoke(env, flaky_stream, "m", "-p", "find main")
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == "Recovered after explore failure.\n"

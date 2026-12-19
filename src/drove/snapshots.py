@@ -357,7 +357,28 @@ class SnapshotStore:
         empty.unlink(missing_ok=True)
         return _nul_list(_git(listing, cwd=self.cwd, env={**env, "GIT_INDEX_FILE": str(empty)}))
 
-    def _select(self, env: dict[str, str]) -> tuple[list[str], list[str]]:
+    def workspace_version(self) -> dict[str, tuple[int, int, int, int]]:
+        """Compare shell edits without storing another copy of the user's files."""
+        self._check_enabled()
+        versions: dict[str, tuple[int, int, int, int]] = {}
+        self._ensure_repo()
+        fd, name = tempfile.mkstemp(prefix="index-", dir=self.repo)
+        os.close(fd)
+        index = Path(name)
+        index.unlink(missing_ok=True)
+        try:
+            self._select(self._env(index), versions=versions)
+        finally:
+            Path(f"{index}.empty").unlink(missing_ok=True)
+            index.unlink(missing_ok=True)
+        return versions
+
+    def _select(
+        self,
+        env: dict[str, str],
+        *,
+        versions: dict[str, tuple[int, int, int, int]] | None = None,
+    ) -> tuple[list[str], list[str]]:
         included: dict[str, None] = {}
         large: list[str] = []
         for path in self._candidates(env):
@@ -372,6 +393,8 @@ class SnapshotStore:
                 large.append(path)
             elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
                 included[path] = None
+                if versions is not None:
+                    versions[path] = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         if len(included) > MAX_FILES:
             raise SnapshotError(
                 f"File snapshots skipped: more than {MAX_FILES:,} files in {self.cwd}."

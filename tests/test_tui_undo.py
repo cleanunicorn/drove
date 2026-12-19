@@ -55,7 +55,7 @@ def writes(requests: list, path: str = "a.txt", content: str = "new\n"):
 
     async def stream(messages):
         requests.append([dict(m) for m in messages])
-        if messages[-1]["role"] == "user":
+        if messages[-1]["role"] == "user" and not messages[-1].get("automated_check"):
             yield {
                 "kind": "tool_call",
                 "index": 0,
@@ -148,7 +148,11 @@ async def test_undo_one_turn_keeps_the_earlier_turn(tmp_path, work, monkeypatch)
         await pilot.pause()
 
         assert (work / "a.txt").read_text() == "first\n"
-        assert [m["content"] for m in app._history if m["role"] == "user"] == ["one"]
+        assert [
+            m["content"]
+            for m in app._history
+            if m["role"] == "user" and not m.get("automated_check")
+        ] == ["one"]
         assert app._history[-1]["content"] == "Done"
         assert app.query_one(ChatInput).text == "two"
 
@@ -199,6 +203,7 @@ async def test_undo_works_after_the_session_is_resumed(tmp_path, work, monkeypat
     resumed = make_app(tmp_path, resume_session=load_session(path))
     async with resumed.run_test() as pilot:
         await pilot.pause()
+        assert [m._content for m in resumed.query(Message) if m._role == "user"] == ["edit it"]
         await resumed._dispatch_command("/undo")
         await pilot.pause()
         assert (work / "a.txt").read_text() == "old\n"
@@ -393,9 +398,9 @@ async def test_undo_restores_files_of_a_turn_compacted_on_its_first_request(
     async def stream(messages, model=None):
         requests.append([dict(m) for m in messages])
         step = len(requests)
-        if step == 3:
+        if step == 4:
             raise ContextOverflowError("Request failed (HTTP 400): too long.")
-        if step in (1, 4):
+        if step in (1, 5):
             yield write("new\n" if step == 1 else "newer\n")
         else:
             yield {"kind": "content", "chunk": "Done"}
@@ -418,7 +423,11 @@ async def test_undo_restores_files_of_a_turn_compacted_on_its_first_request(
         assert (work / "a.txt").read_text() == "new\n"
         assert "restored 1 file" in last_note(app)
         assert app.query_one(ChatInput).text == "second edit"
-        assert [m["content"] for m in app._history if m["role"] == "user"] == ["first edit"]
+        assert [
+            m["content"]
+            for m in app._history
+            if m["role"] == "user" and not m.get("automated_check")
+        ] == ["first edit"]
         assert app._session.compactions == []
 
 
@@ -439,7 +448,7 @@ async def test_review_actions_after_summary_keep_the_last_snapshot(tmp_path, wor
         await app._dispatch_command("/compact")
         await pilot.pause()
         assert app._session.compactions
-        assert app._session.generation.requests == 2  # Excludes the summary.
+        assert app._session.generation.requests == 3  # Includes verification, excludes the summary.
         assert await pilot.click("#review-context")
         await pilot.pause()
         assert "Edited a.txt" in app.screen.query_one("#details-content").render().plain
@@ -462,9 +471,13 @@ async def test_queued_turn_skips_redundant_workspace_scan(tmp_path, work, monkey
     async with app.run_test() as pilot:
         app._start_turn("write")
         app._start_turn("write again")
-        await until(pilot, lambda: len(requests) == 4 and not app.is_generating)
+        await until(pilot, lambda: len(requests) == 6 and not app.is_generating)
         await app.workers.wait_for_complete()
-        snapshots = [m["snapshot"] for m in app._history if m["role"] == "user"]
+        snapshots = [
+            m["snapshot"]
+            for m in app._history
+            if m["role"] == "user" and not m.get("automated_check")
+        ]
         assert len(snapshots) == 2
         assert comparisons == [snapshots[-1]]
         assert app._last_files == 0
@@ -541,3 +554,34 @@ async def test_quit_during_optional_file_count(tmp_path, work, monkeypatch):
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert not app.is_running
+
+
+async def test_shell_after_check_only_requires_reverification_for_new_changes(
+    tmp_path, work, monkeypatch
+):
+    app = make_app(tmp_path)
+    commands = iter(["echo changed > a.txt", "python -m unittest", "cat a.txt"])
+    requests = []
+
+    async def stream(messages):
+        requests.append(messages[-1])
+        command = next(commands, None)
+        if command is None:
+            yield {"kind": "content", "chunk": "Done"}
+        else:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "name": "shell_execute",
+                "id": f"c{len(requests)}",
+                "arguments": json.dumps({"command": command}),
+            }
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test() as pilot:
+        await send(app, pilot, "Edit and verify")
+        assert requests[-1]["role"] == "tool"
+        assert "changed" in requests[-1]["content"]
+        assert len(requests) == 4
+        await app._dispatch_command("/undo")
+        assert (work / "a.txt").read_text() == "old\n"

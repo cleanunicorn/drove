@@ -147,8 +147,8 @@ def test_large_output_on_both_streams_does_not_deadlock() -> None:
     # Both pipes are drained to the end (the command exits 0), but only a capped
     # share of each stream is kept.
     assert result.endswith("Return code: 0")
-    assert result.count("o") >= 30_000
-    assert result.count("e") >= 10_000
+    assert result.count("o") >= 13_000
+    assert result.count("e") >= 6_000
     assert result.count(TRUNCATION_NOTICE) == 2
     assert len(result.encode()) <= TOOL_OUTPUT_LIMIT
 
@@ -179,7 +179,7 @@ def test_file_content_that_starts_with_error_is_not_a_failure(tmp_path: Path) ->
 
     result = execute_tool("read_file", json.dumps({"path": str(path)}))
 
-    assert result == "Error: this is just file content"
+    assert result == "1| Error: this is just file content\n[total lines: 1]"
     assert not isinstance(result, ToolFailure)
 
 
@@ -441,10 +441,12 @@ def test_read_file_defaults_to_200_lines_and_says_where_to_continue(tmp_path: Pa
     second = execute_tool("read_file", json.dumps({"path": str(path), "offset": 200}))
     tail = execute_tool("read_file", json.dumps({"path": str(path), "offset": 400, "limit": 500}))
 
-    assert first.startswith("line 0\n") and "line 199\n" in first and "line 200" not in first
-    assert first.endswith("[more lines: continue with offset=200]")
-    assert second.startswith("line 200\n")
-    assert tail.endswith("line 499\n")
+    assert (
+        first.startswith("1| line 0\n") and "200| line 199\n" in first and "line 200" not in first
+    )
+    assert first.endswith("[more lines: showing 1-200 of 500; continue with offset=200]")
+    assert second.startswith("201| line 200\n")
+    assert tail.endswith("500| line 499\n[total lines: 500]")
 
 
 def test_read_file_bounds_a_single_huge_line(tmp_path: Path) -> None:
@@ -454,7 +456,7 @@ def test_read_file_bounds_a_single_huge_line(tmp_path: Path) -> None:
     result = execute_tool("read_file", json.dumps({"path": str(path)}))
 
     assert _within_cap(result)
-    assert result.endswith(TRUNCATION_NOTICE)
+    assert TRUNCATION_NOTICE in result and result.endswith("[total lines: 1]")
 
 
 @pytest.mark.parametrize(
@@ -512,7 +514,10 @@ def test_relative_paths_resolve_against_the_context_cwd(tmp_path: Path) -> None:
     (tmp_path / "here.txt").write_text("found")
     context = ToolContext(cwd=tmp_path, read_roots=(tmp_path.resolve(),))
 
-    assert execute_tool("read_file", json.dumps({"path": "here.txt"}), context=context) == "found"
+    assert (
+        execute_tool("read_file", json.dumps({"path": "here.txt"}), context=context)
+        == "1| found\n[total lines: 1]"
+    )
 
 
 # ── search_files (AC6) ──────────────────────────────────────────────────────────
@@ -545,7 +550,7 @@ def test_search_checks_the_name_before_reading_content(tmp_path: Path, opened) -
 
     result = _search(tmp_path, name_pattern="*.py", content_query="needle")
 
-    assert result == "match.py"
+    assert result == "match.py:1: needle"
     assert opened == ["match.py"]
 
 
@@ -559,7 +564,7 @@ def test_search_skips_binary_oversized_and_undecodable_files(tmp_path: Path, ope
 
     result = _search(tmp_path, content_query="needle")
 
-    assert result.splitlines()[0] == "text.txt"
+    assert result.splitlines()[0] == "text.txt:1: has needle"
     assert "[skipped 3 binary, oversized or undecodable files]" in result
     assert "big.txt" not in opened  # the size check comes before any read
 
@@ -583,8 +588,8 @@ def test_search_skips_content_outside_the_approved_roots(tmp_path: Path) -> None
 
     result = _search(cwd, context, content_query="needle")
 
-    assert result.splitlines()[0] == "own.txt"
-    assert "link.txt" not in result.splitlines()
+    assert result.splitlines()[0] == "own.txt:1: needle"
+    assert not any(line.startswith("link.txt") for line in result.splitlines())
     assert "outside the approved directories" in result
 
 
@@ -1023,3 +1028,478 @@ def test_a_command_that_closed_its_pipes_still_times_out(tmp_path: Path) -> None
     tool_result = _shell("exec >/dev/null 2>&1; sleep 30", timeout=1)
     assert time.monotonic() - started < 5
     assert tool_result == "Error: command timed out after 1 seconds"
+
+
+# ── edit_file: exact, fuzzy, multi-edit, and post-edit syntax sensor ──────────
+
+
+def test_edit_file_exact_single_and_multi_edit_returns_diff(tmp_path: Path) -> None:
+    target = tmp_path / "mod.py"
+    target.write_text("def add(a, b):\n    return a - b\n\ndef mul(a, b):\n    return a * b\n")
+
+    res = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "old_string": "    return a - b",
+                "new_string": "    return a + b",
+            }
+        ),
+    )
+    assert not isinstance(res, ToolFailure)
+    assert res.startswith("Successfully edited")
+    assert "-    return a - b" in res and "+    return a + b" in res
+    assert "return a + b" in target.read_text()
+
+    multi = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "edits": [
+                    {
+                        "old_string": "def add(a, b):",
+                        "new_string": "def add(a: int, b: int) -> int:",
+                    },
+                    {
+                        "old_string": "def mul(a, b):",
+                        "new_string": "def mul(a: int, b: int) -> int:",
+                    },
+                ],
+            }
+        ),
+    )
+    assert not isinstance(multi, ToolFailure)
+    updated = target.read_text()
+    assert "def add(a: int, b: int) -> int:" in updated
+    assert "def mul(a: int, b: int) -> int:" in updated
+
+
+def test_edit_file_rejects_ambiguous_match_with_line_numbers_unless_replace_all(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "dup.py"
+    target.write_text("x = 1\ny = 2\nx = 1\n")
+
+    ambiguous = execute_tool(
+        "edit_file",
+        json.dumps({"path": str(target), "old_string": "x = 1", "new_string": "x = 9"}),
+    )
+    assert isinstance(ambiguous, ToolFailure)
+    assert "2 locations" in ambiguous and "1" in ambiguous and "3" in ambiguous
+    assert target.read_text() == "x = 1\ny = 2\nx = 1\n"
+
+    replaced = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "old_string": "x = 1",
+                "new_string": "x = 9",
+                "replace_all": True,
+            }
+        ),
+    )
+    assert not isinstance(replaced, ToolFailure)
+    assert target.read_text() == "x = 9\ny = 2\nx = 9\n"
+
+
+def test_edit_file_fuzzy_matches_crlf_trailing_spaces_and_shifted_indentation(
+    tmp_path: Path,
+) -> None:
+    crlf = tmp_path / "win.py"
+    crlf.write_bytes(b"def greet():   \r\n    return 'hi'\r\n")
+    res_crlf = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(crlf),
+                "old_string": "def greet():\n    return 'hi'",
+                "new_string": "def greet():\n    return 'hello'",
+            }
+        ),
+    )
+    assert not isinstance(res_crlf, ToolFailure)
+    assert crlf.read_bytes() == b"def greet():\r\n    return 'hello'\r\n"
+
+    indented = tmp_path / "cls.py"
+    indented.write_text(
+        "class Worker:\n"
+        "    def run(self):\n"
+        "        value = self.compute()\n"
+        "        return value + 1\n"
+    )
+    # Model omitted one level of leading indentation in old_string and new_string.
+    res_indent = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(indented),
+                "old_string": "def run(self):\n    value = self.compute()\n    return value + 1",
+                "new_string": "def run(self):\n    value = self.compute()\n    return value + 2",
+            }
+        ),
+    )
+    assert not isinstance(res_indent, ToolFailure)
+    assert indented.read_text() == (
+        "class Worker:\n"
+        "    def run(self):\n"
+        "        value = self.compute()\n"
+        "        return value + 2\n"
+    )
+
+
+def test_edit_file_miss_shows_closest_numbered_lines_and_respects_write_roots(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "app.py"
+    target.write_text("def process_order(order_id):\n    return fetch(order_id)\n")
+
+    miss = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "old_string": "def process_order(id):\n    return load(id)",
+                "new_string": "def process_order(id):\n    return None",
+            }
+        ),
+    )
+    assert isinstance(miss, ToolFailure)
+    assert "not found" in miss
+    assert "1| def process_order(order_id):" in miss
+
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside_res = execute_tool(
+        "edit_file",
+        json.dumps({"path": str(target), "old_string": "fetch", "new_string": "load"}),
+        context=ToolContext(cwd=tmp_path, write_roots=(allowed.resolve(),)),
+    )
+    assert isinstance(outside_res, ToolFailure)
+    assert "outside the approved write directories" in outside_res
+
+
+def test_post_edit_syntax_sensor_warns_on_broken_python_json_and_toml(tmp_path: Path) -> None:
+    py_file = tmp_path / "bad.py"
+    py_file.write_text("def ok():\n    return 1\n")
+    py_res = execute_tool(
+        "edit_file",
+        json.dumps({"path": str(py_file), "old_string": "return 1", "new_string": "return ("}),
+    )
+    assert not isinstance(py_res, ToolFailure)
+    assert "Warning: syntax error" in py_res
+
+    json_res = execute_tool(
+        "write_file",
+        json.dumps({"path": str(tmp_path / "bad.json"), "content": '{"a": }'}),
+    )
+    assert json_res.startswith("Successfully wrote")
+    assert "Warning: syntax error" in json_res
+
+    toml_res = execute_tool(
+        "write_file",
+        json.dumps({"path": str(tmp_path / "bad.toml"), "content": "key = [1, 2"}),
+    )
+    assert toml_res.startswith("Successfully wrote")
+    assert "Warning: syntax error" in toml_res
+
+
+def test_read_file_start_end_line_and_edit_file_strips_copied_line_numbers(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "sample.py"
+    target.write_text("alpha = 1\nbeta = 2\ngamma = 3\ndelta = 4\n")
+
+    ranged = execute_tool(
+        "read_file",
+        json.dumps({"path": str(target), "start_line": 2, "end_line": 3}),
+    )
+    assert ranged.splitlines()[0] == "2| beta = 2"
+    assert ranged.splitlines()[1] == "3| gamma = 3"
+
+    # Model accidentally pasted "2| beta = 2\n3| gamma = 3" from read_file into edit_file.
+    edited = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": str(target),
+                "old_string": "2| beta = 2\n3| gamma = 3",
+                "new_string": "beta = 20\ngamma = 30",
+            }
+        ),
+    )
+    assert not isinstance(edited, ToolFailure)
+    assert target.read_text() == "alpha = 1\nbeta = 20\ngamma = 30\ndelta = 4\n"
+
+
+def test_search_and_list_skip_regenerable_and_gitignored_dirs_and_support_regex(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "src" / "core.py").write_text("def run_agent():\n    return items[0](\n")
+    (repo / ".venv" / "lib").mkdir(parents=True)
+    (repo / ".venv" / "lib" / "pkg.py").write_text("def run_agent(): pass\n")
+    (repo / "node_modules" / "dep").mkdir(parents=True)
+    (repo / "node_modules" / "dep" / "index.js").write_text("function run_agent() {}\n")
+    (repo / "build_out").mkdir()
+    (repo / "build_out" / "gen.py").write_text("def run_agent(): pass\n")
+    (repo / ".gitignore").write_text("build_out/\n")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+
+    listed = execute_tool("list_files", json.dumps({"path": str(repo), "recursive": True}))
+    assert "src/core.py" in listed.splitlines()
+    assert not any(
+        ".venv" in ln or "node_modules" in ln or "build_out" in ln for ln in listed.splitlines()
+    )
+
+    shallow = execute_tool("list_files", json.dumps({"path": str(repo)}))
+    assert shallow.splitlines() == [".gitignore", "src/"]
+    assert _search(repo, recursive=False) == ".gitignore"
+
+    # Regex query with line numbers
+    regex_hits = _search(repo, content_query=r"def\s+run_\w+", case_sensitive=False)
+    assert regex_hits == "src/core.py:1: def run_agent():"
+
+    # Unbalanced regex syntax ("items[0](") gracefully falls back to literal substring search.
+    literal_fallback = _search(repo, content_query="items[0](")
+    assert literal_fallback == "src/core.py:2:     return items[0]("
+
+
+def test_shell_execute_preserves_head_and_tail_tracebacks_on_huge_logs() -> None:
+    code = (
+        "import sys\n"
+        "sys.stdout.write('START_HEADER\\n')\n"
+        "sys.stdout.write('middle_line\\n' * 12000)\n"
+        "sys.stdout.write('FINAL_TRACEBACK_SUMMARY\\n')\n"
+    )
+    res = _shell(_python(code), timeout=15)
+    assert "START_HEADER" in res
+    assert "FINAL_TRACEBACK_SUMMARY" in res
+    assert TRUNCATION_NOTICE in res
+    assert _within_cap(res)
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_shell_execute_workdir_runs_in_resolved_subdirectory(
+    tmp_path: Path, background: bool
+) -> None:
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    ctx = ToolContext(cwd=tmp_path)
+    res = execute_tool(
+        "shell_execute",
+        json.dumps({"command": "pwd", "workdir": "pkg", "background": background}),
+        context=ctx,
+    )
+    if background:
+        task_id = res.rsplit(": ", 1)[1]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            res = execute_tool("check_background_task", json.dumps({"task_id": task_id}))
+            if "running" not in res:
+                break
+            time.sleep(0.01)
+    assert str(sub.resolve()) in res
+
+    missing = execute_tool(
+        "shell_execute",
+        json.dumps({"command": "pwd", "workdir": "does_not_exist"}),
+        context=ctx,
+    )
+    assert isinstance(missing, ToolFailure)
+
+
+def test_todo_write_tracks_progress_and_validates_items(tmp_path: Path) -> None:
+    ctx = ToolContext(cwd=tmp_path, background_owner="sess-1")
+    res = execute_tool(
+        "todo_write",
+        json.dumps(
+            {
+                "todos": [
+                    {"content": "Inspect module", "status": "completed"},
+                    {"content": "Patch parser", "status": "in_progress"},
+                    {"content": "Run pytest", "status": "pending"},
+                ]
+            }
+        ),
+        context=ctx,
+    )
+    assert not isinstance(res, ToolFailure)
+    assert "1/3 completed" in res
+    assert "[x] 1. Inspect module" in res
+    assert "[~] 2. Patch parser" in res
+    assert "[ ] 3. Run pytest" in res
+
+    bad = execute_tool(
+        "todo_write",
+        json.dumps({"todos": [{"content": "x", "status": "unknown"}]}),
+        context=ctx,
+    )
+    assert isinstance(bad, ToolFailure)
+
+
+def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell() -> None:
+    from drove.tools import ToolLoopGuard
+
+    guard = ToolLoopGuard()
+    read_args = '{"path": "a.py"}'
+    for _ in range(3):
+        assert guard.check("read_file", read_args) is None
+        guard.record("read_file", read_args, failed=False)
+    blocked = guard.check("read_file", '{"path":"a.py"}')
+    assert isinstance(blocked, ToolFailure)
+    assert "Loop detected" in blocked
+
+    shell_guard = ToolLoopGuard()
+    for _ in range(5):
+        assert shell_guard.check("shell_execute", '{"command": "pytest"}') is None
+        shell_guard.record("shell_execute", '{"command": "pytest"}', failed=False)
+
+
+def test_ruff_diagnostics_are_opt_in_and_never_fix_files(tmp_path):
+    args = json.dumps({"path": "example.py", "content": "import os\n"})
+    ctx = ToolContext(cwd=tmp_path)
+    assert "F401" not in execute_tool("write_file", args, context=ctx)
+    ctx.ruff_check = True
+    assert "F401" in execute_tool("write_file", args, context=ctx)
+    edit = json.dumps({"path": "example.py", "old_string": "os", "new_string": "sys"})
+    assert "F401" in execute_tool("edit_file", edit, context=ctx)
+    assert (tmp_path / "example.py").read_text() == "import sys\n"
+
+
+def test_stale_read_refuses_edit_until_reread(tmp_path):
+    ctx = ToolContext(cwd=tmp_path)
+    target = tmp_path / "module.py"
+    target.write_text("x = 1\n")
+    read = '{"path":"module.py"}'
+    edit = '{"path":"module.py","old_string":"x = 1","new_string":"x = 2"}'
+    execute_tool("read_file", read, context=ctx)
+    target.write_text("x = 1\ny = 3\n")
+    assert "changed since" in execute_tool("edit_file", edit, context=ctx)
+    assert "changed since" in execute_tool("write_file", read, context=ctx)
+    assert target.read_text() == "x = 1\ny = 3\n"
+    execute_tool("read_file", read, context=ctx)
+    assert "Successfully" in execute_tool("edit_file", edit, context=ctx)
+    assert target.read_text() == "x = 2\ny = 3\n"
+
+
+def test_shell_spills_complete_private_log(tmp_path):
+    cmd = _python("print('first' + 'x'*90000 + 'last')")
+    result = execute_tool(
+        "shell_execute", json.dumps({"command": cmd}), context=ToolContext(cwd=tmp_path)
+    )
+    assert TOOL_OUTPUT_LIMIT == 20480 and _within_cap(result)
+    path = Path(result.split("[Full log: ")[1].rsplit("]", 1)[0])
+    try:
+        assert path.stat().st_mode & 0o077 == 0
+        assert path.read_text() == "first" + "x" * 90000 + "last\n"
+    finally:
+        path.unlink()
+
+
+def test_search_fast_path_and_fallback_agree(tmp_path, monkeypatch):
+    for i in range(20):
+        (tmp_path / f"item{i}").write_text(f"value {i}\n")
+    args = json.dumps({"content_query": "value 1[0-9]", "regex": True})
+    ctx = ToolContext(cwd=tmp_path)
+    fast = execute_tool("search_files", args, context=ctx)
+    monkeypatch.setattr(tools.shutil, "which", lambda name: None)
+    assert fast == execute_tool("search_files", args, context=ctx)
+    assert len(fast.splitlines()) == 10
+
+
+@pytest.mark.parametrize(
+    "text,offset,total", [("", 0, 0), ("one\ntwo", 1, 2), ("one\ntwo\n", 9, 2)]
+)
+def test_read_file_totals_at_eof(tmp_path, text, offset, total):
+    path = tmp_path / "data"
+    path.write_text(text)
+    result = execute_tool("read_file", json.dumps({"path": str(path), "offset": offset}))
+    assert result.endswith(f"[total lines: {total}]")
+
+
+def test_edit_file_fuzzy_deletion_omits_stray_blank_line(tmp_path: Path) -> None:
+    target = tmp_path / "sample.py"
+    target.write_text("a = 1\nb = 2  \nc = 3\n", encoding="utf-8")
+    ctx = ToolContext(cwd=tmp_path)
+    res = execute_tool(
+        "edit_file",
+        json.dumps({"path": "sample.py", "old_string": "b = 2\n", "new_string": ""}),
+        context=ctx,
+    )
+    assert not isinstance(res, ToolFailure), res
+    assert target.read_text(encoding="utf-8") == "a = 1\nc = 3\n"
+
+
+def test_edit_file_stage3_preserves_tab_indentation(tmp_path: Path) -> None:
+    target = tmp_path / "Makefile"
+    target.write_text("all:\n\t\techo old\n\t\techo keep\n", encoding="utf-8")
+    ctx = ToolContext(cwd=tmp_path)
+    res = execute_tool(
+        "edit_file",
+        json.dumps(
+            {
+                "path": "Makefile",
+                "old_string": "    echo old\n    echo keep",
+                "new_string": "    echo new\n    echo keep",
+            }
+        ),
+        context=ctx,
+    )
+    assert not isinstance(res, ToolFailure), res
+    assert target.read_text(encoding="utf-8") == "all:\n\t\techo new\n\t\techo keep\n"
+
+
+def test_read_file_counts_final_line_without_trailing_newline(tmp_path: Path) -> None:
+    target = tmp_path / "no_nl.txt"
+    target.write_text("".join(f"line {i}\n" for i in range(1, 201)) + "line 201", encoding="utf-8")
+    res = execute_tool(
+        "read_file", json.dumps({"path": "no_nl.txt"}), context=ToolContext(cwd=tmp_path)
+    )
+    assert "[more lines: showing 1-200 of 201; continue with offset=200]" in res
+
+
+def test_search_files_accepts_single_file_path(tmp_path: Path) -> None:
+    target = tmp_path / "mod.py"
+    target.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    res = execute_tool(
+        "search_files",
+        json.dumps({"path": "mod.py", "content_query": "alpha"}),
+        context=ToolContext(cwd=tmp_path),
+    )
+    assert "mod.py:1: def alpha():" in res
+
+
+def test_file_staleness_check_resolves_dotdot_paths(tmp_path: Path) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    target = sub / "a.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    ctx = ToolContext(cwd=tmp_path)
+    assert not isinstance(
+        execute_tool("read_file", json.dumps({"path": "sub/a.py"}), context=ctx), ToolFailure
+    )
+    target.write_text("x = 999\n", encoding="utf-8")
+    res = execute_tool(
+        "edit_file",
+        json.dumps({"path": "sub/../sub/a.py", "old_string": "x = 999", "new_string": "x = 2"}),
+        context=ctx,
+    )
+    assert isinstance(res, ToolFailure)
+    assert "changed since the last read or edit" in res
+
+
+def test_tools_reject_nul_bytes_in_path_and_workdir(tmp_path: Path) -> None:
+    ctx = ToolContext(cwd=tmp_path)
+    r1 = execute_tool("read_file", json.dumps({"path": "a\x00b.txt"}), context=ctx)
+    r2 = execute_tool(
+        "shell_execute", json.dumps({"command": "echo hi", "workdir": "sub\x00dir"}), context=ctx
+    )
+    assert isinstance(r1, ToolFailure) and "NUL" in r1
+    assert isinstance(r2, ToolFailure) and "NUL" in r2

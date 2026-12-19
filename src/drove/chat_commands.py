@@ -35,6 +35,7 @@ COMMANDS = {
     "/undo": "/undo [N] — restore files and rewind the last N messages",
     "/diff": "/diff [all] — file changes since your last message (or session start)",
     "/pane": "/pane [on|off] — side pane with the context gauge (F2; wide terminals)",
+    "/plan": "/plan [on|off] — read-only planning mode (blocks edits and shell commands)",
 }
 
 # Short or familiar names for built-ins. An enabled custom command or skill with the

@@ -13,9 +13,9 @@ from typing import Any
 
 from markdown_it import MarkdownIt
 
-from drove.compaction import TOOL_OUTPUT_DROPPED
-from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_output, join_tool_path
-from drove.tools import _clamp_timeout
+from drove.compaction import is_masked_tool_output
+from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_prefix, join_tool_path
+from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
 from drove.tui.pane import middle_truncate
 
 TOOL_DENIED = "Error: Tool execution denied by user."
@@ -105,8 +105,22 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
             return f"{path} ({lines} lines)"
         return path
 
+    if name == "edit_file" and isinstance(parsed.get("path"), str):
+        path = middle_truncate(" ".join(parsed["path"].split()), 44)
+        if diff_stat:
+            return f"{path} ({diff_stat})"
+        edits = parsed.get("edits")
+        if isinstance(edits, list) and edits:
+            return f"{path} ({len(edits)} edits)"
+        return path
+
     if name == "read_file" and isinstance(parsed.get("path"), str):
         path = middle_truncate(" ".join(parsed["path"].split()), 48)
+        start_line = parsed.get("start_line")
+        end_line = parsed.get("end_line")
+        if type(start_line) is int and start_line > 0:
+            span = f":L{start_line}-{end_line}" if type(end_line) is int else f":L{start_line}…"
+            return f"{path}{span}"
         offset = parsed.get("offset")
         limit = parsed.get("limit")
         if type(offset) is int and offset > 0:
@@ -133,6 +147,17 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
 
     if name == "fetch_url" and isinstance(parsed.get("url"), str):
         return _truncate(parsed["url"], TOOL_ARGUMENTS_PREVIEW)
+
+    if name == "todo_write" and isinstance(parsed.get("todos"), list):
+        todos = [t for t in parsed["todos"] if isinstance(t, dict)]
+        done = sum(1 for t in todos if t.get("status") == "completed")
+        return f"{done}/{len(todos)} completed" if todos else "cleared"
+
+    if name == "explore_codebase" and isinstance(parsed.get("question"), str):
+        q = _truncate(parsed["question"], TOOL_ARGUMENTS_PREVIEW)
+        if isinstance(parsed.get("path"), str) and parsed["path"] not in {"", "."}:
+            return f"{q} (in {_truncate(parsed['path'], 24)})"
+        return q
 
     return _preview_arguments(arguments)
 
@@ -232,6 +257,12 @@ def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | No
             body.append(f"… (+{len(new_lines) - DIFF_MAX_LINES} more lines)\n")
         return stat, "".join(header + body).rstrip("\n")
 
+    return _format_unified_diff(old_lines, new_lines, display)
+
+
+def _format_unified_diff(
+    old_lines: list[str], new_lines: list[str], display: str
+) -> tuple[str, str]:
     diff_iter = list(
         difflib.unified_diff(
             old_lines,
@@ -243,7 +274,6 @@ def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | No
     )
     if not diff_iter:
         return "unchanged", f"--- a/{display}\n+++ b/{display}\n(no changes)"
-
     added = sum(1 for line in diff_iter if line.startswith("+") and not line.startswith("+++"))
     removed = sum(1 for line in diff_iter if line.startswith("-") and not line.startswith("---"))
     stat = f"+{added} -{removed}"
@@ -253,13 +283,53 @@ def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | No
     return stat, "".join(shown).rstrip("\n")
 
 
+def compute_edit_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | None:
+    """Build a ``(stat, unified_diff)`` preview for ``edit_file`` before disk mutation."""
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_path = parsed.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        specs = parse_edit_specs(parsed)
+    except _Refused:
+        return None
+
+    display = raw_path.strip()
+    in_cwd = False
+    old_lines: list[str] | None = None
+    if cwd is not None:
+        in_cwd, old_lines = _read_safe_cwd_file(raw_path, cwd)
+    if not in_cwd or old_lines is None:
+        body: list[str] = [f"+++ b/{display}\n"]
+        for old, new, _ in specs:
+            body.extend(f"-{ln}\n" for ln in old.splitlines())
+            body.extend(f"+{ln}\n" for ln in new.splitlines())
+        shown = body[:DIFF_MAX_LINES]
+        if len(body) > DIFF_MAX_LINES:
+            shown.append(f"… (+{len(body) - DIFF_MAX_LINES} more lines)\n")
+        return f"{len(specs)} edit{'s' if len(specs) != 1 else ''}", "".join(shown).rstrip("\n")
+
+    original = "".join(old_lines)
+    try:
+        updated = apply_edits_to_text(original, specs, display)
+    except _Refused:
+        return None
+
+    return _format_unified_diff(old_lines, updated.splitlines(keepends=True), display)
+
+
 def read_outcome(result: str) -> str:
     """Count file content only, excluding pagination and truncation notices."""
-    if result == TOOL_OUTPUT_DROPPED:
+    if is_masked_tool_output(result):
         return "removed"
-    if result.endswith(TRUNCATION_NOTICE):
+    if TRUNCATION_NOTICE in result:
         return "truncated"
-    content = re.sub(r"\n\[more lines: continue with offset=\d+\]\Z", "", result)
+    content = re.sub(r"(?:^|\n)\[(?:more|total) lines: [^\]]+\]\Z", "", result)
     count = len(content.splitlines())
     return f"{count} line{'s' if count != 1 else ''}"
 
@@ -284,6 +354,8 @@ def summarize_result(name: str, result: str, *, diff_stat: str | None = None) ->
             return code_line
     if name == "write_file" and diff_stat and result.startswith("Successfully"):
         return f"saved ({diff_stat})"
+    if name == "edit_file" and diff_stat and result.startswith("Successfully"):
+        return f"edited ({diff_stat})"
     flat = " ".join(result.splitlines()).strip()
     if len(flat) > 100:
         return flat[:99] + "…"
@@ -345,7 +417,7 @@ class ToolOutputTail:
                 self._full += text
                 self._full_bytes += len(text.encode("utf-8", errors="surrogatepass"))
                 if self._full_bytes > self._full_limit:
-                    self._full = cap_output(self._full, self._full_limit)
+                    self._full = cap_prefix(self._full, self._full_limit)
                     self._full_cut = True
             self._dirty = True
 

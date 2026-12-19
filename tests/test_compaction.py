@@ -536,3 +536,189 @@ def test_summary_share_counts_an_existing_summary_once_and_ignores_tool_clocks()
     # About a third of the actual text is in the span. Counting either the
     # local metadata or a second copy of the summary would put it below 25%.
     assert worth_summarising(history, cut.span)
+
+
+async def test_active_turn_thinking_maps_to_reasoning_content_and_prior_turns_strip_it():
+    seen: list[dict] = []
+    real = httpx.AsyncClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "first reply", "thinking": "old chain of thought"},
+        {"role": "user", "content": "fix foo.py"},
+        {
+            "role": "assistant",
+            "content": "",
+            "thinking": "inspect foo.py before editing",
+            "tool_calls": [call("c1", '{"path": "foo.py"}')],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "def foo(): pass"},
+    ]
+    async for _ in stream_chat_events(
+        base_url="http://x",
+        model="m",
+        messages=messages,
+        client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+    ):
+        pass
+
+    sent = seen[0]["messages"]
+    assert "thinking" not in sent[2]
+    assert "reasoning_content" not in sent[2]
+    assert sent[2] == {"role": "assistant", "content": "first reply"}
+    assert "thinking" not in sent[4]
+    assert sent[4]["reasoning_content"] == "inspect foo.py before editing"
+    # Saved history records keep their original "thinking" field untouched.
+    assert messages[2]["thinking"] == "old chain of thought"
+    assert messages[4]["thinking"] == "inspect foo.py before editing"
+
+
+async def test_stream_accepts_both_reasoning_content_and_reasoning_deltas():
+    real = httpx.AsyncClient
+    body = (
+        'data: {"choices":[{"delta":{"reasoning_content":"part1 "}}]}\n\n'
+        'data: {"choices":[{"delta":{"reasoning":"part2"}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"done"}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=body)
+
+    events = [
+        e
+        async for e in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
+        )
+    ]
+    assert events == [
+        {"kind": "thinking", "chunk": "part1 "},
+        {"kind": "thinking", "chunk": "part2"},
+        {"kind": "content", "chunk": "done"},
+    ]
+
+
+def test_mask_old_observations_leaves_breadcrumbs_keeps_recent_six_and_reverts():
+    from drove.compaction import mask_old_observations
+
+    history: list[dict] = [{"role": "user", "content": "refactor module"}]
+    for idx in range(8):
+        cid = f"call_{idx}"
+        history.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": f"src/mod_{idx}.py"}),
+                        },
+                    }
+                ],
+            }
+        )
+        history.append(
+            {
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": "".join(f"{line}| code {idx}\n" for line in range(1, 61)),
+            }
+        )
+
+    compaction, tokens_saved = mask_old_observations(history)
+    assert len(compaction.archived) == 2
+    assert tokens_saved > 150
+    tool_msgs = [m for m in compaction.history if m["role"] == "tool"]
+    assert "read_file" in tool_msgs[0]["content"] and "src/mod_0.py" in tool_msgs[0]["content"]
+    assert "60 lines" in tool_msgs[0]["content"]
+    assert "src/mod_1.py" in tool_msgs[1]["content"]
+    # Latest 6 tool outputs remain verbatim.
+    for kept_msg in tool_msgs[2:]:
+        assert kept_msg["content"].startswith("1| code ")
+    assert_paired(compaction.history)
+
+    # Second pass does not re-archive already-masked entries.
+    again, _ = mask_old_observations(compaction.history)
+    assert again.archived == []
+
+    # revert_compaction restores exact original tool outputs for /undo.
+    restored = revert_compaction(
+        compaction.history,
+        {"kind": "tools", "messages": compaction.archived},
+        previous_summary=None,
+    )
+    assert restored == history
+
+
+def test_automatic_mask_precedes_summary_and_respects_user_threshold():
+    from drove.compaction import automatic_mask
+
+    history = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 800} for i in range(7)] + [
+        {"role": "assistant", "content": "finished"}
+    ]
+    assert automatic_mask(history, 699, 1000, 0.85) is None
+    masked = automatic_mask(history, 700, 1000, 0.85)
+    assert masked is not None and masked.archived == history[:1]
+    assert masked.history[1:] == history[1:]
+    assert automatic_mask(history, 600, 1000, 0.6) is not None
+    assert automatic_mask(history, 1100, 1000, 0.85) is None
+
+
+def test_verification_prompt_preserves_the_original_turn_when_compacting():
+    from drove.compaction import outgoing_messages
+
+    history = running_turn(2)
+    history[1]["thinking"] = "active"
+    history.extend(
+        [
+            {"role": "assistant", "content": "Done"},
+            {
+                "role": "user",
+                "content": "[Verification] Check",
+                "automated_check": True,
+                "restated": True,
+            },
+        ]
+    )
+    assert outgoing_messages(history)[1]["reasoning_content"] == "active"
+    cut = turn_summary_span(history)
+    assert cut is not None and cut.carried == 0
+    result = apply_summary(history, cut.span, "gist", cut.carried)
+    assert result.history[1]["snapshot"] == history[0]["snapshot"]
+    assert result.history[-1]["automated_check"]
+
+
+def test_automatic_mask_avoids_single_observation_thrashing_below_summary_threshold():
+    from drove.compaction import automatic_mask
+
+    # 1 old observation saving ~100 tokens (< 5% of 10,000 = 500) while staying above 70%
+    # should not thrash the prefix KV cache below the 85% summary limit.
+    history = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 500} for i in range(7)] + [
+        {"role": "assistant", "content": "working"}
+    ]
+    assert automatic_mask(history, 7500, 10000, 0.85) is None
+    # Once at the summary threshold, even a small mask is taken to avoid LLM summarization.
+    assert automatic_mask(history, 8500, 10000, 0.85) is not None
+
+
+def test_worth_summarising_ignores_stripped_prior_turn_thinking():
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "old question"},
+        {"role": "assistant", "content": "short", "thinking": "t" * 5000},
+        {"role": "user", "content": "new question"},
+        {"role": "assistant", "content": "c" * 2000},
+    ]
+    # Span [1:3] has almost no outgoing text once prior-turn thinking is stripped.
+    assert not worth_summarising(history, slice(1, 3))

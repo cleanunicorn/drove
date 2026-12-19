@@ -69,7 +69,7 @@ def test_mlx_marker_detected_and_listed_by_store(tmp_path: Path) -> None:
     assert _estimate_model_memory(marker, load_model_config(marker), models_dir) == 4096
 
 
-def test_mlx_describe_model_infers_context_and_reasoning_but_stays_text_only(
+def test_mlx_describe_model_infers_context_reasoning_and_tools_but_stays_text_only(
     tmp_path: Path,
 ) -> None:
     models_dir = tmp_path / "models"
@@ -85,11 +85,18 @@ def test_mlx_describe_model_infers_context_and_reasoning_but_stays_text_only(
     assert spec.context_window == 131072
     assert spec.known_context_window == 131072
     assert spec.reasoning is True
-    # The worker parses no tool calls and rejects image parts, so neither is advertised
-    # even though the template mentions tools and a processor config is present.
-    assert spec.tool_call is False
+    assert spec.tool_call is True
     assert spec.vision is False
     assert "vision" not in _detect_capabilities(marker)
+
+    no_tools = _make_mlx_model(models_dir, "mlx-community/plain-4bit")
+    (no_tools.parent / "chat_template.jinja").write_text("{{ messages }}")
+    plain_spec = describe_model(
+        _isolated_config(tmp_path, models_dir=models_dir),
+        "mlx-community/plain-4bit",
+        no_tools,
+    )
+    assert plain_spec is not None and plain_spec.tool_call is False
 
 
 # ── Downloader MLX resolution and execution ──────────────────────────────────
@@ -530,22 +537,55 @@ async def test_mlx_worker_answers_tool_requests_in_plain_text() -> None:
     assert message == {"role": "assistant", "content": "Hello world!"}
 
 
-def test_mlx_runtime_never_renders_tools_into_the_template(
+def test_mlx_runtime_renders_tools_only_when_template_supports_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen: list[dict[str, Any]] = []
+    seen: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
 
     class RecordingTokenizer(FakeMlx.Tokenizer):
+        chat_template = ""
+
         def apply_chat_template(self, messages: list[dict[str, Any]], **kw: Any) -> list[int]:
-            seen.append(kw)
+            seen.append((messages, kw))
             return super().apply_chat_template(messages, **kw)
 
     fake = FakeMlx()
     fake.Tokenizer = RecordingTokenizer  # type: ignore[misc]
     fake.install(monkeypatch)
     runtime = MlxLmRuntime(tmp_path)
-    runtime.format_chat([{"role": "user", "content": "Hi"}])
-    assert seen == [{"tokenize": True, "add_generation_prompt": True}]
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+
+    # Plain template without tool markers: tools are omitted.
+    runtime.format_chat([{"role": "user", "content": "Hi"}], tools=tools)
+    assert seen[-1][1] == {"tokenize": True, "add_generation_prompt": True}
+
+    # Qwen tool template: tools + chat_template_kwargs are forwarded and JSON-string
+    # tool_calls arguments are decoded into dicts for Jinja `|items` templates.
+    RecordingTokenizer.chat_template = "{{ tools }} <tool_call>"
+    history = [
+        {"role": "user", "content": "Read a.py"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "1| x = 1"},
+    ]
+    runtime.format_chat(history, tools=tools, chat_template_kwargs={"enable_thinking": False})
+    rendered_msgs, rendered_kw = seen[-1]
+    assert rendered_kw == {
+        "tokenize": True,
+        "add_generation_prompt": True,
+        "tools": tools,
+        "enable_thinking": False,
+    }
+    assert rendered_msgs[1]["tool_calls"][0]["function"]["arguments"] == {"path": "a.py"}
 
 
 async def test_mlx_worker_maps_chat_template_errors_to_400() -> None:
@@ -1131,3 +1171,207 @@ def test_prepare_start_rejects_draft_simple_without_draft(tmp_path: Path) -> Non
     mgr = ServerManager(_isolated_config(tmp_path, models_dir=models_dir, auto_tune=False))
     with pytest.raises(ValueError, match="draft-simple needs a draft model"):
         mgr._prepare_start("big")
+
+
+class _ChunkedOutputEngine(FakeMlxEngine):
+    def __init__(self, output: str, chunk_size: int = 4) -> None:
+        super().__init__()
+        self._chunks = [output[i : i + chunk_size] for i in range(0, len(output), chunk_size)]
+
+    def generate_stream(self, prompt_tokens: list[int], **kw: Any) -> Iterator[GenerationStep]:
+        n = len(prompt_tokens)
+        for idx, piece in enumerate(self._chunks, start=1):
+            yield GenerationStep(piece, n, idx, 100.0)
+        yield GenerationStep("", n, len(self._chunks), 100.0, finish_reason="stop")
+
+
+async def test_mlx_worker_parses_thinking_and_qwen_json_and_xml_tool_calls() -> None:
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old_string": {"type": "string"},
+                        "new_string": {"type": "string"},
+                        "replace_all": {"type": "boolean"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "start_line": {"type": "integer"}},
+                },
+            },
+        },
+    ]
+
+    # 1. Qwen JSON <tool_call> + <think> streamed across 4-char token chunks
+    json_out = (
+        "<think>Check line 10 first.</think>"
+        "Let me inspect it.<tool_call>\n"
+        '{"name": "read_file", "arguments": {"path": "a.py", "start_line": 10}}\n'
+        "</tool_call>"
+    )
+    app_json = create_mlx_app(_ChunkedOutputEngine(json_out, chunk_size=4), model_name="qwen-mlx")
+    async with _client(app_json) as client:
+        non_stream = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "check"}], "tools": tools},
+        )
+        assert non_stream.status_code == 200
+        choice = non_stream.json()["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        msg = choice["message"]
+        assert msg["reasoning_content"] == "Check line 10 first."
+        assert msg["content"] == "Let me inspect it."
+        assert len(msg["tool_calls"]) == 1
+        tc = msg["tool_calls"][0]
+        assert tc["function"]["name"] == "read_file"
+        assert json.loads(tc["function"]["arguments"]) == {"path": "a.py", "start_line": 10}
+
+        stream_resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [{"role": "user", "content": "check"}],
+                "tools": tools,
+                "stream": True,
+            },
+        )
+        chunks = [json.loads(line) for line in _sse_payloads(stream_resp.text)[:-1]]
+        thought = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in chunks)
+        content = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        streamed_tcs = [
+            tc_delta for c in chunks for tc_delta in c["choices"][0]["delta"].get("tool_calls", [])
+        ]
+        assert thought == "Check line 10 first."
+        assert content == "Let me inspect it."
+        assert streamed_tcs[0]["function"]["name"] == "read_file"
+        assert json.loads(streamed_tcs[0]["function"]["arguments"]) == {
+            "path": "a.py",
+            "start_line": 10,
+        }
+        assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+    # 2. Qwen3-Coder / Qwen4 XML <tool_call><function=...><parameter=...> preserving indentation
+    xml_out = (
+        "<think>Patch indented block.</think>\n"
+        "<tool_call>\n"
+        "<function=edit_file>\n"
+        "<parameter=path>\nsrc/a.py\n</parameter>\n"
+        "<parameter=old_string>\n    return 1\n</parameter>\n"
+        "<parameter=new_string>\n    return 2\n</parameter>\n"
+        "<parameter=replace_all>\ntrue\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    app_xml = create_mlx_app(_ChunkedOutputEngine(xml_out, chunk_size=5), model_name="qwen4-mlx")
+    async with _client(app_xml) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "patch"}], "tools": tools},
+        )
+        assert resp.status_code == 200
+        xml_choice = resp.json()["choices"][0]
+        assert xml_choice["finish_reason"] == "tool_calls"
+        parsed_args = json.loads(xml_choice["message"]["tool_calls"][0]["function"]["arguments"])
+        assert parsed_args == {
+            "path": "src/a.py",
+            "old_string": "    return 1",
+            "new_string": "    return 2",
+            "replace_all": True,
+        }
+
+        # Without `tools` in the request, literal `<tool_call>` markup stays in content.
+        literal = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "show syntax"}]},
+        )
+        assert literal.status_code == 200
+        assert "<tool_call>" in literal.json()["choices"][0]["message"]["content"]
+
+
+def test_mlx_parser_handles_single_character_chunks_and_malformed_calls():
+    from drove.workers.mlx_worker import _ChatStreamParser
+
+    parser = _ChatStreamParser(parse_tools=True, tool_schemas={}, initial_think=True)
+    raw = (
+        'plan</think>\r\n<tool_call>{"name":"first","arguments":{}}</tool_call>'
+        '<tool_call>invalid</tool_call><tool_call>{"name":"second"}</tool_call>tail<'
+    )
+    deltas = [delta for char in raw for delta in parser.feed(char)] + parser.flush()
+    calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+    assert [call["index"] for call in calls] == [0, 1]
+    assert [call["function"]["name"] for call in calls] == ["first", "second"]
+    assert "".join(d.get("reasoning_content", "") for d in deltas) == "plan"
+    assert "".join(d.get("content", "") for d in deltas) == "<tool_call>invalid</tool_call>tail<"
+
+
+def test_mlx_parser_handles_multi_xml_null_args_empty_unclosed_and_prose_prefix():
+    from drove.workers.mlx_worker import _ChatStreamParser, _extract_tool_schemas
+
+    schemas = _extract_tool_schemas(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "properties": {
+                            "path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "flag": {"type": ["boolean", "null"]},
+                        }
+                    },
+                },
+            }
+        ]
+    )
+    parser = _ChatStreamParser(parse_tools=True, tool_schemas=schemas)
+    raw = (
+        "Prose mentioning <tool_call> tag then "
+        '<tool_call>{"name":"ping","arguments":null}</tool_call>'
+        "<tool_call>"
+        "<function=read_file><parameter=path>123</parameter><parameter=flag>True</parameter></function>"
+        "<function=read_file><parameter=path>456</parameter><parameter=flag>False</parameter></function>"
+        "</tool_call>"
+        "<tool_call>"
+    )
+    deltas = [d for ch in raw for d in parser.feed(ch)] + parser.flush()
+    calls = [c for d in deltas for c in d.get("tool_calls", [])]
+    assert [c["function"]["name"] for c in calls] == ["ping", "read_file", "read_file"]
+    assert json.loads(calls[0]["function"]["arguments"]) == {}
+    assert json.loads(calls[1]["function"]["arguments"]) == {"path": "123", "flag": True}
+    assert json.loads(calls[2]["function"]["arguments"]) == {"path": "456", "flag": False}
+    content = "".join(d.get("content", "") for d in deltas)
+    assert "Prose mentioning <tool_call> tag then " in content
+    assert content.endswith("<tool_call>")
+
+
+def test_mlx_chat_template_kwargs_not_gated_on_tools_and_filters_reserved():
+    from drove.workers.mlx_worker import MlxLmRuntime
+
+    seen: list[dict[str, Any]] = []
+
+    class FakeTokenizer:
+        chat_template = "{% if enable_thinking %}<think>{% endif %}"
+
+        def apply_chat_template(self, messages, **kwargs):
+            seen.append(kwargs)
+            return [1, 2, 3]
+
+    rt = MlxLmRuntime.__new__(MlxLmRuntime)
+    rt._tokenizer = FakeTokenizer()
+    tokens = rt._apply_chat_template(
+        [{"role": "user", "content": "hi"}],
+        chat_template_kwargs={"enable_thinking": False, "tokenize": False, "chat_template": "evil"},
+    )
+    assert tokens == [1, 2, 3]
+    assert seen == [{"tokenize": True, "add_generation_prompt": True, "enable_thinking": False}]

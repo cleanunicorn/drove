@@ -14,7 +14,9 @@ TOOLS = (
     ("Read file", "read_file"),
     ("List files", "list_files"),
     ("Search files", "search_files"),
+    ("Explore codebase", "explore_codebase"),
     ("Write file", "write_file"),
+    ("Edit file", "edit_file"),
     ("Shell command", "shell_execute"),
     ("Fetch URL", "fetch_url"),
 )
@@ -96,7 +98,8 @@ class PermissionsModal(ModalScreen[tuple[frozenset[Grant], bool] | None]):
             if self._remote and grant.tool in READ_TOOLS
             else ""
         )
-        return f"{TOOL_LABELS[grant.tool]} | {scope} | {lifetime}{inactive}"
+        label = TOOL_LABELS.get(grant.tool, grant.tool)
+        return f"{label} | {scope} | {lifetime}{inactive}"
 
     def compose(self) -> ComposeResult:
         with Vertical(id="permissions-dialog"):

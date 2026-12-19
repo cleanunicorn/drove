@@ -61,8 +61,6 @@ from drove.chat_images import (
     content_images,
     content_text,
     load_image,
-    payload_messages,
-    referenced_assets,
     resolve_path,
     split_paths,
     user_content,
@@ -74,16 +72,16 @@ from drove.compaction import (
     RESTATED,
     CompactionKind,
     apply_summary,
+    automatic_mask,
     drop_tool_outputs,
-    outgoing_message,
+    masking_threshold,
+    outgoing_payload_messages,
     past_threshold,
     pending_tokens,
     revert_compaction,
     summary_request,
     summary_span,
     threshold_tokens,
-    turn_summary_span,
-    worth_summarising,
 )
 from drove.config import (
     DEFAULT_TUI_THEME,
@@ -129,24 +127,22 @@ from drove.snapshots import (
 )
 from drove.theme import DROVE_THEME
 from drove.tool_policy import (
+    WRITE_TOOLS,
     Decision,
     Grant,
     PolicyContext,
     cap_output,
     cap_tool_messages,
+    command_grants,
     decide,
-    fetch_origins,
     is_local_endpoint,
     normalize_command,
     origin_decision,
     parse_grants,
-    read_roots,
 )
 from drove.tools import (
     OriginApproval,
-    ToolContext,
-    ToolFailure,
-    ToolStopped,
+    ToolLoopGuard,
     UserCommandResult,
     background_tasks_running,
     stop_background_tasks,
@@ -182,9 +178,10 @@ from drove.tui.previews import (
     ToolOutputTail,
     _compact_tokens,
     _context_used,
+    compute_edit_diff,
     compute_write_diff,
 )
-from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
+from drove.tui.stream import _chat_error, stream_chat_events
 from drove.tui.styles import CSS
 from drove.tui.widgets import (
     AttachmentChip,
@@ -199,6 +196,7 @@ from drove.tui.widgets import (
     format_duration,
 )
 from drove.update_check import UpdateInfo
+from drove.verification import TurnVerification
 from drove.welcome import Welcome
 
 DIFF_VIEW_MAX_LINES = 2000
@@ -332,6 +330,8 @@ class ChatTurn:
     record: dict[str, Any] = field(default_factory=lambda: {"role": "assistant", "content": ""})
     committed: bool = False
     bubble: Message | None = None
+    guard: ToolLoopGuard = field(default_factory=ToolLoopGuard)
+    verification: TurnVerification = field(default_factory=TurnVerification)
     tool_count: int = 0
     may_change_files: bool = False
     tool_task: asyncio.Task[str] | None = None
@@ -376,7 +376,7 @@ def _output_tail(output: str) -> str:
 
 def _request_chars(history: list[dict[str, Any]]) -> int:
     """Characters *history* adds to a request, to scale and extend token estimates."""
-    return len(json.dumps([outgoing_message(m) for m in history], ensure_ascii=False))
+    return len(json.dumps(outgoing_payload_messages(history), ensure_ascii=False))
 
 
 class ChatApp(App[None]):
@@ -427,6 +427,8 @@ class ChatApp(App[None]):
         theme: str = DEFAULT_TUI_THEME,
         api_key: str | None = None,
         skip_permissions: bool = False,
+        accept_edits: bool = False,
+        plan_mode: bool = False,
         project_context: ProjectContext | None = None,
         notify: ChatNotify = "bell",
         notify_after_seconds: float = 30,
@@ -490,8 +492,10 @@ class ChatApp(App[None]):
         self._completed_hints: set[ChatHint] = set()
         self._hint_save_failed = False
         self._selection_screen: Screen[Any] | None = None
+        self._file_versions: dict[Path, tuple[int, int, int, int]] = {}
+        self._ruff_check = False
         self._auto_compact = True
-        self._auto_compact_threshold = 0.8
+        self._auto_compact_threshold = 0.85
         self._summary_task: asyncio.Task[str] | None = None
         self._summary_stopped = False
         # Per-model /effort and /thinking choices; read where used, so a model switch
@@ -510,6 +514,7 @@ class ChatApp(App[None]):
                 pass
             else:
                 self._completed_hints.update(config.tui_completed_hints)
+                self._ruff_check = config.chat_ruff_check
                 self._auto_compact = config.tui_auto_compact
                 self._auto_compact_threshold = config.tui_auto_compact_threshold
                 self._reasoning = dict(config.tui_reasoning)
@@ -523,6 +528,8 @@ class ChatApp(App[None]):
         # --dangerously-skip-permissions: approve every call for the whole app run. Never
         # reset by /new, /model or loading a session, and never saved to allowed_tools.
         self._skip_permissions = skip_permissions
+        self._accept_edits = accept_edits
+        self._plan_mode = plan_mode
         self._cwd = Path.cwd().resolve()
         # File snapshots before each user message, for /undo and /diff; None = off.
         self._snapshots = (
@@ -1169,7 +1176,7 @@ class ChatApp(App[None]):
         prev_assistant_model: str | None = None
         for position, msg in enumerate(self._history):
             role = msg["role"]
-            if role in ("system", "tool"):
+            if role in ("system", "tool") or msg.get("automated_check"):
                 continue
             content = content_text(msg.get("content")) if role == "user" else msg.get("content")
             content = content or ""
@@ -1187,7 +1194,10 @@ class ChatApp(App[None]):
                 continuation=(
                     role == "assistant"
                     and position > 0
-                    and self._history[position - 1]["role"] == "tool"
+                    and (
+                        self._history[position - 1]["role"] == "tool"
+                        or bool(self._history[position - 1].get("automated_check"))
+                    )
                     and not msg.get("stopped")
                 ),
                 model=msg_model,
@@ -1298,6 +1308,7 @@ class ChatApp(App[None]):
             "/undo",
             "/diff",
             "/pane",
+            "/plan",
             "/rename",
             "/export",
             "/image",
@@ -1322,6 +1333,8 @@ class ChatApp(App[None]):
             return "Use /undo to rewind your last message, or /undo N for the last N."
         if cmd == "/pane" and arg not in {"", "on", "off"}:
             return "Use /pane to toggle the side pane, or /pane on or /pane off."
+        if cmd == "/plan" and arg.lower() not in {"", "on", "off"}:
+            return "Use /plan to toggle planning mode, or /plan on or /plan off."
         if cmd == "/diff" and arg not in {"", "all"}:
             return "Use /diff for changes since your last message, or /diff all for the session."
         if cmd == "/rename":
@@ -1396,6 +1409,19 @@ class ChatApp(App[None]):
             await self._show_diff(everything=arg == "all")
         elif cmd == "/pane":
             self._set_pane(not self._pane_wanted if not arg else arg == "on")
+        elif cmd == "/plan":
+            token = arg.lower()
+            self._plan_mode = not self._plan_mode if not token else token == "on"
+            self._update_status()
+            if self._plan_mode:
+                await self._show_note(
+                    "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
+                    " blocked). Use /plan off when ready to implement."
+                )
+            else:
+                await self._show_note(
+                    "Plan mode is off. Edits and shell commands follow normal tool permissions."
+                )
         elif cmd == "/tips":
             self._completed_hints = set(self._HINTS) if arg == "off" else set()
             self._save_hint_progress()
@@ -1974,12 +2000,20 @@ class ChatApp(App[None]):
         # A message a summary replaced comes back first: compactions are undone, newest
         # first, until it is live again (not a restated copy).
         history, compactions = list(self._history), list(self._session.compactions)
-        users = [i for i, msg in enumerate(history) if msg["role"] == "user"]
+        users = [
+            i
+            for i, msg in enumerate(history)
+            if msg["role"] == "user" and not msg.get("automated_check")
+        ]
         while compactions and (count > len(users) or history[users[-count]].get(RESTATED)):
             record = compactions.pop()
             previous = next((r["summary"] for r in reversed(compactions) if "summary" in r), None)
             history = revert_compaction(history, record, previous)
-            users = [i for i, msg in enumerate(history) if msg["role"] == "user"]
+            users = [
+                i
+                for i, msg in enumerate(history)
+                if msg["role"] == "user" and not msg.get("automated_check")
+            ]
         index = users[-count]
         message = history[index]
         snapshot_id = message.get("snapshot")
@@ -1996,6 +2030,7 @@ class ChatApp(App[None]):
                 await self._show_note(f"Could not restore files; nothing was undone. {error}")
                 return
             else:
+                self._file_versions.clear()
                 files = _restore_summary(result)
         else:
             files += " Files were not changed."
@@ -2980,23 +3015,9 @@ class ChatApp(App[None]):
             turn.committed = True
 
     def _finish_tool_history(self, turn: ChatTurn) -> None:
-        if not turn.committed:
-            return
-        batch_start = next(i for i, msg in enumerate(turn.history) if msg is turn.record)
-        completed = {
-            msg.get("tool_call_id")
-            for msg in turn.history[batch_start + 1 :]
-            if msg["role"] == "tool"
-        }
-        for call in turn.record.get("tool_calls", []):
-            if call["id"] not in completed:
-                turn.history.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": "Error: Tool not executed because the reply was stopped.",
-                    }
-                )
+        from drove.agent_loop import AgentLoop
+
+        AgentLoop.finish_tool_history(turn)
 
     def _tick_tool(self) -> None:
         if (run := self._shell_run) is not None:
@@ -3066,10 +3087,17 @@ class ChatApp(App[None]):
 
     async def _run_tool_call(
         self, turn: ChatTurn, call: dict[str, str], entry: ToolCallEntry | None = None
-    ) -> str | None:
-        diff = (
-            await asyncio.to_thread(compute_write_diff, call["arguments"], self._cwd)
+    ) -> str:
+        diff_fn = (
+            compute_write_diff
             if call["name"] == "write_file"
+            else compute_edit_diff
+            if call["name"] == "edit_file"
+            else None
+        )
+        diff = (
+            await asyncio.to_thread(diff_fn, call["arguments"], self._cwd)
+            if diff_fn is not None
             else None
         )
         assert turn.bubble is not None
@@ -3081,35 +3109,47 @@ class ChatApp(App[None]):
             entry.set_diff(diff)
         turn.tool_entry = entry
         self._scroll_to_bottom()
-        try:
+        from drove.agent_loop import AgentLoop
+
+        async def authorize() -> bool:
             allowed = await self._tool_allowed(call["name"], call["arguments"])
             if turn.stop_requested:
-                return None
-            if not allowed:
-                entry.finish(TOOL_DENIED, "denied")
-                return TOOL_DENIED
+                raise asyncio.CancelledError
+            return allowed
+
+        async def run() -> str:
             await self._await_snapshot(turn)
             if turn.stop_requested:
-                return None
+                raise asyncio.CancelledError
             turn.tool_output = ToolOutputTail()
             entry.start()
             turn.tool_count += 1
-            turn.may_change_files |= call["name"] in {"write_file", "shell_execute"}
+            turn.may_change_files |= call["name"] in {*WRITE_TOOLS, "shell_execute"}
             self._tool_seconds = 0
             self._tool_timer.resume()
             self._update_status()
-            try:
-                # Capped here too, so the entry shows exactly what the model receives.
-                result = cap_output(await self._run_tool(turn, call["name"], call["arguments"]))
-            except Exception as error:
-                entry.finish(f"Error executing tool: {error}", "failed")
-                raise
-            if isinstance(result, ToolStopped):
-                state = "interrupted"
-            else:
-                state = "failed" if isinstance(result, ToolFailure) else "done"
-            entry.finish(str(result), state)
-            return str(result)
+            return await self._run_tool(turn, call["name"], call["arguments"])
+
+        try:
+            result, state = await AgentLoop.dispatch(
+                call,
+                turn.guard,
+                self._plan_mode,
+                authorize,
+                run,
+                denied=TOOL_DENIED,
+                verification=turn.verification,
+                snapshots=self._snapshots,
+                cwd=self._cwd,
+            )
+            if state == "failed" and entry.started is None:
+                entry.start()
+                turn.tool_count += 1
+            entry.finish(result, state)
+            return result
+        except Exception as error:
+            entry.finish(f"Error executing tool: {error}", "failed")
+            raise
         finally:
             if entry.state in {"pending", "running"}:
                 entry.finish(None, "interrupted" if entry.started is not None else "stopped")
@@ -3123,51 +3163,51 @@ class ChatApp(App[None]):
 
     async def _run_tool(self, turn: ChatTurn, name: str, arguments: str) -> str:
         import drove.tui as _tui
+        from drove.agent_loop import AgentLoop
 
-        on_output = turn.tool_output.append if turn.tool_output is not None else None
         grant, self._call_grant = self._call_grant, None
-        policy = self._policy_context()
-        origins, internal_origins = fetch_origins(policy, grant)
+        active_model = turn.model or self._model
         stop = threading.Event()
-        context = ToolContext(
-            cwd=self._cwd,
-            read_roots=None if policy.allow_all else read_roots(name, policy, grant),
-            write_roots=(Path(grant.directory),)
-            if name == "write_file" and grant is not None and grant.directory is not None
-            else None,
-            approved_origins=origins,
-            internal_origins=internal_origins,
+
+        def interrupted() -> None:
+            turn.stop_requested = True
+            self._queue_paused = True
+            if self._approval_future is not None and not self._approval_future.done():
+                self._approval_future.set_result("deny-once")
+            self._update_status()
+
+        return await AgentLoop.execute_local(
+            name,
+            arguments,
+            policy=self._policy_context(),
+            grant=grant,
+            versions=self._file_versions,
+            ruff_check=self._ruff_check,
             approve_origin=self._origin_approver(turn),
             stop=stop,
+            base_url=self._base_url,
+            model=active_model,
+            api_key=self._api_key,
+            options=self._reasoning_options(active_model),
+            stream=lambda **kw: stream_chat_events(client_factory=_tui.httpx.AsyncClient, **kw),
+            execute=_tui.execute_tool,
+            interrupted=interrupted,
+            track=lambda task: setattr(turn, "tool_task", task),
+            on_output=turn.tool_output.append if turn.tool_output is not None else None,
         )
-        task = asyncio.create_task(
-            asyncio.to_thread(
-                _tui.execute_tool, name, arguments, on_output=on_output, context=context
-            )
-        )
-        turn.tool_task = task
-        try:
-            while True:
-                try:
-                    return await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    # Esc: kill a running shell command; other tools finish on their own.
-                    stop.set()
-                    turn.stop_requested = True
-                    self._queue_paused = True
-                    if self._approval_future is not None and not self._approval_future.done():
-                        self._approval_future.set_result("deny-once")
-                    self._update_status()
-        finally:
-            turn.tool_task = None
 
     def _configured_grants(self) -> frozenset[Grant]:
         try:
-            return parse_grants(load_config(self._config_path).allowed_tools)
+            cfg = load_config(self._config_path)
+            groups = cfg.chat_command_groups.get(str(self._cwd), ())
+            return parse_grants(cfg.allowed_tools) | command_grants(
+                self._cwd, groups, self._remote_endpoint
+            )
         except OSError, ValueError:
             return frozenset()
 
     def _reset_permissions(self) -> None:
+        self._file_versions.clear()
         self._session_allowed_tools.clear()
         self._conversation_rules = None
         self._allow_all = False
@@ -3189,6 +3229,7 @@ class ChatApp(App[None]):
             self._allow_all,
             self._conversation_rules is not None,
             skill_roots=self._skill_roots(),
+            accept_edits=self._accept_edits,
         )
 
     def _skill_roots(self) -> tuple[Path, ...]:
@@ -3269,6 +3310,8 @@ class ChatApp(App[None]):
         grant = decision.grant if decision.scoped_choices else None
         if diff is None and name == "write_file":
             diff = await asyncio.to_thread(compute_write_diff, arguments, self._cwd)
+        elif diff is None and name == "edit_file":
+            diff = await asyncio.to_thread(compute_edit_diff, arguments, self._cwd)
         approval = InlineToolApproval(
             name,
             arguments,
@@ -3356,14 +3399,33 @@ class ChatApp(App[None]):
         had_tool_calls = False
         successful = False
         # A request the endpoint rejects as too long is compacted and resent once.
-        overflow_retried = False
         try:
             shown = content_text(user_content(turn.text, turn.images))
             await self.query_one("#messages").mount(
                 Message("user", shown, timestamp=datetime.now())
             )
             self._scroll_to_bottom(force=True)
-            while True:
+            from drove.agent_loop import AgentLoop
+
+            entries: dict[int, ToolCallEntry] = {}
+            stop_reason = "end_turn"
+
+            async def recover() -> bool:
+                if not self._auto_compact:
+                    return False
+                if not await self._compact_in_turn(turn, forced=True):
+                    if turn.stop_requested:
+                        raise asyncio.CancelledError
+                    return False
+                assert turn.bubble is not None
+                await turn.bubble.remove()
+                return True
+
+            async def reply() -> dict[int, dict[str, str]]:
+                return await AgentLoop.with_overflow_retry(request, recover)
+
+            async def request() -> dict[int, dict[str, str]]:
+                nonlocal t_first, had_tool_calls, stop_reason
                 turn.bubble = Message(
                     "assistant",
                     model="Drove" if "model" not in turn.record else turn.model,
@@ -3374,88 +3436,55 @@ class ChatApp(App[None]):
                 await self.query_one("#messages").mount(turn.bubble)
                 if turn.stop_requested:
                     raise asyncio.CancelledError
-                tool_calls: dict[int, dict[str, str]] = {}
-                entries: dict[int, ToolCallEntry] = {}
-                usage: dict[str, int] = {}
+                entries.clear()
                 timings: dict[str, float] = {}
                 req_first: float | None = None
                 req_chunks = 0
-                overflow: ContextOverflowError | None = None
+
+                async def present(
+                    event: dict[str, Any], tool_calls: dict[int, dict[str, str]]
+                ) -> None:
+                    nonlocal req_first, req_chunks, timings, t_first
+                    assert turn.bubble is not None
+                    if event["kind"] in {"thinking", "content", "tool_call"} and req_first is None:
+                        # One clock read marks both first tokens.
+                        # a tool call's arguments are generated tokens too.
+                        req_first = float(_tui.time.monotonic())
+                        if t_first is None:
+                            t_first = req_first
+                    if event["kind"] == "context_length":
+                        self._set_context_length(event["context_length"])
+                        self._update_status()
+                        return
+                    if event["kind"] == "timings":
+                        timings = event["timings"]
+                    elif event["kind"] == "thinking":
+                        req_chunks += 1
+                        await turn.bubble.append_thinking(event["chunk"])
+                        self._mark_event(turn, "thinking")
+                    elif event["kind"] == "content":
+                        req_chunks += 1
+                        turn.bubble.finish_thinking()
+                        await turn.bubble.append_text(event["chunk"])
+                        self._mark_event(turn, "replying")
+                    elif event["kind"] == "tool_call":
+                        tc = tool_calls[event["index"]]
+                        self._mark_event(turn, "replying")
+                        await self._show_preparing(turn, entries, event["index"], tc)
+                    self._scroll_to_bottom()
+
                 try:
-                    async with aclosing(self._stream_chat(turn.history)) as stream:
-                        async for event in stream:
-                            if (
-                                event["kind"] in {"thinking", "content", "tool_call"}
-                                and req_first is None
-                            ):
-                                # One clock read marks the reply's and this request's first token;
-                                # a tool call's arguments are generated tokens too.
-                                req_first = float(_tui.time.monotonic())
-                                if t_first is None:
-                                    t_first = req_first
-                            if event["kind"] == "context_length":
-                                self._set_context_length(event["context_length"])
-                                self._update_status()
-                                continue
-                            if event["kind"] == "usage":
-                                usage.update(event["usage"])
-                            elif event["kind"] == "timings":
-                                timings = event["timings"]
-                            elif event["kind"] == "thinking":
-                                req_chunks += 1
-                                turn.record["thinking"] = (
-                                    turn.record.get("thinking", "") + event["chunk"]
-                                )
-                                await turn.bubble.append_thinking(event["chunk"])
-                                self._mark_event(turn, "thinking")
-                            elif event["kind"] == "content":
-                                req_chunks += 1
-                                turn.record["content"] += event["chunk"]
-                                turn.bubble.finish_thinking()
-                                await turn.bubble.append_text(event["chunk"])
-                                self._mark_event(turn, "replying")
-                            elif event["kind"] == "tool_call":
-                                tc = tool_calls.setdefault(
-                                    event["index"],
-                                    {
-                                        "id": "",
-                                        "name": "",
-                                        "arguments": "",
-                                    },
-                                )
-                                for key in ("id", "name"):
-                                    if event.get(key):
-                                        tc[key] = event[key]
-                                tc["arguments"] += event.get("arguments", "")
-                                self._mark_event(turn, "replying")
-                                await self._show_preparing(turn, entries, event["index"], tc)
-                            self._scroll_to_bottom()
+                    tool_calls, usage, stop_reason = await AgentLoop.consume_stream(
+                        self._stream_chat(turn.history), turn.record, turn.session, present
+                    )
                     req_end = float(_tui.time.monotonic())
-                    turn.session.generation.record(usage.get("completion_tokens"))
-                except ContextOverflowError as error:
-                    # Rejected before any output: compact and resend, once per request.
-                    if overflow_retried or not self._auto_compact:
-                        raise
-                    overflow = error
                 except BaseException:
-                    if req_first is not None or usage:
-                        turn.session.generation.record(usage.get("completion_tokens"))
                     self._drop_preparing(turn)
                     raise
                 finally:
                     await turn.bubble.finish_text()
                     if turn.tool_entry is None:
                         self._tool_timer.pause()
-                if overflow is not None:
-                    overflow_retried = True
-                    if not await self._compact_in_turn(turn, forced=True):
-                        if turn.stop_requested:
-                            break
-                        raise overflow
-                    # The rejected attempt's empty bubble; the resend mounts a new one.
-                    await turn.bubble.remove()
-                    continue
-                overflow_retried = False
                 turn.bubble.finish_thinking()
                 self._record_usage(usage)
                 self._record_request_rate(
@@ -3463,62 +3492,61 @@ class ChatApp(App[None]):
                 )
                 self._last_ttft = t_first - t_start if t_first is not None else None
                 self._last_reply_at = datetime.now()
-                self._last_reply_outcome = "Tool calls" if tool_calls else "Ended"
+                self._last_reply_outcome = (
+                    "Max tokens"
+                    if stop_reason == "max_tokens"
+                    else "Refused"
+                    if stop_reason == "refusal"
+                    else "Tool calls"
+                    if tool_calls
+                    else "Ended"
+                )
                 self._update_status()
-                if not tool_calls:
-                    self._commit_draft(turn)
-                    successful = True
-                    break
-                turn.bubble.add_class("has-tools")
-                if not turn.record.get("content") and not turn.record.get("thinking"):
-                    turn.bubble.add_class("tool-only")
-                had_tool_calls = True
-                try:
-                    order = sorted(tool_calls)
-                    calls = [tool_calls[index] for index in order]
-                    turn.record["tool_calls"] = [
-                        {
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {"name": tc["name"], "arguments": tc["arguments"]},
-                        }
-                        for tc in calls
-                    ]
-                    self._commit_draft(turn)
-                    for index in order:
+                if tool_calls and stop_reason == "end_turn":
+                    turn.bubble.add_class("has-tools")
+                    if not turn.record.get("content") and not turn.record.get("thinking"):
+                        turn.bubble.add_class("tool-only")
+                    had_tool_calls = True
+                    for index in sorted(tool_calls):
                         if (entry := entries.get(index)) is not None:
                             turn.bubble.move_child(entry, after=turn.bubble.children[-1])
                             entry.ready()
                     self._update_status()
-                    for index, tc in zip(order, calls, strict=True):
-                        if turn.stop_requested:
-                            break
-                        result = await self._run_tool_call(turn, tc, entries.get(index))
-                        if result is None:
-                            break
-                        turn.history.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc["id"],
-                                "content": cap_output(result),
-                            }
-                        )
-                        self._scroll_to_bottom()
-                finally:
-                    self._drop_preparing(turn)
-                if turn.stop_requested:
-                    break
+                return tool_calls
+
+            async def execute(index: int, call: dict[str, str]) -> tuple[str, str]:
+                entry = entries.get(index)
+                result = await self._run_tool_call(turn, call, entry)
+                self._scroll_to_bottom()
+                return result, entry.state if entry else "done"
+
+            async def advance() -> None:
+                self._drop_preparing(turn)
                 turn.phase = "waiting_after_tool"
                 turn.last_event_at = time.monotonic()
                 self._update_status()
                 turn.record = self._new_turn_record(turn.model or self._model)
                 turn.committed = False
                 if not turn.auto_compact_failed and self._should_auto_compact(
-                    pending=pending_tokens(turn.history)
+                    pending=pending_tokens(turn.history), mask=True
                 ):
                     await self._compact_in_turn(turn)
                     if turn.stop_requested:
-                        break
+                        raise asyncio.CancelledError
+
+            try:
+                await AgentLoop.drive_turn(
+                    turn,
+                    reply=reply,
+                    commit=lambda: self._commit_draft(turn),
+                    execute=execute,
+                    advance=advance,
+                    stopped=lambda: turn.stop_requested,
+                    finished=lambda: stop_reason != "end_turn",
+                )
+                successful = True
+            finally:
+                self._drop_preparing(turn)
         except asyncio.CancelledError:
             turn.stop_requested = True
         except Exception as error:
@@ -3587,8 +3615,9 @@ class ChatApp(App[None]):
                 if self._quit_requested:
                     self.exit()
             if not self._quit_requested and successful and not turn.stop_requested:
-                if self._should_auto_compact():
-                    await self._compact("summary", auto=True)
+                if self._should_auto_compact(mask=True) and not turn.auto_compact_failed:
+                    if not await self._try_mask() and self._should_auto_compact():
+                        await self._compact("summary", auto=True)
                 if not self._quit_requested:
                     await self._dispatch_queued()
 
@@ -3599,6 +3628,8 @@ class ChatApp(App[None]):
             "Ended": ("✓ Finished", "$text-success"),
             "Failed": ("✗ Failed", "$text-error"),
             "Stopped": ("⊘ Stopped", "$text-warning"),
+            "Max tokens": ("⊘ Max tokens", "$text-warning"),
+            "Refused": ("✗ Refused", "$text-error"),
         }.get(self._last_reply_outcome, (self._last_reply_outcome, "$text-muted"))
         parts = [f"{datetime.now():%H:%M:%S}", format_duration(duration)]
         if turn.tool_count:
@@ -3669,13 +3700,14 @@ class ChatApp(App[None]):
         active_model = (
             self._turn.model if self._turn is not None and self._turn.model else self._model
         )
-        if referenced_assets(messages):
-            session = self._turn.session if self._turn is not None else self._session
+        from drove.agent_loop import AgentLoop
 
-            def read(asset: str) -> bytes:
-                return read_asset(self._sessions_dir, session, asset)
-
-            messages = await asyncio.to_thread(payload_messages, messages, read)
+        messages = await AgentLoop.prepare_messages(
+            messages,
+            self._plan_mode,
+            self._turn.session if self._turn else self._session,
+            self._sessions_dir,
+        )
         async for event in stream_chat_events(
             base_url=self._base_url,
             model=active_model,
@@ -3712,7 +3744,7 @@ class ChatApp(App[None]):
 
     # ── Compaction ──────────────────────────────────────────────────────────────
 
-    def _should_auto_compact(self, pending: int = 0) -> bool:
+    def _should_auto_compact(self, pending: int = 0, *, mask: bool = False) -> bool:
         """Whether the last reported context use, plus *pending* tokens, passes the threshold.
 
         *pending* estimates tool results appended since that report, which the next
@@ -3722,22 +3754,20 @@ class ChatApp(App[None]):
             _context_used(self._last_usage),
             pending,
             self._context_length,
-            self._auto_compact_threshold,
+            masking_threshold(self._auto_compact_threshold)
+            if mask
+            else self._auto_compact_threshold,
         )
 
     async def _collect_summary(
         self, request: list[dict[str, Any]], model: str | None, *, title: bool
     ) -> str:
-        chunks: list[str] = []
+        from drove.agent_loop import AgentLoop
+
         async with aclosing(self._stream_summary(request, model)) as stream:
             if title:
                 return await collect_title(stream)
-            async for event in stream:
-                if event["kind"] == "context_length":
-                    self._set_context_length(event["context_length"])
-                elif event["kind"] == "content":
-                    chunks.append(event["chunk"])
-        return "".join(chunks).strip()
+            return await AgentLoop.collect_summary(stream, self._set_context_length)
 
     async def _run_summary(
         self, request: list[dict[str, Any]], model: str | None, *, title: bool = False
@@ -3850,44 +3880,78 @@ class ChatApp(App[None]):
         )
         return True
 
-    async def _compact_in_turn(self, turn: ChatTurn, *, forced: bool = False) -> bool:
-        """Summarise a running turn's history before its next request; True if it did.
-
-        Everything but the latest tool call and its results is summarised, and the
-        turn's user message is carried after the summary. *forced* (the endpoint
-        rejected the request as too long) summarises the latest call too, for the
-        most room, and never skips; otherwise it is skipped when that would free too
-        little to matter. A stop during the summary stops the turn.
-        """
-        cut = turn_summary_span(turn.history, keep_latest=not forced)
-        if cut is None or not (forced or worth_summarising(turn.history, cut.span)):
-            return False
-        # The snapshot id must be on the user message before it is archived and copied:
-        # /undo restores files from the original once the compaction is undone.
-        await self._await_snapshot(turn)
-        summary = await self._request_summary(
-            turn.history, cut.span, turn.model or self._model, in_turn=True
+    async def _try_mask(self) -> bool:
+        masked = automatic_mask(
+            self._history,
+            _context_used(self._last_usage),
+            self._context_length,
+            self._auto_compact_threshold,
         )
-        self._update_status()
-        if summary is None:
-            if self._summary_stopped:
-                turn.stop_requested = True
-            else:
-                turn.auto_compact_failed = True
+        if masked is None:
             return False
-        compaction = apply_summary(turn.history, cut.span, summary, cut.carried)
-        # The carried copy now stands for the turn's message (its snapshot id included).
-        turn.user_message = compaction.history[1]
-        count = len(compaction.archived)
+        count = len(masked.archived)
         await self._commit_compaction(
-            "summary",
-            compaction.history,
-            compaction.archived,
-            summary,
-            f"Auto-compacted {count} messages into a summary mid-reply",
-            "the saved session keeps the originals",
+            "tools",
+            masked.history,
+            masked.archived,
+            None,
+            f"Auto-masked {count} older tool output{'s' * (count != 1)}",
+            "the saved session keeps them",
         )
         return True
+
+    async def _compact_in_turn(self, turn: ChatTurn, *, forced: bool = False) -> bool:
+        """Compact a running turn's history before its next request; True if it did.
+
+        Tier-1 observation masking replaces bulky tool outputs older than recent steps
+        when that brings estimated context below the threshold without an extra LLM call.
+        Otherwise everything but the latest tool call and its results is summarised, and
+        the turn's user message is carried after the summary. *forced* summarises the
+        latest call too. A stop during the summary stops the turn.
+        """
+        from drove.agent_loop import AgentLoop
+
+        async def mask() -> bool:
+            if not await self._try_mask():
+                return False
+            turn.history = self._history
+            return True
+
+        async def summarise(span: slice, carried: int | None) -> bool:
+            # The snapshot id must be on the user message before it is archived and copied:
+            # /undo restores files from the original once the compaction is undone.
+            await self._await_snapshot(turn)
+            summary = await self._request_summary(
+                turn.history, span, turn.model or self._model, in_turn=True
+            )
+            self._update_status()
+            if summary is None:
+                if self._summary_stopped:
+                    turn.stop_requested = True
+                else:
+                    turn.auto_compact_failed = True
+                return False
+            compaction = apply_summary(turn.history, span, summary, carried)
+            # The carried copy now stands for the turn's message (its snapshot id included).
+            turn.user_message = compaction.history[1]
+            count = len(compaction.archived)
+            await self._commit_compaction(
+                "summary",
+                compaction.history,
+                compaction.archived,
+                summary,
+                f"Auto-compacted {count} messages into a summary mid-reply",
+                "the saved session keeps the originals",
+            )
+            return True
+
+        return await AgentLoop.compact_turn(
+            turn.history,
+            forced=forced,
+            try_mask=mask,
+            above_threshold=lambda: self._should_auto_compact(pending=pending_tokens(turn.history)),
+            summarise=summarise,
+        )
 
     def _estimate_compaction(self, new_history: list[dict[str, Any]]) -> tuple[int, int] | None:
         """Tokens in context now and after switching to *new_history*, or None if unknown.
@@ -3955,17 +4019,10 @@ class ChatApp(App[None]):
             note += f" · ~{_compact_tokens(saved)} tokens saved"
         note += f"; {detail}."
 
-        record: dict[str, Any] = {
-            "kind": kind,
-            "at": datetime.now().isoformat(timespec="seconds"),
-            "messages": archived,
-        }
-        if summary is not None:
-            record["summary"] = summary
         # In place: a running turn appends to this same list.
         self._history[:] = history
         self._session.messages = self._history
-        self._session.compactions.append(record)
+        self._session.record_compaction(kind, archived, summary)
         # Usage described the old history: the meters show an estimate until the next reply.
         self._last_usage = {}
         self._set_context_estimate(estimate[1] if estimate is not None else None)
@@ -4223,6 +4280,8 @@ class ChatApp(App[None]):
             f"Session: {self._session.id}",
             f"Context messages: {len(self._history)}",
             self._project_details(),
+            f"Plan mode: {'on (read-only)' if self._plan_mode else 'off'}",
+            f"Accept edits: {'on (workspace)' if self._accept_edits else 'off'}",
             f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}",
         ]
         context_lines = [f"Context: {context}", f"Auto-compaction: {auto_compact}"]
@@ -4331,7 +4390,13 @@ class ChatApp(App[None]):
             else:
                 self._activity_timer.resume()
         self._update_activity_meta()
-        parts = ["Allow all tools · this conversation"] if self._allow_all else []
+        parts: list[str] = []
+        if self._plan_mode:
+            parts.append("Plan mode (read-only)")
+        if self._allow_all:
+            parts.append("Allow all tools · this conversation")
+        elif self._accept_edits and not self._skip_permissions:
+            parts.append("Accept edits · workspace")
         if self._shell_context:
             count = len(self._shell_context)
             plural = "" if count == 1 else "s"

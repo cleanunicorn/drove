@@ -169,9 +169,13 @@ class Config(BaseSettings):
     # reaches this fraction of the model's context length. Off by default; needs an
     # endpoint that reports both token usage and the context length.
     tui_auto_compact: bool = True
-    tui_auto_compact_threshold: float = Field(default=0.8, gt=0, le=1)
+    tui_auto_compact_threshold: float = Field(default=0.85, gt=0, le=1)
     # drove chat: start each conversation with cwd, git root, OS and date.
     chat_environment_context: bool = True
+    # drove chat: include concise built-in coding agent guidelines in the system message.
+    chat_coding_prompt: bool = True
+    chat_ruff_check: bool = False
+    chat_command_groups: dict[str, list[Literal["git", "ruff", "pytest"]]] = {}
     # drove chat: remembered answers to loading a folder's AGENTS.md / CLAUDE.md,
     # keyed by the folder's git root (or the directory, outside a repository).
     chat_project_context: dict[str, ProjectContextChoice] = {}
@@ -479,6 +483,9 @@ def write_default_config(
         "tui_auto_compact": defaults.tui_auto_compact,
         "tui_auto_compact_threshold": defaults.tui_auto_compact_threshold,
         "chat_environment_context": defaults.chat_environment_context,
+        "chat_coding_prompt": defaults.chat_coding_prompt,
+        "chat_ruff_check": defaults.chat_ruff_check,
+        "chat_command_groups": defaults.chat_command_groups,
         "chat_project_context": defaults.chat_project_context,
         "chat_notify": defaults.chat_notify,
         "chat_notify_after_seconds": defaults.chat_notify_after_seconds,

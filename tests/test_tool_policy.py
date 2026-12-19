@@ -65,10 +65,11 @@ def test_cap_is_measured_in_utf8_bytes_including_the_notice(char: str) -> None:
     capped = cap_output(char * (TOOL_OUTPUT_LIMIT + 1))
 
     assert len(capped.encode("utf-8")) <= TOOL_OUTPUT_LIMIT
-    assert capped.endswith(TRUNCATION_NOTICE)
-    body = capped.removesuffix(TRUNCATION_NOTICE)
+    start, end = capped.split(TRUNCATION_NOTICE + "\n")
+    assert len(start) / (len(start) + len(end)) == pytest.approx(0.6, abs=0.001)
+    body = start + end
     assert set(body) == {char}  # no broken multibyte character at the cut
-    assert len(body.encode()) > TOOL_OUTPUT_LIMIT - len(TRUNCATION_NOTICE.encode()) - 4
+    assert len(body.encode()) > TOOL_OUTPUT_LIMIT - len(TRUNCATION_NOTICE.encode()) - 8
 
 
 def test_text_exactly_at_the_limit_is_kept_whole() -> None:
@@ -569,3 +570,106 @@ def test_a_symlink_out_of_a_skill_directory_asks(tree) -> None:
     (skill / "link.txt").symlink_to(secret)
     ctx = PolicyContext(cwd=tree["cwd"], remote_endpoint=False, skill_roots=(skill,))
     assert decide("read_file", target_args("read_file", str(skill / "link.txt")), ctx).prompt
+
+
+def test_shell_workdir_scopes_grants_to_resolved_directory(tree) -> None:
+    cwd = tree["cwd"]
+    sub = cwd / "sub"
+    root_grant = Grant("shell_execute", directory=str(cwd), command="pytest")
+    sub_grant = Grant("shell_execute", directory=str(sub), command="pytest")
+    ctx_root = context(cwd, grants=frozenset({root_grant}))
+    ctx_sub = context(cwd, grants=frozenset({sub_grant}))
+
+    # Root grant does not cover running pytest in sub via workdir.
+    dec = decide("shell_execute", json.dumps({"command": "pytest", "workdir": "sub"}), ctx_root)
+    assert dec.prompt and dec.grant == sub_grant
+    # Sub grant covers workdir="sub", but not root cwd or symlink escape.
+    assert not decide(
+        "shell_execute", json.dumps({"command": "pytest", "workdir": "sub"}), ctx_sub
+    ).prompt
+    assert decide("shell_execute", json.dumps({"command": "pytest"}), ctx_sub).prompt
+    esc = decide("shell_execute", json.dumps({"command": "pytest", "workdir": "escape"}), ctx_sub)
+    assert esc.prompt and esc.grant == Grant(
+        "shell_execute", directory=str(tree["outside"]), command="pytest"
+    )
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+def test_accept_edits_allows_workspace_writes_on_local_endpoint_only(tree, tool: str) -> None:
+    cwd = tree["cwd"]
+    local_ctx = PolicyContext(cwd=cwd, remote_endpoint=False, accept_edits=True)
+    remote_ctx = PolicyContext(cwd=cwd, remote_endpoint=True, accept_edits=True)
+
+    in_args = json.dumps(
+        {"path": "sub/file.py", "content": "x", "old_string": "a", "new_string": "b"}
+    )
+    dec = decide(tool, in_args, local_ctx)
+    assert not dec.prompt
+    assert dec.grant == Grant(tool, directory=str(cwd))
+
+    # Outside workspace or symlink escape still prompts.
+    out_args = json.dumps({"path": str(tree["outside"] / "x.py")})
+    assert decide(tool, out_args, local_ctx).prompt
+    escape_args = json.dumps({"path": "escape/x.py"})
+    assert decide(tool, escape_args, local_ctx).prompt
+
+    # Shell commands and remote endpoints still prompt.
+    assert decide("shell_execute", json.dumps({"command": "ls"}), local_ctx).prompt
+    assert decide(tool, in_args, remote_ctx).prompt
+
+
+def test_explore_codebase_follows_read_policy(tree) -> None:
+    cwd = tree["cwd"]
+    local_ctx = PolicyContext(cwd=cwd, remote_endpoint=False)
+    remote_ctx = PolicyContext(cwd=cwd, remote_endpoint=True)
+
+    assert not decide(
+        "explore_codebase", json.dumps({"question": "Where is main?"}), local_ctx
+    ).prompt
+    assert not decide(
+        "explore_codebase", json.dumps({"question": "Check sub", "path": "sub"}), local_ctx
+    ).prompt
+    outside_dec = decide(
+        "explore_codebase",
+        json.dumps({"question": "Check outside", "path": str(tree["outside"])}),
+        local_ctx,
+    )
+    assert outside_dec.prompt
+    assert outside_dec.grant == Grant("explore_codebase", directory=str(tree["outside"]))
+    assert decide("explore_codebase", json.dumps({"question": "Where is main?"}), remote_ctx).prompt
+
+
+def test_command_groups_are_exact_local_and_scoped(tree):
+    from drove.tool_policy import command_grants
+
+    cwd = tree["cwd"]
+    groups = ["git", "ruff"]
+    grants = command_grants(cwd, groups, False)
+    ctx = context(cwd, grants=grants)
+    for command in ("git diff --stat", "git status", "ruff check ."):
+        assert not decide("shell_execute", json.dumps({"command": command}), ctx).prompt
+    for command in ("pytest", "git status; echo boom", "ruff check --fix", "git diff --output=x"):
+        assert decide("shell_execute", json.dumps({"command": command}), ctx).prompt
+    assert decide("shell_execute", '{"command":"git status","workdir":".."}', ctx).prompt
+    assert not command_grants(cwd, groups, True)
+    assert command_grants(cwd, ["pytest"], False)
+
+
+def test_explore_codebase_on_single_file_scopes_grant_to_that_file(tree) -> None:
+    target = tree["outside"] / "secret.txt"
+    target.write_text("secret")
+    ctx = PolicyContext(cwd=tree["cwd"], remote_endpoint=False)
+    dec = decide("explore_codebase", json.dumps({"path": str(target), "question": "q"}), ctx)
+    assert dec.prompt and dec.grant == Grant("explore_codebase", directory=str(target.resolve()))
+    roots = read_roots("explore_codebase", ctx, dec.grant)
+    assert target.resolve() in roots
+    assert tree["outside"].resolve() not in roots
+
+
+def test_permissions_modal_renders_explore_codebase_grant(tree) -> None:
+    from drove.permissions import PermissionsModal
+
+    grant = Grant("explore_codebase", directory=str(tree["outside"]))
+    modal = PermissionsModal(frozenset({grant}), False, tree["cwd"], False)
+    row = modal._row(grant)
+    assert "Explore codebase" in row

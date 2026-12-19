@@ -321,6 +321,20 @@ def chat(
             ),
         ),
     ] = False,
+    accept_edits: Annotated[
+        bool,
+        typer.Option(
+            "--accept-edits",
+            help="Auto-approve write_file and edit_file inside the working directory.",
+        ),
+    ] = False,
+    plan_mode: Annotated[
+        bool,
+        typer.Option(
+            "--plan",
+            help="Start in read-only planning mode (blocks file edits and shell commands).",
+        ),
+    ] = False,
     task: Annotated[
         str | None,
         typer.Option(
@@ -337,6 +351,13 @@ def chat(
         bool,
         typer.Option("--json", help="With -p: write one JSON event per line on stdout."),
     ] = False,
+    coding_prompt: Annotated[
+        bool | None,
+        typer.Option(
+            "--coding-prompt/--no-coding-prompt",
+            help="Include built-in coding agent guidelines in the system message.",
+        ),
+    ] = None,
 ) -> None:
     """Open an interactive TUI chat session, or run one task headlessly with -p.
 
@@ -420,6 +441,7 @@ def chat(
     if task is not None:
         _chat_headless(
             config,
+            config_path=ctx.obj.get("config_path"),
             base_url=base_url,
             model=model,
             task=task,
@@ -428,7 +450,10 @@ def chat(
             resume=resume,
             continued=resume_session,
             skip_permissions=dangerously_skip_permissions,
+            accept_edits=accept_edits,
+            plan_mode=plan_mode,
             json_output=json_output,
+            coding_prompt=config.chat_coding_prompt if coding_prompt is None else coding_prompt,
         )
         return
     if model is None:
@@ -458,6 +483,9 @@ def chat(
         user_commands=user_commands_dir(ctx.obj.get("config_path")),
         user_skills=user_skills_dir(ctx.obj.get("config_path")),
         include_environment=config.chat_environment_context,
+        include_coding_prompt=(
+            config.chat_coding_prompt if coding_prompt is None else coding_prompt
+        ),
         remembered=config.chat_project_context,
     )
 
@@ -471,6 +499,8 @@ def chat(
         theme=config.tui_theme,
         api_key=api_key,
         skip_permissions=dangerously_skip_permissions,
+        accept_edits=accept_edits,
+        plan_mode=plan_mode,
         project_context=project_context,
         notify=config.chat_notify,
         notify_after_seconds=config.chat_notify_after_seconds,
@@ -487,6 +517,7 @@ def chat(
 def _chat_headless(
     config: Config,
     *,
+    config_path: Path | None = None,
     base_url: str,
     model: str | None,
     task: str,
@@ -495,7 +526,10 @@ def _chat_headless(
     resume: bool,
     continued: Session | None = None,
     skip_permissions: bool,
+    accept_edits: bool = False,
+    plan_mode: bool = False,
     json_output: bool,
+    coding_prompt: bool = False,
 ) -> NoReturn:
     """Run one task without the TUI and exit with the run's code (see drove.headless).
 
@@ -503,7 +537,9 @@ def _chat_headless(
     """
     import asyncio
 
+    from drove.chat_commands import reasoning_options
     from drove.headless import EXIT_INTERRUPTED, EXIT_USAGE, HeadlessRun, run_headless
+    from drove.project_context import discover_project_context
     from drove.sessions import latest_session, session_endpoint
     from drove.tool_policy import parse_grants
 
@@ -535,6 +571,22 @@ def _chat_headless(
                 next_step="Run without --resume to start a new conversation.",
             )
             raise typer.Exit(EXIT_USAGE)
+    cwd = Path.cwd().resolve()
+    project_context = discover_project_context(
+        cwd,
+        user_instructions=user_instructions_path(config_path),
+        user_commands=user_commands_dir(config_path),
+        user_skills=user_skills_dir(config_path),
+        include_environment=config.chat_environment_context,
+        include_coding_prompt=coding_prompt,
+        remembered=config.chat_project_context,
+    )
+    include_project = project_context.remembered == "always"
+    skills = project_context.skills(include_project=include_project)
+    skill_roots = tuple(dict.fromkeys(skill.directory for skill in skills))
+    prefs = config.tui_reasoning.get(model, {})
+    req_options = reasoning_options(prefs.get("effort"), prefs.get("thinking", True))
+
     run = HeadlessRun(
         base_url=base_url,
         model=model,
@@ -542,12 +594,21 @@ def _chat_headless(
         sessions_dir=config.sessions_dir,
         api_key=api_key,
         system_prompt=system,
+        context=project_context.text(include_project=include_project),
         resume_session=resume_session,
         grants=parse_grants(config.allowed_tools),
+        skill_roots=skill_roots,
+        request_options=req_options,
         skip_permissions=skip_permissions,
+        accept_edits=accept_edits,
+        plan_mode=plan_mode,
         json_output=json_output,
+        ruff_check=config.chat_ruff_check,
+        command_groups=tuple(config.chat_command_groups.get(str(cwd), ())),
+        snapshots_dir=config.snapshots_dir if config.snapshots else None,
         auto_compact=config.tui_auto_compact,
         auto_compact_threshold=config.tui_auto_compact_threshold,
+        cwd=cwd,
     )
     # stderr carries progress for scripts: keep httpx's per-request INFO lines out of it
     # unless -v asked for debug logging.
@@ -763,10 +824,31 @@ def acp(
             help="Allow every tool call without asking the client.",
         ),
     ] = False,
+    accept_edits: Annotated[
+        bool,
+        typer.Option(
+            "--accept-edits",
+            help="Auto-approve write_file and edit_file inside the working directory.",
+        ),
+    ] = False,
+    plan: Annotated[
+        bool,
+        typer.Option(
+            "--plan",
+            help="Start in read-only plan mode (blocks write_file, edit_file, shell_execute).",
+        ),
+    ] = False,
 ) -> None:
     """Run drove's chat agent over the Agent Client Protocol on stdio."""
     import asyncio
 
     from drove.acp import serve
 
-    asyncio.run(serve(ctx.obj["config_path"], dangerously_skip_permissions))
+    asyncio.run(
+        serve(
+            ctx.obj["config_path"],
+            dangerously_skip_permissions,
+            accept_edits=accept_edits,
+            plan_mode=plan,
+        )
+    )

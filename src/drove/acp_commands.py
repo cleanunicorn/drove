@@ -20,9 +20,10 @@ from drove.config import (
     save_chat_reasoning,
     set_config_value,
     user_commands_dir,
+    user_instructions_path,
     user_skills_dir,
 )
-from drove.project_context import discover_project_context
+from drove.project_context import compose_system_prompt, discover_project_context
 from drove.sessions import validate_session_name
 from drove.tui.previews import _context_used
 from drove.tui.stream import _chat_error
@@ -42,6 +43,7 @@ _BUILTINS = {
     "save": ("Save the Drove session", ""),
     "rename": ("Name the saved Drove session", "NAME"),
     "permissions": ("Show tool permission mode and grant count", ""),
+    "plan": ("Toggle or set read-only planning mode", "[on|off]"),
 }
 _RESERVED = frozenset(f"/{name}" for name in _BUILTINS)
 
@@ -55,19 +57,38 @@ class SlashCommands:
         self.show_thinking = True
         self.project = discover_project_context(
             self.run.cwd,
+            user_instructions=user_instructions_path(chat.path),
             user_commands=user_commands_dir(chat.path),
             user_skills=user_skills_dir(chat.path),
-            include_environment=False,
+            include_environment=config.chat_environment_context,
+            include_coding_prompt=config.chat_coding_prompt,
             remembered=config.chat_project_context,
         )
         self.include_project = self.project.remembered == "always"
         self.entries = custom_entries(self.project, self.include_project, reserved=_RESERVED)
 
-    async def advertise(self) -> None:
-        roots = tuple(
-            entry.directory for entry in self.entries.values() if isinstance(entry, Skill)
+    def _has_turns(self) -> bool:
+        return bool(self.agent.session.compactions) or any(
+            msg.get("role") != "system" for msg in self.agent.history
         )
+
+    def _sync_context(self, *, save: bool = True) -> None:
+        skills = self.project.skills(include_project=self.include_project)
+        roots = tuple(dict.fromkeys(skill.directory for skill in skills))
         self.agent.policy = replace(self.agent.policy, skill_roots=roots)
+        if not self._has_turns():
+            content = compose_system_prompt(
+                self.agent.session.system_prompt,
+                self.project.text(include_project=self.include_project),
+            )
+            updated = [{"role": "system", "content": content}] if content else []
+            if updated != self.agent.history:
+                self.agent.history = updated
+                if save:
+                    self.agent.save()
+
+    async def advertise(self, *, save: bool = True) -> None:
+        self._sync_context(save=save)
         commands: list[dict[str, Any]] = []
         for name, (description, hint) in _BUILTINS.items():
             commands.append(
@@ -175,14 +196,38 @@ class SlashCommands:
             used = _context_used(self.agent.last_usage)
             limit = self.agent.context_length
             context = f"{used if used is not None else 'unknown'} of {limit or 'unknown'}"
+            plan = "on (read-only)" if self.agent.plan_mode else "off"
             return (
                 f"Model: {self.run.model}\nSession: {self.chat.id}\nDirectory: {self.run.cwd}\n"
-                f"Endpoint: {self.run.base_url}\nContext tokens: {context}\n{self._auto()}"
+                f"Endpoint: {self.run.base_url}\nContext tokens: {context}\n"
+                f"Plan mode: {plan}\n{self._auto()}"
             )
         if name == "permissions":
+            plan_prefix = (
+                "Plan mode is active (read-only: write_file, edit_file, shell_execute, and"
+                " MCP tools are blocked). "
+                if self.agent.plan_mode
+                else ""
+            )
             if self.run.skip_permissions:
-                return "All tool calls run without approval."
-            return f"Tool approvals enabled. {len(self.agent.policy.grants)} active grants."
+                return f"{plan_prefix}All tool calls run without approval."
+            mode = (
+                "Workspace file edits auto-approved; other tool approvals enabled."
+                if self.run.accept_edits
+                else "Tool approvals enabled."
+            )
+            return f"{plan_prefix}{mode} {len(self.agent.policy.grants)} active grants."
+        if name == "plan":
+            token = arg.lower()
+            if token not in ("", "on", "off"):
+                return "Use /plan, /plan on, or /plan off."
+            self.agent.plan_mode = not self.agent.plan_mode if not token else token == "on"
+            if self.agent.plan_mode:
+                return (
+                    "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
+                    " blocked). Use /plan off when ready to implement."
+                )
+            return "Plan mode is off. Edits and shell commands follow normal tool permissions."
         if name == "save":
             self.agent.save()
             return f"Saved session {self.chat.id}."

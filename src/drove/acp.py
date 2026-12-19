@@ -28,7 +28,11 @@ from drove.compaction import past_threshold
 from drove.config import Config, add_allowed_tool, load_config
 from drove.sessions import find_session, relocate_session
 from drove.tool_policy import Decision, join_tool_path, parse_grants
-from drove.tools import stop_background_tasks
+from drove.tools import (
+    _Refused,
+    parse_edit_specs,
+    stop_background_tasks,
+)
 from drove.tui.previews import _context_used
 from drove.tui.stream import ContextOverflowError, _chat_error
 
@@ -37,9 +41,12 @@ _KINDS = {
     "read_file": "read",
     "list_files": "search",
     "search_files": "search",
+    "explore_codebase": "search",
     "write_file": "edit",
+    "edit_file": "edit",
     "shell_execute": "execute",
     "fetch_url": "fetch",
+    "todo_write": "other",
 }
 
 
@@ -69,7 +76,17 @@ def _tool(cwd: Path, id: str, name: str, arguments: str) -> Json:
             info["locations"] = [{"path": path}]
             if name == "write_file" and isinstance(args.get("content"), str):
                 info["content"] = [{"type": "diff", "path": path, "newText": args["content"]}]
-        detail = args.get("command") or path or args.get("url")
+            elif name == "edit_file":
+                try:
+                    specs = parse_edit_specs(args)
+                except _Refused:
+                    specs = []
+                if specs:
+                    info["content"] = [
+                        {"type": "diff", "path": path, "oldText": old, "newText": new}
+                        for old, new, _ in specs
+                    ]
+        detail = args.get("command") or args.get("question") or path or args.get("url")
         if isinstance(detail, str):
             info["title"] = f"{name} {detail}"
     return info
@@ -236,6 +253,7 @@ class Conversation:
                 self.agent.stop_reason == "end_turn"
                 and run.auto_compact
                 and not self.agent.compact_failed
+                and not await self.agent.try_mask()
                 and past_threshold(
                     _context_used(self.agent.last_usage),
                     0,
@@ -260,6 +278,8 @@ class Conversation:
 
     async def replay(self) -> None:
         for msg in self.agent.history:
+            if msg.get("automated_check"):
+                continue
             role = msg["role"]
             if role == "tool":
                 output = msg.get("content") or ""
@@ -287,9 +307,13 @@ class Conversation:
 
 
 class Server:
-    def __init__(self, path: Path, skip: bool) -> None:
+    def __init__(
+        self, path: Path, skip: bool, *, accept_edits: bool = False, plan_mode: bool = False
+    ) -> None:
         self.path = path
         self.skip = skip
+        self.accept_edits = accept_edits
+        self.plan_mode = plan_mode
         self.sessions: dict[str, Conversation] = {}
         self.opening: set[str] = set()
         self.conn: Connection
@@ -327,6 +351,11 @@ class Server:
             resume_session=saved,
             grants=parse_grants(config.allowed_tools),
             skip_permissions=self.skip,
+            accept_edits=self.accept_edits,
+            plan_mode=self.plan_mode,
+            ruff_check=config.chat_ruff_check,
+            command_groups=tuple(config.chat_command_groups.get(str(cwd), ())),
+            snapshots_dir=config.snapshots_dir if config.snapshots else None,
             auto_compact=config.tui_auto_compact,
             auto_compact_threshold=config.tui_auto_compact_threshold,
         )
@@ -342,11 +371,16 @@ class Server:
             await chat.tools.start(servers, cwd)
             if method == "session/new":
                 result["sessionId"] = chat.id
+                chat.commands.apply_reasoning()
+                await chat.commands.advertise(save=False)
                 chat.agent.save()
             elif method == "session/load":
                 await chat.replay()
-            chat.commands.apply_reasoning()
-            await chat.commands.advertise()
+                chat.commands.apply_reasoning()
+                await chat.commands.advertise()
+            else:
+                chat.commands.apply_reasoning()
+                await chat.commands.advertise()
         except BaseException:
             await chat.tools.close()
             raise
@@ -408,8 +442,10 @@ class Server:
             raise RequestError(-32602, str(exc)) from exc
 
 
-async def serve(path: Path, skip: bool) -> None:
-    server = Server(path, skip)
+async def serve(
+    path: Path, skip: bool, *, accept_edits: bool = False, plan_mode: bool = False
+) -> None:
+    server = Server(path, skip, accept_edits=accept_edits, plan_mode=plan_mode)
     reader, writer = await stdio_streams(limit=32 * 1024 * 1024)
     async with Connection(server.handle, writer, reader, listening=False) as conn:
         server.conn = conn

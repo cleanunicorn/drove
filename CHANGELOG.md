@@ -2,6 +2,55 @@
 
 ## [Unreleased]
 
+### Added
+
+- Upgraded the Drove Chat coding harness for open-weight models (Qwen3 /
+  Qwen3-Coder / Qwen4):
+  - Added stale-file checks, optional ripgrep acceleration and directory-specific
+    opt-in command groups for Git, Ruff and pytest.
+  - Added surgical `edit_file` (single and multi-edit replacements, 4-stage
+    whitespace/indentation-tolerant matching, unified diff output, closest-line
+    miss hints, and immediate Python/JSON/TOML syntax diagnostics).
+  - Added 1-based line numbers, file totals and `start_line`/`end_line` ranges to
+    `read_file`, plus gitignore-aware regex search with line snippets and
+    context lines in `search_files` and `list_files`.
+  - Added `todo_write` for structured multi-step progress tracking and
+    `explore_codebase` for isolated read-only subagent codebase exploration.
+  - Added two-tier automatic context compaction: bulky older tool observations
+    are masked locally before falling back to an LLM summary call.
+  - Added head-and-tail truncation and grant-scoped `workdir` support to
+    `shell_execute`, a per-turn tool repetition circuit breaker, and a pre-stop
+    syntax verification check on edited files.
+  - Added built-in coding guidelines (`chat_coding_prompt`, `--coding-prompt`),
+    unified project context and user instructions across TUI, `-p`, and ACP,
+    workspace-scoped `--accept-edits` (`permissionCli.workspaceWrite` in
+    `drove integrate bb`), and read-only `/plan` (`--plan`) mode.
+- Unified stream handling, tool execution, overflow retries and compaction
+  across the TUI, ACP and headless chat. All three check for unverified edits
+  at the end of the turn, including shell changes when snapshots are enabled.
+  Added optional Python diagnostics with `chat_ruff_check`.
+- Added `scripts/bench_chat.py` for local coding checks, token accounting and
+  SWE-bench Lite patch generation. Added `scripts/score_chat.py` for Docker scoring.
+- Added streaming and non-streaming `<think>` reasoning and Qwen JSON/XML
+  `<tool_call>` parsing to the Apple Silicon MLX worker (`mlx_worker`), and
+  advertised MLX tool-calling support in `drove integrate`.
+
+### Changed
+
+- Reduced the tool result limit to 20 KiB. Truncated shell output includes a
+  private temporary log path. Logs are limited to 64 MiB per command.
+- Mask older observations at 70% context use and request a summary at 85%
+  by default. Existing explicit summary thresholds still apply.
+- Enable Jinja and separate reasoning output for Qwen GGUF filenames unless
+  overridden by the configured llama-server flags.
+
+### Fixed
+
+- Preserved active-turn assistant thinking as `reasoning_content` across tool
+  steps (while stripping completed prior-turn thinking) so interleaved-thinking
+  models such as Qwen3.6 and Qwen4 retain KV-cache prefix continuity and
+  mid-turn reasoning state.
+
 ## v0.44.1 (2026-12-17)
 
 ### Fixed

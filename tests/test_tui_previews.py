@@ -118,3 +118,29 @@ def test_summarize_result_and_tool_body() -> None:
     )
     body = format_tool_body('{"path":"a"}', "ok", diff=("+1 new", "+hello"))
     assert "Arguments:" in body and "Diff (+1 new):\n+hello" in body and "Result:\nok" in body
+
+
+def test_edit_file_target_and_diff_preview(tmp_path: Path) -> None:
+    from drove.tui.previews import compute_edit_diff
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "calc.py").write_text("a = 1\nb = 2\n")
+    args = json.dumps({"path": "calc.py", "old_string": "b = 2", "new_string": "b = 3\nc = 4"})
+    diff = compute_edit_diff(args, work)
+    assert diff is not None
+    assert diff[0] == "+2 -1"
+    assert "-b = 2" in diff[1] and "+b = 3" in diff[1]
+    assert format_tool_target("edit_file", args, diff_stat=diff[0]) == "calc.py (+2 -1)"
+    assert summarize_result("edit_file", "Successfully edited calc.py", diff_stat=diff[0]) == (
+        "edited (+2 -1)"
+    )
+
+
+def test_read_outcome_handles_total_lines_footer_empty_file_and_middle_truncation() -> None:
+    from drove.tool_policy import TRUNCATION_NOTICE
+    from drove.tui.previews import read_outcome
+
+    assert read_outcome("1| a\n2| b\n3| c\n[total lines: 3]") == "3 lines"
+    assert read_outcome("[total lines: 0]") == "0 lines"
+    assert read_outcome(f"1| a\n{TRUNCATION_NOTICE}\n[total lines: 999]") == "truncated"

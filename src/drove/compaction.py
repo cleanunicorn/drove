@@ -29,8 +29,12 @@ from drove.chat_images import content_text
 
 CompactionKind = Literal["summary", "tools"]
 
-# Most recent tool results kept verbatim by a tool compaction.
+# Most recent tool results kept verbatim by a manual /compact tools command.
 KEEP_TOOL_RESULTS = 2
+# Most recent tool observations kept verbatim by automatic Tier-1 observation masking.
+KEEP_RECENT_OBSERVATIONS = 6
+# Minimum character length of an older tool observation worth masking automatically.
+MIN_MASKABLE_OBSERVATION_CHARS = 300
 # Per-item character budget in the summary request, so a context that is already
 # nearly full does not overflow again while being summarised.
 TOOL_RESULT_PREVIEW = 2000
@@ -42,6 +46,7 @@ MIN_SUMMARY_SHARE = 0.25
 
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
+TOOL_OUTPUT_MASKED_PREFIX = "[Tool output masked from context:"
 # Marks the copy of a turn's user message carried after a mid-turn summary; the
 # original is archived, so exports and replays of the full conversation skip it.
 RESTATED = "restated"
@@ -51,7 +56,8 @@ SUMMARY_INSTRUCTIONS = (
     "task. Keep the user's goals and constraints, decisions made, facts learned, file "
     "paths, commands, code identifiers, errors, what has been done so far, and the "
     "open tasks and next step. Omit pleasantries and anything superseded. Write "
-    "concise Markdown, under 800 words, and reply with the summary only."
+    "concise Markdown, under 800 words, and reply with the summary only. "
+    "Use headings Goal, Constraints, Changes, Verification, and Next steps."
 )
 
 
@@ -105,22 +111,41 @@ def _without_tool_runs(message: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in message.items() if k != "tool_runs"}
 
 
-def outgoing_message(message: dict[str, Any]) -> dict[str, Any]:
+def outgoing_message(message: dict[str, Any], *, keep_thinking: bool = False) -> dict[str, Any]:
     """Return *message* as the endpoint should see it.
 
     The summary is joined to the content, and tool calls whose arguments are not a
-    JSON object carry ``{}`` instead (the saved message keeps the original).
+    JSON object carry ``{}`` instead (the saved message keeps the original). When
+    *keep_thinking* is True (assistant steps inside the active user turn), non-empty
+    saved ``thinking`` is exposed as ``reasoning_content`` so interleaved-thinking
+    templates retain reasoning continuity and prefix KV-cache alignment.
     """
     message = _without_tool_runs(message)
     calls = message.get("tool_calls")
     if isinstance(calls, list) and calls:
         message = {**message, "tool_calls": [_outgoing_call(call) for call in calls]}
+    if keep_thinking and message.get("role") == "assistant" and "reasoning_content" not in message:
+        thinking = message.get("thinking")
+        if isinstance(thinking, str) and thinking:
+            message = {**message, "reasoning_content": thinking}
     summary = message.get("summary")
     if not isinstance(summary, str):
         return message
     base = message.get("content") or ""
     block = summary_block(summary)
     return {**message, "content": f"{base}\n\n{block}" if base else block}
+
+
+def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Transform *messages* for an outgoing chat request, keeping active-turn reasoning."""
+    last_user = -1
+    for index, msg in enumerate(messages):
+        if msg.get("role") == "user" and not msg.get("automated_check"):
+            last_user = index
+    return [
+        outgoing_message(msg, keep_thinking=last_user >= 0 and index > last_user)
+        for index, msg in enumerate(messages)
+    ]
 
 
 def _start(history: list[dict[str, Any]]) -> int:
@@ -150,7 +175,11 @@ def turn_summary_span(history: list[dict[str, Any]], *, keep_latest: bool = True
     summary. None when that would replace nothing but the user message itself.
     """
     start = _start(history)
-    users = [i for i in range(start, len(history)) if history[i].get("role") == "user"]
+    users = [
+        i
+        for i in range(start, len(history))
+        if history[i].get("role") == "user" and not history[i].get("automated_check")
+    ]
     if not users:
         return None
     steps = [i for i in range(users[-1], len(history)) if history[i].get("role") == "assistant"]
@@ -158,6 +187,13 @@ def turn_summary_span(history: list[dict[str, Any]], *, keep_latest: bool = True
     if cut - start < 2:
         return None
     return TurnCut(slice(start, cut), users[-1])
+
+
+def is_masked_tool_output(content: object) -> bool:
+    """True when *content* is a manual or automatic masked tool-output placeholder."""
+    return isinstance(content, str) and (
+        content == TOOL_OUTPUT_DROPPED or content.startswith(TOOL_OUTPUT_MASKED_PREFIX)
+    )
 
 
 def revert_compaction(
@@ -175,7 +211,7 @@ def revert_compaction(
         originals = {m.get("tool_call_id"): m for m in archived}
         return [
             originals.get(m.get("tool_call_id"), m)
-            if m.get("role") == "tool" and m.get("content") == TOOL_OUTPUT_DROPPED
+            if m.get("role") == "tool" and is_masked_tool_output(m.get("content"))
             else m
             for m in history
         ]
@@ -211,6 +247,11 @@ def threshold_tokens(total: int, threshold: float) -> int:
     return math.ceil(threshold * total)
 
 
+def masking_threshold(summary_threshold: float) -> float:
+    """Try local masking at 70%, or earlier if the user set a lower summary limit."""
+    return min(0.70, summary_threshold)
+
+
 def past_threshold(used: int | None, pending: int, total: int | None, threshold: float) -> bool:
     """Whether *used* plus *pending* tokens reach *threshold* of a *total* context."""
     if used is None or total is None or total <= 0:
@@ -218,17 +259,31 @@ def past_threshold(used: int | None, pending: int, total: int | None, threshold:
     return used + pending >= threshold_tokens(total, threshold)
 
 
+_LOCAL_ONLY_KEYS = frozenset(
+    {"thinking", "summary", "model", "stopped", "snapshot", "automated_check", "restated"}
+)
+
+
+def outgoing_payload_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Outgoing message dicts stripped of local-only persistence metadata."""
+    return [
+        {k: v for k, v in msg.items() if k not in _LOCAL_ONLY_KEYS}
+        for msg in outgoing_messages(messages)
+    ]
+
+
 def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
     """Whether ``history[span]`` holds enough of the text for a mid-turn summary to pay.
 
     When the kept tool call dominates, summarising after every call gains little.
     """
+    outgoing = outgoing_payload_messages(history)
 
     def chars(messages: list[dict[str, Any]]) -> int:
-        return len(json.dumps([_without_tool_runs(m) for m in messages], ensure_ascii=False))
+        return len(json.dumps(messages, ensure_ascii=False))
 
-    total = chars(history)
-    return total > 0 and chars(history[span]) >= MIN_SUMMARY_SHARE * total
+    total = chars(outgoing)
+    return total > 0 and chars(outgoing[span]) >= MIN_SUMMARY_SHARE * total
 
 
 def _clip(text: str, limit: int) -> str:
@@ -300,7 +355,121 @@ def drop_tool_outputs(
     for index in older:
         message = history[index]
         content = message.get("content")
-        if isinstance(content, str) and len(content) > len(TOOL_OUTPUT_DROPPED):
+        if (
+            isinstance(content, str)
+            and not is_masked_tool_output(content)
+            and len(content) > len(TOOL_OUTPUT_DROPPED)
+        ):
             archived.append(message)
             rewritten[index] = {**message, "content": TOOL_OUTPUT_DROPPED}
     return Compaction(rewritten, archived)
+
+
+def _observation_breadcrumb(call_info: tuple[str, str] | None, content: str) -> str:
+    line_count = len(content.splitlines()) or 1
+    label = "tool"
+    target = ""
+    if call_info is not None:
+        name, raw_args = call_info
+        label = name or "tool"
+        try:
+            args = json.loads(raw_args)
+        except ValueError:
+            args = None
+        if isinstance(args, dict):
+            raw_target = (
+                args.get("path")
+                or args.get("command")
+                or args.get("content_query")
+                or args.get("url")
+            )
+            if isinstance(raw_target, str) and raw_target.strip():
+                flat = " ".join(raw_target.split())
+                target = f" {flat[:47]}…" if len(flat) > 48 else f" {flat}"
+    exit_note = ""
+    if label == "shell_execute":
+        _, sep, code = content.rpartition("Return code:")
+        if sep and code.strip().splitlines():
+            exit_code = code.strip().splitlines()[0].strip()
+            if exit_code.removeprefix("-").isdigit():
+                exit_note = f"exit {exit_code}, "
+    lines_label = f"{line_count} line{'s' if line_count != 1 else ''}"
+    return (
+        f"{TOOL_OUTPUT_MASKED_PREFIX} {label}{target} ({exit_note}{lines_label})."
+        " Re-read or re-run if needed.]"
+    )
+
+
+def mask_old_observations(
+    history: list[dict[str, Any]],
+    keep_results: int = KEEP_RECENT_OBSERVATIONS,
+    min_chars: int = MIN_MASKABLE_OBSERVATION_CHARS,
+) -> tuple[Compaction, int]:
+    """Replace bulky tool outputs older than *keep_results* with 1-line breadcrumbs.
+
+    Returns ``(Compaction, estimated_tokens_saved)``. Preserves conversation structure,
+    user messages, assistant reasoning/tool calls, and recent observations verbatim.
+    """
+    calls_by_id: dict[str, tuple[str, str]] = {}
+    for message in history:
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls", []):
+                if isinstance(call, dict) and isinstance(call.get("id"), str):
+                    fn = call.get("function", {})
+                    if isinstance(fn, dict):
+                        calls_by_id[call["id"]] = (
+                            str(fn.get("name", "")),
+                            str(fn.get("arguments", "")),
+                        )
+
+    tools = [i for i, message in enumerate(history) if message.get("role") == "tool"]
+    older = tools[: max(len(tools) - keep_results, 0)]
+    rewritten = list(history)
+    archived: list[dict[str, Any]] = []
+    chars_saved = 0
+    for index in older:
+        message = history[index]
+        content = message.get("content")
+        if (
+            not isinstance(content, str)
+            or is_masked_tool_output(content)
+            or len(content) < min_chars
+        ):
+            continue
+        call_id = message.get("tool_call_id")
+        stub = _observation_breadcrumb(
+            calls_by_id.get(call_id) if isinstance(call_id, str) else None,
+            content,
+        )
+        if len(stub) >= len(content):
+            continue
+        archived.append(message)
+        rewritten[index] = {**message, "content": stub}
+        chars_saved += len(content) - len(stub)
+    return Compaction(rewritten, archived), chars_saved // CHARS_PER_TOKEN
+
+
+def automatic_mask(
+    history: list[dict[str, Any]],
+    used: int | None,
+    total: int | None,
+    summary_threshold: float,
+) -> Compaction | None:
+    """Choose local masking only when it can keep the next request below summary size."""
+    if used is None or total is None or total <= 0:
+        return None
+    current = used + pending_tokens(history)
+    mask_limit = threshold_tokens(total, masking_threshold(summary_threshold))
+    if current < mask_limit:
+        return None
+    summary_limit = threshold_tokens(total, summary_threshold)
+    masked, saved = mask_old_observations(history)
+    if saved <= 0 or current - saved >= summary_limit:
+        return None
+    # Below summary_limit, require masking to either drop below mask_limit or save a
+    # meaningful batch so we do not bust the KV cache on every single tool step.
+    if current < summary_limit:
+        min_batch = max(1, int(0.05 * total))
+        if current - saved >= mask_limit and saved < min_batch:
+            return None
+    return masked

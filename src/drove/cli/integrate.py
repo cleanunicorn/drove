@@ -291,6 +291,7 @@ def _integrate_bb(remove: bool, dry_run: bool) -> None:
                     "args": ["acp"],
                     "supportsManualCompaction": True,
                     "permissionCli": {
+                        "workspaceWrite": ["--accept-edits"],
                         "full": ["--dangerously-skip-permissions"],
                         "insertAfterArgs": 1,
                     },

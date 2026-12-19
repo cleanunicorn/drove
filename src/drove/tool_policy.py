@@ -21,12 +21,13 @@ from typing import Any, TypeGuard
 import httpx
 
 #: Every tool result is cut to this many UTF-8 bytes, notice included.
-TOOL_OUTPUT_LIMIT = 64 * 1024
+TOOL_OUTPUT_LIMIT = 20 * 1024
 TRUNCATION_NOTICE = "\n… [output truncated]"
 
-READ_TOOLS = frozenset({"read_file", "list_files", "search_files"})
+READ_TOOLS = frozenset({"read_file", "list_files", "search_files", "explore_codebase"})
+WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 #: Tools that ask per call by default; only the conversation editor can grant them.
-PER_CALL_TOOLS = frozenset({"shell_execute", "write_file"})
+PER_CALL_TOOLS = frozenset({"shell_execute", *WRITE_TOOLS})
 
 _GRANT_VERSION = 1
 
@@ -36,7 +37,7 @@ def normalize_command(command: str) -> str:
     return command.strip(" \t\n")
 
 
-def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
+def cap_prefix(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     """Cut *text* to at most *limit* UTF-8 bytes, ending with a truncation notice.
 
     Keeps the type of *text* (a :class:`~drove.tools.ToolFailure` stays one), never
@@ -45,9 +46,38 @@ def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     data = text.encode("utf-8", errors="surrogatepass")
     if len(data) <= limit:
         return text
-    keep = max(limit - len(TRUNCATION_NOTICE.encode("utf-8")), 0)
+    if limit < len(TRUNCATION_NOTICE.encode()):
+        return type(text)(data[: max(0, limit)].decode("utf-8", errors="ignore"))
+    keep = limit - len(TRUNCATION_NOTICE.encode())
     head = data[:keep].decode("utf-8", errors="ignore")
     return type(text)(head + TRUNCATION_NOTICE)
+
+
+def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
+    """Keep the start and end of complete observations, including final diagnostics."""
+    return cap_middle_output(text, limit)
+
+
+def cap_middle_output(text: str, limit: int = TOOL_OUTPUT_LIMIT, *, head_ratio: float = 0.6) -> str:
+    """Cut *text* to at most *limit* UTF-8 bytes, keeping both head and tail around a notice."""
+    data = text.encode("utf-8", errors="surrogatepass")
+    if len(data) <= limit:
+        return text
+    marker = f"{TRUNCATION_NOTICE}\n"
+    marker_bytes = len(marker.encode("utf-8"))
+    if limit <= marker_bytes:
+        return cap_prefix(text, limit)
+    budget = limit - marker_bytes
+    head_len = int(budget * head_ratio)
+    tail_len = budget - head_len
+    head = data[:head_len].decode("utf-8", errors="ignore")
+    raw_tail = data[-tail_len:] if tail_len > 0 else b""
+    # Advance past any leading UTF-8 continuation bytes so no character is split.
+    start = 0
+    while start < len(raw_tail) and 0x80 <= raw_tail[start] < 0xC0:
+        start += 1
+    tail = raw_tail[start:].decode("utf-8", errors="ignore")
+    return type(text)(f"{head}{marker}{tail}")
 
 
 def cap_tool_messages(messages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -231,6 +261,32 @@ def parse_grant(token: str) -> Grant | None:
     return None
 
 
+# Expand groups into exact grants so the editor can revoke individual commands.
+_COMMAND_GROUPS = {
+    "git": (
+        "git status",
+        "git status --short",
+        "git diff",
+        "git diff --stat",
+        "git diff --check",
+        "git diff --cached",
+        "git diff --staged",
+    ),
+    "ruff": ("ruff check", "ruff check .", "ruff format --check", "ruff format --check ."),
+    "pytest": ("pytest", "pytest -q", "python -m pytest", "python -m pytest -q"),
+}
+
+
+def command_grants(cwd: Path, groups: Iterable[str], remote: bool) -> frozenset[Grant]:
+    if remote:
+        return frozenset()
+    return frozenset(
+        Grant("shell_execute", directory=str(cwd), command=cmd)
+        for group in groups
+        for cmd in _COMMAND_GROUPS.get(group, ())
+    )
+
+
 def parse_grants(tokens: Iterable[str]) -> frozenset[Grant]:
     """Parse every valid grant in *tokens*; entries parse_grant rejects are dropped."""
     return frozenset(g for token in tokens if (g := parse_grant(token)) is not None)
@@ -248,6 +304,7 @@ class PolicyContext:
     # Resolved directories of the skills listed to the model: reads there never ask on a
     # local endpoint, like the working directory.
     skill_roots: tuple[Path, ...] = ()
+    accept_edits: bool = False
 
 
 @dataclass(frozen=True)
@@ -296,6 +353,14 @@ def decide(
     if name == "shell_execute":
         return _decide_shell(arguments, ctx)
     if name in PER_CALL_TOOLS:
+        if ctx.accept_edits and not ctx.remote_endpoint and name in WRITE_TOOLS:
+            try:
+                args = json.loads(arguments)
+                if isinstance(args, dict) and isinstance(args.get("path"), str):
+                    if resolve_path(args["path"], ctx.cwd).is_relative_to(ctx.cwd):
+                        return Decision(prompt=False, grant=Grant(name, directory=str(ctx.cwd)))
+            except ValueError, OSError, RuntimeError:
+                pass
         if ctx.managed:
             try:
                 args = json.loads(arguments)
@@ -342,8 +407,18 @@ def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
     command = args.get("command") if isinstance(args, dict) else None
     if not valid_command(command):
         return Decision(prompt=True)
+    assert isinstance(args, dict)
+    workdir = args.get("workdir")
+    if workdir is not None:
+        if not isinstance(workdir, str) or not workdir.strip() or "\x00" in workdir:
+            return Decision(prompt=True)
+        try:
+            cwd_str = str(resolve_path(workdir, ctx.cwd))
+        except OSError, RuntimeError:
+            return Decision(prompt=True, reason=f"Could not resolve {workdir!r}.")
+    else:
+        cwd_str = str(ctx.cwd.resolve())
     normalized = normalize_command(command)
-    cwd_str = str(ctx.cwd.resolve())
     # Check existing grants for this exact command and directory
     for grant in ctx.grants:
         if (
@@ -362,6 +437,10 @@ def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
 
 
 def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext) -> Decision:
+    if name == "explore_codebase":
+        question = args.get("question")
+        if not isinstance(question, str) or not question.strip():
+            return _NO_PROMPT
     value = args.get("path", "" if name == "read_file" else ".")
     if not isinstance(value, str):
         return _NO_PROMPT

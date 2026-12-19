@@ -68,6 +68,11 @@ CODING_GUIDELINES = "\n".join(
             " never run destructive git commands (`git reset --hard`, `git checkout --`,"
             " force-push) unless explicitly asked."
         ),
+        "",
+        (
+            "Before editing, identify each requested behavior and how to check it. "
+            "Trace important assumptions to source. Distinguish tests from code inspection."
+        ),
     ]
 )
 

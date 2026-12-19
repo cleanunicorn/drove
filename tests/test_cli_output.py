@@ -3,7 +3,7 @@
 import tomllib
 from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -17,6 +17,7 @@ from drove.cli.output import fields, heading, table
 from drove.cli.server import _exposure_note, _print_status
 from drove.config import load_config
 from drove.downloader import DownloadPlan, FileStatus
+from drove.model_store import ModelStore
 from tests.hardware_helpers import mac_studio_128gb
 
 
@@ -98,22 +99,35 @@ def test_model_list_empty_and_populated(tmp_path: Path, monkeypatch: pytest.Monk
     assert "\x1b" not in result.stdout
 
 
+@pytest.mark.parametrize("verbose", [False, True])
 def test_model_list_names_hidden_incomplete_downloads(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verbose: bool
 ) -> None:
     models_dir = tmp_path / "models"
     (models_dir / "split").mkdir(parents=True)
     (models_dir / "split" / "split-00001-of-00002.gguf").write_bytes(b"GGUF")
     monkeypatch.setenv("DROVE_MODELS_DIR", str(models_dir))
+    monkeypatch.delenv("DROVE_INVENTORY_IMPL", raising=False)
     runner = CliRunner()
+    args = ["models", "list"] + (["--verbose"] if verbose else [])
 
-    only_hidden = runner.invoke(app, ["models", "list"])
+    only_hidden = runner.invoke(app, args)
     assert only_hidden.exit_code == 0
+    assert only_hidden.stderr == ""
     assert "No models found." in only_hidden.stdout
     assert "1incompletedownload(s)hidden:split." in _unwrapped(only_hidden.stdout)
 
     (models_dir / "ready.gguf").write_bytes(b"GGUF")
-    mixed = _unwrapped(runner.invoke(app, ["models", "list"]).stdout)
+    with patch.object(
+        ModelStore, "inventory", autospec=True, side_effect=ModelStore.inventory
+    ) as scan:
+        result = runner.invoke(app, args)
+    scan.assert_called_once()
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    mixed = _unwrapped(result.stdout)
+    assert "ready" in mixed
+    assert ("defaults" in mixed) is verbose
     assert "1model(s)" in mixed
     assert "1incompletedownload(s)hidden:split." in mixed
     assert "drovemodelsdelete<name>" in mixed

@@ -152,14 +152,14 @@ class ModelStore:
         whose names break the naming rule stay hidden until renamed, and
         incomplete downloads stay hidden until finished (see incomplete()).
         """
-        return self._scan()[0]
+        return self.inventory()[0]
 
     def incomplete(self) -> builtins.list[str]:
         """Return the names list() hides because their download is incomplete."""
-        return self._scan()[1]
+        return self.inventory()[1]
 
-    def _scan(self) -> tuple[builtins.list[ModelEntry], builtins.list[str]]:
-        """Walk the models directory once: (complete entries, incomplete names)."""
+    def inventory(self) -> tuple[builtins.list[ModelEntry], builtins.list[str]]:
+        """Return complete entries and incomplete names from one directory scan."""
         results: builtins.list[ModelEntry] = []
         hidden: builtins.list[str] = []
         if not self._dir.exists():

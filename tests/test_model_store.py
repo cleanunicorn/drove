@@ -930,8 +930,11 @@ def test_incomplete_lists_what_list_hides(tmp_path: Path) -> None:
     _make_gguf(tmp_path, "org", "half", "half-00001-of-00003.gguf")
     _make_gguf(tmp_path, "flat-00001-of-00002.gguf")
     store = ModelStore(tmp_path)
-    assert [e.name for e in store.list()] == ["ready"]
-    assert store.incomplete() == ["flat-00001-of-00002", "org/half", "split"]
+    entries, hidden = store.inventory()
+    assert [e.name for e in entries] == ["ready"]
+    assert hidden == ["flat-00001-of-00002", "org/half", "split"]
+    assert store.list() == entries
+    assert store.incomplete() == hidden
 
 
 @pytest.mark.parametrize("name", ["half", "org/half"])

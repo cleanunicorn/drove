@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Made `drove models list` collect models and incomplete downloads in one
+  directory scan, including in verbose mode.
+
 ## v0.46.0 (2026-12-19)
 
 ### Changed

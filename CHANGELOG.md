@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Drove Chat’s coding prompt now asks the model to identify each requested
+  behavior before editing, check assumptions against source code and
+  distinguish tests from code inspection.
+
 ## v0.45.0 (2026-12-19)
 
 ### Added

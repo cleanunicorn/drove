@@ -263,6 +263,17 @@ def test_system_prompt_starts_the_saved_session(env) -> None:
     assert system["role"] == "system"
     assert system["content"].startswith("Be brief.\n\n")
     assert "# Coding guidelines" in system["content"]
+    assert system["content"].count("Before editing, identify each requested behavior") == 1
+
+
+def test_no_coding_prompt_omits_behavior_instructions(env) -> None:
+    stream = FakeStream(_text("ok"))
+    result = _invoke(env, stream, "m", "--no-coding-prompt", "-s", "Be brief.", "-p", "hi")
+    assert result.exit_code == 0
+    system = stream.requests[0][0]["content"]
+    assert system.startswith("Be brief.")
+    assert "# Coding guidelines" not in system
+    assert "Before editing, identify each requested behavior" not in system
 
 
 @pytest.mark.parametrize(

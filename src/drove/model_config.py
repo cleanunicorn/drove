@@ -133,6 +133,7 @@ _TUNING_VALUE_FLAGS = {
     "-fitt": "fit_target",
     "--fit-target": "fit_target",
     "--cache-reuse": "cache_reuse",
+    "--cache-ram": "cache_ram",
     "--kv-unified-per-slot": "kv_unified_per_slot",
     "-dev": "device",
     "--device": "device",
@@ -180,6 +181,13 @@ _TUNING_VALUE_FLAGS = {
     "--cache-type-v": "cache_type_v",
 }
 _TUNING_SWITCH_FLAGS = {
+    "--swa-full": ("swa_full", True),
+    "--kv-unified": ("kv_unified", True),
+    "-kvu": ("kv_unified", True),
+    "--no-kv-unified": ("kv_unified", False),
+    "-no-kvu": ("kv_unified", False),
+    "--jinja": ("jinja", True),
+    "--no-jinja": ("jinja", False),
     "--mlock": ("mlock", True),
     "--no-mlock": ("mlock", False),
     "--no-mmap": ("load_mode", "none"),
@@ -252,6 +260,7 @@ def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
             "ctx_checkpoints",
             "fit_ctx",
             "cache_reuse",
+            "cache_ram",
             "kv_unified_per_slot",
         ):
             try:

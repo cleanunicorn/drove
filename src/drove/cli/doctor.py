@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import shutil
 import subprocess
 from dataclasses import replace
@@ -1122,17 +1123,22 @@ def _tune_model(
             raise typer.Exit(1)
         if b_opts.wait_seconds:
             _wait_for_idle_server(conf, b_opts.wait_seconds)
-        bench_baseline: dict[str, Any] = {
+        server_defaults = {
             **(host_defaults if conf.auto_tune else {}),
-            **{k: v for k, v in llama_set.items() if v is not None},
+            **conf.llama_server.model_dump(exclude_none=True),
+        }
+        # Match resolve_llama_tuning_layer: fit clears the built-in layer
+        # count but must preserve explicit placement in higher layers.
+        if fit_on and server_defaults.get("n_gpu_layers") == -1:
+            server_defaults.pop("n_gpu_layers")
+        bench_baseline: dict[str, Any] = {
+            **server_defaults,
             **global_dict,
             **{k: v for k, v in sidecar_dict.items() if k not in cleared_reasons},
             **rec_settings,
             **raw_overrides,
             **pinned,
         }
-        if effective_fit == "on":
-            bench_baseline.pop("n_gpu_layers", None)
         # Honor --no-mmproj / --mmproj from extra_args since raw extra_args are not forwarded.
         if mmproj_path is None:
             bench_baseline.pop("mmproj", None)
@@ -1142,28 +1148,36 @@ def _tune_model(
         # can include credentials and are never forwarded to the benchmark runner.
         bench_baseline.pop("extra_args", None)
         bench_locked = locked | raw_overrides.keys() | (host_explicit.keys() - sidecar_dict.keys())
-        bench_report = benchmark_model_settings(
-            model_name=model_name,
-            model_path=primary,
-            profile=profile,
-            hw=hw,
-            caps=caps,
-            workload=workload,
-            baseline_settings=bench_baseline,
-            llama_server_bin=resolved_server,
-            models_dir=conf.models_dir,
-            auto_tune=conf.auto_tune,
-            prompt_cache=conf.prompt_cache,
-            uses_swa=bool(uses_sliding_window_attention(primary)),
-            fixed_keys=bench_locked,
-            fixed_values=pinned,
-            groups=b_opts.groups,
-            n_prompt=b_opts.n_prompt,
-            n_gen=b_opts.n_gen,
-            repetitions=b_opts.repetitions,
-            timeout_seconds=b_opts.timeout_seconds,
-            progress_cb=info,
-        )
+        # Tokenizing each rendered prompt can generate many HTTP requests per trial.
+        http_logger = logging.getLogger("httpx")
+        saved_level = http_logger.level
+        try:
+            if http_logger.getEffectiveLevel() == logging.INFO:
+                http_logger.setLevel(logging.WARNING)
+            bench_report = benchmark_model_settings(
+                model_name=model_name,
+                model_path=primary,
+                profile=profile,
+                hw=hw,
+                caps=caps,
+                workload=workload,
+                baseline_settings=bench_baseline,
+                llama_server_bin=resolved_server,
+                models_dir=conf.models_dir,
+                auto_tune=conf.auto_tune,
+                prompt_cache=conf.prompt_cache,
+                uses_swa=bool(uses_sliding_window_attention(primary)),
+                fixed_keys=bench_locked,
+                fixed_values=pinned,
+                groups=b_opts.groups,
+                n_prompt=b_opts.n_prompt,
+                n_gen=b_opts.n_gen,
+                repetitions=b_opts.repetitions,
+                timeout_seconds=b_opts.timeout_seconds,
+                progress_cb=info,
+            )
+        finally:
+            http_logger.setLevel(saved_level)
         if bench_reports is not None:
             bench_reports.append(bench_report)
         if not bench_report.verified:
@@ -1567,7 +1581,7 @@ def tune(
         typer.Option(
             "--bench-gen",
             min=16,
-            help="Generated token count for decode throughput measurement (default: 64).",
+            help="Maximum output tokens for decode throughput measurement (default: 64).",
         ),
     ] = None,
     bench_reps: Annotated[
@@ -1575,7 +1589,7 @@ def tune(
         typer.Option(
             "--bench-reps",
             min=1,
-            help="Request repetitions per llama-server trial configuration (default: 1).",
+            help="Requests per trial (default: 1, at least 3 during verification).",
         ),
     ] = None,
     bench_timeout: Annotated[

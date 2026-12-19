@@ -111,7 +111,7 @@ drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon M
 | `--bench` | Empirically benchmark GGUF model parameters directly on `llama-server` using a harness-shaped prompt to find faster, VRAM-safe settings. |
 | `--bench-wait SECONDS` | Wait up to this long before each benchmark for the configured Drove server to have no loaded models or active requests. Default `0` skips the check. |
 | `--bench-vars GROUPS` | Comma-separated variable groups to sweep (`moe`, `load`, `kv`, `batch`, `threads`, `moe_cache`, or `all`; default `all`). |
-| `--bench-prompt N` / `--bench-gen N` / `--bench-reps N` | Target prompt tokens (default `512`), generated tokens (default `64`), and request repetitions per trial (default `1`) for `--bench`. |
+| `--bench-prompt N` / `--bench-gen N` / `--bench-reps N` | Target prompt tokens (default `512`), maximum output tokens (default `64`), and repetitions per trial (default `1`, at least `3` for verification). |
 | `--bench-timeout SECONDS` | Timeout per benchmark subprocess invocation in seconds (default `600`, minimum `30`). |
 | `--bench-output PATH` | Write structured JSON benchmark results to `PATH`. |
 | `--keep-loaded` | Host mode only: set `idle_timeout_seconds = 0` so loaded models stay warm until evicted. |
@@ -133,10 +133,11 @@ underlying MoE, PLE/Engram, MTP, `--fit`, and MLX heuristics.
 
 ### Benchmark a GGUF model
 
-Drove benchmarks GGUF models directly against `llama-server` using the same
-flags it serves with (including `--mmproj`, `--ple`, `--model-draft`,
-`--swa-full`, and `--ctx-size`), so candidates that would run out of VRAM in
-production are rejected during tuning. Run `drove models list` and replace
+Drove benchmarks GGUF models on `llama-server` with the serving configuration
+for companion models, GPU placement, context and cache settings. It passes
+recognized tuning overrides from `extra_args` and excludes arbitrary arguments
+such as credentials and listener settings. Trials that run out of memory are
+rejected. Run `drove models list` and replace
 `qwen4` below with the name of an installed GGUF model.
 
 ```bash
@@ -158,9 +159,9 @@ The JSON report lists sweeps that measured a baseline and at least one
 successful alternative in `completed_groups`. If every requested sweep fails
 or is skipped, or end-to-end verification fails, `verified` is false and the
 command exits with an error without writing settings for that model.
-A partial run can still verify improvements from completed groups. A slower
-combined candidate keeps the profile baseline. Repeat `--fix` to hold more settings constant. Without `--apply`,
-the run previews changes and leaves model settings untouched.
+A partial run can still verify improvements from completed groups. Repeat
+`--fix` to hold more settings constant. Without `--apply`, the run previews
+changes and leaves model settings untouched.
 
 The baseline includes the tuning profile and fixed values. Each sweep starts
 from the previous winner. Memory estimates, fixed parameters and runtime
@@ -173,16 +174,24 @@ placement with full CPU expert offload plus GPU caching when memory allows.
 Use `--fix n_cpu_moe` to preserve partial placement. The report explains when
 that constraint prevents a cache comparison.
 
-Each trial starts `llama-server` on an ephemeral localhost port, waits for
-`/health`, and sends a deterministic harness-shaped `/v1/chat/completions`
-request (coding guidelines, tool definitions when context allows,
-`temperature=0`, `cache_prompt=false`, `ignore_eos=true`) to read exact
-`timings` (`prompt_per_second` and `predicted_per_second`). Identical
-configurations are cached across stages so the baseline and final verification
-do not reload the model unnecessarily. The effective tokens per second estimate
-uses the profile's prompt and generation mix. For `auto`, that means 2,048 input
-tokens and 256 output tokens. Compare the separate generation rates for
-streaming speed.
+Each trial starts `llama-server` on an ephemeral localhost port and waits for
+`/health`. Drove reads the per-slot context from `/props` and measures the
+rendered prompt with `/apply-template` and `/tokenize`. The server must support
+these endpoints. Drove reserves room for generation and includes the coding
+guidelines and tool schemas when they fit the input target. Use
+`--bench-prompt 3072` to try a longer prompt with tools. Requests use
+`temperature=0` and `cache_prompt=false`. Only requests without tools use
+`ignore_eos=true`, since tool grammars may require an end token. Trials with
+fewer than 16 generated tokens are rejected. The JSON trials include the
+actual input and output token counts in `prompt_n` and `predicted_n`.
+
+Drove scores each configuration using both prompt processing and generation
+rates from `/v1/chat/completions`. The `auto` profile estimates time for
+2,048 input tokens and 256 output tokens. Identical commands share results
+during the sweeps. Final verification restarts the baseline and any changed
+configuration, taking the median rates over at least three new requests each.
+Drove keeps the baseline unless the combined change improves the score by
+more than 1.5%.
 
 ## Chat model selection
 

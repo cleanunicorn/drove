@@ -18,14 +18,13 @@ import psutil
 
 from drove.gguf import GGUFModelProfile
 from drove.hardware import HardwareProfile, LlamaServerCapabilities, _gguf_kv_bits
+from drove.llama_args import llama_server_args
 from drove.model_config import (
     _DROVE_ONLY_FIELDS,
     ModelConfig,
     Workload,
     coerce_model_config_value,
-    resolve_model_relative_paths,
 )
-from drove.model_store import resolve_draft_model
 from drove.project_context import CODING_GUIDELINES
 from drove.startup_errors import diagnose_startup_failure
 from drove.tools import TOOL_DEFINITIONS
@@ -139,6 +138,8 @@ class ServerTrialResult:
     pp_tps: float
     tg_tps: float
     error: str | None = None
+    prompt_n: int | None = None
+    predicted_n: int | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,8 @@ class BenchTrial:
     is_baseline: bool = False
     is_winner: bool = False
     error: str | None = None
+    prompt_n: int | None = None
+    predicted_n: int | None = None
 
 
 @dataclass(frozen=True)
@@ -362,6 +365,18 @@ def _preferred_cpu_mask(hw: HardwareProfile, settings: Mapping[str, Any]) -> str
     return None
 
 
+# Parsed placement options without typed ModelConfig fields. Never replay arbitrary
+# extra_args (they can contain credentials, listeners, and other private options).
+_RUNTIME_FLAGS = {
+    "device": "--device",
+    "split_mode": "--split-mode",
+    "kv_unified_per_slot": "--kv-unified-per-slot",
+    "device_draft": "--device-draft",
+    "cache_type_k_draft": "--cache-type-k-draft",
+    "cache_type_v_draft": "--cache-type-v-draft",
+}
+
+
 def build_llama_server_command(
     server_bin: str,
     model_path: Path,
@@ -376,48 +391,26 @@ def build_llama_server_command(
 ) -> list[str]:
     """Build a ``llama-server`` command matching :class:`ServerManager` flag-for-flag."""
     cfg_dict = {k: v for k, v in settings.items() if k in _SERVER_CONFIG_FIELDS and v is not None}
-    model_cfg = ModelConfig(**cfg_dict)
-
-    if model_cfg.mmproj:
-        resolved_mmproj = resolve_model_relative_paths(
-            model_path, (model_cfg.mmproj,), models_dir=models_dir
-        )[0]
-        model_cfg = model_cfg.model_copy(update={"mmproj": str(resolved_mmproj)})
-    if model_cfg.ple:
-        resolved_ple = resolve_model_relative_paths(
-            model_path, model_cfg.ple, models_dir=models_dir
-        )
-        model_cfg = model_cfg.model_copy(update={"ple": [str(p) for p in resolved_ple]})
-    if model_cfg.model_draft:
-        draft_root = models_dir if models_dir is not None else model_path.parent
-        draft_path = resolve_draft_model(draft_root, model_path, model_cfg.model_draft)
-        draft_updates: dict[str, Any] = {"model_draft": str(draft_path)}
-        if (
-            model_cfg.n_gpu_layers_draft is None
-            and model_cfg.n_gpu_layers is not None
-            and model_cfg.n_gpu_layers != 0
-        ):
-            draft_updates["n_gpu_layers_draft"] = model_cfg.n_gpu_layers
-        model_cfg = model_cfg.model_copy(update=draft_updates)
-
-    if prompt_cache and uses_swa and model_cfg.swa_full is None:
-        model_cfg = model_cfg.model_copy(update={"swa_full": True})
-
-    cmd = [
-        server_bin,
-        "--model",
-        str(model_path),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-    ]
-    if auto_tune and model_cfg.cpu_mask is None and model_cfg.cpu_strict is None:
-        auto_mask = _preferred_cpu_mask(hw, settings)
-        if auto_mask is not None:
-            cmd.extend(["--cpu-mask", auto_mask, "--cpu-strict", "1"])
-    cmd.extend(model_cfg.to_llama_args())
-    return cmd
+    extra: list[str] = []
+    for key, flag in _RUNTIME_FLAGS.items():
+        if settings.get(key) is not None:
+            extra.extend((flag, str(settings[key])))
+    for key in ("kv_unified", "jinja"):
+        if settings.get(key) is not None:
+            prefix = "--" if settings[key] else "--no-"
+            extra.append(prefix + key.replace("_", "-"))
+    args = llama_server_args(
+        model_path,
+        ModelConfig(**cfg_dict, extra_args=extra),
+        models_dir=models_dir or model_path.parent,
+        hardware=hw,
+        host="127.0.0.1",
+        port=port,
+        auto_tune=auto_tune,
+        prompt_cache=prompt_cache,
+        uses_swa=uses_swa,
+    )
+    return [server_bin, *args]
 
 
 def build_harness_benchmark_payload(
@@ -426,48 +419,108 @@ def build_harness_benchmark_payload(
     n_gen: int = 64,
     ctx_size: int = 8192,
     include_tools: bool = True,
+    count_tokens: Callable[[dict[str, Any]], int] | None = None,
 ) -> dict[str, Any]:
-    """Build a deterministic harness-shaped ``/v1/chat/completions`` request payload.
-
-    Uses Drove's real coding guidelines and tool schemas (when the context window
-    has headroom) so MoE expert routing and prefill work mirror ``drove chat``.
-    """
+    """Fit the rendered prompt and completion in one slot, including template overhead."""
     max_tokens = max(16, n_gen)
-    # Leave room for chat template overhead and generation inside ctx_size.
-    budget_tokens = max(128, ctx_size - max_tokens - 256)
-    target_tokens = min(max(128, n_prompt), budget_tokens)
+    target = min(n_prompt, ctx_size - max_tokens - 1)
+    if target < 1:
+        raise ValueError(
+            f"No room for a prompt in a {ctx_size}-token slot with {max_tokens} output tokens"
+        )
 
-    # Full tool definitions are ~1.5k tokens; include them when context comfortably fits.
-    use_tools = include_tools and ctx_size >= 4096 and budget_tokens >= 2048
-    system_text = (
-        CODING_GUIDELINES if budget_tokens >= 1024 else "You are a helpful coding assistant."
+    def payload_for(system: str, user: str, tools: bool) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": "drove-bench",
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": False,
+            "cache_prompt": False,
+        }
+        if tools:
+            # llama-server rejects banning EOG tokens when tools install a grammar.
+            payload["tools"] = TOOL_DEFINITIONS
+        else:
+            payload["ignore_eos"] = True
+        return payload
+
+    def size(payload: dict[str, Any]) -> int:
+        if count_tokens is not None:
+            return count_tokens(payload)
+        # Approximation for offline previews and injected runners only.
+        chars = sum(len(m["content"]) for m in payload["messages"])
+        return 16 + chars // 4 + (1500 if "tools" in payload else 0)
+
+    system = CODING_GUIDELINES
+    user = _HARNESS_CODE_CONTEXT
+    tools = include_tools and target >= 2048
+    if tools and size(payload_for(system, user, True)) > target:
+        tools = False
+    if not tools and size(payload_for(system, user, False)) > target:
+        system = "You are a helpful coding assistant."
+
+    # Keep the largest fitting prefix. Tokenize the complete chat template, since
+    # characters per token and the overhead of tool definitions are model-specific.
+    text = user + _HARNESS_PADDING_BLOCK * (target * 6 // len(_HARNESS_PADDING_BLOCK) + 1)
+    lo, hi = 1, len(text)
+    best = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = payload_for(system, text[:mid], tools)
+        count = size(candidate)
+        if count > target:
+            hi = mid - 1
+        else:
+            best = candidate
+            if count == target:
+                break
+            lo = mid + 1
+    if best is None:
+        raise ValueError(f"Chat template and prompt do not fit the {target}-token input budget")
+    return best
+
+
+def _server_payload(
+    client: httpx.Client, deadline: float, n_prompt: int, n_gen: int
+) -> dict[str, Any]:
+    """Use the loaded server's post-fit slot limit and actual chat tokenizer."""
+
+    def request(path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("Timed out sizing the benchmark prompt")
+        response = client.request(
+            "GET" if body is None else "POST", path, json=body, timeout=remaining
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid response from {path}")
+        return data
+
+    settings = request("/props").get("default_generation_settings")
+    ctx = settings.get("n_ctx") if isinstance(settings, dict) else None
+    if type(ctx) is not int or ctx <= 0:
+        raise ValueError("Missing per-slot context size in /props")
+
+    def count_tokens(payload: dict[str, Any]) -> int:
+        prompt = request("/apply-template", payload).get("prompt")
+        if not isinstance(prompt, str):
+            raise ValueError("Missing rendered prompt in /apply-template")
+        tokens = request(
+            "/tokenize", {"content": prompt, "add_special": True, "parse_special": True}
+        ).get("tokens")
+        if not isinstance(tokens, list) or not tokens:
+            raise ValueError("Missing prompt tokens in /tokenize")
+        return len(tokens)
+
+    return build_harness_benchmark_payload(
+        n_prompt=n_prompt, n_gen=n_gen, ctx_size=ctx, count_tokens=count_tokens
     )
-    user_text = _HARNESS_CODE_CONTEXT
-
-    # Approximate ~4 chars/token to expand user context up to target_tokens when requested.
-    approx_used = (len(system_text) + len(user_text)) // 4 + (1500 if use_tools else 0)
-    if target_tokens > approx_used:
-        pad_tokens = target_tokens - approx_used
-        block_tokens = max(1, len(_HARNESS_PADDING_BLOCK) // 4)
-        repeats = min(128, pad_tokens // block_tokens)
-        if repeats > 0:
-            user_text = user_text + (_HARNESS_PADDING_BLOCK * repeats)
-
-    payload: dict[str, Any] = {
-        "model": "drove-bench",
-        "messages": [
-            {"role": "system", "content": system_text},
-            {"role": "user", "content": user_text},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "stream": False,
-        "cache_prompt": False,
-        "ignore_eos": True,
-    }
-    if use_tools:
-        payload["tools"] = TOOL_DEFINITIONS
-    return payload
 
 
 def parse_server_timings(data: Mapping[str, Any]) -> tuple[float, float] | None:
@@ -536,7 +589,8 @@ ServerRunnerFn = Callable[[list[str], dict[str, Any], int, float], ServerTrialRe
 
 def _default_server_runner(
     cmd: list[str],
-    payload: dict[str, Any],
+    n_prompt: int,
+    n_gen: int,
     repetitions: int,
     timeout_seconds: float,
 ) -> ServerTrialResult:
@@ -555,7 +609,7 @@ def _default_server_runner(
                 stderr=subprocess.STDOUT,
                 text=True,
             )
-            with httpx.Client(trust_env=False) as client:
+            with httpx.Client(base_url=base_url, trust_env=False) as client:
                 # 1. Wait until llama-server finishes loading model, mmproj, KV, and MoE cache.
                 while True:
                     rc = proc.poll()
@@ -575,6 +629,10 @@ def _default_server_runner(
                     time.sleep(0.25)
 
                 # 2. Measure harness-shaped /v1/chat/completions request(s).
+                try:
+                    payload = _server_payload(client, deadline, n_prompt, n_gen)
+                except (httpx.HTTPError, ValueError) as exc:
+                    return ServerTrialResult(0.0, 0.0, f"Cannot size benchmark prompt: {exc}")
                 pp_samples: list[float] = []
                 tg_samples: list[float] = []
                 reps = max(1, repetitions)
@@ -605,13 +663,21 @@ def _default_server_runner(
                         return ServerTrialResult(
                             0.0, 0.0, "missing timings in llama-server response"
                         )
+                    timings = body["timings"]
+                    prompt_n = timings.get("prompt_n")
+                    predicted_n = timings.get("predicted_n")
+                    if type(prompt_n) is not int or prompt_n <= 0:
+                        return ServerTrialResult(0.0, 0.0, "missing prompt token count")
+                    if type(predicted_n) is not int or predicted_n < 16:
+                        return ServerTrialResult(0.0, 0.0, "fewer than 16 generated tokens")
                     pp_samples.append(parsed[0])
                     tg_samples.append(parsed[1])
 
                 return ServerTrialResult(
                     statistics.median(pp_samples),
                     statistics.median(tg_samples),
-                    None,
+                    prompt_n=prompt_n,
+                    predicted_n=predicted_n,
                 )
         except OSError as exc:
             return ServerTrialResult(0.0, 0.0, str(exc))
@@ -800,24 +866,6 @@ def _format_params_label(params: Mapping[str, Any]) -> str:
     return ", ".join(parts)
 
 
-def _freeze_value(value: Any) -> Any:
-    if isinstance(value, list):
-        return tuple(_freeze_value(v) for v in value)
-    if isinstance(value, dict):
-        return tuple(sorted((k, _freeze_value(v)) for k, v in value.items()))
-    return value
-
-
-def _config_cache_key(cfg: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
-    return tuple(
-        sorted(
-            (k, _freeze_value(v))
-            for k, v in cfg.items()
-            if k in _SERVER_CONFIG_FIELDS and v is not None
-        )
-    )
-
-
 @dataclass
 class _BenchmarkRun:
     """Inputs, evolving settings, and trial cache shared by all sweeps."""
@@ -838,14 +886,14 @@ class _BenchmarkRun:
     repetitions: int
     timeout_seconds: float
     available_ram_bytes: int | None
-    runner: ServerRunnerFn
+    runner: ServerRunnerFn | None
     progress_cb: Callable[[str], None] | None
     working: dict[str, Any]
     locked: set[str]
     notes: list[str] = field(default_factory=list)
     stages: list[BenchStageSummary] = field(default_factory=list)
     reasons: dict[str, str] = field(default_factory=dict)
-    _cache: dict[tuple[tuple[str, Any], ...], ServerTrialResult] = field(default_factory=dict)
+    _cache: dict[tuple[str, ...], ServerTrialResult] = field(default_factory=dict)
 
     @property
     def effective_ctx(self) -> int:
@@ -893,17 +941,9 @@ class _BenchmarkRun:
         self,
         cfg: Mapping[str, Any],
         *,
-        n_prompt: int | None = None,
+        verify: bool = False,
     ) -> ServerTrialResult:
-        """Measure *cfg* on ``llama-server`` with a harness-shaped prompt (cached)."""
-        prompt_tokens = self.n_prompt if n_prompt is None else n_prompt
-        cache_key: tuple[tuple[str, Any], ...] = (
-            *_config_cache_key(cfg),
-            ("_n_prompt", prompt_tokens),
-        )
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
+        """Reuse identical commands within the sweep, then remeasure finalists."""
         cmd = build_llama_server_command(
             self.llama_server_bin,
             self.model_path,
@@ -915,19 +955,22 @@ class _BenchmarkRun:
             prompt_cache=self.prompt_cache,
             uses_swa=self.uses_swa,
         )
-        ctx = int(
-            cfg.get("ctx_size")
-            or cfg.get("fit_ctx")
-            or self.profile.metadata.context_length
-            or 8192
-        )
-        payload = build_harness_benchmark_payload(
-            n_prompt=prompt_tokens,
-            n_gen=self.n_gen,
-            ctx_size=ctx,
-        )
-        result = self.runner(cmd, payload, self.repetitions, self.timeout_seconds)
-        self._cache[cache_key] = result
+        cache_key = tuple(cmd)
+        if not verify and cache_key in self._cache:
+            return self._cache[cache_key]
+
+        repetitions = max(3, self.repetitions) if verify else self.repetitions
+        if self.runner is None:
+            result = _default_server_runner(
+                cmd, self.n_prompt, self.n_gen, repetitions, self.timeout_seconds
+            )
+        else:
+            payload = build_harness_benchmark_payload(
+                n_prompt=self.n_prompt, n_gen=self.n_gen, ctx_size=self.effective_ctx
+            )
+            result = self.runner(cmd, payload, repetitions, self.timeout_seconds)
+        if not verify:
+            self._cache[cache_key] = result
         return result
 
 
@@ -978,6 +1021,8 @@ def _sweep_moe(run: _BenchmarkRun) -> None:
                 score=sc,
                 is_baseline=(idx == 0),
                 error=res.error,
+                prompt_n=res.prompt_n,
+                predicted_n=res.predicted_n,
             )
         )
         if idx == 0 and res.error is not None:
@@ -1098,6 +1143,8 @@ def _sweep_load(run: _BenchmarkRun) -> None:
                 score=sc,
                 is_baseline=(idx == 0),
                 error=res.error,
+                prompt_n=res.prompt_n,
+                predicted_n=res.predicted_n,
             )
         )
         if idx == 0 and res.error is not None:
@@ -1229,6 +1276,8 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
                 score=sc,
                 is_baseline=(idx == 0),
                 error=res.error,
+                prompt_n=res.prompt_n,
+                predicted_n=res.predicted_n,
             )
         )
         if idx == 0 and res.error is not None:
@@ -1277,345 +1326,157 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
     )
 
 
+@dataclass
+class _ScoredSweep:
+    """Compare complete, runnable settings against one unchanged stage baseline."""
+
+    run: _BenchmarkRun
+    stage: str
+    keys: tuple[str, ...]
+    trials: list[BenchTrial] = field(default_factory=list)
+    winner: int = 0
+
+    def measure(self, **changes: Any) -> BenchTrial:
+        params = {k: self.run.working[k] for k in self.keys if k in self.run.working}
+        params.update({k: v for k, v in changes.items() if k not in self.run.locked})
+        for trial in self.trials:
+            if trial.params == params:
+                return trial
+        res = self.run.server_point({**self.run.working, **params})
+        score = (
+            score_throughput(res.pp_tps, res.tg_tps, self.run.workload) if not res.error else 0.0
+        )
+        trial = BenchTrial(
+            stage=self.stage,
+            runner="llama-server",
+            params=params,
+            label=_format_params_label(params),
+            pp_tps=res.pp_tps,
+            tg_tps=res.tg_tps,
+            score=score,
+            is_baseline=not self.trials,
+            error=res.error,
+            prompt_n=res.prompt_n,
+            predicted_n=res.predicted_n,
+        )
+        self.trials.append(trial)
+        # Apply the noise threshold once against the baseline. After that, rank
+        # all qualifying candidates by the same end-to-end objective.
+        if score > self.trials[0].score * (1 + MIN_RELATIVE_GAIN) and score > self.best.score:
+            self.winner = len(self.trials) - 1
+        return trial
+
+    @property
+    def best(self) -> BenchTrial:
+        return self.trials[self.winner]
+
+    def finish(self) -> None:
+        if len(self.trials) < 2:
+            return
+        base, best = self.trials[0], self.best
+        updates = {k: v for k, v in best.params.items() if self.run.working.get(k) != v}
+        for key, value in updates.items():
+            if value is None:
+                self.run.working.pop(key, None)
+                self.run.reasons.pop(key, None)
+            else:
+                self.run.working[key] = value
+                self.run.reasons[key] = f"llama-server: {key}={value} ({best.score:.1f} eff tok/s)"
+        self.run.stages.append(
+            BenchStageSummary(
+                stage=self.stage,
+                runner="llama-server",
+                baseline_label=base.label,
+                winner_label=best.label,
+                baseline_pp_tps=base.pp_tps,
+                baseline_tg_tps=base.tg_tps,
+                baseline_score=base.score,
+                winner_pp_tps=best.pp_tps,
+                winner_tg_tps=best.tg_tps,
+                winner_score=best.score,
+                updates=updates,
+                trials=tuple(replace(t, is_winner=t is best) for t in self.trials),
+            )
+        )
+
+
 def _sweep_batch(run: _BenchmarkRun) -> None:
     if {"batch_size", "ubatch_size"} <= run.locked:
         return
     cur_b = int(run.working.get("batch_size") or (2048 if run.is_gpu else 1024))
     cur_ub = int(run.working.get("ubatch_size") or (512 if run.is_gpu else 256))
     max_b = min(run.effective_ctx, 4096 if run.is_gpu else 2048)
-
     ub_pool = (256, 512, 1024) if run.is_gpu else (128, 256, 512)
     b_pool = (1024, 2048, 4096) if run.is_gpu else (512, 1024, 2048)
 
-    pairs: list[tuple[int, int]] = [(cur_b, cur_ub)]
+    run.notify("Benchmarking batch & ubatch sizes ...")
+    sweep = _ScoredSweep(run, "batch", ("batch_size", "ubatch_size"))
+    baseline = sweep.measure()
+    if baseline.error:
+        run.notes.append(f"Batch-size sweep skipped ({baseline.error}).")
+        return
     if "ubatch_size" not in run.locked:
         for ub in ub_pool:
-            if ub <= cur_b and (cur_b, ub) not in pairs:
-                pairs.append((cur_b, ub))
+            if ub <= cur_b and ub != cur_ub:
+                sweep.measure(ubatch_size=ub)
     if "batch_size" not in run.locked:
         for b in b_pool:
-            if cur_ub <= b <= max_b and (b, cur_ub) not in pairs:
-                pairs.append((b, cur_ub))
-
-    if len(pairs) <= 1:
-        return
-    run.notify(f"Benchmarking batch & ubatch sizes ({len(pairs)} configs) ...")
-
-    trials: list[BenchTrial] = []
-    winner_idx = 0
-    best_pair = (cur_b, cur_ub)
-
-    for idx, (b, ub) in enumerate(pairs):
-        cand = {**run.working, "batch_size": b, "ubatch_size": ub}
-        res = run.server_point(cand)
-        sc = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
-        trials.append(
-            BenchTrial(
-                stage="batch",
-                runner="llama-server",
-                label=f"batch_size={b}, ubatch_size={ub}",
-                params={"batch_size": b, "ubatch_size": ub},
-                pp_tps=res.pp_tps,
-                tg_tps=res.tg_tps,
-                score=sc,
-                is_baseline=(idx == 0),
-                error=res.error,
-            )
-        )
-        if idx == 0 and res.error is not None:
-            run.notes.append(f"Batch-size sweep skipped ({res.error}).")
-            return
-        if res.pp_tps > trials[winner_idx].pp_tps * (1.0 + MIN_RELATIVE_GAIN):
-            winner_idx = idx
-            best_pair = (b, ub)
-
-    base_t, win_t = trials[0], trials[winner_idx]
-    updates: dict[str, Any] = {}
-    if best_pair[0] != cur_b and "batch_size" not in run.locked:
-        updates["batch_size"] = best_pair[0]
-        run.working["batch_size"] = best_pair[0]
-        run.reasons["batch_size"] = (
-            f"llama-server: batch_size={best_pair[0]} ({win_t.pp_tps:.1f} pp tok/s)"
-        )
-    if best_pair[1] != cur_ub and "ubatch_size" not in run.locked:
-        updates["ubatch_size"] = best_pair[1]
-        run.working["ubatch_size"] = best_pair[1]
-        run.reasons["ubatch_size"] = (
-            f"llama-server: ubatch_size={best_pair[1]} ({win_t.pp_tps:.1f} pp tok/s)"
-        )
-    run.stages.append(
-        BenchStageSummary(
-            stage="batch",
-            runner="llama-server",
-            baseline_label=base_t.label,
-            winner_label=win_t.label,
-            baseline_pp_tps=base_t.pp_tps,
-            baseline_tg_tps=base_t.tg_tps,
-            baseline_score=base_t.score,
-            winner_pp_tps=win_t.pp_tps,
-            winner_tg_tps=win_t.tg_tps,
-            winner_score=win_t.score,
-            updates=updates,
-            trials=tuple(replace(t, is_winner=i == winner_idx) for i, t in enumerate(trials)),
-        )
-    )
+            if cur_ub <= b <= max_b and b != cur_b:
+                sweep.measure(batch_size=b)
+    sweep.finish()
 
 
 def _sweep_threads(run: _BenchmarkRun) -> None:
-    if {"threads", "threads_batch", "cpu_mask", "cpu_strict", "poll"} <= run.locked:
+    keys = ("threads", "threads_batch", "cpu_mask", "cpu_strict", "poll")
+    if set(keys) <= run.locked:
         return
+    sweep = _ScoredSweep(run, "threads", keys)
+    baseline = sweep.measure()
+    if baseline.error:
+        run.notes.append(f"Thread sweep skipped ({baseline.error}).")
+        return
+
     cur_t = int(run.working.get("threads") or run.hw.perf_cores or 4)
     cur_tb = int(run.working.get("threads_batch") or cur_t)
-    t_cands = (
-        [cur_t]
-        if {"threads", "threads_batch"} <= run.locked
-        else sorted({cur_tb, *_candidate_thread_counts(run.hw, cur_t)})
-    )
-
-    trials_list: list[BenchTrial] = []
-    stage_updates: dict[str, Any] = {}
-    base_res = run.server_point(run.working)
-    if base_res.error is not None:
-        run.notes.append(f"Thread sweep skipped ({base_res.error}).")
-        return
-    base_pp_t, base_tg_t = base_res.pp_tps, base_res.tg_tps
-    win_pp_t, win_tg_t = base_pp_t, base_tg_t
-
-    # Sub-step 1: sweep thread counts (testing threads=nt, threads_batch=nt for each).
-    if len(t_cands) > 1:
-        run.notify(f"Benchmarking thread counts ({', '.join(map(str, t_cands))}) ...")
-        best_t, best_tb = cur_t, cur_tb
-        best_tg, best_pp = base_tg_t, base_pp_t
-        for nt in t_cands:
-            cand = dict(run.working)
-            cand["threads"] = nt
-            cand["threads_batch"] = nt
-            if nt > len(run.hw.preferred_cpus or ()) and not (
-                {"cpu_mask", "cpu_strict"} & run.locked
-            ):
-                cand["cpu_strict"] = 0
-                cand.pop("cpu_mask", None)
-            res = run.server_point(cand)
-            sc = (
-                score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
-            )
-            trials_list.append(
-                BenchTrial(
-                    stage="threads",
-                    runner="llama-server",
-                    label=f"threads={nt}",
-                    params={"threads": nt, "threads_batch": nt},
-                    pp_tps=res.pp_tps,
-                    tg_tps=res.tg_tps,
-                    score=sc,
-                    is_baseline=(nt == cur_t and cur_t == cur_tb),
-                    error=res.error,
-                )
-            )
-            if res.error is None:
-                if "threads" not in run.locked and res.tg_tps > best_tg * (1.0 + MIN_RELATIVE_GAIN):
-                    best_t = nt
-                    best_tg = res.tg_tps
-                if "threads_batch" not in run.locked and res.pp_tps > best_pp * (
-                    1.0 + MIN_RELATIVE_GAIN
-                ):
-                    best_tb = nt
-                    best_pp = res.pp_tps
-
-        if best_t != cur_t and "threads" not in run.locked:
-            stage_updates["threads"] = best_t
-            run.working["threads"] = best_t
-            run.reasons["threads"] = (
-                f"llama-server: {best_t} decode threads ({best_tg:.1f} tg tok/s)"
-            )
-        if best_tb != cur_tb and "threads_batch" not in run.locked:
-            stage_updates["threads_batch"] = best_tb
-            run.working["threads_batch"] = best_tb
-            run.reasons["threads_batch"] = (
-                f"llama-server: {best_tb} batch threads ({best_pp:.1f} pp tok/s)"
-            )
-        if best_t != best_tb and (best_t != cur_t or best_tb != cur_tb):
-            # Verify the split (threads, threads_batch) pair directly.
-            split_res = run.server_point(run.working)
-            if split_res.error is None:
-                win_pp_t, win_tg_t = split_res.pp_tps, split_res.tg_tps
-            else:
-                # Revert unverified split if llama-server rejected it.
-                for key, prev in (("threads", cur_t), ("threads_batch", cur_tb)):
-                    if key in stage_updates:
-                        stage_updates.pop(key, None)
-                        run.working[key] = prev
-                        run.reasons.pop(key, None)
-        else:
-            win_pp_t, win_tg_t = best_pp, best_tg
-
-    # Sub-step 2: sweep poll level and CPU affinity sequentially (avoids Cartesian reloads).
-    eff_t = int(run.working.get("threads") or cur_t)
-    eff_tb = int(run.working.get("threads_batch") or cur_tb)
-    cur_poll = int(run.working["poll"]) if run.working.get("poll") is not None else 50
-    poll_cands = [] if "poll" in run.locked else [p for p in (0, 50, 100) if p != cur_poll]
-
-    can_use_pref_mask = (
-        run.hw.is_linux
-        and bool(run.hw.preferred_cpus)
-        and max(eff_t, eff_tb) <= len(run.hw.preferred_cpus)
-    )
-    pref_hex = (
-        hex(sum(1 << cpu for cpu in run.hw.preferred_cpus)) if run.hw.preferred_cpus else "0x0"
-    )
-    cur_auto_mask = _preferred_cpu_mask(run.hw, run.working)
-    cur_mask_norm = _normalize_mask(run.working.get("cpu_mask") or cur_auto_mask or "0x0")
-    cur_strict = (
-        int(run.working["cpu_strict"])
-        if run.working.get("cpu_strict") is not None
-        else (1 if cur_mask_norm != "0x0" else 0)
-    )
-
-    affinity_alts: list[tuple[str, int]] = []
-    if not ({"cpu_mask", "cpu_strict"} & run.locked):
-        if (cur_mask_norm, cur_strict) != ("0x0", 0):
-            affinity_alts.append(("0x0", 0))
-        if can_use_pref_mask and (cur_mask_norm, cur_strict) != (pref_hex, 1):
-            affinity_alts.append((pref_hex, 1))
-
-    if poll_cands or affinity_alts:
-        run.notify("Benchmarking CPU affinity and thread polling ...")
-        cur_res = run.server_point(run.working)
-        cur_sc = (
-            score_throughput(cur_res.pp_tps, cur_res.tg_tps, run.workload)
-            if cur_res.error is None
-            else 0.0
-        )
-        if not trials_list:
-            trials_list.append(
-                BenchTrial(
-                    stage="threads",
-                    runner="llama-server",
-                    label=f"mask={cur_mask_norm}, strict={cur_strict}, poll={cur_poll}",
-                    params={"cpu_mask": cur_mask_norm, "cpu_strict": cur_strict, "poll": cur_poll},
-                    pp_tps=cur_res.pp_tps,
-                    tg_tps=cur_res.tg_tps,
-                    score=cur_sc,
-                    is_baseline=True,
-                    error=cur_res.error,
-                )
-            )
-
-        best_sc = cur_sc
-        best_poll = cur_poll
-        for poll_val in poll_cands:
-            cand = {**run.working, "poll": poll_val}
-            res = run.server_point(cand)
-            sc = (
-                score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
-            )
-            trials_list.append(
-                BenchTrial(
-                    stage="threads",
-                    runner="llama-server",
-                    label=f"poll={poll_val}",
-                    params={"poll": poll_val},
-                    pp_tps=res.pp_tps,
-                    tg_tps=res.tg_tps,
-                    score=sc,
-                    error=res.error,
-                )
-            )
-            if sc > best_sc * (1.0 + MIN_RELATIVE_GAIN):
-                best_sc = sc
-                best_poll = poll_val
-                win_pp_t, win_tg_t = res.pp_tps, res.tg_tps
-
-        if best_poll != cur_poll and "poll" not in run.locked:
-            stage_updates["poll"] = best_poll
-            run.working["poll"] = best_poll
-            run.reasons["poll"] = f"llama-server: poll={best_poll} ({best_sc:.1f} eff tok/s)"
-
-        for mask_val, strict_val in affinity_alts:
-            cand = dict(run.working)
-            if strict_val == 0:
-                cand["cpu_strict"] = 0
-                cand.pop("cpu_mask", None)
-            else:
-                cand["cpu_mask"] = mask_val
-                cand["cpu_strict"] = 1
-            res = run.server_point(cand)
-            sc = (
-                score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
-            )
-            trials_list.append(
-                BenchTrial(
-                    stage="threads",
-                    runner="llama-server",
-                    label=f"mask={mask_val}, strict={strict_val}",
-                    params={"cpu_mask": mask_val, "cpu_strict": strict_val},
-                    pp_tps=res.pp_tps,
-                    tg_tps=res.tg_tps,
-                    score=sc,
-                    error=res.error,
-                )
-            )
-            if sc > best_sc * (1.0 + MIN_RELATIVE_GAIN):
-                best_sc = sc
-                win_pp_t, win_tg_t = res.pp_tps, res.tg_tps
-                if strict_val == 0:
-                    stage_updates["cpu_strict"] = 0
-                    stage_updates["cpu_mask"] = None
-                    run.working["cpu_strict"] = 0
-                    run.working.pop("cpu_mask", None)
-                    run.reasons["cpu_strict"] = (
-                        f"llama-server: OS thread scheduling outperformed strict pinning "
-                        f"({res.tg_tps:.1f} tg tok/s)"
+    if not {"threads", "threads_batch"} <= run.locked:
+        counts = sorted({cur_tb, *_candidate_thread_counts(run.hw, cur_t)})
+        run.notify(f"Benchmarking thread counts ({', '.join(map(str, counts))}) ...")
+        for nt in counts:
+            sweep.measure(threads=nt, threads_batch=nt)
+        # Separate prefill and decode peaks suggest a split to try. Only a
+        # measured pair can win, including when one of the counts is fixed.
+        if not {"threads", "threads_batch"} & run.locked:
+            valid = [trial for trial in sweep.trials if trial.score > 0]
+            if valid:
+                decode = max(valid, key=lambda t: t.tg_tps)
+                prefill = max(valid, key=lambda t: t.pp_tps)
+                if decode is not prefill:
+                    sweep.measure(
+                        threads=decode.params.get("threads", cur_t),
+                        threads_batch=prefill.params.get("threads_batch", cur_tb),
                     )
-                else:
-                    stage_updates["cpu_mask"] = mask_val
-                    stage_updates["cpu_strict"] = 1
-                    run.working["cpu_mask"] = mask_val
-                    run.working["cpu_strict"] = 1
-                    run.reasons["cpu_mask"] = f"llama-server: pinned mask {mask_val}"
 
-    if trials_list:
-        if not any(t.is_baseline for t in trials_list):
-            trials_list.insert(
-                0,
-                BenchTrial(
-                    stage="threads",
-                    runner="llama-server",
-                    label=f"threads={cur_t}/{cur_tb}, strict={cur_strict}, poll={cur_poll}",
-                    params={
-                        "threads": cur_t,
-                        "threads_batch": cur_tb,
-                        "cpu_strict": cur_strict,
-                        "poll": cur_poll,
-                    },
-                    pp_tps=base_pp_t,
-                    tg_tps=base_tg_t,
-                    score=score_throughput(base_pp_t, base_tg_t, run.workload),
-                    is_baseline=True,
-                ),
-            )
-        b_sc = score_throughput(base_pp_t, base_tg_t, run.workload)
-        w_sc = score_throughput(win_pp_t, win_tg_t, run.workload)
-        best_idx = max(range(len(trials_list)), key=lambda i: trials_list[i].score)
-        base_t_lbl = f"threads={cur_t}/{cur_tb}, strict={cur_strict}, poll={cur_poll}"
-        run.stages.append(
-            BenchStageSummary(
-                stage="threads",
-                runner="llama-server",
-                baseline_label=base_t_lbl,
-                winner_label=_format_params_label(stage_updates) if stage_updates else "baseline",
-                baseline_pp_tps=base_pp_t,
-                baseline_tg_tps=base_tg_t,
-                baseline_score=b_sc,
-                winner_pp_tps=win_pp_t,
-                winner_tg_tps=win_tg_t,
-                winner_score=w_sc,
-                updates=stage_updates,
-                trials=tuple(
-                    replace(t, is_winner=i == best_idx) for i, t in enumerate(trials_list)
-                ),
-            )
-        )
+    if "poll" not in run.locked:
+        run.notify("Benchmarking thread polling ...")
+        counts_best = sweep.best.params
+        for poll in (0, 50, 100):
+            if poll != counts_best.get("poll", 50):
+                sweep.measure(**{**counts_best, "poll": poll})
+
+    if not {"cpu_mask", "cpu_strict"} & run.locked:
+        best = sweep.best.params
+        t = int(best.get("threads") or cur_t)
+        tb = int(best.get("threads_batch") or t)
+        preferred = run.hw.preferred_cpus
+        can_pin = run.hw.is_linux and preferred and max(t, tb) <= len(preferred)
+        mask = _preferred_cpu_mask(run.hw, best) if run.auto_tune else best.get("cpu_mask")
+        if mask or best.get("cpu_strict"):
+            sweep.measure(**{**best, "cpu_mask": None, "cpu_strict": 0})
+        if can_pin:
+            pref_hex = hex(sum(1 << cpu for cpu in preferred))
+            if _normalize_mask(mask) != pref_hex or best.get("cpu_strict", 1) != 1:
+                sweep.measure(**{**best, "cpu_mask": pref_hex, "cpu_strict": 1})
+    sweep.finish()
 
 
 _CACHE_KEYS = (
@@ -1667,6 +1528,8 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
                 tg_tps=res.tg_tps,
                 score=score,
                 error=res.error,
+                prompt_n=res.prompt_n,
+                predicted_n=res.predicted_n,
                 is_baseline=len(trials) == 0,
             )
         )
@@ -1766,8 +1629,8 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
 
 
 def _measure_end_to_end(run: _BenchmarkRun, cfg: Mapping[str, Any]) -> tuple[float, float, float]:
-    """Measure the exact configuration on ``llama-server`` (reusing cached trials)."""
-    res = run.server_point(cfg)
+    """Measure an independent sample, outside the exploration cache."""
+    res = run.server_point(cfg, verify=True)
     if res.error or res.pp_tps <= 0 or res.tg_tps <= 0:
         run.notes.append(
             f"End-to-end llama-server verification failed: {res.error or 'incomplete timings'}"
@@ -1792,9 +1655,10 @@ def _verify(
     if run.working == initial:
         return baseline, baseline
     final = _measure_end_to_end(run, run.working)
-    if final[2] < baseline[2]:
+    if final[2] <= baseline[2] * (1 + MIN_RELATIVE_GAIN):
         run.notes.append(
-            "Combined candidate settings failed to match baseline in end-to-end verification; "
+            f"Combined settings failed to beat baseline by {MIN_RELATIVE_GAIN:.1%} "
+            "in fresh verification; "
             "keeping baseline configuration."
         )
         run.working = dict(initial)
@@ -1836,7 +1700,7 @@ def benchmark_model_settings(
     repetitions: int = 1,
     timeout_seconds: float = 600.0,
     available_ram_bytes: int | None = None,
-    runner: ServerRunnerFn = _default_server_runner,
+    runner: ServerRunnerFn | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> BenchReport:
     """Empirically test parameter candidates directly on ``llama-server``.

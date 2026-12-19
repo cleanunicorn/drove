@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,7 @@ from drove.cli.main import app
 from drove.config import Config
 from drove.gguf import GGUFModelProfile, ModelMetadata
 from drove.hardware import HardwareProfile, LlamaServerCapabilities
-from drove.model_config import load_model_config, save_model_config
+from drove.model_config import load_model_config, raw_llama_tuning_overrides, save_model_config
 
 _GIB = 1024**3
 _MIB = 1024**2
@@ -191,11 +193,11 @@ def test_build_llama_server_command_matches_server_manager_flags(tmp_path: Path)
 
 
 def test_build_harness_benchmark_payload_includes_tools_and_deterministic_flags() -> None:
-    payload = build_harness_benchmark_payload(n_prompt=512, n_gen=64, ctx_size=8192)
+    payload = build_harness_benchmark_payload(n_prompt=3072, n_gen=64, ctx_size=8192)
     assert payload["temperature"] == 0.0
     assert payload["stream"] is False
     assert payload["cache_prompt"] is False
-    assert payload["ignore_eos"] is True
+    assert "ignore_eos" not in payload
     assert payload["max_tokens"] == 64
     assert "tools" in payload and len(payload["tools"]) > 0
     assert payload["messages"][0]["role"] == "system"
@@ -203,6 +205,7 @@ def test_build_harness_benchmark_payload_includes_tools_and_deterministic_flags(
 
     small = build_harness_benchmark_payload(n_prompt=256, n_gen=64, ctx_size=2048)
     assert "tools" not in small
+    assert small["ignore_eos"] is True
     tiny = build_harness_benchmark_payload(n_prompt=256, n_gen=64, ctx_size=1024)
     assert tiny["messages"][0]["content"] == "You are a helpful coding assistant."
 
@@ -265,17 +268,30 @@ port = int(sys.argv[sys.argv.index("--port") + 1])
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
         if self.path == "/health":
-            self.send_response(200)
-            self.end_headers()
             self.wfile.write(b'{"status":"ok"}')
+        else:
+            assert self.path == "/props"
+            self.wfile.write(b'{"default_generation_settings": {"n_ctx": 1024}}')
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
-        _ = self.rfile.read(length)
-        body = json.dumps({
-            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-            "timings": {"prompt_per_second": 320.0, "predicted_per_second": 51.5},
-        }).encode()
+        data = json.loads(self.rfile.read(length))
+        if self.path == "/apply-template":
+            result = {"prompt": "template" + data["messages"][1]["content"]}
+        elif self.path == "/tokenize":
+            result = {"tokens": [0] * len(data["content"])}
+        else:
+            assert self.path == "/v1/chat/completions"
+            assert "tools" not in data
+            assert len("template" + data["messages"][1]["content"]) == 991
+            result = {
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "timings": {"prompt_per_second": 320.0, "predicted_per_second": 51.5,
+                            "prompt_n": 991, "predicted_n": 32},
+            }
+        body = json.dumps(result).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -288,14 +304,16 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         encoding="utf-8",
     )
 
-    payload = build_harness_benchmark_payload(n_prompt=256, n_gen=32, ctx_size=8192)
-    ok = _default_server_runner([sys.executable, str(fake_server), "--port", "0"], payload, 2, 15.0)
+    ok = _default_server_runner(
+        [sys.executable, str(fake_server), "--port", "0"], 4096, 32, 2, 15.0
+    )
     assert ok.error is None
+    assert (ok.prompt_n, ok.predicted_n) == (991, 32)
     assert ok.pp_tps == pytest.approx(320.0)
     assert ok.tg_tps == pytest.approx(51.5)
 
     oom = _default_server_runner(
-        [sys.executable, str(fake_server), "--port", "0", "--oom"], payload, 1, 15.0
+        [sys.executable, str(fake_server), "--port", "0", "--oom"], 4096, 32, 1, 15.0
     )
     assert oom.error is not None
     assert "out of memory" in oom.error.lower()
@@ -373,28 +391,27 @@ def test_benchmark_model_settings_rejects_oom_with_mmproj_and_caches_trials(tmp_
     assert report.recommended_settings["moe_cache_cpu_share"] == 0.25
     assert report.recommended_settings["ctx_size"] == 98000
     assert report.final_score > report.baseline_score
-    # Cache prevents duplicate server launches for identical configs.
-    assert len({tuple(c) for c in calls}) == len(calls)
+    # Only the fresh baseline and winner may repeat earlier commands.
+    assert len({tuple(c) for c in calls[:-2]}) == len(calls) - 2
+    assert calls[-2] == calls[0]
+    assert calls[-1] in calls[:-2]
 
 
-def test_benchmark_model_settings_reverts_on_end_to_end_regression(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fresh_pp", [180.0, 202.0])
+def test_benchmark_model_settings_rejects_unconfirmed_gain(tmp_path: Path, fresh_pp: float) -> None:
     model_path = tmp_path / "dense.gguf"
     model_path.write_bytes(b"GGUF")
 
-    # Simulate a config that looks good in load sweep, then regresses when combined in threads.
+    samples: list[tuple[int, int]] = []
+
     def fake_runner(
         cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
     ) -> ServerTrialResult:
         poll = int(_flag_value(cmd, "--poll") or "50")
-        t = int(_flag_value(cmd, "--threads") or "12")
-        if t == 12 and poll == 50:
-            return ServerTrialResult(200.0, 40.0, None)
-        if t == 6:
-            return ServerTrialResult(180.0, 50.0, None)
-        # Combined split (threads=6, threads_batch=12) regresses badly.
-        if t == 6 and _flag_value(cmd, "--threads-batch") == "12":
-            return ServerTrialResult(100.0, 20.0, None)
-        return ServerTrialResult(150.0, 30.0, None)
+        samples.append((poll, repetitions))
+        if poll == 0:
+            return ServerTrialResult(300.0 if repetitions == 1 else fresh_pp, 40.0)
+        return ServerTrialResult(200.0, 40.0)
 
     report = benchmark_model_settings(
         model_name="dense",
@@ -413,12 +430,15 @@ def test_benchmark_model_settings_reverts_on_end_to_end_regression(tmp_path: Pat
         },
         llama_server_bin="/fake/llama-server",
         groups=("threads",),
+        fixed_keys={"threads", "threads_batch", "cpu_mask", "cpu_strict"},
         runner=fake_runner,
     )
 
     assert report.recommended_settings["threads"] == 12
     assert report.changed_settings == {}
-    assert any("failed to match baseline" in n for n in report.notes)
+    assert samples[-2:] == [(50, 3), (0, 3)]
+    assert samples.count((0, 1)) == 1
+    assert any("failed to beat baseline" in n for n in report.notes)
 
 
 def test_benchmark_model_settings_kv_and_batch_sweeps(tmp_path: Path) -> None:
@@ -461,14 +481,32 @@ def test_benchmark_model_settings_kv_and_batch_sweeps(tmp_path: Path) -> None:
     assert report.recommended_settings["ubatch_size"] == 1024
 
 
+@pytest.mark.parametrize("placement", [[], ["--fit", "on", "--n-gpu-layers", "7"]])
 def test_cli_tune_bench_writes_json_and_applies_sidecar(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: list[str]
 ) -> None:
     models_dir = tmp_path / "models"
     model_dir = models_dir / "qwen4"
     model_dir.mkdir(parents=True)
     model_path = model_dir / "qwen4.gguf"
     model_path.write_bytes(b"GGUF")
+
+    save_model_config(
+        model_path,
+        load_model_config(model_path).model_copy(
+            update={
+                "extra_args": [
+                    "--device",
+                    "CUDA1",
+                    "--split-mode=none",
+                    "--api-key",
+                    "private",
+                    *placement,
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr("drove.cli.doctor.runtime_device_sizes", lambda _: {"CUDA1": 10240})
 
     fake_server = tmp_path / "llama-server"
     fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -489,6 +527,11 @@ def test_cli_tune_bench_writes_json_and_applies_sidecar(
     def fake_runner(
         cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
     ) -> ServerTrialResult:
+        assert _flag_value(cmd, "--device") == "CUDA1"
+        assert _flag_value(cmd, "--split-mode") == "none"
+        if placement:
+            assert _flag_value(cmd, "--n-gpu-layers") == "7"
+        assert "private" not in cmd
         poll = int(_flag_value(cmd, "--poll") or "50")
         return ServerTrialResult(220.0 if poll == 0 else 180.0, 48.0 if poll == 0 else 40.0, None)
 
@@ -519,6 +562,7 @@ def test_cli_tune_bench_writes_json_and_applies_sidecar(
     assert result.exit_code == 0, result.output
     assert "llama-server" in result.output
     data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert "private" not in out_json.read_text(encoding="utf-8")
     assert data["verified"] is True
     assert data["llama_server_bin"] == str(fake_server)
 
@@ -626,3 +670,157 @@ def test_sweep_threads_skips_poll_trials_when_poll_locked(tmp_path: Path) -> Non
     )
     assert report.stages == ()
     assert len(calls) == 1  # Only baseline verification, no bogus poll trial.
+
+
+def test_preserve_safe_runtime_overrides_only(tmp_path: Path) -> None:
+    raw = [
+        "--device",
+        "CUDA1",
+        "--split-mode=none",
+        "--kv-unified-per-slot",
+        "1024",
+        "--kv-unified",
+        "--device-draft",
+        "CUDA0",
+        "--cache-ram",
+        "512",
+        "--swa-full",
+        "--api-key",
+        "private",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+    ]
+    settings = {**raw_llama_tuning_overrides(raw), "extra_args": raw}
+    cmd = build_llama_server_command("server", tmp_path / "Qwen4.gguf", _linux_rtx_hw(), settings)
+    assert _flag_value(cmd, "--host") == "127.0.0.1"
+    assert cmd.count("--host") == cmd.count("--port") == 1
+    assert "private" not in cmd and "--api-key" not in cmd
+    assert _flag_value(cmd, "--device") == "CUDA1"
+    assert _flag_value(cmd, "--split-mode") == "none"
+    assert _flag_value(cmd, "--device-draft") == "CUDA0"
+    assert _flag_value(cmd, "--kv-unified-per-slot") == "1024"
+    assert _flag_value(cmd, "--cache-ram") == "512"
+    assert "--kv-unified" in cmd and "--swa-full" in cmd
+    assert "--jinja" in cmd and _flag_value(cmd, "--reasoning-format") == "deepseek"
+
+
+def test_rendered_prompt_fits_target_and_slot() -> None:
+    def count_tokens(payload: dict[str, Any]) -> int:
+        return (
+            12
+            + sum(len(m["content"]) // 3 for m in payload["messages"])
+            + (1500 if "tools" in payload else 0)
+        )
+
+    for target, slot in [(32, 1024), (512, 8192), (2048, 8192), (3072, 8192), (4096, 1024)]:
+        payload = build_harness_benchmark_payload(
+            n_prompt=target, n_gen=64, ctx_size=slot, count_tokens=count_tokens
+        )
+        assert count_tokens(payload) == min(target, slot - 65)
+        assert ("tools" in payload) == (target == 3072)
+        assert ("ignore_eos" in payload) == ("tools" not in payload)
+    with pytest.raises(ValueError, match="No room"):
+        build_harness_benchmark_payload(n_gen=512, ctx_size=512)
+
+
+def test_batch_uses_workload_score_and_threshold_against_baseline(tmp_path: Path) -> None:
+    def runner(cmd: list[str], *_: Any) -> ServerTrialResult:
+        ub = int(_flag_value(cmd, "--ubatch-size") or "512")
+        batch = int(_flag_value(cmd, "--batch-size") or "2048")
+        if ub == 256:
+            return ServerTrialResult(1300, 20)  # Highest prefill but poor overall.
+        if ub == 1024:
+            return ServerTrialResult(1200, 55)
+        if batch == 4096:
+            return ServerTrialResult(1201, 55)  # Beats runner-up by less than 1.5%.
+        return ServerTrialResult(1000, 50)
+
+    report = benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
+        profile=_moe_profile(),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"batch_size": 2048, "ubatch_size": 512},
+        llama_server_bin="server",
+        groups=("batch",),
+        runner=runner,
+    )
+    assert report.changed_settings == {"batch_size": 4096}
+    assert report.final_score == max(t.score for t in report.stages[0].trials)
+
+
+@pytest.mark.parametrize("fixed", ["threads", "threads_batch"])
+def test_thread_probes_keep_fixed_count(tmp_path: Path, fixed: str) -> None:
+    other = "threads_batch" if fixed == "threads" else "threads"
+
+    def runner(cmd: list[str], *_: Any) -> ServerTrialResult:
+        assert _flag_value(cmd, "--" + fixed.replace("_", "-")) == "12"
+        n = _flag_value(cmd, "--" + other.replace("_", "-"))
+        return ServerTrialResult(200, 55 if n == "6" else 40)
+
+    report = benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
+        profile=_moe_profile(),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"threads": 12, "threads_batch": 12},
+        llama_server_bin="server",
+        groups=("threads",),
+        fixed_keys={fixed},
+        runner=runner,
+    )
+    assert report.changed_settings == {other: 6}
+    assert all(t.params[fixed] == 12 for t in report.stages[0].trials)
+    assert [t.params[other] for t in report.stages[0].trials if t.is_winner] == [6]
+
+
+def test_thread_split_must_beat_best_measured_pair(tmp_path: Path) -> None:
+    def runner(cmd: list[str], *_: Any) -> ServerTrialResult:
+        pair = (_flag_value(cmd, "--threads"), _flag_value(cmd, "--threads-batch"))
+        if pair == ("6", "6"):
+            return ServerTrialResult(200, 60)
+        if pair == ("18", "18"):
+            return ServerTrialResult(220, 25)
+        if pair == ("6", "18"):
+            return ServerTrialResult(100, 20)
+        return ServerTrialResult(200, 40)
+
+    report = benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
+        profile=_moe_profile(),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"threads": 12, "threads_batch": 12},
+        llama_server_bin="server",
+        groups=("threads",),
+        runner=runner,
+    )
+    assert report.changed_settings == {"threads": 6, "threads_batch": 6}
+    assert any(t.params == {"threads": 6, "threads_batch": 18} for t in report.stages[0].trials)
+
+
+def test_live_server_tool_grammar_and_parallel_slots() -> None:
+    model = os.environ.get("DROVE_BENCH_TEST_MODEL")
+    server = shutil.which("llama-server")
+    if not model or not server:
+        pytest.skip("Set DROVE_BENCH_TEST_MODEL to a tool-capable GGUF and install llama-server")
+    for slots, target in [(1, 3072), (4, 512)]:
+        cmd = build_llama_server_command(
+            server,
+            Path(model),
+            _linux_rtx_hw(),
+            {"device": "none", "threads": 2, "ctx_size": 4096, "n_parallel": slots},
+            auto_tune=False,
+        )
+        result = _default_server_runner(cmd, target, 64, 1, 120)
+        assert not result.error, result.error
+        assert result.prompt_n == pytest.approx(target, abs=4)
+        assert result.predicted_n and result.predicted_n >= 16

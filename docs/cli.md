@@ -108,10 +108,10 @@ drove tune --platform macos --memory 128GiB # simulate a 128 GiB Apple Silicon M
 | `--apply` | Write recommended settings to `config.toml` (host mode) or model sidecar TOML(s) (`MODEL` or `--all`). |
 | `--kv-quant` | Recommend 8-bit KV cache quantization (`cache_type_k`/`cache_type_v = "q8_0"` on GGUF when Flash Attention allows V quantization; `mlx_kv_bits = 8` on MLX). |
 | `-F, --fix KEY[=VALUE]` | Keep parameter(s) fixed during per-model tuning and benchmarking (e.g. `--fix ctx_size` or `--fix ctx_size=65536`; repeatable). |
-| `--bench` | Empirically benchmark GGUF model parameters with `llama-bench` (and `llama-completion` for MoE GPU caches) to find faster settings. |
+| `--bench` | Empirically benchmark GGUF model parameters directly on `llama-server` using a harness-shaped prompt to find faster, VRAM-safe settings. |
 | `--bench-wait SECONDS` | Wait up to this long before each benchmark for the configured Drove server to have no loaded models or active requests. Default `0` skips the check. |
 | `--bench-vars GROUPS` | Comma-separated variable groups to sweep (`moe`, `load`, `kv`, `batch`, `threads`, `moe_cache`, or `all`; default `all`). |
-| `--bench-prompt N` / `--bench-gen N` / `--bench-reps N` | Prompt tokens (`-p`, default `256`), generated tokens (`-n`, default `64`), and repetitions (`-r`, default `1` after warmup) for `--bench`. |
+| `--bench-prompt N` / `--bench-gen N` / `--bench-reps N` | Target prompt tokens (default `512`), generated tokens (default `64`), and request repetitions per trial (default `1`) for `--bench`. |
 | `--bench-timeout SECONDS` | Timeout per benchmark subprocess invocation in seconds (default `600`, minimum `30`). |
 | `--bench-output PATH` | Write structured JSON benchmark results to `PATH`. |
 | `--keep-loaded` | Host mode only: set `idle_timeout_seconds = 0` so loaded models stay warm until evicted. |
@@ -133,9 +133,11 @@ underlying MoE, PLE/Engram, MTP, `--fit`, and MLX heuristics.
 
 ### Benchmark a GGUF model
 
-Install `llama-bench` alongside `llama-server` or on your PATH. Use a matching
-`llama-completion` build for MoE GPU cache trials. Run `drove models list` and
-replace `qwen4` below with the name of an installed GGUF model.
+Drove benchmarks GGUF models directly against `llama-server` using the same
+flags it serves with (including `--mmproj`, `--ple`, `--model-draft`,
+`--swa-full`, and `--ctx-size`), so candidates that would run out of VRAM in
+production are rejected during tuning. Run `drove models list` and replace
+`qwen4` below with the name of an installed GGUF model.
 
 ```bash
 # Quick preview of the CPU and batch settings at the current context size
@@ -171,13 +173,14 @@ placement with full CPU expert offload plus GPU caching when memory allows.
 Use `--fix n_cpu_moe` to preserve partial placement. The report explains when
 that constraint prevents a cache comparison.
 
-`llama-bench` uses short prompt and generation tests. When `threads_batch`
-differs from `threads`, verification runs prefill and generation separately
-with their respective thread counts. A fixed context sets the
-memory budget for candidate selection. For MoE GPU caching, `llama-completion`
-allocates the configured context and measures a fixed sample prompt. Neither
-test fills the entire context. The effective tokens per second estimate uses
-the profile's prompt and generation mix. For `auto`, that means 2,048 input
+Each trial starts `llama-server` on an ephemeral localhost port, waits for
+`/health`, and sends a deterministic harness-shaped `/v1/chat/completions`
+request (coding guidelines, tool definitions when context allows,
+`temperature=0`, `cache_prompt=false`, `ignore_eos=true`) to read exact
+`timings` (`prompt_per_second` and `predicted_per_second`). Identical
+configurations are cached across stages so the baseline and final verification
+do not reload the model unnecessarily. The effective tokens per second estimate
+uses the profile's prompt and generation mix. For `auto`, that means 2,048 input
 tokens and 256 output tokens. Compare the separate generation rates for
 streaming speed.
 

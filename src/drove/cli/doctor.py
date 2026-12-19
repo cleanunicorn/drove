@@ -19,13 +19,9 @@ from drove.bench import (
     benchmark_model_settings,
     parse_bench_groups,
     parse_fixed_params,
-    resolve_sibling_binary,
 )
 from drove.cli.bench import (
     BenchOptions as _BenchOptions,
-)
-from drove.cli.bench import (
-    discover_bench_flags as _bench_flags,
 )
 from drove.cli.bench import (
     print_bench_summary as _print_bench_summary,
@@ -51,7 +47,7 @@ from drove.cli.output import (
     warning,
 )
 from drove.config import Config, ConfigError, parse_size, set_config_value
-from drove.gguf import GGUFModelProfile, inspect_gguf_model
+from drove.gguf import GGUFModelProfile, inspect_gguf_model, uses_sliding_window_attention
 from drove.hardware import (
     GpuBackend,
     HardwareProfile,
@@ -726,7 +722,7 @@ def _tune_model(
     workload = workload or current_cfg.workload
     if backend == BACKEND_MLX:
         if b_opts.enabled:
-            warning(f"Skipping MLX model '{model_name}' (llama-bench targets GGUF).")
+            warning(f"Skipping MLX model '{model_name}' (benchmarking targets GGUF).")
             return False
         return _tune_mlx_model(
             conf.models_dir,
@@ -1115,16 +1111,17 @@ def _tune_model(
 
     bench_report: BenchReport | None = None
     if b_opts.enabled:
-        bench_bin = resolve_sibling_binary(selected, "llama-bench")
-        if bench_bin is None:
+        resolved_server = shutil.which(selected) or (
+            selected if Path(selected).expanduser().is_file() else None
+        )
+        if resolved_server is None:
             error(
-                "llama-bench binary not found alongside llama-server or on PATH.",
-                next_step="Install llama.cpp (make install-llama) or add llama-bench to PATH.",
+                f"llama-server binary '{selected}' not found.",
+                next_step="Install llama.cpp (make install-llama) or configure llama_server_bin.",
             )
             raise typer.Exit(1)
         if b_opts.wait_seconds:
             _wait_for_idle_server(conf, b_opts.wait_seconds)
-        completion_bin = resolve_sibling_binary(selected, "llama-completion")
         bench_baseline: dict[str, Any] = {
             **(host_defaults if conf.auto_tune else {}),
             **{k: v for k, v in llama_set.items() if v is not None},
@@ -1136,8 +1133,13 @@ def _tune_model(
         }
         if effective_fit == "on":
             bench_baseline.pop("n_gpu_layers", None)
+        # Honor --no-mmproj / --mmproj from extra_args since raw extra_args are not forwarded.
+        if mmproj_path is None:
+            bench_baseline.pop("mmproj", None)
+        else:
+            bench_baseline["mmproj"] = str(mmproj_path)
         # Only the parsed tuning overrides belong in reports. Raw server arguments
-        # can include credentials and are never forwarded to either benchmark.
+        # can include credentials and are never forwarded to the benchmark runner.
         bench_baseline.pop("extra_args", None)
         bench_locked = locked | raw_overrides.keys() | (host_explicit.keys() - sidecar_dict.keys())
         bench_report = benchmark_model_settings(
@@ -1148,9 +1150,11 @@ def _tune_model(
             caps=caps,
             workload=workload,
             baseline_settings=bench_baseline,
-            llama_bench_bin=bench_bin,
-            bench_flags=_bench_flags(bench_bin),
-            llama_completion_bin=completion_bin,
+            llama_server_bin=resolved_server,
+            models_dir=conf.models_dir,
+            auto_tune=conf.auto_tune,
+            prompt_cache=conf.prompt_cache,
+            uses_swa=bool(uses_sliding_window_attention(primary)),
             fixed_keys=bench_locked,
             fixed_values=pinned,
             groups=b_opts.groups,
@@ -1173,7 +1177,7 @@ def _tune_model(
         notes.extend(bench_report.notes)
         for bkey, bval in bench_report.changed_settings.items():
             rec_settings[bkey] = bval
-            rec_reasons[bkey] = bench_report.reasons.get(bkey, "Empirically faster in llama-bench")
+            rec_reasons[bkey] = bench_report.reasons.get(bkey, "Empirically faster on llama-server")
             cleared_reasons.pop(bkey, None)
             kept.pop(bkey, None)
             managed.pop(bkey, None)
@@ -1526,8 +1530,8 @@ def tune(
         typer.Option(
             "--bench",
             help=(
-                "Benchmark GGUF model parameters with llama-bench (and llama-completion for "
-                "MoE GPU caches) to find faster settings."
+                "Benchmark GGUF model parameters directly on llama-server using a "
+                "harness-shaped prompt to find faster, VRAM-safe settings."
             ),
         ),
     ] = False,
@@ -1555,7 +1559,7 @@ def tune(
         typer.Option(
             "--bench-prompt",
             min=32,
-            help="Prompt token count (-p) for llama-bench prefill measurement (default: 256).",
+            help="Target prompt token count for llama-server prefill measurement (default: 512).",
         ),
     ] = None,
     bench_gen: Annotated[
@@ -1563,7 +1567,7 @@ def tune(
         typer.Option(
             "--bench-gen",
             min=16,
-            help="Generated token count (-n) for decode throughput measurement (default: 64).",
+            help="Generated token count for decode throughput measurement (default: 64).",
         ),
     ] = None,
     bench_reps: Annotated[
@@ -1571,7 +1575,7 @@ def tune(
         typer.Option(
             "--bench-reps",
             min=1,
-            help="Repetitions (-r) per llama-bench test configuration after warmup (default: 1).",
+            help="Request repetitions per llama-server trial configuration (default: 1).",
         ),
     ] = None,
     bench_timeout: Annotated[
@@ -1662,7 +1666,7 @@ def tune(
         enabled=bench_enabled,
         wait_seconds=bench_wait,
         groups=parsed_groups,
-        n_prompt=256 if bench_prompt is None else bench_prompt,
+        n_prompt=512 if bench_prompt is None else bench_prompt,
         n_gen=64 if bench_gen is None else bench_gen,
         repetitions=1 if bench_reps is None else bench_reps,
         timeout_seconds=600.0 if bench_timeout is None else float(bench_timeout),

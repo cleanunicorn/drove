@@ -1,0 +1,48 @@
+name: Inventory
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/inventory.yml"
+      - "go/**"
+      - "src/drove/**"
+      - "tests/test*inventory*.py"
+      - "tests/test_model_store.py"
+      - "tests/test_cli_output.py"
+      - "pyproject.toml"
+      - "uv.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    name: Inventory parity (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - name: Python-only baseline
+        run: uv run --locked pytest tests/test_model_store.py tests/test_cli_output.py
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Check and build the standalone helper
+        working-directory: go
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...
+          go build -o "$RUNNER_TEMP/drove-helper" ./cmd/drove-helper
+      - name: Compare the binary directly against the Python store
+        env:
+          DROVE_TEST_GO_HELPER: ${{ runner.temp }}/drove-helper
+        run: uv run --locked pytest tests/test_inventory_parity.py

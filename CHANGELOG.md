@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a standalone Go model inventory reader and direct comparisons with
+  Python on Linux and macOS CI for the [migration experiment](go/README.md).
+
 ### Changed
 
 - Made `drove models list` collect models and incomplete downloads in one

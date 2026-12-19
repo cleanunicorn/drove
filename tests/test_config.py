@@ -329,6 +329,19 @@ def test_write_default_config_writes_every_setting(tmp_path: Path) -> None:
     assert written | {"default_model"} == set(Config.model_fields)
 
 
+def test_chat_model_costs_validation(tmp_path: Path) -> None:
+    from drove.config import ConfigError
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[chat_model_costs."gpt-4o"]\ninput = 2.5\noutput = 10.0\n')
+    cfg = load_config(cfg_file)
+    assert cfg.chat_model_costs == {"gpt-4o": {"input": 2.5, "output": 10.0}}
+
+    cfg_file.write_text('[chat_model_costs."gpt-4o"]\ninput = -1.0\n')
+    with pytest.raises(ConfigError, match="chat_model_costs"):
+        load_config(cfg_file)
+
+
 def test_load_config_names_file_and_key(tmp_path: Path) -> None:
     from drove.config import ConfigError
 

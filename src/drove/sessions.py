@@ -6,9 +6,10 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import re
 import shutil
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path, PurePath
@@ -67,21 +68,91 @@ def session_endpoint(base_url: str) -> str:
     return str(url.copy_with(username=None, password=None, raw_path=url.raw_path.rstrip(b"/")))
 
 
+def format_cost(cost: float) -> str:
+    """Format a USD cost compactly: more precision for sub-cent amounts."""
+    if cost == 0:
+        return "$0.00"
+    if cost < 0.0001:
+        return "<$0.0001"
+    if cost < 0.01:
+        return f"${cost:.4f}"
+    if cost < 0.1:
+        return f"${cost:.3f}"
+    return f"${cost:.2f}"
+
+
+def compute_usage_cost(
+    usage: Mapping[str, Any], rates: Mapping[str, Any] | None = None
+) -> float | None:
+    """Return USD cost for one request: endpoint-reported ``usage.cost``, else per-1M *rates*."""
+    raw_cost = usage.get("cost")
+    if (
+        isinstance(raw_cost, int | float)
+        and not isinstance(raw_cost, bool)
+        and math.isfinite(raw_cost)
+        and raw_cost >= 0
+    ):
+        return float(raw_cost)
+    if not rates or ("input" not in rates and "output" not in rates):
+        return None
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    if type(prompt) is not int or prompt < 0 or type(completion) is not int or completion < 0:
+        return None
+    in_rate = rates.get("input", 0.0)
+    out_rate = rates.get("output", 0.0)
+    for rate in (in_rate, out_rate):
+        if (
+            isinstance(rate, bool)
+            or not isinstance(rate, int | float)
+            or not math.isfinite(rate)
+            or rate < 0
+        ):
+            return None
+    return float(prompt * in_rate + completion * out_rate) / 1_000_000.0
+
+
 @dataclass
 class GenerationStats:
-    """Cumulative chat output. A missing usage report makes the total a lower bound."""
+    """Cumulative chat usage. A missing usage report makes totals a lower bound."""
 
     tokens: int = 0
     reported: int = 0
     requests: int = 0
     legacy: bool = False
     since_fork: bool = False
+    prompt_tokens: int = 0
+    prompt_reported: int = 0
+    cost_usd: float = 0.0
+    cost_reported: int = 0
 
-    def record(self, completion: int | None) -> None:
+    def record(
+        self,
+        completion: int | None,
+        prompt: int | None = None,
+        *,
+        cost: float | None = None,
+    ) -> None:
         self.requests += 1
         if type(completion) is int and completion >= 0:
             self.tokens += completion
             self.reported += 1
+        if type(prompt) is int and prompt >= 0:
+            self.prompt_tokens += prompt
+            self.prompt_reported += 1
+        if (
+            cost is not None
+            and not isinstance(cost, bool)
+            and isinstance(cost, int | float)
+            and math.isfinite(cost)
+            and cost >= 0
+        ):
+            self.cost_usd += float(cost)
+            self.cost_reported += 1
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.tokens
 
     @property
     def display(self) -> str:
@@ -89,6 +160,30 @@ class GenerationStats:
             return "Not reported" if self.requests or self.legacy else "0 tok"
         prefix = "≥ " if self.legacy or self.reported < self.requests else ""
         return f"{prefix}{self.tokens:,} tok"
+
+    @property
+    def prompt_display(self) -> str:
+        if not self.prompt_reported:
+            return "Not reported" if self.requests or self.legacy else "0 tok"
+        prefix = "≥ " if self.legacy or self.prompt_reported < self.requests else ""
+        return f"{prefix}{self.prompt_tokens:,} tok"
+
+    @property
+    def total_display(self) -> str:
+        if not self.reported and not self.prompt_reported:
+            return "Not reported" if self.requests or self.legacy else "0 tok"
+        partial = (
+            self.legacy or self.reported < self.requests or self.prompt_reported < self.requests
+        )
+        prefix = "≥ " if partial else ""
+        return f"{prefix}{self.total_tokens:,} tok"
+
+    @property
+    def cost_display(self) -> str | None:
+        if not self.cost_reported:
+            return None
+        prefix = "≥ " if self.legacy or self.cost_reported < self.requests else ""
+        return f"{prefix}{format_cost(self.cost_usd)}"
 
     @classmethod
     def load(cls, data: Any, *, history: bool) -> GenerationStats:
@@ -102,14 +197,149 @@ class GenerationStats:
                 and requests is not None
                 and reported <= requests
             ):
+                prompt_tokens = _optional_count(data, "prompt_tokens") or 0
+                prompt_reported = _optional_count(data, "prompt_reported") or 0
+                if prompt_reported == 0 or prompt_reported > requests:
+                    prompt_tokens = prompt_reported = 0
+                cost_usd = _optional_float(data, "cost_usd") or 0.0
+                cost_reported = _optional_count(data, "cost_reported") or 0
+                if cost_reported == 0 or cost_reported > requests:
+                    cost_usd = 0.0
+                    cost_reported = 0
                 return cls(
                     tokens,
                     reported,
                     requests,
                     data.get("legacy") is True,
                     data.get("since_fork") is True,
+                    prompt_tokens,
+                    prompt_reported,
+                    cost_usd,
+                    cost_reported,
                 )
         return cls(legacy=history)
+
+
+@dataclass(frozen=True)
+class PlanItem:
+    """One item from the model's latest ``todo_write`` plan."""
+
+    content: str
+    status: str  # "pending" | "in_progress" | "completed"
+
+
+@dataclass(frozen=True)
+class ToolStats:
+    """Aggregated tool call counts and execution durations for a session."""
+
+    calls: int = 0
+    failed: int = 0
+    timed: int = 0
+    total_ms: int = 0
+    last_ms: int | None = None
+
+    @property
+    def avg_ms(self) -> float | None:
+        return self.total_ms / self.timed if self.timed > 0 else None
+
+
+_VALID_TODO_STATUSES = frozenset({"pending", "in_progress", "completed"})
+
+
+def session_tool_stats(session: Session) -> ToolStats:
+    """Aggregate tool call counts and timings across *session* (including archived turns)."""
+    calls = failed = timed = total_ms = 0
+    last_ms: int | None = None
+    for msg in session._all_messages():
+        if msg.get("role") != "assistant":
+            continue
+        runs = msg.get("tool_runs")
+        if isinstance(runs, list):
+            for run in runs:
+                if not isinstance(run, dict):
+                    continue
+                calls += 1
+                if run.get("state") == "failed":
+                    failed += 1
+                duration = run.get("duration_ms")
+                if type(duration) is int and 0 <= duration < 10**15:
+                    timed += 1
+                    total_ms += duration
+                    last_ms = duration
+        elif isinstance(tool_calls := msg.get("tool_calls"), list):
+            calls += len(tool_calls)
+    return ToolStats(calls=calls, failed=failed, timed=timed, total_ms=total_ms, last_ms=last_ms)
+
+
+def session_plan(session: Session) -> list[PlanItem]:
+    """Return the active ``todo_write`` plan for *session*, or an empty list."""
+    # "tools" compaction archives only the original tool-result messages while keeping
+    # the assistant tool_calls in live history; index those originals so stubbed results
+    # still resolve to their accepted status.
+    archived_tool_results: dict[str, str] = {}
+    for record in session.compactions:
+        if record.get("kind") != "tools":
+            continue
+        for msg in record.get("messages", ()):
+            if msg.get("role") == "tool":
+                call_id = msg.get("tool_call_id")
+                content = msg.get("content")
+                if isinstance(call_id, str) and isinstance(content, str):
+                    archived_tool_results[call_id] = content
+
+    plan: list[PlanItem] = []
+    pending: dict[str, str] = {}
+    for msg in session._all_messages():
+        role = msg.get("role")
+        if role == "assistant":
+            tool_calls = msg.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                continue
+            for call in tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function")
+                if not isinstance(fn, dict) or fn.get("name") != "todo_write":
+                    continue
+                call_id = call.get("id")
+                args = fn.get("arguments")
+                if isinstance(call_id, str) and isinstance(args, str):
+                    pending[call_id] = args
+        elif role == "tool":
+            call_id = msg.get("tool_call_id")
+            if not isinstance(call_id, str) or call_id not in pending:
+                continue
+            raw_args = pending.pop(call_id)
+            content = msg.get("content")
+            if not isinstance(content, str) or not content.startswith(
+                ("Todo list updated", "Todo list cleared")
+            ):
+                archived = archived_tool_results.get(call_id)
+                if not isinstance(archived, str) or not archived.startswith(
+                    ("Todo list updated", "Todo list cleared")
+                ):
+                    continue
+            try:
+                parsed = json.loads(raw_args)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("todos"), list):
+                continue
+            items: list[PlanItem] = []
+            for item in parsed["todos"]:
+                if not isinstance(item, dict):
+                    continue
+                text = item.get("content")
+                status = item.get("status")
+                if (
+                    isinstance(text, str)
+                    and text.strip()
+                    and isinstance(status, str)
+                    and status in _VALID_TODO_STATUSES
+                ):
+                    items.append(PlanItem(content=text.strip(), status=status))
+            plan = items
+    return plan
 
 
 class Session:
@@ -445,6 +675,19 @@ def _optional_count(data: dict[str, Any], key: str) -> int | None:
     """A non-negative integer under *key*, or None; a hint, so a bad value is dropped."""
     value = data.get(key)
     return value if type(value) is int and value >= 0 else None
+
+
+def _optional_float(data: dict[str, Any], key: str) -> float | None:
+    """A finite non-negative number under *key*, or None; a bad value is dropped."""
+    value = data.get(key)
+    if (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    ):
+        return float(value)
+    return None
 
 
 def _optional_str(data: dict[str, Any], key: str) -> str | None:

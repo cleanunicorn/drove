@@ -88,6 +88,7 @@ from drove.config import (
     ChatHint,
     ChatNotify,
     ChatReasoning,
+    ModelCost,
     ReasoningEffort,
     ThinkingDisplay,
     load_config,
@@ -110,12 +111,16 @@ from drove.session_export import (
 )
 from drove.sessions import (
     Session,
+    compute_usage_cost,
     fork_session,
+    format_cost,
     list_all_sessions,
     new_session,
     read_asset,
     relocate_session,
     session_endpoint,
+    session_plan,
+    session_tool_stats,
     validate_session_name,
 )
 from drove.snapshots import (
@@ -165,7 +170,14 @@ from drove.tui.modals import (
     ThemePicker,
 )
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
-from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane, heading, near_threshold
+from drove.tui.pane import (
+    PANE_MIN_WIDTH,
+    PaneState,
+    SidePane,
+    format_duration,
+    heading,
+    near_threshold,
+)
 from drove.tui.previews import (
     PERMISSIONS_OFF_CONTROLS_MIN_WIDTH,
     PERMISSIONS_OFF_FULL_MIN_WIDTH,
@@ -193,7 +205,6 @@ from drove.tui.widgets import (
     ShellCommandEntry,
     ToolCallEntry,
     Transcript,
-    format_duration,
 )
 from drove.update_check import UpdateInfo
 from drove.verification import TurnVerification
@@ -467,9 +478,10 @@ class ChatApp(App[None]):
         self._last_prompt_tps: float | None = None
         self._last_gen_tps: float | None = None
         self._last_ttft: float | None = None
-        self._last_usage: dict[str, int] = {}
+        self._last_usage: dict[str, Any] = {}
         # Compaction invalidates the context reading but preserves request metrics.
-        self._last_request_usage: dict[str, int] = {}
+        self._last_request_usage: dict[str, Any] = {}
+        self._last_request_cost: float | None = None
         self._last_files: int | None = None
         self._resumed_estimate = False
         # Context use estimated after a compaction or a resume, shown until the next reply
@@ -501,6 +513,7 @@ class ChatApp(App[None]):
         # Per-model /effort and /thinking choices; read where used, so a model switch
         # (picker, session load) needs no separate restore step.
         self._reasoning: dict[str, ChatReasoning] = {}
+        self._model_costs: dict[str, ModelCost] = {}
         self._thinking_display: ThinkingDisplay = "fold"
         # Side pane wanted (F2, /pane); shown only on terminals at least PANE_MIN_WIDTH wide.
         self._pane_wanted = False
@@ -518,6 +531,7 @@ class ChatApp(App[None]):
                 self._auto_compact = config.tui_auto_compact
                 self._auto_compact_threshold = config.tui_auto_compact_threshold
                 self._reasoning = dict(config.tui_reasoning)
+                self._model_costs = dict(config.chat_model_costs)
                 self._thinking_display = config.tui_thinking_display
                 self._pane_wanted = config.tui_side_pane
         self.register_theme(DROVE_THEME)
@@ -815,6 +829,7 @@ class ChatApp(App[None]):
         elif self._turn and self._turn.auto_compact_failed:
             status = "Suspended for this turn"
 
+        gen = self._session.generation
         return PaneState(
             model=self._model,
             reasoning=self._reasoning_summary(),
@@ -825,8 +840,11 @@ class ChatApp(App[None]):
             threshold=self._auto_compact_threshold if self._auto_compact else None,
             compact_status=status,
             location=f"{self._short_cwd()} · {'remote' if self._remote_endpoint else 'local'}",
-            generated=self._session.generation.display,
-            since_fork=self._session.generation.since_fork,
+            generated=gen.display,
+            input_tokens=gen.prompt_display if gen.prompt_reported else "",
+            total_tokens=gen.total_display if (gen.prompt_reported or gen.cost_reported) else "",
+            cost_usd=gen.cost_display,
+            since_fork=gen.since_fork,
             turns=self._session.message_count,
             compactions=len(self._session.compactions),
             snapshots=self._snapshot_off_reason() is None,
@@ -840,7 +858,15 @@ class ChatApp(App[None]):
             last_reply_at=self._last_reply_at.strftime("%H:%M:%S") if self._last_reply_at else None,
             ttft=f"{self._last_ttft:.2f}s" if self._last_ttft is not None else None,
             speed=self._format_speed(),
+            prompt_tokens=self._last_request_usage.get("prompt_tokens"),
             completion_tokens=self._last_request_usage.get("completion_tokens"),
+            last_cost_usd=(
+                format_cost(self._last_request_cost)
+                if self._last_request_cost is not None
+                else None
+            ),
+            tool_stats=session_tool_stats(self._session),
+            plan=tuple(session_plan(self._session)),
             warnings=len(self._warnings),
         )
 
@@ -3478,7 +3504,11 @@ class ChatApp(App[None]):
 
                 try:
                     tool_calls, usage, stop_reason = await AgentLoop.consume_stream(
-                        self._stream_chat(turn.history), turn.record, turn.session, present
+                        self._stream_chat(turn.history),
+                        turn.record,
+                        turn.session,
+                        present,
+                        cost_fn=lambda u: self._usage_cost(u, turn.model or self._model),
                     )
                     req_end = float(_tui.time.monotonic())
                 except BaseException:
@@ -3977,9 +4007,14 @@ class ChatApp(App[None]):
         after = round(used * _request_chars(new_history) / before) if before else used
         return used, min(used, after)
 
-    def _record_usage(self, usage: dict[str, int]) -> None:
+    def _usage_cost(self, usage: dict[str, Any], model: str | None = None) -> float | None:
+        return compute_usage_cost(usage, self._model_costs.get(model or self._model))
+
+    def _record_usage(self, usage: dict[str, Any]) -> None:
         """Take a reply's reported usage: it replaces any estimate and is saved for resumes."""
         self._last_request_usage = self._last_usage = usage
+        model = self._turn.model if self._turn is not None and self._turn.model else self._model
+        self._last_request_cost = self._usage_cost(usage, model)
         self._resumed_estimate = False
         self._context_estimate = None
         session = self._turn.session if self._turn is not None else self._session
@@ -4127,6 +4162,7 @@ class ChatApp(App[None]):
         self.workers.cancel_group(self, "file-count")
         self._last_files = None
         self._last_request_usage = self._last_usage = {}
+        self._last_request_cost = None
         self._set_context_estimate(None)
 
     def _clear_request_rate(self) -> None:
@@ -4183,6 +4219,7 @@ class ChatApp(App[None]):
             Content(state.title or "New conversation").stylize("bold"),
             Content(state.location).stylize("$text-muted"),
             Content("\n") + state.metrics(),
+            state.token_cost(),
             Content("\n") + heading("Context"),
             state.usage(),
             state.bar(),
@@ -4190,15 +4227,23 @@ class ChatApp(App[None]):
             distance,
             Content("\n") + heading("Last request"),
             state.reply(),
-            Content("\n") + state.session_heading(),
-            state.counts(),
-            Content(self._generation_coverage()).stylize("$text-muted"),
-            Content("\n") + heading("Workspace"),
-            state.model,
-            state.reasoning,
-            state.workspace(),
-            Content("/context for summary details").stylize("$text-muted"),
         ]
+        if state.plan:
+            lines.extend([Content("\n") + state.plan_heading(), state.plan_items()])
+        if state.tool_stats.calls:
+            lines.extend([Content("\n") + state.tools_heading(), state.tools()])
+        lines.extend(
+            [
+                Content("\n") + state.session_heading(),
+                state.counts(),
+                Content(self._generation_coverage()).stylize("$text-muted"),
+                Content("\n") + heading("Workspace"),
+                state.model,
+                state.reasoning,
+                state.workspace(),
+                Content("/context for summary details").stylize("$text-muted"),
+            ]
+        )
         return Content("\n").join(filter(None, lines))
 
     def _context_details(self) -> str:
@@ -4276,9 +4321,31 @@ class ChatApp(App[None]):
             + (" (not sent while thinking is off)" if effort and not thinking else ""),
             f"Thinking: {thinking_state} · display {self._thinking_display}",
         ]
+        gen = self._session.generation
+        scope = " since fork" if gen.since_fork else ""
+        token_lines = [self._generation_text()]
+        if gen.prompt_reported or gen.cost_reported:
+            cost_part = f"{gen.cost_display} · " if gen.cost_display is not None else ""
+            token_lines.append(
+                f"Token cost{scope}: {cost_part}{gen.total_display}"
+                f" (input: {gen.prompt_display}, output: {gen.display})"
+            )
+        tool_stats = session_tool_stats(self._session)
+        tool_lines: list[str] = []
+        if tool_stats.calls:
+            summary = f"{tool_stats.calls} call{'s' if tool_stats.calls != 1 else ''}"
+            if tool_stats.failed:
+                summary += f" ({tool_stats.failed} failed)"
+            if tool_stats.timed:
+                summary += (
+                    f" · {format_duration(tool_stats.total_ms / 1000)} total"
+                    f" · {format_duration((tool_stats.avg_ms or 0.0) / 1000)} avg"
+                )
+            tool_lines.append(f"Tools: {summary}")
         conversation = [
             f"Conversation: {self._session.title}",
-            self._generation_text(),
+            *token_lines,
+            *tool_lines,
             f"Turns: {self._session.message_count} · Compactions: {len(self._session.compactions)}",
             f"Session: {self._session.id}",
             f"Context messages: {len(self._history)}",
@@ -4291,6 +4358,11 @@ class ChatApp(App[None]):
         last_reply = [
             f"Last prompt tokens: {prompt if prompt is not None else 'Not reported'}",
             f"Last completion tokens: {completion if completion is not None else 'Not reported'}",
+            *(
+                [f"Last request cost: {format_cost(self._last_request_cost)}"]
+                if self._last_request_cost is not None
+                else []
+            ),
             f"Last reply speed: {speed}",
             f"Time to first token: {ttft}",
         ]
@@ -4302,6 +4374,15 @@ class ChatApp(App[None]):
             ("Context", context_lines),
             ("Last reply", last_reply),
         ]
+        plan = session_plan(self._session)
+        if plan:
+            glyphs = {"completed": "[x]", "in_progress": "[~]", "pending": "[ ]"}
+            done = sum(1 for item in plan if item.status == "completed")
+            plan_lines = [f"{done}/{len(plan)} completed"] + [
+                f"{glyphs.get(item.status, '[ ]')} {i}. {item.content}"
+                for i, item in enumerate(plan, start=1)
+            ]
+            sections.append(("Plan", plan_lines))
         if self._warnings:
             sections.append(("Warnings this run", list(self._warnings)))
         # Plain text with labelled separators: the dialog renders it literally, unstyled.
@@ -4425,7 +4506,11 @@ class ChatApp(App[None]):
         if not self.has_class("pane-on"):
             self.query_one("#session-title", Label).update(self._session.title)
             speed = self._format_speed()
-            rate = Content(self._session.generation.display).stylize("$text-success")
+            gen = self._session.generation
+            rate = Content("")
+            if gen.cost_display is not None:
+                rate += Content(gen.cost_display + "  ").stylize("$text-accent")
+            rate += Content(gen.display).stylize("$text-success")
             if speed:
                 rate += Content("  " + speed).stylize("$text-primary")
             if not self.has_class("wide"):

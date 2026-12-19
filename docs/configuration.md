@@ -86,7 +86,7 @@ not the example budget in the next section.
 | `check_updates` | `true` | Check GitHub for a newer drove release on `drove chat` startup (at most once every 24 hours) and prompt to run `drove upgrade` |
 | `update_check_file` | `~/.local/share/drove/update-check.json` | Cached timestamp and latest release metadata for the `drove chat` update check |
 | `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
-| `tui_side_pane` | `false` | Show `drove chat`'s side pane (context gauge, session totals, latest request, workspace) on terminals 120+ columns wide; toggle with **F2** or `/pane on\|off` |
+| `tui_side_pane` | `false` | Show `drove chat`'s side pane (context gauge, token cost, input/output totals, active plan, tool timings, latest request, workspace) on terminals 120+ columns wide; toggle with **F2** or `/pane on\|off` |
 | `tui_auto_compact` | `true` | Summarise the chat automatically once the context passes the threshold (between replies, between tool calls within one, and when a request is rejected as too long), in the TUI and with `drove chat -p`; set with `/autocompact on\|off` — see [Compacting the context](cli.md#compacting-the-context) |
 | `tui_auto_compact_threshold` | `0.85` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction; set with `/autocompact 0.8` or `/autocompact 80%`, which also turns auto-compaction on |
 | `chat_coding_prompt` | `true` | Include coding guidelines in chat and ACP. Override with `--coding-prompt` or `--no-coding-prompt` in interactive or headless chat. |
@@ -98,6 +98,7 @@ not the example budget in the next section.
 | `chat_notify_after_seconds` | `30` | A turn must run at least this long before it notifies (must be > 0) |
 | `tui_thinking_display` | `fold` | How chat shows thinking: `show`, `fold` (one line) or `hide`; set with `/thinking show\|fold\|hide` |
 | `tui_reasoning` | `{}` | Per-model chat reasoning choices saved by `/effort` and `/thinking`, e.g. `[tui_reasoning."qwen3"]` with `effort = "high"` and `thinking = false` — see [Reasoning controls](cli.md#reasoning-controls) |
+| `chat_model_costs` | `{}` | Optional per-model token pricing in USD per 1M tokens for `drove chat`'s token cost display (used when an endpoint does not report `usage.cost`), e.g. `[chat_model_costs."gpt-4o"]` with `input = 2.5` and `output = 10.0` |
 | `llama_server.n_gpu_layers` | `-1` | Default GPU layer offload |
 | `llama_server.threads` | unset | Default backend thread count |
 | `llama_server.flash_attn` | unset | Default Flash Attention mode (`on`, `off`, `auto`) |

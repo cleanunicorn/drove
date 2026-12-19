@@ -172,15 +172,24 @@ async def stream_chat_events(
                         failed = True
                     usage = obj.get("usage")
                     if isinstance(usage, dict):
+                        parsed_usage: dict[str, int | float] = {
+                            key: value
+                            for key, value in usage.items()
+                            if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                            and type(value) is int
+                            and value >= 0
+                        }
+                        raw_cost = usage.get("cost")
+                        if (
+                            isinstance(raw_cost, int | float)
+                            and not isinstance(raw_cost, bool)
+                            and math.isfinite(raw_cost)
+                            and raw_cost >= 0
+                        ):
+                            parsed_usage["cost"] = float(raw_cost)
                         yield {
                             "kind": "usage",
-                            "usage": {
-                                key: value
-                                for key, value in usage.items()
-                                if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
-                                and type(value) is int
-                                and value >= 0
-                            },
+                            "usage": parsed_usage,
                         }
                     timings = obj.get("timings")
                     if isinstance(timings, dict):

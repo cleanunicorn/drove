@@ -980,3 +980,115 @@ async def test_request_totals_survive_resume_and_undo_but_reset_on_fork(tmp_path
         assert fork.generation.since_fork and fork.generation.display == "0 tok"
         await app._dispatch_command("/clear")
         assert app._session.generation.display == "0 tok"
+
+
+async def test_stream_chat_events_parses_usage_cost():
+    payload = (
+        b'data: {"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":100,'
+        b'"completion_tokens":20,"total_tokens":120,"cost":0.0025}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=payload, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(handler)
+    events = [
+        e
+        async for e in stream_chat_events(
+            base_url="http://localhost:8080",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kw: httpx.AsyncClient(transport=transport),
+        )
+    ]
+    usage_events = [e["usage"] for e in events if e["kind"] == "usage"]
+    assert usage_events == [
+        {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.0025}
+    ]
+
+
+async def test_side_pane_shows_token_cost_input_output_tools_and_plan(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[chat_model_costs."unsloth/Some-Model-GGUF:Q4_K_M"]\ninput = 1.0\noutput = 3.0\n',
+        encoding="utf-8",
+    )
+    app = chat_app(tmp_path, config_path)
+    calls = 0
+
+    async def stream(messages):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "plan_1",
+                "name": "todo_write",
+                "arguments": json.dumps(
+                    {
+                        "todos": [
+                            {"content": "Inspect harness", "status": "completed"},
+                            {"content": "Render metrics", "status": "in_progress"},
+                            {"content": "Verify tests", "status": "pending"},
+                        ]
+                    }
+                ),
+            }
+            yield {"kind": "usage", "usage": {"prompt_tokens": 1000, "completion_tokens": 200}}
+        else:
+            yield {"kind": "content", "chunk": "All set."}
+            yield {
+                "kind": "usage",
+                "usage": {"prompt_tokens": 2000, "completion_tokens": 300, "cost": 0.005},
+            }
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test(size=WIDE) as pilot:
+        await app._dispatch_command("/pane on")
+        await settle(pilot)
+        app._start_turn("plan and run")
+        await app.workers.wait_for_complete()
+        await settle(pilot)
+
+        # Cumulative token cost: req 1 = (1000*1 + 200*3)/1e6 = $0.0016, req 2 = $0.005 -> $0.0066
+        token_cost = text(app, "#pane-token-cost")
+        assert "$0.0066" in token_cost
+        assert "3,500 tok" in token_cost
+        assert "3,000 tok" in token_cost
+        assert "500 tok" in token_cost
+
+        # Last request shows In / out and Cost
+        reply = text(app, "#pane-reply")
+        assert "2,000 / 300 tok" in reply
+        assert "$0.0050" in reply
+
+        # Plan section shows progress and items
+        assert "1/3" in text(app, "#pane-plan-heading")
+        plan_text = text(app, "#pane-plan")
+        assert "✓ Inspect harness" in plan_text
+        assert "▸ Render metrics" in plan_text
+        assert "○ Verify tests" in plan_text
+
+        # Tools section shows call count and timings
+        assert "1 call" in text(app, "#pane-tools-heading")
+        tools_text = text(app, "#pane-tools")
+        assert "Total time" in tools_text
+        assert "Avg / last" in tools_text
+
+        # /info and F2 stats include the new details
+        details = app._details_text()
+        assert "$0.0066" in details
+        assert "input: 3,000 tok, output: 500 tok" in details
+        assert "Tools: 1 call" in details
+        assert "1/3 completed" in details
+        stats_plain = app._stats_text().plain
+        assert "$0.0066" in stats_plain
+        assert "Inspect harness" in stats_plain
+        assert "1 call" in stats_plain
+
+        # When side pane is hidden, #session-rate includes the dollar cost
+        await app._dispatch_command("/pane off")
+        await settle(pilot)
+        assert "$0.0066" in text(app, "#session-rate")

@@ -168,9 +168,9 @@ def command(app, binary, root, endpoint, messages):
             "bench",
             "--endpoint",
             endpoint,
+            "--ui",
+            "go" if app == "native" else "python",
         ]
-        if app == "native":
-            command.extend(("--ui", "go"))
         if messages:
             session = new_session("bench", endpoint=endpoint, cwd=root)
             session.messages = messages
@@ -439,7 +439,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go", type=Path, default=Path("build/bench-go"))
     parser.add_argument("--native", type=Path, default=Path("build/drove-chat"))
-    parser.add_argument("--apps", nargs="+", choices=(*APPS, "native"), default=APPS)
+    parser.add_argument(
+        "--apps",
+        nargs="+",
+        choices=(*APPS, "native"),
+        default=APPS,
+        help=(
+            "Compare integrated clients (drove for Python, native for Go) "
+            "or isolated controls (textual, go)."
+        ),
+    )
     parser.add_argument("--repeats", type=int, default=6)
     parser.add_argument("--turns", type=int, nargs="+", default=[0, 30])
     parser.add_argument("--rate", type=int, nargs="+", default=[60])

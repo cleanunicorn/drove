@@ -21,7 +21,7 @@ the command; subcommand options follow it.
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--accept-edits`, `--dangerously-skip-permissions` |
 | `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |
-| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `--ui python` (default) or [`--ui go`](#go-chat-frontend), `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | [`--ui go`](#go-chat-frontend) (default) or `--ui python`, `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -49,7 +49,7 @@ full-screen interface runs (`drove chat`, its model picker, `drove observe`, and
 quantization picker in `drove models download`), log records go to Textual's log
 instead of the terminal, so they never draw over the screen. To watch them, install
 `textual-dev` into drove's environment, run `textual console` in another terminal,
-and start drove with `TEXTUAL=devtools drove -v chat MODEL`. Without a connected
+and start drove with `TEXTUAL=devtools drove -v chat MODEL --ui python`. Without a connected
 console these records are discarded. Every other command, including `drove server`,
 logs to stderr as before.
 
@@ -195,20 +195,22 @@ more than 1.5%.
 
 ## Go chat frontend
 
-Interactive chat uses Python and Textual by default. To try the optional Go
-frontend from a checkout on Linux or macOS with Go 1.25 or newer and uv,
-run these commands at the repository root in an interactive terminal.
+Interactive `drove chat` uses Go by default on Linux and macOS. With Go
+1.25 or newer available, `make install` builds the frontend. Direct uv
+installs and upgrades build it on the first interactive launch when
+needed. The first build may download Go dependencies. Subsequent runs
+reuse the cached executable.
 
-```bash
-make install-go-chat
-uv run drove chat --ui go
-```
+Use `drove chat --ui python` to launch Textual, or set
+`DROVE_CHAT_UI=python` for future sessions. The flag overrides the
+environment variable. If no client is available and the build fails,
+the default warns and opens Python. Explicit `--ui go` or
+`DROVE_CHAT_UI=go` reports an error instead. An absolute
+`DROVE_CHAT_BIN` selects a trusted standalone client and takes precedence
+over `~/.local/bin/drove-chat` and the bundled build.
 
-The target installs the frontend at `~/.local/bin/drove-chat`. Set
-`DROVE_CHAT_BIN` to an absolute path to use a different trusted build.
-`DROVE_CHAT_UI=go` selects Go without the flag. Pass `--ui python` to
-override it, or unset the variable to restore the default. Go needs a TTY
-on both stdin and stdout. [Headless chat](#headless-chat) uses neither UI.
+Go needs a TTY on both stdin and stdout.
+[Headless chat](#headless-chat) skips frontend selection and compilation.
 
 Go renders the model picker and chat. The Python controller still handles
 model requests, tool execution, grants and session files. A disconnected
@@ -1220,7 +1222,7 @@ The `CAPABILITY` column in `drove models list` shows model capabilities:
 
 The command collects visible models and incomplete downloads in a single
 Python scan. Developers can [compare or try the experimental Go reader](../go/README.md)
-for this command only. Normal installs need no Go toolchain.
+for this command only. Listing models requires no Go toolchain.
 
 ### Download progress and recovery
 

@@ -4,7 +4,10 @@
 
 ## Integrated Go client
 
-Run [the optional frontend](../../go/chat/README.md) with `drove chat --ui go`.
+Interactive `drove chat` now defaults to the [Go frontend](../../go/chat/README.md).
+The benchmark pins `drove` to `--ui python` and `native` to `--ui go` so
+the results remain comparable across changes to the CLI default.
+
 The original comparison below used a standalone prototype. The subsequent
 test ran both clients through the actual CLI and agent loop. The Go figures
 include the Python controller and the child renderer. The client reparses
@@ -113,11 +116,12 @@ The two small clients lack Drove's full composer, tool calls, agent loop
 and session management. These results compare specific implementations
 and cannot predict the cost of a complete Go port.
 
-## Recommendation
+## Original recommendation
 
-Keep the Go client opt-in while verifying the full range of terminal
-emulators and macOS behavior. The next performance test should replay
-recorded tool calls, output and approvals with realistic event timings.
+The original recommendation was to keep the Go client opt-in while
+verifying terminal emulators and macOS behavior. The next performance
+test should replay recorded tool calls, output and approvals with
+realistic event timings.
 
 There is also a smaller Python experiment worth pursuing. On resume,
 [Drove mounts every message](../../src/drove/tui/app.py) before the

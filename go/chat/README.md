@@ -2,51 +2,48 @@
 
 [CLI reference](../../docs/cli.md#go-chat-frontend) · [Chat controls](../../docs/cli.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
-The optional Go frontend takes over the terminal for `drove chat` and its
-startup model picker. Python and Textual remain the default. This build is
-independent of the [inventory helper](../README.md).
+The Go frontend is the default for interactive `drove chat` and its startup
+model picker on Linux and macOS. The [inventory helper](../README.md) is
+independent.
 
-## Try it without installing
-
-From the repository root on Linux or macOS with Go 1.25 or newer and uv,
-start with an interactive terminal and a reachable model endpoint.
+## Start chat
 
 ```sh
-make build-go-chat
-DROVE_CHAT_BIN="$PWD/build/drove-chat" uv run drove chat --ui go
+drove chat
 ```
 
 Append a model name to skip the picker, or use `--continue` to reopen the
 last saved conversation for this directory. The standard endpoint, system
 prompt and tool policy options apply. Both stdin and stdout must be TTYs.
-For scripts, use [headless chat](../../docs/cli.md#headless-chat).
+For scripts, [headless chat](../../docs/cli.md#headless-chat) skips both
+frontends and never builds the client.
 
-## Install and switch
+## Build and switch
 
-```sh
-make install-go-chat
-uv run drove chat --ui go
-```
+With Go 1.25 or newer available, `make install` builds the frontend from
+the sources included in the Python package. Direct uv installs, upgrades
+and editable checkouts build it on the first interactive launch if needed.
+The first build may download dependencies. The executable is cached under
+`~/.cache/drove/chat/` by platform and source revision.
 
-The install target builds the binary and copies it to
-`~/.local/bin/drove-chat`. Set `DROVE_CHAT_UI=go` in your shell to use it
-for subsequent interactive chats. An absolute `DROVE_CHAT_BIN` overrides
-the installed binary. Choose only a build you trust. It receives the
-conversation and handles approval decisions. The private protocol now uses
-version 2 to acknowledge submissions and pastes. After updating the Python
-CLI, rerun `make install-go-chat` from the same checkout or rebuild the
-binary selected by `DROVE_CHAT_BIN`.
+If the client is unavailable and cannot be built, the default warns and
+opens Python. Use `--ui go` or `DROVE_CHAT_UI=go` to require Go. To select
+Python for one chat, run `drove chat --ui python`. Set `DROVE_CHAT_UI=python`
+to use it by default and skip the build. A flag overrides this variable.
+Both frontends share the same sessions.
 
-To return to Python, quit with **Ctrl+Q** and run the following in the same
-directory. Both frontends use the same session files.
+To test a specific build from a checkout without installing it, run
 
 ```sh
-unset DROVE_CHAT_UI DROVE_CHAT_BIN
-uv run drove chat --ui python --continue
+make build-go-chat
+DROVE_CHAT_BIN="$PWD/build/drove-chat" uv run drove chat
 ```
 
-Omit `--continue` for a new conversation. An explicit `--ui` overrides
-`DROVE_CHAT_UI`. You can leave the binary installed.
+An absolute `DROVE_CHAT_BIN` overrides all other builds. A standalone client
+at `~/.local/bin/drove-chat` takes precedence over the bundled build. You can
+install or refresh this standalone copy with `make install-go-chat`. Keep it
+in sync with the Python controller after upgrades. Only use a trusted
+executable because it receives the conversation and handles tool approvals.
 
 ## Controls
 
@@ -150,9 +147,9 @@ The Python controller still imports Textual for shared state and dialog
 definitions. It starts no Textual screen or renderer when using Go.
 The Go client needs no listening port. Launch it through `drove chat`.
 
-An unavailable or incompatible client produces a CLI error. Rebuild it or
-switch to Python. If the terminal disconnects, the controller shuts down
-the turn and does not replay pending work in a different UI. Check saved
+An invalid override or incompatible client produces a CLI error. Rebuild
+the client or switch to Python. If the terminal disconnects, the controller
+ends the turn without replaying work in a different UI. Check saved
 history and file changes before retrying. Quitting while a completed reply
 is being saved waits for its workspace snapshot and session write. Unsent
 drafts and queued messages are transient.

@@ -43,6 +43,11 @@ it stays warm for 30 minutes. The wizard tunes the config to your GPU/CPU, downl
 **Qwen3-8B** (~5 GB, 8+ GB RAM/VRAM — or pick the ~0.5 GB **Qwen3-0.6B** for a quick
 test) and sets it as your default, so `drove chat` needs no arguments.
 
+The [Go chat interface](./go/chat/README.md) is the default. With Go 1.25 or
+newer installed, setup builds it for you. If the frontend is unavailable,
+chat warns and opens the Python interface. Use `drove chat --ui python` to
+choose Python explicitly.
+
 **Same endpoint, any OpenAI client** — point it at `http://127.0.0.1:8080/v1` (use the model name from `drove models list`):
 
 ```bash

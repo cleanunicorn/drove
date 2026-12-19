@@ -22,11 +22,10 @@ deltas per second. Increasing it with the same duration also lengthens the
 reply. The runner rounds up to whole 16-delta blocks plus a closing marker.
 The Go module is separate from both the app and its optional inventory helper.
 
-To compare the two integrated clients, select `drove` and `native`. This
-runs the same CLI and Python agent for both clients. The native run adds
-`--ui go` and measures the combined CPU and RSS of the Python controller
-and Go renderer. It fails if the requested renderer never starts. Use
-`--native PATH` to test another build.
+To compare the two integrated clients, select `drove` and `native`. Both
+run the same CLI and Python agent. The harness explicitly selects each
+frontend, so the CLI default and `DROVE_CHAT_UI` do not affect the results.
+Use `--native PATH` to test another build of the Go frontend.
 
 ```sh
 mkdir -p build
@@ -36,10 +35,12 @@ uv run python scripts/bench_tui.py --apps drove native > build/integrated.json
 
 ## What runs
 
-- **drove** launches the installed `drove chat bench` CLI, with `--resume`
-  for saved sessions. The harness disables snapshots, notifications and
-  update checks. Session loading, the composer, agent loop and normal
-  renderer still run.
+- **drove** launches `drove chat bench --ui python` to measure the
+  integrated Textual frontend. Both integrated clients use `--resume` for
+  saved sessions and disable snapshots, notifications and update checks.
+- **native** launches `drove chat bench --ui go` and measures the combined
+  CPU and RSS of the Python controller and Go renderer. The run fails if
+  the requested renderer never starts.
 - **textual** runs [a minimal Python chat](../tui_textual.py) with Textual
   Markdown widgets, Markdown streaming, a scroll container and single-line
   input. It helps estimate how much of the difference survives a reduction

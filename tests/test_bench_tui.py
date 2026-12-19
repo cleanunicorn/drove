@@ -40,13 +40,22 @@ def test_terminal_handles_split_utf8_and_ignores_repaints():
         os.close(write)
 
 
-def test_native_command_uses_chat_ui_and_isolated_resume(tmp_path):
+@pytest.mark.parametrize(("app", "ui"), [("drove", "python"), ("native", "go")])
+@pytest.mark.parametrize("turns", [0, 6])
+def test_integrated_commands_pin_frontend_and_isolate_resume(tmp_path, monkeypatch, app, ui, turns):
+    monkeypatch.setenv("DROVE_CHAT_UI", "go" if ui == "python" else "python")
     endpoint = "http://127.0.0.1:8000"
-    history = bench["history"](6)
-    argv = bench["command"]("native", tmp_path / "drove-chat", tmp_path, endpoint, history)
+    history = bench["history"](turns)
+    argv = bench["command"](app, tmp_path / "drove-chat", tmp_path, endpoint, history)
     assert Path(argv[0]).name == "drove"
-    assert argv[1:] == ["chat", "bench", "--endpoint", endpoint, "--ui", "go", "--resume"]
-    assert list((tmp_path / "sessions").rglob("*.json"))
+    expected = ["chat", "bench", "--endpoint", endpoint, "--ui", ui]
+    sessions = list((tmp_path / "sessions").rglob("*.json"))
+    if turns:
+        expected.append("--resume")
+        assert len(sessions) == 1
+    else:
+        assert not sessions
+    assert argv[1:] == expected
 
 
 def test_native_metrics_require_and_include_the_go_client(tmp_path, monkeypatch):

@@ -3,19 +3,109 @@
 import asyncio
 import json
 import socket
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
 
+from drove.chat_binary import BuildUnavailable
 from drove.cli.main import app
 from drove.tui.go_client import GoChat
-from drove.tui.go_transport import ClientError, _drive, _receiver, _shutdown
+from drove.tui.go_transport import ClientError, _drive, _receiver, _shutdown, binary_path
 
 
-def test_select_go_needs_absolute_binary_and_never_implicitly_runs_python(monkeypatch):
+@pytest.mark.parametrize("env,flags", [(None, []), ("go", []), ("python", ["--ui", "go"])])
+def test_go_picker_and_chat_share_a_single_resolved_client(monkeypatch, tmp_path, env, flags):
+    monkeypatch.delenv("DROVE_CHAT_UI", raising=False)
+    if env:
+        monkeypatch.setenv("DROVE_CHAT_UI", env)
+    monkeypatch.setattr("drove.cli.main.sys", MagicMock())
+    client = tmp_path / "drove-chat"
+    with (
+        patch("drove.chat_models.fetch_models", return_value=[]),
+        patch("drove.tui.go_transport.binary_path", return_value=client) as resolve,
+        patch("drove.tui.go_transport.pick_model", return_value="chosen") as picker,
+        patch("drove.tui.go_transport.run_client") as run,
+        patch("drove.model_picker.ModelPickerApp") as python_picker,
+    ):
+        result = CliRunner().invoke(app, ["chat", *flags])
+    assert result.exit_code == 0, result.output
+    resolve.assert_called_once_with()
+    assert picker.call_args.args[0] == client
+    chat, binary = run.call_args.args
+    assert binary == client and isinstance(chat, GoChat) and chat._model == "chosen"
+    python_picker.assert_not_called()
+
+
+def test_python_environment_bypasses_binary_discovery(monkeypatch):
+    monkeypatch.setenv("DROVE_CHAT_UI", "python")
+    with patch("drove.tui.go_transport.binary_path") as resolve, patch("drove.tui.ChatApp") as tui:
+        result = CliRunner().invoke(app, ["chat", "model"])
+    assert result.exit_code == 0
+    resolve.assert_not_called()
+    tui.return_value.run.assert_called_once()
+
+
+def test_unknown_ui_is_rejected_before_opening_a_picker():
+    result = CliRunner().invoke(app, ["chat", "--ui", "other"])
+    assert result.exit_code == 2 and "Unknown chat interface" in result.output
+
+
+@pytest.mark.parametrize("env,flags", [(None, []), (None, ["--ui", "go"]), ("go", [])])
+def test_only_implicit_go_can_fall_back_before_startup(monkeypatch, tmp_path, env, flags):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DROVE_CHAT_BIN", raising=False)
+    monkeypatch.delenv("DROVE_CHAT_UI", raising=False)
+    if env:
+        monkeypatch.setenv("DROVE_CHAT_UI", env)
+    monkeypatch.setattr("drove.tui.go_transport.sys", MagicMock())
+    with (
+        patch("drove.tui.go_transport.bundled_client", side_effect=BuildUnavailable("Missing Go.")),
+        patch("drove.tui.ChatApp") as tui,
+    ):
+        result = CliRunner().invoke(app, ["chat", "model", *flags])
+    assert "Missing Go." in result.output
+    if flags or env:
+        assert result.exit_code == 2 and "--ui python" in result.output
+        tui.assert_not_called()
+    else:
+        assert result.exit_code == 0 and "Starting the Python interface" in result.output
+        tui.return_value.run.assert_called_once()
+
+
+def test_default_does_not_restart_python_after_go_failure(monkeypatch, tmp_path):
+    monkeypatch.delenv("DROVE_CHAT_UI", raising=False)
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=tmp_path / "drove-chat"),
+        patch("drove.tui.go_transport.run_client", side_effect=ClientError("Client stopped.")),
+        patch("drove.tui.ChatApp.run") as python,
+    ):
+        result = CliRunner().invoke(app, ["chat", "model"])
+    assert result.exit_code == 1 and "Client stopped." in result.output
+    python.assert_not_called()
+
+
+def test_standalone_client_and_absolute_override_take_precedence(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DROVE_CHAT_BIN", raising=False)
+    standalone = tmp_path / ".local/bin/drove-chat"
+    standalone.parent.mkdir(parents=True)
+    override = tmp_path / "other"
+    for path in (standalone, override):
+        path.touch(mode=0o755)
+    with patch("drove.tui.go_transport.bundled_client") as build:
+        assert binary_path() == standalone
+        monkeypatch.setenv("DROVE_CHAT_BIN", str(override))
+        assert binary_path() == override
+        build.assert_not_called()
+
+
+@pytest.mark.parametrize("ui", [None, "go"])
+def test_select_go_needs_absolute_binary_and_never_implicitly_runs_python(monkeypatch, ui):
     monkeypatch.setenv("DROVE_CHAT_BIN", "./fake")
-    monkeypatch.setenv("DROVE_CHAT_UI", "go")
+    monkeypatch.delenv("DROVE_CHAT_UI", raising=False)
+    if ui:
+        monkeypatch.setenv("DROVE_CHAT_UI", ui)
     with patch("drove.tui.ChatApp") as built_in:
         result = CliRunner().invoke(app, ["chat", "model"])
         assert result.exit_code == 2

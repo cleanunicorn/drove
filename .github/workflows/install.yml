@@ -14,6 +14,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/chat/go.mod
+          cache-dependency-path: go/chat/go.sum
+
       - name: Install uv
         uses: astral-sh/setup-uv@v6
         with:
@@ -31,6 +36,16 @@ jobs:
         run: |
           set -euo pipefail
           DROVE_BIN="$(uv tool dir --bin)/drove"
+          "$(uv tool dir)/drove/bin/python" -I - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          from drove.chat_binary import _cache_path, _sources
+
+          source = _sources()
+          assert source.is_relative_to(Path(sys.prefix))
+          assert os.access(_cache_path(source), os.X_OK)
+          PY
           "${DROVE_BIN}" --help
           "${DROVE_BIN}" config
           "${DROVE_BIN}" init --force

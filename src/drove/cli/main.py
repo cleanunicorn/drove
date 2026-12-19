@@ -286,8 +286,13 @@ def chat(
     host: Annotated[str | None, typer.Option(help="drove host (overrides config).")] = None,
     port: Annotated[int | None, typer.Option(help="drove port (overrides config).")] = None,
     ui: Annotated[
-        str, typer.Option("--ui", envvar="DROVE_CHAT_UI", help="Chat interface: python or go.")
-    ] = "python",
+        str,
+        typer.Option(
+            "--ui",
+            envvar="DROVE_CHAT_UI",
+            help="Chat interface. Go is the default. Use python for Textual.",
+        ),
+    ] = "go",
     endpoint: Annotated[
         str | None,
         typer.Option(
@@ -459,22 +464,30 @@ def chat(
             coding_prompt=config.chat_coding_prompt if coding_prompt is None else coding_prompt,
         )
         return
+    if ui not in {"go", "python"}:
+        error("Unknown chat interface.", next_step="Choose --ui python or --ui go.")
+        raise typer.Exit(2)
+    if model is None and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+        typer.echo("Pass a model name when not in a terminal: drove chat MODEL", err=True)
+        raise typer.Exit(1)
     client: Path | None = None
     if ui == "go":
-        from drove.tui.go_transport import ClientError, binary_path
+        from drove.tui.go_transport import ClientError, ClientUnavailable, binary_path
 
         try:
             client = binary_path()
         except ClientError as exc:
-            error(str(exc), next_step="Use --ui python to start the built-in client.")
-            raise typer.Exit(2) from None
-    elif ui != "python":
-        error("Unknown chat interface.", next_step="Choose --ui python or --ui go.")
-        raise typer.Exit(2)
+            # Only an unconfigured default can fall back, before any UI has
+            # started. Explicit requests and a bad binary override must fail.
+            if (
+                isinstance(exc, ClientUnavailable)
+                and ctx.get_parameter_source("ui") == click.core.ParameterSource.DEFAULT
+            ):
+                warning(f"{exc} Starting the Python interface.")
+            else:
+                error(str(exc), next_step="Use --ui python to start the built-in client.")
+                raise typer.Exit(2) from None
     if model is None:
-        if not sys.stdin.isatty() or not sys.stdout.isatty():
-            typer.echo("Pass a model name when not in a terminal: drove chat MODEL", err=True)
-            raise typer.Exit(1)
         if client is None:
             model = _select_model_from_endpoint(base_url, api_key, config.tui_theme)
         else:

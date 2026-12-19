@@ -106,7 +106,9 @@ def test_continue_picks_this_directory_even_when_another_is_newer(
     config = _config(tmp_path, 'default_model = "configured-default"\n')
     with patch("drove.tui.ChatApp") as chat:
         # The root -c (config) and chat's -c (continue) do not clash.
-        result = CliRunner().invoke(app, ["-c", str(config), "chat", "-c", "-e", ENDPOINT])
+        result = CliRunner().invoke(
+            app, ["-c", str(config), "chat", "--ui", "python", "-c", "-e", ENDPOINT]
+        )
     assert result.exit_code == 0, result.output
     assert chat.call_args.kwargs["resume_session"].id == mine.id
     assert chat.call_args.kwargs["model"] == "model-a"
@@ -120,7 +122,7 @@ def test_continue_with_model_narrows_and_reports_when_nothing_matches(
     config = str(_config(tmp_path))
     with patch("drove.tui.ChatApp") as chat:
         result = CliRunner().invoke(
-            app, ["-c", config, "chat", "model-b", "--continue", "-e", ENDPOINT]
+            app, ["-c", config, "chat", "--ui", "python", "model-b", "--continue", "-e", ENDPOINT]
         )
     assert result.exit_code == 1
     assert "model 'model-b'" in _output(result)
@@ -136,7 +138,7 @@ def test_continue_rejects_conflicting_flags_before_lookup(flags: list[str], mess
         patch("drove.sessions.latest_session_in_directory") as latest,
         patch("drove.tui.ChatApp") as chat,
     ):
-        result = CliRunner().invoke(app, ["chat", *flags])
+        result = CliRunner().invoke(app, ["chat", "--ui", "python", *flags])
     assert result.exit_code == 2, result.output
     assert message in _output(result)
     latest.assert_not_called()

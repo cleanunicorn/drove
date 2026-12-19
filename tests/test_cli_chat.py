@@ -9,34 +9,59 @@ from typer.testing import CliRunner
 
 from drove.chat_models import CatalogError, ChatModel
 from drove.cli.main import app
+from drove.tui.go_client import GoChat
+
+
+@pytest.fixture
+def go_chat(tmp_path: Path, monkeypatch):
+    """Run the default chat command up to the handoff to the terminal binary."""
+    monkeypatch.delenv("DROVE_CHAT_UI", raising=False)
+    binary = tmp_path / "drove-chat"
+
+    def invoke(*args: str) -> GoChat:
+        with (
+            patch("drove.tui.go_transport.binary_path", return_value=binary),
+            patch("drove.tui.go_transport.run_client") as run,
+            patch("drove.tui.ChatApp.run", side_effect=AssertionError("unexpected Python UI")),
+        ):
+            result = CliRunner().invoke(app, list(args))
+        assert result.exit_code == 0, result.output
+        run.assert_called_once()
+        chat, path = run.call_args.args
+        assert path == binary
+        return chat
+
+    return invoke
 
 
 @pytest.mark.parametrize("stdin_tty,stdout_tty", [(False, True), (True, False), (False, False)])
-def test_missing_model_requires_terminal_before_network(stdin_tty: bool, stdout_tty: bool) -> None:
+def test_missing_model_requires_terminal_before_network_or_binary_lookup(
+    stdin_tty: bool, stdout_tty: bool, monkeypatch
+) -> None:
+    monkeypatch.delenv("DROVE_CHAT_UI", raising=False)
     with (
-        patch("sys.stdin.isatty", return_value=stdin_tty),
-        patch("sys.stdout.isatty", return_value=stdout_tty),
+        patch("drove.cli.main.sys") as terminal,
+        patch("drove.tui.go_transport.binary_path") as binary,
         patch("drove.chat_models.fetch_models") as fetch,
         patch("drove.tui.ChatApp") as chat,
     ):
+        terminal.stdin.isatty.return_value = stdin_tty
+        terminal.stdout.isatty.return_value = stdout_tty
         result = CliRunner().invoke(app, ["chat"])
     assert result.exit_code == 1
     assert "drove chat MODEL" in result.output
+    binary.assert_not_called()
     fetch.assert_not_called()
     chat.assert_not_called()
 
 
-def test_explicit_model_keeps_endpoint_key_and_bypasses_picker() -> None:
-    with patch("drove.chat_models.fetch_models") as fetch, patch("drove.tui.ChatApp") as chat:
-        result = CliRunner().invoke(
-            app, ["chat", "specific", "-e", "https://example.test/v1", "-k", "key"]
-        )
-    assert result.exit_code == 0
+def test_explicit_model_keeps_endpoint_key_and_bypasses_picker(go_chat) -> None:
+    with patch("drove.chat_models.fetch_models") as fetch:
+        chat = go_chat("chat", "specific", "-e", "https://example.test/v1", "-k", "key")
     fetch.assert_not_called()
-    assert chat.call_args.kwargs["model"] == "specific"
-    assert chat.call_args.kwargs["base_url"] == "https://example.test"
-    assert chat.call_args.kwargs["api_key"] == "key"
-    chat.return_value.run.assert_called_once()
+    assert chat._model == "specific"
+    assert chat._base_url == "https://example.test"
+    assert chat._api_key == "key"
 
 
 @pytest.mark.parametrize("selected", [None, "chosen"])
@@ -50,7 +75,7 @@ def test_interactive_selection_and_clean_cancel(selected: str | None, monkeypatc
         patch("drove.tui.ChatApp") as chat,
     ):
         picker.return_value.run.return_value = selected
-        result = CliRunner().invoke(app, ["chat"])
+        result = CliRunner().invoke(app, ["chat", "--ui", "python"])
     assert result.exit_code == 0
     if selected is None:
         chat.assert_not_called()
@@ -63,7 +88,7 @@ def test_catalog_error_is_actionable(monkeypatch) -> None:
     with patch(
         "drove.chat_models.fetch_models", side_effect=CatalogError("No chat models available.")
     ):
-        result = CliRunner().invoke(app, ["chat"])
+        result = CliRunner().invoke(app, ["chat", "--ui", "python"])
     assert result.exit_code == 1
     assert "No chat models" in result.output
 
@@ -79,7 +104,7 @@ def test_catalog_error_is_actionable(monkeypatch) -> None:
 def test_chat_model_precedence(tmp_path: Path, default, argument, expected, picker_used) -> None:
     config = tmp_path / "config.toml"
     config.write_text(f'default_model = "{default}"\n' if default else "")
-    args = ["-c", str(config), "chat"]
+    args = ["-c", str(config), "chat", "--ui", "python"]
     if argument is not None:
         args.append(argument)
     with (
@@ -109,6 +134,8 @@ def test_chat_default_endpoint_and_resume(tmp_path: Path) -> None:
                 "-c",
                 str(config),
                 "chat",
+                "--ui",
+                "python",
                 "--endpoint",
                 "https://example.test/v1/",
                 "--api-key",
@@ -132,12 +159,12 @@ def test_chat_picker_cancellation_without_default(tmp_path: Path) -> None:
         patch("drove.cli.main._select_model_from_endpoint", return_value=None),
         patch("drove.tui.ChatApp") as chat,
     ):
-        result = CliRunner().invoke(app, ["-c", str(config), "chat"])
+        result = CliRunner().invoke(app, ["-c", str(config), "chat", "--ui", "python"])
         assert result.exit_code == 0
         chat.assert_not_called()
 
 
-def test_resume_skips_corrupt_newest_session(tmp_path: Path) -> None:
+def test_resume_skips_corrupt_newest_session(tmp_path: Path, go_chat) -> None:
     from drove.sessions import new_session, save_session
 
     config = tmp_path / "config.toml"
@@ -147,12 +174,8 @@ def test_resume_skips_corrupt_newest_session(tmp_path: Path) -> None:
     saved.messages.append({"role": "user", "content": "resume me"})
     save_session(sessions, saved)
     (sessions / "remote-id" / "20990101-000000.json").write_text("{")
-    with patch("drove.tui.ChatApp") as chat:
-        result = CliRunner().invoke(
-            app, ["-c", str(config), "chat", "--endpoint", "https://example.test/v1/", "--resume"]
-        )
-    assert result.exit_code == 0, result.output
-    assert chat.call_args.kwargs["resume_session"].id == saved.id
+    chat = go_chat("-c", str(config), "chat", "--endpoint", "https://example.test/v1/", "--resume")
+    assert chat._session.id == saved.id
 
 
 def test_resume_never_selects_another_endpoint_or_unassigned_history(tmp_path: Path) -> None:
@@ -168,7 +191,17 @@ def test_resume_never_selects_another_endpoint_or_unassigned_history(tmp_path: P
     with patch("drove.tui.ChatApp") as chat:
         result = CliRunner().invoke(
             app,
-            ["-c", str(config), "chat", "shared-model", "-e", "https://other.test", "-r"],
+            [
+                "-c",
+                str(config),
+                "chat",
+                "--ui",
+                "python",
+                "shared-model",
+                "-e",
+                "https://other.test",
+                "-r",
+            ],
         )
     assert result.exit_code == 1, result.output
     assert "at this endpoint" in result.output
@@ -182,7 +215,9 @@ def test_resume_rejects_system_override_before_selecting_or_loading() -> None:
         patch("drove.sessions.latest_session") as latest,
         patch("drove.tui.ChatApp") as chat,
     ):
-        result = CliRunner().invoke(app, ["chat", "--resume", "--system", "override"])
+        result = CliRunner().invoke(
+            app, ["chat", "--ui", "python", "--resume", "--system", "override"]
+        )
     assert result.exit_code == 2, result.output
     assert "saved system prompt is preserved" in " ".join(result.output.split())
     picker.assert_not_called()
@@ -215,11 +250,9 @@ def test_invalid_endpoint_is_reported_before_model_lookup(endpoint: str) -> None
 @pytest.mark.parametrize(
     "flags,expected", [([], False), (["--dangerously-skip-permissions"], True)]
 )
-def test_skip_permissions_flag_is_opt_in_per_run(flags: list[str], expected: bool) -> None:
-    with patch("drove.tui.ChatApp") as chat:
-        result = CliRunner().invoke(app, ["chat", "specific", *flags])
-    assert result.exit_code == 0
-    assert chat.call_args.kwargs["skip_permissions"] is expected
+def test_skip_permissions_flag_is_opt_in_per_run(go_chat, flags: list[str], expected: bool) -> None:
+    chat = go_chat("chat", "specific", *flags)
+    assert chat._skip_permissions is expected
 
 
 @pytest.mark.parametrize("force_terminal", [False, True])
@@ -236,7 +269,7 @@ def test_help_lists_skip_permissions_with_its_risk(monkeypatch, force_terminal: 
     assert "disposable sandbox" in output
 
 
-def test_chat_passes_discovered_project_context(tmp_path: Path, monkeypatch) -> None:
+def test_chat_passes_discovered_project_context(tmp_path: Path, monkeypatch, go_chat) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / ".git").mkdir()
@@ -247,10 +280,8 @@ def test_chat_passes_discovered_project_context(tmp_path: Path, monkeypatch) -> 
     )
     (tmp_path / "AGENTS.md").write_text("mine")
     monkeypatch.chdir(repo)
-    with patch("drove.tui.ChatApp") as chat:
-        result = CliRunner().invoke(app, ["--config", str(config), "chat", "m"])
-    assert result.exit_code == 0, result.output
-    context = chat.call_args.kwargs["project_context"]
+    context = go_chat("--config", str(config), "chat", "m")._project
+    assert context is not None
     assert context.root == repo.resolve()
     assert context.remembered == "always"
     assert context.environment is None
@@ -258,7 +289,9 @@ def test_chat_passes_discovered_project_context(tmp_path: Path, monkeypatch) -> 
     assert context.project_labels() == ["AGENTS.md"]
 
 
-def test_chat_finds_commands_and_skills_beside_the_config(tmp_path: Path, monkeypatch) -> None:
+def test_chat_finds_commands_and_skills_beside_the_config(
+    tmp_path: Path, monkeypatch, go_chat
+) -> None:
     work = tmp_path / "work"
     work.mkdir()
     config = tmp_path / "config.toml"
@@ -270,19 +303,15 @@ def test_chat_finds_commands_and_skills_beside_the_config(tmp_path: Path, monkey
     skill.write_text("---\nname: release\ndescription: Cut a release\n---\n")
     monkeypatch.chdir(work)
     monkeypatch.setattr("drove.project_context.find_git_root", lambda cwd: None)
-    with patch("drove.tui.ChatApp") as chat:
-        result = CliRunner().invoke(app, ["--config", str(config), "chat", "m"])
-    assert result.exit_code == 0, result.output
-    context = chat.call_args.kwargs["project_context"]
+    context = go_chat("--config", str(config), "chat", "m")._project
+    assert context is not None
     assert [c.name for c in context.user_commands] == ["fix-issue"]
     assert [s.path for s in context.user_skills] == [skill.resolve()]
 
 
-def test_chat_passes_notification_settings(monkeypatch) -> None:
+def test_chat_passes_notification_settings(monkeypatch, go_chat) -> None:
     monkeypatch.setenv("DROVE_CHAT_NOTIFY", "system")
     monkeypatch.setenv("DROVE_CHAT_NOTIFY_AFTER_SECONDS", "45")
-    with patch("drove.tui.ChatApp") as chat:
-        result = CliRunner().invoke(app, ["chat", "specific"])
-    assert result.exit_code == 0, result.output
-    assert chat.call_args.kwargs["notify"] == "system"
-    assert chat.call_args.kwargs["notify_after_seconds"] == 45
+    chat = go_chat("chat", "specific")
+    assert chat._notify_mode == "system"
+    assert chat._notify_after_seconds == 45

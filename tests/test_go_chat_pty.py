@@ -153,7 +153,7 @@ def chat(tmp_path, request):
             endpoint = f"http://127.0.0.1:{server.server_port}"
             cli = Path(sys.executable).with_name("drove")
             picker = getattr(request, "param", None) == "picker"
-            argv = [cli, "chat", "--ui", "go", "--endpoint", endpoint]
+            argv = [cli, "chat", "--endpoint", endpoint]
             if not picker:
                 argv.append("bench")
             with subprocess.Popen(

@@ -4,8 +4,6 @@
 
 ### Added
 
-- Added an optional [Go terminal frontend](go/chat/README.md) for `drove chat --ui go`.
-  It shares sessions, tool approvals and agent behavior with the built-in Python client.
 - Benchmarked [Drove Chat and an experimental Go terminal UI](docs/proposals/2026-12-19-tui-benchmark.md)
   with repeatable tests for typing, scrolling, startup and streaming Markdown.
 - Documented the [inventory benchmark](docs/proposals/2026-12-19-go-inventory.md)
@@ -19,6 +17,10 @@
 
 ### Changed
 
+- Interactive `drove chat` and the model picker now default to the
+  [Go frontend](go/chat/README.md). Setup builds it with Go 1.25 or newer.
+  Chat falls back to Python if the default frontend is unavailable.
+  Use `--ui python` to keep using Textual.
 - Made `drove models list` collect models and incomplete downloads in one
   directory scan, including in verbose mode.
 
@@ -30,7 +32,7 @@
   a workspace snapshot.
 - Go chat keeps pastes and subsequent keystrokes in order, protects restored
   drafts from approval shortcuts and responds to Esc and quit during image
-  lookups. Rebuild the Go client with `make install-go-chat` after updating.
+  lookups. Refresh standalone clients with `make install-go-chat` after updating.
 - Go chat reuses completed tool output and queued image descriptions when
   preparing screen updates.
 

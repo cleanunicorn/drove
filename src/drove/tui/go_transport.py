@@ -12,6 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from drove.chat_binary import BuildUnavailable, bundled_client
 from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
 from drove.tui.go_client import PROTOCOL_VERSION, GoChat
@@ -21,14 +22,23 @@ class ClientError(Exception):
     """Fixed diagnostics for client startup, transport and protocol failures."""
 
 
+class ClientUnavailable(ClientError):
+    """No client was selected or started. The default may use Python."""
+
+
 def binary_path() -> Path:
-    binary = Path(os.environ.get("DROVE_CHAT_BIN", str(Path.home() / ".local/bin/drove-chat")))
-    if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
-        raise ClientError(
-            "Go chat needs an executable at ~/.local/bin/drove-chat or an absolute "
-            "DROVE_CHAT_BIN path. Run make install-go-chat from a checkout."
-        )
-    return binary
+    override = os.environ.get("DROVE_CHAT_BIN")
+    binary = Path(override) if override is not None else Path.home() / ".local/bin/drove-chat"
+    if binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK):
+        return binary
+    if override is not None:
+        raise ClientError("Set DROVE_CHAT_BIN to an absolute path to a trusted executable.")
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ClientError("Go chat requires an interactive terminal.")
+    try:
+        return bundled_client()
+    except BuildUnavailable as exc:
+        raise ClientUnavailable(str(exc)) from exc
 
 
 async def _read(reader: asyncio.StreamReader) -> dict[str, Any]:

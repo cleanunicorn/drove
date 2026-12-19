@@ -5,7 +5,7 @@
 Use `drove <command> --help` for the complete option list. Root options precede
 the command; subcommand options follow it.
 
-[Commands](#core-commands) · [Tuning](#hardware-diagnostics-and-tuning) · [Chat](#chat-model-selection) · [Config](#config-management) · [Models](#models-management) ·
+[Commands](#core-commands) · [Tuning](#hardware-diagnostics-and-tuning) · [Chat](#chat-model-selection) · [Go chat](#go-chat-frontend) · [Config](#config-management) · [Models](#models-management) ·
 [Agents](#coding-agent-integration) · [Completions](#shell-completions) · [Output](#output)
 
 ## Core commands
@@ -21,7 +21,7 @@ the command; subcommand options follow it.
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--accept-edits`, `--dangerously-skip-permissions` |
 | `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |
-| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `--ui python` (default) or [`--ui go`](#go-chat-frontend), `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -192,6 +192,30 @@ during the sweeps. Final verification restarts the baseline and any changed
 configuration, taking the median rates over at least three new requests each.
 Drove keeps the baseline unless the combined change improves the score by
 more than 1.5%.
+
+## Go chat frontend
+
+Interactive chat uses Python and Textual by default. To try the optional Go
+frontend from a checkout on Linux or macOS with Go 1.25 or newer and uv,
+run these commands at the repository root in an interactive terminal.
+
+```bash
+make install-go-chat
+uv run drove chat --ui go
+```
+
+The target installs the frontend at `~/.local/bin/drove-chat`. Set
+`DROVE_CHAT_BIN` to an absolute path to use a different trusted build.
+`DROVE_CHAT_UI=go` selects Go without the flag. Pass `--ui python` to
+override it, or unset the variable to restore the default. Go needs a TTY
+on both stdin and stdout. [Headless chat](#headless-chat) uses neither UI.
+
+Go renders the model picker and chat. The Python controller still handles
+model requests, tool execution, grants and session files. A disconnected
+client ends the interactive run without switching renderers or replaying a
+turn. Reopen a saved chat with `uv run drove chat --ui python --continue`.
+See the [Go frontend guide](../go/chat/README.md) for a local build,
+keyboard controls, differences and troubleshooting.
 
 ## Chat model selection
 

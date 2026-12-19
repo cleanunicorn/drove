@@ -1,0 +1,413 @@
+"""Drive the Go terminal protocol against the real conversation controller, offline."""
+
+import asyncio
+import json
+import threading
+import tomllib
+from contextlib import asynccontextmanager
+
+import pytest
+
+from drove.chat_models import ChatModel
+from drove.sessions import load_session, new_session
+from drove.tools import UserCommandResult
+from drove.tui import TOOL_DENIED
+from drove.tui.go_client import GoChat
+
+ENDPOINT = "http://localhost:8000"
+
+
+async def idle(chat):
+    """Include work scheduled as the preceding command or turn finishes."""
+    async with asyncio.timeout(5):
+        while chat.jobs:
+            jobs = list(chat.jobs)
+            await asyncio.gather(*jobs, return_exceptions=True)
+            for task in jobs:
+                if not task.cancelled():
+                    task.result()
+            await asyncio.sleep(0)
+    assert not chat.is_generating
+    assert not any("Chat action failed" in e["Value"] for e in chat.events)
+
+
+async def until(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+async def submit(chat, text):
+    await chat.handle({"Kind": "submit", "Value": text})
+    await idle(chat)
+    return chat.frame()
+
+
+async def open_dialog(chat, text, kind):
+    await chat.handle({"Kind": "submit", "Value": text})
+    await until(lambda: chat.dialogs)
+    dialog = chat.frame()["Dialog"]
+    assert dialog["Kind"] == kind
+    return dialog
+
+
+async def answer(chat, dialog, value, *values):
+    await chat.handle(
+        {"Kind": "answer", "ID": dialog["ID"], "Value": value, "Values": list(values)}
+    )
+    await idle(chat)
+    return chat.frame()
+
+
+@pytest.fixture
+def running(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    @asynccontextmanager
+    async def create(*, session=None, stream=None, **options):
+        async def reply(messages):
+            yield {"kind": "thinking", "chunk": "reason"}
+            yield {"kind": "content", "chunk": "reply **source**"}
+
+        chat = GoChat(
+            ENDPOINT,
+            "demo",
+            tmp_path / "sessions",
+            tmp_path / "config.toml",
+            api_key="private-api-key",
+            system_prompt="private system prompt",
+            resume_session=session,
+            **options,
+        )
+        monkeypatch.setattr(chat, "_stream_chat", stream or reply)
+        with chat._context():
+            await chat.start()
+            await idle(chat)
+            try:
+                yield chat
+            finally:
+                chat.exit()
+                for job in chat.jobs:
+                    job.cancel()
+                await asyncio.gather(*chat.jobs, return_exceptions=True)
+
+    return create
+
+
+async def test_frames_send_only_changed_suffix_and_keep_agent_data_private(running):
+    async with running() as chat:
+        first = chat.frame()
+        assert first["Entries"] == [] and first["Start"] == 0
+        assert first["Theme"] in first["Palettes"]
+        assert "/sessions" in {cmd["Name"] for cmd in first["Commands"]}
+        sent = await submit(chat, "//help")
+        assert sent["History"] == ["//help"]
+        user, assistant, status = sent["Entries"]
+        assert user["Body"] == "/help"
+        assert assistant["Body"] == "reply **source**" and assistant["Thinking"] == "reason"
+        assert status["Role"] == "summary" and "Finished" in status["Title"]
+        assert "Entries" not in chat.frame()
+        next_frame = await submit(chat, "/help")
+        assert next_frame["Start"] == 3 and "Available commands" in next_frame["Entries"][0]["Body"]
+        data = json.dumps([first, sent, next_frame])
+        assert "private-api-key" not in data and "private system prompt" not in data
+        await chat.handle({"Kind": "history"})
+        dialog = chat.frame()["Dialog"]
+        recalled = await answer(chat, dialog, dialog["Rows"][0]["ID"])
+        assert {"Kind": "history", "Value": "//help"} in recalled["Events"]
+
+
+async def test_session_fork_new_load_and_restore_original(running, tmp_path):
+    async with running() as chat:
+        await submit(chat, "original prompt")
+        await submit(chat, "/rename Original")
+        original = chat._session.id
+        await submit(chat, "/fork")
+        assert chat._session.id != original
+        await submit(chat, "follow up")
+        reset = await submit(chat, "/new")
+        assert reset["Entries"] == [] and reset["Follow"]
+        assert {"Kind": "reset", "Value": ""} in reset["Events"]
+        dialog = await open_dialog(chat, "/sessions", "sessions")
+        [row] = [r for r in dialog["Rows"] if r["Label"] == "Original"]
+        restored = await answer(chat, dialog, row["ID"])
+        assert chat._session.id == original
+        assert [e["Body"] for e in restored["Entries"]] == ["original prompt", "reply **source**"]
+        assert restored["Entries"][1]["Thinking"] == "reason"
+        assert len(list((tmp_path / "sessions").rglob("*.json"))) == 2
+
+
+async def test_switch_model_can_continue_or_start_fresh(running, monkeypatch):
+    async def models(*args):
+        return [ChatModel("demo"), ChatModel("second", context_length=1234)]
+
+    monkeypatch.setattr("drove.tui.fetch_models_async", models)
+    async with running() as chat:
+        await submit(chat, "original prompt")
+        original = chat._session.id
+        dialog = await open_dialog(chat, "/model", "model")
+        resumed = await answer(chat, dialog, "second")
+        assert resumed["Model"] == "second" and resumed["Pane"]["context_total"] == 1234
+        assert chat._session.id == original
+        assert chat._history[-1]["content"] == "reply **source**"
+        dialog = await open_dialog(chat, "/model", "model")
+        fresh = await answer(chat, dialog, "demo", "new")
+        assert fresh["Model"] == "demo" and fresh["Entries"] == []
+        assert chat._session.id != original
+
+
+async def test_diff_export_and_undo_restore_workspace_and_escaped_prompt(
+    running, tmp_path, monkeypatch
+):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    target = work / "a.txt"
+    target.write_text("before\n")
+    async with running(snapshots_dir=tmp_path / "snapshots") as chat:
+        await submit(chat, "//literal")
+        target.write_text("after\n")
+        dialog = await open_dialog(chat, "/diff", "diff")
+        assert "-before" in dialog["Body"] and "+after" in dialog["Body"]
+        await answer(chat, dialog, "")
+        export = tmp_path / "export.md"
+        await submit(chat, f"/export {export}")
+        assert "reply **source**" in export.read_text()
+        rewound = await submit(chat, "/undo")
+        assert {"Kind": "draft", "Value": "//literal"} in rewound["Events"]
+        assert target.read_text() == "before\n"
+        assert "Rewound" in rewound["Entries"][-1]["Body"]
+
+
+async def test_compaction_keeps_displayed_history_and_saves_summary(running, monkeypatch, tmp_path):
+    session = new_session("demo", "system", endpoint=ENDPOINT)
+    for n in range(6):
+        session.messages.extend(
+            [
+                {"role": "user", "content": f"question {n}"},
+                {"role": "assistant", "content": f"answer {n}" + "x" * 512},
+            ]
+        )
+
+    async def summary(messages, model=None):
+        assert "question 0" in json.dumps(messages)
+        yield {"kind": "content", "chunk": "short summary"}
+
+    async with running(session=session) as chat:
+        monkeypatch.setattr(chat, "_stream_summary", summary)
+        before = chat.frame()["Entries"]
+        result = await submit(chat, "/compact")
+        assert result["Start"] == len(before)
+        assert "Compacted" in result["Entries"][-1]["Body"]
+        assert chat._history[0]["summary"] == "short summary"
+        saved = load_session(next((tmp_path / "sessions").rglob("*.json")))
+        assert saved.messages[0]["summary"] == "short summary"
+        assert saved.compactions[0]["kind"] == "summary"
+
+
+async def test_pause_resume_takeback_and_cancel_queued_prompts(running):
+    blocked = asyncio.Event()
+    started = asyncio.Event()
+    prompts = []
+
+    async def stream(messages):
+        prompts.append(messages[-1]["content"])
+        yield {"kind": "content", "chunk": "partial"}
+        if len(prompts) == 1:
+            started.set()
+            await blocked.wait()
+
+    async with running(stream=stream) as chat:
+        await chat.handle({"Kind": "submit", "Value": "go"})
+        await asyncio.wait_for(started.wait(), 5)
+        for text in ("resume this", "cancel this", "//raw"):
+            await chat.handle({"Kind": "submit", "Value": text})
+        frame = chat.frame()
+        queued = [e for e in frame["Entries"] if e["Role"] == "queue"]
+        assert [q["Body"] for q in queued] == ["resume this", "cancel this", "/raw"]
+        await chat.handle({"Kind": "takeback"})
+        assert {"Kind": "draft", "Value": "//raw"} in chat.frame()["Events"]
+        await chat.handle({"Kind": "cancel-queue", "ID": queued[1]["ID"]})
+        await chat.handle({"Kind": "stop"})
+        await idle(chat)
+        stopped = chat.frame()
+        assert any(e.get("Stopped") for e in stopped["Entries"])
+        assert prompts == ["go"] and chat._queue_paused
+        assert stopped["Pane"]["queued"] == 1
+        await chat.handle({"Kind": "resume"})
+        await idle(chat)
+        assert prompts == ["go", "resume this"]
+        assert chat.frame()["Pane"]["queued"] == 0
+
+
+async def test_permission_dialog_stale_answers_and_new_conversation_reset(running):
+    async with running() as chat:
+        first = await open_dialog(chat, "/permissions", "permissions")
+        await answer(chat, first, "")
+        second = await open_dialog(chat, "/permissions", "permissions")
+        await chat.handle(
+            {"Kind": "answer", "ID": first["ID"], "Value": "apply", "Values": ["all"]}
+        )
+        assert chat.frame()["Dialog"]["ID"] == second["ID"] and not chat._allow_all
+        await chat.handle({"Kind": "submit", "Value": "draft while modal"})
+        assert {"Kind": "draft", "Value": "draft while modal"} in chat.frame()["Events"]
+        updated = await answer(chat, second, "apply", "all")
+        assert updated["Pane"]["allow_all"]
+        assert not (await submit(chat, "/new"))["Pane"]["allow_all"]
+
+
+async def test_theme_reasoning_and_pane_settings_survive_relaunch(running, tmp_path):
+    async with running() as chat:
+        dialog = await open_dialog(chat, "/theme", "theme")
+        theme = next(row["ID"] for row in dialog["Rows"] if not row["Selected"])
+        assert (await answer(chat, dialog, theme))["Theme"] == theme
+        await submit(chat, "/effort high")
+        await submit(chat, "/thinking show")
+        await submit(chat, "/autocompact 76%")
+        await submit(chat, "/pane on")
+        invalid = await submit(chat, "/thinking invalid")
+        assert {"Kind": "draft", "Value": "/thinking invalid"} in invalid["Events"]
+        assert invalid["Thinking"] == "show"
+        await chat.handle({"Kind": "tools"})
+        assert chat.frame()["Tools"]
+        await chat.handle({"Kind": "resize", "Value": "140x40"})
+        await chat.handle({"Kind": "pane"})
+        assert not chat.frame()["ShowPane"]
+    settings = tomllib.loads((tmp_path / "config.toml").read_text())
+    assert settings["tui_theme"] == theme
+    assert settings["tui_reasoning"]["demo"]["effort"] == "high"
+    assert settings["tui_thinking_display"] == "show"
+    assert settings["tui_auto_compact_threshold"] == 0.76
+    assert not settings["tui_side_pane"]
+    async with running() as fresh:
+        assert fresh.frame()["Thinking"] == "show"
+        assert not fresh.frame()["Tools"]
+
+
+def tool_then_reply(requests, name, arguments):
+    async def stream(messages):
+        requests.append([dict(m) for m in messages])
+        if len(requests) == 1:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "c1",
+                "name": name,
+                "arguments": arguments,
+            }
+        else:
+            yield {"kind": "content", "chunk": "final answer"}
+
+    return stream
+
+
+async def test_denying_inline_tool_does_not_execute_and_preserves_agent_loop(running, tmp_path):
+    requests = []
+    args = json.dumps({"path": "change.txt", "content": "new text"})
+    async with running(stream=tool_then_reply(requests, "write_file", args)) as chat:
+        dialog = await open_dialog(chat, "please edit", "approval")
+        assert dialog["Inline"] and args in dialog["Body"]
+        result = await answer(chat, dialog, "deny-once")
+        assert not (tmp_path / "change.txt").exists()
+        [tool] = [e for e in result["Entries"] if e["Role"] == "tool"]
+        assert tool["State"] == "denied" and TOOL_DENIED in tool["Body"]
+        assert requests[1][-1]["content"] == TOOL_DENIED
+        assert result["Dialog"] is None
+
+
+async def test_in_progress_tool_output_and_final_result(running, monkeypatch):
+    release = threading.Event()
+    requests = []
+
+    def execute(name, arguments, on_output=None, **kwargs):
+        on_output("line one\nline two\n")
+        assert release.wait(5)
+        return "tool output"
+
+    monkeypatch.setattr("drove.tui.execute_tool", execute)
+    stream = tool_then_reply(requests, "read_file", '{"path":"file.py"}')
+    async with running(stream=stream) as chat:
+        timer = asyncio.create_task(chat.tick())
+        try:
+            await chat.handle({"Kind": "submit", "Value": "read"})
+            await until(lambda: chat._live_tail)
+            [row] = [e for e in chat.frame()["Entries"] if e["Role"] == "tool"]
+            assert row["State"] == "running"
+            assert "line two" in row["Tail"] and "line one" in row["Body"]
+        finally:
+            release.set()
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+        await idle(chat)
+        finished = chat.frame()
+        [tool] = [e for e in finished["Entries"] if e["Role"] == "tool"]
+        assert tool["ID"] == row["ID"] and tool["State"] == "done"
+        assert "tool output" in tool["Body"] and not tool["Tail"]
+        assert requests[1][-1]["content"] == "tool output"
+
+
+async def test_paste_attach_remove_and_keep_image_data_out_of_frames(
+    running, monkeypatch, tmp_path
+):
+    async def catalog(*args):
+        return [ChatModel("demo", capabilities=("vision",))]
+
+    monkeypatch.setattr("drove.tui.fetch_models_async", catalog)
+    path = tmp_path / "photo.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x02" * 32)
+    async with running() as chat:
+        await chat.handle({"Kind": "paste", "Value": str(path)})
+        [chip] = chat.frame()["Images"]
+        assert chip["Label"] == path.name
+        await chat.handle({"Kind": "remove-image", "ID": chip["ID"]})
+        assert not chat.frame()["Images"]
+        await submit(chat, "/image photo.png")
+        result = await submit(chat, "describe")
+        image = chat._history[1]["content"][1]
+        assert image["type"] == "image" and image["name"] == path.name
+        assert image["asset"] not in json.dumps(result)
+        assert "data:image/png;base64" not in json.dumps(result)
+        assert not result["Images"]
+
+
+async def test_shared_and_private_shell_results(running, monkeypatch):
+    def shell(command, cwd, **kwargs):
+        return UserCommandResult(command, f"output from {command}", 0, "exited")
+
+    monkeypatch.setattr("drove.tui.run_user_command", shell)
+    async with running() as chat:
+        for text in ("!shared", "!!private"):
+            result = await submit(chat, text)
+            [entry] = result["Entries"]
+            assert entry["Role"] == "shell" and entry["State"] == "done"
+            assert "output from" in entry["Body"]
+        await submit(chat, "explain")
+        history = json.dumps(chat._history)
+        assert "output from shared" in history and "output from private" not in history
+
+
+async def test_restore_cannot_switch_session_or_race_shutdown(running, monkeypatch):
+    from drove.tui.app import ChatApp
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def restore(self, count):
+        entered.set()
+        await finish.wait()
+
+    monkeypatch.setattr(ChatApp, "_undo", restore)
+    async with running() as chat:
+        original = chat._session
+        await chat.handle({"Kind": "submit", "Value": "/undo"})
+        await asyncio.wait_for(entered.wait(), 2)
+        await chat.handle({"Kind": "command", "Value": "/new"})
+        await chat.handle({"Kind": "submit", "Value": "second"})
+        assert chat._session is original and not chat.is_generating
+        assert {"Kind": "draft", "Value": "second"} in chat.frame()["Events"]
+        quit_task = asyncio.create_task(chat.action_quit())
+        await asyncio.sleep(0)
+        assert not chat.closed.is_set()
+        finish.set()
+        await asyncio.wait_for(quit_task, 2)
+        assert chat.closed.is_set()

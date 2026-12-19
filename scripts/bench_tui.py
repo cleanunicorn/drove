@@ -1,4 +1,4 @@
-"""Measure Drove and two isolated chat controls through a real pseudo-terminal.
+"""Measure Drove's chat clients and two isolated controls through a real pseudo-terminal.
 
 See scripts/tui_go/README.md. Only a loopback fixture and temporary sessions are used.
 """
@@ -161,7 +161,7 @@ class Replay:
 
 
 def command(app, binary, root, endpoint, messages):
-    if app == "drove":
+    if app in ("drove", "native"):
         command = [
             str(Path(sys.executable).with_name("drove")),
             "chat",
@@ -169,6 +169,8 @@ def command(app, binary, root, endpoint, messages):
             "--endpoint",
             endpoint,
         ]
+        if app == "native":
+            command.extend(("--ui", "go"))
         if messages:
             session = new_session("bench", endpoint=endpoint, cwd=root)
             session.messages = messages
@@ -188,7 +190,7 @@ def command(app, binary, root, endpoint, messages):
 class Terminal:
     """Timestamp incoming bytes before parsing, including split UTF-8 markers."""
 
-    def __init__(self, fd, child, replay):
+    def __init__(self, fd, child, replay, native=None):
         self.fd = fd
         self.child = child
         self.replay = replay
@@ -197,14 +199,34 @@ class Terminal:
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.tail = ""
         self.proc = psutil.Process(child.pid)
+        self.native = native
+        self.processes = [self.proc]
         self.peak = 0
         self.sample_after = 0
+
+    def sample(self):
+        # Count both the Python controller and the actual Go renderer. Find
+        # it once, so process enumeration does not disturb the measured stream.
+        if self.native and len(self.processes) == 1:
+            for child in self.proc.children():
+                try:
+                    if Path(child.exe()).resolve() == self.native:
+                        self.processes.append(child)
+                        break
+                except psutil.NoSuchProcess:
+                    continue
+        self.peak = max(self.peak, sum(p.memory_info().rss for p in self.processes))
+
+    def cpu_seconds(self):
+        if self.native and len(self.processes) == 1:
+            raise RuntimeError("The requested Go UI did not start")
+        return sum(c.user + c.system for c in (p.cpu_times() for p in self.processes))
 
     def read(self, timeout):
         if self.replay.error:
             raise self.replay.error
         if clock() >= self.sample_after:
-            self.peak = max(self.peak, self.proc.memory_info().rss)
+            self.sample()
             self.sample_after = clock() + 0.04
         if not select.select([self.fd], [], [], max(0, min(timeout, 0.04)))[0]:
             return
@@ -273,7 +295,7 @@ class Terminal:
         self.drain(0.1)
         idle = self.type_keys(IDLE, 0.062)
         self.until(lambda: all(k in self.seen for k in idle), "idle typing")
-        before = self.proc.cpu_times()
+        before = self.cpu_seconds()
         before_bytes = self.bytes
         enter = self.send("\r")
         self.until(lambda: replay.sent, "waiting for SSE")
@@ -290,7 +312,7 @@ class Terminal:
         self.drain(0.15)
         if first not in self.seen:
             raise RuntimeError("The first reply marker never reached the terminal")
-        cpu = self.proc.cpu_times()
+        cpu = self.cpu_seconds()
         if max(busy.values()) >= replay.sent[COMPLETE]:
             raise RuntimeError("Typing extended past the stream")
 
@@ -312,7 +334,7 @@ class Terminal:
             "deltas": len(replay.chunks),
             "reply_bytes": len("".join(replay.chunks).encode()),
             "peak_rss_mib": round(self.peak / 2**20, 2),
-            "stream_cpu_ms": ms(cpu.user + cpu.system - before.user - before.system),
+            "stream_cpu_ms": ms(cpu - before),
             "stream_bytes": self.bytes - before_bytes,
         }
 
@@ -339,6 +361,9 @@ def run(app, binary, turns, rate, seconds):
             "DROVE_CHECK_UPDATES": "false",
             "DROVE_CHAT_NOTIFY": "off",
         }
+        native = binary.resolve() if app == "native" else None
+        if native:
+            env["DROVE_CHAT_BIN"] = str(native)
         argv = command(app, binary, root, endpoint, replay.messages)
         master, slave = os.openpty()
         try:
@@ -355,7 +380,7 @@ def run(app, binary, turns, rate, seconds):
             ) as proc:
                 os.close(slave)
                 slave = None
-                term = Terminal(master, proc, replay)
+                term = Terminal(master, proc, replay, native)
                 try:
                     result = term.measure(start)
                     term.send("\x11")
@@ -413,13 +438,15 @@ def summarize(runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go", type=Path, default=Path("build/bench-go"))
-    parser.add_argument("--apps", nargs="+", choices=APPS, default=APPS)
+    parser.add_argument("--native", type=Path, default=Path("build/drove-chat"))
+    parser.add_argument("--apps", nargs="+", choices=(*APPS, "native"), default=APPS)
     parser.add_argument("--repeats", type=int, default=6)
     parser.add_argument("--turns", type=int, nargs="+", default=[0, 30])
     parser.add_argument("--rate", type=int, nargs="+", default=[60])
     parser.add_argument("--seconds", type=float, default=2.4, help="Rounded up to whole blocks")
     args = parser.parse_args()
     binary = args.go.resolve()
+    native = args.native.resolve()
     if (
         args.repeats < 1
         or any(n != 0 and n < 6 for n in args.turns)
@@ -431,13 +458,16 @@ def main():
         )
     if "go" in args.apps and not binary.is_file():
         parser.error("Build scripts/tui_go or supply --go PATH")
+    if "native" in args.apps and not native.is_file():
+        parser.error("Build go/chat or supply --native PATH")
     runs = []
     for i in range(args.repeats):
         offset = i % len(args.apps)
         for turns in args.turns:
             for rate in args.rate:
                 for app in [*args.apps[offset:], *args.apps[:offset]]:
-                    record = run(app, binary, turns, rate, args.seconds)
+                    executable = native if app == "native" else binary
+                    record = run(app, executable, turns, rate, args.seconds)
                     runs.append(record)
                     print(
                         i + 1, app, turns, rate, summarize([record])[0], file=sys.stderr, flush=True
@@ -446,8 +476,10 @@ def main():
         "os": platform.platform(),
         "python": platform.python_version(),
         "textual": version("textual"),
-        "go": subprocess.check_output(["go", "version", str(binary)], text=True).split()[-1]
-        if "go" in args.apps and shutil.which("go")
+        "go": subprocess.check_output(
+            ["go", "version", str(native if "native" in args.apps else binary)], text=True
+        ).split()[-1]
+        if ("go" in args.apps or "native" in args.apps) and shutil.which("go")
         else None,
         "columns": WIDTH,
         "rows": HEIGHT,

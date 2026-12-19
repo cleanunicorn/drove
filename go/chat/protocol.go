@@ -1,0 +1,72 @@
+// drove-chat is the interactive terminal client. The parent owns session and
+// tool state and passes a private, full-duplex Unix socket on an inherited descriptor.
+package main
+
+import (
+	"strings"
+	"unicode"
+
+	"github.com/charmbracelet/lipgloss"
+)
+
+type Action struct {
+	Kind, Value, ID string
+	Values          []string
+}
+
+type Entry struct {
+	ID, Role, Body, Model, Timestamp, Thinking, State, Title, Tail, SearchText string
+	Stopped, Continuation, Active, Expanded                                    bool
+}
+
+type Command struct {
+	Name, Description string
+	Aliases           []string
+	NeedsArg, Confirm bool
+}
+
+type Choice struct {
+	ID, Label, Detail, Key, Group, Search string
+	Selected, Disabled                    bool
+}
+
+type Dialog struct {
+	ID, Kind, Title, Body, Hint, Value string
+	Rows                               []Choice
+	Inline                             bool
+}
+
+type Palette struct {
+	Accent, Muted, Good, Warn, Bad, Text, Surface, Background lipgloss.Color
+}
+
+// Strip controls before measuring or styling data from tools and models.
+// Preserve newlines and tabs for Markdown and code blocks.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// A Frame replaces the status, with optional changes to mostly static data.
+// A non-nil Entries replaces everything at or after Start (including deletes).
+type Frame struct {
+	Logo                                    *Logo
+	Version                                 int
+	Bye                                     bool
+	Model, Cwd, Theme, Reasoning            string
+	Status, Activity, Phase, Hint, Thinking string
+	Busy, ShowPane, Follow, Tools           bool
+	Elapsed, Quiet, Pulse, Start            int
+	Pane                                    PaneState
+	Palettes                                map[string]Palette
+	Commands                                []Command
+	History                                 []string
+	Images                                  []Choice
+	Dialog                                  *Dialog
+	Entries                                 []Entry
+	Events                                  []Action
+}

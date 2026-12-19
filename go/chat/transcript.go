@@ -1,0 +1,540 @@
+package main
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+)
+
+// Targets retain their identity when queued prompts disappear, a streamed
+// paragraph is reformatted, or a preceding tool expands.
+type transcriptPart struct {
+	id       string
+	thinking bool
+}
+
+type transcriptTarget struct {
+	transcriptPart
+	index, row int
+}
+
+type renderedEntry struct {
+	entry    Entry
+	expanded bool
+	lines    []string
+	toggle   int // thinking, tool or cancel-queued control, -1 if absent
+}
+
+type Transcript struct {
+	entries       []Entry
+	thinking      string
+	toolsExpanded bool
+	overrides     map[string]bool
+
+	width, height, top int
+	back, unseen       bool
+	palette            Palette
+	markdown           markdownView
+	cache              map[string]renderedEntry
+	dirty              bool
+	lines              []string
+	targets            []transcriptTarget
+	focus              transcriptPart
+	find               transcriptFind
+	blocks             []codeBlock
+	blockIndex         int
+	selection          TextSelection
+}
+
+func (t *Transcript) Capturing() bool    { return t.find.open || len(t.blocks) != 0 }
+func (t *Transcript) Focused() bool      { return t.focus.id != "" }
+func (t *Transcript) Selecting() bool    { return t.selection.Dragging() }
+func (t *Transcript) NewBelow() bool     { return t.unseen }
+func (t *Transcript) ScrolledBack() bool { return t.back }
+
+func (t *Transcript) Blur() {
+	t.focus = transcriptPart{}
+	t.blocks = nil
+	t.find.close()
+	t.selection.Clear()
+}
+
+func isTool(e Entry) bool { return e.Role == "tool" || e.Role == "shell" }
+
+func (t *Transcript) Set(entries []Entry, thinkingDisplay string, toolsExpanded bool) {
+	if t.thinking == thinkingDisplay && t.toolsExpanded == toolsExpanded && slices.Equal(t.entries, entries) {
+		return
+	}
+	if len(entries) == 0 {
+		t.Blur()
+		t.Follow()
+	}
+	overrides := make(map[string]bool)
+	for i, e := range entries {
+		if value, ok := t.overrides[e.ID]; ok {
+			if (isTool(e) && toolsExpanded == t.toolsExpanded) || (!isTool(e) && thinkingDisplay == t.thinking) {
+				overrides[e.ID] = value
+			}
+		}
+		if t.back && !t.unseen {
+			// A timer tick, resize or unfold alone is not new output.
+			if i >= len(t.entries) {
+				t.unseen = true
+				continue
+			}
+			prev := t.entries[i]
+			// A running tool's expanded body contains its ticking duration.
+			// Compare the raw output, which omits these timing labels.
+			contentChanged := e.Body != prev.Body
+			if isTool(e) {
+				contentChanged = e.Tail != prev.Tail || e.SearchText != prev.SearchText
+			}
+			if e.ID == prev.ID && (contentChanged || e.Thinking != prev.Thinking || e.State != prev.State || e.Stopped != prev.Stopped) {
+				t.unseen = true
+			}
+		}
+	}
+	t.entries = slices.Clone(entries)
+	t.thinking, t.toolsExpanded, t.overrides = thinkingDisplay, toolsExpanded, overrides
+	t.dirty = true
+	if t.find.open {
+		t.search(0, false)
+	}
+}
+
+func (t *Transcript) expanded(e Entry) bool {
+	if flag, ok := t.overrides[e.ID]; ok {
+		return flag
+	}
+	if isTool(e) {
+		return t.toolsExpanded || e.Expanded
+	}
+	return t.thinking == "show"
+}
+
+func (t *Transcript) Follow() {
+	t.top = t.end()
+	t.back, t.unseen = false, false
+}
+func (t *Transcript) end() int { return max(0, len(t.lines)-t.height) }
+func (t *Transcript) scroll(top int) {
+	t.top = max(0, min(top, t.end()))
+	t.back = t.top < t.end()
+	if !t.back {
+		t.unseen = false
+	}
+}
+
+func transcriptTitle(e Entry, p Palette) (string, lipgloss.Color) {
+	var heading string
+	color := p.Muted
+	switch e.Role {
+	case "user":
+		heading, color = "› You", p.Accent
+	case "assistant":
+		label := e.Model
+		if label == "" {
+			label = "Assistant"
+		}
+		if e.Stopped {
+			label = "Stopped · " + label
+		}
+		heading, color = "● "+label, p.Good
+	case "error":
+		heading, color = "! Error", p.Bad
+	case "system-note":
+		heading = "─ Note"
+	case "queue":
+		heading, color = "› You · queued", p.Warn
+	case "tool", "shell":
+		heading = e.Title
+		switch e.State {
+		case "done":
+			color = p.Good
+		case "failed":
+			color = p.Bad
+		case "denied", "stopped", "interrupted":
+			color = p.Warn
+		case "running", "pending", "preparing":
+			color = p.Accent
+		}
+	default:
+		heading = e.Title
+	}
+	if e.Timestamp != "" {
+		heading += "  " + e.Timestamp
+	}
+	return strings.Join(strings.Fields(clean(heading)), " "), color
+}
+
+// Keep the outcome, elapsed time or preparing character count readable when
+// a long tool target would otherwise push the status off the right edge.
+func toolTitle(label string, width int) string {
+	if width < 10 || ansi.StringWidth(label) <= width {
+		return label
+	}
+	tail := width / 2
+	if split := max(strings.LastIndex(label, " · "), strings.LastIndex(label, " → ")); split > 0 {
+		tail = min(width-6, ansi.StringWidth(label[split:]))
+	}
+	end := ansi.TruncateLeft(label, ansi.StringWidth(label)-tail, "")
+	return ansi.Truncate(label, width-ansi.StringWidth(end), "…") + end
+}
+
+func (t *Transcript) render(e Entry, expanded bool) renderedEntry {
+	p := t.palette
+	width := max(1, t.width-2)
+	r := renderedEntry{entry: e, expanded: expanded, toggle: -1}
+	title := func(label string, color lipgloss.Color) {
+		style := lipgloss.NewStyle().Bold(true).Foreground(color)
+		r.lines = append(r.lines, style.Render(ansi.Truncate(label, width, "…")))
+	}
+	body := func(value string, markdown bool) {
+		if value == "" {
+			return
+		}
+		if markdown {
+			value = t.markdown.render(value, e.Active)
+		} else {
+			value = clean(value)
+		}
+		value = strings.ReplaceAll(value, "\t", "    ")
+		r.lines = append(r.lines, strings.Split(ansi.Hardwrap(value, width, true), "\n")...)
+	}
+	heading, color := transcriptTitle(e, p)
+	sign := "+ "
+	if expanded {
+		sign = "− "
+	}
+	if isTool(e) {
+		r.toggle = 0
+		title(toolTitle(sign+heading, width), color)
+		if expanded {
+			body(e.Body, false)
+		}
+		if !expanded || !strings.Contains(e.Body, e.Tail) {
+			body(e.Tail, false)
+		}
+		return r
+	}
+	if heading != "" && (!e.Continuation || e.Stopped) {
+		title(heading, color)
+	}
+	if e.Thinking != "" && t.thinking != "hide" {
+		r.toggle = len(r.lines)
+		label := fmt.Sprintf("◌ thought (%d chars)", utf8.RuneCountInString(e.Thinking))
+		if e.Active && e.Body == "" {
+			label = "◌ thinking…"
+		}
+		title(sign+label, p.Muted)
+		if expanded {
+			body(e.Thinking, false)
+		}
+	}
+	body(e.Body, e.Role == "assistant")
+	if e.Role == "queue" {
+		r.toggle = len(r.lines)
+		title("× cancel queued", p.Warn)
+	}
+	return r
+}
+
+func (t *Transcript) layout() {
+	if !t.dirty || t.width <= 0 {
+		return
+	}
+	t.dirty = false
+	t.lines = nil
+	t.targets = nil
+	cache := make(map[string]renderedEntry, len(t.entries))
+	for i, e := range t.entries {
+		expanded := t.expanded(e)
+		r, ok := t.cache[e.ID]
+		if !ok || r.entry != e || r.expanded != expanded {
+			r = t.render(e, expanded)
+		}
+		cache[e.ID] = r
+		if len(t.lines) > 0 && !e.Continuation && !isTool(e) && e.Role != "summary" {
+			t.lines = append(t.lines, "")
+		}
+		row := len(t.lines)
+		if e.Role != "summary" {
+			t.targets = append(t.targets, transcriptTarget{transcriptPart{e.ID, false}, i, row})
+			if e.Thinking != "" && r.toggle >= 0 && !isTool(e) {
+				t.targets = append(t.targets, transcriptTarget{transcriptPart{e.ID, true}, i, row + r.toggle})
+			}
+		}
+		t.lines = append(t.lines, r.lines...)
+	}
+	t.cache = cache
+	if t.Focused() && t.target(t.focus) == nil {
+		t.focus = transcriptPart{}
+	}
+	if t.back {
+		t.scroll(t.top)
+	} else {
+		t.Follow()
+	}
+}
+
+func (t *Transcript) target(part transcriptPart) *transcriptTarget {
+	if part.id == "" {
+		return nil
+	}
+	for i := range t.targets {
+		if t.targets[i].transcriptPart == part {
+			return &t.targets[i]
+		}
+	}
+	return nil
+}
+
+func (t *Transcript) reveal(part transcriptPart) {
+	t.layout()
+	if item := t.target(part); item != nil {
+		t.scroll(item.row)
+	}
+}
+
+func (t *Transcript) toggle(i int) Action {
+	e := t.entries[i]
+	if e.Role == "queue" {
+		return Action{Kind: "cancel-queue", ID: e.ID}
+	}
+	t.overrides[e.ID] = !t.expanded(e)
+	t.dirty = true
+	t.reveal(transcriptPart{e.ID, !isTool(e)})
+	return Action{}
+}
+
+// Tab returns to the composer at the end of the focus chain. Alt+Left/Right
+// visit only failed commands, wrapping at both ends.
+func (t *Transcript) move(direction int, failures bool) Action {
+	targets := t.targets
+	if failures {
+		targets = nil
+		for _, item := range t.targets {
+			e := t.entries[item.index]
+			if isTool(e) && e.State == "failed" {
+				targets = append(targets, item)
+			}
+		}
+		if len(targets) == 0 {
+			return Action{Kind: "toast", Value: "No failed commands in this transcript."}
+		}
+	}
+	index := slices.IndexFunc(targets, func(item transcriptTarget) bool { return item.transcriptPart == t.focus })
+	if index < 0 && direction < 0 {
+		index = len(targets)
+	}
+	index += direction
+	if failures {
+		index = (index + len(targets)) % len(targets)
+	}
+	if index < 0 || index >= len(targets) {
+		t.focus = transcriptPart{}
+		return Action{}
+	}
+	item := targets[index]
+	t.focus = item.transcriptPart
+	if item.row < t.top || item.row >= t.top+t.height {
+		t.scroll(item.row)
+	}
+	return Action{}
+}
+
+func (t *Transcript) jump(older bool) {
+	prev := -1
+	for _, item := range t.targets {
+		if t.entries[item.index].Role != "user" {
+			continue
+		}
+		if item.row < t.top {
+			prev = item.row
+		}
+		if !older && item.row > t.top {
+			t.scroll(item.row)
+			return
+		}
+	}
+	if !older {
+		t.Follow()
+	} else if prev >= 0 {
+		t.scroll(prev)
+	}
+}
+
+func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
+	t.layout()
+	if len(t.blocks) > 0 {
+		return true, t.pickerKey(k)
+	}
+	if k.Type == tea.KeyCtrlF {
+		t.focus = transcriptPart{}
+		t.find.start()
+		t.search(0, true)
+		return true, Action{}
+	}
+	if t.find.open {
+		return true, t.findKey(k)
+	}
+	switch {
+	case k.Type == tea.KeyCtrlEnd:
+		t.Follow()
+	case k.Type == tea.KeyCtrlHome:
+		t.scroll(0)
+	case k.Type == tea.KeyPgUp:
+		t.scroll(t.top - max(1, t.height-1))
+	case k.Type == tea.KeyPgDown:
+		t.scroll(t.top + max(1, t.height-1))
+	case k.Alt && (k.Type == tea.KeyUp || k.Type == tea.KeyDown):
+		t.jump(k.Type == tea.KeyUp)
+	case k.Alt && (k.Type == tea.KeyLeft || k.Type == tea.KeyRight):
+		if k.Type == tea.KeyLeft {
+			return true, t.move(-1, true)
+		}
+		return true, t.move(1, true)
+	case k.Type == tea.KeyTab:
+		return true, t.move(1, false)
+	case k.Type == tea.KeyShiftTab:
+		return true, t.move(-1, false)
+	default:
+		item := t.target(t.focus)
+		if item == nil {
+			return false, Action{}
+		}
+		e := t.entries[item.index]
+		switch k.Type {
+		case tea.KeyUp:
+			t.scroll(t.top - 1)
+		case tea.KeyDown:
+			t.scroll(t.top + 1)
+		case tea.KeyHome:
+			t.scroll(0)
+		case tea.KeyEnd:
+			t.Follow()
+		case tea.KeyEnter, tea.KeySpace:
+			if item.thinking || isTool(e) || e.Role == "queue" {
+				return true, t.toggle(item.index)
+			}
+		case tea.KeyCtrlY:
+			return true, Action{Kind: "copy", Value: e.Body, ID: "message"}
+		case tea.KeyCtrlB:
+			t.blocks = codeBlocks(e.Body)
+			t.blockIndex = 0
+			if len(t.blocks) == 0 {
+				return true, Action{Kind: "toast", Value: "This message has no code blocks."}
+			}
+		default:
+			return false, Action{}
+		}
+	}
+	return true, Action{}
+}
+
+func (t *Transcript) Mouse(m tea.MouseMsg) Action {
+	t.layout()
+	if len(t.blocks) > 0 {
+		return t.pickerMouse(m)
+	}
+	if m.Button == tea.MouseButtonWheelUp {
+		t.scroll(t.top - 3)
+		return Action{}
+	}
+	if m.Button == tea.MouseButtonWheelDown {
+		t.scroll(t.top + 3)
+		return Action{}
+	}
+	if m.Y >= t.height && !t.Selecting() {
+		return Action{}
+	}
+	if m.Action == tea.MouseActionPress && m.Button == tea.MouseButtonLeft {
+		t.focus = transcriptPart{}
+	}
+	// A drag may end on the composer or status row. Never copy text that
+	// lies outside the visible transcript in either direction.
+	outside := m.Y < 0 || m.Y >= t.height
+	if m.Y < 0 {
+		m.X, m.Y = 0, 0
+	} else if m.Y >= t.height {
+		m.X, m.Y = t.width, max(0, t.height-1)
+	}
+	m.X -= 2 // left margin and focus indicator
+	m.Y += t.top
+	click := !outside && t.Selecting() && m.Action == tea.MouseActionRelease && t.selection.anchor == (cell{m.X, m.Y})
+	action := t.selection.Mouse(m, t.lines)
+	if action.Kind != "" || !click {
+		return action
+	}
+	for _, item := range t.targets {
+		if item.thinking {
+			continue
+		}
+		r := t.cache[item.id]
+		if r.toggle >= 0 && item.row+r.toggle == m.Y {
+			return t.toggle(item.index)
+		}
+	}
+	return Action{}
+}
+
+func (t *Transcript) View(width, height int, p Palette) string {
+	if width < 1 || height < 1 {
+		return ""
+	}
+	if t.width != width || t.palette != p {
+		t.width, t.palette = width, p
+		t.cache = nil
+		t.markdown.reset(max(1, width-2), p)
+		t.dirty = true
+		t.selection.Clear()
+	}
+	h := height
+	if t.find.open {
+		h--
+	}
+	if t.height != h {
+		t.height = h
+		t.dirty = true
+	}
+	t.layout()
+	if len(t.blocks) > 0 {
+		return t.pickerView()
+	}
+	current := t.focus
+	if t.find.open {
+		current = t.find.current()
+	}
+	focus := t.target(current)
+	focusEnd := -1
+	if focus != nil {
+		focusEnd = focus.row + 1
+		if t.find.open {
+			base := t.target(transcriptPart{focus.id, false})
+			focusEnd = base.row + len(t.cache[focus.id].lines)
+		}
+	}
+	rows := make([]string, 0, height)
+	for y := t.top; y < t.top+h; y++ {
+		if y >= len(t.lines) {
+			rows = append(rows, "")
+			continue
+		}
+		line := t.selection.Highlight(t.lines[y], y)
+		prefix := "  "
+		if focus != nil && y >= focus.row && y < focusEnd {
+			prefix = lipgloss.NewStyle().Foreground(p.Accent).Bold(true).Render("▌ ")
+			line = lipgloss.NewStyle().Background(p.Surface).Foreground(p.Text).Render(ansi.Strip(line))
+		}
+		rows = append(rows, ansi.Truncate(prefix+line, width, ""))
+	}
+	if t.find.open {
+		rows = append(rows, t.find.view(width, p))
+	}
+	return strings.Join(rows, "\n")
+}

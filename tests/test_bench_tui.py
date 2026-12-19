@@ -5,6 +5,8 @@ import runpy
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 bench = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "bench_tui.py"))
 
 
@@ -36,6 +38,38 @@ def test_terminal_handles_split_utf8_and_ignores_repaints():
     finally:
         os.close(read)
         os.close(write)
+
+
+def test_native_command_uses_chat_ui_and_isolated_resume(tmp_path):
+    endpoint = "http://127.0.0.1:8000"
+    history = bench["history"](6)
+    argv = bench["command"]("native", tmp_path / "drove-chat", tmp_path, endpoint, history)
+    assert Path(argv[0]).name == "drove"
+    assert argv[1:] == ["chat", "bench", "--endpoint", endpoint, "--ui", "go", "--resume"]
+    assert list((tmp_path / "sessions").rglob("*.json"))
+
+
+def test_native_metrics_require_and_include_the_go_client(tmp_path, monkeypatch):
+    native = tmp_path / "drove-chat"
+    controller = SimpleNamespace(
+        memory_info=lambda: SimpleNamespace(rss=100),
+        cpu_times=lambda: SimpleNamespace(user=1.5, system=0.1),
+        children=lambda: [],
+    )
+    client = SimpleNamespace(
+        exe=lambda: str(native),
+        memory_info=lambda: SimpleNamespace(rss=30),
+        cpu_times=lambda: SimpleNamespace(user=0.3, system=0.1),
+    )
+    monkeypatch.setattr(bench["psutil"], "Process", lambda pid: controller)
+    term = bench["Terminal"](None, SimpleNamespace(pid=0), None, native)
+    term.sample()
+    with pytest.raises(RuntimeError, match="Go UI did not start"):
+        term.cpu_seconds()
+    controller.children = lambda: [client]
+    term.sample()
+    assert term.peak == 130
+    assert term.cpu_seconds() == 2.0
 
 
 def test_summary_pools_observed_samples_and_reports_misses():

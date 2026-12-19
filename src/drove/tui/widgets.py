@@ -872,6 +872,6 @@ class QueuedMessage(Static):
 class QueuedPrompt:
     id: int
     text: str
-    bubble: QueuedMessage
+    bubble: QueuedMessage | None
     typed: str = ""  # what the user typed (``//`` escape kept); restored when taken back
     images: tuple[ImageAttachment, ...] = field(default=())

@@ -1,4 +1,4 @@
-.PHONY: install install-llama setup completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-llama install-go-chat build-go-chat setup completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -91,6 +91,15 @@ install-llama:
 
 setup:
 	@./install.sh
+
+# Optional chat frontend. The normal Python install does not require Go.
+build-go-chat:
+	mkdir -p build
+	go -C go/chat build -o ../../build/drove-chat .
+
+install-go-chat: build-go-chat
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 build/drove-chat "$(HOME)/.local/bin/drove-chat"
 
 # ── Development ────────────────────────────────────────────────────────────────
 

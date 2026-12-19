@@ -2,7 +2,43 @@
 
 [Design proposals](./README.md) · [Epic #301](https://github.com/cleanunicorn/drove/issues/301) · [Reproduce the benchmark](../../scripts/tui_go/README.md) · [Raw samples](./2026-12-19-tui-benchmark.json)
 
-## Where Go helped
+## Integrated Go client
+
+Run [the optional frontend](../../go/chat/README.md) with `drove chat --ui go`.
+The original comparison below used a standalone prototype. The subsequent
+test ran both clients through the actual CLI and agent loop. The Go figures
+include the Python controller and the child renderer. The client reparses
+the growing reply and caches independently renderable Markdown blocks,
+including completed Python fences.
+
+| Reply | UI | Resume (ms) | Idle key (ms) | Key p95 during reply (ms) | Output median / p95 (ms) | CPU (s) | RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2.4 s | Python | 859 | 2.9 | 56.1 | 21.4 / 61.7 | 1.44 | 130 |
+| 2.4 s | Go | 486 | 8.6 | 17.2 | 23.5 / 24.6 | 0.47 | 104 |
+| 9.6 s | Python | 866 | 2.9 | 75.2 | 31.5 / 72.3 | 5.65 | 153 |
+| 9.6 s | Go | 485 | 11.0 | 16.7 | 23.9 / 25.6 | 2.01 | 105 |
+
+The integrated client reduced high typing latencies during streaming
+and used less CPU in both cases. Textual had quicker idle key echo and
+slightly lower median output lag on the short reply. Startup still includes
+Python imports, configuration and session loading.
+
+[Integrated samples](./2026-12-19-go-chat.json) cover four runs per row on
+the same Linux machine, a 30-turn conversation and 60 deltas/s. Both clients
+received every sampled marker. All 256 follow-up keys echoed before the last
+delta. CPU covers the reply window. RSS is the sum of sampled process
+resident sizes, which can count shared pages twice. These are local,
+synthetic measurements with a warm file cache. The test did not time
+inference, terminal painting or full tool workflows. Small samples and
+concurrent work on the host limit precision.
+
+```sh
+make build-go-chat
+uv run python scripts/bench_tui.py --apps drove native --turns 30 --repeats 4 > build/short.json
+uv run python scripts/bench_tui.py --apps drove native --turns 30 --repeats 4 --seconds 9.6 > build/long.json
+```
+
+## Where Go helped in the original prototype
 
 On this Linux host the Go prototype reached the end of a 30-turn conversation
 in 50 ms, compared with 857 ms for Drove Chat. During a short Markdown reply,
@@ -79,12 +115,9 @@ and cannot predict the cost of a complete Go port.
 
 ## Recommendation
 
-Keep the default UI unchanged. Experiment with a separate Go client that
-can consume the same agent events as Drove Chat. First test incremental
-rendering of a growing Markdown reply, including cases where later text
-changes earlier markup. Add multiline editing, tool output, cancellation,
-search and resize before repeating the comparison with recorded event
-timings.
+Keep the Go client opt-in while verifying the full range of terminal
+emulators and macOS behavior. The next performance test should replay
+recorded tool calls, output and approvals with realistic event timings.
 
 There is also a smaller Python experiment worth pursuing. On resume,
 [Drove mounts every message](../../src/drove/tui/app.py) before the

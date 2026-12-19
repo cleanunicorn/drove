@@ -170,7 +170,14 @@ from drove.tui.modals import (
     ThemePicker,
 )
 from drove.tui.notify import NOTIFY_MESSAGES, NotifyEvent, run_system_notify, system_notify_argv
-from drove.tui.pane import PANE_MIN_WIDTH, PaneState, SidePane, heading, near_threshold
+from drove.tui.pane import (
+    PANE_MIN_WIDTH,
+    PaneState,
+    SidePane,
+    format_duration,
+    heading,
+    near_threshold,
+)
 from drove.tui.previews import (
     PERMISSIONS_OFF_CONTROLS_MIN_WIDTH,
     PERMISSIONS_OFF_FULL_MIN_WIDTH,
@@ -198,7 +205,6 @@ from drove.tui.widgets import (
     ShellCommandEntry,
     ToolCallEntry,
     Transcript,
-    format_duration,
 )
 from drove.update_check import UpdateInfo
 from drove.verification import TurnVerification
@@ -4002,8 +4008,7 @@ class ChatApp(App[None]):
         return used, min(used, after)
 
     def _usage_cost(self, usage: dict[str, Any], model: str | None = None) -> float | None:
-        rates = self._model_costs.get(model or self._model)
-        return compute_usage_cost(usage, dict(rates) if rates is not None else None)
+        return compute_usage_cost(usage, self._model_costs.get(model or self._model))
 
     def _record_usage(self, usage: dict[str, Any]) -> None:
         """Take a reply's reported usage: it replaces any estimate and is saved for resumes."""

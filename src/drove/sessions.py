@@ -9,7 +9,7 @@ import logging
 import math
 import re
 import shutil
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path, PurePath
@@ -82,7 +82,7 @@ def format_cost(cost: float) -> str:
 
 
 def compute_usage_cost(
-    usage: dict[str, Any], rates: dict[str, float] | None = None
+    usage: Mapping[str, Any], rates: Mapping[str, Any] | None = None
 ) -> float | None:
     """Return USD cost for one request: endpoint-reported ``usage.cost``, else per-1M *rates*."""
     raw_cost = usage.get("cost")
@@ -109,7 +109,7 @@ def compute_usage_cost(
             or rate < 0
         ):
             return None
-    return (prompt * in_rate + completion * out_rate) / 1_000_000.0
+    return float(prompt * in_rate + completion * out_rate) / 1_000_000.0
 
 
 @dataclass

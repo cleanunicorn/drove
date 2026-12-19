@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.46.0 (2026-12-19)
+
 ### Changed
 
 - Drove Chat’s coding prompt now asks the model to identify each requested

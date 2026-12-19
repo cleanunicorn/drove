@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tomllib
@@ -111,6 +112,13 @@ class ChatReasoning(TypedDict, total=False):
     thinking: bool
 
 
+class ModelCost(TypedDict, total=False):
+    """Per-model token pricing in USD per 1M tokens."""
+
+    input: float
+    output: float
+
+
 class Config(BaseSettings):
     """Global drove configuration.
 
@@ -191,6 +199,8 @@ class Config(BaseSettings):
     tui_side_pane: bool = False
     # Per-model chat reasoning choices (/effort, /thinking), keyed by model name.
     tui_reasoning: dict[str, ChatReasoning] = {}
+    # Optional per-model token pricing in USD per 1M tokens ({input, output}), keyed by model name.
+    chat_model_costs: dict[str, ModelCost] = {}
     # drove chat snapshots its working directory before each user message so /undo
     # and /diff can restore and show file changes; one private git repo per directory.
     snapshots: bool = True
@@ -247,6 +257,25 @@ class Config(BaseSettings):
         text = str(v)
         parse_size(text)  # raises ValueError on invalid input
         return text
+
+    @field_validator("chat_model_costs")
+    @classmethod
+    def validate_chat_model_costs(cls, v: dict[str, ModelCost]) -> dict[str, ModelCost]:
+        for model, rates in v.items():
+            for field_name in ("input", "output"):
+                if field_name in rates:
+                    rate = rates[field_name]
+                    if (
+                        isinstance(rate, bool)
+                        or not isinstance(rate, int | float)
+                        or not math.isfinite(rate)
+                        or rate < 0
+                    ):
+                        raise ValueError(
+                            f"chat_model_costs[{model!r}].{field_name} "
+                            "must be a non-negative number."
+                        )
+        return v
 
     @property
     def max_memory_bytes(self) -> int:
@@ -492,6 +521,7 @@ def write_default_config(
         "tui_thinking_display": defaults.tui_thinking_display,
         "tui_side_pane": defaults.tui_side_pane,
         "tui_reasoning": defaults.tui_reasoning,
+        "chat_model_costs": defaults.chat_model_costs,
         "snapshots": defaults.snapshots,
         "snapshots_dir": str(defaults.snapshots_dir),
         "check_updates": defaults.check_updates,

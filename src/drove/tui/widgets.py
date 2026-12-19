@@ -26,7 +26,7 @@ from textual.widgets.markdown import MarkdownStream
 from drove.chat_images import ImageAttachment, dropped_image_paths
 from drove.tools import USER_COMMAND_TIMEOUT
 from drove.tui.modals import CodePicker
-from drove.tui.pane import middle_truncate
+from drove.tui.pane import format_duration, middle_truncate
 from drove.tui.previews import (
     TOOL_DENIED,
     _markdown_parser,
@@ -118,15 +118,6 @@ class ToolCollapsible(Collapsible):
             self._skip_scrolls -= 1
             return
         super().scroll_visible(*args, **kwargs)
-
-
-def format_duration(seconds: float) -> str:
-    if seconds < 1:
-        return f"{seconds * 1000:.0f}ms"
-    if seconds < 60:
-        return f"{seconds:.1f}s"
-    minutes, seconds_left = divmod(int(seconds), 60)
-    return f"{minutes}m {seconds_left:02d}s"
 
 
 class ToolCallEntry(Vertical):

@@ -6,7 +6,7 @@ Read-only and never focused, so typing always stays in the composer. The app bui
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from rich.cells import cell_len, chop_cells
 from textual.app import ComposeResult
@@ -16,6 +16,7 @@ from textual.widgets import Label
 
 from drove.chat_commands import _format_threshold
 from drove.compaction import threshold_tokens
+from drove.sessions import PlanItem, ToolStats
 
 #: Terminals narrower than this keep the pane hidden (a wanted pane reappears on widen).
 PANE_MIN_WIDTH = 120
@@ -25,6 +26,15 @@ PANE_TEXT_CELLS = 30
 GAUGE_CELLS = 24
 
 _EIGHTHS = " ▏▎▍▌▋▊▉"
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 1:
+        return f"{seconds * 1000:.0f}ms"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, seconds_left = divmod(int(seconds), 60)
+    return f"{minutes}m {seconds_left:02d}s"
 
 
 def gauge_bar(fraction: float, cells: int = GAUGE_CELLS) -> str:
@@ -55,6 +65,9 @@ class PaneState:
     compact_status: str = ""
     location: str = ""
     generated: str = "0 tok"
+    input_tokens: str = ""
+    total_tokens: str = ""
+    cost_usd: str | None = None
     since_fork: bool = False
     turns: int = 0
     compactions: int = 0
@@ -70,7 +83,11 @@ class PaneState:
     last_reply_at: str | None = None
     ttft: str | None = None
     speed: str | None = None
+    prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    last_cost_usd: str | None = None
+    tool_stats: ToolStats = field(default_factory=ToolStats)
+    plan: tuple[PlanItem, ...] = ()
     warnings: int = 0
 
     @property
@@ -165,6 +182,21 @@ class PaneState:
         bar = self._mark_threshold(Content(gauge_bar(fraction)))
         return f"{bar.plain} {'~' if self.context_estimated else ''}{fraction:.0%}"
 
+    def token_cost(self) -> Content:
+        """Cumulative token spend (in + out) and dollar cost when known."""
+        rows: list[Content] = []
+        if self.cost_usd is not None:
+            rows.append(pair("Token cost", self.cost_usd, "bold $text-accent"))
+            if self.total_tokens:
+                rows.append(pair("Total spent", self.total_tokens))
+        elif self.total_tokens:
+            rows.append(pair("Token cost", self.total_tokens, "bold $foreground"))
+        if self.input_tokens:
+            rows.append(pair("Input", self.input_tokens))
+        if rows and self.generated:
+            rows.append(pair("Output", self.generated))
+        return Content("\n").join(rows) if rows else Content("")
+
     def reply(self) -> Content:
         if self.last_reply_at is None:
             reply = Content("None yet")
@@ -173,11 +205,77 @@ class PaneState:
                 self.outcome, "$text-muted"
             )
             reply = pair(self.outcome, self.last_reply_at, label_style=style)
-            if self.completion_tokens is not None:
+            if self.prompt_tokens is not None and self.completion_tokens is not None:
+                combined = f"{self.prompt_tokens:,} / {self.completion_tokens:,} tok"
+                if cell_len("In / out") + cell_len(combined) + 1 <= PANE_TEXT_CELLS:
+                    reply += Content("\n") + pair("In / out", combined)
+                else:
+                    reply += Content("\n") + pair("Input", f"{self.prompt_tokens:,} tok")
+                    reply += Content("\n") + pair("Output", f"{self.completion_tokens:,} tok")
+            elif self.prompt_tokens is not None:
+                reply += Content("\n") + pair("Input", f"{self.prompt_tokens:,} tok")
+            elif self.completion_tokens is not None:
                 reply += Content("\n") + pair("Output", f"{self.completion_tokens:,} tok")
+            if self.last_cost_usd is not None:
+                reply += Content("\n") + pair("Cost", self.last_cost_usd, "$text-accent")
             if self.ttft is not None:
                 reply += Content("\n") + pair("First token of turn", self.ttft)
         return reply
+
+    def tools_heading(self) -> Content:
+        if not self.tool_stats.calls:
+            return Content("")
+        n = self.tool_stats.calls
+        return heading("Tools", f"{n} call{'s' if n != 1 else ''}")
+
+    def tools(self) -> Content:
+        stats = self.tool_stats
+        if not stats.calls:
+            return Content("")
+        rows: list[Content] = []
+        if stats.timed:
+            rows.append(pair("Total time", format_duration(stats.total_ms / 1000)))
+            avg = format_duration((stats.avg_ms or 0.0) / 1000)
+            last = format_duration((stats.last_ms or 0) / 1000)
+            avg_last = f"{avg} · {last}"
+            if cell_len("Avg / last") + cell_len(avg_last) + 1 <= PANE_TEXT_CELLS:
+                rows.append(pair("Avg / last", avg_last))
+            else:
+                rows.append(pair("Avg time", avg))
+                rows.append(pair("Last tool", last))
+        if stats.failed:
+            rows.append(pair("Failed", str(stats.failed), "$text-error"))
+        if not rows:
+            rows.append(pair("Timing", "Not recorded", "$text-muted"))
+        return Content("\n").join(rows)
+
+    def plan_heading(self) -> Content:
+        if not self.plan:
+            return Content("")
+        done = sum(1 for item in self.plan if item.status == "completed")
+        return heading("Plan", f"{done}/{len(self.plan)}")
+
+    def plan_items(self) -> Content:
+        if not self.plan:
+            return Content("")
+        glyphs = {
+            "completed": ("✓", "$text-success", "$text-muted"),
+            "in_progress": ("▸", "bold $text-primary", "bold $foreground"),
+            "pending": ("○", "$text-muted", "$foreground"),
+        }
+        rows: list[Content] = []
+        max_text = PANE_TEXT_CELLS - 2
+        for item in self.plan:
+            glyph, glyph_style, text_style = glyphs.get(
+                item.status, ("○", "$text-muted", "$foreground")
+            )
+            label = " ".join(item.content.split())
+            if cell_len(label) > max_text:
+                label = chop_cells(label, max_text - 1)[0].rstrip() + "…"
+            rows.append(
+                Content(glyph + " ").stylize(glyph_style) + Content(label).stylize(text_style)
+            )
+        return Content("\n").join(rows)
 
     def session_heading(self) -> Content:
         return heading("Session", f"{self.turns} turn{'s' if self.turns != 1 else ''}")
@@ -235,6 +333,7 @@ class SidePane(VerticalScroll, can_focus=False):
         yield Label("", id="pane-conversation", markup=False)
         yield Label("", id="pane-location", markup=False)
         yield Label("", id="pane-metrics", markup=False)
+        yield Label("", id="pane-token-cost", markup=False)
         yield Label(heading("Context"), classes="pane-heading")
         yield Label("", id="pane-context", markup=False)
         yield Label("", id="pane-gauge", markup=False)
@@ -242,6 +341,10 @@ class SidePane(VerticalScroll, can_focus=False):
         yield Label("", id="pane-distance", markup=False)
         yield Label(heading("Last request"), classes="pane-heading")
         yield Label("", id="pane-reply", markup=False)
+        yield Label("", id="pane-plan-heading", classes="pane-heading", markup=False)
+        yield Label("", id="pane-plan", markup=False)
+        yield Label("", id="pane-tools-heading", classes="pane-heading", markup=False)
+        yield Label("", id="pane-tools", markup=False)
         yield Label("", id="pane-session", classes="pane-heading", markup=False)
         yield Label("", id="pane-counts", markup=False)
         yield Label(heading("Workspace"), classes="pane-heading")
@@ -263,12 +366,17 @@ class SidePane(VerticalScroll, can_focus=False):
         )
         update("location", middle_truncate(state.location, PANE_TEXT_CELLS))
         update("metrics", state.metrics())
+        update("token-cost", state.token_cost())
         update("context", state.usage())
         update("gauge", state.bar()).set_class(state.warning, "-warn")
         update("setting", state.setting())
         update("distance", state.distance).set_class(
             state.warning or bool(state.compact_status), "-warn"
         )
+        update("plan-heading", state.plan_heading())
+        update("plan", state.plan_items())
+        update("tools-heading", state.tools_heading())
+        update("tools", state.tools())
         update("session", state.session_heading())
         update("counts", state.counts())
         update("reply", state.reply())

@@ -940,3 +940,219 @@ def test_generation_coverage_for_older_sessions_and_model_switches(tmp_path):
     assert moved.generation.display == "≥ 1,200 tok"
     assert moved.generation.legacy
     assert fork_session(moved).generation.display == "0 tok"
+
+
+def test_generation_stats_tracks_input_output_total_and_cost_and_loads_legacy(tmp_path):
+    from drove.sessions import GenerationStats, compute_usage_cost, format_cost
+
+    assert format_cost(0.0) == "$0.00"
+    assert format_cost(0.00005) == "<$0.0001"
+    assert format_cost(0.0042) == "$0.0042"
+    assert format_cost(0.042) == "$0.042"
+    assert format_cost(1.234) == "$1.23"
+
+    assert (
+        compute_usage_cost(
+            {"cost": 0.015, "prompt_tokens": 100, "completion_tokens": 50},
+            {"input": 1.0, "output": 2.0},
+        )
+        == 0.015
+    )
+    assert (
+        compute_usage_cost(
+            {"prompt_tokens": 500_000, "completion_tokens": 250_000}, {"input": 2.0, "output": 8.0}
+        )
+        == 3.0
+    )
+    assert compute_usage_cost({"prompt_tokens": 100, "completion_tokens": 50}, None) is None
+
+    session = new_session("m")
+    session.generation.record(100, 1000, cost=0.005)
+    session.generation.record(200, 1500, cost=0.01)
+    assert session.generation.tokens == 300
+    assert session.generation.prompt_tokens == 2500
+    assert session.generation.total_tokens == 2800
+    assert session.generation.display == "300 tok"
+    assert session.generation.prompt_display == "2,500 tok"
+    assert session.generation.total_display == "2,800 tok"
+    assert session.generation.cost_display == "$0.015"
+
+    # A request missing prompt/cost turns totals into lower bounds.
+    session.generation.record(50)
+    assert session.generation.display == "350 tok"
+    assert session.generation.prompt_display == "≥ 2,500 tok"
+    assert session.generation.total_display == "≥ 2,850 tok"
+    assert session.generation.cost_display == "≥ $0.015"
+
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(session.to_dict()), encoding="utf-8")
+    loaded = load_session(path)
+    assert loaded.generation == session.generation
+
+    # Legacy generation dict (without prompt/cost fields) loads cleanly.
+    legacy = GenerationStats.load({"tokens": 50, "reported": 1, "requests": 1}, history=True)
+    assert legacy.tokens == 50 and legacy.prompt_tokens == 0 and legacy.cost_display is None
+
+
+def test_session_tool_stats_and_plan_survive_compaction():
+    from drove.sessions import PlanItem, session_plan, session_tool_stats
+
+    session = new_session("m")
+    archived = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "todo_write",
+                        "arguments": json.dumps(
+                            {
+                                "todos": [
+                                    {"content": "Inspect code", "status": "completed"},
+                                    {"content": "Add metrics", "status": "in_progress"},
+                                ]
+                            }
+                        ),
+                    },
+                },
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+                },
+            ],
+            "tool_runs": [
+                {
+                    "start": "2026-01-01T00:00:00",
+                    "end": "2026-01-01T00:00:01",
+                    "duration_ms": 120,
+                    "state": "done",
+                },
+                {
+                    "start": "2026-01-01T00:00:01",
+                    "end": "2026-01-01T00:00:02",
+                    "duration_ms": 480,
+                    "state": "failed",
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "Todo list updated (1/2 completed):"},
+        {"role": "tool", "tool_call_id": "c2", "content": "Error: not found"},
+    ]
+    session.record_compaction("summary", archived, "Summary")
+    session.messages.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c3",
+                    "type": "function",
+                    "function": {"name": "list_files", "arguments": "{}"},
+                }
+            ],
+            "tool_runs": [
+                {
+                    "start": "2026-01-01T00:01:00",
+                    "end": "2026-01-01T00:01:01",
+                    "duration_ms": 300,
+                    "state": "done",
+                },
+                None,
+            ],
+        }
+    )
+
+    stats = session_tool_stats(session)
+    assert stats.calls == 3
+    assert stats.failed == 1
+    assert stats.timed == 3
+    assert stats.total_ms == 900
+    assert stats.avg_ms == 300.0
+    assert stats.last_ms == 300
+
+    assert session_plan(session) == [
+        PlanItem("Inspect code", "completed"),
+        PlanItem("Add metrics", "in_progress"),
+    ]
+
+    # A failed todo_write does not clobber the active plan; clearing empties it.
+    session.messages.extend(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c4",
+                        "type": "function",
+                        "function": {"name": "todo_write", "arguments": '{"todos": []}'},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c4", "content": "Error: denied"},
+        ]
+    )
+    assert len(session_plan(session)) == 2
+    session.messages.extend(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c5",
+                        "type": "function",
+                        "function": {"name": "todo_write", "arguments": '{"todos": []}'},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c5", "content": "Todo list cleared (0 items)."},
+        ]
+    )
+    assert session_plan(session) == []
+
+
+def test_session_plan_survives_tools_compaction():
+    from drove.compaction import drop_tool_outputs
+    from drove.sessions import PlanItem, session_plan
+
+    todos = [
+        {"content": f"Step {i}: complete milestone {i} with verification", "status": "completed"}
+        for i in range(1, 5)
+    ] + [{"content": "Ship it", "status": "in_progress"}]
+    session = new_session("m")
+    session.messages.extend(
+        [
+            {"role": "user", "content": "start"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "todo_1",
+                        "type": "function",
+                        "function": {
+                            "name": "todo_write",
+                            "arguments": json.dumps({"todos": todos}),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "todo_1",
+                "content": "Todo list updated (4/5 completed):\n"
+                + "\n".join(f"- [x] {i}. {t['content']}" for i, t in enumerate(todos, start=1)),
+            },
+        ]
+    )
+    compacted = drop_tool_outputs(session.messages, keep_results=0)
+    assert compacted.archived
+    session.messages = compacted.history
+    session.record_compaction("tools", compacted.archived, None)
+    assert session_plan(session)[-1] == PlanItem("Ship it", "in_progress")
+    assert len(session_plan(session)) == 5

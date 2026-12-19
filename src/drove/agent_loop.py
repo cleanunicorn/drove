@@ -261,10 +261,12 @@ class AgentLoop:
         record: dict[str, Any],
         session: Session,
         present: Callable[[dict[str, Any], dict[int, Call]], Awaitable[None]],
-    ) -> tuple[dict[int, Call], dict[str, int], str]:
+        *,
+        cost_fn: Callable[[dict[str, Any]], float | None] | None = None,
+    ) -> tuple[dict[int, Call], dict[str, Any], str]:
         """Accumulate one request, including usage for interrupted generations."""
         calls: dict[int, Call] = {}
-        usage: dict[str, int] = {}
+        usage: dict[str, Any] = {}
         reason = "end_turn"
         received = False
         session.context_tokens = None
@@ -284,7 +286,14 @@ class AgentLoop:
             session.context_tokens = _context_used(usage)
         finally:
             if received:
-                session.generation.record(usage.get("completion_tokens"))
+                cost = cost_fn(usage) if cost_fn is not None else usage.get("cost")
+                session.generation.record(
+                    usage.get("completion_tokens"),
+                    usage.get("prompt_tokens"),
+                    cost=cost
+                    if isinstance(cost, int | float) and not isinstance(cost, bool)
+                    else None,
+                )
         return calls, usage, reason
 
     @staticmethod

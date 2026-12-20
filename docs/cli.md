@@ -505,9 +505,9 @@ at any width. In a narrower split, **F2** opens temporary statistics. **Esc** or
 The pane puts **Generated** and **Last speed** together below the conversation
 title and working directory. **Last speed** covers the most recent chat request.
 When the pane is hidden, the title strip shows both readings if there's room.
-The gauge spans the model's full window. In Go, a dot marks current usage
-and a vertical tick marks the auto-compaction threshold. A diamond appears
-when both share a cell. The number below shows how many tokens remain
+The gauge spans the model's full window. Filled blocks show current usage
+and a vertical tick marks the auto-compaction threshold. The number below
+shows how many tokens remain
 until that point, or how much space is left in the window if auto-compaction
 is off. `/context` shows the exact threshold, what the
 latest compaction archived and the active summary. [Compaction checks](#compacting-the-context)

@@ -154,6 +154,10 @@ class DialogAdapter:
                 "Title": s.heading,
                 "Body": body if isinstance(body, str) else body.plain,
             }
+            if s.plan_view:
+                details["PlanView"] = True
+                if s.plan_mode is not None:
+                    details["Value"] = "on" if s.plan_mode() else "off"
             # Only replace the marked row. A title or summary can contain an identical bar.
             if isinstance(body, Content):
                 for start, _, style in body.spans:

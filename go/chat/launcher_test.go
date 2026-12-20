@@ -470,3 +470,36 @@ func TestPalettePasteRejectsEmptyAndLateResults(t *testing.T) {
 		t.Fatal("late paste escaped into an approval or the composer")
 	}
 }
+
+func TestPaletteSidePaneSectionsAndPlanCommand(t *testing.T) {
+	m, out := editorClient()
+	f := chatFrame()
+	f.ShowPane = true
+	f.Commands = []Command{{Name: "/plan", Description: "view plan"}}
+	m.apply(f)
+
+	launch(m, "/plan")
+	if a := readAction(t, out, "command"); a.Value != "/plan" {
+		t.Fatalf("expected direct /plan command, got %+v", a)
+	}
+
+	launch(m, "Side pane sections")
+	choose(m, "Context")
+	if !m.sidebar.IsCollapsed("context") {
+		t.Fatal("expected context section to collapse")
+	}
+	launch(m, "Side pane sections")
+	choose(m, "Collapse all")
+	for _, s := range paneSections {
+		if !m.sidebar.IsCollapsed(s.id) {
+			t.Fatalf("expected %s to be collapsed", s.id)
+		}
+	}
+	launch(m, "Side pane sections")
+	choose(m, "Expand all")
+	for _, s := range paneSections {
+		if m.sidebar.IsCollapsed(s.id) {
+			t.Fatalf("expected %s to be expanded", s.id)
+		}
+	}
+}

@@ -486,6 +486,13 @@ async def test_acp_plan_slash_command_blocks_writes_until_disabled(tmp_path, end
     replies, requests = endpoint
     replies.extend(
         [
+            call(
+                "todo_write",
+                todos=[
+                    {"content": "Inspect workspace", "status": "completed"},
+                    {"content": "Draft complete implementation steps", "status": "in_progress"},
+                ],
+            ),
             call("write_file", path="out.txt", content="hello"),
             {"content": "Planned without writing."},
             call("write_file", path="out.txt", content="hello"),
@@ -495,10 +502,15 @@ async def test_acp_plan_slash_command_blocks_writes_until_disabled(tmp_path, end
     async with agent(tmp_path, "--accept-edits") as c:
         sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
         assert "plan" in advertised(c)
+        assert "No active plan yet." in await slash(c, sid, "/plan")
         assert "Plan mode is on" in await slash(c, sid, "/plan on")
         await c.prompt(sid)
         assert not (tmp_path / "out.txt").exists()
-        assert "Plan mode is active" in requests[1]["messages"][-1]["content"]
+        assert "Plan mode is active" in requests[2]["messages"][-1]["content"]
+        plan_view = await slash(c, sid, "/plan")
+        assert "1/2 completed" in plan_view
+        assert "Draft complete implementation steps" in plan_view
+        assert "Plan mode: on (read-only)" in plan_view
         assert "Plan mode is off" in await slash(c, sid, "/plan off")
         await c.prompt(sid)
         assert (tmp_path / "out.txt").read_text() == "hello"

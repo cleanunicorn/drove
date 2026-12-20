@@ -7,11 +7,14 @@ Read-only and never focused, so typing always stays in the composer. The app bui
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from rich.cells import cell_len, chop_cells
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.content import Content
+from textual.message import Message
 from textual.widgets import Label
 
 from drove.chat_commands import _format_threshold
@@ -222,11 +225,17 @@ class PaneState:
                 reply += Content("\n") + pair("First token of turn", self.ttft)
         return reply
 
-    def tools_heading(self) -> Content:
+    def tools_heading(self, *, collapsed: bool | None = None) -> Content:
         if not self.tool_stats.calls:
             return Content("")
         n = self.tool_stats.calls
-        return heading("Tools", f"{n} call{'s' if n != 1 else ''}")
+        detail_style = "$text-error" if self.tool_stats.failed else "$foreground"
+        return heading(
+            "Tools",
+            f"{n} call{'s' if n != 1 else ''}",
+            collapsed=collapsed,
+            detail_style=detail_style,
+        )
 
     def tools(self) -> Content:
         stats = self.tool_stats
@@ -249,11 +258,14 @@ class PaneState:
             rows.append(pair("Timing", "Not recorded", "$text-muted"))
         return Content("\n").join(rows)
 
-    def plan_heading(self) -> Content:
+    def plan_heading(self, *, collapsed: bool | None = None) -> Content:
         if not self.plan:
             return Content("")
         done = sum(1 for item in self.plan if item.status == "completed")
-        return heading("Plan", f"{done}/{len(self.plan)}")
+        detail_style = "$text-success" if done == len(self.plan) else "$foreground"
+        return heading(
+            "Plan", f"{done}/{len(self.plan)}", collapsed=collapsed, detail_style=detail_style
+        )
 
     def plan_items(self) -> Content:
         if not self.plan:
@@ -264,21 +276,41 @@ class PaneState:
             "pending": ("○", "$text-muted", "$foreground"),
         }
         rows: list[Content] = []
-        max_text = PANE_TEXT_CELLS - 2
+        max_text = max(1, PANE_TEXT_CELLS - 2)
         for item in self.plan:
             glyph, glyph_style, text_style = glyphs.get(
                 item.status, ("○", "$text-muted", "$foreground")
             )
-            label = " ".join(item.content.split())
-            if cell_len(label) > max_text:
-                label = chop_cells(label, max_text - 1)[0].rstrip() + "…"
+            wrapped = _wrap_cells(" ".join(item.content.split()), max_text)
             rows.append(
-                Content(glyph + " ").stylize(glyph_style) + Content(label).stylize(text_style)
+                Content(glyph + " ").stylize(glyph_style) + Content(wrapped[0]).stylize(text_style)
             )
+            for cont in wrapped[1:]:
+                rows.append(Content("  " + cont).stylize(text_style))
         return Content("\n").join(rows)
 
-    def session_heading(self) -> Content:
-        return heading("Session", f"{self.turns} turn{'s' if self.turns != 1 else ''}")
+    def session_heading(self, *, collapsed: bool | None = None) -> Content:
+        return heading(
+            "Session", f"{self.turns} turn{'s' if self.turns != 1 else ''}", collapsed=collapsed
+        )
+
+    def context_summary(self) -> str:
+        if self.context_used is None:
+            return ""
+        prefix = "~" if self.context_estimated else ""
+        if self.context_total:
+            return f"{prefix}{self.context_used / self.context_total:.0%}"
+        return f"{prefix}{self.context_used:,} tok"
+
+    def reply_summary(self) -> str:
+        return self.last_reply_at or ""
+
+    def workspace_summary(self) -> str:
+        if self.unsafe:
+            return "UNSAFE"
+        if self.allow_all:
+            return "Allow all"
+        return ""
 
     def counts(self) -> Content:
         rows = [
@@ -316,45 +348,138 @@ def pair(
     return Content(label + " " * gap).stylize(label_style) + Content(value).stylize(style)
 
 
-def heading(title: str, detail: str = "") -> Content:
+def _wrap_cells(text: str, width: int) -> list[str]:
+    """Word-wrap *text* within *width* terminal cells, breaking long words cleanly."""
+    if width <= 0 or not text:
+        return [""]
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        if current and cell_len(current) + 1 + cell_len(word) <= width:
+            current += " " + word
+            continue
+        if current:
+            lines.append(current)
+        if cell_len(word) <= width:
+            current = word
+        else:
+            chunks = chop_cells(word, width)
+            lines.extend(chunks[:-1])
+            current = chunks[-1]
+    if current or not lines:
+        lines.append(current)
+    return lines
+
+
+def heading(
+    title: str,
+    detail: str = "",
+    *,
+    collapsed: bool | None = None,
+    detail_style: str = "$foreground",
+) -> Content:
+    prefix = "" if collapsed is None else ("▸ " if collapsed else "▾ ")
+    label = prefix + title.upper() + " "
     suffix = " " + detail if detail else ""
-    rule = "─" * max(0, PANE_TEXT_CELLS - len(title) - 1 - len(suffix))
+    rule = "─" * max(0, PANE_TEXT_CELLS - cell_len(label) - cell_len(suffix))
     return (
-        Content(title.upper() + " ").stylize("bold $text-muted")
+        Content(label).stylize("bold $text-muted")
         + Content(rule).stylize("$panel")
-        + Content(suffix).stylize("$foreground")
+        + Content(suffix).stylize(detail_style)
     )
+
+
+class PaneHeading(Label, can_focus=False):
+    """Clickable side-pane section heading that toggles its section without stealing focus."""
+
+    ALLOW_SELECT = False
+
+    def __init__(self, section: str, content: str | Content = "", **kwargs: Any) -> None:
+        super().__init__(content, markup=False, **kwargs)
+        self.section = section
+
+
+class PlanLink(Label, can_focus=False):
+    """Clickable /plan shortcut inside the side pane."""
+
+    ALLOW_SELECT = False
 
 
 class SidePane(VerticalScroll, can_focus=False):
     """The same read-only readings appear in the small-terminal F2 dialog."""
+
+    class OpenPlan(Message):
+        """Posted when the user clicks the side pane's full-plan link."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._collapsed: set[str] = set()
+        self._state: PaneState | None = None
+
+    def is_collapsed(self, section: str) -> bool:
+        return section in self._collapsed
+
+    def toggle_section(self, section: str) -> None:
+        if section in self._collapsed:
+            self._collapsed.remove(section)
+        else:
+            self._collapsed.add(section)
+        if self._state is not None:
+            self.show(self._state)
+
+    def on_click(self, event: events.Click) -> None:
+        if isinstance(event.widget, PaneHeading):
+            event.stop()
+            self.toggle_section(event.widget.section)
+        elif isinstance(event.widget, PlanLink):
+            event.stop()
+            self.post_message(self.OpenPlan())
 
     def compose(self) -> ComposeResult:
         yield Label("", id="pane-conversation", markup=False)
         yield Label("", id="pane-location", markup=False)
         yield Label("", id="pane-metrics", markup=False)
         yield Label("", id="pane-token-cost", markup=False)
-        yield Label(heading("Context"), classes="pane-heading")
+        yield PaneHeading(
+            "context",
+            heading("Context", collapsed=False),
+            id="pane-context-heading",
+            classes="pane-heading",
+        )
         yield Label("", id="pane-context", markup=False)
         yield Label("", id="pane-gauge", markup=False)
         yield Label("", id="pane-setting", markup=False)
         yield Label("", id="pane-distance", markup=False)
-        yield Label(heading("Last request"), classes="pane-heading")
+        yield PaneHeading(
+            "last_request",
+            heading("Last request", collapsed=False),
+            id="pane-reply-heading",
+            classes="pane-heading",
+        )
         yield Label("", id="pane-reply", markup=False)
-        yield Label("", id="pane-plan-heading", classes="pane-heading", markup=False)
+        yield PaneHeading("plan", "", id="pane-plan-heading", classes="pane-heading")
         yield Label("", id="pane-plan", markup=False)
-        yield Label("", id="pane-tools-heading", classes="pane-heading", markup=False)
+        yield PlanLink("↗ Full plan · /plan", id="pane-plan-open", markup=False)
+        yield PaneHeading("tools", "", id="pane-tools-heading", classes="pane-heading")
         yield Label("", id="pane-tools", markup=False)
-        yield Label("", id="pane-session", classes="pane-heading", markup=False)
+        yield PaneHeading("session", "", id="pane-session", classes="pane-heading")
         yield Label("", id="pane-counts", markup=False)
-        yield Label(heading("Workspace"), classes="pane-heading")
+        yield PaneHeading(
+            "workspace",
+            heading("Workspace", collapsed=False),
+            id="pane-workspace-heading",
+            classes="pane-heading",
+        )
         yield Label("", id="pane-workspace", markup=False)
         yield Label("", id="pane-notes", markup=False)
 
     def show(self, state: PaneState) -> None:
-        def update(key: str, value: str | Content) -> Label:
+        self._state = state
+
+        def update(key: str, value: str | Content, *, visible: bool = True) -> Label:
             label = self.query_one("#pane-" + key, Label)
-            label.display = bool(value)
+            shown = visible and bool(value)
+            label.display = shown
             if value:
                 label.update(value)
             return label
@@ -367,19 +492,86 @@ class SidePane(VerticalScroll, can_focus=False):
         update("location", middle_truncate(state.location, PANE_TEXT_CELLS))
         update("metrics", state.metrics())
         update("token-cost", state.token_cost())
-        update("context", state.usage())
-        update("gauge", state.bar()).set_class(state.warning, "-warn")
-        update("setting", state.setting())
-        update("distance", state.distance).set_class(
+
+        prev_collapsed = False
+
+        def set_heading(key: str, section: str, content: Content, *, first: bool = False) -> bool:
+            nonlocal prev_collapsed
+            label = update(key, content)
+            if content:
+                label.set_class(not first and prev_collapsed, "-tight")
+                prev_collapsed = section in self._collapsed
+            return section not in self._collapsed
+
+        ctx_open = set_heading(
+            "context-heading",
+            "context",
+            heading(
+                "Context",
+                state.context_summary() if "context" in self._collapsed else "",
+                collapsed="context" in self._collapsed,
+                detail_style="$text-warning" if state.warning else "$foreground",
+            ),
+            first=True,
+        )
+        update("context", state.usage(), visible=ctx_open)
+        update("gauge", state.bar(), visible=ctx_open).set_class(state.warning, "-warn")
+        update("setting", state.setting(), visible=ctx_open)
+        update("distance", state.distance, visible=ctx_open).set_class(
             state.warning or bool(state.compact_status), "-warn"
         )
-        update("plan-heading", state.plan_heading())
-        update("plan", state.plan_items())
-        update("tools-heading", state.tools_heading())
-        update("tools", state.tools())
-        update("session", state.session_heading())
-        update("counts", state.counts())
-        update("reply", state.reply())
-        update("workspace", state.workspace())
+
+        reply_style = {"Failed": "$text-error", "Stopped": "$text-warning"}.get(
+            state.outcome, "$foreground"
+        )
+        reply_open = set_heading(
+            "reply-heading",
+            "last_request",
+            heading(
+                "Last request",
+                state.reply_summary() if "last_request" in self._collapsed else "",
+                collapsed="last_request" in self._collapsed,
+                detail_style=reply_style,
+            ),
+        )
+        update("reply", state.reply(), visible=reply_open)
+
+        plan_open = set_heading(
+            "plan-heading",
+            "plan",
+            state.plan_heading(collapsed="plan" in self._collapsed),
+        )
+        update("plan", state.plan_items(), visible=plan_open)
+        self.query_one("#pane-plan-open", Label).display = bool(state.plan) and plan_open
+
+        tools_open = set_heading(
+            "tools-heading",
+            "tools",
+            state.tools_heading(collapsed="tools" in self._collapsed),
+        )
+        update("tools", state.tools(), visible=tools_open)
+
+        session_open = set_heading(
+            "session",
+            "session",
+            state.session_heading(collapsed="session" in self._collapsed),
+        )
+        update("counts", state.counts(), visible=session_open)
+
+        ws_style = (
+            "$text-error" if state.unsafe else "$text-warning" if state.allow_all else "$foreground"
+        )
+        workspace_open = set_heading(
+            "workspace-heading",
+            "workspace",
+            heading(
+                "Workspace",
+                state.workspace_summary() if "workspace" in self._collapsed else "",
+                collapsed="workspace" in self._collapsed,
+                detail_style=ws_style,
+            ),
+        )
+        update("workspace", state.workspace(), visible=workspace_open)
+
         plural = "" if state.warnings == 1 else "s"
         update("notes", f"{state.warnings} warning{plural} · see Info" if state.warnings else "")

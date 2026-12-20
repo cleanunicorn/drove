@@ -732,3 +732,52 @@ async def test_dashboard_keeps_coalesced_final_burst_and_resets(running):
         done = chat.frame()["Stream"]
         assert done["ID"] == live["ID"] and done["Events"] == 11 and not done["Active"]
         assert (await submit(chat, "/new"))["Stream"] == {}
+
+
+async def test_plan_command_opens_live_plan_dialog_and_preserves_on_off(running):
+    step = "Review every section in the side panel and make sure long plans read cleanly"
+    calls = 0
+
+    async def stream(messages):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "todo_1",
+                "name": "todo_write",
+                "arguments": json.dumps(
+                    {
+                        "todos": [
+                            {"content": step, "status": "in_progress"},
+                            {"content": "Verify tests", "status": "pending"},
+                        ]
+                    }
+                ),
+            }
+        else:
+            yield {"kind": "content", "chunk": "Planned."}
+
+    async with running(stream=stream) as chat:
+        dialog = await open_dialog(chat, "/plan", "details")
+        assert dialog["Title"] == "Plan"
+        assert dialog["PlanView"] is True
+        assert dialog["Value"] == "off"
+        assert "No active plan yet." in dialog["Body"]
+        assert not chat._plan_mode
+        await answer(chat, dialog, "")
+
+        await submit(chat, "/plan on")
+        assert chat._plan_mode
+        await submit(chat, "build a plan")
+
+        dialog = await open_dialog(chat, "/plan", "details")
+        assert dialog["PlanView"] is True
+        assert dialog["Value"] == "on"
+        assert step in dialog["Body"]
+        assert chat.frame()["Pane"]["plan"][0]["content"] == step
+        await answer(chat, dialog, "")
+
+        await submit(chat, "/plan off")
+        assert not chat._plan_mode

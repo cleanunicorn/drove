@@ -498,7 +498,12 @@ and show no meter until the next reply.
 
 On terminals at least 120 columns wide, **F2**, the **F2 pane** button or `/pane`
 toggles the side pane. The pane replaces the header meter and keeps the composer
-focused. `/pane on` and `/pane off` set the saved preference (`tui_side_pane`)
+focused. Click any section heading (**Context**, **Last request**, **Plan**,
+**Tools**, **Session**, or **Workspace**) to collapse or expand that section
+without leaving the composer; in the Go client you can also toggle sections from
+**Ctrl+P → Side pane sections**. Plan items wrap cleanly inside the pane, and
+`/plan` (or the pane's **Full plan · /plan** link) opens the complete plan in a
+wide scrollable dialog. `/pane on` and `/pane off` set the saved preference (`tui_side_pane`)
 at any width. In a narrower split, **F2** opens temporary statistics. **Esc** or
 **F2** closes them without changing your layout or draft.
 
@@ -787,10 +792,11 @@ can use project configuration, including external commands or fixes.
 **`--accept-edits` auto-approves workspace file edits on a local endpoint.** With it,
 `write_file` and `edit_file` calls whose resolved target stays inside the working
 directory run without asking, while writes outside the working directory, shell
-commands, remote endpoints and URL fetches continue to prompt as usual. Use `/plan`
+commands, remote endpoints and URL fetches continue to prompt as usual. Use `/plan on`
 (or `--plan`) to enter read-only planning mode, where `write_file`, `edit_file` and
 `shell_execute` are blocked while `read_file`, `search_files`, `list_files`,
-`explore_codebase` and `todo_write` remain available.
+`explore_codebase` and `todo_write` remain available; `/plan` opens the full current
+plan and `/plan off` returns to normal tool permissions.
 
 **`--dangerously-skip-permissions` skips every approval prompt above.** With it, the
 model can run shell commands, write or overwrite files, read outside the working
@@ -1368,7 +1374,7 @@ one so the updated agent can advertise its commands.
 | `/thinking` | Pass `on` or `off` to control model thinking. Use `show` or `hide` to control future thought chunks sent to this client. |
 | `/skills` | List enabled skills. Use `/skills project` to enable this project’s commands and skills for this connection. |
 | `/permissions` | Show approval mode and the number of active grants. |
-| `/plan` | Toggle or set (`on` / `off`) read-only planning mode, blocking file edits and shell commands. |
+| `/plan` | Show the current plan and planning mode status. Pass `on` or `off` to enable or disable read-only planning mode, blocking file edits and shell commands. |
 | `/save`, `/rename NAME` | Save or rename the Drove session. The client manages its own thread title. |
 
 The terminal chat aliases for these commands work here too (`/status`, `/perms`,

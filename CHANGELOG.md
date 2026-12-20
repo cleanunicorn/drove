@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- Made each section in the chat side pane (**Context**, **Last request**, **Plan**,
+  **Tools**, **Session**, and **Workspace**) collapsible by clicking its heading
+  (or via **Ctrl+P → Side pane sections** in the Go client), showing compact
+  summaries when collapsed.
+- Added a full-width `/plan` viewer modal (and a **Full plan · /plan** shortcut in
+  the side pane and guidance bar) so the complete plan is readable without
+  truncation.
+
+### Changed
+
+- `/plan` now opens the full plan view (while `/plan on` and `/plan off` continue
+  to enable or disable read-only planning mode), and side pane plan items wrap
+  across lines with hanging indentation instead of truncating to a single line.
+
 ## v0.48.0 (2026-12-20)
 
 ### Changed

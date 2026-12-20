@@ -502,10 +502,14 @@ class ChatDetails(ModalScreen[None]):
         *,
         title: str = "Chat info",
         classes: str | None = None,
+        plan_view: bool = False,
+        plan_mode: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(classes=classes)
         self.heading = title
         self.details = details
+        self.plan_view = plan_view
+        self.plan_mode = plan_mode
 
     def _text(self) -> str | Content:
         return self.details() if callable(self.details) else self.details

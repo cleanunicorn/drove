@@ -80,11 +80,143 @@ func panelPlural(n int, noun string) string {
 
 // The pane can redraw on every keystroke or stream event. Reuse its gradient
 // until a measurement, resize or theme change affects the bar.
+type paneSection struct {
+	id, label string
+}
+
+var paneSections = []paneSection{
+	{"context", "Context"},
+	{"last_request", "Last request"},
+	{"plan", "Plan"},
+	{"tools", "Tools"},
+	{"session", "Session"},
+	{"workspace", "Workspace"},
+}
+
+type paneHit struct {
+	row    int
+	kind   string // "section" or "plan"
+	target string
+}
+
 type sidePane struct {
-	meter   contextMeter
-	width   int
-	palette Palette
-	bar     string
+	meter     contextMeter
+	width     int
+	palette   Palette
+	bar       string
+	collapsed map[string]bool
+	hits      []paneHit
+	offset    int
+}
+
+func (v *sidePane) IsCollapsed(id string) bool {
+	return v.collapsed[id]
+}
+
+func (v *sidePane) Toggle(id string) {
+	if v.collapsed == nil {
+		v.collapsed = map[string]bool{}
+	}
+	v.collapsed[id] = !v.collapsed[id]
+}
+
+func (v *sidePane) SetAllCollapsed(collapsed bool) {
+	if v.collapsed == nil {
+		v.collapsed = map[string]bool{}
+	}
+	for _, section := range paneSections {
+		v.collapsed[section.id] = collapsed
+	}
+}
+
+func (v *sidePane) Click(localY int) (bool, Action) {
+	if localY < 0 {
+		return false, Action{}
+	}
+	row := localY + v.offset
+	for _, hit := range v.hits {
+		if hit.row != row {
+			continue
+		}
+		switch hit.kind {
+		case "section":
+			v.Toggle(hit.target)
+			return true, Action{}
+		case "plan":
+			return true, Action{Kind: "command", Value: "/plan"}
+		}
+	}
+	return false, Action{}
+}
+
+func wrapText(text string, width int) []string {
+	if width <= 0 {
+		return []string{""}
+	}
+	var out []string
+	for _, para := range strings.Split(clean(text), "\n") {
+		para = strings.ReplaceAll(para, "\t", "    ")
+		if para == "" {
+			out = append(out, "")
+			continue
+		}
+		wrapped := ansi.Wrap(para, width, "")
+		for _, line := range strings.Split(wrapped, "\n") {
+			if ansi.StringWidth(line) > width {
+				out = append(out, strings.Split(ansi.Hardwrap(line, width, true), "\n")...)
+			} else {
+				out = append(out, line)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
+}
+
+func planItemStyle(status string, p Palette) (glyph string, glyphColor, textColor lipgloss.Color, bold bool) {
+	switch status {
+	case "completed":
+		return "✓", p.Good, p.Muted, false
+	case "in_progress":
+		return "▸", p.Accent, p.Text, true
+	default:
+		return "○", p.Muted, p.Text, false
+	}
+}
+
+func planProgressBar(done, total, width int, p Palette) string {
+	if width <= 0 || total <= 0 {
+		return ""
+	}
+	fraction := max(0, min(1, float64(done)/float64(total)))
+	eighths := int(math.Round(fraction * float64(width*8)))
+	if fraction > 0 && eighths == 0 {
+		eighths = 1
+	}
+	full, part := eighths/8, eighths%8
+	fillColor := p.Primary
+	if done >= total {
+		fillColor = p.Good
+	}
+	fillStyle := lipgloss.NewStyle().Foreground(fillColor)
+	emptyStyle := lipgloss.NewStyle().Foreground(p.Muted)
+	var b strings.Builder
+	if full > 0 {
+		b.WriteString(fillStyle.Render(strings.Repeat("█", full)))
+	}
+	if full < width {
+		if part > 0 {
+			b.WriteString(fillStyle.Render(string(contextMeterEighths[part])))
+		} else {
+			b.WriteString(emptyStyle.Render("░"))
+		}
+		if rest := width - full - 1; rest > 0 {
+			b.WriteString(emptyStyle.Render(strings.Repeat("░", rest)))
+		}
+	}
+	return b.String()
 }
 
 func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
@@ -93,6 +225,7 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		// ANSI bright black may be indistinguishable from the terminal background.
 		p.Muted = p.Text
 	}
+	v.hits = v.hits[:0]
 	var lines []string
 	add := func(text string, color lipgloss.Color, bold bool) {
 		style := lipgloss.NewStyle().Foreground(color).Bold(bold)
@@ -113,13 +246,36 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		row := left + strings.Repeat(" ", padding) + right
 		lines = append(lines, strings.Split(ansi.Hardwrap(row, w, true), "\n")...)
 	}
-	heading := func(label, detail string) {
-		padding := w - ansi.StringWidth(label) - 1
-		if detail != "" {
-			padding -= ansi.StringWidth(detail) + 1
-			detail = " " + detail
+	anySection := false
+	prevCollapsed := false
+	heading := func(id, label, detail string, detailColor lipgloss.Color) bool {
+		if !anySection {
+			lines = append(lines, "")
+			anySection = true
+		} else if !prevCollapsed {
+			lines = append(lines, "")
 		}
-		add(strings.ToUpper(label)+" "+strings.Repeat("─", max(0, padding))+detail, p.Muted, true)
+		collapsed := v.collapsed[id]
+		prevCollapsed = collapsed
+		glyph := "▾ "
+		if collapsed {
+			glyph = "▸ "
+		}
+		left := glyph + strings.ToUpper(label) + " "
+		suffix := ""
+		if detail != "" {
+			suffix = " " + panelLine(detail)
+		}
+		ruleLen := max(0, w-ansi.StringWidth(left)-ansi.StringWidth(suffix))
+		if detailColor == "" {
+			detailColor = p.Text
+		}
+		header := lipgloss.NewStyle().Foreground(p.Muted).Bold(true).Render(left) +
+			lipgloss.NewStyle().Foreground(p.Muted).Render(strings.Repeat("─", ruleLen)) +
+			lipgloss.NewStyle().Foreground(detailColor).Render(suffix)
+		v.hits = append(v.hits, paneHit{row: len(lines), kind: "section", target: id})
+		lines = append(lines, ansi.Truncate(header, w, "…"))
+		return !collapsed
 	}
 
 	title := panelLine(s.Title)
@@ -155,99 +311,123 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		pair("Output", s.Generated, p.Text)
 	}
 
-	heading("Context", "")
 	prefix := ""
 	if s.ContextEstimated {
 		prefix = "~"
 	}
-	colour := p.Muted
-	distance := s.CompactStatus
-	threshold, setting := 1.0, "off"
-	if s.Threshold != nil {
-		threshold = *s.Threshold
-		setting = strconv.FormatFloat(threshold*100, 'f', -1, 64) + "%"
+	ctxDetail := ""
+	ctxDetailColor := p.Text
+	if v.collapsed["context"] && s.ContextUsed != nil {
+		if meter, ok := s.meter(); ok {
+			ctxDetail = fmt.Sprintf("%s%.0f%%", prefix, meter.fraction*100)
+			if meter.warning() {
+				ctxDetailColor = p.Warn
+			}
+		} else {
+			ctxDetail = prefix + panelCount(*s.ContextUsed) + " tok"
+		}
 	}
-	switch {
-	case s.ContextUsed == nil:
-		add("Not reported yet", p.Muted, false)
-		if s.ContextTotal != nil && *s.ContextTotal > 0 {
-			add("Window "+panelCount(*s.ContextTotal)+" tokens", p.Text, false)
+	if heading("context", "Context", ctxDetail, ctxDetailColor) {
+		colour := p.Muted
+		distance := s.CompactStatus
+		threshold, setting := 1.0, "off"
+		if s.Threshold != nil {
+			threshold = *s.Threshold
+			setting = strconv.FormatFloat(threshold*100, 'f', -1, 64) + "%"
 		}
-	case s.ContextTotal == nil || *s.ContextTotal <= 0:
-		add(prefix+panelCount(*s.ContextUsed)+" tokens · size unknown", p.Text, false)
-	default:
-		used, total := *s.ContextUsed, *s.ContextTotal
-		meter, _ := s.meter()
-		if meter.warning() {
-			colour = p.Warn
-		}
-		counts := tint(p.Text, prefix+panelCount(used)) + tint(p.Muted, " / "+panelCount(total))
-		styledPair(counts, meter.percent(p, false))
-		if v.meter != meter || v.width != w || v.palette != p {
-			*v = sidePane{meter: meter, width: w, palette: p, bar: meter.bar(w, p)}
-		}
-		lines = append(lines, v.bar)
-		if distance == "" {
-			left := int(math.Ceil(float64(total)*threshold)) - used
-			switch {
-			case s.Threshold == nil:
-				distance = prefix + panelCount(max(0, left)) + " tok free in window"
-			case left > 0:
-				distance = prefix + panelCount(left) + " tok to threshold"
-			case s.ContextEstimated:
-				distance = "Est. threshold reached"
-			default:
-				distance = "Threshold reached"
+		switch {
+		case s.ContextUsed == nil:
+			add("Not reported yet", p.Muted, false)
+			if s.ContextTotal != nil && *s.ContextTotal > 0 {
+				add("Window "+panelCount(*s.ContextTotal)+" tokens", p.Text, false)
+			}
+		case s.ContextTotal == nil || *s.ContextTotal <= 0:
+			add(prefix+panelCount(*s.ContextUsed)+" tokens · size unknown", p.Text, false)
+		default:
+			used, total := *s.ContextUsed, *s.ContextTotal
+			meter, _ := s.meter()
+			if meter.warning() {
+				colour = p.Warn
+			}
+			counts := tint(p.Text, prefix+panelCount(used)) + tint(p.Muted, " / "+panelCount(total))
+			styledPair(counts, meter.percent(p, false))
+			if v.meter != meter || v.width != w || v.palette != p || v.bar == "" {
+				v.meter, v.width, v.palette, v.bar = meter, w, p, meter.bar(w, p)
+			}
+			lines = append(lines, v.bar)
+			if distance == "" {
+				left := int(math.Ceil(float64(total)*threshold)) - used
+				switch {
+				case s.Threshold == nil:
+					distance = prefix + panelCount(max(0, left)) + " tok free in window"
+				case left > 0:
+					distance = prefix + panelCount(left) + " tok to threshold"
+				case s.ContextEstimated:
+					distance = "Est. threshold reached"
+				default:
+					distance = "Threshold reached"
+				}
 			}
 		}
-	}
-	if s.ContextEstimated && s.ContextUsed != nil {
-		estimate := "Estimated after compaction"
-		if s.Resumed {
-			estimate = "Estimated on resume"
+		if s.ContextEstimated && s.ContextUsed != nil {
+			estimate := "Estimated after compaction"
+			if s.Resumed {
+				estimate = "Estimated on resume"
+			}
+			add(estimate, p.Muted, false)
 		}
-		add(estimate, p.Muted, false)
-	}
-	if s.Threshold != nil {
-		styledPair(tint(p.Text, "Auto-compact"), tint(p.Accent, setting))
-	} else {
-		pair("Auto-compact", setting, p.Text)
-	}
-	if distance != "" {
-		if s.CompactStatus != "" {
-			colour = p.Warn
+		if s.Threshold != nil {
+			styledPair(tint(p.Text, "Auto-compact"), tint(p.Accent, setting))
+		} else {
+			pair("Auto-compact", setting, p.Text)
 		}
-		add(panelLine(distance), colour, false)
+		if distance != "" {
+			if s.CompactStatus != "" {
+				colour = p.Warn
+			}
+			add(panelLine(distance), colour, false)
+		}
 	}
 
-	heading("Last request", "")
-	if s.LastReplyAt == "" {
-		add("None yet", p.Muted, false)
-	} else {
-		color := p.Text
+	replyDetail := ""
+	replyDetailColor := p.Text
+	if v.collapsed["last_request"] && s.LastReplyAt != "" {
+		replyDetail = s.LastReplyAt
 		if s.Outcome == "Failed" {
-			color = p.Bad
+			replyDetailColor = p.Bad
+		} else if s.Outcome == "Stopped" {
+			replyDetailColor = p.Warn
 		}
-		if s.Outcome == "Stopped" {
-			color = p.Warn
-		}
-		pair(s.Outcome, s.LastReplyAt, color)
-		var in, out string
-		if s.PromptTokens != nil {
-			in = panelCount(*s.PromptTokens) + " tok"
-		}
-		if s.CompletionTokens != nil {
-			out = panelCount(*s.CompletionTokens) + " tok"
-		}
-		combined := strings.TrimSuffix(in, " tok") + " / " + out
-		if in != "" && out != "" && len(combined)+len("In / out ") <= w {
-			pair("In / out", combined, p.Text)
+	}
+	if heading("last_request", "Last request", replyDetail, replyDetailColor) {
+		if s.LastReplyAt == "" {
+			add("None yet", p.Muted, false)
 		} else {
-			pair("Input", in, p.Text)
-			pair("Output", out, p.Text)
+			color := p.Text
+			if s.Outcome == "Failed" {
+				color = p.Bad
+			}
+			if s.Outcome == "Stopped" {
+				color = p.Warn
+			}
+			pair(s.Outcome, s.LastReplyAt, color)
+			var in, out string
+			if s.PromptTokens != nil {
+				in = panelCount(*s.PromptTokens) + " tok"
+			}
+			if s.CompletionTokens != nil {
+				out = panelCount(*s.CompletionTokens) + " tok"
+			}
+			combined := strings.TrimSuffix(in, " tok") + " / " + out
+			if in != "" && out != "" && len(combined)+len("In / out ") <= w {
+				pair("In / out", combined, p.Text)
+			} else {
+				pair("Input", in, p.Text)
+				pair("Output", out, p.Text)
+			}
+			pair("Cost", s.LastCostUSD, p.Accent)
+			pair("First token of turn", s.TTFT, p.Text)
 		}
-		pair("Cost", s.LastCostUSD, p.Accent)
-		pair("First token of turn", s.TTFT, p.Text)
 	}
 	if len(s.Plan) > 0 {
 		done := 0
@@ -256,61 +436,95 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 				done++
 			}
 		}
-		heading("Plan", fmt.Sprintf("%d/%d", done, len(s.Plan)))
-		for _, item := range s.Plan {
-			glyph, color := "○", p.Text
-			switch item.Status {
-			case "completed":
-				glyph, color = "✓", p.Good
-			case "in_progress":
-				glyph, color = "▸", p.Accent
+		planColor := p.Text
+		if done == len(s.Plan) {
+			planColor = p.Good
+		}
+		if heading("plan", "Plan", fmt.Sprintf("%d/%d", done, len(s.Plan)), planColor) {
+			textW := max(1, w-2)
+			for _, item := range s.Plan {
+				glyph, glyphColor, textColor, bold := planItemStyle(item.Status, p)
+				glyphStyle := lipgloss.NewStyle().Foreground(glyphColor).Bold(bold)
+				textStyle := lipgloss.NewStyle().Foreground(textColor).Bold(bold)
+				wrapped := wrapText(panelLine(item.Content), textW)
+				for i, line := range wrapped {
+					var rendered string
+					if w <= 2 {
+						rendered = textStyle.Render(ansi.Truncate(line, w, ""))
+					} else if i == 0 {
+						rendered = glyphStyle.Render(glyph+" ") + textStyle.Render(line)
+					} else {
+						rendered = "  " + textStyle.Render(line)
+					}
+					lines = append(lines, ansi.Truncate(rendered, w, ""))
+				}
 			}
-			add(glyph+" "+ansi.Truncate(panelLine(item.Content), max(1, w-2), "…"), color, item.Status == "in_progress")
+			link := tint(p.Accent, "↗") + tint(p.Muted, " Full plan · /plan")
+			v.hits = append(v.hits, paneHit{row: len(lines), kind: "plan"})
+			lines = append(lines, ansi.Truncate(link, w, "…"))
 		}
 	}
 	stats := s.ToolStats
 	if stats.Calls > 0 {
-		heading("Tools", panelPlural(stats.Calls, "call"))
-		if stats.Timed > 0 {
-			pair("Total time", panelDuration(float64(stats.TotalMS)), p.Text)
-			avg := panelDuration(float64(stats.TotalMS) / float64(stats.Timed))
-			last := panelDuration(float64(stats.LastMS))
-			if len("Avg / last ")+len(avg)+len(last)+3 <= w {
-				pair("Avg / last", avg+" · "+last, p.Text)
-			} else {
-				pair("Avg time", avg, p.Text)
-				pair("Last tool", last, p.Text)
-			}
-		} else if stats.Failed == 0 {
-			pair("Timing", "Not recorded", p.Muted)
-		}
+		toolColor := p.Text
 		if stats.Failed > 0 {
-			pair("Failed", strconv.Itoa(stats.Failed), p.Bad)
+			toolColor = p.Bad
+		}
+		if heading("tools", "Tools", panelPlural(stats.Calls, "call"), toolColor) {
+			if stats.Timed > 0 {
+				pair("Total time", panelDuration(float64(stats.TotalMS)), p.Text)
+				avg := panelDuration(float64(stats.TotalMS) / float64(stats.Timed))
+				last := panelDuration(float64(stats.LastMS))
+				if len("Avg / last ")+len(avg)+len(last)+3 <= w {
+					pair("Avg / last", avg+" · "+last, p.Text)
+				} else {
+					pair("Avg time", avg, p.Text)
+					pair("Last tool", last, p.Text)
+				}
+			} else if stats.Failed == 0 {
+				pair("Timing", "Not recorded", p.Muted)
+			}
+			if stats.Failed > 0 {
+				pair("Failed", strconv.Itoa(stats.Failed), p.Bad)
+			}
 		}
 	}
 
-	heading("Session", panelPlural(s.Turns, "turn"))
-	pair("In context", panelPlural(s.Messages, "message"), p.Text)
-	pair("Compactions", strconv.Itoa(s.Compactions), p.Text)
-	if s.Queued > 0 {
-		pair("Queued", strconv.Itoa(s.Queued), p.Warn)
+	if heading("session", "Session", panelPlural(s.Turns, "turn"), p.Text) {
+		pair("In context", panelPlural(s.Messages, "message"), p.Text)
+		pair("Compactions", strconv.Itoa(s.Compactions), p.Text)
+		if s.Queued > 0 {
+			pair("Queued", strconv.Itoa(s.Queued), p.Warn)
+		}
 	}
-	heading("Workspace", "")
-	if s.Files != nil {
-		pair("Last turn files", strconv.Itoa(*s.Files), p.Text)
+
+	wsDetail := ""
+	wsColor := p.Text
+	if v.collapsed["workspace"] {
+		switch {
+		case s.Unsafe:
+			wsDetail, wsColor = "UNSAFE", p.Bad
+		case s.AllowAll:
+			wsDetail, wsColor = "Allow all", p.Warn
+		}
 	}
-	snapshots := "Off"
-	if s.Snapshots {
-		snapshots = "On"
-	}
-	pair("Snapshots", snapshots, p.Text)
-	switch {
-	case s.Unsafe:
-		pair("Permissions", "Off · UNSAFE", p.Bad)
-	case s.AllowAll:
-		pair("Permissions", "Allow all", p.Warn)
-	default:
-		pair("Permissions", "By rule", p.Text)
+	if heading("workspace", "Workspace", wsDetail, wsColor) {
+		if s.Files != nil {
+			pair("Last turn files", strconv.Itoa(*s.Files), p.Text)
+		}
+		snapshots := "Off"
+		if s.Snapshots {
+			snapshots = "On"
+		}
+		pair("Snapshots", snapshots, p.Text)
+		switch {
+		case s.Unsafe:
+			pair("Permissions", "Off · UNSAFE", p.Bad)
+		case s.AllowAll:
+			pair("Permissions", "Allow all", p.Warn)
+		default:
+			pair("Permissions", "By rule", p.Text)
+		}
 	}
 	if s.Warnings > 0 {
 		add(panelPlural(s.Warnings, "warning")+" · see Info", p.Warn, false)
@@ -328,6 +542,7 @@ func (v *sidePane) View(state PaneState, width, height, offset int, p Palette) s
 	}
 	lines := v.lines(state, width, p)
 	offset = max(0, min(offset, len(lines)-height))
+	v.offset = offset
 	result := make([]string, height)
 	border := lipgloss.NewStyle().Foreground(p.Muted).Render("│")
 	w := max(1, width-4)

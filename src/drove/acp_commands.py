@@ -24,7 +24,7 @@ from drove.config import (
     user_skills_dir,
 )
 from drove.project_context import compose_system_prompt, discover_project_context
-from drove.sessions import validate_session_name
+from drove.sessions import session_plan, validate_session_name
 from drove.tui.previews import _context_used
 from drove.tui.stream import _chat_error
 
@@ -43,7 +43,7 @@ _BUILTINS = {
     "save": ("Save the Drove session", ""),
     "rename": ("Name the saved Drove session", "NAME"),
     "permissions": ("Show tool permission mode and grant count", ""),
-    "plan": ("Toggle or set read-only planning mode", "[on|off]"),
+    "plan": ("View the current plan or set read-only planning mode", "[on|off]"),
 }
 _RESERVED = frozenset(f"/{name}" for name in _BUILTINS)
 
@@ -220,8 +220,13 @@ class SlashCommands:
         if name == "plan":
             token = arg.lower()
             if token not in ("", "on", "off"):
-                return "Use /plan, /plan on, or /plan off."
-            self.agent.plan_mode = not self.agent.plan_mode if not token else token == "on"
+                return (
+                    "Use /plan to view the current plan, or /plan on or /plan off for"
+                    " read-only planning mode."
+                )
+            if not token:
+                return self._plan_text()
+            self.agent.plan_mode = token == "on"
             if self.agent.plan_mode:
                 return (
                     "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
@@ -264,6 +269,22 @@ class SlashCommands:
             f"/{key} {hint}".rstrip() + f" — {desc}" for key, (desc, hint) in _BUILTINS.items()
         ]
         lines.extend(f"{key} — {entry.description}" for key, entry in self.entries.items())
+        return "\n".join(lines)
+
+    def _plan_text(self) -> str:
+        plan = session_plan(self.agent.session)
+        mode = (
+            "Plan mode: on (read-only) · use /plan off to allow edits."
+            if self.agent.plan_mode
+            else "Plan mode: off · use /plan on for read-only planning."
+        )
+        if not plan:
+            return f"No active plan yet.\n{mode}"
+        glyphs = {"completed": "✓", "in_progress": "▸", "pending": "○"}
+        done = sum(1 for item in plan if item.status == "completed")
+        lines = [f"Plan ({done}/{len(plan)} completed):", mode, ""]
+        for index, item in enumerate(plan, start=1):
+            lines.append(f"{glyphs.get(item.status, '○')} {index}. {item.content}")
         return "\n".join(lines)
 
     async def dispatch(self, text: str) -> str | None:

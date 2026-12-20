@@ -230,3 +230,98 @@ func TestNarrowAndShortScreen(t *testing.T) {
 		t.Fatal(view)
 	}
 }
+
+func TestSidePaneClicksAndPlanActionInClient(t *testing.T) {
+	m := &client{width: 140, height: 36}
+	f := chatFrame()
+	f.ShowPane = true
+	f.Pane.Messages = 2
+	f.Pane.Plan = []struct{ Content, Status string }{
+		{Content: "First step with enough detail to wrap in the narrow side pane", Status: "completed"},
+		{Content: "Second step currently active", Status: "in_progress"},
+	}
+	m.apply(f)
+	view := ansi.Strip(m.View())
+
+	// Guidance bar exposes /plan button when a plan exists.
+	var planBtn region
+	for _, r := range m.regions {
+		if r.name == "plan" {
+			planBtn = r
+			break
+		}
+	}
+	if planBtn.name != "plan" {
+		t.Fatalf("missing /plan button in guidance bar:\n%s", view)
+	}
+	if a := m.mouse(tea.MouseMsg{X: planBtn.x, Y: planBtn.y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}); a.Kind != "command" || a.Value != "/plan" {
+		t.Fatalf("guidance /plan click: %+v", a)
+	}
+
+	// Clicking the side pane's Full plan link opens /plan.
+	var paneRegion region
+	for _, r := range m.regions {
+		if r.name == "pane-body" {
+			paneRegion = r
+			break
+		}
+	}
+	findRow := func(text, needle string) int {
+		for y, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, needle) {
+				return y
+			}
+		}
+		return -1
+	}
+	linkY := findRow(view, "Full plan · /plan")
+	if linkY < 0 {
+		t.Fatalf("missing Full plan link:\n%s", view)
+	}
+	if a := m.mouse(tea.MouseMsg{X: paneRegion.x + 2, Y: linkY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}); a.Kind != "command" || a.Value != "/plan" {
+		t.Fatalf("pane /plan link click: %+v", a)
+	}
+
+	// Clicking the PLAN heading collapses the section; clicking again expands it.
+	planY := findRow(view, "▾ PLAN")
+	if planY < 0 {
+		t.Fatalf("missing PLAN heading:\n%s", view)
+	}
+	m.mouse(tea.MouseMsg{X: paneRegion.x + 3, Y: planY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	collapsedView := ansi.Strip(m.View())
+	if !strings.Contains(collapsedView, "▸ PLAN") || strings.Contains(collapsedView, "Second step currently active") {
+		t.Fatalf("PLAN section did not collapse:\n%s", collapsedView)
+	}
+	m.mouse(tea.MouseMsg{X: paneRegion.x + 3, Y: planY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	expandedView := ansi.Strip(m.View())
+	if !strings.Contains(expandedView, "▾ PLAN") || !strings.Contains(expandedView, "Second step currently active") {
+		t.Fatalf("PLAN section did not expand:\n%s", expandedView)
+	}
+
+	// Wheel-scrolling and clicking without an intermediate View keeps sidebar offset in sync.
+	m.height = 18
+	m.View()
+	for _, r := range m.regions {
+		if r.name == "pane-body" {
+			paneRegion = r
+			break
+		}
+	}
+	m.mouse(tea.MouseMsg{X: paneRegion.x + 3, Y: paneRegion.y + 1, Button: tea.MouseButtonWheelDown})
+	if m.paneOffset == 0 || m.sidebar.offset != m.paneOffset {
+		t.Fatalf("expected sidebar offset %d to match paneOffset %d", m.sidebar.offset, m.paneOffset)
+	}
+	// Click the PLAN heading at its newly scrolled position before calling View().
+	var planHitRow int
+	for _, h := range m.sidebar.hits {
+		if h.kind == "section" && h.target == "plan" {
+			planHitRow = h.row
+			break
+		}
+	}
+	scrolledPlanY := paneRegion.y + planHitRow - m.paneOffset
+	m.mouse(tea.MouseMsg{X: paneRegion.x + 3, Y: scrolledPlanY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !m.sidebar.IsCollapsed("plan") {
+		t.Fatalf("expected click immediately after wheel scroll to collapse plan")
+	}
+}

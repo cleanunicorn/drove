@@ -178,6 +178,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 			m.menu = launcher{}
 			m.bookmarks = nil
 			m.paneOffset = 0
+			m.sidebar.offset = 0
 		}
 	}
 	// Enter clears the editor before Python accepts or restores the draft.

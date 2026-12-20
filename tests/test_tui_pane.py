@@ -1092,3 +1092,151 @@ async def test_side_pane_shows_token_cost_input_output_tools_and_plan(tmp_path, 
         await app._dispatch_command("/pane off")
         await settle(pilot)
         assert "$0.0066" in text(app, "#session-rate")
+
+
+async def test_plan_command_opens_full_plan_and_wraps_in_side_pane(tmp_path, monkeypatch):
+    from drove.tui.modals import ChatDetails
+
+    app = chat_app(tmp_path)
+    long_step = (
+        "Refactor the side panel rendering so long plan items wrap cleanly across multiple lines"
+    )
+    calls = 0
+
+    async def stream(messages):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "plan_wrap",
+                "name": "todo_write",
+                "arguments": json.dumps(
+                    {
+                        "todos": [
+                            {"content": "Inspect side panel layout", "status": "completed"},
+                            {"content": long_step, "status": "in_progress"},
+                            {"content": "Run full test suite", "status": "pending"},
+                        ]
+                    }
+                ),
+            }
+        else:
+            yield {"kind": "content", "chunk": "Ready."}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with app.run_test(size=WIDE) as pilot:
+        await app._dispatch_command("/pane on")
+        await settle(pilot)
+
+        # Bare /plan with no active plan still opens the Plan modal without toggling plan mode.
+        await app._dispatch_command("/plan")
+        await settle(pilot)
+        assert isinstance(app.screen, ChatDetails)
+        assert not app._plan_mode
+        empty_body = app.screen.query_one("#details-content", Label).render().plain
+        assert "No active plan yet." in empty_body
+        assert "Plan mode: off" in empty_body
+        await pilot.press("escape")
+        await settle(pilot)
+
+        # /plan on and /plan off control read-only planning mode.
+        await app._dispatch_command("/plan on")
+        await settle(pilot)
+        assert app._plan_mode
+        assert "Plan mode is on" in notes(app)
+        await app._dispatch_command("/plan off")
+        await settle(pilot)
+        assert not app._plan_mode
+        assert "Plan mode is off" in notes(app)
+
+        # Populate a plan with a long item; side pane wraps it instead of truncating with "…".
+        app._start_turn("make a plan")
+        await app.workers.wait_for_complete()
+        await settle(pilot)
+        plan_text = text(app, "#pane-plan")
+        assert "…" not in plan_text
+        assert " ".join(plan_text.split()).find(long_step) != -1
+        assert "\n  " in plan_text
+
+        # Clicking the side pane's Full plan link opens the Plan modal.
+        assert await pilot.click("#pane-plan-open")
+        await settle(pilot)
+        assert isinstance(app.screen, ChatDetails)
+        full_body = app.screen.query_one("#details-content", Label).render().plain
+        assert "1/3 completed" in full_body
+        assert "1 in progress" in full_body
+        assert "1 pending" in full_body
+        assert long_step in full_body
+        await pilot.press("escape")
+        await settle(pilot)
+
+        # Running /plan directly also opens the full Plan modal.
+        await app._dispatch_command("/plan")
+        await settle(pilot)
+        assert isinstance(app.screen, ChatDetails)
+        assert long_step in app.screen.query_one("#details-content", Label).render().plain
+        await pilot.press("escape")
+        await settle(pilot)
+
+
+async def test_side_pane_sections_collapse_and_expand_without_stealing_focus(tmp_path):
+    from drove.sessions import PlanItem, ToolStats
+
+    app = chat_app(tmp_path)
+    async with app.run_test(size=(140, 44)) as pilot:
+        await app._dispatch_command("/pane on")
+        await settle(pilot)
+        state = PaneState(
+            model="m",
+            title="Collapsible check",
+            context_used=890,
+            context_total=1000,
+            threshold=0.85,
+            last_reply_at="12:34:56",
+            turns=4,
+            messages=8,
+            unsafe=True,
+            warnings=1,
+            tool_stats=ToolStats(calls=2, timed=2, total_ms=300, last_ms=120),
+            plan=(
+                PlanItem("Done step", "completed"),
+                PlanItem("Current step", "in_progress"),
+            ),
+        )
+        pane(app).show(state)
+        await settle(pilot)
+
+        checks = [
+            ("#pane-context-heading", "#pane-context", "89%"),
+            ("#pane-reply-heading", "#pane-reply", "12:34:56"),
+            ("#pane-plan-heading", "#pane-plan", "1/2"),
+            ("#pane-tools-heading", "#pane-tools", "2 calls"),
+            ("#pane-session", "#pane-counts", "4 turns"),
+            ("#pane-workspace-heading", "#pane-workspace", "UNSAFE"),
+        ]
+        for heading_sel, body_sel, summary in checks:
+            assert app.query_one(body_sel).display
+            assert text(app, heading_sel).startswith("▾ ")
+            assert await pilot.click(heading_sel)
+            await settle(pilot)
+            assert not app.query_one(body_sel).display
+            assert text(app, heading_sel).startswith("▸ ")
+            assert summary in text(app, heading_sel)
+            assert isinstance(app.focused, TextArea)
+
+        # Warnings remain visible even when Workspace is collapsed.
+        assert app.query_one("#pane-notes").display
+        assert not app.query_one("#pane-plan-open").display
+
+        # Clicking each heading again expands its section back.
+        for heading_sel, body_sel, _ in checks:
+            assert not app.query_one(heading_sel).allow_select
+            assert await pilot.click(heading_sel)
+            await settle(pilot)
+            assert app.query_one(body_sel).display
+            assert text(app, heading_sel).startswith("▾ ")
+            assert isinstance(app.focused, TextArea)
+        assert app.query_one("#pane-plan-open").display
+        assert not app.query_one("#pane-plan-open").allow_select

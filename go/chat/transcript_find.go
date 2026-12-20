@@ -183,11 +183,14 @@ const pickerActions = "  Copy  Expand "
 func (t *Transcript) pickerActionsVisible() bool { return t.width >= 36 }
 
 func (t *Transcript) pickerMouse(m tea.MouseMsg) Action {
-	if m.Button == tea.MouseButtonWheelUp {
-		return t.pickerKey(tea.KeyMsg{Type: tea.KeyUp})
-	}
-	if m.Button == tea.MouseButtonWheelDown {
-		return t.pickerKey(tea.KeyMsg{Type: tea.KeyDown})
+	if tea.MouseEvent(m).IsWheel() {
+		switch m.Button {
+		case tea.MouseButtonWheelUp:
+			return t.pickerKey(tea.KeyMsg{Type: tea.KeyUp})
+		case tea.MouseButtonWheelDown:
+			return t.pickerKey(tea.KeyMsg{Type: tea.KeyDown})
+		}
+		return Action{}
 	}
 	row := m.Y
 	if t.height > 1 {

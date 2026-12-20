@@ -196,6 +196,13 @@ func (m *Panel) scroll(delta int) {
 	m.offset = max(0, min(m.lastOffset, m.offset+delta))
 }
 
+func (m *Panel) scrollable() bool {
+	if m.dialog == nil {
+		return false
+	}
+	return m.lastOffset > 0 || ((m.searchable() || m.dialog.Kind == "theme") && !m.renaming && len(m.visible) > 1)
+}
+
 func (m *Panel) Key(key tea.KeyMsg) Action {
 	d := m.dialog
 	if d == nil {
@@ -332,16 +339,18 @@ func (m *Panel) Mouse(mouse tea.MouseMsg) Action {
 	if m.dialog == nil {
 		return Action{}
 	}
-	switch mouse.Button {
-	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
-		delta := 1
-		if mouse.Button == tea.MouseButtonWheelUp {
-			delta = -1
+	if tea.MouseEvent(mouse).IsWheel() {
+		switch mouse.Button {
+		case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
+			delta := 1
+			if mouse.Button == tea.MouseButtonWheelUp {
+				delta = -1
+			}
+			if (m.searchable() || m.dialog.Kind == "theme") && !m.renaming {
+				return m.move(m.row + delta)
+			}
+			m.scroll(3 * delta)
 		}
-		if (m.searchable() || m.dialog.Kind == "theme") && !m.renaming {
-			return m.move(m.row + delta)
-		}
-		m.scroll(3 * delta)
 		return Action{}
 	}
 	if mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {

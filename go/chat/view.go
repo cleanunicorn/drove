@@ -165,9 +165,69 @@ func (m *client) cycle(key tea.KeyMsg) Action {
 	return Action{}
 }
 
+func (m *client) mouseWheel(mouse tea.MouseMsg) Action {
+	m.resizing = false
+	if m.frame.Dialog != nil {
+		if !m.frame.Dialog.Inline {
+			return m.panel.Mouse(mouse)
+		}
+		if m.panel.scrollable() {
+			for i := len(m.regions) - 1; i >= 0; i-- {
+				r := m.regions[i]
+				if r.name == "panel" && r.contains(mouse.X, mouse.Y) {
+					local := mouse
+					local.X -= r.x
+					local.Y -= r.y
+					return m.panel.Mouse(local)
+				}
+			}
+		}
+		if len(m.entries) > 0 || m.transcript.Capturing() {
+			m.selection.Clear()
+			return m.transcript.Mouse(mouse)
+		}
+		return Action{}
+	}
+	if m.transcript.ViewingCode() {
+		m.selection.Clear()
+		return m.transcript.Mouse(mouse)
+	}
+	if mouse.Button != tea.MouseButtonWheelUp && mouse.Button != tea.MouseButtonWheelDown {
+		return Action{}
+	}
+	if !m.transcript.Selecting() {
+		for i := len(m.regions) - 1; i >= 0; i-- {
+			r := m.regions[i]
+			if r.name != "pane-body" || !r.contains(mouse.X, mouse.Y) {
+				continue
+			}
+			limit := m.sidebar.MaxOffset(m.frame.Pane, r.w, r.h, m.palette())
+			if limit == 0 {
+				break
+			}
+			step := 3
+			if mouse.Button == tea.MouseButtonWheelUp {
+				step = -step
+			}
+			m.selection.Clear()
+			m.paneOffset = max(0, min(m.paneOffset+step, limit))
+			m.sidebar.offset = m.paneOffset
+			return Action{}
+		}
+	}
+	if len(m.entries) > 0 || m.transcript.Capturing() {
+		m.selection.Clear()
+		return m.transcript.Mouse(mouse)
+	}
+	return Action{}
+}
+
 func (m *client) mouse(mouse tea.MouseMsg) Action {
 	if m.menu.current() != nil {
 		return m.menuMouse(mouse)
+	}
+	if tea.MouseEvent(mouse).IsWheel() {
+		return m.mouseWheel(mouse)
 	}
 	if m.resizing {
 		m.resizing = mouse.Action == tea.MouseActionMotion && mouse.Button == tea.MouseButtonLeft
@@ -197,7 +257,7 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 		if !r.contains(mouse.X, mouse.Y) && !m.transcript.Selecting() {
 			continue
 		}
-		if m.frame.Dialog != nil && r.name == "transcript" && !tea.MouseEvent(mouse).IsWheel() {
+		if m.frame.Dialog != nil && r.name == "transcript" {
 			return Action{}
 		}
 		local := mouse
@@ -209,7 +269,8 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 			return m.panel.Mouse(local)
 		case "transcript":
 			// A code viewer would consume the editor's buffered keys when
-			// the clipboard read or image check returns. Keep wheel scrolling.
+			// the clipboard read or image check returns; wheel events are
+			// handled above in mouseWheel.
 			if m.paste.active() && press {
 				return Action{}
 			}
@@ -228,17 +289,6 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 					m.sidebar.offset = m.paneOffset
 					return action
 				}
-			}
-			if tea.MouseEvent(mouse).IsWheel() {
-				step := 3
-				if mouse.Button == tea.MouseButtonWheelUp {
-					step = -step
-				}
-				m.selection.Clear()
-				limit := m.sidebar.MaxOffset(m.frame.Pane, r.w, r.h, m.palette())
-				m.paneOffset = max(0, min(m.paneOffset+step, limit))
-				m.sidebar.offset = m.paneOffset
-				return Action{}
 			}
 		case "composer":
 			if m.paste.active() {

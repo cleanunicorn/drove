@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -273,6 +274,9 @@ func isStandaloneAfterEsc(seq []byte) bool {
 	if seq[2] == '<' || seq[2] == 'M' || seq[len(seq)-1] == 'u' {
 		return true
 	}
+	if _, _, _, ok := parseURXVTMouse(seq); ok {
+		return true
+	}
 	if bytes.Equal(seq, bpStart) || bytes.Equal(seq, bpEnd) || isShiftEnterCSI(seq) {
 		return true
 	}
@@ -338,6 +342,42 @@ func csiLen(b []byte) (int, bool) {
 		return 0, false
 	}
 	switch b[2] {
+	case '<':
+		// SGR mouse reports (ESC [ < Cb ; Cx ; Cy M/m) may carry signed
+		// negative coordinates from terminals such as libghostty-vt when the
+		// pointer is outside the viewport. '-' (0x2D) is not a standard CSI
+		// parameter byte, so scan SGR mouse syntax explicitly before falling
+		// back to generic CSI parsing (e.g. Kitty pop ESC [ < 1 u).
+		i := 3
+		hasMinus := false
+		for i < len(b) && i < maxCSILen {
+			c := b[i]
+			if (c >= '0' && c <= '9') || c == ';' {
+				i++
+				continue
+			}
+			if c == '-' {
+				hasMinus = true
+				i++
+				continue
+			}
+			break
+		}
+		if i >= maxCSILen {
+			return i, true
+		}
+		if i >= len(b) {
+			return 0, false
+		}
+		if b[i] == 'M' || b[i] == 'm' {
+			return i + 1, true
+		}
+		if hasMinus {
+			if b[i] >= 0x40 && b[i] <= 0x7E {
+				return i + 1, true
+			}
+			return i, true
+		}
 	case 'M':
 		// X10 mouse: ESC [ M Cb Cx Cy (6 bytes).
 		if len(b) < 6 {
@@ -433,11 +473,117 @@ func isShiftEnterCSI(seq []byte) bool {
 	return false
 }
 
-// normalizePending collapses consecutive complete SGR mouse motion events with
-// identical button/modifier flags into the latest event and maps Kitty CSI-u /
-// modifyOtherKeys Shift+Enter to Ctrl+J before Bubble Tea slices an uncopied
-// unknownCSISequenceMsg out of its reused read buffer. Presses, releases,
-// wheels, keys, bracketed pastes, and any incomplete trailing bytes stay intact.
+func appendSGRMouse(dst []byte, cb, cx, cy int, term byte) []byte {
+	dst = append(dst, '\x1b', '[', '<')
+	dst = strconv.AppendInt(dst, int64(cb), 10)
+	dst = append(dst, ';')
+	dst = strconv.AppendInt(dst, int64(cx), 10)
+	dst = append(dst, ';')
+	dst = strconv.AppendInt(dst, int64(cy), 10)
+	dst = append(dst, term)
+	return dst
+}
+
+// parseURXVTMouse matches a URXVT (?1015h) mouse sequence (ESC [ Cb ; Cx ; Cy M)
+// and returns the SGR-equivalent button code (Cb - 32) and 1-based coordinates.
+func parseURXVTMouse(seq []byte) (sgrCB, cx, cy int, ok bool) {
+	if len(seq) < 9 || seq[0] != '\x1b' || seq[1] != '[' || seq[len(seq)-1] != 'M' {
+		return 0, 0, 0, false
+	}
+	body := seq[2 : len(seq)-1]
+	var vals [3]int
+	part, digits := 0, 0
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c >= '0' && c <= '9' {
+			if vals[part] > 1_000_000 {
+				return 0, 0, 0, false
+			}
+			vals[part] = vals[part]*10 + int(c-'0')
+			digits++
+		} else if c == ';' && digits > 0 && part < 2 {
+			part++
+			digits = 0
+		} else {
+			return 0, 0, 0, false
+		}
+	}
+	if part != 2 || digits == 0 || vals[0] < 32 || vals[0] > 287 {
+		return 0, 0, 0, false
+	}
+	return vals[0] - 32, max(vals[1], 1), max(vals[2], 1), true
+}
+
+// urxvtToSGR converts a URXVT (?1015h) mouse sequence into an SGR (?1006h)
+// mouse sequence so Bubble Tea v1 parses wheel, click, release, and motion
+// events even if a multiplexer leaves mode 1015 enabled on reattach.
+func urxvtToSGR(seq []byte) ([]byte, bool) {
+	cb, cx, cy, ok := parseURXVTMouse(seq)
+	if !ok {
+		return nil, false
+	}
+	term := byte('M')
+	if cb&(128|64|32) == 0 && cb&3 == 3 {
+		term = 'm'
+	}
+	return appendSGRMouse(nil, cb, cx, cy, term), true
+}
+
+// normalizeSignedSGR clamps negative coordinates in an SGR mouse report to 1
+// so Bubble Tea's unsigned SGR mouse regex parses reports emitted when the
+// pointer is outside the viewport.
+func normalizeSignedSGR(seq []byte) ([]byte, bool) {
+	if len(seq) < 9 || seq[0] != '\x1b' || seq[1] != '[' || seq[2] != '<' || bytes.IndexByte(seq, '-') < 0 {
+		return nil, false
+	}
+	term := seq[len(seq)-1]
+	if term != 'M' && term != 'm' {
+		return nil, false
+	}
+	body := seq[3 : len(seq)-1]
+	var vals [3]int
+	var neg [3]bool
+	part, digits := 0, 0
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c == '-' && digits == 0 && !neg[part] && part > 0 {
+			neg[part] = true
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			if vals[part] > 1_000_000 {
+				return nil, false
+			}
+			vals[part] = vals[part]*10 + int(c-'0')
+			digits++
+		} else if c == ';' && digits > 0 && part < 2 {
+			part++
+			digits = 0
+		} else {
+			return nil, false
+		}
+	}
+	if part != 2 || digits == 0 || vals[0] > 255 {
+		return nil, false
+	}
+	cx := vals[1]
+	if neg[1] || cx < 1 {
+		cx = 1
+	}
+	cy := vals[2]
+	if neg[2] || cy < 1 {
+		cy = 1
+	}
+	return appendSGRMouse(nil, vals[0], cx, cy, term), true
+}
+
+// normalizePending rewrites URXVT (?1015h) and signed-coordinate SGR mouse
+// reports to standard SGR, collapses consecutive complete SGR mouse motion
+// events with identical button/modifier flags into the latest event, and maps
+// Kitty CSI-u / modifyOtherKeys Shift+Enter to Ctrl+J before Bubble Tea slices
+// an uncopied unknownCSISequenceMsg out of its reused read buffer. Presses,
+// releases, wheels, keys, bracketed pastes, and any incomplete trailing bytes
+// stay intact.
 func (fi *framedInput) normalizePending() {
 	if len(fi.pending) < 7 {
 		return
@@ -465,6 +611,12 @@ func (fi *framedInput) normalizePending() {
 			pos += w
 			continue
 		}
+		rewritten := false
+		if sgr, ok := urxvtToSGR(seq); ok {
+			seq, rewritten = sgr, true
+		} else if sgr, ok := normalizeSignedSGR(seq); ok {
+			seq, rewritten = sgr, true
+		}
 		if cb, term, ok := parseSGRMotion(seq); ok {
 			if hasPrev && cb == prevCB && term == prevTerm {
 				if out == nil {
@@ -477,7 +629,10 @@ func (fi *framedInput) normalizePending() {
 				pos += w
 				continue
 			}
-			if out != nil {
+			if rewritten || out != nil {
+				if out == nil {
+					out = append([]byte(nil), fi.pending[:pos]...)
+				}
 				prevStart = len(out)
 				out = append(out, seq...)
 			} else {
@@ -488,7 +643,10 @@ func (fi *framedInput) normalizePending() {
 			continue
 		}
 		hasPrev = false
-		if out != nil {
+		if rewritten || out != nil {
+			if out == nil {
+				out = append([]byte(nil), fi.pending[:pos]...)
+			}
 			out = append(out, seq...)
 		}
 		pos += w

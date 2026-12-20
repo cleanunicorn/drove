@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/atotto/clipboard"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/term"
 )
 
 type failure struct{ err error }
@@ -419,6 +421,51 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+const (
+	// Reset stale extended mouse formats (UTF-8, URXVT, SGR-Pixels) that a
+	// prior TUI in a multiplexer pane (such as Herdr) may have left active,
+	// and enable normal/button-event fallbacks right before Bubble Tea enables
+	// any-event (?1003h) + SGR (?1006h).
+	mouseModeSetup = "\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1000h\x1b[?1002h"
+)
+
+var (
+	anyEventMouseOn  = []byte("\x1b[?1003h")
+	anyEventMouseOff = []byte("\x1b[?1003l")
+)
+
+// mouseModeOutput wraps stdout while preserving term.File so Bubble Tea still
+// detects TTY size. Intercepting Bubble Tea's ?1003h/?1003l writes ensures
+// mouse mode setup runs after raw mode + alt screen are active and ?1000l is
+// emitted before alt-screen exit and ECHO restoration.
+type mouseModeOutput struct {
+	file *os.File
+}
+
+var _ term.File = (*mouseModeOutput)(nil)
+
+func (o *mouseModeOutput) Read(p []byte) (int, error) { return o.file.Read(p) }
+func (o *mouseModeOutput) Fd() uintptr                { return o.file.Fd() }
+func (o *mouseModeOutput) Close() error               { return o.file.Close() }
+
+func (o *mouseModeOutput) Write(p []byte) (int, error) {
+	if len(p) == len(anyEventMouseOn) {
+		switch {
+		case bytes.Equal(p, anyEventMouseOn):
+			if _, err := io.WriteString(o.file, mouseModeSetup+"\x1b[?1003h"); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		case bytes.Equal(p, anyEventMouseOff):
+			if _, err := io.WriteString(o.file, "\x1b[?1000l\x1b[?1003l"); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+	}
+	return o.file.Write(p)
+}
+
 func run(conn io.ReadWriter) error {
 	m := &client{reader: json.NewDecoder(conn), writer: json.NewEncoder(conn)}
 	if err := m.writer.Encode(Action{Kind: "ready", Value: fmt.Sprint(protocolVersion)}); err != nil {
@@ -429,8 +476,9 @@ func run(conn io.ReadWriter) error {
 		return err
 	}
 	defer in.Close()
-	_, err = tea.NewProgram(m, tea.WithInput(in), tea.WithAltScreen(), tea.WithMouseAllMotion(),
-		tea.WithFilter(filterMotion), tea.WithFPS(60)).Run()
+	out := &mouseModeOutput{file: os.Stdout}
+	_, err = tea.NewProgram(m, tea.WithInput(in), tea.WithOutput(out), tea.WithAltScreen(),
+		tea.WithMouseAllMotion(), tea.WithFilter(filterMotion), tea.WithFPS(60)).Run()
 	if err != nil {
 		return err
 	}

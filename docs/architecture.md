@@ -21,7 +21,8 @@ Client → FastAPI proxy (drove port)
 
 ## Core modules
 
-- [`proxy.py`](../src/drove/proxy.py) — OpenAI-compatible reverse proxy
+- [`go/cmd/drove-proxy/`](../go/cmd/drove-proxy/) and [`go/internal/proxy/`](../go/internal/proxy/) — default Go streaming HTTP/SSE data plane (talks to Python's private UDS control plane in [`proxy_control.py`](../src/drove/proxy_control.py); falls back to Python if Go is unavailable)
+- [`proxy.py`](../src/drove/proxy.py) — FastAPI reverse proxy (fallback and `--proxy python` implementation) and control plane host
 - [`server_manager.py`](../src/drove/server_manager.py) — lifecycle management for backend subprocesses
 - [`backend.py`](../src/drove/backend.py) — picks the backend for a model (llama-server, MLX worker, ASR worker, or TTS worker)
 - [`hardware.py`](../src/drove/hardware.py) — host RAM, CPU topology, Metal wired-memory and CUDA/ROCm VRAM detection (`nvidia-smi`, sysfs, then `llama-server --list-devices`), the Apple Silicon and Linux auto-tuning heuristics, llama-server capability probing (`--help`), and per-model GGUF/MLX recommendations (MoE cache or partial `--n-cpu-moe` offload, lazy PLE/Engram, `--fit`, KV quantization, embedded `draft-mtp`)

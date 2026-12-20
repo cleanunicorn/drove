@@ -18,7 +18,7 @@ from rich.text import Text
 from typer.core import TyperCommand
 
 from drove.cli.logo import banner, render_banner
-from drove.cli.output import console, error, fields, heading, hint, section, table, warning
+from drove.cli.output import console, error, fields, heading, hint, info, section, table, warning
 from drove.logo import choose_style
 from drove.runtimes import diagnostic_binary
 
@@ -34,6 +34,12 @@ def _server_default(
     ctx: typer.Context,
     host: Annotated[str | None, typer.Option(help="Listen host.")] = None,
     port: Annotated[int | None, typer.Option(help="Listen port.")] = None,
+    proxy: Annotated[
+        str | None,
+        typer.Option(
+            help="Proxy implementation. Go is the default. Use 'python' for FastAPI/Uvicorn.",
+        ),
+    ] = None,
 ) -> None:
     """Start the drove proxy server (default when no subcommand is given)."""
     if ctx.invoked_subcommand is not None:
@@ -41,6 +47,32 @@ def _server_default(
 
     banner()
     from drove.proxy import create_app
+    from drove.proxy_binary import (
+        ProxyBinaryError,
+        ProxyBinaryUnavailable,
+        resolve_proxy_binary,
+        resolve_proxy_selection,
+    )
+
+    try:
+        proxy_impl, explicit_proxy = resolve_proxy_selection(proxy)
+    except ValueError as e:
+        error(str(e))
+        raise typer.Exit(code=2) from e
+
+    proxy_bin: Path | None = None
+    if proxy_impl == "go":
+        try:
+            proxy_bin = resolve_proxy_binary()
+        except ProxyBinaryUnavailable as e:
+            if explicit_proxy:
+                error(str(e))
+                raise typer.Exit(code=1) from e
+            warning(f"{e} Falling back to Python proxy.")
+            proxy_impl = "python"
+        except ProxyBinaryError as e:
+            error(str(e))
+            raise typer.Exit(code=1) from e
 
     config = ctx.obj["config"]
     if host:
@@ -64,22 +96,36 @@ def _server_default(
 
     out = console()
     heading(out, "Starting server")
-    fields(
-        out,
-        [
-            ("Listen", f"{config.listen_host}:{config.listen_port}"),
-            ("Endpoint", f"{_base_url(ctx, host, port)}/v1"),
-            ("Models", config.models_dir),
-            (
-                "Idle timeout",
-                _fmt_duration(config.idle_timeout_seconds)
-                if config.idle_timeout_seconds > 0
-                else "disabled (keep loaded)",
-            ),
-            ("Config", f"{cfg_path} (watching for changes)" if cfg_path.exists() else "defaults"),
-        ],
-    )
+    info_fields: list[tuple[str, object]] = [
+        ("Listen", f"{config.listen_host}:{config.listen_port}"),
+        ("Endpoint", f"{_base_url(ctx, host, port)}/v1"),
+        ("Models", config.models_dir),
+        (
+            "Idle timeout",
+            _fmt_duration(config.idle_timeout_seconds)
+            if config.idle_timeout_seconds > 0
+            else "disabled (keep loaded)",
+        ),
+        ("Config", f"{cfg_path} (watching for changes)" if cfg_path.exists() else "defaults"),
+        ("Proxy", proxy_impl),
+    ]
+    fields(out, info_fields)
     out.print()
+
+    if proxy_impl == "go":
+        from drove.proxy_runner import run_go_proxy_server
+
+        try:
+            run_go_proxy_server(
+                config,
+                config_path=cfg_path if cfg_path.exists() else None,
+                proxy_bin=proxy_bin,
+                on_ready=lambda addr: info(f"Go proxy listening on {addr}"),
+            )
+        except (ProxyBinaryError, RuntimeError) as e:
+            error(str(e))
+            raise typer.Exit(code=1) from e
+        return
 
     fastapi_app = create_app(config, config_path=cfg_path if cfg_path.exists() else None)
     uvicorn.run(

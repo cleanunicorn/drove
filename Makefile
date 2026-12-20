@@ -1,4 +1,4 @@
-.PHONY: install install-llama install-go-chat build-go-chat setup completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-llama install-go-chat build-go-chat install-go-proxy build-go-proxy setup completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -52,6 +52,9 @@ install:
 	if [ "$${DROVE_CHAT_UI:-go}" = go ] && [ -z "$${DROVE_CHAT_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-chat" ]; then \
 		"$$tool_python" -I -m drove.chat_binary; \
 	fi; \
+	if [ "$${DROVE_PROXY_IMPL:-go}" = go ] && [ -z "$${DROVE_PROXY_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-proxy" ]; then \
+		"$$tool_python" -I -m drove.proxy_binary; \
+	fi; \
 	uv_bin="$$(uv tool dir --bin 2>/dev/null || echo "$$HOME/.local/bin")"; \
 	case ":$$PATH:" in \
 		*":$$uv_bin:"*) echo "[drove] drove installed: $$($$uv_bin/drove --version 2>/dev/null || echo ok)" ;; \
@@ -104,6 +107,14 @@ build-go-chat:
 install-go-chat: build-go-chat
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 build/drove-chat "$(HOME)/.local/bin/drove-chat"
+
+build-go-proxy:
+	mkdir -p build
+	go -C go build -o ../build/drove-proxy ./cmd/drove-proxy
+
+install-go-proxy: build-go-proxy
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 build/drove-proxy "$(HOME)/.local/bin/drove-proxy"
 
 # ── Development ────────────────────────────────────────────────────────────────
 

@@ -1,0 +1,86 @@
+name: Go proxy
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/proxy.yml"
+      - "go/go.mod"
+      - "go/go.sum"
+      - "go/cmd/drove-proxy/**"
+      - "go/internal/proxy/**"
+      - "Makefile"
+      - "scripts/bench_proxy.py"
+      - "src/drove/proxy.py"
+      - "src/drove/proxy_binary.py"
+      - "src/drove/proxy_control.py"
+      - "src/drove/proxy_runner.py"
+      - "src/drove/cli/server.py"
+      - "tests/test_proxy*.py"
+      - "pyproject.toml"
+      - "uv.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proxy:
+    name: Go proxy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+
+      - name: Python proxy and control-plane baseline
+        run: uv run --locked pytest tests/test_proxy.py tests/test_proxy_observe.py tests/test_proxy_control.py
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Check and test Go streaming proxy
+        working-directory: go
+        run: |
+          test -z "$(gofmt -l ./cmd/drove-proxy ./internal/proxy)"
+          go vet ./cmd/drove-proxy/... ./internal/proxy/...
+          go test -race ./internal/proxy/... ./cmd/drove-proxy/...
+
+      - name: Build Go proxy binary
+        run: make build-go-proxy
+
+      - name: Exercise Go proxy end-to-end with Python control plane
+        env:
+          DROVE_PROXY_BIN: ${{ github.workspace }}/build/drove-proxy
+        run: uv run --locked pytest tests/test_proxy_go.py
+
+      - name: Verify sdist -> wheel bundles Go proxy sources and builds offline
+        run: |
+          uv build --sdist --out-dir "$RUNNER_TEMP/sdist"
+          mkdir -p "$RUNNER_TEMP/sdist-src"
+          tar -xzf "$RUNNER_TEMP/sdist"/*.tar.gz -C "$RUNNER_TEMP/sdist-src"
+          uv build --wheel --out-dir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/sdist-src"/drove-*
+          uv run --no-project --python 3.14 python -c "import glob, zipfile; z = zipfile.ZipFile(glob.glob('$RUNNER_TEMP/dist/*.whl')[0]); names = set(z.namelist()); assert 'drove/_go_chat/main.go' in names and 'drove/_go_proxy/cmd/drove-proxy/main.go' in names and 'go/go.mod' not in names; z.extractall('$RUNNER_TEMP/unpacked')"
+          GOMODCACHE="$RUNNER_TEMP/empty-modcache" GOPROXY=off GOWORK=off CGO_ENABLED=0 go -C "$RUNNER_TEMP/unpacked/drove/_go_proxy" build -mod=readonly -buildvcs=false -trimpath -o "$RUNNER_TEMP/drove-proxy-wheel" ./cmd/drove-proxy
+
+      - name: Benchmark Python vs Go streaming proxy on demand
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DROVE_PROXY_BIN: ${{ github.workspace }}/build/drove-proxy
+          BENCH_OUT: ${{ runner.temp }}/proxy_bench.json
+        run: uv run --locked python scripts/bench_proxy.py
+
+      - name: Save benchmark results
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxy-bench-${{ matrix.os }}
+          path: ${{ runner.temp }}/proxy_bench.json
+          if-no-files-found: error

@@ -36,7 +36,7 @@ jobs:
         with:
           python-version: "3.14"
       - name: Python-only baseline
-        run: uv run --locked pytest tests/test_status_parity.py tests/test_cli_output.py
+        run: uv run --locked pytest tests/test_status_parity.py tests/test_cli_status_go.py tests/test_cli_output.py
       - uses: actions/setup-go@v6
         with:
           go-version-file: go/go.mod
@@ -51,4 +51,4 @@ jobs:
       - name: Compare the binary with Python over loopback HTTP
         env:
           DROVE_TEST_GO_HELPER: ${{ runner.temp }}/drove-helper
-        run: uv run --locked pytest tests/test_status_parity.py
+        run: uv run --locked pytest tests/test_status_parity.py tests/test_cli_status_go.py

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import os
 import shutil
 import time
 from pathlib import Path
@@ -221,6 +222,19 @@ def status(
         drove server status --watch 5      # refresh every 5s
     """
     base = _base_url(ctx, host, port)
+
+    if os.getenv("DROVE_STATUS_IMPL", "python") != "python":
+        from drove.cli.status_go import dispatch_status
+
+        config = ctx.obj["config"]
+        if dispatch_status(
+            host=host or config.listen_host,
+            port=port or config.listen_port,
+            verbose=verbose,
+            watch=watch,
+            run_python_oneshot=lambda report: _print_status(base, verbose=verbose, report=report),
+        ):
+            return
 
     if watch is not None:
         out = console()

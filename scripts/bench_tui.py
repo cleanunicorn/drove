@@ -1,4 +1,4 @@
-"""Measure Drove's chat clients and two isolated controls through a real pseudo-terminal.
+"""Measure Drove's chat client and two isolated controls through a real pseudo-terminal.
 
 See scripts/tui_go/README.md. Only a loopback fixture and temporary sessions are used.
 """
@@ -38,7 +38,7 @@ BUSY = "КЛМНОПРСТУФХЦЧШЩ"
 MARKS = re.compile(f"[{IDLE}{BUSY}{OLDER}{LAST}{PROMPT}\u4e00-{COMPLETE}]")
 # Each 16-delta block consumes four successive markers before COMPLETE.
 MAX_DELTAS = (ord(COMPLETE) - 0x4E00) // 4 * 16
-APPS = ("drove", "textual", "go")
+APPS = ("native", "textual", "go")
 
 
 def history(turns):
@@ -161,15 +161,13 @@ class Replay:
 
 
 def command(app, binary, root, endpoint, messages):
-    if app in ("drove", "native"):
+    if app == "native":
         command = [
             str(Path(sys.executable).with_name("drove")),
             "chat",
             "bench",
             "--endpoint",
             endpoint,
-            "--ui",
-            "go" if app == "native" else "python",
         ]
         if messages:
             session = new_session("bench", endpoint=endpoint, cwd=root)
@@ -442,12 +440,9 @@ def main():
     parser.add_argument(
         "--apps",
         nargs="+",
-        choices=(*APPS, "native"),
+        choices=APPS,
         default=APPS,
-        help=(
-            "Compare integrated clients (drove for Python, native for Go) "
-            "or isolated controls (textual, go)."
-        ),
+        help="Compare the integrated Go chat client (native) or isolated controls (textual, go).",
     )
     parser.add_argument("--repeats", type=int, default=6)
     parser.add_argument("--turns", type=int, nargs="+", default=[0, 30])

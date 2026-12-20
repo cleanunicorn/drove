@@ -36,30 +36,28 @@ Client → FastAPI proxy (drove port)
 - [`model_config.py`](../src/drove/model_config.py) — per-model config parsing
 - [`atomic_write.py`](../src/drove/atomic_write.py) — the one atomic file writer (exclusive temp file beside the target, then rename) behind chat sessions, download records and agent configs
 - [`snapshots.py`](../src/drove/snapshots.py) — per-turn snapshots of the chat's working directory in a private git repository under `snapshots_dir`, behind chat `/undo` and `/diff`; the user's own repository is only read
-- [`tui/`](../src/drove/tui/) — shared chat controller, Textual frontend and adapter for the Go frontend
-- [`go/chat/`](../go/chat/) — default interactive chat frontend and startup model picker
+- [`tui/`](../src/drove/tui/) — headless Python chat controller and Go frontend adapter
+- [`go/chat/`](../go/chat/) — Go interactive chat frontend and startup model picker
 - [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`) and `upgrade.py` ([`drove upgrade`](./operations.md#upgrade-drove), which skips reinstalling a current uv tool)
 
 ## Interactive chat
 
-The Python CLI selects the frontend before opening the model picker or chat.
-For Go, [`go_transport.py`](../src/drove/tui/go_transport.py) locates a
+Interactive `drove chat` runs a Go terminal frontend backed by a Python
+controller. [`go_transport.py`](../src/drove/tui/go_transport.py) locates a
 standalone executable or asks [`chat_binary.py`](../src/drove/chat_binary.py)
-for a cached build of the packaged sources. It starts the client as a child
-process and exchanges versioned JSON messages over a private socket pair.
-The client needs no listening port.
+for a cached build of the packaged Go sources (requiring Go 1.25+ locally). It
+starts the client as a child process and exchanges versioned JSON messages over
+a private socket pair. The client needs no listening port.
 
 [`go_client.py`](../src/drove/tui/go_client.py) translates controller state
 into display updates and routes user actions back to Python. Bubble Tea
-handles terminal input and rendering. The shared [chat controller](../src/drove/tui/app.py)
+handles terminal input and rendering. The headless [chat controller](../src/drove/tui/app.py)
 owns model requests, command dispatch, tool execution, permission checks,
-snapshots and session writes. This keeps both frontends on the same saved
-state. The controller still uses Textual classes for shared state and
-dialogs, so the Python package remains required.
+snapshots, and session writes, with no Textual screen or widget layer.
 
-Headless requests bypass both frontends. For interactive sessions, the
-[migration guide](./go-migration.md) explains selection, fallback and
-recovery after a disconnect.
+Headless requests (`drove chat -p`) bypass the Go frontend and require no Go
+toolchain. See the [Go chat guide](./go-migration.md) for Go setup, standalone
+client overrides, and recovery after a disconnect.
 
 ## Process model
 

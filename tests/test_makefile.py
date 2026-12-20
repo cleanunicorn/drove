@@ -27,6 +27,18 @@ def test_service_restart_runs_despite_same_named_file(tmp_path: Path) -> None:
     assert "systemctl --user restart drove.service" in result.stdout
 
 
+def test_install_go_runs_despite_same_named_file(tmp_path: Path) -> None:
+    (tmp_path / "install-go").touch()
+    result = subprocess.run(
+        ["make", "-n", "-f", str(MAKEFILE), "install-go"],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "scripts/install_go.py" in result.stdout
+
+
 def test_install_llama_runs_despite_same_named_file(tmp_path: Path) -> None:
     (tmp_path / "install-llama").touch()
     result = subprocess.run(
@@ -208,3 +220,124 @@ def test_launchd_service_install_gives_up_after_repeated_bootstrap_failures(
     events = (tmp_path / "events").read_text().splitlines()
     assert events.count("launchctl bootstrap") == 5
     assert "launchctl kickstart" not in events
+
+
+def _install_go_prompt_harness(
+    tmp_path: Path,
+    *,
+    answer: str,
+    has_go: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run `make install` with stub uv/python tools to verify Go prompt & install steps."""
+    home = tmp_path / "home"
+    tool_dir = tmp_path / "uv-tools"
+    bin_dir = tmp_path / "bin"
+    scripts_dir = tmp_path / "scripts"
+    for directory in (home, tool_dir / "drove" / "bin", bin_dir, scripts_dir):
+        directory.mkdir(parents=True)
+    events = tmp_path / "events"
+    shutil.copyfile(MAKEFILE, tmp_path / "Makefile")
+
+    (bin_dir / "uv").write_text(
+        f"""#!/bin/sh
+echo "uv $*" >> '{events}'
+case "$1 $2" in
+  "tool dir")
+    if [ "${{3:-}}" = "--bin" ]; then echo "{bin_dir}"; else echo "{tool_dir}"; fi ;;
+esac
+"""
+    )
+    (bin_dir / "uv").chmod(0o755)
+
+    (bin_dir / "drove").write_text("#!/bin/sh\necho drove 0.49.0\n")
+    (bin_dir / "drove").chmod(0o755)
+    (bin_dir / "llama-server").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "llama-server").chmod(0o755)
+
+    go_ready = "1" if has_go else "0"
+    (tool_dir / "drove" / "bin" / "python").write_text(
+        f"""#!/bin/sh
+echo "python $*" >> '{events}'
+for arg in "$@"; do
+  if [ "$arg" = "--check" ]; then
+    [ "{go_ready}" = "1" ] && exit 0 || exit 1
+  fi
+done
+exit 0
+"""
+    )
+    (tool_dir / "drove" / "bin" / "python").chmod(0o755)
+
+    tty_file = tmp_path / "tty"
+    tty_file.write_text(answer)
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "DROVE_TTY": str(tty_file),
+    }
+    if extra_env:
+        env.update(extra_env)
+    result = subprocess.run(
+        ["make", "-f", str(tmp_path / "Makefile"), "install"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    recorded = events.read_text().splitlines() if events.exists() else []
+    return result, recorded
+
+
+def test_make_install_prompts_and_installs_go_when_accepted(tmp_path: Path) -> None:
+    result, events = _install_go_prompt_harness(tmp_path, answer="y\n", has_go=False)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "Install Go now?" in result.stderr
+    assert any("scripts/install_go.py --install-dir" in line for line in events)
+    assert any("-m drove.chat_binary" in line for line in events)
+
+
+def test_make_install_warns_when_go_prompt_declined_or_eof(tmp_path: Path) -> None:
+    for answer in ("n\n", ""):
+        sub = tmp_path / ("decline" if answer else "eof")
+        sub.mkdir()
+        result, events = _install_go_prompt_harness(sub, answer=answer, has_go=False)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert "Install Go now?" in result.stderr
+        assert "make install-go" in result.stderr
+        assert not any("--install-dir" in line for line in events)
+        assert not any("-m drove.chat_binary" in line for line in events)
+
+
+def test_make_install_respects_drove_tty_none_and_env_override(tmp_path: Path) -> None:
+    sub_none = tmp_path / "none"
+    sub_none.mkdir()
+    res_none, events_none = _install_go_prompt_harness(
+        sub_none, answer="y\n", has_go=False, extra_env={"DROVE_TTY": "none"}
+    )
+    assert res_none.returncode == 0, (res_none.stdout, res_none.stderr)
+    assert "Install Go now?" not in res_none.stderr
+    assert not any("--install-dir" in line for line in events_none)
+
+    sub_yes = tmp_path / "yes"
+    sub_yes.mkdir()
+    res_yes, events_yes = _install_go_prompt_harness(
+        sub_yes,
+        answer="n\n",
+        has_go=False,
+        extra_env={"DROVE_TTY": "none", "DROVE_INSTALL_GO": "1"},
+    )
+    assert res_yes.returncode == 0, (res_yes.stdout, res_yes.stderr)
+    assert "Install Go now?" not in res_yes.stderr
+    assert any("scripts/install_go.py --install-dir" in line for line in events_yes)
+    assert any("-m drove.chat_binary" in line for line in events_yes)
+
+
+def test_make_install_skips_prompt_when_go_already_ready(tmp_path: Path) -> None:
+    result, events = _install_go_prompt_harness(tmp_path, answer="", has_go=True)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "Install Go now?" not in result.stderr
+    assert not any("--install-dir" in line for line in events)
+    assert any("-m drove.chat_binary" in line for line in events)

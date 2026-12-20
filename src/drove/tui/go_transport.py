@@ -21,9 +21,9 @@ from drove.tui.go_client import PROTOCOL_VERSION, GoChat
 class ClientError(Exception):
     """Fixed diagnostics for client startup, transport and protocol failures."""
 
-
-class ClientUnavailable(ClientError):
-    """No client was selected or started. The default may use Python."""
+    def __init__(self, message: str, *, next_step: str | None = None) -> None:
+        super().__init__(message)
+        self.next_step = next_step
 
 
 def binary_path() -> Path:
@@ -32,13 +32,19 @@ def binary_path() -> Path:
     if binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK):
         return binary
     if override is not None:
-        raise ClientError("Set DROVE_CHAT_BIN to an absolute path to a trusted executable.")
+        raise ClientError(
+            "Set DROVE_CHAT_BIN to an absolute path to a trusted executable.",
+            next_step="Unset DROVE_CHAT_BIN or build the client with `make build-go-chat`.",
+        )
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise ClientError("Go chat requires an interactive terminal.")
+        raise ClientError(
+            "Go chat requires an interactive terminal.",
+            next_step="Run `drove chat` in a terminal, or use `drove chat -p TASK`.",
+        )
     try:
         return bundled_client()
     except BuildUnavailable as exc:
-        raise ClientUnavailable(str(exc)) from exc
+        raise ClientError(str(exc), next_step=exc.next_step) from exc
 
 
 async def _read(reader: asyncio.StreamReader) -> dict[str, Any]:
@@ -231,8 +237,7 @@ def run_client(chat: GoChat, binary: Path, picker: ModelPicker | None = None) ->
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     try:
-        with chat._context():
-            return asyncio.run(_run(chat, binary, picker))
+        return asyncio.run(_run(chat, binary, picker))
     except (OSError, ValueError, TimeoutError) as exc:
         raise ClientError("Could not communicate with Go chat. Check the client build.") from exc
     finally:

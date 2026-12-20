@@ -1,11 +1,11 @@
 """Slash command validation keeps drafts and supports literal slash-prefixed prompts."""
 
-import asyncio
 from unittest.mock import Mock
 
 import pytest
 
-from drove.tui import ChatApp, ChatInput, Message
+from drove.tui import GoChat
+from tests.chat_helpers import messages, notes, shutdown_chat, submit
 
 
 @pytest.mark.parametrize(
@@ -34,22 +34,21 @@ from drove.tui import ChatApp, ChatInput, Message
     ],
 )
 async def test_invalid_command_keeps_draft_and_current_conversation(tmp_path, monkeypatch, draft):
-    app = ChatApp("http://localhost:8080", "m", tmp_path, None)
-    previous = app._session
+    chat = GoChat("http://localhost:8080", "m", tmp_path, None)
+    previous = chat._session
     history = [{"role": "user", "content": "keep this conversation"}]
-    app._history = list(history)
+    chat._history = list(history)
     start = Mock()
-    monkeypatch.setattr(app, "_start_turn", start)
-    async with app.run_test() as pilot:
-        field = app.query_one(ChatInput)
-        field.load_text(draft)
-        await pilot.press("enter")
-        await pilot.pause()
-        assert field.text == draft
-        assert app._session is previous
-        assert app._history == history
-        assert app.query(Message).last()._role == "system-note"
+    monkeypatch.setattr(chat, "_start_turn", start)
+    try:
+        frame = await submit(chat, draft)
+        assert {"Kind": "draft", "Value": draft} in frame["Events"]
+        assert chat._session is previous
+        assert chat._history == history
+        assert messages(chat)[-1].role == "system-note"
         start.assert_not_called()
+    finally:
+        await shutdown_chat(chat)
 
 
 @pytest.mark.parametrize(
@@ -63,43 +62,45 @@ async def test_invalid_command_keeps_draft_and_current_conversation(tmp_path, mo
     ],
 )
 async def test_escaped_slash_is_sent_as_an_ordinary_message(tmp_path, monkeypatch, draft, expected):
-    app = ChatApp("http://localhost:8080", "m", tmp_path, None)
+    chat = GoChat("http://localhost:8080", "m", tmp_path, None)
     requests = []
 
-    async def stream(messages):
-        requests.append([dict(message) for message in messages])
+    async def stream(msgs):
+        requests.append([dict(message) for message in msgs])
         yield {"kind": "content", "chunk": "reply"}
 
-    monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test() as pilot:
-        original = app._session
-        field = app.query_one(ChatInput)
-        field.load_text(draft)
-        await pilot.press("enter")
-        async with asyncio.timeout(3):
-            while not requests or app.is_generating:
-                await pilot.pause()
-        assert field.text == ""
-        assert app._session is original
+    monkeypatch.setattr(chat, "_stream_chat", stream)
+    try:
+        original = chat._session
+        frame = await submit(chat, draft)
+        assert not any(event["Kind"] == "draft" for event in frame["Events"])
+        assert chat._session is original
         assert requests[0][-1] == {"role": "user", "content": expected}
-        assert app._history[-1]["content"] == "reply"
+        assert chat._history[-1]["content"] == "reply"
+    finally:
+        await shutdown_chat(chat)
 
 
 async def test_escaped_slash_joins_the_followup_queue(tmp_path):
-    app = ChatApp("http://localhost:8080", "m", tmp_path, None)
-    async with app.run_test() as pilot:
-        app.is_generating = True
-        app.query_one(ChatInput).load_text("//new plan")
-        await pilot.press("enter")
-        await pilot.pause()
-        assert [prompt.text for prompt in app._queue] == ["/new plan"]
-        app.is_generating = False
+    chat = GoChat("http://localhost:8080", "m", tmp_path, None)
+    try:
+        chat.is_generating = True
+        await chat.handle({"Kind": "submit", "Value": "//new plan"})
+        frame = chat.frame()
+        assert not any(event["Kind"] == "draft" for event in frame["Events"])
+        assert [prompt.text for prompt in chat._queue] == ["/new plan"]
+        chat.is_generating = False
+    finally:
+        chat.is_generating = False
+        await shutdown_chat(chat)
 
 
 async def test_direct_command_dispatch_also_rejects_unexpected_arguments(tmp_path):
-    app = ChatApp("http://localhost:8080", "m", tmp_path, None)
-    async with app.run_test():
-        original = app._session
-        await app._dispatch_command("/new plan")
-        assert app._session is original
-        assert "takes no arguments" in app.query(Message).last()._content
+    chat = GoChat("http://localhost:8080", "m", tmp_path, None)
+    try:
+        original = chat._session
+        await chat._dispatch_command("/new plan")
+        assert chat._session is original
+        assert "takes no arguments" in notes(chat)[-1]
+    finally:
+        await shutdown_chat(chat)

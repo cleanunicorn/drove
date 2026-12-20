@@ -1,11 +1,10 @@
-"""Both chat clients must finish saving an answered turn before exiting."""
+"""Chat shutdown must finish saving an answered turn before exiting."""
 
 import asyncio
 
 import pytest
 
 from drove.sessions import load_session
-from drove.tui import ChatApp
 from drove.tui.go_client import GoChat
 from drove.tui.go_transport import _shutdown
 
@@ -40,32 +39,16 @@ def check_saved(app, directory):
 @pytest.mark.parametrize("reason", ["quit", "disconnect", "stop"])
 async def test_go_chat_saves_completed_reply_during_shutdown(tmp_path, monkeypatch, reason):
     app = GoChat("http://localhost:9000", "bench", tmp_path, None)
-    with app._context():
-        snapshot = await start_reply(app, monkeypatch)
-        worker = app._generation_worker
-        if reason == "disconnect":
-            shutdown = asyncio.create_task(_shutdown(app))
-            await asyncio.sleep(0)
-        else:
-            await app.handle({"Kind": reason})
-        snapshot.set_result(("a" * 40, None))
-        await asyncio.wait_for(worker, 3)
-        if reason == "disconnect":
-            await asyncio.wait_for(shutdown, 3)
-        assert app.closed.is_set() == (reason != "stop")
-        check_saved(app, tmp_path)
-
-
-@pytest.mark.parametrize("key", ["ctrl+q", "escape"])
-async def test_textual_saves_completed_reply_during_shutdown(tmp_path, monkeypatch, key):
-    app = ChatApp("http://localhost:9000", "bench", tmp_path, None)
-    async with app.run_test() as pilot:
-        snapshot = await start_reply(app, monkeypatch)
-        await pilot.press(key)
-        snapshot.set_result(("a" * 40, None))
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await pilot.pause()
-        assert app.is_running == (key == "escape")
-        check_saved(app, tmp_path)
+    snapshot = await start_reply(app, monkeypatch)
+    worker = app._generation_worker
+    if reason == "disconnect":
+        shutdown = asyncio.create_task(_shutdown(app))
+        await asyncio.sleep(0)
+    else:
+        await app.handle({"Kind": reason})
+    snapshot.set_result(("a" * 40, None))
+    await asyncio.wait_for(worker, 3)
+    if reason == "disconnect":
+        await asyncio.wait_for(shutdown, 3)
+    assert app.closed.is_set() == (reason != "stop")
+    check_saved(app, tmp_path)

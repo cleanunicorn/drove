@@ -11,22 +11,12 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from markdown_it import MarkdownIt
-
 from drove.compaction import is_masked_tool_output
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_prefix, join_tool_path
 from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
 from drove.tui.pane import middle_truncate
 
 TOOL_DENIED = "Error: Tool execution denied by user."
-PERMISSIONS_OFF_LABEL = "⚠ permissions off"
-PERMISSIONS_OFF_SHORT_LABEL = "UNSAFE"
-PERMISSIONS_OFF_FULL_MIN_WIDTH = 80
-PERMISSIONS_OFF_CONTROLS_MIN_WIDTH = 69
-PERMISSIONS_OFF_TOOLTIP = (
-    "--dangerously-skip-permissions: every tool call runs without asking, including"
-    " shell commands, file writes and URL fetches. Restart without the flag to ask again."
-)
 #: Recent warning toasts kept for the Info panel.
 WARNINGS_KEPT = 20
 #: Most recent tool output kept for the live preview; the model always gets all of it.
@@ -36,11 +26,6 @@ TOOL_OUTPUT_LINES = 6
 TOOL_ARGUMENTS_PREVIEW = 60
 DIFF_MAX_FILE_BYTES = 256 * 1024
 DIFF_MAX_LINES = 120
-
-
-def _markdown_parser() -> MarkdownIt:
-    """Use identical Markdown semantics for display and exact code copying."""
-    return MarkdownIt("gfm-like", {"html": False})
 
 
 def _compact_tokens(count: int) -> str:
@@ -405,7 +390,7 @@ class ToolOutputTail:
         self._closed = False
 
     def append(self, text: str) -> None:
-        """Called from the tool's worker thread; never touches widgets."""
+        """Called from the tool's worker thread; synchronizes via the internal lock."""
         with self._lock:
             if self._closed:
                 return

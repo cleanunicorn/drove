@@ -3,12 +3,12 @@
 [Results and decision](../../docs/proposals/2026-12-19-tui-benchmark.md) · [Go inventory experiment](../../go/README.md)
 
 From the repository root on Linux or macOS with uv and Go 1.25 or newer,
-build the isolated Go module once. Run the comparisons on a quiet machine.
-Each run creates a temporary home and a local HTTP server. No model or
-running Drove instance is required.
+build the integrated Go chat binary and the isolated Go prototype once. Run
+the comparisons on a quiet machine. Each run creates a temporary home and a
+local HTTP server. No model or running Drove instance is required.
 
 ```sh
-mkdir -p build
+make build-go-chat
 go -C scripts/tui_go build -o "$PWD/build/bench-go" .
 go -C scripts/tui_go test ./...
 uv run python scripts/bench_tui.py --repeats 1 > build/warm.json
@@ -17,30 +17,18 @@ uv run python scripts/bench_tui.py --turns 30 --seconds 9.6 --repeats 3 > build/
 ```
 
 The runner writes progress to stderr and JSON to stdout. Use
-`--apps drove textual` to run just the Python clients. Use `--rate` for
-deltas per second. Increasing it with the same duration also lengthens the
-reply. The runner rounds up to whole 16-delta blocks plus a closing marker.
-The Go module is separate from both the app and its optional inventory helper.
-
-To compare the two integrated clients, select `drove` and `native`. Both
-run the same CLI and Python agent. The harness explicitly selects each
-frontend, so the CLI default and `DROVE_CHAT_UI` do not affect the results.
-Use `--native PATH` to test another build of the Go frontend.
-
-```sh
-mkdir -p build
-go -C go/chat build -o "$PWD/build/drove-chat" .
-uv run python scripts/bench_tui.py --apps drove native > build/integrated.json
-```
+`--apps textual` to run just the minimal Python control, `--apps native` to
+benchmark only `drove chat`, or `--native PATH` to test an alternate build of
+the Go frontend. Use `--rate` for deltas per second; increasing it with the
+same duration also lengthens the reply. The runner rounds up to whole
+16-delta blocks plus a closing marker. The Go prototype module is separate
+from both the app and its optional inventory helper.
 
 ## What runs
 
-- **drove** launches `drove chat bench --ui python` to measure the
-  integrated Textual frontend. Both integrated clients use `--resume` for
-  saved sessions and disable snapshots, notifications and update checks.
-- **native** launches `drove chat bench --ui go` and measures the combined
+- **native** launches `drove chat bench` and measures the combined
   CPU and RSS of the Python controller and Go renderer. The run fails if
-  the requested renderer never starts.
+  the Go renderer never starts.
 - **textual** runs [a minimal Python chat](../tui_textual.py) with Textual
   Markdown widgets, Markdown streaming, a scroll container and single-line
   input. It helps estimate how much of the difference survives a reduction

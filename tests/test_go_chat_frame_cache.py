@@ -3,27 +3,25 @@
 import pytest
 
 from drove.chat_images import ImageAttachment
-from drove.tui.go_client import ClientMessage, GoChat
-from drove.tui.widgets import ShellCommandEntry
+from drove.tui.go_client import GoChat
+from drove.tui.widgets import Message, ShellCommandEntry
 
 
 @pytest.fixture
 def chat(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    app = GoChat("http://localhost:9000", "demo", tmp_path, None)
-    with app._context():
-        yield app
+    return GoChat("http://localhost:9000", "demo", tmp_path, None)
 
 
 async def test_completed_tools_are_reused_while_new_output_streams(chat, monkeypatch):
-    bubble = ClientMessage("assistant", "")
+    bubble = Message("assistant", "")
     await chat._display_item(bubble)
     tool = await bubble.append_tool_call("shell_execute", '{"command":"ls"}', "first")
     shell = ShellCommandEntry("echo second", shared=False)
     shell.start()
-    shell.finish_command("exit 0", "second\n", "second", "done")
+    shell.finish_command("exit 0", "second\n", "done")
     await chat._display_item(shell)
-    reply = ClientMessage("assistant", "new")
+    reply = Message("assistant", "new")
     await chat._display_item(reply)
     frame = chat.frame()
     assert "first" in frame["Entries"][1]["SearchText"]
@@ -46,7 +44,7 @@ async def test_completed_tools_are_reused_while_new_output_streams(chat, monkeyp
 
 
 async def test_tool_cache_tracks_running_output_final_result_and_width(chat):
-    bubble = ClientMessage("assistant", "")
+    bubble = Message("assistant", "")
     await chat._display_item(bubble)
     tool = await bubble.append_tool_call("read_file", "", preparing=True)
     assert chat.frame()["Entries"][-1]["State"] == "preparing"
@@ -73,10 +71,10 @@ async def test_tool_cache_tracks_running_output_final_result_and_width(chat):
 
 
 async def test_cached_tools_do_not_outlive_discarded_replies_or_session_reset(chat):
-    bubble = ClientMessage("assistant", "")
+    bubble = Message("assistant", "")
     tool = await bubble.append_tool_call("read_file", "{}", "discard me")
     shell = ShellCommandEntry("true", shared=True)
-    shell.finish_command("exit 0", "previous session", None, "done")
+    shell.finish_command("exit 0", "previous session", "done")
     await chat._display_item(bubble)
     await chat._display_item(shell)
     chat.frame()

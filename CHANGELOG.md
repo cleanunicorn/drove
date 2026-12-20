@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `make install-go` (`scripts/install_go.py`) to install Go 1.25+ locally
+  via Homebrew on macOS or verified official tarballs from `go.dev`, and added
+  an interactive Go installation prompt to `make install` when Go 1.25+ is
+  missing (override with `DROVE_INSTALL_GO=1` or `DROVE_INSTALL_GO=0`).
+- Added a `Go (drove chat)` toolchain check to `drove doctor`.
+
+### Changed
+
+- Interactive `drove chat` and its startup model picker now require a local Go
+  1.25+ toolchain and run exclusively through the Go frontend. Headless chat
+  (`drove chat -p`) continues to run in Python without Go.
+
+### Removed
+
+- Removed the legacy Python (Textual) `drove chat` frontend, its startup model
+  picker, the `--ui` option, and the `DROVE_CHAT_UI` environment variable.
+
 ## v0.49.0 (2026-12-20)
 
 ### Added

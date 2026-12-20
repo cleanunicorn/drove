@@ -1,17 +1,36 @@
 """Build the bundled chat frontend once per source revision and platform."""
 
+from __future__ import annotations
+
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+MIN_GO_VERSION = (1, 25)
+_GO_VERSION_RE = re.compile(r"\bgo(\d+)\.(\d+)(?:\.(\d+)|(rc|beta|alpha)\d+)?")
+INSTALL_GO_HINT = "Install Go 1.25+ with `make install-go` (or https://go.dev/dl/)."
+_SYSTEM_GO_PATHS: tuple[Path, ...] = (
+    Path("/usr/local/go/bin/go"),
+    *(
+        (Path("/opt/homebrew/bin/go"), Path("/usr/local/bin/go"))
+        if sys.platform == "darwin"
+        else ()
+    ),
+)
+
 
 class BuildUnavailable(Exception):
     """The bundled frontend cannot be built on this machine."""
+
+    def __init__(self, message: str, *, next_step: str | None = None) -> None:
+        super().__init__(message)
+        self.next_step = next_step
 
 
 def _sources() -> Path:
@@ -36,15 +55,128 @@ def _cache_path(source: Path) -> Path:
     return home / ".cache/drove/chat" / key / "drove-chat"
 
 
+def parse_go_version(text: str) -> tuple[int, int, int] | None:
+    """Parse a Go version string; prereleases use patch ``-1`` (< ``.0``)."""
+    match = _GO_VERSION_RE.search(text)
+    if not match:
+        return None
+    major, minor = int(match.group(1)), int(match.group(2))
+    patch = -1 if match.group(4) else int(match.group(3) or 0)
+    return (major, minor, patch)
+
+
+def _version_ok(version: tuple[int, int, int] | None) -> bool:
+    return version is not None and version >= (MIN_GO_VERSION[0], MIN_GO_VERSION[1], 0)
+
+
+def _format_version(version: tuple[int, int, int], summary: str) -> str:
+    if version[2] < 0:
+        match = _GO_VERSION_RE.search(summary)
+        return match.group(0) if match else f"go{version[0]}.{version[1]} (prerelease)"
+    return f"go{version[0]}.{version[1]}.{version[2]}"
+
+
+def probe_go_toolchain(executable: Path) -> tuple[tuple[int, int, int] | None, str]:
+    """Return ``(version, summary)`` for a Go executable, or ``(None, detail)``."""
+    try:
+        result = subprocess.run(
+            [str(executable), "version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (None, str(exc))
+    output = result.stdout.strip() or result.stderr.strip()
+    first = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    if result.returncode != 0:
+        return (None, first or f"exit status {result.returncode}")
+    return (parse_go_version(first), first)
+
+
+def _iter_go_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        if path.is_absolute() and path not in seen:
+            seen.add(path)
+            candidates.append(path)
+
+    if on_path := shutil.which("go"):
+        add(Path(on_path))
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if entry:
+            entry_path = Path(entry)
+            if entry_path.is_absolute():
+                candidate = entry_path / "go"
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    add(candidate)
+    home = Path.home()
+    if home.is_absolute():
+        local_go = home / ".local/bin/go"
+        if local_go.is_file() and os.access(local_go, os.X_OK):
+            add(local_go)
+    for system_path in _SYSTEM_GO_PATHS:
+        if system_path.is_file() and os.access(system_path, os.X_OK):
+            add(system_path)
+    return candidates
+
+
+def inspect_go_toolchain() -> tuple[
+    tuple[str, tuple[int, int, int], str] | None,
+    tuple[str, str] | None,
+]:
+    """Return ``(working, outdated)`` Go toolchain info.
+
+    ``working`` is ``(path, version, summary)`` for the first Go >= 1.25 found.
+    When none meets the minimum, ``outdated`` is ``(path, version_or_summary)``
+    for the first candidate inspected, if any.
+    """
+    outdated: tuple[str, str] | None = None
+    for candidate in _iter_go_candidates():
+        version, summary = probe_go_toolchain(candidate)
+        if _version_ok(version):
+            assert version is not None
+            return ((str(candidate), version, summary), None)
+        if outdated is None:
+            if version is not None:
+                outdated = (str(candidate), _format_version(version, summary))
+            elif summary:
+                outdated = (str(candidate), summary)
+    return (None, outdated)
+
+
+def find_go_toolchain() -> tuple[str, tuple[int, int, int], str] | None:
+    """Locate an executable Go >= 1.25 on PATH or standard install locations."""
+    working, _ = inspect_go_toolchain()
+    return working
+
+
+def _select_go() -> str:
+    working, outdated = inspect_go_toolchain()
+    if working is not None:
+        return working[0]
+    if outdated is not None:
+        raise BuildUnavailable(
+            f"Go 1.25 or newer is required to build drove chat (found {outdated[1]}).",
+            next_step=INSTALL_GO_HINT,
+        )
+    raise BuildUnavailable(
+        "Go 1.25 or newer is required to build drove chat.",
+        next_step=INSTALL_GO_HINT,
+    )
+
+
 def bundled_client() -> Path:
     source = _sources()
     try:
         target = _cache_path(source)
         if target.is_file() and os.access(target, os.X_OK):
             return target
-        go = shutil.which("go")
-        if not go or not Path(go).is_absolute():
-            raise BuildUnavailable("Go 1.25 or newer is needed to build the chat interface.")
+        go = _select_go()
         print("Building the Go chat interface for this version…", file=sys.stderr)
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         # Concurrent first launches must only see a complete executable.
@@ -63,15 +195,29 @@ def bundled_client() -> Path:
                 timeout=300,
             )
             if not os.access(output, os.X_OK):
-                raise BuildUnavailable("The Go chat cache does not allow executable files.")
+                raise BuildUnavailable(
+                    "The Go chat cache does not allow executable files.",
+                    next_step=(
+                        "Ensure ~/.cache/drove/chat is on an executable filesystem, "
+                        "or set DROVE_CHAT_BIN to a built binary."
+                    ),
+                )
             output.replace(target)
         return target
+    except BuildUnavailable:
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
-        raise BuildUnavailable("Could not build the Go chat interface.") from exc
+        raise BuildUnavailable(
+            "Could not build the Go chat interface.",
+            next_step="Check Go 1.25+ and network access, or run `make install-go`.",
+        ) from exc
 
 
 if __name__ == "__main__":
     try:
         bundled_client()
     except BuildUnavailable as error:
-        print(f"[drove] {error} Python chat remains available.", file=sys.stderr)
+        print(f"[drove] {error}", file=sys.stderr)
+        if error.next_step:
+            print(f"[drove] {error.next_step}", file=sys.stderr)
+        raise SystemExit(1) from None

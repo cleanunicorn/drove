@@ -1,30 +1,23 @@
-"""Full tool output on demand: Ctrl+O for every entry, Enter for one, live and replayed."""
+"""Full tool output on demand: Ctrl+O expansion toggle, live streaming, and truncation."""
+
+from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
-from textual.widgets import Collapsible, Label
+import pytest
 
 from drove.sessions import Session, new_session
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE
-from drove.tui import ChatApp, ChatInput, ToolCallEntry, ToolOutputTail
+from drove.tui import ToolCallEntry, ToolOutputTail
+from drove.tui.go_client import GoChat
+from tests.chat_helpers import idle, shutdown_chat, submit, tools, until
 
 LINES = "\n".join(f"line {i}" for i in range(200))
-
-
-async def until(pilot, condition) -> None:
-    async with asyncio.timeout(3):
-        while not condition():
-            await pilot.pause()
-
-
-def body(entry: ToolCallEntry) -> Label:
-    return entry.query_one(Collapsible).query_one(Label)
-
-
-def tail(entry: ToolCallEntry) -> Label:
-    return entry.query_one(".tool-output", Label)
 
 
 def tool_session(count: int, output: str = LINES) -> Session:
@@ -49,12 +42,19 @@ def tool_session(count: int, output: str = LINES) -> Session:
     return session
 
 
-def resumed(tmp_path: Path, session: Session) -> ChatApp:
-    return ChatApp("http://localhost:8080", "test-model", tmp_path, None, resume_session=session)
+@asynccontextmanager
+async def _open_chat(tmp_path: Path, *, session: Session | None = None) -> AsyncIterator[GoChat]:
+    chat = GoChat("http://localhost:8080", "test-model", tmp_path, None, resume_session=session)
+    try:
+        if session is not None:
+            await chat.start()
+        yield chat
+    finally:
+        await shutdown_chat(chat)
 
 
-def shell_then_reply(requests: list):
-    async def stream(messages):
+def shell_then_reply(requests: list[list[dict[str, Any]]]):
+    async def stream(messages: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
         requests.append([dict(m) for m in messages])
         if len(requests) == 1:
             yield {
@@ -70,148 +70,74 @@ def shell_then_reply(requests: list):
     return stream
 
 
-async def test_ctrl_o_shows_all_200_lines_of_every_entry_then_folds_them(tmp_path):
-    app = resumed(tmp_path, tool_session(2))
-    async with app.run_test(size=(100, 40)) as pilot:
-        await until(pilot, lambda: len(app.query(ToolCallEntry)) == 2)
-        composer = app.query_one(ChatInput)
-        composer.insert("half-written draft")
-        entries = list(app.query(ToolCallEntry))
-        # Folded entries don't build their 20 KiB bodies until first opened.
-        assert all(body(entry).render().plain == "" for entry in entries)
+async def test_ctrl_o_toggles_tool_output_expansion_and_exposes_all_200_lines(
+    tmp_path: Path,
+) -> None:
+    async with _open_chat(tmp_path, session=tool_session(2)) as chat:
+        frame = chat.frame()
+        assert frame["Tools"] is False
+        entries = tools(chat)
+        assert len(entries) == 2
+        rows = [entry for entry in frame["Entries"] if entry["Role"] == "tool"]
+        assert len(rows) == 2
+        for entry, row in zip(entries, rows, strict=True):
+            assert entry.state == "finished"
+            assert not entry.expanded
+            assert row["Body"] == f"Arguments: {{}}\n\nResult:\n{LINES}"
 
-        await pilot.press("ctrl+o")
-        await pilot.pause()
-        for entry in entries:
-            assert entry.expanded and entry.has_class("-open")
-            assert not entry.query_one(Collapsible).collapsed
-            text = body(entry).render().plain
-            assert text == f"Arguments: {{}}\n\nResult:\n{LINES}"
-            # Flowing in the transcript: every line is laid out, none clipped.
-            assert body(entry).region.height >= 200 + 3
-            assert entry.query_one(Collapsible.Contents).display
-        assert app.focused is composer
-        assert composer.text == "half-written draft"
-        messages = app.query_one("#messages")
-        assert messages.scroll_y == messages.max_scroll_y
+        await chat.handle({"Kind": "tools"})
+        assert chat._tool_output_expanded is True
+        assert chat.frame()["Tools"] is True
 
-        await pilot.press("ctrl+o")
-        await pilot.pause()
-        for entry in entries:
-            assert not entry.expanded and not entry.has_class("-open")
-            assert entry.query_one(Collapsible).collapsed
-        assert app.focused is composer
-        assert composer.text == "half-written draft"
+        await chat.handle({"Kind": "tools"})
+        assert chat._tool_output_expanded is False
+        assert chat.frame()["Tools"] is False
 
 
-async def test_ctrl_o_keeps_a_scrolled_up_reader_in_place(tmp_path):
-    app = resumed(tmp_path, tool_session(3))
-    async with app.run_test(size=(100, 20)) as pilot:
-        await until(pilot, lambda: len(app.query(ToolCallEntry)) == 3)
-        messages = app.query_one("#messages")
-        messages.scroll_home(animate=False)
-        await pilot.pause()
-        messages.release_anchor()
-        assert messages.scroll_y == 0
-
-        await pilot.press("ctrl+o")
-        await pilot.pause()
-        await pilot.pause()
-        assert all(entry.expanded for entry in app.query(ToolCallEntry))
-        assert messages.max_scroll_y > 600
-        assert messages.scroll_y == 0
-
-        # Presses faster than the screen refreshes don't scroll either.
-        app.action_toggle_tool_output()
-        app.action_toggle_tool_output()
-        app.action_toggle_tool_output()
-        await pilot.pause()
-        await pilot.pause()
-        assert not any(entry.expanded for entry in app.query(ToolCallEntry))
-        assert messages.scroll_y == 0
-        # Enter on one entry still brings it into view.
-        title = app.query(ToolCallEntry).last().query_one(Collapsible)._title
-        title.focus()
-        await pilot.press("enter")
-        await pilot.pause()
-        await pilot.pause()
-        assert app.query(ToolCallEntry).last().expanded
-        assert messages.scroll_y > 0
-
-
-async def test_enter_on_a_focused_entry_toggles_only_that_one(tmp_path):
-    app = resumed(tmp_path, tool_session(2))
-    async with app.run_test(size=(100, 40)) as pilot:
-        await until(pilot, lambda: len(app.query(ToolCallEntry)) == 2)
-        composer = app.query_one(ChatInput)
-        composer.insert("draft")
-        first, second = app.query(ToolCallEntry)
-        first.query_one(Collapsible)._title.focus()
-        await pilot.press("enter")
-        await pilot.pause()
-        assert first.expanded and f"Result:\n{LINES}" in body(first).render().plain
-        assert not second.expanded
-        assert app._tool_output_expanded is False
-
-        await pilot.press("enter")
-        await pilot.pause()
-        assert not first.expanded
-        assert composer.text == "draft"
-
-        # From a mixed state, Ctrl+O puts every entry in the same state.
-        await pilot.press("enter", "ctrl+o")
-        await pilot.pause()
-        assert first.expanded and second.expanded
-        await pilot.press("ctrl+o")
-        await pilot.pause()
-        assert not first.expanded and not second.expanded
-        assert composer.text == "draft"
-
-
-async def test_expanded_state_applies_to_replayed_and_new_sessions(tmp_path):
-    app = resumed(tmp_path, tool_session(1))
-    async with app.run_test(size=(100, 40)) as pilot:
-        await until(pilot, lambda: len(app.query(ToolCallEntry)) == 1)
-        await pilot.press("ctrl+o")
-        await pilot.pause()
+async def test_expanded_state_applies_to_replayed_and_new_sessions(tmp_path: Path) -> None:
+    async with _open_chat(tmp_path, session=tool_session(1)) as chat:
+        await chat.handle({"Kind": "tools"})
+        assert chat.frame()["Tools"] is True
 
         other = tool_session(2, "other output")
-        await app._load_session(other)
-        await pilot.pause()
-        entries = list(app.query(ToolCallEntry))
+        await chat._load_session(other)
+        await idle(chat)
+        frame = chat.frame()
+        entries = tools(chat)
         assert len(entries) == 2
-        for entry in entries:
-            assert entry.expanded and entry.has_class("-open")
-            assert body(entry).render().plain.endswith("Result:\nother output")
+        assert all(entry.expanded for entry in entries)
+        rows = [entry for entry in frame["Entries"] if entry["Role"] == "tool"]
+        assert len(rows) == 2
+        assert all(row["Body"].endswith("Result:\nother output") for row in rows)
 
         # /new keeps the choice for the rest of the run.
-        await app._dispatch_command("/new")
-        assert app._tool_output_expanded is True
+        new_frame = await submit(chat, "/new")
+        assert chat._tool_output_expanded is True
+        assert new_frame["Tools"] is True
 
 
-async def test_plain_shell_display_keeps_command_literal_and_preserves_extra_options(tmp_path):
-    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None)
-    async with app.run_test() as pilot:
-        plain = ToolCallEntry("shell_execute", '{"command":"echo [red]"}', expanded=True)
-        options = '{"command":"echo [red]", "timeout":12}'
-        custom = ToolCallEntry("shell_execute", options, expanded=True)
-        await app.query_one("#messages").mount(plain, custom)
-        await pilot.pause()
-        assert body(plain).render().plain == 'Arguments: {"command":"echo [red]"}'
-        plain.start()
-        custom.start()
-        assert body(plain).render().plain == "$ echo [red]"
-        assert body(custom).render().plain == f"Arguments: {options}"
+def test_plain_shell_display_keeps_command_literal_and_preserves_extra_options() -> None:
+    plain = ToolCallEntry("shell_execute", '{"command":"echo [red]"}', expanded=True)
+    options = '{"command":"echo [red]", "timeout":12}'
+    custom = ToolCallEntry("shell_execute", options, expanded=True)
+    assert plain.state == "pending"
+    assert plain._body_text() == 'Arguments: {"command":"echo [red]"}'
+    plain.start()
+    custom.start()
+    assert plain.state == "running"
+    assert plain._body_text() == "$ echo [red]"
+    assert custom._body_text() == f"Arguments: {options}"
 
 
-async def test_a_running_shell_streams_fully_while_expanded(tmp_path, monkeypatch):
-    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None)
+async def test_a_running_shell_streams_fully_while_expanded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     streamed, flood, release = threading.Event(), threading.Event(), threading.Event()
-    requests: list = []
+    requests: list[list[dict[str, Any]]] = []
     early = "".join(f"early {i}\n" for i in range(50))
     final = "STDOUT:\nall of it\nReturn code: 0"
 
-    def execute(name, arguments, on_output=None, **kwargs):
+    def execute(name: str, arguments: str, on_output=None, **kwargs: Any) -> str:
         assert on_output is not None
         on_output(early)
         streamed.set()
@@ -220,68 +146,79 @@ async def test_a_running_shell_streams_fully_while_expanded(tmp_path, monkeypatc
         assert release.wait(3)
         return final
 
-    monkeypatch.setattr(app, "_stream_chat", shell_then_reply(requests))
-    monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
-    monkeypatch.setattr("drove.tui.execute_tool", execute)
-    try:
-        async with app.run_test(size=(100, 40)) as pilot:
-            await pilot.press("ctrl+o")
-            app._start_turn("go")
-            await until(pilot, streamed.is_set)
-            [entry] = app.query(ToolCallEntry)
-            assert entry.expanded
-            await until(pilot, lambda: "early 49" in body(entry).render().plain)
-            text = body(entry).render().plain
-            assert text == f"$ make test\n{early}"
-            # Expanded, the full output replaces the six-line tail.
-            assert entry.has_class("-streaming") and not tail(entry).display
+    async with _open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", shell_then_reply(requests))
+        monkeypatch.setattr(chat, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
+        monkeypatch.setattr("drove.tui.execute_tool", execute)
+        timer = asyncio.create_task(chat.tick())
+        try:
+            await chat.handle({"Kind": "tools"})
+            await chat.handle({"Kind": "submit", "Value": "go"})
+            await until(streamed.is_set)
+            [entry] = tools(chat)
+            assert entry.expanded and entry.state == "running"
+            await until(lambda: "early 49" in (entry._live_output or ""))
+            assert entry._body_text() == f"$ make test\n{early}"
+            live_frame = chat.frame()
+            [row] = [e for e in live_frame["Entries"] if e["Role"] == "tool"]
+            assert row["State"] == "running" and row["Active"] is True
+            assert row["Body"].endswith(f"$ make test\n{early}")
+            assert "early 49" in row["Tail"]
 
             flood.set()
-            await until(pilot, lambda: entry.has_class("-cut"))
-            # The expanded body redraws at most every LIVE_OUTPUT_INTERVAL seconds.
-            await until(pilot, lambda: body(entry).render().plain.endswith(TRUNCATION_NOTICE))
-            text = body(entry).render().plain
+            await until(lambda: (entry._live_output or "").endswith(TRUNCATION_NOTICE))
+            text = entry._body_text()
             assert text.endswith(TRUNCATION_NOTICE)
             assert "latest progress" not in text
-            # Past the cap, the tail returns to show progress beyond what is kept.
-            assert tail(entry).display
-            assert "latest progress" in tail(entry).render().plain
+            cut_frame = chat.frame()
+            [row] = [e for e in cut_frame["Entries"] if e["Role"] == "tool"]
+            assert row["Body"].endswith(TRUNCATION_NOTICE)
+            assert "latest progress" not in row["Body"]
+            # Past the cap, the tail still follows progress beyond what is kept.
+            assert "latest progress" in row["Tail"]
 
             release.set()
-            await until(pilot, lambda: not app.is_generating)
+            await idle(chat)
             assert entry.state == "done"
-            assert not entry.has_class("-streaming") and not entry.has_class("-cut")
-            assert body(entry).render().plain == f"$ make test\n{final}"
-            assert "Output so far" not in body(entry).render().plain
-    finally:
-        flood.set()
-        release.set()
+            assert entry._body_text() == f"$ make test\n{final}"
+            assert "Output so far" not in entry._body_text()
+            done_frame = chat.frame()
+            [row] = [e for e in done_frame["Entries"] if e["Role"] == "tool"]
+            assert row["State"] == "done" and row["Active"] is False
+            assert row["Body"].endswith(f"$ make test\n{final}")
+            assert row["Tail"] == ""
+        finally:
+            flood.set()
+            release.set()
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
 
 
 async def test_expanded_result_is_what_the_model_received_with_the_truncation_notice(
-    tmp_path, monkeypatch
-):
-    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None)
-    requests: list = []
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[list[dict[str, Any]]] = []
     huge = "y" * (TOOL_OUTPUT_LIMIT * 2)
 
-    monkeypatch.setattr(app, "_stream_chat", shell_then_reply(requests))
-    monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
-    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: huge)
-    async with app.run_test(size=(100, 40)) as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 2 and not app.is_generating)
-        [entry] = app.query(ToolCallEntry)
-        await pilot.press("ctrl+o")
-        await pilot.pause()
+    async with _open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", shell_then_reply(requests))
+        monkeypatch.setattr(chat, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
+        monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: huge)
+        done = await submit(chat, "go")
+        [entry] = tools(chat)
+        await chat.handle({"Kind": "tools"})
+        frame = chat.frame()
+        assert frame["Tools"] is True
         sent = requests[1][-1]["content"]
         assert TRUNCATION_NOTICE in sent
         assert len(sent.encode()) <= TOOL_OUTPUT_LIMIT
         assert entry.result == sent
-        assert body(entry).render().plain == f"$ make test\n{sent}"
+        assert entry._body_text() == f"$ make test\n{sent}"
+        [row] = [e for e in done["Entries"] if e["Role"] == "tool"]
+        assert row["Body"].endswith(f"$ make test\n{sent}")
 
 
-def test_full_output_is_kept_from_the_start_up_to_the_cap():
+def test_full_output_is_kept_from_the_start_up_to_the_cap() -> None:
     record = ToolOutputTail(limit=10, full_limit=40)
     record.append("ab")
     assert record.full() == ("ab", False)
@@ -290,26 +227,8 @@ def test_full_output_is_kept_from_the_start_up_to_the_cap():
     text, cut = record.full()
     assert cut and text.endswith(TRUNCATION_NOTICE)
     assert len(text.encode()) <= 40
-    assert text.startswith("ab") and "�" not in text
+    assert text.startswith("ab") and "\ufffd" not in text
     record.append("later")
     assert record.full() == (text, True)
     # The folded tail still follows the latest output.
     assert record.take() is not None and record.take() is None
-
-
-async def test_focus_reveals_offscreen_tool_in_long_transcript(tmp_path):
-    app = resumed(tmp_path, tool_session(10))
-    async with app.run_test(size=(80, 20)) as pilot:
-        await until(pilot, lambda: len(app.query(ToolCallEntry)) == 10)
-        await pilot.pause()
-        messages = app.query_one("#messages")
-        entry = app.query(ToolCallEntry).first()
-        title = entry.query_one(Collapsible)._title
-        assert not messages.can_view_partial(title)
-        title.focus()
-        await until(pilot, lambda: messages.can_view_partial(title))
-        assert app.focused is title
-        await pilot.press("enter")
-        await pilot.pause()
-        assert entry.expanded
-        assert body(entry).region.height >= 200

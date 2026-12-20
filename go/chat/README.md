@@ -1,10 +1,10 @@
 # Go chat frontend
 
-[Migration guide](../../docs/go-migration.md) · [CLI reference](../../docs/cli.md#go-chat-frontend) · [Chat controls](../../docs/cli.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
+[Go chat guide](../../docs/go-migration.md) · [CLI reference](../../docs/cli.md#go-chat-frontend) · [Chat controls](../../docs/cli.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
-The Go frontend is the default for interactive `drove chat` and its startup
-model picker on Linux and macOS. The [inventory helper](../README.md) is
-independent.
+The Go frontend powers interactive `drove chat` and its startup model picker on
+Linux and macOS, and requires **Go 1.25 or newer** locally. The
+[inventory helper](../README.md) is independent.
 
 ## Start chat
 
@@ -15,28 +15,27 @@ drove chat
 Append a model name to skip the picker, or use `--continue` to reopen the
 last saved conversation for this directory. The standard endpoint, system
 prompt and tool policy options apply. Both stdin and stdout must be TTYs.
-For scripts, [headless chat](../../docs/cli.md#headless-chat) skips both
-frontends and never builds the client.
+For scripts, [headless chat](../../docs/cli.md#headless-chat) skips the Go
+frontend and never requires or builds the client.
 
-## Build and switch
+## Build and install
 
-With Go 1.25 or newer available, `make install` builds the frontend from
-the sources included in the Python package. Direct uv installs, upgrades
-and editable checkouts build it on the first interactive launch if needed.
-The first build may download dependencies. The executable is cached under
-`~/.cache/drove/chat/` by platform and source revision.
+`make install` checks for Go 1.25 or newer, offers to install it if missing,
+and builds the frontend from the sources included in the Python package. You
+can also install or upgrade Go separately with `make install-go`. Direct uv
+installs, upgrades and editable checkouts build the client on the first
+interactive launch if needed. The first build may download Go dependencies.
+The executable is cached under `~/.cache/drove/chat/` by platform and source
+revision.
 
-If the client is unavailable and cannot be built, the default warns and
-opens Python. Use `--ui go` or `DROVE_CHAT_UI=go` to require Go. To select
-Python for one chat, run `drove chat --ui python`. Set `DROVE_CHAT_UI=python`
-to use it by default and skip the build. A flag overrides this variable.
-Both frontends share the same sessions.
+If Go 1.25+ is missing or the build fails, `drove chat` exits with instructions
+to run `make install-go` (or install from https://go.dev/dl/).
 
 To test a specific build from a checkout without installing it, run
 
 ```sh
 make build-go-chat
-DROVE_CHAT_BIN="$PWD/build/drove-chat" uv run drove chat --ui go
+DROVE_CHAT_BIN="$PWD/build/drove-chat" uv run drove chat
 ```
 
 An absolute `DROVE_CHAT_BIN` overrides all other builds. A standalone client
@@ -144,19 +143,16 @@ the submitted rules together before changing the policy.
 
 The Python CLI starts the client and passes it one end of a private socket
 pair. Bubble Tea handles input, scrolling and screen updates. Go renders
-Markdown using Glamour. Wrapping, highlights and keyboard sequences can
-differ from Textual. Python handles the endpoint, model requests, command
+Markdown using Glamour. Python handles the endpoint, model requests, command
 dispatch, tools, grants, snapshots, history and session persistence.
-The Python controller still imports Textual for shared state and dialog
-definitions. It starts no Textual screen or renderer when using Go.
 The Go client needs no listening port. Launch it through `drove chat`.
 
 An invalid override or incompatible client produces a CLI error. Rebuild
-the client or switch to Python. If the terminal disconnects, the controller
-ends the turn without replaying work in a different UI. Check saved
-history and file changes before retrying. Quitting while a completed reply
-is being saved waits for its workspace snapshot and session write. Unsent
-drafts and queued messages are transient.
+the client with `make install-go-chat` or clear `DROVE_CHAT_BIN`. If the
+terminal disconnects, the controller ends the turn without replaying work.
+Check saved history and file changes before retrying. Quitting while a
+completed reply is being saved waits for its workspace snapshot and session
+write. Unsent drafts and queued messages are transient.
 
 [Integrated terminal measurements](../../docs/proposals/2026-12-19-tui-benchmark.md#integrated-go-client)
 include the Python controller in the timing, CPU and memory figures.

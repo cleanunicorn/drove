@@ -1,15 +1,17 @@
 """Live tool feedback: running entries, activity label, end states and streamed output."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import threading
 import time
 import tomllib
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
-from textual.widgets import Button, Collapsible, Label
 
 from drove import tools
 from drove.sessions import Session, new_session
@@ -18,33 +20,55 @@ from drove.tools import ToolFailure
 from drove.tui import (
     TOOL_DENIED,
     TOOL_OUTPUT_LINES,
-    ChatApp,
-    ChatInput,
+    GoChat,
     InlineToolApproval,
+    TerminalSize,
     ToolCallEntry,
-    ToolConfirmationModal,
     ToolOutputTail,
 )
+from tests.chat_helpers import (
+    answer,
+    idle,
+    messages,
+    shutdown_chat,
+    submit,
+    until,
+)
+from tests.chat_helpers import tools as chat_tools
 
 LONG_ARGUMENTS = '{"path": "' + "x" * 100 + '"}'
 
 
-def chat_app(tmp_path: Path) -> ChatApp:
-    return ChatApp("http://localhost:8080", "test-model", tmp_path, None)
+def chat_app(tmp_path: Path) -> GoChat:
+    return GoChat("http://localhost:8080", "test-model", tmp_path, None)
 
 
-def title(entry: ToolCallEntry) -> str:
-    return entry.query_one(Collapsible)._title.label.plain
+@asynccontextmanager
+async def running(chat: GoChat, *, size: tuple[int, int] | None = None, with_tick: bool = False):
+    if size is not None:
+        chat.terminal = TerminalSize(*size)
+    await chat.start()
+    await idle(chat)
+    tick_task = asyncio.create_task(chat.tick()) if with_tick else None
+    try:
+        yield chat
+    finally:
+        await shutdown_chat(chat)
+        if tick_task is not None:
+            tick_task.cancel()
+            await asyncio.gather(tick_task, return_exceptions=True)
 
 
-def activity(app: ChatApp) -> str:
-    return app.query_one("#activity-label", Label).render().plain
+def title(chat: GoChat, entry: ToolCallEntry) -> str:
+    return chat._tool_data(entry)["Title"]
 
 
-async def until(pilot, condition) -> None:
-    async with asyncio.timeout(3):
-        while not condition():
-            await pilot.pause()
+def body(chat: GoChat, entry: ToolCallEntry) -> str:
+    return chat._tool_data(entry)["Body"]
+
+
+def activity(chat: GoChat) -> str:
+    return chat.frame()["Activity"]
 
 
 def tool_then_reply(requests: list, name: str = "read_file", arguments: str = LONG_ARGUMENTS):
@@ -76,16 +100,14 @@ async def test_running_entry_names_tool_then_finishes_in_place(tmp_path, monkeyp
 
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests))
     monkeypatch.setattr("drove.tui.execute_tool", execute)
-    try:
-        async with app.run_test() as pilot:
+    async with running(app):
+        try:
             app._start_turn("go")
-            await until(pilot, started.is_set)
-            await pilot.pause()
-            [entry] = app.query(ToolCallEntry)
+            await until(started.is_set)
+            [entry] = chat_tools(app)
             assert entry.state == "running"
-            assert entry.has_class("-running")
-            running_title = title(entry)
-            assert running_title.startswith(f"{entry.started_at:%H:%M:%S}  ⟳ Read  ")
+            running_title = title(app, entry)
+            assert running_title.startswith(f"{entry.started_at:%H:%M:%S}  ⟳ read_file  ")
             assert "xxxxx" in running_title and "…" in running_title
             assert "x" * 100 not in running_title
             assert running_title.split()[-2:] == ["running", "0s"]
@@ -94,27 +116,25 @@ async def test_running_entry_names_tool_then_finishes_in_place(tmp_path, monkeyp
             # Elapsed time ticks in both the activity label and the entry title.
             assert entry.started is not None
             entry.started -= 5
-            await until(pilot, lambda: activity(app) == "Running read_file… 5s")
-            assert title(entry).split()[-2:] == ["running", "5s"]
+            assert activity(app) == "Running read_file… 5s"
+            assert title(app, entry).split()[-2:] == ["running", "5s"]
 
             release.set()
-            await until(pilot, lambda: not app.is_generating)
-            assert app.query(ToolCallEntry).nodes == [entry]
+            await idle(app)
+            assert chat_tools(app) == [entry]
             assert entry.state == "done"
-            assert "✓ Read  " in title(entry)
-            assert entry.duration_ms >= 5000
-            assert title(entry).endswith(f"{entry.duration_ms / 1000:.1f}s")
-            assert "Result:\nthe result" in str(
-                entry.query_one(Collapsible).query_one(Label).render()
-            )
+            assert "✓ read_file  " in title(app, entry)
+            assert entry.duration_ms is not None and entry.duration_ms >= 5000
+            assert title(app, entry).endswith(f"{entry.duration_ms / 1000:.1f}s")
+            assert "Result:\nthe result" in body(app, entry)
             assert requests[1][-1] == {
                 "role": "tool",
                 "tool_call_id": "c1",
                 "content": "the result",
             }
             assert activity(app) == ""
-    finally:
-        release.set()
+        finally:
+            release.set()
 
 
 async def test_tool_followup_waits_for_model_before_showing_replying(tmp_path, monkeypatch):
@@ -131,15 +151,17 @@ async def test_tool_followup_waits_for_model_before_showing_replying(tmp_path, m
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test() as pilot:
+    async with running(app):
         app._start_turn("go")
         try:
-            await until(pilot, waiting.is_set)
-            assert activity(app) == "Waiting for model after tool…"
-            assert "no data" not in str(app.query_one("#activity-elapsed").render())
+            await until(waiting.is_set)
+            frame = app.frame()
+            assert frame["Activity"] == "Waiting for model after tool…"
+            assert frame["Phase"] == "waiting_after_tool"
+            assert frame["Quiet"] < 5
         finally:
             release.set()
-            await until(pilot, lambda: not app.is_generating)
+            await idle(app)
 
 
 @pytest.mark.parametrize(
@@ -151,14 +173,14 @@ async def test_done_and_failed_are_distinct(tmp_path, monkeypatch, result, state
     requests: list = []
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, arguments="{}"))
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: result)
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating)
-        [entry] = app.query(ToolCallEntry)
+    async with running(app):
+        await submit(app, "go")
+        [entry] = chat_tools(app)
         assert entry.state == state
-        assert entry.has_class(f"-{state}")
-        assert f"{mark} Read" in title(entry)
-        assert ("failed" in title(entry)) == (state == "failed")
+        row = app._tool_data(entry)
+        assert row["State"] == state
+        assert f"{mark} read_file" in row["Title"]
+        assert ("failed" in row["Title"]) == (state == "failed")
         # The model still receives the exact text, as a plain string.
         content = requests[1][-1]["content"]
         assert content == str(result) and type(content) is str
@@ -172,17 +194,15 @@ async def test_tool_that_raises_after_starting_is_failed_not_skipped(tmp_path, m
 
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply([], arguments='{"path": null}'))
     monkeypatch.setattr("drove.tui.execute_tool", crash)
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating)
-        [entry] = app.query(ToolCallEntry)
-        assert entry.state == "failed" and entry.has_class("-failed")
-        assert "✗ Read" in title(entry) and "failed" in title(entry)
-        assert entry.result.startswith("Error executing tool:")
-        body = str(entry.query_one(Collapsible).query_one(Label).render())
-        assert "expected str, not NoneType" in body
+    async with running(app):
+        await submit(app, "go")
+        [entry] = chat_tools(app)
+        assert entry.state == "failed"
+        assert "✗ read_file" in title(app, entry) and "failed" in title(app, entry)
+        assert entry.result is not None and entry.result.startswith("Error executing tool:")
+        assert "expected str, not NoneType" in body(app, entry)
         # The turn still ends in the existing error bubble with a paired tool history.
-        assert app.query("Message.error")
+        assert messages(app, "error")
         assert app._history[-1]["role"] == "tool"
 
 
@@ -197,13 +217,12 @@ async def test_denied_tool_is_distinct_and_never_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "shell_execute", "{}"))
     monkeypatch.setattr(app, "_tool_allowed", deny)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: executed.append(args))
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating)
-        [entry] = app.query(ToolCallEntry)
+    async with running(app):
+        await submit(app, "go")
+        [entry] = chat_tools(app)
         assert executed == []
-        assert entry.state == "denied" and entry.has_class("-denied")
-        assert title(entry).startswith("⊘ shell_execute denied")
+        assert entry.state == "denied"
+        assert title(app, entry).startswith("⊘ shell_execute denied")
         assert requests[1][-1]["content"] == TOOL_DENIED
 
 
@@ -219,19 +238,18 @@ async def test_pending_approval_is_not_shown_as_running_and_stop_marks_not_run(
 
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply([], "shell_execute", "{}"))
     monkeypatch.setattr(app, "_tool_allowed", wait_forever)
-    async with app.run_test() as pilot:
+    async with running(app):
         app._start_turn("go")
         await asyncio.wait_for(asked.wait(), 2)
-        await pilot.pause()
-        [entry] = app.query(ToolCallEntry)
+        [entry] = chat_tools(app)
         assert entry.state == "pending"
-        assert title(entry).startswith("? shell_execute")
-        assert title(entry).endswith("· pending")
+        assert title(app, entry).startswith("? shell_execute")
+        assert title(app, entry).endswith("· pending")
         assert activity(app) == "Replying…"
-        app.action_stop_generation()
-        await until(pilot, lambda: not app.is_generating)
+        await app.handle({"Kind": "stop"})
+        await idle(app)
         assert entry.state == "stopped"
-        assert title(entry).startswith("⊘ shell_execute not run")
+        assert title(app, entry).startswith("⊘ shell_execute not run")
         assert "not executed" in app._history[-1]["content"]
 
 
@@ -254,33 +272,32 @@ async def test_shell_output_streams_into_the_running_entry_bounded(tmp_path, mon
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "shell_execute", "{}"))
     monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
     monkeypatch.setattr("drove.tui.execute_tool", execute)
-    try:
-        async with app.run_test() as pilot:
+    async with running(app, with_tick=True):
+        try:
             app._start_turn("go")
-            await until(pilot, streamed.is_set)
-            [entry] = app.query(ToolCallEntry)
-            preview = entry.query_one(".tool-output", Label)
-            await until(pilot, lambda: entry.has_class("-streaming"))
-            assert preview.render().plain == "partial without newline"
+            await until(streamed.is_set)
+            [entry] = chat_tools(app)
+            await until(lambda: bool(app._live_tail))
+            assert app._tool_data(entry)["Tail"] == "partial without newline"
             assert entry.state == "running"
 
             # A flood keeps only a short tail on screen.
             flood.set()
-            await until(pilot, lambda: "line 4999" in preview.render().plain)
-            shown = preview.render().plain.split("\n")
+            await until(lambda: "line 4999" in app._live_tail)
+            shown = app._tool_data(entry)["Tail"].split("\n")
             assert shown[0] == "… earlier output omitted"
             assert len(shown) == TOOL_OUTPUT_LINES + 1
             assert shown[-1] == "line 4999"
 
             release.set()
-            await until(pilot, lambda: not app.is_generating)
+            await idle(app)
             assert entry.state == "done"
-            assert not entry.has_class("-streaming")
+            assert app._tool_data(entry)["Tail"] == ""
             # The model receives the capped result independently of the live preview.
             assert requests[1][-1]["content"] == cap_output(full)
-    finally:
-        flood.set()
-        release.set()
+        finally:
+            flood.set()
+            release.set()
 
 
 async def test_stop_while_streaming_keeps_the_result_and_skips_follow_up(tmp_path, monkeypatch):
@@ -297,24 +314,23 @@ async def test_stop_while_streaming_keeps_the_result_and_skips_follow_up(tmp_pat
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "shell_execute", "{}"))
     monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
     monkeypatch.setattr("drove.tui.execute_tool", execute)
-    try:
-        async with app.run_test() as pilot:
+    async with running(app, with_tick=True):
+        try:
             app._start_turn("go")
-            await until(pilot, streamed.is_set)
-            [entry] = app.query(ToolCallEntry)
-            await until(pilot, lambda: entry.has_class("-streaming"))
-            await pilot.press("escape")
-            await pilot.pause()
+            await until(streamed.is_set)
+            [entry] = chat_tools(app)
+            await until(lambda: bool(app._live_tail))
+            await app.handle({"Kind": "stop"})
             assert app.is_generating
             assert activity(app) == "Stopping…"
             release.set()
-            await until(pilot, lambda: not app.is_generating)
+            await idle(app)
             assert entry.state == "done"
             assert len(requests) == 1
             assert app._history[-1]["content"] == "STDOUT:\nworking\nReturn code: 0"
             assert app._turn is None
-    finally:
-        release.set()
+        finally:
+            release.set()
 
 
 async def test_replayed_tool_calls_render_finished_without_guessing(tmp_path):
@@ -340,12 +356,11 @@ async def test_replayed_tool_calls_render_finished_without_guessing(tmp_path):
         {"role": "tool", "tool_call_id": "a", "content": "Error: looks like a failure"},
         {"role": "tool", "tool_call_id": "b", "content": TOOL_DENIED},
     ]
-    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None, resume_session=session)
-    async with app.run_test() as pilot:
-        await until(pilot, lambda: len(app.query(ToolCallEntry)) == 2)
-        replayed, denied = app.query(ToolCallEntry)
+    app = GoChat("http://localhost:8080", "test-model", tmp_path, None, resume_session=session)
+    async with running(app):
+        replayed, denied = chat_tools(app)
         assert replayed.state == "finished"
-        assert title(replayed) == "⚙ read_file → Error: looks like a failure"
+        assert title(app, replayed) == "⚙ read_file → Error: looks like a failure"
         assert denied.state == "denied"
 
 
@@ -370,8 +385,6 @@ def test_output_tail_is_bounded_thread_safe_and_ignores_late_output():
 
 async def test_allow_always_persists_only_the_chosen_tool(tmp_path, monkeypatch):
     """ "Allow always" writes just the chosen grant: other keys and env values stay out."""
-    import tomllib
-
     app, _, config_path = policy_app(tmp_path, monkeypatch)
     existing = Grant("list_files", directory=str(tmp_path)).token()
     config_path.write_text(f"listen_port = 7000\nallowed_tools = [{json.dumps(existing)}]\n")
@@ -399,9 +412,9 @@ async def test_allow_always_save_failure_warns_and_keeps_the_session_grant(tmp_p
     app, _, config_path = policy_app(tmp_path, monkeypatch)
     config_path.write_text('listen_port = "broken"\n')  # any invalid key blocks the save
     outside = outside_dir(tmp_path)
-    notes: list[tuple[str, str]] = []
+    notified: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        app, "notify", lambda msg, severity="information", **_: notes.append((msg, severity))
+        app, "notify", lambda msg, severity="information", **_: notified.append((msg, severity))
     )
     calls: list[str] = []
 
@@ -415,7 +428,7 @@ async def test_allow_always_save_failure_warns_and_keeps_the_session_grant(tmp_p
     target = json.dumps({"path": str(outside / "a.txt")})
     assert await app._tool_allowed("read_file", target)
     assert len(calls) == 1
-    assert notes == [
+    assert notified == [
         ("The approval could not be saved to config; it applies to this session.", "warning")
     ]
     # The toast fades; Info keeps the warning for the rest of the run.
@@ -440,13 +453,13 @@ def policy_app(
     monkeypatch.chdir(work)
     config = tmp_path / "config.toml"
     config.write_text("listen_port = 7000\n")
-    app = ChatApp(
+    app = GoChat(
         endpoint, "test-model", tmp_path / "sessions", config, skip_permissions=skip_permissions
     )
     return app, work, config
 
 
-def answering(app: ChatApp, monkeypatch, *choices: str) -> list[InlineToolApproval]:
+def answering(app: GoChat, monkeypatch, *choices: str) -> list[InlineToolApproval]:
     """Answer each inline confirmation with the next of *choices*; return the prompts shown."""
     shown: list[InlineToolApproval] = []
     answers = iter(choices)
@@ -492,7 +505,7 @@ async def test_loading_another_session_revokes_its_predecessors_temporary_grants
     outside = outside_dir(tmp_path)
     arguments = json.dumps({"path": str(outside / "secret.txt")})
     shown = answering(app, monkeypatch, "allow-session", "deny-once")
-    async with app.run_test():
+    async with running(app):
         assert await app._tool_allowed("read_file", arguments)
         assert app._call_grant is not None
         assert await app._tool_allowed("read_file", arguments)
@@ -534,7 +547,7 @@ async def test_allow_always_saves_a_directory_scope_and_nothing_else(tmp_path, m
     assert tomllib.loads(config.read_text()) == {"listen_port": 7000, "allowed_tools": [token]}
 
     # A new chat honours the saved scope, and only for read_file.
-    fresh = ChatApp("http://localhost:8080", "test-model", tmp_path / "sessions", config)
+    fresh = GoChat("http://localhost:8080", "test-model", tmp_path / "sessions", config)
     shown = answering(fresh, monkeypatch, "deny-once")
     assert await fresh._tool_allowed("read_file", json.dumps({"path": str(outside / "a.txt")}))
     assert not await fresh._tool_allowed("list_files", json.dumps({"path": str(outside)}))
@@ -578,42 +591,21 @@ async def test_fetch_grants_are_per_origin_and_wider_grants_are_ignored(tmp_path
     }
 
 
-@pytest.mark.parametrize(("key", "choice"), [("y", "allow-once"), ("g", "allow-all")])
-async def test_per_call_dialog_offers_no_scoped_grants(tmp_path, key, choice):
+@pytest.mark.parametrize("choice", ["allow-once", "allow-all"])
+async def test_per_call_dialog_offers_no_scoped_grants(tmp_path, choice):
     app = chat_app(tmp_path)
     choices: list[str] = []
-    async with app.run_test() as pilot:
-        modal = ToolConfirmationModal("shell_execute", "{}", per_call=True)
-        app.push_screen(modal, callback=choices.append)
-        await pilot.pause()
-        assert {button.id for button in app.screen.query(Button)} == {
-            "allow-once",
-            "deny-once",
-            "allow-all",
-        }
-        await pilot.press("a", "s")
-        await pilot.pause()
-        assert choices == []
-        await pilot.press(key)
-        await pilot.pause()
-        assert choices == [choice]
-
-
-async def test_scoped_dialog_lines_share_the_message_layout(tmp_path):
-    """Reason and scope lines align with the intro and keep a gap before "Arguments:"."""
-    app = chat_app(tmp_path)
-    async with app.run_test() as pilot:
-        modal = ToolConfirmationModal(
-            "read_file", "{}", reason="Outside the working directory.", scope="read_file in /x"
-        )
-        app.push_screen(modal)
-        await pilot.pause()
-        intro, reason, scope = list(app.screen.query("Label.message"))[:3]
-        assert (reason.id, scope.id) == ("tool-reason", "tool-scope")
-        assert scope.region.x == reason.region.x == intro.region.x
-        assert scope.styles.margin.bottom == 1
-        assert reason.styles.border_left[0] == "solid"
-        assert reason.styles.border_left[1] != intro.styles.border_left[1]
+    async with running(app):
+        prompt = InlineToolApproval("shell_execute", "{}", per_call=True)
+        app._open_dialog(prompt, callback=choices.append)
+        dialog = app.frame()["Dialog"]
+        assert dialog is not None
+        assert {row["ID"] for row in dialog["Rows"]} == {"allow-once", "deny-once", "allow-all"}
+        await app.handle({"Kind": "answer", "ID": dialog["ID"], "Value": "allow-always"})
+        await app.handle({"Kind": "answer", "ID": dialog["ID"], "Value": "allow-session"})
+        assert choices == [] and app.dialogs
+        await answer(app, dialog, choice)
+        assert choices == [choice] and not app.dialogs
 
 
 async def test_an_approved_outside_read_runs_within_its_scope(tmp_path, monkeypatch):
@@ -625,9 +617,8 @@ async def test_an_approved_outside_read_runs_within_its_scope(tmp_path, monkeypa
     call = json.dumps({"path": str(outside / "deep" / "inner.txt")})
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "read_file", call))
 
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 2)
+    async with running(app):
+        await submit(app, "go")
     assert requests[1][-1]["content"] == "1| inner\n[total lines: 1]"
 
 
@@ -643,9 +634,8 @@ async def test_a_search_inside_cwd_skips_symlinks_that_lead_out(
     search = json.dumps({"path": ".", "content_query": "secret"})
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "search_files", search))
 
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 2)
+    async with running(app):
+        await submit(app, "go")
     content = requests[1][-1]["content"]
     assert content.startswith("No matches found.")
     assert "outside the approved directories" in content
@@ -666,9 +656,8 @@ async def test_fetch_asks_again_mid_fetch_for_an_internal_address(tmp_path, monk
     call = json.dumps({"url": "http://intranet.example/"})
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "fetch_url", call))
 
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 2)
+    async with running(app):
+        await submit(app, "go")
 
     assert requests[1][-1]["content"] == "intranet page"
     assert [modal._reason for modal in shown] == [
@@ -697,22 +686,21 @@ async def test_input_stays_responsive_during_a_five_second_shell_tool(tmp_path, 
     monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
     monkeypatch.setattr("drove.tui.execute_tool", execute)
 
-    async with app.run_test() as pilot:
+    async with running(app):
         started = time.monotonic()
         app._start_turn("go")
-        await until(pilot, lambda: bool(threads))
-        chat_input = app.query_one(ChatInput)
-        chat_input.focus()
-        await pilot.press(*"still typing")
-        await pilot.pause()
+        await until(lambda: bool(threads))
+        await app.handle({"Kind": "submit", "Value": "still typing"})
+        assert [p.text for p in app._queue] == ["still typing"]
+        await app.handle({"Kind": "takeback"})
+        frame = app.frame()
         typed_after = time.monotonic() - started
 
-        assert chat_input.text == "still typing"
-        assert typed_after < 4  # typed while the 5 s command was still running
+        assert {"Kind": "draft", "Value": "still typing"} in frame["Events"]
+        assert not app._queue
+        assert typed_after < 4  # handled while the 5 s command was still running
         assert app.is_generating
-        async with asyncio.timeout(15):
-            while app.is_generating:
-                await pilot.pause(0.1)
+        await idle(app, timeout=15.0)
 
     assert threads[0] != threading.get_ident()
     assert requests[1][-1]["content"] == "STDOUT:\n\nReturn code: 0"
@@ -725,13 +713,12 @@ async def test_saved_session_never_holds_a_tool_result_over_the_cap(tmp_path, mo
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests))
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: huge)
 
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating and len(requests) == 2)
+    async with running(app):
+        await submit(app, "go")
 
     [saved] = (tmp_path / "test-model").glob("*.json")
-    messages = json.loads(saved.read_text())["messages"]
-    [tool_message] = [m for m in messages if m["role"] == "tool"]
+    saved_messages = json.loads(saved.read_text())["messages"]
+    [tool_message] = [m for m in saved_messages if m["role"] == "tool"]
     assert len(tool_message["content"].encode("utf-8")) <= TOOL_OUTPUT_LIMIT
     assert TRUNCATION_NOTICE in tool_message["content"]
     assert len(requests[1][-1]["content"].encode("utf-8")) <= TOOL_OUTPUT_LIMIT
@@ -748,7 +735,7 @@ def test_resumed_sessions_cap_old_oversized_tool_results(tmp_path):
         ],
     )
 
-    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None, resume_session=session)
+    app = GoChat("http://localhost:8080", "test-model", tmp_path, None, resume_session=session)
 
     assert len(app._history[1]["content"].encode()) <= TOOL_OUTPUT_LIMIT
     assert app._history[0] == {"role": "user", "content": "hi"}
@@ -785,11 +772,10 @@ async def test_sessions_loaded_from_the_picker_cap_old_oversized_tool_results(
         yield {"kind": "content", "chunk": "ok"}
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test() as pilot:
+    async with running(app):
         await app._load_session(old)
         assert len(app._history[2]["content"].encode()) <= TOOL_OUTPUT_LIMIT
-        app._start_turn("next")
-        await until(pilot, lambda: bool(requests) and not app.is_generating)
+        await submit(app, "next")
 
     [tool_message] = [m for m in requests[0] if m["role"] == "tool"]
     assert len(tool_message["content"].encode("utf-8")) <= TOOL_OUTPUT_LIMIT
@@ -813,17 +799,17 @@ async def test_stop_or_quit_settles_a_pending_mid_fetch_approval(tmp_path, monke
     call = json.dumps({"url": "https://example.com/"})
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "fetch_url", call))
 
-    async with app.run_test() as pilot:
+    async with running(app):
         app._start_turn("go")
-        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
+        await until(lambda: bool(app.dialogs))
+        dialog = app.frame()["Dialog"]
+        assert dialog is not None and dialog["Kind"] == "approval"
         if how == "stop":
             app.action_stop_generation()
         else:
             await app.action_quit()
-        async with asyncio.timeout(5):
-            while app.is_generating:
-                await pilot.pause(0.05)
-        assert not app.query(InlineToolApproval)
+        await idle(app)
+        assert not app.dialogs
 
     assert sent == []
     if how == "stop":
@@ -860,14 +846,14 @@ async def test_shell_always_saves_and_fresh_chat_reuses_only_in_same_cwd(tmp_pat
     assert await app._tool_allowed("shell_execute", '{"command":"make test"}')
     token = Grant("shell_execute", directory=str(work.resolve()), command="make test").token()
     assert tomllib.loads(config.read_text()) == {"listen_port": 7000, "allowed_tools": [token]}
-    fresh = ChatApp("http://localhost:8080", "test-model", tmp_path / "sessions", config)
+    fresh = GoChat("http://localhost:8080", "test-model", tmp_path / "sessions", config)
     fresh_shown = answering(fresh, monkeypatch, "deny-once")
     assert await fresh._tool_allowed("shell_execute", '{"command":"make test"}')
     assert fresh_shown == []
     sibling = tmp_path / "sibling"
     sibling.mkdir()
     monkeypatch.chdir(sibling)
-    other = ChatApp("http://localhost:8080", "test-model", tmp_path / "sessions", config)
+    other = GoChat("http://localhost:8080", "test-model", tmp_path / "sessions", config)
     other_shown = answering(other, monkeypatch, "deny-once")
     assert not await other._tool_allowed("shell_execute", '{"command":"make test"}')
     assert len(shown) == len(other_shown) == 1
@@ -876,13 +862,17 @@ async def test_shell_always_saves_and_fresh_chat_reuses_only_in_same_cwd(tmp_pat
 async def test_shell_scope_renders_literal_json_command(tmp_path):
     app = chat_app(tmp_path)
     grant = Grant("shell_execute", directory=str(tmp_path), command="echo [red]\u202e\necho x")
-    async with app.run_test() as pilot:
-        app.push_screen(ToolConfirmationModal("shell_execute", "{}", scope=grant.describe()))
-        await pilot.pause()
-        label = app.screen.query_one("#tool-scope", Label)
-        assert str(label.content) == f"Session and Always allow {grant.describe()}."
-        await pilot.press("s")
-        assert not isinstance(app.screen, ToolConfirmationModal)
+    choices: list[str] = []
+    async with running(app):
+        app._open_dialog(
+            InlineToolApproval("shell_execute", "{}", scope=grant.describe()),
+            callback=choices.append,
+        )
+        dialog = app.frame()["Dialog"]
+        assert dialog is not None
+        assert f"Session and Always allow {grant.describe()}." in dialog["Body"]
+        await answer(app, dialog, "allow-session")
+        assert choices == ["allow-session"] and app.frame()["Dialog"] is None
 
 
 # ── --dangerously-skip-permissions (issue #155) ─────────────────────────────────
@@ -925,7 +915,7 @@ def fake_fetch(monkeypatch) -> None:
     )
 
 
-def recording_screens(app: ChatApp, monkeypatch, *answers: str) -> list:
+def recording_screens(app: GoChat, monkeypatch, *answers: str) -> list:
     """Record every approval or screen awaited; answer prompts with *answers*."""
     from drove.model_picker import ModelPicker
 
@@ -956,28 +946,29 @@ async def test_allow_all_from_confirmation_runs_other_tools_until_new_chat(tmp_p
     monkeypatch.setattr(app, "_stream_chat", calls_then_reply(requests, calls))
     before = config.read_bytes()
 
-    async with app.run_test() as pilot:
+    async with running(app):
         app._start_turn("go")
-        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
-        assert app.query_one("#messages").region.height > 0
-        assert await pilot.click("#allow-all")
-        await until(pilot, lambda: not app.is_generating)
+        await until(lambda: bool(app.dialogs))
+        dialog = app.frame()["Dialog"]
+        assert dialog is not None and dialog["Kind"] == "approval" and dialog["Inline"] is True
+        frame = await answer(app, dialog, "allow-all")
 
         results = [m["content"] for m in requests[-1] if m["role"] == "tool"]
         assert "first-shell" in results[0]
         assert (work / "out.txt").read_text() == "written"
         assert "ran-shell" in results[2]
         assert results[3] == "fetched page"
-        assert "Allow all tools" in app.query_one("#status-label", Label).render().plain
+        assert "Allow all tools" in frame["Status"]
         assert config.read_bytes() == before
 
-        await app._dispatch_command("/new")
+        await submit(app, "/new")
         monkeypatch.setattr(app, "_stream_chat", calls_then_reply([], calls[:1]))
         app._start_turn("go")
-        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
-        await pilot.press("n")
-        await until(pilot, lambda: not app.is_generating)
-        assert app.query_one(ToolCallEntry).state == "denied"
+        await until(lambda: bool(app.dialogs))
+        dialog2 = app.frame()["Dialog"]
+        assert dialog2 is not None and dialog2["Kind"] == "approval"
+        await answer(app, dialog2, "deny-once")
+        assert chat_tools(app)[0].state == "denied"
 
 
 async def test_skip_permissions_runs_write_shell_and_fetch_without_a_dialog(tmp_path, monkeypatch):
@@ -988,11 +979,12 @@ async def test_skip_permissions_runs_write_shell_and_fetch_without_a_dialog(tmp_
     requests: list = []
     monkeypatch.setattr(app, "_stream_chat", calls_then_reply(requests, gated_calls(work)))
 
-    async with app.run_test() as pilot:
+    async with running(app):
         app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 5)
+        await idle(app)
+        assert len(requests) == 5
         assert requests[-1][-1]["automated_check"]
-        assert not any(isinstance(s, ToolConfirmationModal) for s in app.screen_stack)
+        assert not app.dialogs
 
     assert shown == []
     results = [m["content"] for m in requests[3] if m["role"] == "tool"]
@@ -1005,18 +997,18 @@ async def test_skip_permissions_runs_write_shell_and_fetch_without_a_dialog(tmp_
 
 
 async def test_without_the_flag_each_gated_call_still_asks(tmp_path, monkeypatch):
-    app, work, config = policy_app(tmp_path, monkeypatch)
+    app, work, _ = policy_app(tmp_path, monkeypatch)
     fake_fetch(monkeypatch)
     # write, shell, fetch origin, then the internal address met mid-fetch.
     shown = recording_screens(app, monkeypatch, *["allow-once"] * 4)
     requests: list = []
     monkeypatch.setattr(app, "_stream_chat", calls_then_reply(requests, gated_calls(work)))
 
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 5)
+    async with running(app):
+        await submit(app, "go")
+        assert len(requests) == 5
         assert requests[-1][-1]["automated_check"]
-        assert not app.query("#permissions-off")
+        assert app.frame()["Pane"]["unsafe"] is False
 
     assert all(isinstance(prompt, InlineToolApproval) for prompt in shown)
     assert [prompt._tool_name for prompt in shown] == [
@@ -1047,63 +1039,37 @@ async def test_skip_permissions_outlasts_new_model_switch_and_session_load(tmp_p
         return [ChatModel("test-model"), ChatModel("other-model")]
 
     monkeypatch.setattr("drove.tui.fetch_models_async", fetch_models_async)
-    async with app.run_test() as pilot:
+    async with running(app):
         assert await all_allowed()
         await app._dispatch_command("/new")
         assert await all_allowed()
         await app._dispatch_command("/model")
-        await pilot.pause()
         assert app._model == "other-model"
         assert await all_allowed()
         await app._load_session(new_session("other-model", endpoint=app._endpoint))
         assert await all_allowed()
-        assert app.query_one("#permissions-off", Label).display
+        assert app.frame()["Pane"]["unsafe"] is True
 
-    assert not any(
-        isinstance(screen, (ToolConfirmationModal, InlineToolApproval)) for screen in shown
-    )
+    assert not any(isinstance(screen, InlineToolApproval) for screen in shown)
     assert app._session_allowed_tools == set()
     assert config.read_bytes() == before
 
 
-@pytest.mark.parametrize("width", [40, 49, 50, 58, 59, 60, 69, 70, 100])
-async def test_skip_permissions_indicator_stays_in_the_header(tmp_path, monkeypatch, width):
-    from drove.tui import (
-        PERMISSIONS_OFF_CONTROLS_MIN_WIDTH,
-        PERMISSIONS_OFF_FULL_MIN_WIDTH,
-        PERMISSIONS_OFF_LABEL,
-        PERMISSIONS_OFF_SHORT_LABEL,
-    )
-
+@pytest.mark.parametrize("width", [40, 60, 100])
+async def test_skip_permissions_indicator_persists_in_pane_state(tmp_path, monkeypatch, width):
     app, _, _ = policy_app(tmp_path, monkeypatch, skip_permissions=True)
-    async with app.run_test(size=(width, 24)) as pilot:
-        # Check the worst case: context use is known and the meter is visible.
+    async with running(app, size=(width, 24)):
         app._last_usage = {"prompt_tokens": 500, "completion_tokens": 0}
         app._context_length = 1000
         app._update_status()
-        await pilot.pause()
-        assert app.query_one("#ctx-meter", Label).render().plain == "ctx 50% / 85%"
-        badge = app.query_one("#chat-header #permissions-off", Label)
-        assert badge.render().plain == (
-            PERMISSIONS_OFF_SHORT_LABEL
-            if width < PERMISSIONS_OFF_FULL_MIN_WIDTH
-            else PERMISSIONS_OFF_LABEL
-        )
-        for selector in ("#brand", "#permissions-off", "#ctx-meter", "#new-chat", "#chat-details"):
-            widget = app.query_one(selector)
-            assert widget.region.width > 0, selector
-            assert app.query_one("#chat-header").content_region.contains_region(widget.region), (
-                selector
-            )
-        for selector in ("#change-model", "#open-sessions"):
-            widget = app.query_one(selector)
-            assert widget.display is (width >= PERMISSIONS_OFF_CONTROLS_MIN_WIDTH)
-            if widget.display:
-                assert app.query_one("#chat-header").content_region.contains_region(widget.region)
-        assert "--dangerously-skip-permissions" in str(badge.tooltip)
-        await app._dispatch_command("/new")
-        await pilot.pause()
-        assert app.query_one("#permissions-off", Label).region.width > 0
+        frame = app.frame()
+        assert frame["Pane"]["unsafe"] is True
+        assert frame["Pane"]["context_used"] == 500
+        assert frame["Pane"]["context_total"] == 1000
+        assert app._pane_state().workspace_summary() == "UNSAFE"
+        assert "Off · UNSAFE" in app._pane_state().workspace()
+        frame = await submit(app, "/new")
+        assert frame["Pane"]["unsafe"] is True
 
 
 @pytest.mark.parametrize("endpoint", ["http://localhost:8080", "https://api.example.com"])
@@ -1118,9 +1084,8 @@ async def test_skip_permissions_reads_outside_cwd_and_over_remote_endpoints(
     call = json.dumps({"path": str(outside / "secret.txt")})
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "read_file", call))
 
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: len(requests) == 2)
+    async with running(app):
+        await submit(app, "go")
 
     assert shown == []
     assert "secret" in requests[1][-1]["content"]
@@ -1155,28 +1120,24 @@ async def test_call_shows_while_the_model_writes_it_then_runs_in_place(tmp_path,
     monkeypatch.setattr(app, "_stream_chat", call_written_in_parts(requests, more))
     monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
     monkeypatch.setattr("drove.tui.execute_tool", execute)
-    async with app.run_test() as pilot:
+    async with running(app):
         app._start_turn("go")
-        await until(pilot, lambda: bool(app.query(ToolCallEntry)))
-        [entry] = app.query(ToolCallEntry)
-        await until(pilot, lambda: title(entry).endswith("· preparing 9 chars"))
+        await until(lambda: bool(chat_tools(app)))
+        [entry] = chat_tools(app)
+        await until(lambda: title(app, entry).endswith("· preparing 9 chars"))
         assert entry.state == "preparing"
-        assert entry.has_class("-preparing")
-        assert title(entry) == '⋯ read_file  {"path": · preparing 9 chars'
+        assert title(app, entry) == '⋯ read_file  {"path": · preparing 9 chars'
         assert activity(app) == "Preparing read_file…"
         assert ran == []
-
-        # Expanded, the arguments follow what the model has written so far.
-        body = entry.query_one(Collapsible).query_one(Label)
-        entry.query_one(Collapsible).collapsed = False
-        await until(pilot, lambda: body.render().plain == 'Arguments: {"path": ')
+        # The body follows what the model has written so far.
+        assert body(app, entry) == 'Arguments: {"path": '
 
         more.set()
-        await until(pilot, lambda: not app.is_generating)
-        assert app.query(ToolCallEntry).nodes == [entry]
+        await idle(app)
+        assert chat_tools(app) == [entry]
         assert entry.state == "done"
-        assert "✓ Read  notes.txt" in title(entry) and entry.result == "the result"
-        assert body.render().plain == 'Arguments: {"path": "notes.txt"}\n\nResult:\nthe result'
+        assert "✓ read_file  notes.txt" in title(app, entry) and entry.result == "the result"
+        assert 'Arguments: {"path": "notes.txt"}\n\nResult:\nthe result' in body(app, entry)
         assert ran == ['{"path": "notes.txt"}']
         assert activity(app) == ""
 
@@ -1189,14 +1150,14 @@ async def test_stop_while_the_model_writes_a_call_marks_it_not_run(tmp_path, mon
     monkeypatch.setattr(app, "_stream_chat", call_written_in_parts(requests, more))
     monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
     monkeypatch.setattr("drove.tui.execute_tool", lambda name, arguments, **kw: ran.append(name))
-    async with app.run_test() as pilot:
+    async with running(app):
         app._start_turn("go")
-        await until(pilot, lambda: bool(app.query(ToolCallEntry)))
-        [entry] = app.query(ToolCallEntry)
-        await pilot.press("escape")
-        await until(pilot, lambda: not app.is_generating)
+        await until(lambda: bool(chat_tools(app)) and chat_tools(app)[0].arguments == '{"path": ')
+        [entry] = chat_tools(app)
+        await app.handle({"Kind": "stop"})
+        await idle(app)
         assert entry.state == "stopped"
-        assert title(entry) == '⊘ read_file not run  {"path":'
+        assert title(app, entry) == '⊘ read_file not run  {"path":'
         assert ran == []
         assert len(requests) == 1
         assert activity(app) == ""
@@ -1227,13 +1188,13 @@ async def test_calls_run_and_show_in_the_order_the_model_wrote_them(tmp_path, mo
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
     monkeypatch.setattr("drove.tui.execute_tool", execute)
-    async with app.run_test() as pilot:
+    async with running(app):
         app._start_turn("go")
-        await until(pilot, lambda: len(app.query(ToolCallEntry)) == 2)
-        assert [e.tool_name for e in app.query(ToolCallEntry)] == ["list_files", "read_file"]
+        await until(lambda: len(chat_tools(app)) == 2)
+        assert [e.tool_name for e in chat_tools(app)] == ["list_files", "read_file"]
         more.set()
-        await until(pilot, lambda: not app.is_generating)
-        entries = app.query(ToolCallEntry).nodes
+        await idle(app)
+        entries = chat_tools(app)
         assert ran == ["read_file", "list_files"]
         assert [e.tool_name for e in entries] == ran
         assert [e.state for e in entries] == ["done", "done"]
@@ -1251,20 +1212,17 @@ async def test_stream_failure_while_the_model_writes_a_call_marks_it_not_run(tmp
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda name, arguments, **kw: ran.append(name))
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating)
-        [entry] = app.query(ToolCallEntry)
+    async with running(app):
+        await submit(app, "go")
+        [entry] = chat_tools(app)
         assert entry.state == "stopped"
-        assert title(entry) == '⊘ read_file not run  {"path":'
+        assert title(app, entry) == '⊘ read_file not run  {"path":'
         assert ran == []
         assert activity(app) == ""
-        assert app.query(".message.error")
+        assert messages(app, "error")
 
 
-async def test_write_file_inline_approval_and_entry_show_unified_diff_with_visible_transcript(
-    tmp_path, monkeypatch
-):
+async def test_write_file_inline_approval_and_entry_show_unified_diff(tmp_path, monkeypatch):
     app, work, _ = policy_app(tmp_path, monkeypatch)
     target = work / "hello.py"
     target.write_text("def greet():\n    return 'old'\n")
@@ -1286,29 +1244,22 @@ async def test_write_file_inline_approval_and_entry_show_unified_diff_with_visib
             yield {"kind": "content", "chunk": "Updated."}
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=(90, 28)) as pilot:
+    async with running(app, size=(90, 28)):
         app._start_turn("update greet")
-        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
-        approval = app.query_one(InlineToolApproval)
-        # Transcript remains visible on the main screen above the inline approval bar!
-        transcript = app.query_one("#messages")
-        assert app.screen is app.screen_stack[0]
-        assert transcript.region.height > 5
-        assert transcript.region.bottom <= approval.region.y
-        diff_label = approval.query_one("#tool-diff", Label).render().plain
-        assert "--- a/hello.py" in diff_label and "+++ b/hello.py" in diff_label
-        assert "-    return 'old'" in diff_label and "+    return 'new'" in diff_label
-        assert "+1 -1" in approval.query_one("#approval-header", Label).render().plain
+        await until(lambda: bool(app.dialogs))
+        dialog = app.frame()["Dialog"]
+        assert dialog is not None and dialog["Kind"] == "approval" and dialog["Inline"] is True
+        assert "--- a/hello.py" in dialog["Body"] and "+++ b/hello.py" in dialog["Body"]
+        assert "-    return 'old'" in dialog["Body"] and "+    return 'new'" in dialog["Body"]
+        assert "+1 -1" in dialog["Title"]
 
-        await pilot.press("y")
-        await until(pilot, lambda: not app.is_generating)
-        assert not app.query(InlineToolApproval)
-        [entry] = app.query(ToolCallEntry)
+        await answer(app, dialog, "allow-once")
+        assert not app.dialogs
+        [entry] = chat_tools(app)
         assert entry.state == "done"
-        assert "Edit  hello.py" in title(entry)
-        assert "+1 -1" in title(entry)
-        body = entry.query_one(Collapsible).query_one(Label).render().plain
-        assert "Diff (+1 -1):" in body and "+    return 'new'" in body
+        assert "✓ write_file  hello.py" in title(app, entry)
+        assert "+1 -1" in title(app, entry)
+        assert "Diff (+1 -1):" in body(app, entry) and "+    return 'new'" in body(app, entry)
 
 
 async def test_failed_command_replays_wall_time_and_frozen_duration(tmp_path, monkeypatch):
@@ -1334,30 +1285,29 @@ async def test_failed_command_replays_wall_time_and_frozen_duration(tmp_path, mo
         app, "_stream_chat", tool_then_reply([], "shell_execute", '{"command":"pytest -q"}')
     )
     monkeypatch.setattr("drove.tui.execute_tool", execute)
-    async with app.run_test(size=(105, 32)) as pilot:
-        app._start_turn("test")
-        await app.workers.wait_for_complete()
+    async with running(app, size=(105, 32)):
+        await submit(app, "test")
         now += 60
-        await pilot.pause()
-        [entry] = app.query(ToolCallEntry)
+        [entry] = chat_tools(app)
         assert entry.elapsed() == 6 and entry.duration_ms == 6250
-        assert title(entry).startswith(f"{entry.started_at:%H:%M:%S}")
-        assert "exit 1" in title(entry) and title(entry).endswith("6.2s")
-        assert "1 tool" in app.query_one(".turn-summary", Label).render().plain
+        assert title(app, entry).startswith(f"{entry.started_at:%H:%M:%S}")
+        assert "exit 1" in title(app, entry) and title(app, entry).endswith("6.2s")
+        assistant = messages(app, "assistant")[-1]
+        assert assistant.summary is not None and "1 tool" in assistant.summary.text
+
         saved = load_session(next(tmp_path.rglob("*.json")))
         msg = next(m for m in saved.messages if "tool_calls" in m)
         assert "tool_runs" not in outgoing_message(msg)
+
         await app._load_session(saved)
-        await pilot.resize_terminal(60, 24)
-        await pilot.pause()
-        [restored] = app.query(ToolCallEntry)
+        await app.handle({"Kind": "resize", "Value": "60x24"})
+        [restored] = chat_tools(app)
         assert restored.state == "failed"
-        assert "exit 1" in title(restored) and title(restored).endswith("6.2s")
-        assert f"{entry.started_at:%H:%M:%S}" not in title(restored)
-        await pilot.press("alt+left", "enter")
-        assert restored.expanded
+        assert "exit 1" in title(app, restored) and title(app, restored).endswith("6.2s")
+        assert f"{entry.started_at:%H:%M:%S}" not in title(app, restored)
         assert f"Started {entry.started_at:%H:%M:%S}" in restored._timing()
         assert "timeout 30s" in restored._timing()
+        assert f"Started {entry.started_at:%H:%M:%S}" in body(app, restored)
 
 
 def test_replayed_timing_across_midnight_uses_recorded_elapsed():
@@ -1384,7 +1334,7 @@ def test_replayed_timing_across_midnight_uses_recorded_elapsed():
             '{"path":"f","limit":2}',
             "a\nb\n\n[more lines: continue with offset=2]",
             "done",
-            "2 lines",
+            "✓ read_file  f →",
         ),
         (
             "shell_execute",
@@ -1395,17 +1345,16 @@ def test_replayed_timing_across_midnight_uses_recorded_elapsed():
         ),
     ],
 )
-async def test_timed_row_uses_the_execution_outcome(
-    tmp_path, name, arguments, result, state, outcome
-):
+def test_timed_row_uses_the_execution_outcome(tmp_path, name, arguments, result, state, outcome):
+    from drove.tui.previews import read_outcome
+
     app = chat_app(tmp_path)
-    async with app.run_test() as pilot:
-        entry = ToolCallEntry(name, arguments)
-        await app.query_one("#messages").mount(entry)
-        entry.start()
-        entry.finish(result, state)
-        await pilot.pause()
-        assert outcome in title(entry)
+    entry = ToolCallEntry(name, arguments)
+    entry.start()
+    entry.finish(result, state)
+    assert outcome in title(app, entry)
+    if name == "read_file":
+        assert read_outcome(result) == "2 lines"
 
 
 async def test_tui_syntax_gate_retries_only_once(tmp_path, monkeypatch):
@@ -1415,9 +1364,8 @@ async def test_tui_syntax_gate_retries_only_once(tmp_path, monkeypatch):
     requests: list = []
     args = json.dumps({"path": "broken.py", "content": "def broken("})
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "write_file", args))
-    async with app.run_test() as pilot:
-        app._start_turn("write")
-        await until(pilot, lambda: not app.is_generating)
+    async with running(app):
+        await submit(app, "write")
         assert len(requests) == 3
         assert "[Automated syntax check]" in requests[-1][-1]["content"]
         assert "broken.py" in requests[-1][-1]["content"]

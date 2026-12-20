@@ -1,15 +1,14 @@
 """Dialog data for the Go frontend. Commands keep their existing result types.
 
-No widget is mounted here. The terminal receives display values and identifiers,
-never the session objects or permission grants it can select.
+The terminal receives display values and identifiers, never the session objects
+or permission grants it can select.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
 from typing import Any
-
-from textual.content import Content
-from textual.style import Style
 
 from drove.model_picker import ModelPicker, model_label
 from drove.permissions import PermissionsModal, make_rule
@@ -18,6 +17,7 @@ from drove.tool_policy import Grant
 from drove.tui.approval import InlineToolApproval, ProjectContextPrompt, UpdatePrompt
 from drove.tui.modals import (
     ChatDetails,
+    DetailsBody,
     DiffViewer,
     HistorySearch,
     LegacySessionConfirmation,
@@ -152,19 +152,15 @@ class DialogAdapter:
             details: dict[str, Any] = {
                 "Kind": "details",
                 "Title": s.heading,
-                "Body": body if isinstance(body, str) else body.plain,
+                "Body": body.text if isinstance(body, DetailsBody) else body,
             }
             if s.plan_view:
                 details["PlanView"] = True
                 if s.plan_mode is not None:
                     details["Value"] = "on" if s.plan_mode() else "off"
-            # Only replace the marked row. A title or summary can contain an identical bar.
-            if isinstance(body, Content):
-                for start, _, style in body.spans:
-                    if isinstance(style, Style) and "context_bar_percent" in style.meta:
-                        details["ContextBarRow"] = body.plain.count("\n", 0, start)
-                        details["ContextBarPercent"] = style.meta["context_bar_percent"]
-                        break
+            if isinstance(body, DetailsBody) and body.context_bar_row is not None:
+                details["ContextBarRow"] = body.context_bar_row
+                details["ContextBarPercent"] = body.context_bar_percent
             return details
         if isinstance(s, DiffViewer):
             return {"Kind": "diff", "Title": s.title_text, "Body": s.diff}
@@ -221,7 +217,7 @@ class DialogAdapter:
                     {
                         "ID": m.id,
                         "Label": m.id + (" · ● active" if m.id == s._current else ""),
-                        "Detail": model_label(m).plain.partition("\n")[2].strip(),
+                        "Detail": model_label(m).partition("\n")[2].strip(),
                         "Selected": m.id == s._preferred,
                     }
                     for m in s._models

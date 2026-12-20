@@ -1,7 +1,11 @@
 """Long-turn attention signals: terminal bell and desktop notifications."""
 
+from __future__ import annotations
+
 import asyncio
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -9,9 +13,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from drove.tui import ChatApp, InlineToolApproval
 from drove.tui import notify as notify_module
+from drove.tui.go_client import GoChat
 from drove.tui.notify import NOTIFY_MESSAGES, run_system_notify, system_notify_argv
+from tests.chat_helpers import answer, idle, messages, shutdown_chat, submit, until
 
 
 class Clock:
@@ -25,21 +30,27 @@ class Clock:
 
 
 @pytest.fixture
-def clock(monkeypatch) -> Clock:
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     fake = Clock()
     monkeypatch.setattr("drove.tui.time", fake)
     return fake
 
 
-def chat_app(tmp_path: Path, **kwargs: Any) -> tuple[ChatApp, Mock]:
-    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None, **kwargs)
-    bell = Mock()
-    app.bell = bell  # type: ignore[method-assign]
-    return app, bell
+@asynccontextmanager
+async def _open_chat(tmp_path: Path, **kwargs: Any) -> AsyncIterator[GoChat]:
+    chat = GoChat("http://localhost:8080", "test-model", tmp_path, None, **kwargs)
+    try:
+        yield chat
+    finally:
+        await shutdown_chat(chat)
+
+
+def bells(frame: dict[str, Any]) -> int:
+    return sum(1 for event in frame.get("Events", []) if event.get("Kind") == "bell")
 
 
 def reply_after(clock: Clock, seconds: float, *, fail: bool = False):
-    async def stream(messages):
+    async def stream(messages: list[dict[str, Any]]) -> AsyncIterator[dict[str, str]]:
         clock.now += seconds
         yield {"kind": "content", "chunk": "answer"}
         if fail:
@@ -48,84 +59,81 @@ def reply_after(clock: Clock, seconds: float, *, fail: bool = False):
     return stream
 
 
-async def until(pilot, condition) -> None:
-    async with asyncio.timeout(3):
-        while not condition():
-            await pilot.pause()
+async def test_long_turn_rings_bell_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
+    async with _open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", reply_after(clock, 31))
+        frame = await submit(chat, "go")
+    assert bells(frame) == 1
 
 
-async def run_turn(app: ChatApp) -> None:
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating)
-        await pilot.pause()
+async def test_short_turn_stays_silent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
+    async with _open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", reply_after(clock, 29))
+        frame = await submit(chat, "go")
+    assert bells(frame) == 0
 
 
-async def test_long_turn_rings_bell_once(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path)
-    monkeypatch.setattr(app, "_stream_chat", reply_after(clock, 31))
-    await run_turn(app)
-    bell.assert_called_once_with()
+async def test_threshold_is_configurable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
+    async with _open_chat(tmp_path, notify_after_seconds=5) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", reply_after(clock, 6))
+        frame = await submit(chat, "go")
+    assert bells(frame) == 1
 
 
-async def test_short_turn_stays_silent(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path)
-    monkeypatch.setattr(app, "_stream_chat", reply_after(clock, 29))
-    await run_turn(app)
-    bell.assert_not_called()
+async def test_off_disables_notifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
+    async with _open_chat(tmp_path, notify="off") as chat:
+        monkeypatch.setattr(chat, "_stream_chat", reply_after(clock, 600))
+        frame = await submit(chat, "go")
+    assert bells(frame) == 0
 
 
-async def test_threshold_is_configurable(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path, notify_after_seconds=5)
-    monkeypatch.setattr(app, "_stream_chat", reply_after(clock, 6))
-    await run_turn(app)
-    bell.assert_called_once_with()
+async def test_long_failed_turn_still_rings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
+    async with _open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", reply_after(clock, 31, fail=True))
+        frame = await submit(chat, "go")
+        assert messages(chat, "error")
+    assert bells(frame) == 1
 
 
-async def test_off_disables_notifications(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path, notify="off")
-    monkeypatch.setattr(app, "_stream_chat", reply_after(clock, 600))
-    await run_turn(app)
-    bell.assert_not_called()
-
-
-async def test_long_failed_turn_still_rings(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path)
-    monkeypatch.setattr(app, "_stream_chat", reply_after(clock, 31, fail=True))
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating)
-        assert app.query(".error")
-    bell.assert_called_once_with()
-
-
-async def test_user_stop_does_not_ring(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path)
+async def test_user_stop_does_not_ring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
     streamed = asyncio.Event()
 
-    async def stream(messages):
+    async def stream(messages: list[dict[str, Any]]) -> AsyncIterator[dict[str, str]]:
         clock.now += 120
         yield {"kind": "content", "chunk": "partial"}
         streamed.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test() as pilot:
-        app._start_turn("go")
+    async with _open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        await chat.handle({"Kind": "submit", "Value": "go"})
         await asyncio.wait_for(streamed.wait(), 3)
-        await pilot.press("escape")
-        await until(pilot, lambda: not app.is_generating)
-        await pilot.pause()
-    assert app._history[-1].get("stopped") is True
-    bell.assert_not_called()
+        await chat.handle({"Kind": "stop"})
+        await idle(chat)
+        frame = chat.frame()
+        assert chat._history[-1].get("stopped") is True
+    assert bells(frame) == 0
 
 
-async def test_approval_wait_after_threshold_notifies(tmp_path, monkeypatch, clock):
+async def test_approval_wait_after_threshold_notifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
     monkeypatch.chdir(tmp_path)
-    app, bell = chat_app(tmp_path)
-    requests: list = []
+    requests: list[list[dict[str, Any]]] = []
 
-    async def stream(messages):
+    async def stream(messages: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
         requests.append(messages)
         if len(requests) == 1:
             clock.now += 31
@@ -139,25 +147,27 @@ async def test_approval_wait_after_threshold_notifies(tmp_path, monkeypatch, clo
         else:
             yield {"kind": "content", "chunk": "Skipped."}
 
-    monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=(90, 28)) as pilot:
-        app._start_turn("write it")
-        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
-        bell.assert_called_once_with()
-        await pilot.press("n")
-        await until(pilot, lambda: not app.is_generating)
-        await pilot.pause()
+    async with _open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        await chat.handle({"Kind": "submit", "Value": "write it"})
+        await until(lambda: chat.dialogs)
+        approval_frame = chat.frame()
+        dialog = approval_frame["Dialog"]
+        assert dialog is not None and dialog["Kind"] == "approval"
+        assert bells(approval_frame) == 1
+        done_frame = await answer(chat, dialog, "deny-once")
     # One signal for the approval prompt, one when the long turn finished.
-    assert bell.call_count == 2
+    assert bells(done_frame) == 1
     assert not (tmp_path / "out.txt").exists()
 
 
-async def test_early_approval_wait_stays_silent(tmp_path, monkeypatch, clock):
+async def test_early_approval_wait_stays_silent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
     monkeypatch.chdir(tmp_path)
-    app, bell = chat_app(tmp_path)
-    requests: list = []
+    requests: list[list[dict[str, Any]]] = []
 
-    async def stream(messages):
+    async def stream(messages: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
         requests.append(messages)
         if len(requests) == 1:
             yield {
@@ -170,18 +180,21 @@ async def test_early_approval_wait_stays_silent(tmp_path, monkeypatch, clock):
         else:
             yield {"kind": "content", "chunk": "Skipped."}
 
-    monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=(90, 28)) as pilot:
-        app._start_turn("write it")
-        await until(pilot, lambda: bool(app.query(InlineToolApproval)))
-        await pilot.press("n")
-        await until(pilot, lambda: not app.is_generating)
-        await pilot.pause()
-    bell.assert_not_called()
+    async with _open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        await chat.handle({"Kind": "submit", "Value": "write it"})
+        await until(lambda: chat.dialogs)
+        approval_frame = chat.frame()
+        dialog = approval_frame["Dialog"]
+        assert dialog is not None and dialog["Kind"] == "approval"
+        assert bells(approval_frame) == 0
+        done_frame = await answer(chat, dialog, "deny-once")
+    assert bells(done_frame) == 0
 
 
-async def test_system_mode_sends_desktop_notification(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path, notify="system")
+async def test_system_mode_sends_desktop_notification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
     sent: list[list[str]] = []
 
     async def run(argv: list[str]) -> bool:
@@ -190,38 +203,38 @@ async def test_system_mode_sends_desktop_notification(tmp_path, monkeypatch, clo
 
     monkeypatch.setattr("drove.tui.app.system_notify_argv", lambda message: ["notify", message])
     monkeypatch.setattr("drove.tui.app.run_system_notify", run)
-    monkeypatch.setattr(app, "_stream_chat", reply_after(clock, 31))
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating and bool(sent))
+    async with _open_chat(tmp_path, notify="system") as chat:
+        monkeypatch.setattr(chat, "_stream_chat", reply_after(clock, 31))
+        frame = await submit(chat, "go")
     assert sent == [["notify", NOTIFY_MESSAGES["done"]]]
-    bell.assert_not_called()
+    assert bells(frame) == 0
 
 
-async def test_system_mode_without_tool_falls_back_to_bell(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path, notify="system")
+async def test_system_mode_without_tool_falls_back_to_bell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
     run = AsyncMock()
     monkeypatch.setattr("drove.tui.app.system_notify_argv", lambda message: None)
     monkeypatch.setattr("drove.tui.app.run_system_notify", run)
-    monkeypatch.setattr(app, "_stream_chat", reply_after(clock, 31))
-    await run_turn(app)
+    async with _open_chat(tmp_path, notify="system") as chat:
+        monkeypatch.setattr(chat, "_stream_chat", reply_after(clock, 31))
+        frame = await submit(chat, "go")
     run.assert_not_called()
-    bell.assert_called_once_with()
+    assert bells(frame) == 1
 
 
-async def test_system_mode_failure_falls_back_to_bell(tmp_path, monkeypatch, clock):
-    app, bell = chat_app(tmp_path, notify="system")
-
+async def test_system_mode_failure_falls_back_to_bell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
     async def run(argv: list[str]) -> bool:
         return False
 
     monkeypatch.setattr("drove.tui.app.system_notify_argv", lambda message: ["notify", message])
     monkeypatch.setattr("drove.tui.app.run_system_notify", run)
-    monkeypatch.setattr(app, "_stream_chat", reply_after(clock, 31))
-    async with app.run_test() as pilot:
-        app._start_turn("go")
-        await until(pilot, lambda: not app.is_generating and bell.called)
-    bell.assert_called_once_with()
+    async with _open_chat(tmp_path, notify="system") as chat:
+        monkeypatch.setattr(chat, "_stream_chat", reply_after(clock, 31))
+        frame = await submit(chat, "go")
+    assert bells(frame) == 1
 
 
 # ── Command construction ───────────────────────────────────────────────────────
@@ -231,7 +244,7 @@ def which_all(name: str) -> str:
     return f"/usr/bin/{name}"
 
 
-def test_linux_argv_uses_notify_send_with_end_of_options():
+def test_linux_argv_uses_notify_send_with_end_of_options() -> None:
     argv = system_notify_argv("Reply finished.", platform="linux", which=which_all)
     assert argv == [
         "/usr/bin/notify-send",
@@ -242,7 +255,7 @@ def test_linux_argv_uses_notify_send_with_end_of_options():
     ]
 
 
-def test_macos_argv_uses_osascript_display_notification():
+def test_macos_argv_uses_osascript_display_notification() -> None:
     argv = system_notify_argv("Reply finished.", platform="darwin", which=which_all)
     assert argv == [
         "/usr/bin/osascript",
@@ -252,15 +265,15 @@ def test_macos_argv_uses_osascript_display_notification():
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
-def test_missing_tool_yields_no_command(platform):
+def test_missing_tool_yields_no_command(platform: str) -> None:
     assert system_notify_argv("x", platform=platform, which=lambda name: None) is None
 
 
-def test_unsupported_platform_yields_no_command():
+def test_unsupported_platform_yields_no_command() -> None:
     assert system_notify_argv("x", platform="win32", which=which_all) is None
 
 
-def test_messages_are_safe_inside_applescript_strings():
+def test_messages_are_safe_inside_applescript_strings() -> None:
     for message in NOTIFY_MESSAGES.values():
         assert '"' not in message and "\\" not in message
         assert not message.startswith("-")
@@ -288,7 +301,7 @@ def fake_process(returncode: int | None = 0, *, hang: bool = False) -> SimpleNam
     return process
 
 
-async def test_run_system_notify_passes_argument_list(monkeypatch):
+async def test_run_system_notify_passes_argument_list(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
 
     async def create(*argv: str, **kwargs: Any) -> SimpleNamespace:
@@ -303,7 +316,7 @@ async def test_run_system_notify_passes_argument_list(monkeypatch):
     assert kwargs["stdout"] == asyncio.subprocess.DEVNULL
 
 
-async def test_run_system_notify_reports_failure_exit(monkeypatch):
+async def test_run_system_notify_reports_failure_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     async def create(*argv: str, **kwargs: Any) -> SimpleNamespace:
         return fake_process(1)
 
@@ -311,7 +324,7 @@ async def test_run_system_notify_reports_failure_exit(monkeypatch):
     assert await run_system_notify(["notify"]) is False
 
 
-async def test_run_system_notify_reports_launch_error(monkeypatch):
+async def test_run_system_notify_reports_launch_error(monkeypatch: pytest.MonkeyPatch) -> None:
     async def create(*argv: str, **kwargs: Any) -> SimpleNamespace:
         raise FileNotFoundError(argv[0])
 
@@ -319,7 +332,7 @@ async def test_run_system_notify_reports_launch_error(monkeypatch):
     assert await run_system_notify(["missing"]) is False
 
 
-async def test_run_system_notify_kills_a_hung_command(monkeypatch):
+async def test_run_system_notify_kills_a_hung_command(monkeypatch: pytest.MonkeyPatch) -> None:
     process = fake_process(hang=True)
 
     async def create(*argv: str, **kwargs: Any) -> SimpleNamespace:

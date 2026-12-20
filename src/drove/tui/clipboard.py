@@ -1,8 +1,8 @@
-"""Native OS clipboard helpers paired with Textual's OSC52 terminal clipboard.
+"""Native OS clipboard helpers paired with the terminal's OSC52 clipboard.
 
 Terminals without OSC52 write support (such as macOS Terminal, VTE-based Linux
-terminals, or unconfigured ``tmux``/``screen`` sessions) drop Textual's escape
-sequence. Writing to a local clipboard utility when available ensures local
+terminals, or unconfigured ``tmux``/``screen`` sessions) drop OSC52 escape
+sequences. Writing to a local clipboard utility when available ensures local
 copies land in the system clipboard, while OSC52 continues serving SSH and
 browser terminals.
 

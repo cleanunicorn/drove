@@ -82,16 +82,15 @@ def running(tmp_path, monkeypatch):
             **options,
         )
         monkeypatch.setattr(chat, "_stream_chat", stream or reply)
-        with chat._context():
-            await chat.start()
-            await idle(chat)
-            try:
-                yield chat
-            finally:
-                chat.exit()
-                for job in chat.jobs:
-                    job.cancel()
-                await asyncio.gather(*chat.jobs, return_exceptions=True)
+        await chat.start()
+        await idle(chat)
+        try:
+            yield chat
+        finally:
+            chat.exit()
+            for job in chat.jobs:
+                job.cancel()
+            await asyncio.gather(*chat.jobs, return_exceptions=True)
 
     return create
 
@@ -124,10 +123,11 @@ async def test_first_frame_resolves_theme_defaults_and_text_colors(running):
         first = chat.frame()
         palettes = first["Palettes"]
         light = palettes[first["Theme"]]
+        light_colors = chat.available_themes["textual-light"].to_color_system().generate()
         assert light["Dark"] is False
         assert light["Text"] == "#1F1F1F" and light["Background"] == "#E0E0E0"
-        assert light["Primary"] == chat.get_css_variables()["text-primary"]
-        assert light["Accent"] == chat.get_css_variables()["text-accent"]
+        assert light["Primary"] == light_colors["text-primary"]
+        assert light["Accent"] == light_colors["text-accent"]
         dark = palettes["textual-dark"]
         assert dark["Dark"] is True
         assert dark["Background"] == "#121212" and dark["Surface"] == "#1E1E1E"
@@ -158,7 +158,7 @@ async def test_details_identify_only_the_live_context_bar(running):
         assert "ContextBarRow" not in chat.frame()["Dialog"]
 
         chat._set_context_estimate(200)
-        bar = chat._pane_state().bar().plain
+        bar = chat._pane_state().bar()
         chat._session.name = bar  # A title can be identical to the meter.
         chat._update_status()
         stats = chat.frame()["Dialog"]
@@ -171,7 +171,7 @@ async def test_details_identify_only_the_live_context_bar(running):
         chat._update_status()
         stats = chat.frame()["Dialog"]
         assert stats["ContextBarRow"] == row - 1  # Estimate note disappeared.
-        assert stats["Body"].split("\n")[row - 1] == chat._pane_state().bar().plain
+        assert stats["Body"].split("\n")[row - 1] == chat._pane_state().bar()
         await answer(chat, stats, "")
 
         context = await open_dialog(chat, "/context", "details")

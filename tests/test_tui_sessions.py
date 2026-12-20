@@ -1,15 +1,17 @@
-"""Chat session commands, directory tracking and the picker filter."""
+"""Chat session commands, directory tracking, model switching, and picker dialogs."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import httpx
 import pytest
-from textual.widgets import DataTable, Input
 
 from drove.chat_models import ChatModel
 from drove.chat_titles import title_request
@@ -20,7 +22,17 @@ from drove.sessions import (
     new_session,
     save_session,
 )
-from drove.tui import ChatApp, ChatInput, Message, RenameSession, SessionPicker
+from drove.tui import GoChat
+from tests.chat_helpers import (
+    answer,
+    idle,
+    messages,
+    notes,
+    open_dialog,
+    shutdown_chat,
+    submit,
+    until,
+)
 
 ENDPOINT = "https://example.test"
 
@@ -33,78 +45,62 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return directory.resolve()
 
 
-def started(sessions: Path, text: str = "first question") -> ChatApp:
-    """A chat in the current directory with one saved exchange."""
-    app = ChatApp(ENDPOINT, "m", sessions, None)
-    app._history += [
-        {"role": "user", "content": text},
-        {"role": "assistant", "content": "first answer"},
-    ]
-    app._session.messages = app._history
-    save_session(sessions, app._session)
-    return app
+@asynccontextmanager
+async def open_chat(
+    sessions: Path,
+    *,
+    model: str = "m",
+    endpoint: str = ENDPOINT,
+    seed: str | None = None,
+) -> AsyncIterator[GoChat]:
+    """Start a GoChat controller, optionally seeded with one saved exchange."""
+    chat = GoChat(endpoint, model, sessions, None)
+    if seed is not None:
+        chat._history += [
+            {"role": "user", "content": seed},
+            {"role": "assistant", "content": "first answer"},
+        ]
+        chat._session.messages = chat._history
+        save_session(sessions, chat._session)
+    await chat.start()
+    await idle(chat)
+    try:
+        yield chat
+    finally:
+        await shutdown_chat(chat)
 
 
-async def replayed(app: ChatApp, pilot) -> None:
-    """Wait for the saved exchange to replay, so later notes are the last messages."""
-    async with asyncio.timeout(3):
-        while len(app.query(Message)) < 2:
-            await pilot.pause()
-
-
-def last_note(app: ChatApp) -> str:
-    return app.query(Message).last()._content
-
-
-async def send(app: ChatApp, pilot, text: str) -> None:
-    async def stream(messages):
+async def send(chat: GoChat, text: str) -> dict[str, Any]:
+    async def stream(history):
         yield {"kind": "content", "chunk": f"reply to {text}"}
 
-    app._stream_chat = stream  # type: ignore[method-assign]
-    field = app.query_one(ChatInput)
-    field.load_text(text)
-    await pilot.press("enter")
-    async with asyncio.timeout(3):
-        while not app._history or app._history[-1].get("content") != f"reply to {text}":
-            await pilot.pause()
-        while app.is_generating:
-            await pilot.pause()
+    chat._stream_chat = stream  # type: ignore[method-assign]
+    return await submit(chat, text)
 
 
 async def test_new_conversations_record_the_chat_directory(tmp_path: Path, project: Path):
-    app = ChatApp(ENDPOINT, "m", tmp_path / "sessions", None)
-    assert app._session.cwd == str(project)
-    async with app.run_test():
-        await app._dispatch_command("/new")
-        assert app._session.cwd == str(project)
+    async with open_chat(tmp_path / "sessions") as chat:
+        assert chat._session.cwd == str(project)
+        await submit(chat, "/new")
+        assert chat._session.cwd == str(project)
 
 
 async def test_rename_persists_and_shows_in_the_picker_after_restart(
     tmp_path: Path, project: Path
 ) -> None:
     sessions = tmp_path / "sessions"
-    app = started(sessions)
-    async with app.run_test() as pilot:
-        await replayed(app, pilot)
-        await app._dispatch_command("/rename  Release plan ")
-        assert "Release plan" in last_note(app)
-        assert "Conversation: Release plan" in app._details_text()
+    async with open_chat(sessions, seed="first question") as chat:
+        await submit(chat, "/rename  Release plan ")
+        assert "Release plan" in notes(chat)[-1]
+        assert "Conversation: Release plan" in chat._details_text()
     saved = latest_session(sessions, "m")
     assert saved is not None and saved.name == "Release plan"
 
-    reopened = ChatApp(ENDPOINT, "m", sessions, None)
-    async with reopened.run_test(size=(120, 30)) as pilot:
-        worker = reopened.run_worker(reopened._dispatch_command("/sessions"))
-        await pilot.pause()
-        picker = reopened.screen
-        assert isinstance(picker, SessionPicker)
-        table = picker.query_one("#session-table", DataTable)
-        assert str(table.get_row_at(0)[1]) == "Release plan"
-        picker.query_one("#session-search", Input).value = "first question"
-        await pilot.pause()
-        assert [s.name for s in picker._visible] == ["Release plan"]
-        await pilot.press("escape")
-        await worker.wait()
+    async with open_chat(sessions) as reopened:
+        dialog = await open_dialog(reopened, "/sessions", "sessions")
+        assert dialog["Rows"][0]["Label"] == "Release plan"
+        assert "first question" in dialog["Rows"][0]["Search"]
+        await answer(reopened, dialog, "")
 
 
 @pytest.mark.parametrize(
@@ -115,8 +111,6 @@ async def test_rename_persists_and_shows_in_the_picker_after_restart(
 async def test_title_uses_active_model_and_saves_only_the_name(
     tmp_path, project, monkeypatch, ending
 ):
-    app = started(tmp_path)
-    app._api_key = "test-key"
     requests = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -136,30 +130,24 @@ async def test_title_uses_active_model_and_saves_only_the_name(
         "drove.tui.httpx.AsyncClient",
         lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
     )
-    before = list(app._history)
-    async with app.run_test() as pilot:
-        await replayed(app, pilot)
+    async with open_chat(tmp_path, seed="first question") as chat:
+        chat._api_key = "test-key"
+        before = list(chat._history)
         models = [ChatModel("m"), ChatModel("other")]
         with patch("drove.tui.fetch_models_async", return_value=models):
-            worker = app.run_worker(app._dispatch_command("/model"))
-            await pilot.pause()
-            await pilot.press("down", "enter")
-            await worker.wait()
-        assert app._model == "other"
-        await app._dispatch_command("/thinking off")
-        app._session.updated_at = "2025-01-02T00:00:00"
-        app._last_usage = {"total_tokens": 123}
-        # Enter on /ti has always selected /tips. It must not replace a saved name.
-        await pilot.press("/", "t", "i")
-        assert app._highlighted_option() == "/tips"
-        await pilot.press("t")
-        assert app._highlighted_option() == "/title"
-        await pilot.press("enter")
-        await app.workers.wait_for_complete()
-        assert "Conversation: Release plan" in app._details_text()
-        assert app._history == before
-        assert app._last_usage == {"total_tokens": 123}
-        assert not app.is_generating
+            dialog = await open_dialog(chat, "/model", "model")
+            await answer(chat, dialog, "other")
+        assert chat._model == "other"
+        await submit(chat, "/thinking off")
+        chat._session.updated_at = "2025-01-02T00:00:00"
+        chat._last_usage = {"total_tokens": 123}
+        command_names = {cmd["Name"] for cmd in chat._commands()}
+        assert {"/tips", "/title"} <= command_names
+        await submit(chat, "/title")
+        assert "Conversation: Release plan" in chat._details_text()
+        assert chat._history == before
+        assert chat._last_usage == {"total_tokens": 123}
+        assert not chat.is_generating
     [request] = requests
     assert str(request.url) == f"{ENDPOINT}/v1/chat/completions"
     assert request.headers["Authorization"] == "Bearer test-key"
@@ -173,6 +161,62 @@ async def test_title_uses_active_model_and_saves_only_the_name(
     assert saved is not None and saved.name == "Release plan"
     assert saved.updated_at == "2025-01-02T00:00:00"
     assert saved.messages == before
+
+
+async def test_model_switch_with_new_flag_starts_fresh_conversation(
+    tmp_path: Path, project: Path
+) -> None:
+    async with open_chat(tmp_path, seed="first question") as chat:
+        original_id = chat._session.id
+        models = [ChatModel("m"), ChatModel("other", context_length=4096)]
+        with patch("drove.tui.fetch_models_async", return_value=models):
+            dialog = await open_dialog(chat, "/model", "model")
+            frame = await answer(chat, dialog, "other", "new")
+        assert chat._model == "other"
+        assert chat._session.id != original_id
+        assert chat._history == []
+        assert frame["Model"] == "other" and frame["Entries"] == []
+        assert frame["Pane"]["context_total"] == 4096
+    original = latest_session(tmp_path, "m")
+    assert original is not None and original.id == original_id
+
+
+async def test_legacy_session_requires_confirmation_before_loading(
+    tmp_path: Path, project: Path
+) -> None:
+    legacy = new_session("m", endpoint=None, cwd=str(project))
+    legacy.messages = [
+        {"role": "user", "content": "legacy question"},
+        {"role": "assistant", "content": "legacy answer"},
+    ]
+    save_session(tmp_path, legacy)
+
+    async with open_chat(tmp_path) as chat:
+        original_id = chat._session.id
+        dialog = await open_dialog(chat, "/sessions", "sessions")
+        [row] = dialog["Rows"]
+        assert "[legacy]" in row["Label"]
+        await chat.handle({"Kind": "answer", "ID": dialog["ID"], "Value": row["ID"], "Values": []})
+        await until(lambda: chat.dialogs and chat.dialogs[-1].dialog.data["Kind"] == "legacy")
+        confirm = chat.frame()["Dialog"]
+        assert confirm is not None and ENDPOINT in confirm["Body"]
+        await answer(chat, confirm, "cancel")
+        assert chat._session.id == original_id
+        reloaded = latest_session(tmp_path, "m")
+        assert reloaded is not None and reloaded.endpoint is None
+
+        dialog = await open_dialog(chat, "/sessions", "sessions")
+        await chat.handle(
+            {"Kind": "answer", "ID": dialog["ID"], "Value": dialog["Rows"][0]["ID"], "Values": []}
+        )
+        await until(lambda: chat.dialogs and chat.dialogs[-1].dialog.data["Kind"] == "legacy")
+        confirm = chat.frame()["Dialog"]
+        assert confirm is not None
+        await answer(chat, confirm, "assign")
+        assert chat._session.id == legacy.id
+        assert [m.source_text for m in messages(chat)] == ["legacy question", "legacy answer"]
+    assigned = latest_session(tmp_path, "m")
+    assert assigned is not None and assigned.endpoint == ENDPOINT
 
 
 @pytest.mark.parametrize(
@@ -192,7 +236,6 @@ async def test_title_uses_active_model_and_saves_only_the_name(
     ],
 )
 async def test_interrupted_title_preserves_saved_name(tmp_path, project, monkeypatch, ending):
-    app = started(tmp_path)
     body = 'data: {"choices":[{"delta":{"content":"Rele"}}]}\n\n'
     if ending:
         body += f"{ending}\n\ndata: [DONE]\n\n"
@@ -201,13 +244,12 @@ async def test_interrupted_title_preserves_saved_name(tmp_path, project, monkeyp
     monkeypatch.setattr(
         "drove.tui.httpx.AsyncClient", lambda **kwargs: client(transport=transport, **kwargs)
     )
-    async with app.run_test() as pilot:
-        await replayed(app, pilot)
-        await app._dispatch_command("/rename Original")
-        await app._dispatch_command("/title")
-        assert "Could not generate a title" in last_note(app)
-        assert not app.is_generating
-        assert app._session.name == "Original"
+    async with open_chat(tmp_path, seed="first question") as chat:
+        await submit(chat, "/rename Original")
+        await submit(chat, "/title")
+        assert "Could not generate a title" in notes(chat)[-1]
+        assert not chat.is_generating
+        assert chat._session.name == "Original"
     saved = latest_session(tmp_path, "m")
     assert saved is not None and saved.name == "Original"
 
@@ -230,22 +272,19 @@ def test_title_excerpt_keeps_summary_and_recent_text_without_tool_or_image_data(
 
 @pytest.mark.parametrize("output", ["", "two\nlines", "bad\x1btitle", "x" * 121, "x" * 250, None])
 async def test_title_failure_preserves_existing_name(tmp_path, project, monkeypatch, output):
-    app = started(tmp_path)
-
     async def stream(messages, model):
         if output is None:
             raise RuntimeError("offline")
         yield {"kind": "content", "chunk": output}
         yield {"kind": "done"}
 
-    monkeypatch.setattr(app, "_stream_summary", stream)
-    async with app.run_test() as pilot:
-        await replayed(app, pilot)
-        await app._dispatch_command("/rename Original")
-        await app._dispatch_command("/title")
-        assert "Could not generate a title" in last_note(app)
-        assert not app.is_generating
-        assert app._session.name == "Original"
+    async with open_chat(tmp_path, seed="first question") as chat:
+        monkeypatch.setattr(chat, "_stream_summary", stream)
+        await submit(chat, "/rename Original")
+        await submit(chat, "/title")
+        assert "Could not generate a title" in notes(chat)[-1]
+        assert not chat.is_generating
+        assert chat._session.name == "Original"
     saved = latest_session(tmp_path, "m")
     assert saved is not None and saved.name == "Original"
 
@@ -253,7 +292,6 @@ async def test_title_failure_preserves_existing_name(tmp_path, project, monkeypa
 async def test_title_after_compaction_updates_the_pane_and_can_be_regenerated(
     tmp_path, project, monkeypatch
 ):
-    app = started(tmp_path)
     replies = iter(["Earlier discussion", "First title", "Second title"])
     requests = []
 
@@ -262,21 +300,20 @@ async def test_title_after_compaction_updates_the_pane_and_can_be_regenerated(
         yield {"kind": "content", "chunk": next(replies)}
         yield {"kind": "done"}
 
-    monkeypatch.setattr(app, "_stream_summary", stream)
-    async with app.run_test(size=(140, 32)) as pilot:
-        await replayed(app, pilot)
-        await app._dispatch_command("/pane on")
-        await app._dispatch_command("/compact")
-        await app._dispatch_command("/title")
+    async with open_chat(tmp_path, seed="first question") as chat:
+        monkeypatch.setattr(chat, "_stream_summary", stream)
+        await submit(chat, "/pane on")
+        await submit(chat, "/compact")
+        frame = await submit(chat, "/title")
         assert "Earlier discussion" in requests[1][1]["content"]
-        assert "First title" in app.query_one("#pane-conversation").render().plain
-        await app._dispatch_command("/title")
-        assert app._session.name == "Second title"
-        assert app._history == [{"role": "system", "content": "", "summary": "Earlier discussion"}]
+        assert frame["Pane"]["title"] == "First title"
+        frame = await submit(chat, "/title")
+        assert chat._session.name == "Second title"
+        assert frame["Pane"]["title"] == "Second title"
+        assert chat._history == [{"role": "system", "content": "", "summary": "Earlier discussion"}]
 
 
 async def test_title_needs_a_message_and_can_be_stopped(tmp_path, project, monkeypatch):
-    app = ChatApp(ENDPOINT, "m", tmp_path, None)
     pending = asyncio.Event()
 
     async def stream(messages, model):
@@ -284,27 +321,26 @@ async def test_title_needs_a_message_and_can_be_stopped(tmp_path, project, monke
         yield {"kind": "content", "chunk": "partial"}
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(app, "_stream_summary", stream)
-    async with app.run_test() as pilot:
-        await app._dispatch_command("/title")
-        assert "Send a message" in last_note(app)
+    async with open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_summary", stream)
+        await submit(chat, "/title")
+        assert "Send a message" in notes(chat)[-1]
         assert not pending.is_set()
-        await send(app, pilot, "first question")
-        worker = app.run_worker(app._dispatch_command("/title"))
+        await send(chat, "first question")
+        await chat.handle({"Kind": "submit", "Value": "/title"})
         await asyncio.wait_for(pending.wait(), 2)
-        assert app.is_generating
-        assert app.query_one("#activity-label").render().plain == "Generating title…"
-        await app._dispatch_command("/title")
-        assert "Wait for the reply" in last_note(app)
-        await pilot.press("escape")
-        await worker.wait()
-        assert "Title generation stopped" in last_note(app)
-        assert not app.is_generating
-        assert app._session.name is None
+        assert chat.is_generating
+        assert chat.frame()["Activity"] == "Generating title…"
+        await chat.handle({"Kind": "submit", "Value": "/title"})
+        await until(lambda: notes(chat) and "Wait for the reply" in notes(chat)[-1])
+        await chat.handle({"Kind": "stop"})
+        await idle(chat)
+        assert "Title generation stopped" in notes(chat)[-1]
+        assert not chat.is_generating
+        assert chat._session.name is None
 
 
 async def test_manual_rename_wins_while_title_is_pending(tmp_path, project, monkeypatch):
-    app = started(tmp_path)
     pending = asyncio.Event()
     release = asyncio.Event()
 
@@ -314,52 +350,46 @@ async def test_manual_rename_wins_while_title_is_pending(tmp_path, project, monk
         yield {"kind": "content", "chunk": "Generated"}
         yield {"kind": "done"}
 
-    monkeypatch.setattr(app, "_stream_summary", stream)
-    async with app.run_test() as pilot:
-        await replayed(app, pilot)
-        worker = app.run_worker(app._dispatch_command("/title"))
+    async with open_chat(tmp_path, seed="first question") as chat:
+        monkeypatch.setattr(chat, "_stream_summary", stream)
+        await chat.handle({"Kind": "submit", "Value": "/title"})
         await asyncio.wait_for(pending.wait(), 2)
-        await app._dispatch_command("/rename Manual")
+        await chat.handle({"Kind": "submit", "Value": "/rename Manual"})
+        await until(lambda: chat._session.name == "Manual")
         release.set()
-        await worker.wait()
-        assert app._session.name == "Manual"
+        await idle(chat)
+        assert chat._session.name == "Manual"
 
 
 @pytest.mark.parametrize("draft", ["/rename", "/rename two\nlines", "/fork now", "/title now"])
 async def test_invalid_session_command_keeps_the_draft(tmp_path: Path, project: Path, draft: str):
-    app = started(tmp_path)
-    async with app.run_test() as pilot:
-        await pilot.pause()  # let the saved exchange replay first
-        field = app.query_one(ChatInput)
-        field.load_text(draft)
-        await pilot.press("enter")
-        await pilot.pause()
-        assert field.text == draft
-        assert app._session.name is None
-        assert app.query(Message).last()._role == "system-note"
+    async with open_chat(tmp_path, seed="first question") as chat:
+        frame = await submit(chat, draft)
+        assert {"Kind": "draft", "Value": draft} in frame["Events"]
+        assert chat._session.name is None
+        assert messages(chat)[-1].role == "system-note"
 
 
 async def test_picker_rename_of_the_open_conversation_survives_the_next_save(
     tmp_path: Path, project: Path
 ) -> None:
-    app = started(tmp_path)
-    async with app.run_test(size=(120, 30)) as pilot:
-        await pilot.pause()
-        updated = app._session.updated_at
-        worker = app.run_worker(app._dispatch_command("/sessions"))
-        await pilot.pause()
-        await pilot.press("ctrl+r")
-        await pilot.pause()
-        assert isinstance(app.screen, RenameSession)
-        field = app.screen.query_one(Input)
-        field.value = "Picked name"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(app.screen, SessionPicker)
-        await pilot.press("escape")
-        await worker.wait()
-        assert app._session.name == "Picked name"
-        await app._dispatch_command("/save")
+    async with open_chat(tmp_path, seed="first question") as chat:
+        updated = chat._session.updated_at
+        dialog = await open_dialog(chat, "/sessions", "sessions")
+        await chat.handle(
+            {
+                "Kind": "session-rename",
+                "ID": dialog["ID"],
+                "Value": dialog["Rows"][0]["ID"],
+                "Values": ["Picked name"],
+            }
+        )
+        refreshed = chat.frame()["Dialog"]
+        assert refreshed is not None and refreshed["Kind"] == "sessions"
+        assert refreshed["Rows"][0]["Label"] == "Picked name"
+        await answer(chat, dialog, "")
+        assert chat._session.name == "Picked name"
+        await submit(chat, "/save")
     saved = latest_session(tmp_path, "m")
     assert saved is not None and saved.name == "Picked name"
     assert updated <= saved.updated_at
@@ -368,63 +398,62 @@ async def test_picker_rename_of_the_open_conversation_survives_the_next_save(
 async def test_fork_continues_in_a_copy_and_leaves_the_original(
     tmp_path: Path, project: Path
 ) -> None:
-    app = started(tmp_path)
-    original_id = app._session.id
-    async with app.run_test() as pilot:
-        await replayed(app, pilot)
-        await app._dispatch_command("/fork")
-        assert app._session.id != original_id
-        assert app._session.name == "first question (fork)"
-        assert app._session.cwd == str(project)
-        assert "original is unchanged" in last_note(app)
-        await send(app, pilot, "only in the fork")
+    async with open_chat(tmp_path, seed="first question") as chat:
+        original_id = chat._session.id
+        await submit(chat, "/fork")
+        forked_id = chat._session.id
+        assert forked_id != original_id
+        assert chat._session.name == "first question (fork)"
+        assert chat._session.cwd == str(project)
+        assert "original is unchanged" in notes(chat)[-1]
+        await send(chat, "only in the fork")
     by_id = {s.id: s for s in list_sessions(tmp_path, "m")}
-    assert set(by_id) == {original_id, app._session.id}
+    assert set(by_id) == {original_id, forked_id}
     assert [m["content"] for m in by_id[original_id].messages] == [
         "first question",
         "first answer",
     ]
-    assert by_id[app._session.id].messages[-2]["content"] == "only in the fork"
+    assert by_id[forked_id].messages[-2]["content"] == "only in the fork"
 
 
 async def test_fork_needs_a_conversation_and_an_idle_chat(tmp_path: Path, project: Path):
-    app = ChatApp(ENDPOINT, "m", tmp_path, None)
-    async with app.run_test():
-        first = app._session
-        await app._dispatch_command("/fork")
-        assert app._session is first and "Nothing to fork" in last_note(app)
-        app._history.append({"role": "user", "content": "q"})
-        app.is_generating = True
-        await app._dispatch_command("/fork")
-        assert app._session is first and "Stop the reply" in last_note(app)
-        app.is_generating = False
+    async with open_chat(tmp_path) as chat:
+        first = chat._session
+        await submit(chat, "/fork")
+        assert chat._session is first and "Nothing to fork" in notes(chat)[-1]
+        chat._history.append({"role": "user", "content": "q"})
+        chat.is_generating = True
+        try:
+            await chat._dispatch_command("/fork")
+            assert chat._session is first and "Stop the reply" in notes(chat)[-1]
+        finally:
+            chat.is_generating = False
     assert list_all_sessions(tmp_path) == []
 
 
 async def test_export_writes_markdown_beside_the_chat_and_never_overwrites(
     tmp_path: Path, project: Path
 ) -> None:
-    app = started(tmp_path)
-    async with app.run_test() as pilot:
-        await replayed(app, pilot)
-        await app._dispatch_command("/export")
-        path = project / f"first-question-{app._session.id}.md"
+    async with open_chat(tmp_path, seed="first question") as chat:
+        await submit(chat, "/export")
+        path = project / f"first-question-{chat._session.id}.md"
         text = path.read_text()
         assert "## User\n\nfirst question" in text and "first answer" in text
         path.write_text("keep")
-        await app._dispatch_command("/export")
-        assert "already exists" in last_note(app)
+        await submit(chat, "/export")
+        assert "already exists" in notes(chat)[-1]
         assert path.read_text() == "keep"
 
-        await app._dispatch_command("/export html out/chat page.html")
-        assert "Could not export" in last_note(app)  # missing directory: reported, no crash
+        await submit(chat, "/export html out/chat page.html")
+        assert "Could not export" in notes(chat)[-1]  # missing directory: reported, no crash
         (project / "out").mkdir()
-        await app._dispatch_command("/export html out/chat page.html")
+        await submit(chat, "/export html out/chat page.html")
         assert (project / "out" / "chat page.html").read_text().startswith("<!DOCTYPE html>")
 
 
-async def test_picker_opens_on_this_directory_and_toggles_all(tmp_path: Path, project: Path):
-    here = started(tmp_path, "asked here")
+async def test_picker_opens_on_this_directory_and_exposes_all_directories(
+    tmp_path: Path, project: Path
+):
     elsewhere = new_session("m", endpoint=ENDPOINT, cwd="/somewhere/else")
     elsewhere.messages.append({"role": "user", "content": "asked elsewhere"})
     save_session(tmp_path, elsewhere)
@@ -432,41 +461,31 @@ async def test_picker_opens_on_this_directory_and_toggles_all(tmp_path: Path, pr
     unknown.messages.append({"role": "user", "content": "before directories"})
     save_session(tmp_path, unknown)
 
-    async with here.run_test(size=(120, 30)) as pilot:
-        worker = here.run_worker(here._dispatch_command("/sessions"))
-        await pilot.pause()
-        picker = here.screen
-        assert isinstance(picker, SessionPicker)
-        assert {s.id for s in picker._visible} == {here._session.id, unknown.id}
-        assert "Ctrl+T all dirs" in str(picker.query_one("#session-hint").render())
-        await pilot.press("ctrl+t")
-        await pilot.pause()
-        assert {s.id for s in picker._visible} == {here._session.id, unknown.id, elsewhere.id}
-        table = picker.query_one("#session-table", DataTable)
-        directories = {str(table.get_row_at(i)[4]) for i in range(table.row_count)}
-        assert "/somewhere/else" in directories
-        picker.query_one("#session-search", Input).value = "somewhere"
-        await pilot.pause()
-        assert [s.id for s in picker._visible] == [elsewhere.id]
-        await pilot.press("ctrl+t")
-        await pilot.pause()
-        assert picker._visible == []
-        assert "Ctrl+T show all directories" in str(picker.query_one("#session-hint").render())
-        await pilot.press("escape")
-        await worker.wait()
+    async with open_chat(tmp_path, seed="asked here") as here:
+        dialog = await open_dialog(here, "/sessions", "sessions")
+        assert dialog["Value"] == str(project)
+        by_label = {row["Label"]: row for row in dialog["Rows"]}
+        assert {label for label, row in by_label.items() if row["Selected"]} == {
+            "asked here",
+            "before directories",
+        }
+        assert not by_label["asked elsewhere"]["Selected"]
+        assert by_label["asked elsewhere"]["Group"] == "/somewhere/else"
+        assert "somewhere" in by_label["asked elsewhere"]["Search"]
+        await answer(here, dialog, "")
 
 
 async def test_rename_after_a_reply_and_fork_names_only_the_fork(tmp_path: Path, project: Path):
-    app = started(tmp_path)
-    original_id = app._session.id
-    async with app.run_test() as pilot:
-        await send(app, pilot, "one more")
+    async with open_chat(tmp_path, seed="first question") as chat:
+        original_id = chat._session.id
+        await send(chat, "one more")
         before_fork = latest_session(tmp_path, "m")
         assert before_fork is not None
-        await app._dispatch_command("/fork")
-        await app._dispatch_command("/rename Forked idea")
+        await submit(chat, "/fork")
+        forked_id = chat._session.id
+        await submit(chat, "/rename Forked idea")
     by_id = {s.id: s for s in list_sessions(tmp_path, "m")}
-    assert by_id[app._session.id].name == "Forked idea"
+    assert by_id[forked_id].name == "Forked idea"
     assert by_id[original_id].name is None
     assert by_id[original_id].updated_at == before_fork.updated_at
 
@@ -477,102 +496,68 @@ async def test_an_unstorable_directory_name_is_not_recorded(
     odd = tmp_path / "tab\there"
     odd.mkdir()
     monkeypatch.chdir(odd)
-    app = ChatApp(ENDPOINT, "m", tmp_path / "sessions", None)
-    assert app._session.cwd is None
-    async with app.run_test() as pilot:
-        await send(app, pilot, "still works")
+    async with open_chat(tmp_path / "sessions") as chat:
+        assert chat._session.cwd is None
+        await send(chat, "still works")
     assert latest_session(tmp_path / "sessions", "m") is not None
 
 
-@pytest.mark.parametrize("all_dirs", [False, True])
-async def test_picker_hint_keeps_the_directory_toggle_visible_at_80_columns(
-    tmp_path: Path, project: Path, all_dirs: bool
-) -> None:
-    app = started(tmp_path)
-    async with app.run_test(size=(80, 24)) as pilot:
-        worker = app.run_worker(app._dispatch_command("/sessions"))
-        await pilot.pause()
-        picker = app.screen
-        assert isinstance(picker, SessionPicker)
-        if all_dirs:
-            await pilot.press("ctrl+t")
-            await pilot.pause()
-        hint = picker.query_one("#session-hint")
-        assert hint.region.right <= 80
-        assert str(hint.render()).startswith("Ctrl+T this dir" if all_dirs else "Ctrl+T all dirs")
-        await pilot.press("escape")
-        await worker.wait()
-
-
-async def _picker_with_two(tmp_path):
-    from drove.tui import ChatApp
-
+def _seed_two_provider_sessions(tmp_path: Path) -> None:
     for text in ("First topic", "Second topic"):
         session = new_session("org/m:Q4_K_M")
         session.messages = [{"role": "user", "content": text}]
         save_session(tmp_path, session)
-    return ChatApp("http://localhost:8080", "other", tmp_path, None)
 
 
-async def test_delete_names_its_target_and_needs_a_second_press(tmp_path):
-    app = await _picker_with_two(tmp_path)
-    async with app.run_test(size=(40, 20)) as pilot:
-        app.run_worker(app._dispatch_command("/sessions"))
-        await pilot.pause()
-        picker = app.screen
-        assert isinstance(picker, SessionPicker)
-        target = picker._visible[0]
-        await pilot.press("ctrl+x")
-        await pilot.pause()
-        hint = picker.query_one("#session-hint").render().plain
-        assert hint.splitlines() == [f"Delete “{target.title}”?", "Ctrl+X delete · Esc keep"]
-        assert picker.query_one("#session-hint").region.height == 2
-        assert target.title in hint
-        assert len(list_sessions(tmp_path, "org/m:Q4_K_M")) == 2
-        # Esc takes the question back without closing the picker.
-        await pilot.press("escape")
-        await pilot.pause()
-        assert app.screen is picker
-        assert not picker.query_one("#session-hint").has_class("-confirm")
-        await pilot.press("ctrl+x", "ctrl+x")
-        await pilot.pause()
+async def test_session_delete_removes_target_and_ignores_stale_row_id(tmp_path: Path):
+    _seed_two_provider_sessions(tmp_path)
+    async with open_chat(tmp_path, model="other", endpoint="http://localhost:8080") as chat:
+        dialog = await open_dialog(chat, "/sessions", "sessions")
+        first_row, second_row = dialog["Rows"]
+
+        await chat.handle({"Kind": "session-delete", "ID": dialog["ID"], "Value": first_row["ID"]})
+        refreshed = chat.frame()["Dialog"]
+        assert refreshed is not None and refreshed["Kind"] == "sessions"
+        assert [row["ID"] for row in refreshed["Rows"]] == [second_row["ID"]]
         remaining = list_sessions(tmp_path, "org/m:Q4_K_M")
-        assert [s.id for s in remaining] == [picker._visible[0].id]
-        assert target.id not in {s.id for s in remaining}
+        assert len(remaining) == 1
+        assert remaining[0].title == second_row["Label"].removesuffix(" [legacy]")
+
+        # A stale row ID never deletes or loads the remaining session.
+        await chat.handle({"Kind": "session-delete", "ID": dialog["ID"], "Value": first_row["ID"]})
+        await chat.handle(
+            {"Kind": "answer", "ID": dialog["ID"], "Value": first_row["ID"], "Values": []}
+        )
+        assert chat.frame()["Dialog"] is not None
+        assert len(list_sessions(tmp_path, "org/m:Q4_K_M")) == 1
+
+        # Deleting the last remaining row closes the picker.
+        await chat.handle({"Kind": "session-delete", "ID": dialog["ID"], "Value": second_row["ID"]})
+        await idle(chat)
+        assert chat.frame()["Dialog"] is None
+        assert list_sessions(tmp_path, "org/m:Q4_K_M") == []
 
 
-@pytest.mark.parametrize("move", ["down", "filter", "rename_cancel"])
-async def test_an_armed_delete_never_lands_on_another_row(tmp_path, move):
-    app = await _picker_with_two(tmp_path)
-    async with app.run_test(size=(100, 30)) as pilot:
-        app.run_worker(app._dispatch_command("/sessions"))
-        await pilot.pause()
-        picker = app.screen
-        assert isinstance(picker, SessionPicker)
-        await pilot.press("ctrl+x")
-        await pilot.pause()
-        if move == "down":
-            await pilot.press("down")
-        elif move == "rename_cancel":
-            await pilot.press("ctrl+r", "escape")
-        else:
-            picker.query_one("#session-search", Input).value = "topic"
-        await pilot.pause()
-        assert not picker.query_one("#session-hint").has_class("-confirm")
-        # The next Ctrl+X asks again about the row now selected; nothing was deleted.
-        await pilot.press("ctrl+x")
-        await pilot.pause()
-        assert len(list_sessions(tmp_path, "org/m:Q4_K_M")) == 2
+async def test_active_session_cannot_be_deleted_from_picker(tmp_path: Path, project: Path):
+    async with open_chat(tmp_path, seed="active topic") as chat:
+        dialog = await open_dialog(chat, "/sessions", "sessions")
+        [row] = dialog["Rows"]
+        assert row["Disabled"] is True
+        await chat.handle({"Kind": "session-delete", "ID": dialog["ID"], "Value": row["ID"]})
+        refreshed = chat.frame()["Dialog"]
+        assert refreshed is not None
+        assert "Cannot delete the currently open conversation" in refreshed["Hint"]
+        assert len(list_sessions(tmp_path, "m")) == 1
+        await answer(chat, dialog, "")
 
 
-async def test_session_rows_show_the_model_without_its_provider(tmp_path):
-    app = await _picker_with_two(tmp_path)
-    async with app.run_test(size=(100, 30)) as pilot:
-        app.run_worker(app._dispatch_command("/sessions"))
-        await pilot.pause()
-        table = app.screen.query_one("#session-table", DataTable)
-        assert str(table.get_row_at(0)[2]) == "m:Q4_K_M"
-        # The filter still matches the full name.
-        app.screen.query_one("#session-search", Input).value = "org/"
-        await pilot.pause()
-        assert table.row_count == 2
+async def test_session_rows_show_the_model_without_its_provider(tmp_path: Path):
+    _seed_two_provider_sessions(tmp_path)
+    async with open_chat(tmp_path, model="other", endpoint="http://localhost:8080") as chat:
+        dialog = await open_dialog(chat, "/sessions", "sessions")
+        assert len(dialog["Rows"]) == 2
+        row = dialog["Rows"][0]
+        assert "m:Q4_K_M" in row["Detail"] and "org/" not in row["Detail"]
+        # The filter field still matches the full provider-qualified model name.
+        assert all("org/" in entry["Search"] for entry in dialog["Rows"])
+        await answer(chat, dialog, "")

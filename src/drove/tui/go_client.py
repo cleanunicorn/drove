@@ -1,39 +1,29 @@
-"""Event adapter for the native terminal. No Textual screen or driver runs here.
+"""Event and frame adapter for the Go chat terminal frontend.
 
-The interactive clients share ChatApp's command and turn controller. Keep the
-Python session, tools and their approval policy in the parent. Only display data
-crosses the socket, never the API key, system messages or image bytes.
+Keep the Python session, tools and their approval policy in the parent process.
+Only display data crosses the socket, never the API key, system messages or image bytes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Coroutine
 from dataclasses import asdict, dataclass
-from datetime import datetime
 from typing import Any
 
 from textual.color import Color
-from textual.content import Content
-from textual.geometry import Size
-from textual.screen import ModalScreen
 from textual.theme import Theme
-from textual.widgets import Label
 
 from drove import logo
 from drove.chat_commands import aliases_for
 from drove.chat_extensions import AUTOCOMPLETE_DESCRIPTION_LIMIT, Skill, one_line
 from drove.chat_images import content_text, dropped_image_paths
 from drove.snapshots import is_snapshot_id
-from drove.tui.app import ChatApp, _output_tail
-from drove.tui.approval import InlineToolApproval, ProjectContextPrompt, UpdatePrompt
+from drove.tui.app import ChatApp, TerminalSize, _output_tail
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
-from drove.tui.go_dialogs import DialogAdapter
 from drove.tui.modals import HistorySearch
 from drove.tui.pane import format_duration
-from drove.tui.widgets import Message, QueuedMessage, ShellCommandEntry, ToolCallEntry
-from drove.update_check import UpdateInfo
+from drove.tui.widgets import Message, ShellCommandEntry, ToolCallEntry
 
 PROTOCOL_VERSION = 2
 
@@ -46,37 +36,6 @@ class Submission:
 
     def clear(self) -> None:
         self.text = ""
-
-
-class ClientMessage(Message):
-    """Retain the source for Go, which handles Markdown and folding itself."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.tools: list[ToolCallEntry] = []
-        self.summary: Label | None = None
-
-    async def append_text(self, chunk: str) -> None:
-        self._content += chunk
-
-    async def append_thinking(self, chunk: str) -> None:
-        self._thinking += chunk
-
-    def mark_stopped(self) -> None:
-        self._stopped = True
-
-    async def append_tool_call(
-        self, name: str, arguments: str, result: str | None = None, **kwargs: Any
-    ) -> ToolCallEntry:
-        entry = ToolCallEntry(name, arguments, result, **kwargs)
-        self.tools.append(entry)
-        return entry
-
-
-@dataclass
-class Pending:
-    dialog: DialogAdapter
-    callback: Callable[[Any], Any] | None = None
 
 
 def _logo() -> dict[str, Any] | None:
@@ -103,8 +62,7 @@ def _logo() -> dict[str, Any] | None:
 
 
 def _palette(theme: Theme) -> dict[str, str | bool]:
-    # Match Textual's defaults and explicit overrides even when no screen is
-    # mounted. Some built-in themes omit the foreground or the background.
+    # Resolve theme defaults and explicit overrides into concrete terminal colors.
     colors = theme.to_color_system().generate() | theme.variables
 
     def text_color(name: str) -> str:
@@ -115,7 +73,7 @@ def _palette(theme: Theme) -> dict[str, str | bool]:
                 return str(index)  # Lip Gloss uses numeric ANSI color indices.
         return value
 
-    # Textual's default "auto 60%" needs a concrete substitute in a terminal.
+    # Default "auto 60%" needs a concrete substitute in a terminal.
     muted = theme.variables.get("text-muted", "#a0abbd" if theme.dark else "#616970")
     return {
         "Dark": theme.dark,
@@ -132,244 +90,32 @@ def _palette(theme: Theme) -> dict[str, str | bool]:
 
 
 class GoChat(ChatApp):
-    _message_type = ClientMessage
+    """Protocol adapter exposing ChatApp state as incremental JSON frames for drove-chat."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self.changed = asyncio.Event()
-        self.closed = asyncio.Event()
-        self.terminal = Size(80, 24)
-        self.jobs: dict[asyncio.Task[None], str] = {}
-        self.items: list[ClientMessage | ShellCommandEntry] = []
-        self.dialogs: list[Pending] = []
-        self.events: list[dict[str, Any]] = []
-        self._dialog_number = 0
         self.stop_count = 0
         self._session_command = ""
         self._checkpoint_key: CheckpointKey | None = None
         self._checkpoint_generation = 0
         self._sampling: dict[str, dict[str, float]] = {}
         self._restore_task: asyncio.Task[Any] | None = None
-        self._ticking = False
-        self._live_tail = ""
-        self._want_follow = True
         self._last_entries: list[dict[str, Any]] = []
         self._finished_tools: dict[ToolCallEntry, tuple[bool, dict[str, Any]]] = {}
-        self._queued_rows: dict[int, dict[str, str]] = {}
         self._last_history: list[str] | None = None
         self._last_project: object = object()
         self._last_pane: dict[str, Any] | None = None
-        self._pane_dirty = True
         self._initial = True
         super().__init__(*args, **kwargs)
 
-    @property
-    def size(self) -> Size:
-        return self.terminal
-
-    @property
-    def is_running(self) -> bool:
-        return not self.closed.is_set()
-
-    def exit(self, *args: Any, **kwargs: Any) -> None:
-        self.closed.set()
-        self.changed.set()
-
-    def _start_job(
-        self,
-        job: Coroutine[Any, Any, None],
-        *,
-        group: str = "default",
-        exclusive: bool = False,
-        exit_on_error: bool = True,
-    ) -> asyncio.Task[None]:
-        if exclusive:
-            self._cancel_jobs(group)
-        task = asyncio.create_task(job)
-        self.jobs[task] = group
-
-        def done(finished: asyncio.Task[None]) -> None:
-            self.jobs.pop(finished, None)
-            if not finished.cancelled() and (error := finished.exception()) and exit_on_error:
-                self._warn(f"Chat action failed: {error}")
-            self._update_status()
-
-        task.add_done_callback(done)
-        return task
-
-    def _cancel_jobs(self, group: str) -> None:
-        for task, name in self.jobs.items():
-            if name == group:
-                task.cancel()
-
-    def _cancel_file_count(self) -> None:
-        self._cancel_jobs("file-count")
-
-    def _event(self, kind: str, value: str = "", **kwargs: Any) -> None:
-        self.events.append({"Kind": kind, "Value": value, **kwargs})
-        self.changed.set()
-
-    def notify(self, message: str, **kwargs: Any) -> None:
-        self._event("toast", message)
-
-    def bell(self) -> None:
-        self._event("bell")
-
-    def _update_status(self) -> None:
-        self._pane_dirty = True
-        self.changed.set()
-
-    def _update_pane(self) -> None:
-        self._update_status()
-
-    def _update_activity_meta(self) -> None:
-        self.changed.set()
-
-    def _update_guidance(self) -> None:
-        self.changed.set()
-
-    def watch_is_generating(self, generating: bool) -> None:
-        self._update_status()
-
-    def _scroll_to_bottom(self, force: bool = False, output: bool = True) -> None:
-        self._want_follow |= force
-        self.changed.set()
-
-    def _focus_default_target(self) -> None:
-        self._event("focus")
-
-    def _restore_draft(self, text: str) -> None:
-        self._event("draft", text)
-
-    def _hide_autocomplete(self) -> None:
-        # Completion and find have already handled Escape in the client.
-        pass
-
-    def _find_open(self) -> bool:
-        return False
-
-    def _display_thinking(self, display: str) -> None:
-        self.changed.set()
-
-    async def _refresh_attachments(self) -> None:
-        self.changed.set()
-
-    def _apply_pane(self, width: int) -> None:
-        self._update_status()
-
-    async def _display_item(self, item: Message | ShellCommandEntry) -> None:
-        assert isinstance(item, ClientMessage | ShellCommandEntry)
-        self.items.append(item)
-        self.changed.set()
-
-    def _displayed(self, item: Message) -> bool:
-        return item in self.items
-
     async def _discard(self, item: Message) -> None:
-        if isinstance(item, ClientMessage):
-            self.items.remove(item)
-            for entry in item.tools:
-                self._finished_tools.pop(entry, None)
-            self.changed.set()
-
-    def _display_queued(self, prompt_id: int, shown: str) -> QueuedMessage | None:
-        # Reuse the controller's placeholders. Rebuilding user_content on every
-        # frame would hash the bytes of every queued image again.
-        self._queued_rows[prompt_id] = {"ID": str(prompt_id), "Role": "queue", "Body": shown}
-        self.changed.set()
-        return None
+        await super()._discard(item)
+        for entry in item.tools:
+            self._finished_tools.pop(entry, None)
 
     async def _reset_transcript(self) -> None:
         self._checkpoint_key = None
-        self.items.clear()
         self._finished_tools.clear()
-        self._event("reset")
-        self._scroll_to_bottom(force=True)
-
-    def _order_tool(self, bubble: Message, entry: ToolCallEntry) -> None:
-        assert isinstance(bubble, ClientMessage)
-        bubble.tools.remove(entry)
-        bubble.tools.append(entry)
-
-    def _add_summary(self, bubble: Message, text: Content) -> Label:
-        assert isinstance(bubble, ClientMessage)
-        bubble.summary = Label(text, markup=False)
-        return bubble.summary
-
-    def _summary_active(self, summary: Label) -> bool:
-        return any(isinstance(m, ClientMessage) and m.summary is summary for m in self.items)
-
-    def _tool_clock(self, enabled: bool) -> None:
-        self._live_tail = ""
-        self._ticking = enabled
-
-    async def tick(self) -> None:
-        while not self.closed.is_set():
-            await asyncio.sleep(0.1)
-            if self._ticking:
-                run, turn = self._shell_run, self._turn
-                entry = run.entry if run else turn.tool_entry if turn else None
-                output = run.tail if run else turn.tool_output if turn else None
-                if entry and output and (tail := output.take()) is not None:
-                    self._live_tail = tail
-                    entry._live_output, _ = output.full()
-                    entry.last_output_at = datetime.now()
-                self.changed.set()
-            elif self.is_generating:
-                self.changed.set()
-
-    def _present(self, screen: object, callback: Callable[[Any], Any] | None = None) -> Pending:
-        self._dialog_number += 1
-        pending = Pending(DialogAdapter(screen, str(self._dialog_number)), callback)
-        self.dialogs.append(pending)
-        self.changed.set()
-        return pending
-
-    def _open_dialog(
-        self, screen: ModalScreen[Any], callback: Callable[[Any], Any] | None = None
-    ) -> None:
-        self._present(screen, callback)
-
-    async def _wait(self, screen: object, future: asyncio.Future[Any]) -> Any:
-        def resolve(result: Any) -> None:
-            if not future.done():
-                future.set_result(result)
-
-        pending = self._present(screen, resolve)
-        try:
-            return await future
-        finally:
-            if pending in self.dialogs:
-                self.dialogs.remove(pending)
-            self.changed.set()
-
-    async def push_screen_wait(self, screen: ModalScreen[Any]) -> Any:  # type: ignore[override]
-        return await self._wait(screen, asyncio.get_running_loop().create_future())
-
-    async def _ask_approval(self, approval: InlineToolApproval) -> str | None:
-        self._active_approval = approval
-        self._approval_future = asyncio.get_running_loop().create_future()
-        self._update_status()
-        if self._turn and self._turn_ran_long(self._turn, time.monotonic()):
-            self._notify("approval")
-        try:
-            result = await self._wait(approval, self._approval_future)
-            return result if isinstance(result, str) else None
-        finally:
-            self._dismiss_approval_sync(approval)
-            self._update_status()
-
-    async def _present_project(self, prompt: ProjectContextPrompt) -> None:
-        self._present(prompt, self._decide_project_context)
-
-    async def _show_update_prompt(self, info: UpdateInfo) -> None:
-        if self.is_generating or self._last_reply_at or self.dialogs:
-            self.notify(f"Update available: drove {info.latest_version}. Run drove upgrade.")
-            return
-        self._update_prompt = UpdatePrompt(info, on_decide=self._decide_update, autofocus=True)
-        self._present(self._update_prompt, self._decide_update)
-
-    def _hide_prompt_slot(self) -> None:
-        self.changed.set()
+        await super()._reset_transcript()
 
     async def _answer(self, action: dict[str, Any]) -> None:
         if not self.dialogs:
@@ -554,7 +300,7 @@ class GoChat(ChatApp):
             await self.action_quit()
         elif kind == "resize":
             width, height = value.split("x")
-            self.terminal = Size(int(width), int(height))
+            self.terminal = TerminalSize(int(width), int(height))
         elif kind in ("answer", "session-delete", "session-rename"):
             await self._answer(action)
         elif kind == "paste":
@@ -576,13 +322,24 @@ class GoChat(ChatApp):
                 and (stop_count != self.stop_count or self._session_command)
             )
         ):
-            if self._session_command and not self.dialogs:
-                self.notify(f"Wait for {self._session_command} to finish.")
-            # Never interpret dialog input as a command, or vice versa.
-            if kind == "submit":
-                self._restore_draft(value)
-            return
-        elif kind == "submit":
+            if (
+                kind == "submit"
+                and not self._quit_requested
+                and stop_count == self.stop_count
+                and not self._session_command
+                and self._update_prompt is not None
+                and len(self.dialogs) == 1
+                and self.dialogs[0].dialog.screen is self._update_prompt
+            ):
+                self._dismiss_update_prompt()
+            else:
+                if self._session_command and not self.dialogs:
+                    self.notify(f"Wait for {self._session_command} to finish.")
+                # Never interpret dialog input as a command, or vice versa.
+                if kind == "submit":
+                    self._restore_draft(value)
+                return
+        if kind == "submit":
             if self._attachments and self._capabilities_model != self._model:
                 await self._lacks_vision(self._model)
             if self.dialogs or self._quit_requested or stop_count != self.stop_count:
@@ -635,7 +392,9 @@ class GoChat(ChatApp):
             self._queue_paused = False
             await self._dispatch_queued()
         elif kind == "remove-image":
-            await self._remove_attachment(int(action["ID"]))
+            raw_id = action.get("ID")
+            if isinstance(raw_id, str) and raw_id.isdecimal():
+                await self._remove_attachment(int(raw_id))
         elif kind == "newline":
             self._learn_hint("newline")
         elif kind == "dismiss":
@@ -691,7 +450,7 @@ class GoChat(ChatApp):
                 entries.append(self._tool_data(item))
                 continue
             active = self._turn is not None and self._turn.bubble is item
-            if not (item.has_class("tool-only") and item.has_class("continuation")):
+            if not (item.tool_only and item.continuation):
                 entries.append(
                     {
                         "ID": f"msg-{id(item)}",
@@ -701,7 +460,7 @@ class GoChat(ChatApp):
                         "Thinking": item.thinking,
                         "Active": active,
                         "Timestamp": item.timestamp.strftime("%H:%M:%S") if item.timestamp else "",
-                        "Continuation": item.has_class("continuation"),
+                        "Continuation": item.continuation,
                         "Stopped": item._stopped,
                     }
                 )
@@ -711,7 +470,7 @@ class GoChat(ChatApp):
                     {
                         "ID": f"summary-{id(item)}",
                         "Role": "summary",
-                        "Title": str(item.summary.content),
+                        "Title": item.summary.text,
                     }
                 )
         # Enqueue appends to both collections. A shorter queue means a prompt

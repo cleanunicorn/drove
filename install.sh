@@ -244,7 +244,14 @@ install_cli() {
     if ! command -v uv >/dev/null 2>&1 && [ -x "$HOME/.local/bin/uv" ]; then
         make_path="$HOME/.local/bin:$PATH"
     fi
-    PATH="$make_path" "$MAKE_BIN" -C "$WORK_REPO" install
+    if [ "$RUN_WIZARD" -eq 0 ]; then
+        DROVE_TTY="none" PATH="$make_path" "$MAKE_BIN" -C "$WORK_REPO" install
+    elif [ -n "${DROVE_TTY:-}" ] && [ -f "$DROVE_TTY" ] && [ -z "${DROVE_INSTALL_GO:-}" ]; then
+        # Avoid consuming a scripted wizard answer file for the Go prompt.
+        DROVE_TTY="none" PATH="$make_path" "$MAKE_BIN" -C "$WORK_REPO" install
+    else
+        PATH="$make_path" "$MAKE_BIN" -C "$WORK_REPO" install
+    fi
 }
 
 path_hint() {

@@ -1,4 +1,4 @@
-"""Native OS + OSC52 clipboard delivery for ``drove chat``."""
+"""Native OS clipboard delivery for ``drove chat``."""
 
 import asyncio
 from pathlib import Path
@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from drove.tui import ChatApp
+from drove.tui import GoChat
 from drove.tui import clipboard as clipboard_module
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
+from tests.chat_helpers import idle, shutdown_chat
 
 
 def test_macos_uses_pbcopy_when_present() -> None:
@@ -167,42 +168,54 @@ async def test_run_system_clipboard_handles_oserror_and_cancellation(monkeypatch
     waited.assert_awaited_once()
 
 
-async def test_headless_test_runs_do_not_touch_host_clipboard(tmp_path: Path, monkeypatch) -> None:
+async def test_go_chat_copy_action_writes_to_system_clipboard(tmp_path: Path, monkeypatch) -> None:
     spawned = AsyncMock(return_value=True)
-    monkeypatch.setattr("drove.tui.app.run_system_clipboard", spawned)
+    monkeypatch.setattr("drove.tui.go_client.run_system_clipboard", spawned)
     monkeypatch.setattr(
-        "drove.tui.app.system_clipboard_commands",
+        "drove.tui.go_client.system_clipboard_commands",
         lambda: [["/usr/bin/xclip", "-selection", "clipboard"]],
     )
-    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None)
-    async with app.run_test() as pilot:
-        app.copy_to_clipboard("isolated test text")
-        await pilot.pause()
-        assert app.clipboard == "isolated test text"
-    spawned.assert_not_awaited()
-
-
-async def test_live_driver_writes_both_osc52_and_system_clipboard(
-    tmp_path: Path, monkeypatch
-) -> None:
-    spawned = AsyncMock(return_value=True)
-    monkeypatch.setattr("drove.tui.app.run_system_clipboard", spawned)
-    monkeypatch.setattr(
-        "drove.tui.app.system_clipboard_commands",
-        lambda: [["/usr/bin/xclip", "-selection", "clipboard"]],
-    )
-    app = ChatApp("http://localhost:8080", "test-model", tmp_path, None)
-    async with app.run_test() as pilot:
-        assert app._driver is not None
-        writes: list[str] = []
-        with monkeypatch.context() as patch_live:
-            patch_live.setattr(type(app), "is_headless", property(lambda self: False))
-            patch_live.setattr(app._driver, "write", writes.append)
-            app.copy_to_clipboard("hello terminal")
-            await pilot.pause()
-        assert app.clipboard == "hello terminal"
-        assert any(chunk.startswith("\x1b]52;c;") for chunk in writes)
+    chat = GoChat("http://localhost:8080", "test-model", tmp_path, None)
+    try:
+        await chat.handle({"Kind": "copy", "Value": "hello terminal"})
+        await idle(chat)
+    finally:
+        await shutdown_chat(chat)
     spawned.assert_awaited_once_with(
         "hello terminal",
         [["/usr/bin/xclip", "-selection", "clipboard"]],
     )
+
+
+async def test_go_chat_copy_action_replaces_inflight_copy(tmp_path: Path, monkeypatch) -> None:
+    started = asyncio.Event()
+    cancelled = False
+    completed: list[str] = []
+
+    async def fake_copy(text: str, commands: list[list[str]]) -> bool:
+        nonlocal cancelled
+        if text == "first":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+        completed.append(text)
+        return True
+
+    monkeypatch.setattr("drove.tui.go_client.run_system_clipboard", fake_copy)
+    monkeypatch.setattr(
+        "drove.tui.go_client.system_clipboard_commands",
+        lambda: [["/usr/bin/xclip", "-selection", "clipboard"]],
+    )
+    chat = GoChat("http://localhost:8080", "test-model", tmp_path, None)
+    try:
+        await chat.handle({"Kind": "copy", "Value": "first"})
+        await asyncio.wait_for(started.wait(), 1)
+        await chat.handle({"Kind": "copy", "Value": "second"})
+        await idle(chat)
+    finally:
+        await shutdown_chat(chat)
+    assert cancelled is True
+    assert completed == ["second"]

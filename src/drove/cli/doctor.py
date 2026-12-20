@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import shutil
 import subprocess
 from dataclasses import replace
@@ -312,6 +313,24 @@ def doctor(ctx: typer.Context) -> None:
         backend_rows.append(
             ("MLX (Apple Silicon)", "installed" if mlx_installed else "macOS arm64 only")
         )
+    from drove.chat_binary import inspect_go_toolchain
+
+    go_info, go_old = inspect_go_toolchain()
+    standalone_override = os.environ.get("DROVE_CHAT_BIN")
+    standalone_default = Path.home() / ".local/bin/drove-chat"
+    if go_info:
+        go_status = f"{go_info[0]} ({go_info[2]})"
+    elif go_old:
+        go_status = (
+            f"outdated: {go_old[0]} ({go_old[1]}; Go 1.25+ required — "
+            "run make install-go or https://go.dev/dl/)"
+        )
+    else:
+        go_status = "missing (Go 1.25+ required — run make install-go or https://go.dev/dl/)"
+    if standalone_override:
+        go_status = f"{go_status} · DROVE_CHAT_BIN={standalone_override}"
+    elif standalone_default.is_file() and os.access(standalone_default, os.X_OK):
+        go_status = f"{go_status} · standalone {standalone_default}"
     backend_rows.extend(
         [
             (
@@ -319,6 +338,7 @@ def doctor(ctx: typer.Context) -> None:
                 f"installed · {', '.join(ort_providers)}" if onnx_installed else "not installed",
             ),
             ("uv (TTS / MLX runtime)", uv_path or "missing"),
+            ("Go (drove chat)", go_status),
             ("ffmpeg (audio codecs)", shutil.which("ffmpeg") or "missing (WAV only)"),
         ]
     )

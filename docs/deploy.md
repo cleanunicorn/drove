@@ -12,7 +12,7 @@ release notes. Commit messages determine only whether to bump and by how much.
 | Component | Purpose |
 | --- | --- |
 | `.github/workflows/release.yml` | Gates releases on Check, runs pinned python-semantic-release 9.21.2, then publishes saved notes. |
-| `.github/workflows/check.yml` | Checks the lock, lint, types, and tests. |
+| `.github/workflows/check.yml` | Checks the lock, lint, types, tests, and the Go chat frontend (`go-chat`). |
 | `.github/workflows/pr-title.yml` | Checks Conventional Commit PR titles. |
 | `pyproject.toml`, `[tool.semantic_release]` | Sets version rules, release commit assets and build command. |
 | `scripts/release.py` | Promotes handwritten notes and publishes the tagged section. |
@@ -78,7 +78,8 @@ Expected: `false`, `false`, `true`, `PR_TITLE`, `PR_BODY`, respectively.
 ## Step 3 — What the Release workflow does
 
 1. Calls Check on the pushed commit: `uv lock --check`, `make lint`,
-   `make typecheck`, `make test`. A failed check prevents release work.
+   `make typecheck`, `make test`, and the `go-chat` job (Go checks, build, and
+   PTY/dialog/transport tests). A failed check prevents release work.
 2. Installs uv and Python 3.14 on the host. Runs PSR 9.21.2 via `uvx` on
    Python 3.12, with `version --no-changelog --no-vcs-release`.
 3. PSR examines commits since the latest version tag. A bumping commit stamps

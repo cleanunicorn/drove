@@ -27,6 +27,42 @@ def test_doctor_displays_metal_budget_and_sysctl_hint(
     assert "iogpu.wired_limit_mb=117964" in res.stdout
 
 
+@pytest.mark.parametrize(
+    ("inspect_result", "expected"),
+    [
+        (
+            (("/usr/local/bin/go", (1, 26, 2), "go version go1.26.2 linux/amd64"), None),
+            "/usr/local/bin/go (go version go1.26.2 linux/amd64)",
+        ),
+        (
+            (None, ("/usr/bin/go", "go1.23.4")),
+            "outdated: /usr/bin/go (go1.23.4; Go 1.25+ required",
+        ),
+        (
+            (None, None),
+            "missing (Go 1.25+ required — run make install-go or https://go.dev/dl/)",
+        ),
+    ],
+)
+def test_doctor_reports_go_toolchain_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inspect_result: object,
+    expected: str,
+) -> None:
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: mac_studio_128gb())
+    monkeypatch.setattr("drove.chat_binary.inspect_go_toolchain", lambda: inspect_result)
+    monkeypatch.delenv("DROVE_CHAT_BIN", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+
+    res = CliRunner().invoke(app, ["-c", str(cfg_path), "doctor"])
+    assert res.exit_code == 0, res.output
+    assert "Go (drove chat)" in res.stdout
+    assert expected in " ".join(res.stdout.split())
+
+
 def test_tune_previews_and_applies_mac_studio_settings(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.toml"
     write_default_config(cfg_path)

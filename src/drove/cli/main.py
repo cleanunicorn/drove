@@ -32,7 +32,6 @@ from drove.cli.server import server_app
 from drove.cli.sessions import sessions_app
 from drove.cli.upgrade import upgrade
 from drove.config import (
-    DEFAULT_TUI_THEME,
     Config,
     ConfigError,
     load_config,
@@ -285,14 +284,6 @@ def chat(
     ] = None,
     host: Annotated[str | None, typer.Option(help="drove host (overrides config).")] = None,
     port: Annotated[int | None, typer.Option(help="drove port (overrides config).")] = None,
-    ui: Annotated[
-        str,
-        typer.Option(
-            "--ui",
-            envvar="DROVE_CHAT_UI",
-            help="Chat interface. Go is the default. Use python for Textual.",
-        ),
-    ] = "go",
     endpoint: Annotated[
         str | None,
         typer.Option(
@@ -380,7 +371,7 @@ def chat(
     from drove.cli.tui_logging import textual_logging
     from drove.project_context import discover_project_context
     from drove.sessions import latest_session, latest_session_in_directory, session_endpoint
-    from drove.tui import ChatApp
+    from drove.tui.go_client import GoChat
 
     config = ctx.obj["config"]
 
@@ -464,34 +455,23 @@ def chat(
             coding_prompt=config.chat_coding_prompt if coding_prompt is None else coding_prompt,
         )
         return
-    if ui not in {"go", "python"}:
-        error("Unknown chat interface.", next_step="Choose --ui python or --ui go.")
-        raise typer.Exit(2)
     if model is None and (not sys.stdin.isatty() or not sys.stdout.isatty()):
         typer.echo("Pass a model name when not in a terminal: drove chat MODEL", err=True)
         raise typer.Exit(1)
-    client: Path | None = None
-    if ui == "go":
-        from drove.tui.go_transport import ClientError, ClientUnavailable, binary_path
 
-        try:
-            client = binary_path()
-        except ClientError as exc:
-            # Only an unconfigured default can fall back, before any UI has
-            # started. Explicit requests and a bad binary override must fail.
-            if (
-                isinstance(exc, ClientUnavailable)
-                and ctx.get_parameter_source("ui") == click.core.ParameterSource.DEFAULT
-            ):
-                warning(f"{exc} Starting the Python interface.")
-            else:
-                error(str(exc), next_step="Use --ui python to start the built-in client.")
-                raise typer.Exit(2) from None
+    from drove.tui.go_transport import ClientError, binary_path, run_client
+
+    try:
+        client = binary_path()
+    except ClientError as exc:
+        error(
+            str(exc),
+            next_step=exc.next_step
+            or "Install Go 1.25+ with `make install-go` (or https://go.dev/dl/).",
+        )
+        raise typer.Exit(2) from None
     if model is None:
-        if client is None:
-            model = _select_model_from_endpoint(base_url, api_key, config.tui_theme)
-        else:
-            model = _select_model_from_endpoint(base_url, api_key, config.tui_theme, client)
+        model = _select_model_from_endpoint(base_url, api_key, config.tui_theme, client)
         if model is None:
             raise typer.Exit()
 
@@ -520,12 +500,7 @@ def chat(
         remembered=config.chat_project_context,
     )
 
-    app_type: type[ChatApp] = ChatApp
-    if client:
-        from drove.tui.go_client import GoChat
-
-        app_type = GoChat
-    tui = app_type(
+    tui = GoChat(
         base_url=base_url,
         model=model,
         sessions_dir=config.sessions_dir,
@@ -545,17 +520,17 @@ def chat(
         update_check_file=config.update_check_file if config.check_updates else None,
     )
     with textual_logging():
-        if client is None:
-            tui.run()
-        else:
-            from drove.tui.go_transport import run_client
-
-            assert isinstance(tui, GoChat)
-            try:
-                run_client(tui, client)
-            except ClientError as exc:
-                error(str(exc), next_step="Use --ui python to start the built-in client.")
-                raise typer.Exit(1) from None
+        try:
+            run_client(tui, client)
+        except ClientError as exc:
+            error(
+                str(exc),
+                next_step=(
+                    "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
+                    "or remove ~/.local/bin/drove-chat."
+                ),
+            )
+            raise typer.Exit(1) from None
     if tui.upgrade_requested is True:
         upgrade()
 
@@ -672,12 +647,12 @@ def _chat_headless(
 
 
 def _select_model_from_endpoint(
-    base_url: str, api_key: str | None, theme: str = DEFAULT_TUI_THEME, client: Path | None = None
+    base_url: str, api_key: str | None, theme: str, client: Path
 ) -> str | None:
-    """Fetch eligible models and show the shared keyboard picker."""
+    """Fetch eligible models and show the Go keyboard picker."""
     from drove.chat_models import CatalogError, fetch_models
     from drove.cli.tui_logging import textual_logging
-    from drove.model_picker import ModelPickerApp
+    from drove.tui.go_transport import ClientError, pick_model
 
     try:
         models = fetch_models(base_url, api_key)
@@ -686,15 +661,17 @@ def _select_model_from_endpoint(
         raise typer.Exit(1) from exc
     try:
         with textual_logging():
-            if client:
-                from drove.tui.go_transport import ClientError, pick_model
-
-                try:
-                    return pick_model(client, models, theme)
-                except ClientError as exc:
-                    error(str(exc), next_step="Use --ui python for the built-in picker.")
-                    raise typer.Exit(1) from None
-            return ModelPickerApp(models, theme).run()
+            try:
+                return pick_model(client, models, theme)
+            except ClientError as exc:
+                error(
+                    str(exc),
+                    next_step=(
+                        "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
+                        "or remove ~/.local/bin/drove-chat."
+                    ),
+                )
+                raise typer.Exit(1) from None
     except KeyboardInterrupt:
         return None
 

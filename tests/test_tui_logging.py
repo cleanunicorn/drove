@@ -152,9 +152,11 @@ def test_quant_picker_keeps_logging_off_the_terminal() -> None:
 def test_server_still_logs_to_stderr(cfg: Path, command: str, verbose: bool) -> None:
     seen: list[list[logging.Handler]] = []
     args = ["-c", str(cfg), *(["-v"] if verbose else []), command]
+    run_stub = emitting_run(seen)
     with (
         patch("drove.proxy.create_app"),
-        patch("drove.cli.server.uvicorn.run", side_effect=emitting_run(seen)),
+        patch("drove.cli.server.uvicorn.run", side_effect=run_stub),
+        patch("drove.proxy_runner.run_go_proxy_server", side_effect=run_stub),
     ):
         result = invoke(args)
     assert result.exit_code == 0, result.output

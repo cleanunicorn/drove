@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/cursor"
@@ -457,6 +459,94 @@ func (m *Panel) list(w int, p Palette) (panelContent, string) {
 	return b, hint
 }
 
+func (m *Panel) renderPlanBody(w int, p Palette) (panelContent, string) {
+	d := m.dialog
+	var b panelContent
+	if p.Background == "" {
+		p.Muted = p.Text
+	}
+	addWrapped := func(text string, color lipgloss.Color, bold bool) {
+		style := lipgloss.NewStyle().Foreground(color).Bold(bold)
+		for _, line := range wrapText(text, w) {
+			b.lines = append(b.lines, ansi.Truncate(style.Render(line), w, ""))
+		}
+	}
+	modeText := "Plan mode: off  ·  /plan on for read-only planning"
+	modeColor := p.Muted
+	if d.Value == "on" {
+		modeText = "Plan mode: on (read-only)  ·  /plan off to allow edits"
+		modeColor = p.Warn
+	}
+	plan := m.pane.Plan
+	if len(plan) == 0 {
+		addWrapped("No active plan yet.", p.Text, true)
+		addWrapped("The model creates and updates a plan with todo_write during a conversation.", p.Muted, false)
+		b.lines = append(b.lines, "")
+		addWrapped(modeText, modeColor, false)
+		return b, ""
+	}
+	done, active := 0, 0
+	for _, item := range plan {
+		switch item.Status {
+		case "completed":
+			done++
+		case "in_progress":
+			active++
+		}
+	}
+	total := len(plan)
+	pending := total - done - active
+	pct := int(math.Round(float64(done) * 100 / float64(total)))
+	pctText := lipgloss.NewStyle().Foreground(p.Text).Bold(true).Render(fmt.Sprintf("%d%%", pct))
+	if w >= 14 {
+		barW := min(24, max(4, w-ansi.StringWidth(pctText)-2))
+		b.lines = append(b.lines, ansi.Truncate(planProgressBar(done, total, barW, p)+"  "+pctText, w, ""))
+	} else {
+		b.lines = append(b.lines, ansi.Truncate(pctText, w, ""))
+	}
+	parts := []string{fmt.Sprintf("%d/%d completed", done, total)}
+	if active > 0 {
+		parts = append(parts, fmt.Sprintf("%d in progress", active))
+	}
+	if pending > 0 {
+		parts = append(parts, fmt.Sprintf("%d pending", pending))
+	}
+	summaryColor, summaryBold := p.Muted, false
+	if done == total {
+		summaryColor, summaryBold = p.Good, true
+	}
+	addWrapped(strings.Join(parts, "  ·  "), summaryColor, summaryBold)
+	addWrapped(modeText, modeColor, false)
+	b.lines = append(b.lines, tint(p.Muted, strings.Repeat("─", w)), "")
+	numWidth := len(strconv.Itoa(total))
+	for i, item := range plan {
+		glyph, glyphColor, textColor, bold := planItemStyle(item.Status, p)
+		num := fmt.Sprintf("%*d. ", numWidth, i+1)
+		prefixWidth := 2 + len(num)
+		text := strings.TrimSpace(item.Content)
+		if w >= prefixWidth+4 {
+			glyphStyle := lipgloss.NewStyle().Foreground(glyphColor).Bold(bold)
+			numStyle := lipgloss.NewStyle().Foreground(p.Muted)
+			textStyle := lipgloss.NewStyle().Foreground(textColor).Bold(bold)
+			indent := strings.Repeat(" ", prefixWidth)
+			for j, line := range wrapText(text, w-prefixWidth) {
+				if j == 0 {
+					rendered := glyphStyle.Render(glyph+" ") + numStyle.Render(num) + textStyle.Render(line)
+					b.lines = append(b.lines, ansi.Truncate(rendered, w, ""))
+				} else {
+					b.lines = append(b.lines, ansi.Truncate(indent+textStyle.Render(line), w, ""))
+				}
+			}
+		} else {
+			addWrapped(glyph+" "+text, textColor, bold)
+		}
+		if i < total-1 {
+			b.lines = append(b.lines, "")
+		}
+	}
+	return b, ""
+}
+
 func (m *Panel) renderBody(w int, p Palette) (panelContent, string) {
 	d := m.dialog
 	var b panelContent
@@ -471,6 +561,9 @@ func (m *Panel) renderBody(w int, p Palette) (panelContent, string) {
 	}
 	if m.searchable() || d.Kind == "theme" {
 		return m.list(w, p)
+	}
+	if d.Kind == "details" && d.PlanView {
+		return m.renderPlanBody(w, p)
 	}
 	content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
 	if d.Kind == "details" && d.ContextBarRow != nil {

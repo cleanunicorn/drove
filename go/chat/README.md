@@ -108,6 +108,10 @@ keeps your draft and leaves the reply running.
 - **Start countdown timer** accepts a preset or a duration such as
   `30s`, `5m` or `1h15m`. **Start stopwatch** measures elapsed time.
   Reopen the palette to pause, resume or clear either clock.
+- **Side pane sections** collapses or expands individual side pane sections
+  (**Context**, **Last request**, **Plan**, **Tools**, **Session**, **Workspace**)
+  from the keyboard. You can also click any section heading in the side pane, or
+  click **Full plan · /plan** (or run `/plan`) to view the full plan in a wide dialog.
 - **Compact layout** hides extra guidance and separators. Drag the
   side pane's left border to resize it. Layout and clocks last until
   you exit the Go client.

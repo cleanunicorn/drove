@@ -78,6 +78,16 @@ async def test_dynamic_details_and_history_preserve_literal_multiline_text():
     assert details.data["Body"] == value
     value = "new\ninfo"
     assert details.data["Body"] == value
+    plan_mode = False
+    plan_dialog = DialogAdapter(
+        ChatDetails(lambda: "Plan body", title="Plan", plan_view=True, plan_mode=lambda: plan_mode),
+        "plan-id",
+    )
+    assert plan_dialog.data["Kind"] == "details"
+    assert plan_dialog.data["PlanView"] is True
+    assert plan_dialog.data["Value"] == "off"
+    plan_mode = True
+    assert plan_dialog.data["Value"] == "on"
     history = DialogAdapter(HistorySearch(["first", value]), "active")
     assert history.data["Rows"][0]["Label"] == value
     assert await history.handle(action("0")) == (True, value)

@@ -227,6 +227,10 @@ def test_go_chat_legacy_session_needs_confirmation(chat, tmp_path):
 
 
 def test_go_chat_commands_find_and_history(chat, tmp_path):
+    chat.send("/plan\r")
+    chat.expect("No active plan yet.")
+    chat.send("\x1b")
+    chat.expect("Message…")
     chat.send("/plan on\r")
     chat.expect("Plan mode is on")
     chat.send("/plan off\r")

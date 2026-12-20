@@ -39,6 +39,7 @@ type Dialog struct {
 	Inline                             bool
 	ContextBarRow                      *int
 	ContextBarPercent                  bool
+	PlanView                           bool
 }
 
 type Palette struct {

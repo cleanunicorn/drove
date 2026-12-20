@@ -66,6 +66,7 @@ func (m *client) rootItems() []menuItem {
 		option("Search conversation", "Ctrl+F", "find", ""),
 		option("Toggle tool output", "Ctrl+O", "tools", ""),
 		option("Toggle side pane", "F2", "pane", ""),
+		option("Side pane sections", "Collapse or expand", "page", "pane-sections"),
 		option("Jump to latest output", "Ctrl+End", "follow", ""),
 		option("Search sent messages", "Ctrl+R", "history", ""),
 	)
@@ -74,7 +75,7 @@ func (m *client) rootItems() []menuItem {
 		// actions with side effects and commands with arguments need review.
 		kind, value := "prepare", c.Name
 		switch c.Name {
-		case "/help", "/model", "/sessions", "/permissions", "/context", "/info", "/theme", "/skills", "/diff":
+		case "/help", "/model", "/sessions", "/permissions", "/context", "/info", "/theme", "/skills", "/diff", "/plan":
 			if !c.Confirm && !c.NeedsArg {
 				kind = "command"
 			}
@@ -206,6 +207,20 @@ func (m *client) subMenu(kind string) Action {
 		}
 	case "dashboard":
 		m.menu.push(kind, "Live inference", nil)
+	case "pane-sections":
+		var items []menuItem
+		for _, section := range paneSections {
+			state := "Expanded"
+			if m.sidebar.IsCollapsed(section.id) {
+				state = "Collapsed"
+			}
+			items = append(items, option(section.label, state, "toggle-section", section.id))
+		}
+		items = append(items,
+			option("Expand all sections", "", "pane-sections-all", "expand"),
+			option("Collapse all sections", "", "pane-sections-all", "collapse"),
+		)
+		m.menu.push(kind, "Side pane sections", items)
 	case "timer":
 		var items []menuItem
 		for _, d := range []string{"1m", "5m", "15m", "25m"} {
@@ -365,6 +380,10 @@ func (m *client) chooseItem(a Action) Action {
 		return result
 	case "layout":
 		m.compact = !m.compact
+	case "toggle-section":
+		m.sidebar.Toggle(a.Value)
+	case "pane-sections-all":
+		m.sidebar.SetAllCollapsed(a.Value == "collapse")
 	default:
 		return a
 	}

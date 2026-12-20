@@ -71,6 +71,10 @@ ChatApp.pane-on #side-pane { display: block; }
 ChatApp.pane-on #ctx-meter.visible { display: none; }
 #side-pane Label { width: 100%; }
 #side-pane .pane-heading { color: $text-muted; margin-top: 1; }
+#side-pane .pane-heading.-tight { margin-top: 0; }
+#side-pane .pane-heading:hover { color: $text-accent; }
+#pane-plan-open { color: $text-muted; }
+#pane-plan-open:hover { color: $text-accent; }
 #pane-conversation, #pane-metrics { margin-top: 1; }
 #pane-location, #pane-context { color: $text-muted; }
 #pane-distance { color: $text-muted; }

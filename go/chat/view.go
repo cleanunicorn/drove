@@ -92,6 +92,8 @@ func (m *client) tooltip(name string) string {
 		return "Dismiss this tip"
 	case "diff":
 		return "Review changes in the workspace"
+	case "plan":
+		return "View the full plan · /plan"
 	case "context":
 		return "Inspect context and compaction"
 	}
@@ -196,13 +198,25 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 				m.resizing = true
 				return Action{}
 			}
+			if press && m.frame.Dialog == nil {
+				if handled, action := m.sidebar.Click(local.Y); handled {
+					m.focus = ""
+					m.selection.Clear()
+					limit := m.sidebar.MaxOffset(m.frame.Pane, r.w, r.h, m.palette())
+					m.paneOffset = max(0, min(m.paneOffset, limit))
+					m.sidebar.offset = m.paneOffset
+					return action
+				}
+			}
 			if tea.MouseEvent(mouse).IsWheel() {
 				step := 3
 				if mouse.Button == tea.MouseButtonWheelUp {
 					step = -step
 				}
+				m.selection.Clear()
 				limit := m.sidebar.MaxOffset(m.frame.Pane, r.w, r.h, m.palette())
 				m.paneOffset = max(0, min(m.paneOffset+step, limit))
+				m.sidebar.offset = m.paneOffset
 				return Action{}
 			}
 		case "composer":
@@ -439,11 +453,14 @@ func (m *client) guidance(y int, p Palette) string {
 			a           Action
 		}{
 			{"output", "Ctrl+O  Output", Action{Kind: "tools"}},
+			{"plan", "/plan", Action{Kind: "command", Value: "/plan"}},
 			{"diff", "/diff", Action{Kind: "command", Value: "/diff"}},
 			{"context", "/context", Action{Kind: "command", Value: "/context"}},
 			{"failure", "Alt+←  Previous failure", Action{Kind: "failure"}},
 		} {
-			if b.name == "diff" && !m.frame.Pane.Snapshots || b.name == "failure" && m.frame.Pane.ToolStats.Failed == 0 {
+			if b.name == "plan" && len(m.frame.Pane.Plan) == 0 ||
+				b.name == "diff" && !m.frame.Pane.Snapshots ||
+				b.name == "failure" && m.frame.Pane.ToolStats.Failed == 0 {
 				continue
 			}
 			row += m.button(b.name, b.label, ansi.StringWidth(row), y, b.a, p) + "    "
@@ -620,6 +637,7 @@ func (m *client) View() string {
 			for i, line := range strings.Split(m.sidebar.View(f.Pane, cols, height, m.paneOffset, p), "\n") {
 				rows[top+i] = fit(rows[top+i], width) + line
 			}
+			m.paneOffset = m.sidebar.offset
 		}
 	}
 	if d := f.Dialog; d != nil && !d.Inline {

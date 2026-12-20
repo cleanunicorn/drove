@@ -177,6 +177,7 @@ from drove.tui.pane import (
     PaneState,
     SidePane,
     format_duration,
+    gauge_bar,
     heading,
     near_threshold,
 )
@@ -721,6 +722,7 @@ class ChatApp(App[None]):
                 id="review-output",
                 compact=True,
             )
+            yield Button("/plan", id="review-plan", compact=True, tooltip="View the full plan")
             yield Button(
                 "/diff", id="review-diff", compact=True, tooltip="Review changes in the workspace"
             )
@@ -1436,7 +1438,10 @@ class ChatApp(App[None]):
         if cmd == "/pane" and arg not in {"", "on", "off"}:
             return "Use /pane to toggle the side pane, or /pane on or /pane off."
         if cmd == "/plan" and arg.lower() not in {"", "on", "off"}:
-            return "Use /plan to toggle planning mode, or /plan on or /plan off."
+            return (
+                "Use /plan to view the current plan, or /plan on or /plan off for"
+                " read-only planning mode."
+            )
         if cmd == "/diff" and arg not in {"", "all"}:
             return "Use /diff for changes since your last message, or /diff all for the session."
         if cmd == "/rename":
@@ -1513,7 +1518,10 @@ class ChatApp(App[None]):
             self._set_pane(not self._pane_wanted if not arg else arg == "on")
         elif cmd == "/plan":
             token = arg.lower()
-            self._plan_mode = not self._plan_mode if not token else token == "on"
+            if not token:
+                self._open_plan_dialog()
+                return
+            self._plan_mode = token == "on"
             self._update_status()
             if self._plan_mode:
                 await self._show_note(
@@ -2995,6 +3003,7 @@ class ChatApp(App[None]):
             "welcome-help": "/help",
             "review-context": "/context",
             "review-diff": "/diff",
+            "review-plan": "/plan",
         }
         if button_id == "chat-details":
             event.stop()
@@ -4231,6 +4240,7 @@ class ChatApp(App[None]):
             and not self._active_approval
         ):
             actions.add_class("visible")
+            self.query_one("#review-plan").display = bool(session_plan(self._session))
             self.query_one("#review-diff").display = self._snapshot_off_reason() is None
             self.query_one("#review-failure").display = bool(self.query(".tool-call.-failed"))
         self.query_one("#guidance").display = hint is not None
@@ -4355,6 +4365,86 @@ class ChatApp(App[None]):
             ]
         )
         return Content("\n").join(filter(None, lines))
+
+    def _open_plan_dialog(self) -> None:
+        self._open_dialog(
+            ChatDetails(
+                self._plan_details,
+                title="Plan",
+                classes="plan-details",
+                plan_view=True,
+                plan_mode=lambda: self._plan_mode,
+            ),
+            lambda _: self._focus_default_target(),
+        )
+
+    def on_side_pane_open_plan(self, event: SidePane.OpenPlan) -> None:
+        event.stop()
+        self._open_plan_dialog()
+
+    def _plan_details(self) -> Content:
+        plan = session_plan(self._session)
+        mode_line = (
+            Content("Plan mode: on (read-only)  ·  /plan off to allow edits").stylize(
+                "$text-warning"
+            )
+            if self._plan_mode
+            else Content("Plan mode: off  ·  /plan on for read-only planning").stylize(
+                "$text-muted"
+            )
+        )
+        if not plan:
+            return Content("\n").join(
+                [
+                    Content("No active plan yet.").stylize("bold"),
+                    Content(
+                        "The model creates and updates a plan with todo_write during a"
+                        " conversation."
+                    ).stylize("$text-muted"),
+                    Content(""),
+                    mode_line,
+                ]
+            )
+        done = sum(1 for item in plan if item.status == "completed")
+        active = sum(1 for item in plan if item.status == "in_progress")
+        pending = len(plan) - done - active
+        fraction = done / len(plan)
+        bar = Content(gauge_bar(fraction, 20)).stylize(
+            "$text-success" if done == len(plan) else "$text-primary"
+        ) + Content(f"  {fraction:.0%}").stylize("bold")
+        parts = [f"{done}/{len(plan)} completed"]
+        if active:
+            parts.append(f"{active} in progress")
+        if pending:
+            parts.append(f"{pending} pending")
+        summary = Content("  ·  ".join(parts)).stylize(
+            "bold $text-success" if done == len(plan) else "$text-muted"
+        )
+        glyphs = {
+            "completed": ("✓", "$text-success", "$text-muted"),
+            "in_progress": ("▸", "bold $text-primary", "bold $foreground"),
+            "pending": ("○", "$text-muted", "$foreground"),
+        }
+        num_width = len(str(len(plan)))
+        indent = " " * (num_width + 4)
+        rows: list[Content] = [bar, summary, mode_line, Content("")]
+        for index, item in enumerate(plan, start=1):
+            glyph, glyph_style, text_style = glyphs.get(
+                item.status, ("○", "$text-muted", "$foreground")
+            )
+            num = f"{index:>{num_width}}. "
+            item_lines = item.content.splitlines() or [""]
+            rendered = (
+                Content(f"{glyph} ").stylize(glyph_style)
+                + Content(num).stylize("$text-muted")
+                + Content(item_lines[0]).stylize(text_style)
+            )
+            for extra in item_lines[1:]:
+                rendered += Content(f"\n{indent}{extra}").stylize(text_style)
+            rows.append(rendered)
+            if index < len(plan):
+                rows.append(Content(""))
+        return Content("\n").join(rows)
 
     def _context_details(self) -> Content:
         state = self._pane_state()

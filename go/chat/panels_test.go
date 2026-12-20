@@ -245,3 +245,163 @@ func TestDialogCaseFoldAndSelection(t *testing.T) {
 		t.Fatalf("got %+v", a)
 	}
 }
+
+func TestPaneCollapsibleSectionsAndWrappedPlan(t *testing.T) {
+	var s PaneState
+	if err := json.Unmarshal([]byte(`{"context_used":890,"context_total":1000,"threshold":0.85,
+	"generated":"12,533 tok","speed":"46.2 tok/s",
+	"plan":[
+		{"content":"Inspect the existing side pane and dialog rendering pipeline","status":"completed"},
+		{"content":"Implement collapsible sections and full plan dialog cleanly","status":"in_progress"}
+	],
+	"tool_stats":{"calls":2,"timed":2,"total_ms":400,"last_ms":150},
+	"prompt_tokens":100,"completion_tokens":25,"last_reply_at":"12:34:56","outcome":"Ended",
+	"turns":3,"messages":6,"warnings":1,"unsafe":true,"title":"Plan check"}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	var pane sidePane
+	view := ansi.Strip(pane.View(s, 34, 50, 0, Palette{}))
+	// Long plan items wrap across lines instead of being cut off with an ellipsis.
+	collapsedSpaces := strings.Join(strings.Fields(strings.ReplaceAll(view, "│", " ")), " ")
+	for _, want := range []string{
+		"Inspect the existing side pane and dialog rendering pipeline",
+		"Implement collapsible sections and full plan dialog cleanly",
+		"Full plan · /plan",
+	} {
+		if !strings.Contains(collapsedSpaces, want) {
+			t.Fatalf("missing wrapped plan text %q:\n%s", want, view)
+		}
+	}
+	if !strings.Contains(view, "  pane and dialog rendering") {
+		t.Fatalf("expected hanging indent on wrapped plan continuation:\n%s", view)
+	}
+	if strings.Contains(view, "Inspect the existing…") {
+		t.Fatalf("plan item should wrap instead of truncating:\n%s", view)
+	}
+
+	rowOf := func(text, needle string) int {
+		for i, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, needle) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// Clicking the Full plan link emits /plan.
+	linkRow := rowOf(view, "Full plan · /plan")
+	if linkRow < 0 {
+		t.Fatalf("missing /plan link:\n%s", view)
+	}
+	if handled, act := pane.Click(linkRow); !handled || act.Kind != "command" || act.Value != "/plan" {
+		t.Fatalf("expected /plan command, got handled=%v act=%+v", handled, act)
+	}
+
+	// Collapsing each section hides its body, flips ▾ to ▸, and keeps compact summary info.
+	for _, tc := range []struct {
+		heading, hidden, summary string
+	}{
+		{"CONTEXT", "Auto-compact", "89%"},
+		{"LAST REQUEST", "In / out", "12:34:56"},
+		{"PLAN", "dialog rendering", "1/2"},
+		{"TOOLS", "Total time", "2 calls"},
+		{"SESSION", "In context", "3 turns"},
+		{"WORKSPACE", "Snapshots", "UNSAFE"},
+	} {
+		view = ansi.Strip(pane.View(s, 34, 50, 0, Palette{}))
+		row := rowOf(view, "▾ "+tc.heading)
+		if row < 0 {
+			t.Fatalf("missing expanded heading %s:\n%s", tc.heading, view)
+		}
+		if handled, act := pane.Click(row); !handled || act.Kind != "" {
+			t.Fatalf("toggle %s failed: handled=%v act=%+v", tc.heading, handled, act)
+		}
+		view = ansi.Strip(pane.View(s, 34, 50, 0, Palette{}))
+		if !strings.Contains(view, "▸ "+tc.heading) || strings.Contains(view, tc.hidden) {
+			t.Fatalf("section %s did not collapse:\n%s", tc.heading, view)
+		}
+		headerLine := strings.Split(view, "\n")[rowOf(view, "▸ "+tc.heading)]
+		if !strings.Contains(headerLine, tc.summary) {
+			t.Fatalf("collapsed %s missing summary %q: %q", tc.heading, tc.summary, headerLine)
+		}
+	}
+	// Warnings remain visible even when Workspace is collapsed.
+	if !strings.Contains(view, "1 warning") {
+		t.Fatalf("warnings should stay visible when workspace collapses:\n%s", view)
+	}
+
+	// Expanding Context back preserves collapsed state across context meter updates.
+	ctxRow := rowOf(view, "▸ CONTEXT")
+	pane.Click(ctxRow)
+	used := 500
+	s.ContextUsed = &used
+	view = ansi.Strip(pane.View(s, 34, 50, 0, Palette{}))
+	if !strings.Contains(view, "▾ CONTEXT") || !strings.Contains(view, "500 / 1,000") || !strings.Contains(view, "▸ PLAN") {
+		t.Fatalf("meter refresh lost collapsed state:\n%s", view)
+	}
+
+	// Click mapping respects vertical scroll offset.
+	pane.SetAllCollapsed(false)
+	scrolled := ansi.Strip(pane.View(s, 34, 12, 100, Palette{}))
+	wsRow := rowOf(scrolled, "▾ WORKSPACE")
+	if wsRow < 0 {
+		t.Fatalf("expected WORKSPACE in scrolled pane:\n%s", scrolled)
+	}
+	if handled, _ := pane.Click(wsRow); !handled || !pane.IsCollapsed("workspace") {
+		t.Fatalf("scrolled click did not toggle workspace: handled=%v", handled)
+	}
+}
+
+func TestPlanDialogRenderingAndBounds(t *testing.T) {
+	var m Panel
+	d := Dialog{ID: "plan", Kind: "details", Title: "Plan", PlanView: true, Value: "off"}
+	m.Set(&d)
+	emptyView := ansi.Strip(m.View(64, 14, Palette{}))
+	if !strings.Contains(emptyView, "No active plan yet.") || !strings.Contains(emptyView, "Plan mode: off") {
+		t.Fatalf("unexpected empty plan view:\n%s", emptyView)
+	}
+
+	m.pane = PaneState{
+		Plan: []struct{ Content, Status string }{
+			{Content: "Audit every call site for /plan across Go, Textual and ACP harnesses", Status: "completed"},
+			{Content: "Render the complete plan in a wide modal dialog without truncating\nKeep multiline notes indented cleanly", Status: "in_progress"},
+			{Content: "Verify collapsible side panel sections with unit and PTY tests", Status: "pending"},
+		},
+	}
+	d.Value = "on"
+	m.Set(&d)
+	fullView := ansi.Strip(m.View(70, 24, Palette{}))
+	normalized := strings.Join(strings.Fields(strings.ReplaceAll(fullView, "│", " ")), " ")
+	for _, want := range []string{
+		"33%", "1/3 completed", "1 in progress", "1 pending",
+		"Plan mode: on (read-only)",
+		"✓ 1. Audit every call site for /plan across Go, Textual and ACP harnesses",
+		"▸ 2. Render the complete plan in a wide modal dialog without truncating",
+		"Keep multiline notes indented cleanly",
+		"○ 3. Verify collapsible side panel sections with unit and PTY tests",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Fatalf("missing %q in plan dialog:\n%s", want, fullView)
+		}
+	}
+	if !strings.Contains(fullView, "     harnesses") || !strings.Contains(fullView, "     Keep multiline notes indented cleanly") {
+		t.Fatalf("expected hanging indent in plan dialog:\n%s", fullView)
+	}
+
+	// Bounds check across narrow terminals and double-width CJK characters.
+	m.pane.Plan = append(m.pane.Plan, struct{ Content, Status string }{Content: "界長い日本語プランの項目テスト", Status: "pending"})
+	for _, width := range []int{1, 2, 4, 5, 8, 20, 35, 100} {
+		for _, height := range []int{1, 4, 12} {
+			v := m.View(width, height, Palette{})
+			lines := strings.Split(v, "\n")
+			if len(lines) > height {
+				t.Fatalf("plan dialog width %d height %d overflow %q", width, height, v)
+			}
+			for _, line := range lines {
+				if got := ansi.StringWidth(line); got > width {
+					t.Fatalf("plan dialog width %d got %d: %q", width, got, line)
+				}
+			}
+		}
+	}
+}

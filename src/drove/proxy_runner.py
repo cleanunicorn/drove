@@ -8,6 +8,7 @@ import os
 import secrets
 import signal
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import uvicorn
@@ -43,6 +44,7 @@ async def serve_with_go_proxy(
     ready_event: asyncio.Event | None = None,
     bound_addr_out: list[str] | None = None,
     stop_event: asyncio.Event | None = None,
+    on_ready: Callable[[str], None] | None = None,
 ) -> None:
     """Start Python's private UDS control plane and spawn Go's drove-proxy in front of it.
 
@@ -119,6 +121,8 @@ async def serve_with_go_proxy(
 
             if bound_addr_out is not None:
                 bound_addr_out.append(bound)
+            if on_ready is not None:
+                on_ready(bound)
             if ready_event is not None:
                 ready_event.set()
 
@@ -194,6 +198,7 @@ def run_go_proxy_server(
     config: Config,
     *,
     config_path: Path | None = None,
+    on_ready: Callable[[str], None] | None = None,
 ) -> None:
     """Synchronous entry point used by ``drove server`` when Go proxy is selected."""
-    asyncio.run(serve_with_go_proxy(config, config_path=config_path))
+    asyncio.run(serve_with_go_proxy(config, config_path=config_path, on_ready=on_ready))

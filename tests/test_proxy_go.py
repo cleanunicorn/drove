@@ -128,6 +128,7 @@ async def test_go_proxy_end_to_end_sse_stats_and_observe(tmp_path: Path) -> None
     ready = asyncio.Event()
     stop = asyncio.Event()
     bound: list[str] = []
+    ready_callbacks: list[str] = []
 
     try:
         with patch("drove.proxy.ServerManager", return_value=mock_mgr):
@@ -138,9 +139,11 @@ async def test_go_proxy_end_to_end_sse_stats_and_observe(tmp_path: Path) -> None
                     ready_event=ready,
                     bound_addr_out=bound,
                     stop_event=stop,
+                    on_ready=ready_callbacks.append,
                 )
             )
             await asyncio.wait_for(ready.wait(), timeout=10.0)
+            assert ready_callbacks == bound
             base_url = f"http://{bound[0]}"
 
             async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
@@ -260,6 +263,7 @@ async def test_go_proxy_midstream_disconnect_releases_without_error(tmp_path: Pa
     ready = asyncio.Event()
     stop = asyncio.Event()
     bound: list[str] = []
+    ready_callbacks: list[str] = []
 
     try:
         with patch("drove.proxy.ServerManager", return_value=mock_mgr):
@@ -270,9 +274,11 @@ async def test_go_proxy_midstream_disconnect_releases_without_error(tmp_path: Pa
                     ready_event=ready,
                     bound_addr_out=bound,
                     stop_event=stop,
+                    on_ready=ready_callbacks.append,
                 )
             )
             await asyncio.wait_for(ready.wait(), timeout=10.0)
+            assert ready_callbacks == bound
             base_url = f"http://{bound[0]}"
 
             async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:

@@ -18,7 +18,7 @@ from rich.text import Text
 from typer.core import TyperCommand
 
 from drove.cli.logo import banner, render_banner
-from drove.cli.output import console, error, fields, heading, hint, section, table, warning
+from drove.cli.output import console, error, fields, heading, hint, info, section, table, warning
 from drove.logo import choose_style
 from drove.runtimes import diagnostic_binary
 
@@ -98,7 +98,11 @@ def _server_default(
         from drove.proxy_runner import run_go_proxy_server
 
         try:
-            run_go_proxy_server(config, config_path=cfg_path if cfg_path.exists() else None)
+            run_go_proxy_server(
+                config,
+                config_path=cfg_path if cfg_path.exists() else None,
+                on_ready=lambda addr: info(f"Go proxy listening on {addr}"),
+            )
         except (ProxyBinaryUnavailable, RuntimeError) as e:
             error(str(e))
             raise typer.Exit(code=1) from e

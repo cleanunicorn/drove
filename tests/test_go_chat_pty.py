@@ -6,6 +6,7 @@ import json
 import os
 import re
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -555,3 +556,110 @@ def test_go_chat_side_pane_resize_drag_does_not_leak_mouse_sequences(chat):
     chat.send("clean prompt\r")
     chat.expect("ReplyNumber1")
     assert chat.requests[-1]["messages"][-1]["content"] == "clean prompt"
+
+
+def test_go_chat_exit_displays_working_resume_command(tmp_path):
+    binary = Path(os.environ["DROVE_CHAT_BIN"])
+    assert binary.is_absolute() and binary.is_file()
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    sessions_dir = tmp_path / "sessions"
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "LANG": "C.UTF-8",
+        "TERM": "xterm-256color",
+        "DROVE_CONFIG": str(tmp_path / "config.toml"),
+        "DROVE_CHAT_BIN": str(binary),
+        "DROVE_CHAT_HISTORY_FILE": str(tmp_path / "history.json"),
+        "DROVE_SESSIONS_DIR": str(sessions_dir),
+        "DROVE_SNAPSHOTS": "false",
+        "DROVE_CHECK_UPDATES": "false",
+        "DROVE_CHAT_NOTIFY": "off",
+    }
+    cli = Path(sys.executable).with_name("drove")
+
+    def run_session(argv, prompt: str | None, expect_before_prompt: str | None = None) -> str:
+        master, slave = os.openpty()
+        try:
+            termios.tcsetwinsize(slave, (36, 120))
+            with subprocess.Popen(
+                argv,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+            ) as process:
+                os.close(slave)
+                slave = -1
+                term = Terminal(process, master, server, cwd)
+                try:
+                    if expect_before_prompt:
+                        term.expect(expect_before_prompt)
+                    term.expect("Message…")
+                    if prompt is not None:
+                        expected_reply = f"ReplyNumber{len(server.requests) + 1}"
+                        term.send(f"{prompt}\r")
+                        term.expect(expected_reply)
+                    term.send("\x11")  # Ctrl+Q
+                    deadline = time.monotonic() + 10
+                    tail = ""
+                    while True:
+                        if select.select([master], [], [], 0.1)[0]:
+                            try:
+                                chunk = os.read(master, 65536)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            tail += term.decoder.decode(chunk)
+                        elif process.poll() is not None or time.monotonic() >= deadline:
+                            break
+                    assert process.wait(timeout=10) == 0
+                    return tail
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+        finally:
+            os.close(master)
+            if slave >= 0:
+                os.close(slave)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        server.requests = []
+        server.release = threading.Event()
+        server.catalog_waiting = None
+        server.catalog_release = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+
+            # Quitting before sending a message leaves no resume command behind.
+            empty_tail = run_session([cli, "chat", "bench", "--endpoint", endpoint], prompt=None)
+            assert "Resume this session with:" not in CSI.sub("", empty_tail)
+
+            # Sending a message saves the session and prints a copy-pasteable resume command.
+            first_tail = run_session(
+                [cli, "chat", "bench", "--endpoint", endpoint], prompt="remember me"
+            )
+            saved = latest_session(sessions_dir, "bench", endpoint=endpoint)
+            assert saved is not None
+            after_alt = CSI.sub("", first_tail.partition("\x1b[?1049l")[2])
+            lines = [line.strip() for line in after_alt.splitlines() if line.strip()]
+            expected_cmd = f"drove chat --resume {saved.id} --endpoint {endpoint}"
+            assert "Resume this session with:" in lines
+            assert expected_cmd in lines
+
+            # Running that exact displayed command reopens the session with its history intact.
+            resume_argv = [str(cli), *shlex.split(expected_cmd)[1:]]
+            run_session(resume_argv, prompt="follow up", expect_before_prompt="remember me")
+            user_turns = [
+                m["content"] for m in server.requests[-1]["messages"] if m["role"] == "user"
+            ]
+            assert user_turns == ["remember me", "follow up"]
+        finally:
+            server.shutdown()
+            thread.join()

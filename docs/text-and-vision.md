@@ -82,6 +82,7 @@ See [Images in chat](./cli.md#images).
 drove chat                               # use the default model, or pick one
 drove chat qwen                          # use a specific local model
 drove chat --resume                      # resume the latest saved session
+drove chat --resume 20261220-163954      # resume a specific saved session by ID or prefix
 drove chat -s "You are a terse assistant."
 ```
 

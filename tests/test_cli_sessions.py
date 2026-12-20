@@ -136,15 +136,133 @@ def test_continue_with_model_narrows_and_reports_when_nothing_matches(
 
 @pytest.mark.parametrize(
     "flags,message",
-    [(["--continue", "--resume"], "--resume"), (["-c", "--system", "x"], "system prompt")],
+    [
+        (["--continue", "--resume"], "--resume"),
+        (["--continue", "--resume", "20260101-a"], "--resume"),
+        (["-c", "--system", "x"], "system prompt"),
+        (["--resume", "20260101-a", "--system", "x"], "system prompt"),
+        (["--resume", "20260101-a", "--json"], "--json needs -p"),
+    ],
 )
 def test_continue_rejects_conflicting_flags_before_lookup(flags: list[str], message: str) -> None:
     with (
         patch("drove.sessions.latest_session_in_directory") as latest,
+        patch("drove.sessions.find_session") as find,
         patch("drove.tui.go_transport.run_client") as run_client,
     ):
         result = CliRunner().invoke(app, ["chat", *flags])
     assert result.exit_code == 2, result.output
     assert message in _output(result)
     latest.assert_not_called()
+    find.assert_not_called()
     run_client.assert_not_called()
+
+
+# ── chat --resume ID ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "flag_builder",
+    [
+        lambda sid: ["--resume", sid],
+        lambda sid: ["-r", sid],
+        lambda sid: [f"--resume={sid}"],
+        lambda sid: ["--resume", sid[:16]],
+    ],
+)
+def test_resume_by_id_loads_exact_session_and_overrides_default_model(
+    tmp_path: Path, flag_builder
+) -> None:
+    older = _save(tmp_path, "model-a", "first chat", None, id="20260101-120000-older")
+    _save(tmp_path, "model-b", "newer chat", None, id="20260202-120000-newer")
+    config = _config(tmp_path, 'default_model = "configured-default"\n')
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=Path("/fake/drove-chat")),
+        patch("drove.cli.main._select_model_from_endpoint") as picker,
+        patch("drove.tui.go_transport.run_client") as run_client,
+    ):
+        result = CliRunner().invoke(
+            app, ["-c", str(config), "chat", *flag_builder(older.id), "-e", ENDPOINT]
+        )
+    assert result.exit_code == 0, result.output
+    picker.assert_not_called()
+    chat = run_client.call_args.args[0]
+    assert chat._session.id == older.id
+    assert chat._model == "model-a"
+
+
+def test_resume_by_id_with_model_narrows_ambiguous_id(tmp_path: Path) -> None:
+    first = Session("model-a", "20260101-120000-dup", [], endpoint=ENDPOINT)
+    second = Session("model-b", "20260101-120000-dup", [], endpoint=ENDPOINT)
+    for session in (first, second):
+        save_session(tmp_path / "sessions", session)
+    config = str(_config(tmp_path))
+
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=Path("/fake/drove-chat")),
+        patch("drove.tui.go_transport.run_client") as run_client,
+    ):
+        ambiguous = CliRunner().invoke(
+            app, ["-c", config, "chat", "--resume", "20260101-120000-dup", "-e", ENDPOINT]
+        )
+        assert ambiguous.exit_code == 1
+        assert "more than one" in _output(ambiguous)
+        run_client.assert_not_called()
+
+        narrowed = CliRunner().invoke(
+            app,
+            ["-c", config, "chat", "model-b", "--resume", "20260101-120000-dup", "-e", ENDPOINT],
+        )
+        assert narrowed.exit_code == 0, narrowed.output
+        assert run_client.call_args.args[0]._model == "model-b"
+
+
+def test_resume_by_id_rejects_other_endpoint_and_legacy_sessions(tmp_path: Path) -> None:
+    other = _save(tmp_path, "m", "elsewhere", None, endpoint="https://other.test")
+    legacy = _save(tmp_path, "m", "legacy", None, endpoint=None)
+    config = str(_config(tmp_path))
+
+    for session in (other, legacy):
+        with (
+            patch("drove.tui.go_transport.binary_path", return_value=Path("/fake/drove-chat")),
+            patch("drove.tui.go_transport.run_client") as run_client,
+        ):
+            result = CliRunner().invoke(
+                app, ["-c", config, "chat", "--resume", session.id, "-e", ENDPOINT]
+            )
+        assert result.exit_code == 1
+        assert "at this endpoint" in _output(result)
+        assert "/sessions" in _output(result)
+        run_client.assert_not_called()
+
+
+def test_resume_empty_value_does_not_fall_back_to_latest(tmp_path: Path) -> None:
+    _save(tmp_path, "m", "hello", None)
+    config = str(_config(tmp_path, 'default_model = "m"\n'))
+    for flag in (["--resume="], ["--resume", ""]):
+        with (
+            patch("drove.tui.go_transport.binary_path", return_value=Path("/fake/drove-chat")),
+            patch("drove.tui.go_transport.run_client") as run_client,
+        ):
+            result = CliRunner().invoke(app, ["-c", config, "chat", *flag, "-e", ENDPOINT])
+        assert result.exit_code == 1
+        out = _output(result)
+        assert "Pass a session id" in out
+        assert "omit the value" in out
+        run_client.assert_not_called()
+
+
+def test_resume_flag_before_model_name_remains_compatible(tmp_path: Path) -> None:
+    saved = _save(tmp_path, "org/model:Q4_K_M", "saved chat", None)
+    config = str(_config(tmp_path))
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=Path("/fake/drove-chat")),
+        patch("drove.tui.go_transport.run_client") as run_client,
+    ):
+        result = CliRunner().invoke(
+            app, ["-c", config, "chat", "-r", "org/model:Q4_K_M", "-e", ENDPOINT]
+        )
+    assert result.exit_code == 0, result.output
+    chat = run_client.call_args.args[0]
+    assert chat._session.id == saved.id
+    assert chat._model == "org/model:Q4_K_M"

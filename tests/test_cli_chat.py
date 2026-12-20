@@ -337,3 +337,248 @@ def test_chat_rejects_removed_ui_flag_and_ignores_env(monkeypatch, go_chat) -> N
     monkeypatch.setenv("DROVE_CHAT_UI", "python")
     chat = go_chat("chat", "specific")
     assert chat._model == "specific"
+
+
+def test_chat_exit_prints_resume_command_only_when_session_is_saved(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from drove.sessions import save_session
+
+    sessions_dir = tmp_path / "sessions"
+    config = tmp_path / "config.toml"
+    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
+    monkeypatch.setenv("DROVE_CONFIG", str(config))
+    binary = tmp_path / "drove-chat"
+
+    # Unsaved empty session prints nothing on exit.
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=binary),
+        patch("drove.tui.go_transport.run_client"),
+    ):
+        empty = CliRunner().invoke(app, ["chat", "specific"])
+    assert empty.exit_code == 0
+    assert empty.stdout == ""
+
+    # Saved session prints a copy-pasteable resume command on exit.
+    saved_id = ""
+
+    def simulate_turn(chat: GoChat, _binary: Path) -> None:
+        nonlocal saved_id
+        chat.session.messages.append({"role": "user", "content": "hi"})
+        save_session(sessions_dir, chat.session)
+        saved_id = chat.session.id
+
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=binary),
+        patch("drove.tui.go_transport.run_client", side_effect=simulate_turn),
+    ):
+        saved = CliRunner().invoke(app, ["chat", "specific"])
+    assert saved.exit_code == 0
+    assert saved.stdout.splitlines() == [
+        "Resume this session with:",
+        f"drove chat --resume {saved_id}",
+    ]
+
+
+def test_chat_exit_omits_resume_command_when_active_session_was_deleted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from drove.sessions import delete_session, new_session, save_session
+
+    sessions_dir = tmp_path / "sessions"
+    config = tmp_path / "config.toml"
+    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
+    monkeypatch.setenv("DROVE_CONFIG", str(config))
+    existing = new_session("specific", endpoint="http://127.0.0.1:8080")
+    existing.messages.append({"role": "user", "content": "bye"})
+    save_session(sessions_dir, existing)
+
+    def delete_during_run(chat: GoChat, _binary: Path) -> None:
+        assert delete_session(sessions_dir, chat.session) is True
+
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=tmp_path / "drove-chat"),
+        patch("drove.tui.go_transport.run_client", side_effect=delete_during_run),
+    ):
+        result = CliRunner().invoke(app, ["chat", "--resume", existing.id])
+    assert result.exit_code == 0
+    assert result.stdout == ""
+
+
+def test_chat_exit_follows_forked_or_relocated_session_id(tmp_path: Path, monkeypatch) -> None:
+    from drove.sessions import fork_session, relocate_session, save_session
+
+    sessions_dir = tmp_path / "sessions"
+    config = tmp_path / "config.toml"
+    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
+    monkeypatch.setenv("DROVE_CONFIG", str(config))
+    final_id = ""
+
+    def fork_and_relocate(chat: GoChat, _binary: Path) -> None:
+        nonlocal final_id
+        chat.session.messages.append({"role": "user", "content": "start"})
+        save_session(sessions_dir, chat.session)
+        fork = fork_session(chat.session, sessions_dir)
+        save_session(sessions_dir, fork)
+        relocate_session(sessions_dir, fork, "other-model")
+        chat._session = fork
+        final_id = fork.id
+
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=tmp_path / "drove-chat"),
+        patch("drove.tui.go_transport.run_client", side_effect=fork_and_relocate),
+    ):
+        result = CliRunner().invoke(app, ["chat", "specific"])
+    assert result.exit_code == 0
+    assert result.stdout.splitlines() == [
+        "Resume this session with:",
+        f"drove chat --resume {final_id}",
+    ]
+
+
+def test_chat_exit_preserves_connection_and_config_flags_without_leaking_secrets(
+    tmp_path: Path,
+) -> None:
+    from drove.sessions import save_session
+
+    sessions_dir = tmp_path / "sessions"
+    cfg_dir = tmp_path / "my config"
+    cfg_dir.mkdir()
+    config = cfg_dir / "config.toml"
+    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
+    binary = tmp_path / "drove-chat"
+    saved_ids: list[str] = []
+
+    def save_on_run(chat: GoChat, _binary: Path) -> None:
+        chat.session.messages.append({"role": "user", "content": "hi"})
+        save_session(sessions_dir, chat.session)
+        saved_ids.append(chat.session.id)
+
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=binary),
+        patch("drove.tui.go_transport.run_client", side_effect=save_on_run),
+    ):
+        remote = CliRunner().invoke(
+            app,
+            [
+                "--config",
+                str(config),
+                "chat",
+                "specific",
+                "--endpoint",
+                "https://user:topsecret@example.test/v1/",
+                "--api-key",
+                "sk-live-secret",
+                "--dangerously-skip-permissions",
+                "--accept-edits",
+                "--plan",
+            ],
+        )
+        custom_host = CliRunner().invoke(
+            app,
+            [
+                "-c",
+                str(config),
+                "chat",
+                "specific",
+                "--host",
+                "10.0.0.5",
+                "--port",
+                "9090",
+            ],
+        )
+
+    assert remote.exit_code == 0, remote.output
+    assert remote.stdout.splitlines() == [
+        "Resume this session with:",
+        f"drove --config '{config}' chat --resume {saved_ids[0]} --endpoint https://example.test",
+    ]
+    assert "topsecret" not in remote.output
+    assert "sk-live-secret" not in remote.output
+    assert "dangerously-skip-permissions" not in remote.output
+    assert "--accept-edits" not in remote.output
+    assert "--plan" not in remote.output
+
+    assert custom_host.exit_code == 0, custom_host.output
+    assert custom_host.stdout.splitlines() == [
+        "Resume this session with:",
+        f"drove --config '{config}' chat --resume {saved_ids[1]} --host 10.0.0.5 --port 9090",
+    ]
+
+
+def test_chat_exit_still_prints_resume_command_after_upgrade_and_skips_on_client_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from drove.sessions import new_session, save_session
+    from drove.tui.go_transport import ClientError
+
+    sessions_dir = tmp_path / "sessions"
+    config = tmp_path / "config.toml"
+    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
+    monkeypatch.setenv("DROVE_CONFIG", str(config))
+    binary = tmp_path / "drove-chat"
+    order: list[str] = []
+
+    def request_upgrade(chat: GoChat, _binary: Path) -> None:
+        chat.session.messages.append({"role": "user", "content": "hi"})
+        save_session(sessions_dir, chat.session)
+        chat.upgrade_requested = True
+
+    def fake_upgrade() -> None:
+        order.append("upgrade")
+
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=binary),
+        patch("drove.tui.go_transport.run_client", side_effect=request_upgrade),
+        patch("drove.cli.main.upgrade", side_effect=fake_upgrade),
+    ):
+        upgraded = CliRunner().invoke(app, ["chat", "specific"])
+    assert upgraded.exit_code == 0
+    assert order == ["upgrade"]
+    assert "Resume this session with:" in upgraded.stdout
+    assert "drove chat --resume " in upgraded.stdout
+
+    # ClientError on a resumed session must report the error without a resume hint.
+    saved = new_session("specific", endpoint="http://127.0.0.1:8080")
+    save_session(sessions_dir, saved)
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=binary),
+        patch("drove.tui.go_transport.run_client", side_effect=ClientError("boom")),
+    ):
+        failed = CliRunner().invoke(app, ["chat", "--resume", saved.id])
+    assert failed.exit_code == 1
+    assert "Resume this session with:" not in failed.output
+
+
+def test_chat_exit_does_not_hard_wrap_long_resume_command(tmp_path: Path) -> None:
+    from drove.sessions import save_session
+
+    sessions_dir = tmp_path / "sessions"
+    long_dir = tmp_path / ("nested-directory-" * 5)
+    long_dir.mkdir(parents=True)
+    config = long_dir / "config.toml"
+    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
+    saved_id = ""
+
+    def save_on_run(chat: GoChat, _binary: Path) -> None:
+        nonlocal saved_id
+        save_session(sessions_dir, chat.session)
+        saved_id = chat.session.id
+
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=tmp_path / "drove-chat"),
+        patch("drove.tui.go_transport.run_client", side_effect=save_on_run),
+    ):
+        result = CliRunner().invoke(
+            app,
+            ["--config", str(config), "chat", "specific", "-e", "https://api.example.test/v1"],
+            env={"COLUMNS": "50"},
+        )
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert len(lines) == 2
+    assert lines[0] == "Resume this session with:"
+    assert (
+        lines[1]
+        == f"drove --config {config} chat --resume {saved_id} --endpoint https://api.example.test"
+    )

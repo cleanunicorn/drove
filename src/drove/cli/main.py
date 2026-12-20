@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shlex
 import sys
 from importlib.metadata import version as _package_version
 from pathlib import Path
@@ -10,7 +11,8 @@ from typing import TYPE_CHECKING, Annotated, NoReturn
 
 import click
 import typer
-from typer.core import TyperGroup
+from rich.text import Text
+from typer.core import TyperCommand, TyperGroup
 
 from drove.cli.completions import completions_app
 from drove.cli.doctor import doctor, tune
@@ -108,6 +110,7 @@ def _root(
         return
     try:
         ctx.obj["config_path"] = resolve_config_path(config_file)
+        ctx.obj["config_file"] = config_file
     except ConfigError as exc:
         _exit_config_error(exc)
     # `config` and `init` load on their own terms, so they can repair or replace a
@@ -275,7 +278,119 @@ def _coerce(annotation: object, raw: str) -> object:
     return raw
 
 
-@app.command()
+_RESUME_LATEST = "\x00"
+
+
+class _ChatCommand(TyperCommand):
+    """Allow ``--resume`` / ``-r`` as a bare flag (latest) or with a session ID."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        value_opts: set[str] = set()
+        for param in self.params:
+            if isinstance(param, click.Option) and not param.is_flag and param.name != "resume":
+                value_opts.update(param.opts)
+                value_opts.update(param.secondary_opts)
+
+        out: list[str] = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--":
+                out.extend(args[i:])
+                break
+            if arg in value_opts:
+                out.append(arg)
+                if i + 1 < len(args):
+                    out.append(args[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if arg in ("--resume", "-r"):
+                out.append(arg)
+                if i + 1 >= len(args) or args[i + 1].startswith("-"):
+                    out.append(_RESUME_LATEST)
+                    i += 1
+                else:
+                    out.append(args[i + 1])
+                    i += 2
+                continue
+            out.append(arg)
+            i += 1
+        return super().parse_args(ctx, out)
+
+
+def _resolve_resume_by_id(
+    sessions_dir: Path,
+    ref: str,
+    *,
+    model: str | None,
+    endpoint: str,
+    headless: bool,
+) -> Session:
+    """Resolve an explicit ``--resume ID`` reference, or report why it failed and exit."""
+    from drove.sessions import SessionLookupError, find_session, latest_session
+
+    try:
+        return find_session(sessions_dir, ref, model=model, endpoint=endpoint)
+    except SessionLookupError as exc:
+        # Preserve backwards compatibility with ``drove chat -r MODEL`` (flag before model).
+        if not exc.ambiguous and model is None and ref.strip():
+            fallback = latest_session(sessions_dir, ref.strip(), endpoint=endpoint)
+            if fallback is not None:
+                return fallback
+        if exc.ambiguous:
+            next_step = "Pass more of the session id, or pass MODEL to narrow the match."
+        elif not ref.strip():
+            next_step = (
+                "Pass a session id (from /info or chat exit), or omit the value to resume the "
+                "latest session."
+            )
+        elif headless:
+            next_step = "Run without --resume to start a new conversation."
+        else:
+            next_step = (
+                "Start without --resume, pass --endpoint if it belongs to another endpoint, "
+                "or use /sessions."
+            )
+        if headless:
+            error(str(exc), next_step=next_step)
+            raise typer.Exit(2) from None
+        warning(str(exc), next_step=next_step)
+        raise typer.Exit(1) from None
+
+
+def _chat_resume_command(
+    session_id: str,
+    *,
+    config_file: Path | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    endpoint: str | None = None,
+) -> str:
+    """Build the shell command that reopens *session_id* at the same endpoint."""
+    parts = ["drove"]
+    if config_file is not None:
+        parts.extend(["--config", str(config_file)])
+    parts.extend(["chat", "--resume", session_id])
+    if endpoint is not None:
+        parts.extend(["--endpoint", endpoint])
+    else:
+        if host is not None:
+            parts.extend(["--host", host])
+        if port is not None:
+            parts.extend(["--port", str(port)])
+    return shlex.join(parts)
+
+
+def _print_resume_command(command: str) -> None:
+    """Print the resume command after leaving the interactive chat screen."""
+    out = console()
+    out.print(Text("Resume this session with:", style="dim"))
+    out.print(Text(command), soft_wrap=True)
+
+
+@app.command(cls=_ChatCommand)
 def chat(
     ctx: typer.Context,
     model: Annotated[
@@ -296,8 +411,17 @@ def chat(
     ] = None,
     system: Annotated[str | None, typer.Option("--system", "-s", help="System prompt.")] = None,
     resume: Annotated[
-        bool, typer.Option("--resume", "-r", help="Resume the model's latest saved session.")
-    ] = False,
+        str | None,
+        typer.Option(
+            "--resume",
+            "-r",
+            metavar="[ID]",
+            help=(
+                "Resume the model's latest saved session, or a specific saved session "
+                "by ID (or unique prefix)."
+            ),
+        ),
+    ] = None,
     continue_: Annotated[
         bool,
         typer.Option(
@@ -370,15 +494,22 @@ def chat(
     """
     from drove.cli.tui_logging import textual_logging
     from drove.project_context import discover_project_context
-    from drove.sessions import latest_session, latest_session_in_directory, session_endpoint
+    from drove.sessions import (
+        latest_session,
+        latest_session_in_directory,
+        session_endpoint,
+        session_exists,
+    )
     from drove.tui.go_client import GoChat
 
     config = ctx.obj["config"]
+    resume_requested = resume is not None
+    resume_latest = resume == _RESUME_LATEST
 
-    if resume and continue_:
+    if resume_requested and continue_:
         error(
             "--continue cannot be combined with --resume.",
-            next_step="Use --continue for this directory's chat, or --resume for the model's.",
+            next_step="Use --continue for this directory's chat, or --resume for a saved session.",
         )
         raise typer.Exit(2)
     if continue_ and system is not None:
@@ -387,11 +518,14 @@ def chat(
             next_step="Omit --system to continue, or omit --continue to start a new conversation.",
         )
         raise typer.Exit(2)
-    if resume and system is not None:
+    if resume_requested and system is not None:
         error(
             "--system cannot be combined with --resume; the saved system prompt is preserved.",
             next_step="Omit --system to resume, or omit --resume to start a new conversation.",
         )
+        raise typer.Exit(2)
+    if json_output and task is None:
+        error("--json needs -p TASK.", next_step="Run drove chat MODEL -p TASK --json.")
         raise typer.Exit(2)
 
     if endpoint:
@@ -431,12 +565,18 @@ def chat(
             )
             raise typer.Exit(1)
         model = resume_session.model
+    elif resume is not None and not resume_latest:
+        resume_session = _resolve_resume_by_id(
+            config.sessions_dir,
+            resume,
+            model=model,
+            endpoint=endpoint_identity,
+            headless=task is not None,
+        )
+        model = resume_session.model
 
     if model is None:
         model = config.default_model
-    if json_output and task is None:
-        error("--json needs -p TASK.", next_step="Run drove chat MODEL -p TASK --json.")
-        raise typer.Exit(2)
     if task is not None:
         _chat_headless(
             config,
@@ -446,7 +586,7 @@ def chat(
             task=task,
             api_key=api_key,
             system=system,
-            resume=resume,
+            resume=resume_latest,
             continued=resume_session,
             skip_permissions=dangerously_skip_permissions,
             accept_edits=accept_edits,
@@ -475,7 +615,7 @@ def chat(
         if model is None:
             raise typer.Exit()
 
-    if resume:
+    if resume_latest:
         resume_session = latest_session(config.sessions_dir, model, endpoint=endpoint_identity)
         if resume_session is None:
             warning(
@@ -531,8 +671,25 @@ def chat(
                 ),
             )
             raise typer.Exit(1) from None
+    resume_command = (
+        _chat_resume_command(
+            tui.session.id,
+            config_file=ctx.obj.get("config_file"),
+            host=host,
+            port=port,
+            endpoint=endpoint_identity if endpoint else None,
+        )
+        if session_exists(config.sessions_dir, tui.session)
+        else None
+    )
     if tui.upgrade_requested is True:
-        upgrade()
+        try:
+            upgrade()
+        finally:
+            if resume_command is not None:
+                _print_resume_command(resume_command)
+    elif resume_command is not None:
+        _print_resume_command(resume_command)
 
 
 def _chat_headless(

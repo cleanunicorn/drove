@@ -1,11 +1,30 @@
-# Moving Drove Chat to Go
+# Drove Chat in Go
 
 [Docs](./README.md) · [Chat controls](../go/chat/README.md#controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
-Interactive `drove chat` and its startup model picker now use Go by default
-on Linux and macOS. **Your saved conversations and configuration work in
-both interfaces.** You can switch between Go and Python (Textual) without
-converting files, downloading models again or restarting the server.
+Interactive `drove chat` and its startup model picker use Go exclusively on
+Linux and macOS. The legacy Python (Textual) chat frontend has been removed.
+**Your existing saved conversations and configuration continue to work without
+changes.** You do not need to convert files, download models again, or restart
+the server.
+
+## Go requirement
+
+Interactive `drove chat` requires **Go 1.25 or newer** locally to compile the
+bundled Go terminal client from source.
+
+- During `make install`, drove checks for Go 1.25+. If Go is missing or older,
+  `make install` asks whether to install it now (via Homebrew on macOS when
+  available, or an official SHA-256-verified archive from `go.dev` installed
+  under `~/.local/share/drove/go` with symlinks in `~/.local/bin`) and then
+  builds the chat client.
+- To install or upgrade Go separately at any time, run `make install-go` (use
+  `GO_FORCE=1` to upgrade an existing Go 1.25+ install) or install from
+  [go.dev/dl](https://go.dev/dl/).
+- For non-interactive installs, pass `DROVE_INSTALL_GO=1` to install Go
+  automatically or `DROVE_INSTALL_GO=0` to skip it.
+- [Headless chat](./cli.md#headless-chat) (`drove chat -p`), `drove serve`,
+  `drove observe`, and `drove models download` do not require Go.
 
 ## Upgrade an existing installation
 
@@ -15,11 +34,9 @@ converting files, downloading models again or restarting the server.
 2. Use your usual [upgrade method](./operations.md#upgrade-drove).
    `drove upgrade` tracks GitHub's default branch. To stay on a particular
    checkout, run `drove upgrade --repo "$PWD"` or `make install` from its
-   root. If you tried the preview client, [check for overrides](#updating-a-standalone-client)
-   before launching chat.
-3. Return to the directory where you started your conversation and run
-   the following in an interactive terminal. If you used `--endpoint`,
-   pass the same endpoint again.
+   root. If you installed a standalone client earlier,
+   [check for overrides](#updating-a-standalone-client) before launching chat.
+3. Return to the directory where you started your conversation and run:
 
    ```sh
    drove chat --continue
@@ -29,70 +46,50 @@ converting files, downloading models again or restarting the server.
    using its original model. To choose another conversation, start
    `drove chat` and use `/sessions`.
 
-The Python package includes the matching Go sources. With Go 1.25 or
-newer available, `make install` normally builds the client during setup.
-Direct uv installs and `drove upgrade` build it on the first interactive
-launch if needed. That build may download Go modules. Subsequent launches
-reuse `~/.cache/drove/chat/` until the platform or bundled sources change.
+The Python package includes the matching Go sources. With Go 1.25 or newer
+available, `make install` builds the client during setup. Direct uv installs
+and `drove upgrade` build it on the first interactive launch if needed. That
+first build may download Go modules. Subsequent launches reuse
+`~/.cache/drove/chat/` until the platform or bundled sources change.
 
-## Verify the switch
+## Verify the setup
 
-Press **Ctrl+P** in the Go composer to open the command palette and
-**Esc** to close it. Try **Conversation outline** in a resumed chat or
-**Live inference dashboard** during a reply. To require Go for one launch,
-run `drove chat --ui go` or `drove chat --ui go --continue`.
-See the [Go controls](../go/chat/README.md#controls)
-for shortcuts, approvals and the expanded code viewer. Terminal wrapping,
-syntax colors and key handling can differ from Textual.
+Run `drove doctor` and check **Go (drove chat)** under **Backends**. Inside
+`drove chat`, press **Ctrl+P** to open the command palette and **Esc** to
+close it. See the [Go controls](../go/chat/README.md#controls) for shortcuts,
+approvals, and the expanded code viewer.
 
-With the default settings, if no client is available and the build fails,
-Drove warns and opens Python. Explicit `--ui go` or `DROVE_CHAT_UI=go`
-turns that warning into an error. An invalid override, incompatible client
-or disconnect also stops the launch or session. Drove never retries a
-started turn in another interface. Check saved messages and workspace
+If no client binary exists and Go 1.25+ is missing or the build fails,
+`drove chat` exits with instructions to run `make install-go`. An invalid
+`DROVE_CHAT_BIN` override, incompatible client, or disconnect stops the
+launch or session without replaying work. Check saved messages and workspace
 changes before resending an interrupted request.
-
-## Switch back to Python
-
-To reopen the same saved conversation in Textual, quit and run this in the
-same directory with the same endpoint.
-
-```sh
-drove chat --ui python --continue
-```
-
-Omit `--continue` for a new conversation. To keep using Python and skip
-the Go build, set `export DROVE_CHAT_UI=python` in your shell profile.
-The `--ui` flag overrides that setting for one run. Remove the export and
-run `unset DROVE_CHAT_UI` to restore the default with automatic fallback.
 
 ## Updating a standalone client
 
-If you installed an early Go build, upgrading Drove can leave that copy
-in use. When Go is selected, Drove checks these locations in order.
+If you installed a standalone Go build earlier, upgrading Drove can leave
+that copy in use. Drove checks these locations in order:
 
 1. `DROVE_CHAT_BIN`, which must be an absolute path to a trusted executable.
    An empty value is invalid. Use `unset DROVE_CHAT_BIN` to clear it.
 2. An executable at `~/.local/bin/drove-chat`.
 3. The cached or newly built client from the installed package.
 
-For automatic updates, clear the override and move any standalone copy
-out of the second location. To maintain a standalone copy, run
+For automatic updates, clear the override and remove any standalone copy at
+`~/.local/bin/drove-chat`. To maintain a standalone copy, run
 `make install-go-chat` from the checkout matching the installed Python
-package. If you set a custom path, update that executable or clear the
-override too. The client displays conversation contents and handles tool
-approval prompts, so use only a build you trust.
+package. The client displays conversation contents and handles tool approval
+prompts, so use only a build you trust.
 
 ## What moved and why
 
 Go handles terminal input and rendering. In the [Linux streaming benchmark](./proposals/2026-12-19-tui-benchmark.md#integrated-go-client),
 95th-percentile key latency during a 9.6-second simulated reply fell from
-75.2 ms to 16.7 ms. Textual echoed idle keystrokes faster. The benchmark
-excluded model inference and first-time compilation.
+75.2 ms to 16.7 ms.
 
 The [Python controller](./architecture.md#interactive-chat) still owns model
-requests, tools, permission checks, snapshots and session storage.
-[Headless chat](./cli.md#headless-chat), the server, the observer and the
+requests, tools, permission checks, snapshots, and session storage.
+[Headless chat](./cli.md#headless-chat), the server, the observer, and the
 download picker need no Go client.
 
 The [model inventory experiment](../go/README.md) is independent.
@@ -100,5 +97,4 @@ The [model inventory experiment](../go/README.md) is independent.
 configured, `DROVE_INVENTORY_IMPL=compare` checks both readers and shows
 the Python result. `DROVE_INVENTORY_IMPL=go` tries Go and falls back to
 Python if the read fails. Run `unset DROVE_INVENTORY_IMPL DROVE_GO_HELPER`
-to restore the default. Each [future port](./proposals/2026-12-19-go-inventory.md#boundaries-for-future-ports)
-has its own benchmark, compatibility checks and rollback decision.
+to restore the default.

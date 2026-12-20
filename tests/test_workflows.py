@@ -43,13 +43,24 @@ def test_check_job_runs_every_quality_command_in_order() -> None:
 
 
 def test_check_job_steps_are_blocking() -> None:
-    job = load("check.yml")["jobs"]["check"]
-    assert not job.get("continue-on-error", False)
-    # A job-level condition would skip the whole check, leaving no red status.
-    assert "if" not in job
-    for step in job["steps"]:
-        assert not step.get("continue-on-error", False), step.get("name")
-        assert "if" not in step, step.get("name")
+    jobs = load("check.yml")["jobs"]
+    for job_name in ("check", "go-chat"):
+        job = jobs[job_name]
+        assert not job.get("continue-on-error", False), job_name
+        # A job-level condition would skip the whole check, leaving no red status.
+        assert "if" not in job, job_name
+        for step in job["steps"]:
+            assert not step.get("continue-on-error", False), f"{job_name}:{step.get('name')}"
+            assert "if" not in step, f"{job_name}:{step.get('name')}"
+
+
+def test_go_chat_job_builds_and_tests_go_frontend() -> None:
+    job = load("check.yml")["jobs"]["go-chat"]
+    runs = "\n".join(step["run"] for step in job["steps"] if "run" in step)
+    assert "go vet ./..." in runs
+    assert "go test -race ./..." in runs
+    assert "make build-go-chat" in runs
+    assert "tests/test_go_chat_*.py" in runs
 
 
 def test_check_job_uses_project_python() -> None:

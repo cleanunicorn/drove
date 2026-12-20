@@ -1,50 +1,45 @@
 """The side pane: F2 and /pane toggle it, wide terminals only, remembered, labelled gauge."""
 
+from __future__ import annotations
+
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
 import httpx
 import pytest
-from textual.widgets import Label, TextArea
 
 from drove.config import load_config
-from drove.tui import ChatApp
+from drove.sessions import PlanItem, ToolStats
+from drove.tui import GoChat, TerminalSize
 from drove.tui.pane import (
     PANE_MIN_WIDTH,
     PaneState,
-    SidePane,
     gauge_bar,
     middle_truncate,
 )
 from drove.tui.stream import stream_chat_events
+from tests.chat_helpers import answer, idle, notes, open_dialog, shutdown_chat, submit, toasts
 
 WIDE = (140, 32)
 NARROW = (100, 32)
 
 
-def chat_app(tmp_path: Path, config_path: Path | None = None) -> ChatApp:
-    return ChatApp("http://localhost:8080", "unsloth/Some-Model-GGUF:Q4_K_M", tmp_path, config_path)
+def chat_app(tmp_path: Path, config_path: Path | None = None) -> GoChat:
+    return GoChat("http://localhost:8080", "unsloth/Some-Model-GGUF:Q4_K_M", tmp_path, config_path)
 
 
-def pane(app: ChatApp) -> SidePane:
-    return app.query_one(SidePane)
-
-
-def text(app: ChatApp, selector: str) -> str:
-    return app.query_one(selector, Label).render().plain
-
-
-def notes(app: ChatApp) -> str:
-    return "\n".join(
-        label.render().plain for label in app.query(".system-note .message-body").results(Label)
-    )
-
-
-async def settle(pilot) -> None:
-    for _ in range(3):
-        await pilot.pause()
+@asynccontextmanager
+async def running(chat: GoChat, *, size: tuple[int, int] = WIDE):
+    chat.terminal = TerminalSize(*size)
+    await chat.start()
+    await idle(chat)
+    try:
+        yield chat
+    finally:
+        await shutdown_chat(chat)
 
 
 def test_gauge_bar_fills_to_an_eighth_of_a_cell():
@@ -68,116 +63,118 @@ def test_metrics_fit_large_totals_and_distinguish_partial_reports():
     state = PaneState(
         model="m", generated="≥ 123,456,789 tok", speed="3.0 chunks/s received", since_fork=True
     )
-    rows = state.metrics().plain.splitlines()
+    rows = state.metrics().splitlines()
     assert len(rows) == 2 and all(len(row) == 30 for row in rows)
     assert rows[0].startswith("Since fork") and rows[0].endswith("≥ 123,456,789 tok")
     assert rows[1].endswith("3.0 chunks/s received")
     state.speed = None
-    assert state.metrics().plain.endswith("—")
+    assert state.metrics().endswith("—")
 
 
-async def test_stats_fit_a_wide_terminal_and_move_to_the_strip_when_hidden(tmp_path):
+async def test_stats_populate_pane_state_and_toggle_on_wide_terminal(tmp_path):
     app = chat_app(tmp_path)
-    async with app.run_test(size=(132, 30)) as pilot:
+    async with running(app, size=(132, 30)):
         app._session.name = "Retry rate-limited uploads"
         app._session.generation.record(12533)
         app._last_gen_tps = 46.2
         app._set_context_length(32768)
         app._record_usage({"prompt_tokens": 24832, "completion_tokens": 128})
+        app._last_files = 2
         app._update_status()
-        await settle(pilot)
-        assert "12,533 tok" in text(app, "#session-rate")
-        assert "46.2 tok/s" in text(app, "#session-rate")
-        await pilot.press("f2")
+        frame = app.frame()
+        assert frame["ShowPane"] is False
+        assert frame["Pane"]["generated"] == "12,533 tok"
+        assert frame["Pane"]["speed"] == "46.2 tok/s"
+        assert frame["Pane"]["files"] == 2
+
+        await app.handle({"Kind": "pane"})
+        frame = app.frame()
+        assert frame["ShowPane"] is True
+        assert frame["Dialog"] is None
         state = app._pane_state()
-        state.last_reply_at = "14:09:25"
-        state.ttft = "0.63s"
-        state.completion_tokens = 128
-        state.files = 2
-        pane(app).show(state)
-        await settle(pilot)
-        assert not app.query_one("#session-strip").display
-        assert text(app, "#pane-metrics").splitlines()[1].split() == [
+        assert state.metrics().splitlines()[1].split() == [
             "12,533",
             "tok",
             "46.2",
             "tok/s",
         ]
-        assert app.query_one("#pane-metrics").region.bottom <= app.query_one("#pane-gauge").region.y
-        assert pane(app).max_scroll_y == 0
+        workspace = state.workspace()
+        assert "Last turn files" in workspace and workspace.splitlines()[0].endswith("2")
 
 
 async def test_pane_is_hidden_by_default_and_f2_shows_it_on_wide_terminals(tmp_path):
     app = chat_app(tmp_path)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        assert not pane(app).display
-        await pilot.press("f2")
-        await settle(pilot)
-        assert pane(app).display
-        assert pane(app).region.width == 34
-        assert pane(app).region.right == app.size.width
-        # Typing still goes to the composer: the pane never takes focus.
-        assert isinstance(app.focused, TextArea)
-        await pilot.press("f2")
-        await settle(pilot)
-        assert not pane(app).display
+    async with running(app, size=WIDE):
+        assert app.frame()["ShowPane"] is False
+        assert not app._pane_wanted
+        await app.handle({"Kind": "pane"})
+        frame = app.frame()
+        assert frame["ShowPane"] is True
+        assert app._pane_wanted
+        assert frame["Dialog"] is None
+        await app.handle({"Kind": "pane"})
+        frame = app.frame()
+        assert frame["ShowPane"] is False
+        assert not app._pane_wanted
 
 
 async def test_narrow_terminal_keeps_a_wanted_pane_hidden_until_it_widens(tmp_path):
     app = chat_app(tmp_path)
-    async with app.run_test(size=NARROW) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        assert app._pane_wanted and not pane(app).display
-        toasts = " ".join(str(n.message) for n in app._notifications)
-        assert f"appears at {PANE_MIN_WIDTH}+ columns" in toasts
-        assert "this terminal has 100" in toasts
+    async with running(app, size=NARROW):
+        frame = await submit(app, "/pane on")
+        assert app._pane_wanted and frame["ShowPane"] is True
+        toast_text = " ".join(toasts(frame))
+        assert f"appears at {PANE_MIN_WIDTH}+ columns" in toast_text
+        assert "this terminal has 100" in toast_text
         # A toast, not a transcript note, so it never lands inside a reply.
-        assert "Side pane" not in notes(app)
-        await pilot.resize_terminal(*WIDE)
-        await settle(pilot)
-        assert pane(app).display
-        await pilot.resize_terminal(*NARROW)
-        await settle(pilot)
-        assert not pane(app).display and app._pane_wanted
+        assert not any("Side pane" in n for n in notes(app))
+
+        # F2 on a narrow terminal opens Session stats without changing the pane preference.
+        await app.handle({"Kind": "pane"})
+        dialog = app.frame()["Dialog"]
+        assert dialog is not None
+        assert dialog["Kind"] == "details" and dialog["Title"] == "Session stats"
+        assert app._pane_wanted
+        await answer(app, dialog, "")
+
+        # Widening switches F2 back to toggling the live side pane.
+        await app.handle({"Kind": "resize", "Value": f"{WIDE[0]}x{WIDE[1]}"})
+        assert app.size.width == WIDE[0] and app._pane_wanted
+        await app.handle({"Kind": "pane"})
+        frame = app.frame()
+        assert not app._pane_wanted and frame["ShowPane"] is False and frame["Dialog"] is None
+        await app.handle({"Kind": "pane"})
+        await app.handle({"Kind": "resize", "Value": f"{NARROW[0]}x{NARROW[1]}"})
+        assert app.size.width == NARROW[0] and app._pane_wanted
 
 
 async def test_pane_command_toggles_and_rejects_other_arguments(tmp_path):
     app = chat_app(tmp_path)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane")
-        await settle(pilot)
-        assert pane(app).display
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        assert pane(app).display
-        await app._dispatch_command("/pane off")
-        await settle(pilot)
-        assert not pane(app).display
-        app.query_one("#user-input", TextArea).text = "/pane wide"
-        await pilot.press("enter")
-        await settle(pilot)
-        assert "Use /pane to toggle the side pane, or /pane on or /pane off." in notes(app)
-        assert not pane(app).display
+    async with running(app, size=WIDE):
+        frame = await submit(app, "/pane")
+        assert app._pane_wanted and frame["ShowPane"] is True
+        frame = await submit(app, "/pane on")
+        assert app._pane_wanted and frame["ShowPane"] is True
+        frame = await submit(app, "/pane off")
+        assert not app._pane_wanted and frame["ShowPane"] is False
+        await submit(app, "/pane wide")
+        assert "Use /pane to toggle the side pane, or /pane on or /pane off." in notes(app)[-1]
+        assert not app._pane_wanted
 
 
 async def test_pane_choice_is_saved_and_restored(tmp_path):
     config_path = tmp_path / "config.toml"
     app = chat_app(tmp_path, config_path)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await pilot.press("f2")
-        await settle(pilot)
+    async with running(app, size=WIDE):
+        await app.handle({"Kind": "pane"})
+        assert app._pane_wanted
     assert load_config(config_path).tui_side_pane is True
 
     again = chat_app(tmp_path, config_path)
-    async with again.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        assert pane(again).display
-        await again._dispatch_command("/pane off")
+    async with running(again, size=WIDE):
+        assert again._pane_wanted and again.frame()["ShowPane"] is True
+        await submit(again, "/pane off")
+        assert not again._pane_wanted
     assert load_config(config_path).tui_side_pane is False
 
 
@@ -193,44 +190,31 @@ async def test_gauge_states_unknown_and_warning(tmp_path, monkeypatch):
         yield {"kind": "usage", "usage": {"prompt_tokens": 850, "completion_tokens": 40}}
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        assert text(app, "#pane-context").startswith("Not reported yet\nWindow 1,000 tokens")
-        assert not app.query_one("#pane-gauge").display
-        assert text(app, "#pane-reply") == "None yet"
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        state = app._pane_state()
+        assert state.usage().startswith("Not reported yet\nWindow 1,000 tokens")
+        assert state.gauge() == "" and state.bar() == ""
+        assert state.reply() == "None yet"
 
-        app._start_turn("hi")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
-
-        gauge = app.query_one("#pane-gauge", Label)
-        assert gauge.display and gauge.has_class("-warn")
-        assert len(text(app, "#pane-gauge")) == 30
-        assert text(app, "#pane-gauge").index("┃") == 26
-        assert text(app, "#pane-context").split() == ["890", "/", "1,000", "89%"]
-        assert "40 tok" in text(app, "#pane-reply")
-        assert "2 messages" in text(app, "#pane-counts")
-        assert text(app, "#pane-reply").startswith("Ended ")
-
-        # The pane carries the full gauge; the compact header meter steps aside.
-        meter = app.query_one("#ctx-meter")
-        assert meter.has_class("visible") and not meter.display
-        await app._dispatch_command("/pane off")
-        await settle(pilot)
-        assert meter.display
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
+        frame = await submit(app, "hi")
+        state = app._pane_state()
+        assert state.warning
+        assert len(state.bar()) == 30
+        assert state.bar().index("┃") == 26
+        assert state.usage().split() == ["890", "/", "1,000", "89%"]
+        assert "40 tok" in state.reply()
+        assert "2 messages" in state.counts()
+        assert state.reply().startswith("Ended ")
+        assert frame["Pane"]["context_used"] == 890
+        assert frame["Pane"]["context_total"] == 1000
 
         # A new conversation clears every last-reply fact, not just the gauge.
-        await app._dispatch_command("/new")
-        await settle(pilot)
-        assert text(app, "#pane-context").startswith("Not reported yet")
-        assert text(app, "#pane-reply") == "None yet"
-        assert "0 messages" in text(app, "#pane-counts")
+        await submit(app, "/new")
+        state = app._pane_state()
+        assert state.usage().startswith("Not reported yet")
+        assert state.reply() == "None yet"
+        assert "0 messages" in state.counts()
 
 
 async def test_a_failed_reply_is_labelled_failed(tmp_path, monkeypatch):
@@ -241,41 +225,27 @@ async def test_a_failed_reply_is_labelled_failed(tmp_path, monkeypatch):
         raise RuntimeError("connection dropped")
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        app._start_turn("hi")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
-        assert text(app, "#pane-reply").startswith("Failed ")
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        frame = await submit(app, "hi")
+        assert app._pane_state().reply().startswith("Failed ")
+        assert frame["Pane"]["outcome"] == "Failed"
 
 
-async def test_one_message_is_singular(tmp_path):
-    app = chat_app(tmp_path)
-    async with app.run_test(size=WIDE) as pilot:
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        pane(app).show(PaneState(model="m", messages=1))
-        await settle(pilot)
-        assert "1 message\n" in text(app, "#pane-counts") + "\n"
-        assert "1 messages" not in text(app, "#pane-counts")
+def test_one_message_is_singular():
+    counts = PaneState(model="m", messages=1).counts()
+    assert "1 message\n" in counts + "\n"
+    assert "1 messages" not in counts
 
 
 @pytest.mark.parametrize(
     ("used", "total", "expected"),
     [(None, None, "Not reported yet"), (1234, None, "1,234 tokens · size unknown")],
 )
-async def test_gauge_without_a_known_size_says_so(tmp_path, used, total, expected):
-    app = chat_app(tmp_path)
-    async with app.run_test(size=WIDE) as pilot:
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        pane(app).show(PaneState(model="m", context_used=used, context_total=total))
-        await settle(pilot)
-        assert text(app, "#pane-context").startswith(expected)
-        assert not app.query_one("#pane-gauge").display
+def test_gauge_without_a_known_size_says_so(used, total, expected):
+    state = PaneState(model="m", context_used=used, context_total=total)
+    assert state.usage().startswith(expected)
+    assert state.gauge() == "" and state.bar() == ""
 
 
 async def test_repeating_the_current_choice_does_not_rewrite_the_config(tmp_path, monkeypatch):
@@ -289,45 +259,25 @@ async def test_repeating_the_current_choice_does_not_rewrite_the_config(tmp_path
         return real(key, value)
 
     monkeypatch.setattr(app, "_save_config_value", record)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        await app._dispatch_command("/pane on")
-        await app._dispatch_command("/pane off")
-        await app._dispatch_command("/pane off")
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        await submit(app, "/pane on")
+        await submit(app, "/pane off")
+        await submit(app, "/pane off")
     assert writes == [("tui_side_pane", True), ("tui_side_pane", False)]
-
-
-async def test_header_pane_button_shows_only_on_wide_terminals_and_keeps_composer_focus(tmp_path):
-    app = chat_app(tmp_path)
-    async with app.run_test(size=NARROW) as pilot:
-        await settle(pilot)
-        btn = app.query_one("#toggle-pane")
-        assert not btn.display
-        await pilot.resize_terminal(*WIDE)
-        await settle(pilot)
-        assert btn.display
-        assert await pilot.click("#toggle-pane")
-        await settle(pilot)
-        assert pane(app).display
-        assert isinstance(app.focused, TextArea)
-        assert await pilot.click("#toggle-pane")
-        await settle(pilot)
-        assert not pane(app).display
-        assert isinstance(app.focused, TextArea)
 
 
 async def test_warning_immediately_updates_open_side_pane(tmp_path):
     app = chat_app(tmp_path)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        assert not app.query_one("#pane-notes").display
+    async with running(app, size=WIDE):
+        frame = await submit(app, "/pane on")
+        assert frame["Pane"]["warnings"] == 0
         app._warn("Could not save input history.")
-        await settle(pilot)
-        assert app.query_one("#pane-notes").display
-        assert text(app, "#pane-notes") == "1 warning · see Info"
+        assert app.changed.is_set()
+        frame = app.frame()
+        assert frame["Pane"]["warnings"] == 1
+        assert "Could not save input history." in toasts(frame)
+        assert "Could not save input history." in app._details_text()
 
 
 async def test_stream_chat_events_parses_timings():
@@ -387,25 +337,20 @@ async def test_side_pane_shows_server_reported_prompt_and_generation_tok_per_sec
         }
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        app._start_turn("hi")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        frame = await submit(app, "hi")
 
-        reply = text(app, "#pane-metrics")
-        assert "42.5 tok/s" in reply
-        assert "chunks/s" not in reply
+        metrics = app._pane_state().metrics()
+        assert "42.5 tok/s" in metrics
+        assert "chunks/s" not in metrics
+        assert frame["Pane"]["speed"] == "42.5 tok/s"
         assert "Last reply speed: 312.4 in · 42.5 out tok/s" in app._details_text()
         assert "Generation speed reported by the endpoint" in app._details_text()
 
-        await app._dispatch_command("/new")
-        await settle(pilot)
+        await submit(app, "/new")
         assert app._last_prompt_tps is None and app._last_gen_tps is None
-        assert text(app, "#pane-reply") == "None yet"
+        assert app._pane_state().reply() == "None yet"
 
 
 @pytest.mark.parametrize(
@@ -439,18 +384,13 @@ async def test_side_pane_shows_generation_only_tok_per_second(
             yield event
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        app._start_turn("hi")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        await submit(app, "hi")
 
-        reply = text(app, "#pane-metrics")
-        assert expected in reply
-        assert "chunks/s" not in reply
+        metrics = app._pane_state().metrics()
+        assert expected in metrics
+        assert "chunks/s" not in metrics
 
 
 async def test_side_pane_falls_back_to_chunks_per_second_without_tokens_or_timings(
@@ -466,19 +406,14 @@ async def test_side_pane_falls_back_to_chunks_per_second_without_tokens_or_timin
         yield {"kind": "content", "chunk": "c"}
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        app._start_turn("hi")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        await submit(app, "hi")
 
-        reply = text(app, "#pane-metrics")
+        metrics = app._pane_state().metrics()
         # The three chunks arrived in one second. Exclude the second spent saving.
-        assert "3.0 chunks/s received" in reply
-        assert "tok/s" not in reply
+        assert "3.0 chunks/s received" in metrics
+        assert "tok/s" not in metrics
 
 
 async def test_failed_reply_clears_previous_tok_per_second(tmp_path, monkeypatch):
@@ -499,23 +434,14 @@ async def test_failed_reply_clears_previous_tok_per_second(tmp_path, monkeypatch
         raise RuntimeError("connection dropped")
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        app._start_turn("first")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
-        assert "50.0 tok/s" in text(app, "#pane-metrics")
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        await submit(app, "first")
+        assert "50.0 tok/s" in app._pane_state().metrics()
 
-        app._start_turn("second")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
+        await submit(app, "second")
         assert app._last_prompt_tps is None and app._last_gen_tps is None
-        assert "tok/s" not in text(app, "#pane-metrics")
+        assert "tok/s" not in app._pane_state().metrics()
 
 
 async def test_tool_turn_without_post_tool_text_does_not_use_tool_wait_as_gen_elapsed(
@@ -542,16 +468,11 @@ async def test_tool_turn_without_post_tool_text_does_not_use_tool_wait_as_gen_el
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        app._start_turn("go")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        await submit(app, "go")
         assert app._last_gen_tps is None
-        assert "tok/s" not in text(app, "#pane-metrics")
+        assert "tok/s" not in app._pane_state().metrics()
 
 
 async def test_tool_turn_shows_generation_speed_without_cached_prompt_speed(tmp_path, monkeypatch):
@@ -579,18 +500,13 @@ async def test_tool_turn_shows_generation_speed_without_cached_prompt_speed(tmp_
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        app._start_turn("go")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
-        reply = text(app, "#pane-metrics")
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        await submit(app, "go")
+        metrics = app._pane_state().metrics()
         assert app._last_prompt_tps is None
-        assert "50.0 tok/s" in reply
-        assert " in " not in reply
+        assert "50.0 tok/s" in metrics
+        assert " in " not in metrics
 
 
 async def test_tool_call_request_shows_its_stats_while_the_turn_runs(tmp_path, monkeypatch):
@@ -614,29 +530,26 @@ async def test_tool_call_request_shows_its_stats_while_the_turn_runs(tmp_path, m
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
         app._start_turn("go")
         try:
             async with asyncio.timeout(3):
                 await waiting.wait()
-            await settle(pilot)
             # The tool-call request's own figures, before the model's next request answers.
-            reply = text(app, "#pane-reply")
+            state = app._pane_state()
+            reply = state.reply()
             assert reply.startswith("Tool calls ")
-            assert "45.0 tok/s" in text(app, "#pane-metrics")
+            assert "45.0 tok/s" in state.metrics()
             assert "20 tok" in reply
             assert app.is_generating
         finally:
             release.set()
-            async with asyncio.timeout(3):
-                while app.is_generating:
-                    await pilot.pause()
-        await settle(pilot)
-        reply = text(app, "#pane-reply")
+            await idle(app)
+        state = app._pane_state()
+        reply = state.reply()
         assert reply.startswith("Ended ")
-        metrics = text(app, "#pane-metrics")
+        metrics = state.metrics()
         assert "Last speed" in metrics
         assert metrics.endswith("30.0 tok/s")
         assert "5 tok" in reply
@@ -655,21 +568,18 @@ class StreamClock:
         return self.now
 
 
-async def run_tool_rounds(app, pilot, waiting, release) -> str:
+async def run_tool_rounds(app: GoChat, waiting: asyncio.Event, release: asyncio.Event) -> str:
     """Start a turn, return the pane's reply text while the last round waits, then finish."""
-    await settle(pilot)
-    await app._dispatch_command("/pane on")
+    await submit(app, "/pane on")
     app._start_turn("go")
     try:
         async with asyncio.timeout(3):
             await waiting.wait()
-        await settle(pilot)
-        return text(app, "#pane-reply") + "\n" + text(app, "#pane-metrics")
+        state = app._pane_state()
+        return state.reply() + "\n" + state.metrics()
     finally:
         release.set()
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
+        await idle(app)
 
 
 def tool_call(call_id: str = "c1") -> dict:
@@ -697,8 +607,8 @@ async def test_tool_call_only_request_measures_generation_from_its_first_token(
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test(size=WIDE) as pilot:
-        reply = await run_tool_rounds(app, pilot, waiting, release)
+    async with running(app, size=WIDE):
+        reply = await run_tool_rounds(app, waiting, release)
     assert "20.0 tok/s" in reply
     assert "First token of turn" in reply and "2.00s" in reply
 
@@ -724,8 +634,8 @@ async def test_tool_call_sent_in_one_burst_claims_no_generation_speed(tmp_path, 
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test(size=WIDE) as pilot:
-        reply = await run_tool_rounds(app, pilot, waiting, release)
+    async with running(app, size=WIDE):
+        reply = await run_tool_rounds(app, waiting, release)
     assert reply.startswith("Tool calls ")
     assert "tok/s" not in reply
     assert "60 tok" in reply
@@ -763,8 +673,8 @@ async def test_interim_chunk_rate_covers_only_its_own_request(tmp_path, monkeypa
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test(size=WIDE) as pilot:
-        reply = await run_tool_rounds(app, pilot, waiting, release)
+    async with running(app, size=WIDE):
+        reply = await run_tool_rounds(app, waiting, release)
     assert "2.0 chunks/s received" in reply
 
 
@@ -791,13 +701,13 @@ async def test_later_tool_round_hides_cached_prompt_speed(tmp_path, monkeypatch)
 
     def execute(*args, **kwargs):
         # Each tool runs after its request's stats were published.
-        seen.append(text(app, "#pane-metrics"))
+        seen.append(app._pane_state().metrics())
         return "ok"
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", execute)
-    async with app.run_test(size=WIDE) as pilot:
-        reply = await run_tool_rounds(app, pilot, waiting, release)
+    async with running(app, size=WIDE):
+        reply = await run_tool_rounds(app, waiting, release)
     assert "41.0 tok/s" in seen[0]
     # Round 2's prompt is mostly the cached round 1 prompt: its prompt speed is not shown.
     assert "42.0 tok/s" in seen[1] and "400.0" not in seen[1]
@@ -821,17 +731,13 @@ async def test_failure_after_a_tool_round_clears_its_interim_stats(tmp_path, mon
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
-        app._start_turn("go")
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
-        reply = text(app, "#pane-reply")
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        await submit(app, "go")
+        state = app._pane_state()
+        reply = state.reply()
         assert reply.startswith("Failed ")
-        assert "tok/s" not in text(app, "#pane-metrics") and "Output" not in reply
+        assert "tok/s" not in state.metrics() and "Output" not in reply
 
 
 async def test_stop_after_a_tool_round_clears_its_interim_stats(tmp_path, monkeypatch):
@@ -849,37 +755,27 @@ async def test_stop_after_a_tool_round_clears_its_interim_stats(tmp_path, monkey
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with app.run_test(size=WIDE) as pilot:
-        await settle(pilot)
-        await app._dispatch_command("/pane on")
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
         app._start_turn("go")
         async with asyncio.timeout(3):
             await waiting.wait()
-        await settle(pilot)
-        assert "45.0 tok/s" in text(app, "#pane-metrics")
+        assert "45.0 tok/s" in app._pane_state().metrics()
 
-        app.action_stop_generation()
-        async with asyncio.timeout(3):
-            while app.is_generating:
-                await pilot.pause()
-        await settle(pilot)
-        reply = text(app, "#pane-reply")
+        await app.handle({"Kind": "stop"})
+        await idle(app)
+        state = app._pane_state()
+        reply = state.reply()
         assert reply.startswith("Stopped ")
-        assert "/s" not in text(app, "#pane-metrics") and "Output" not in reply
+        assert "/s" not in state.metrics() and "Output" not in reply
 
 
-async def test_gauge_marks_an_estimate_after_compaction(tmp_path):
-    app = chat_app(tmp_path)
-    async with app.run_test(size=WIDE) as pilot:
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        state = PaneState(model="m", context_used=300, context_estimated=True, context_total=1000)
-        pane(app).show(state)
-        await settle(pilot)
-        count, note = text(app, "#pane-context").splitlines()
-        assert count.split() == ["~300", "/", "1,000", "30%"]
-        assert note == "Estimated after compaction"
-        assert app.query_one("#pane-gauge").display
+def test_gauge_marks_an_estimate_after_compaction():
+    state = PaneState(model="m", context_used=300, context_estimated=True, context_total=1000)
+    count, note = state.usage().splitlines()
+    assert count.split() == ["~300", "/", "1,000", "30%"]
+    assert note == "Estimated after compaction"
+    assert state.gauge() and state.bar()
 
 
 def test_threshold_and_estimates_follow_the_same_trigger_as_auto_compaction():
@@ -905,37 +801,43 @@ def test_threshold_and_estimates_follow_the_same_trigger_as_auto_compaction():
     assert not state.distance and not state.gauge()
 
 
-async def test_narrow_stats_leave_preference_and_draft_untouched(tmp_path):
+async def test_narrow_stats_leave_preference_and_context_dialog_literal(tmp_path):
     app = chat_app(tmp_path)
-    async with app.run_test(size=(72, 22)) as pilot:
-        area = app.query_one(TextArea)
-        area.insert("not sent yet")
-        await pilot.pause()
+    async with running(app, size=(72, 22)):
         app._set_context_length(32768)
         app._session.generation.record(128)
         app._last_gen_tps = 46.2
         app._record_usage({"prompt_tokens": 24832, "completion_tokens": 128})
-        await pilot.press("f2")
-        details = app.screen.query_one("#details-content", Label)
-        assert "128 tok" in details.render().plain and "46.2 tok/s" in details.render().plain
-        assert app._pane_state().bar().plain in details.render().plain
-        assert "2,893 tok to threshold" in details.render().plain
+        await app.handle({"Kind": "pane"})
+        dialog = app.frame()["Dialog"]
+        assert dialog is not None
+        assert dialog["Kind"] == "details" and dialog["Title"] == "Session stats"
+        body = dialog["Body"]
+        assert "128 tok" in body and "46.2 tok/s" in body
+        assert app._pane_state().bar() in body
+        assert "2,893 tok to threshold" in body
+
         app._record_usage({"prompt_tokens": 27853, "completion_tokens": 0})
         app._update_status()
-        assert "Threshold reached" in details.render().plain
-        await pilot.press("escape")
-        assert app.focused is area and area.text == "not sent yet"
+        assert "Threshold reached" in app.frame()["Dialog"]["Body"]
+
+        await answer(app, dialog, "")
+        assert app.frame()["Dialog"] is None
         assert not app._pane_wanted
-        await pilot.press("f2", "f2")
-        assert app.focused is area and not app._pane_wanted
+
+        await app.handle({"Kind": "pane"})
+        dialog2 = app.frame()["Dialog"]
+        assert dialog2 is not None and dialog2["Kind"] == "details"
+        await answer(app, dialog2, "")
+        assert not app._pane_wanted
+
         app._history.append(
             {"role": "system", "content": "", "summary": "Keep [bold]literal[/bold] constraints"}
         )
-        await app._dispatch_command("/context")
-        await pilot.pause()
-        info = app.screen.query_one("#details-content", Label).render().plain
-        assert "Threshold at 27,853" in info
-        assert "Keep [bold]literal[/bold] constraints" in info
+        ctx_dialog = await open_dialog(app, "/context", "details")
+        assert "Threshold at 27,853" in ctx_dialog["Body"]
+        assert "Keep [bold]literal[/bold] constraints" in ctx_dialog["Body"]
+        await answer(app, ctx_dialog, "")
 
 
 async def test_request_totals_survive_resume_and_undo_but_reset_on_fork(tmp_path, monkeypatch):
@@ -959,17 +861,13 @@ async def test_request_totals_survive_resume_and_undo_but_reset_on_fork(tmp_path
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *a, **kw: "file")
-    async with app.run_test(size=WIDE) as pilot:
-        await app._dispatch_command("/pane on")
-        app._start_turn("first")
-        await app.workers.wait_for_complete()
-        await pilot.pause()
-        assert "12 tok" in text(app, "#pane-metrics")
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        await submit(app, "first")
+        assert "12 tok" in app._pane_state().metrics()
         assert app._context_shown() == 105
-        app._start_turn("second")
-        await app.workers.wait_for_complete()
-        await pilot.pause()
-        assert "≥ 12 tok" in text(app, "#pane-metrics")
+        await submit(app, "second")
+        assert "≥ 12 tok" in app._pane_state().metrics()
         assert "2/3 chat requests reported" in app._details_text()
         assert app._context_shown() is None
         await app._undo(1)
@@ -978,7 +876,7 @@ async def test_request_totals_survive_resume_and_undo_but_reset_on_fork(tmp_path
         assert saved.generation == app._session.generation
         fork = fork_session(saved)
         assert fork.generation.since_fork and fork.generation.display == "0 tok"
-        await app._dispatch_command("/clear")
+        await submit(app, "/clear")
         assert app._session.generation.display == "0 tok"
 
 
@@ -1045,35 +943,34 @@ async def test_side_pane_shows_token_cost_input_output_tools_and_plan(tmp_path, 
             }
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=WIDE) as pilot:
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        app._start_turn("plan and run")
-        await app.workers.wait_for_complete()
-        await settle(pilot)
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
+        frame = await submit(app, "plan and run")
+        state = app._pane_state()
 
         # Cumulative token cost: req 1 = (1000*1 + 200*3)/1e6 = $0.0016, req 2 = $0.005 -> $0.0066
-        token_cost = text(app, "#pane-token-cost")
+        token_cost = state.token_cost()
         assert "$0.0066" in token_cost
         assert "3,500 tok" in token_cost
         assert "3,000 tok" in token_cost
         assert "500 tok" in token_cost
+        assert frame["Pane"]["cost_usd"] == "$0.0066"
 
         # Last request shows In / out and Cost
-        reply = text(app, "#pane-reply")
+        reply = state.reply()
         assert "2,000 / 300 tok" in reply
         assert "$0.0050" in reply
 
         # Plan section shows progress and items
-        assert "1/3" in text(app, "#pane-plan-heading")
-        plan_text = text(app, "#pane-plan")
+        assert "1/3" in state.plan_heading()
+        plan_text = state.plan_items()
         assert "✓ Inspect harness" in plan_text
         assert "▸ Render metrics" in plan_text
         assert "○ Verify tests" in plan_text
 
         # Tools section shows call count and timings
-        assert "1 call" in text(app, "#pane-tools-heading")
-        tools_text = text(app, "#pane-tools")
+        assert "1 call" in state.tools_heading()
+        tools_text = state.tools()
         assert "Total time" in tools_text
         assert "Avg / last" in tools_text
 
@@ -1083,20 +980,18 @@ async def test_side_pane_shows_token_cost_input_output_tools_and_plan(tmp_path, 
         assert "input: 3,000 tok, output: 500 tok" in details
         assert "Tools: 1 call" in details
         assert "1/3 completed" in details
-        stats_plain = app._stats_text().plain
+        stats_plain = app._stats_text().text
         assert "$0.0066" in stats_plain
         assert "Inspect harness" in stats_plain
         assert "1 call" in stats_plain
 
-        # When side pane is hidden, #session-rate includes the dollar cost
-        await app._dispatch_command("/pane off")
-        await settle(pilot)
-        assert "$0.0066" in text(app, "#session-rate")
+        # When side pane is hidden, the frame still carries the dollar cost for the compact strip.
+        frame = await submit(app, "/pane off")
+        assert frame["ShowPane"] is False
+        assert frame["Pane"]["cost_usd"] == "$0.0066"
 
 
 async def test_plan_command_opens_full_plan_and_wraps_in_side_pane(tmp_path, monkeypatch):
-    from drove.tui.modals import ChatDetails
-
     app = chat_app(tmp_path)
     long_step = (
         "Refactor the side panel rendering so long plan items wrap cleanly across multiple lines"
@@ -1126,117 +1021,72 @@ async def test_plan_command_opens_full_plan_and_wraps_in_side_pane(tmp_path, mon
             yield {"kind": "content", "chunk": "Ready."}
 
     monkeypatch.setattr(app, "_stream_chat", stream)
-    async with app.run_test(size=WIDE) as pilot:
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
+    async with running(app, size=WIDE):
+        await submit(app, "/pane on")
 
         # Bare /plan with no active plan still opens the Plan modal without toggling plan mode.
-        await app._dispatch_command("/plan")
-        await settle(pilot)
-        assert isinstance(app.screen, ChatDetails)
+        dialog = await open_dialog(app, "/plan", "details")
+        assert dialog["Title"] == "Plan"
+        assert dialog["PlanView"] is True
+        assert dialog["Value"] == "off"
         assert not app._plan_mode
-        empty_body = app.screen.query_one("#details-content", Label).render().plain
-        assert "No active plan yet." in empty_body
-        assert "Plan mode: off" in empty_body
-        await pilot.press("escape")
-        await settle(pilot)
+        assert "No active plan yet." in dialog["Body"]
+        assert "Plan mode: off" in dialog["Body"]
+        await answer(app, dialog, "")
 
         # /plan on and /plan off control read-only planning mode.
-        await app._dispatch_command("/plan on")
-        await settle(pilot)
+        await submit(app, "/plan on")
         assert app._plan_mode
-        assert "Plan mode is on" in notes(app)
-        await app._dispatch_command("/plan off")
-        await settle(pilot)
+        assert "Plan mode is on" in notes(app)[-1]
+        await submit(app, "/plan off")
         assert not app._plan_mode
-        assert "Plan mode is off" in notes(app)
+        assert "Plan mode is off" in notes(app)[-1]
 
-        # Populate a plan with a long item; side pane wraps it instead of truncating with "…".
-        app._start_turn("make a plan")
-        await app.workers.wait_for_complete()
-        await settle(pilot)
-        plan_text = text(app, "#pane-plan")
+        # Populate a plan with a long item; PaneState wraps it instead of truncating with "…".
+        await submit(app, "make a plan")
+        plan_text = app._pane_state().plan_items()
         assert "…" not in plan_text
         assert " ".join(plan_text.split()).find(long_step) != -1
         assert "\n  " in plan_text
 
-        # Clicking the side pane's Full plan link opens the Plan modal.
-        assert await pilot.click("#pane-plan-open")
-        await settle(pilot)
-        assert isinstance(app.screen, ChatDetails)
-        full_body = app.screen.query_one("#details-content", Label).render().plain
-        assert "1/3 completed" in full_body
-        assert "1 in progress" in full_body
-        assert "1 pending" in full_body
-        assert long_step in full_body
-        await pilot.press("escape")
-        await settle(pilot)
-
-        # Running /plan directly also opens the full Plan modal.
-        await app._dispatch_command("/plan")
-        await settle(pilot)
-        assert isinstance(app.screen, ChatDetails)
-        assert long_step in app.screen.query_one("#details-content", Label).render().plain
-        await pilot.press("escape")
-        await settle(pilot)
+        # Running /plan opens the full Plan dialog with progress and unwrapped item text.
+        dialog = await open_dialog(app, "/plan", "details")
+        assert dialog["Title"] == "Plan"
+        assert dialog["PlanView"] is True
+        assert "1/3 completed" in dialog["Body"]
+        assert "1 in progress" in dialog["Body"]
+        assert "1 pending" in dialog["Body"]
+        assert long_step in dialog["Body"]
+        await answer(app, dialog, "")
 
 
-async def test_side_pane_sections_collapse_and_expand_without_stealing_focus(tmp_path):
-    from drove.sessions import PlanItem, ToolStats
-
-    app = chat_app(tmp_path)
-    async with app.run_test(size=(140, 44)) as pilot:
-        await app._dispatch_command("/pane on")
-        await settle(pilot)
-        state = PaneState(
-            model="m",
-            title="Collapsible check",
-            context_used=890,
-            context_total=1000,
-            threshold=0.85,
-            last_reply_at="12:34:56",
-            turns=4,
-            messages=8,
-            unsafe=True,
-            warnings=1,
-            tool_stats=ToolStats(calls=2, timed=2, total_ms=300, last_ms=120),
-            plan=(
-                PlanItem("Done step", "completed"),
-                PlanItem("Current step", "in_progress"),
-            ),
-        )
-        pane(app).show(state)
-        await settle(pilot)
-
-        checks = [
-            ("#pane-context-heading", "#pane-context", "89%"),
-            ("#pane-reply-heading", "#pane-reply", "12:34:56"),
-            ("#pane-plan-heading", "#pane-plan", "1/2"),
-            ("#pane-tools-heading", "#pane-tools", "2 calls"),
-            ("#pane-session", "#pane-counts", "4 turns"),
-            ("#pane-workspace-heading", "#pane-workspace", "UNSAFE"),
-        ]
-        for heading_sel, body_sel, summary in checks:
-            assert app.query_one(body_sel).display
-            assert text(app, heading_sel).startswith("▾ ")
-            assert await pilot.click(heading_sel)
-            await settle(pilot)
-            assert not app.query_one(body_sel).display
-            assert text(app, heading_sel).startswith("▸ ")
-            assert summary in text(app, heading_sel)
-            assert isinstance(app.focused, TextArea)
-
-        # Warnings remain visible even when Workspace is collapsed.
-        assert app.query_one("#pane-notes").display
-        assert not app.query_one("#pane-plan-open").display
-
-        # Clicking each heading again expands its section back.
-        for heading_sel, body_sel, _ in checks:
-            assert not app.query_one(heading_sel).allow_select
-            assert await pilot.click(heading_sel)
-            await settle(pilot)
-            assert app.query_one(body_sel).display
-            assert text(app, heading_sel).startswith("▾ ")
-            assert isinstance(app.focused, TextArea)
-        assert app.query_one("#pane-plan-open").display
-        assert not app.query_one("#pane-plan-open").allow_select
+def test_pane_state_headings_and_summaries_for_collapsed_and_expanded_sections():
+    state = PaneState(
+        model="m",
+        title="Collapsible check",
+        context_used=890,
+        context_total=1000,
+        threshold=0.85,
+        last_reply_at="12:34:56",
+        turns=4,
+        messages=8,
+        unsafe=True,
+        warnings=1,
+        tool_stats=ToolStats(calls=2, timed=2, total_ms=300, last_ms=120),
+        plan=(
+            PlanItem("Done step", "completed"),
+            PlanItem("Current step", "in_progress"),
+        ),
+    )
+    assert state.context_summary() == "89%"
+    assert state.reply_summary() == "12:34:56"
+    assert state.workspace_summary() == "UNSAFE"
+    assert state.plan_heading(collapsed=False).startswith("▾ ")
+    assert state.plan_heading(collapsed=True).startswith("▸ ")
+    assert "1/2" in state.plan_heading(collapsed=True)
+    assert state.tools_heading(collapsed=False).startswith("▾ ")
+    assert state.tools_heading(collapsed=True).startswith("▸ ")
+    assert "2 calls" in state.tools_heading(collapsed=True)
+    assert state.session_heading(collapsed=False).startswith("▾ ")
+    assert state.session_heading(collapsed=True).startswith("▸ ")
+    assert "4 turns" in state.session_heading(collapsed=True)

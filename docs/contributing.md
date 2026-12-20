@@ -8,7 +8,8 @@ Use short-lived branches and pull requests targeting `main`. Read
 
 ## Set up a checkout
 
-Install [uv](https://docs.astral.sh/uv/), then:
+Install [uv](https://docs.astral.sh/uv/) and **Go 1.25+** (or run
+`make install-go`), then:
 
 ```bash
 git clone https://github.com/cleanunicorn/drove.git
@@ -61,8 +62,10 @@ and `perf:` trigger patches. Breaking-change titles or footers trigger a major
 release. See [Release process](./deploy.md) before choosing a type.
 
 The PR Title, Check, and Install CI checks must pass. Check runs
-`uv lock --check`, `make lint`, `make typecheck`, and `make test`; run them
-locally first. Releases wait for the same check on `main`. Maintainers squash-merge with the PR
+`uv lock --check`, `make lint`, `make typecheck`, and `make test`, plus the
+`go-chat` job (`gofmt`, `go vet`, `go test -race`, `make build-go-chat`, and
+the Go PTY/dialog/transport tests); run them locally first. Releases wait for
+the same check on `main`. Maintainers squash-merge with the PR
 title as the commit message. Never push directly to `main`, edit the project
 version, or create release tags by hand.
 

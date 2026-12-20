@@ -432,7 +432,7 @@ func main() {
 	fd := flag.Int("fd", -1, "inherited chat controller socket")
 	flag.Parse()
 	if *fd < 3 {
-		fmt.Fprintln(os.Stderr, "Start this client with drove chat --ui go.")
+		fmt.Fprintln(os.Stderr, "Start this client with drove chat.")
 		os.Exit(2)
 	}
 	// Do not pass the private agent connection to clipboard helpers.

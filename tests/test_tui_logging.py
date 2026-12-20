@@ -1,16 +1,15 @@
-"""Logging stays off the real terminal while a Textual app runs, and on stderr otherwise."""
+"""Logging stays off the terminal during full-screen UI runs, and on stderr otherwise."""
 
 import io
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 from click.testing import Result
-from textual._log import LogGroup
 from textual.logging import TextualHandler
 from typer.testing import CliRunner
 
@@ -18,7 +17,7 @@ from drove.chat_models import ChatModel, fetch_models_async
 from drove.cli.main import app
 from drove.cli.tui_logging import textual_logging
 from drove.sessions import new_session
-from drove.tui import ChatApp
+from drove.tui.go_client import GoChat
 
 HTTP_LINE = 'HTTP Request: GET http://x.test/v1/models "HTTP/1.1 200 OK"'
 
@@ -87,36 +86,37 @@ def assert_routed_to_textual(seen: list[list[logging.Handler]], output: str) -> 
 
 
 @pytest.mark.parametrize("verbose", [False, True])
-def test_chat_keeps_logging_off_the_terminal(cfg: Path, verbose: bool) -> None:
+def test_chat_keeps_logging_off_the_terminal(cfg: Path, tmp_path: Path, verbose: bool) -> None:
     seen: list[list[logging.Handler]] = []
     args = [
         "-c",
         str(cfg),
         *(["-v"] if verbose else []),
         "chat",
-        "--ui",
-        "python",
         "a",
         "-e",
         "http://x.test",
     ]
-    with patch.object(ChatApp, "run", emitting_run(seen)):
+    with (
+        patch("drove.tui.go_transport.binary_path", return_value=tmp_path / "drove-chat"),
+        patch("drove.tui.go_transport.run_client", side_effect=emitting_run(seen)),
+    ):
         result = invoke(args)
     assert result.exit_code == 0, result.output
     assert_routed_to_textual(seen, result.output)
 
 
 def test_initial_model_picker_keeps_logging_off_the_terminal(
-    cfg: Path, monkeypatch: pytest.MonkeyPatch
+    cfg: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("drove.cli.main.sys", MagicMock())
     seen: list[list[logging.Handler]] = []
     with (
+        patch("drove.tui.go_transport.binary_path", return_value=tmp_path / "drove-chat"),
         patch("drove.chat_models.fetch_models", return_value=[ChatModel("a")]),
-        patch("drove.model_picker.ModelPickerApp") as picker,
+        patch("drove.tui.go_transport.pick_model", side_effect=emitting_run(seen)),
     ):
-        picker.return_value.run.side_effect = emitting_run(seen)
-        result = invoke(["-c", str(cfg), "chat", "--ui", "python"])
+        result = invoke(["-c", str(cfg), "chat"])
     assert result.exit_code == 0, result.output
     assert_routed_to_textual(seen, result.output)
 
@@ -166,20 +166,11 @@ def test_server_still_logs_to_stderr(cfg: Path, command: str, verbose: bool) -> 
     assert ("DEBUG drove.test: sentinel debug" in result.stderr) is verbose
 
 
-def _logged(log: Mock) -> str:
-    """Text of every record Textual received through its logging group."""
-    return "\n".join(
-        " ".join(map(str, call.args[3:]))
-        for call in log.call_args_list
-        if call.args[0] is LogGroup.LOGGING
-    )
-
-
 @pytest.mark.parametrize("verbose", [False, True])
-async def test_live_chat_requests_reach_textual_log_not_terminal(
+async def test_live_chat_requests_stay_off_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verbose: bool
 ) -> None:
-    """Real httpx requests from a running chat: streamed reply, catalog fetch, resumed session."""
+    """Real httpx requests from a running chat never leak onto the terminal stream."""
 
     def reply(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models":
@@ -194,27 +185,17 @@ async def test_live_chat_requests_reach_textual_log_not_terminal(
     monkeypatch.setattr(httpx, "AsyncClient", client)
     session = new_session("a")
     session.messages.append({"role": "user", "content": "earlier"})
-    log = Mock()
-    # Stand in for connected devtools; _log is bound into app.log at construction.
-    monkeypatch.setattr(ChatApp, "_is_devtools_connected", True)
-    monkeypatch.setattr(ChatApp, "_log", log)
-    chat = ChatApp("http://x.test", "a", tmp_path, None, resume_session=session)
+    chat = GoChat("http://x.test", "a", tmp_path, None, resume_session=session)
     terminal = io.StringIO()
     with bare_root() as root:
         root.addHandler(logging.StreamHandler(terminal))
         root.setLevel(logging.DEBUG if verbose else logging.INFO)
         with textual_logging():
-            async with chat.run_test() as pilot:
-                assert chat._history[-1]["content"] == "earlier"
-                assert [event async for event in chat._stream_chat(chat._history)]
-                assert await fetch_models_async("http://x.test", None) == [ChatModel("a")]
-                logging.getLogger("drove.test").debug("sentinel debug")
-                await pilot.pause()
+            assert chat._history[-1]["content"] == "earlier"
+            assert [event async for event in chat._stream_chat(chat._history)]
+            assert await fetch_models_async("http://x.test", None) == [ChatModel("a")]
+            logging.getLogger("drove.test").debug("sentinel debug")
     assert terminal.getvalue() == ""
-    logged = _logged(log)
-    assert "POST http://x.test/v1/chat/completions" in logged
-    assert "GET http://x.test/v1/models" in logged
-    assert ("sentinel debug" in logged) is verbose
 
 
 def test_textual_logging_is_silent_without_an_active_app() -> None:

@@ -1,4 +1,4 @@
-.PHONY: install install-llama install-go-chat build-go-chat install-go-proxy build-go-proxy setup completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-go install-llama install-go-chat build-go-chat install-go-proxy build-go-proxy setup completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -20,6 +20,10 @@ LLAMA_BACKEND ?= auto
 LLAMA_INSTALL_DIR ?= $(HOME)/.local/share/drove/llama.cpp
 LLAMA_BIN_DIR ?= $(HOME)/.local/bin
 LLAMA_FORCE ?=
+GO_INSTALL_DIR ?= $(HOME)/.local/share/drove/go
+GO_BIN_DIR ?= $(HOME)/.local/bin
+GO_FORCE ?=
+export GO_INSTALL_DIR GO_BIN_DIR GO_FORCE
 
 # ── Install ────────────────────────────────────────────────────────────────────
 
@@ -49,11 +53,67 @@ install:
 		"$$tool_python" -I -m drove.checkout "$$revision" || \
 			echo "[drove] warning: could not record checkout revision." >&2; \
 	fi; \
-	if [ "$${DROVE_CHAT_UI:-go}" = go ] && [ -z "$${DROVE_CHAT_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-chat" ]; then \
-		"$$tool_python" -I -m drove.chat_binary; \
+	if [ -z "$${DROVE_CHAT_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-chat" ]; then \
+		if ! "$$tool_python" scripts/install_go.py --check --quiet --bin-dir "$$GO_BIN_DIR"; then \
+			case "$${DROVE_INSTALL_GO:-}" in \
+				1|[Tt][Rr][Uu][Ee]|[Yy]|[Yy][Ee][Ss]) install_go=1 ;; \
+				0|[Ff][Aa][Ll][Ss][Ee]|[Nn]|[Nn][Oo]) install_go=0 ;; \
+				"") \
+					echo "[drove] Go 1.25 or newer is required locally to build 'drove chat'." >&2; \
+					tty_in=""; \
+					if [ "$${DROVE_TTY:-}" = "none" ]; then \
+						tty_in=""; \
+					elif [ -n "$${DROVE_TTY:-}" ]; then \
+						tty_in="$$DROVE_TTY"; \
+					elif [ -t 0 ]; then \
+						tty_in="/dev/stdin"; \
+					elif ( exec < /dev/tty ) 2>/dev/null; then \
+						tty_in="/dev/tty"; \
+					fi; \
+					if [ -n "$$tty_in" ]; then \
+						printf "[drove] Install Go now? [Y/n] " >&2; \
+						ans=""; \
+						if IFS= read -r ans < "$$tty_in" || [ -n "$$ans" ]; then \
+							case "$${ans:-Y}" in \
+								[Yy]|[Yy][Ee][Ss]) install_go=1 ;; \
+								*) install_go=0 ;; \
+							esac; \
+						else \
+							install_go=0; \
+						fi; \
+					else \
+						install_go=0; \
+					fi ;; \
+				*) \
+					echo "[drove] warning: ignoring unrecognized DROVE_INSTALL_GO='$${DROVE_INSTALL_GO}'; use 1 or 0." >&2; \
+					install_go=0 ;; \
+			esac; \
+			if [ "$$install_go" = "1" ]; then \
+				if "$$tool_python" scripts/install_go.py --install-dir "$$GO_INSTALL_DIR" --bin-dir "$$GO_BIN_DIR"; then \
+					go_path="$$PATH"; \
+					case "$$GO_BIN_DIR" in /*) go_path="$$GO_BIN_DIR:$$PATH" ;; esac; \
+					PATH="$$go_path" "$$tool_python" -I -m drove.chat_binary || \
+						echo "[drove] warning: could not build drove-chat now; it will build on first 'drove chat' launch." >&2; \
+				else \
+					echo "[drove] warning: Go installation failed; 'drove chat' requires Go 1.25+. Retry with: make install-go" >&2; \
+				fi; \
+			else \
+				echo "[drove] warning: Go 1.25+ was not installed; 'drove chat' requires it." >&2; \
+				echo "[drove] install Go later with: make install-go  (or https://go.dev/dl/)" >&2; \
+			fi; \
+		else \
+			go_path="$$PATH"; \
+			case "$$GO_BIN_DIR" in /*) go_path="$$GO_BIN_DIR:$$PATH" ;; esac; \
+			PATH="$$go_path" "$$tool_python" -I -m drove.chat_binary || \
+				echo "[drove] warning: could not build drove-chat now; it will build on first 'drove chat' launch." >&2; \
+		fi; \
+	elif [ -z "$${DROVE_CHAT_BIN:-}" ] && [ -x "$$HOME/.local/bin/drove-chat" ]; then \
+		echo "[drove] note: standalone $$HOME/.local/bin/drove-chat overrides bundled builds; refresh with 'make install-go-chat' or remove it." >&2; \
 	fi; \
 	if [ "$${DROVE_PROXY_IMPL:-go}" = go ] && [ -z "$${DROVE_PROXY_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-proxy" ]; then \
-		"$$tool_python" -I -m drove.proxy_binary; \
+		go_path="$$PATH"; \
+		case "$$GO_BIN_DIR" in /*) go_path="$$GO_BIN_DIR:$$PATH" ;; esac; \
+		PATH="$$go_path" "$$tool_python" -I -m drove.proxy_binary; \
 	fi; \
 	uv_bin="$$(uv tool dir --bin 2>/dev/null || echo "$$HOME/.local/bin")"; \
 	case ":$$PATH:" in \
@@ -80,6 +140,21 @@ install:
 	echo ""; \
 	echo "  Speech-to-text:"; \
 	echo "  drove models download istupakov/parakeet-tdt-0.6b-v3-onnx"
+
+install-go:
+	@set -eu; \
+	set -- --install-dir "$$GO_INSTALL_DIR" --bin-dir "$$GO_BIN_DIR"; \
+	case "$${GO_FORCE:-}" in 1|[Tt][Rr][Uu][Ee]|[Yy]|[Yy][Ee][Ss]) set -- "$$@" --force ;; esac; \
+	if [ -x "$(DROVE_TOOL_PYTHON)" ]; then \
+		exec "$(DROVE_TOOL_PYTHON)" scripts/install_go.py "$$@"; \
+	elif command -v python3 >/dev/null 2>&1; then \
+		exec python3 scripts/install_go.py "$$@"; \
+	elif command -v uv >/dev/null 2>&1; then \
+		exec uv run --python "$(DROVE_PYTHON)" --no-project scripts/install_go.py "$$@"; \
+	else \
+		echo "[drove] error: python3 or uv is required to run make install-go. Run make install first." >&2; \
+		exit 1; \
+	fi
 
 install-llama:
 	@set -eu; \

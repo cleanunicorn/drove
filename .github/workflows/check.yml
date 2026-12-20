@@ -37,3 +37,37 @@ jobs:
 
       - name: Test
         run: make test
+
+  go-chat:
+    name: go-chat
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/chat/go.mod
+          cache-dependency-path: go/chat/go.sum
+
+      - name: Check Go chat frontend
+        working-directory: go/chat
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+
+      - name: Build chat binary
+        run: make build-go-chat
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+          enable-cache: true
+
+      - name: Exercise Go terminal with Python controller
+        env:
+          DROVE_CHAT_BIN: ${{ github.workspace }}/build/drove-chat
+        run: uv run --locked pytest tests/test_go_chat_*.py tests/test_go_dialogs.py tests/test_go_transport.py

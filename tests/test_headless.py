@@ -73,7 +73,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
 def _invoke(env: dict[str, Path], stream: FakeStream, *args: str, stdin: str | None = None):
     with (
         patch("drove.headless.stream_chat_events", stream),
-        patch("drove.tui.ChatApp") as tui,
+        patch("drove.tui.GoChat") as tui,
         patch("drove.tui.go_transport.binary_path") as binary,
     ):
         result = CliRunner().invoke(app, ["-c", str(env["config"]), "chat", *args], input=stdin)

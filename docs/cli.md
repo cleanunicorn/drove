@@ -21,7 +21,7 @@ the command; subcommand options follow it.
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--accept-edits`, `--dangerously-skip-permissions` |
 | `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |
-| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | [`--ui go`](#go-chat-frontend) (default) or `--ui python`, `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -46,12 +46,12 @@ drove --config /path/to/config.toml server status -V
 
 `-v` is a root option, so it goes before the command: `drove -v chat MODEL`. While a
 full-screen interface runs (`drove chat`, its model picker, `drove observe`, and the
-quantization picker in `drove models download`), log records go to Textual's log
-instead of the terminal, so they never draw over the screen. To watch them, install
-`textual-dev` into drove's environment, run `textual console` in another terminal,
-and start drove with `TEXTUAL=devtools drove -v chat MODEL --ui python`. Without a connected
-console these records are discarded. Every other command, including `drove server`,
-logs to stderr as before.
+quantization picker in `drove models download`), Python log records are kept off
+the terminal so they never draw over the screen. For the Textual interfaces
+(`drove observe` and the download picker), you can still watch them by running
+`textual console` in another terminal and launching with `TEXTUAL=devtools`.
+Without a connected console these records are discarded. Every other command,
+including `drove server`, logs to stderr as before.
 
 For walkthroughs, see [Managing models](./models.md),
 [Text and vision](./text-and-vision.md), and [Running drove](./operations.md).
@@ -61,8 +61,8 @@ For walkthroughs, see [Managing models](./models.md),
 `drove doctor` inspects the current machine (RAM, physical/performance and
 efficiency CPU cores, Apple Silicon Metal wired-memory ceiling or Linux
 NVIDIA CUDA / AMD ROCm VRAM), checks installed backends (`llama-server`,
-`mlx-lm`, `onnx-asr` execution providers, `uv`, `ffmpeg`), and prints the
-active configuration including auto-tuned eviction limits and macOS
+`mlx-lm`, `onnx-asr` execution providers, `uv`, `go` for `drove chat`, `ffmpeg`),
+and prints the active configuration including auto-tuned eviction limits and macOS
 `iogpu.wired_limit_mb` recommendations.
 
 `drove tune` operates in three modes:
@@ -195,37 +195,34 @@ more than 1.5%.
 
 ## Go chat frontend
 
-Interactive `drove chat` uses Go by default on Linux and macOS. With Go
-1.25 or newer available, `make install` builds the frontend. Direct uv
-installs and upgrades build it on the first interactive launch when
-needed. The first build may download Go dependencies. Subsequent runs
-reuse the cached executable.
+Interactive `drove chat` uses Go on Linux and macOS and requires **Go 1.25 or
+newer** locally. During `make install`, drove checks for Go 1.25+, offers to
+install it if missing (or run `make install-go`), and builds the frontend.
+Direct uv installs and `drove upgrade` build it on the first interactive launch
+when needed. The first build may download Go dependencies. Subsequent runs
+reuse the cached executable under `~/.cache/drove/chat/`.
 
-Use `drove chat --ui python` to launch Textual, or set
-`DROVE_CHAT_UI=python` for future sessions. The flag overrides the
-environment variable. If no client is available and the build fails,
-the default warns and opens Python. Explicit `--ui go` or
-`DROVE_CHAT_UI=go` reports an error instead. An absolute
-`DROVE_CHAT_BIN` selects a trusted standalone client and takes precedence
-over `~/.local/bin/drove-chat` and the bundled build.
+An absolute `DROVE_CHAT_BIN` selects a trusted standalone client and takes
+precedence over `~/.local/bin/drove-chat` and the bundled build.
 
-Go needs a TTY on both stdin and stdout.
-[Headless chat](#headless-chat) skips frontend selection and compilation.
+Interactive chat needs a TTY on both stdin and stdout.
+[Headless chat](#headless-chat) (`-p`) skips the Go frontend and requires no Go
+toolchain.
 
-Go renders the model picker and chat. The Python controller still handles
-model requests, tool execution, grants and session files. A disconnected
-client ends the interactive run without switching renderers or replaying a
-turn. Reopen a saved chat with `drove chat --ui python --continue` in the
-same directory at the same endpoint. See the [migration guide](./go-migration.md)
-for upgrade steps and recovery from an incompatible standalone client.
+Go renders the model picker and chat. The Python controller handles model
+requests, tool execution, grants, and session files. A disconnected client ends
+the interactive run without replaying a turn. Reopen a saved chat with
+`drove chat --continue` in the same directory at the same endpoint. See the
+[Go chat guide](./go-migration.md) for Go installation, upgrade steps, and
+managing a standalone client.
 
-In the Go frontend, press **Ctrl+P** to search commands, browse messages
+In `drove chat`, press **Ctrl+P** to search commands, browse messages
 and workspace paths, inspect checkpoints or open live inference stats.
 Click **Expand** on a code block to scroll, toggle wrapping and copy its
 original source. The palette also includes timers and a stopwatch.
 
 See the [Go frontend guide](../go/chat/README.md) for a local build,
-keyboard controls, differences and troubleshooting.
+keyboard controls and troubleshooting.
 
 ## Chat model selection
 
@@ -462,8 +459,7 @@ answered in the last minute), **Thinking…** and **Replying…**, with
 the seconds since you sent it. After a tool returns, the row shows that it is
 waiting for the model again. The small marker before the phase animates smoothly at
 100 ms per frame while waiting or receiving streamed events, and freezes immediately
-if the stream stalls; after 5 seconds without data the row adds `· no data Ns`. In
-the Python interface, `TEXTUAL_ANIMATIONS=none` keeps the marker still. The endpoint
+if the stream stalls; after 5 seconds without data the row adds `· no data Ns`. The endpoint
 does not report a percentage for model loading or reply generation. The context meter
 shows the fraction of the context window used.
 
@@ -471,8 +467,7 @@ Scroll up in a chat and the view stays where you put it. The activity row shows
 **↓ Bottom**, which changes to **↓ new output** when more text arrives below.
 Click the button or press **Ctrl+End** to jump to the end and follow new output
 again. Scrolling back to the end yourself also resumes following. On narrow
-terminals Go shortens the status to fit beside the button. Python hides the
-phase name during a stall so the elapsed time and stall duration still fit.
+terminals the status shortens to fit beside the button.
 
 Warnings shown as brief notifications (a session or approval that could not be
 saved, for example) are also kept under **Warnings this run** in Info, so they can
@@ -500,7 +495,7 @@ On terminals at least 120 columns wide, **F2**, the **F2 pane** button or `/pane
 toggles the side pane. The pane replaces the header meter and keeps the composer
 focused. Click any section heading (**Context**, **Last request**, **Plan**,
 **Tools**, **Session**, or **Workspace**) to collapse or expand that section
-without leaving the composer; in the Go client you can also toggle sections from
+without leaving the composer, or toggle sections from
 **Ctrl+P → Side pane sections**. Plan items wrap cleanly inside the pane, and
 `/plan` (or the pane's **Full plan · /plan** link) opens the complete plan in a
 wide scrollable dialog. `/pane on` and `/pane off` set the saved preference (`tui_side_pane`)

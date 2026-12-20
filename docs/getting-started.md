@@ -12,6 +12,11 @@ and the first load depend on your connection and hardware.
 - **Git and Make** on your `PATH`, plus **curl** if uv is not already installed.
   `make install` bootstraps [uv](https://docs.astral.sh/uv/) if needed and uses
   it to install Python 3.14 and drove.
+- **Go 1.25 or newer** locally for interactive `drove chat` (building the Go
+  terminal frontend). `make install` checks for Go 1.25+ and asks if you want
+  to install it automatically; you can also run `make install-go` anytime or
+  install from [go.dev/dl](https://go.dev/dl/). Headless chat (`drove chat -p`)
+  and `drove serve` do not require Go.
 - **`llama-server`** from [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
   on your `PATH` for text and vision models. Run `make install-llama` in step 1
   to install it automatically (uses `brew install llama.cpp` on macOS, or downloads
@@ -42,7 +47,9 @@ make install-llama
 drove --version
 ```
 
-`make install` bootstraps uv if needed and installs the CLI as a uv tool.
+`make install` bootstraps uv if needed, installs the CLI as a uv tool, and
+builds the Go chat client (prompting to install Go 1.25+ if it is missing; run
+`make install-go` to install or upgrade Go separately).
 It includes speech-to-text dependencies by default;
 `make install DROVE_EXTRAS=` omits them. The version command should print
 `drove` and a version number. If your shell cannot find `drove`, follow the

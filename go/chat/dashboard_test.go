@@ -82,7 +82,7 @@ func TestDashboardReportedMetrics(t *testing.T) {
 			t.Fatalf("missing %q in %s", want, view)
 		}
 	}
-	if strings.Count(view, "█") != 15 || strings.Count(view, "░") != 45 {
+	if !strings.Contains(view, strings.Repeat("━", 14)+"●"+strings.Repeat("─", 45)) {
 		t.Fatal(view)
 	}
 	for _, w := range []int{1, 7, 8, 24, 48, 64} {
@@ -100,7 +100,7 @@ func TestDashboardReportedMetrics(t *testing.T) {
 	}
 	d.Observe(Frame{Pane: PaneState{ContextUsed: &used}})
 	view = ansi.Strip(d.View(64, 20, Palette{}))
-	if !strings.Contains(view, "1,500 tokens") || strings.ContainsAny(view, "%█░") {
+	if !strings.Contains(view, "1,500 tokens") || strings.ContainsAny(view, "%━●┃◆") {
 		t.Fatal(view)
 	}
 }

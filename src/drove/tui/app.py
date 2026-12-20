@@ -29,6 +29,7 @@ from textual.errors import NoWidget
 from textual.geometry import Offset
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
+from textual.style import Style
 from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Button, Input, Label, OptionList, TextArea
@@ -4331,7 +4332,7 @@ class ChatApp(App[None]):
             state.token_cost(),
             Content("\n") + heading("Context"),
             state.usage(),
-            state.bar(),
+            state.bar().stylize(Style.from_meta({"context_bar_percent": False})),
             state.setting(),
             distance,
             Content("\n") + heading("Last request"),
@@ -4355,9 +4356,10 @@ class ChatApp(App[None]):
         )
         return Content("\n").join(filter(None, lines))
 
-    def _context_details(self) -> str:
+    def _context_details(self) -> Content:
         state = self._pane_state()
-        lines = [state.gauge(), state.context_lines(), state.distance]
+        gauge = Content(state.gauge()).stylize(Style.from_meta({"context_bar_percent": True}))
+        lines: list[str | Content] = [gauge, state.context_lines(), state.distance]
         if state.context_total and state.threshold is not None:
             lines.append(
                 f"Threshold at {threshold_tokens(state.context_total, state.threshold):,} tokens"
@@ -4384,7 +4386,7 @@ class ChatApp(App[None]):
             )
         if self._history and isinstance(summary := self._history[0].get("summary"), str):
             lines.extend(["\n── Active summary ──", summary])
-        return "\n".join(filter(None, lines))
+        return Content("\n").join(filter(None, lines))
 
     def _generation_coverage(self) -> str:
         stats = self._session.generation

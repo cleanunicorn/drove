@@ -78,8 +78,21 @@ func panelPlural(n int, noun string) string {
 	return fmt.Sprintf("%d %s", n, noun)
 }
 
-func (s PaneState) lines(width int, p Palette) []string {
+// The pane can redraw on every keystroke or stream event. Reuse its gradient
+// until a measurement, resize or theme change affects the bar.
+type sidePane struct {
+	meter   contextMeter
+	width   int
+	palette Palette
+	bar     string
+}
+
+func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 	w := max(1, width-4)
+	if p.Background == "" {
+		// ANSI bright black may be indistinguishable from the terminal background.
+		p.Muted = p.Text
+	}
 	var lines []string
 	add := func(text string, color lipgloss.Color, bold bool) {
 		style := lipgloss.NewStyle().Foreground(color).Bold(bold)
@@ -94,6 +107,11 @@ func (s PaneState) lines(width int, p Palette) []string {
 		label, value = panelLine(label), panelLine(value)
 		padding := max(1, w-ansi.StringWidth(label)-ansi.StringWidth(value))
 		add(label+strings.Repeat(" ", padding)+value, color, false)
+	}
+	styledPair := func(left, right string) {
+		padding := max(1, w-ansi.StringWidth(left)-ansi.StringWidth(right))
+		row := left + strings.Repeat(" ", padding) + right
+		lines = append(lines, strings.Split(ansi.Hardwrap(row, w, true), "\n")...)
 	}
 	heading := func(label, detail string) {
 		padding := w - ansi.StringWidth(label) - 1
@@ -142,7 +160,7 @@ func (s PaneState) lines(width int, p Palette) []string {
 	if s.ContextEstimated {
 		prefix = "~"
 	}
-	colour := p.Good
+	colour := p.Muted
 	distance := s.CompactStatus
 	threshold, setting := 1.0, "off"
 	if s.Threshold != nil {
@@ -159,18 +177,16 @@ func (s PaneState) lines(width int, p Palette) []string {
 		add(prefix+panelCount(*s.ContextUsed)+" tokens · size unknown", p.Text, false)
 	default:
 		used, total := *s.ContextUsed, *s.ContextTotal
-		fraction := float64(used) / float64(total)
-		if fraction+.05 >= threshold {
+		meter, _ := s.meter()
+		if meter.warning() {
 			colour = p.Warn
 		}
-		pair(prefix+panelCount(used)+" / "+panelCount(total), fmt.Sprintf("%.0f%%", fraction*100), colour)
-		filled := int(math.RoundToEven(max(0, min(1, fraction)) * float64(w)))
-		bar := []rune(strings.Repeat("▮", filled) + strings.Repeat("▯", w-filled))
-		if s.Threshold != nil {
-			marker := int(math.RoundToEven(threshold * float64(w)))
-			bar[min(w-1, max(0, marker))] = '┃'
+		counts := tint(p.Text, prefix+panelCount(used)) + tint(p.Muted, " / "+panelCount(total))
+		styledPair(counts, meter.percent(p, false))
+		if v.meter != meter || v.width != w || v.palette != p {
+			*v = sidePane{meter: meter, width: w, palette: p, bar: meter.bar(w, p)}
 		}
-		add(string(bar), colour, false)
+		lines = append(lines, v.bar)
 		if distance == "" {
 			left := int(math.Ceil(float64(total)*threshold)) - used
 			switch {
@@ -192,7 +208,11 @@ func (s PaneState) lines(width int, p Palette) []string {
 		}
 		add(estimate, p.Muted, false)
 	}
-	pair("Auto-compact", setting, p.Text)
+	if s.Threshold != nil {
+		styledPair(tint(p.Text, "Auto-compact"), tint(p.Accent, setting))
+	} else {
+		pair("Auto-compact", setting, p.Text)
+	}
 	if distance != "" {
 		if s.CompactStatus != "" {
 			colour = p.Warn
@@ -298,15 +318,15 @@ func (s PaneState) lines(width int, p Palette) []string {
 	return lines
 }
 
-func PaneMaxOffset(state PaneState, width, height int) int {
-	return max(0, len(state.lines(width, Palette{}))-height)
+func (v *sidePane) MaxOffset(state PaneState, width, height int, p Palette) int {
+	return max(0, len(v.lines(state, width, p))-height)
 }
 
-func RenderPane(state PaneState, width, height, offset int, p Palette) string {
+func (v *sidePane) View(state PaneState, width, height, offset int, p Palette) string {
 	if width <= 0 || height <= 0 {
 		return ""
 	}
-	lines := state.lines(width, p)
+	lines := v.lines(state, width, p)
 	offset = max(0, min(offset, len(lines)-height))
 	result := make([]string, height)
 	border := lipgloss.NewStyle().Foreground(p.Muted).Render("│")

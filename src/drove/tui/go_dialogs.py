@@ -8,6 +8,9 @@ import asyncio
 import json
 from typing import Any
 
+from textual.content import Content
+from textual.style import Style
+
 from drove.model_picker import ModelPicker, model_label
 from drove.permissions import PermissionsModal, make_rule
 from drove.sessions import Session, delete_session, save_session, validate_session_name
@@ -146,11 +149,19 @@ class DialogAdapter:
         s = self.screen
         if isinstance(s, ChatDetails):
             body = s._text()
-            return {
+            details: dict[str, Any] = {
                 "Kind": "details",
                 "Title": s.heading,
                 "Body": body if isinstance(body, str) else body.plain,
             }
+            # Only replace the marked row. A title or summary can contain an identical bar.
+            if isinstance(body, Content):
+                for start, _, style in body.spans:
+                    if isinstance(style, Style) and "context_bar_percent" in style.meta:
+                        details["ContextBarRow"] = body.plain.count("\n", 0, start)
+                        details["ContextBarPercent"] = style.meta["context_bar_percent"]
+                        break
+            return details
         if isinstance(s, DiffViewer):
             return {"Kind": "diff", "Title": s.title_text, "Body": s.diff}
         if isinstance(s, InlineToolApproval):

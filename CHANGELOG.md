@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Redesigned the Go chat context meter with a theme-aware gradient, a usage
+  dot and a distinct auto-compaction marker in the pane, dashboard and `/context`.
+
 ## v0.47.0 (2026-12-20)
 
 ### Added

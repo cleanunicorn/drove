@@ -325,3 +325,179 @@ func TestSidePaneClicksAndPlanActionInClient(t *testing.T) {
 		t.Fatalf("expected click immediately after wheel scroll to collapse plan")
 	}
 }
+
+func TestMouseWheelScrollsTranscriptAcrossRegionsAndOverlays(t *testing.T) {
+	m := &client{width: 140, height: 24}
+	f := Frame{
+		Version:  protocolVersion,
+		Model:    "bench",
+		ShowPane: true,
+		Entries:  transcriptFixture(30),
+		Follow:   true,
+		Pane: PaneState{
+			Title:    "Short pane",
+			Messages: 30,
+		},
+	}
+	m.apply(f)
+	m.View()
+
+	findRegion := func(name string) region {
+		for _, r := range m.regions {
+			if r.name == name {
+				return r
+			}
+		}
+		t.Fatalf("missing region %q", name)
+		return region{}
+	}
+
+	composer := findRegion("composer")
+	paneRegion := findRegion("pane-body")
+	if limit := m.sidebar.MaxOffset(m.frame.Pane, paneRegion.w, paneRegion.h, m.palette()); limit != 0 {
+		t.Fatalf("expected non-scrollable side pane for fallback check, limit=%d", limit)
+	}
+
+	// Wheel up over composer, header/fallback (0,0), out-of-bounds/pixel-like
+	// coordinates, and non-scrollable side pane all scroll the transcript.
+	points := [][2]int{
+		{composer.x + 2, composer.y},
+		{0, 0},
+		{450, 380},
+		{paneRegion.x + 2, paneRegion.y + 1},
+	}
+	prevTop := m.transcript.top
+	for _, pt := range points {
+		m.mouse(tea.MouseMsg{X: pt[0], Y: pt[1], Button: tea.MouseButtonWheelUp})
+		if m.transcript.top >= prevTop {
+			t.Fatalf("wheel up at %v did not scroll transcript (top %d -> %d)", pt, prevTop, m.transcript.top)
+		}
+		prevTop = m.transcript.top
+	}
+
+	// Wheel down over composer scrolls back down.
+	m.mouse(tea.MouseMsg{X: composer.x + 2, Y: composer.y, Button: tea.MouseButtonWheelDown})
+	if m.transcript.top <= prevTop {
+		t.Fatalf("wheel down over composer did not scroll down (top %d -> %d)", prevTop, m.transcript.top)
+	}
+
+	// Stuck outer selection drag (e.g. left-press on header without release)
+	// must not swallow wheel scrolling.
+	m.mouse(tea.MouseMsg{X: 1, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !m.selection.Dragging() {
+		// Trigger selection on a row outside buttons if brand wasn't selected.
+		m.selection.Mouse(tea.MouseMsg{X: 1, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}, m.lines)
+	}
+	if !m.selection.Dragging() {
+		t.Fatal("expected outer selection dragging to be active")
+	}
+	beforeStuck := m.transcript.top
+	m.resizing = true
+	m.mouse(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonWheelUp})
+	if m.transcript.top >= beforeStuck || m.selection.Dragging() || m.resizing {
+		t.Fatalf("stuck selection/resizing blocked wheel scroll: top %d -> %d, dragging=%v resizing=%v",
+			beforeStuck, m.transcript.top, m.selection.Dragging(), m.resizing)
+	}
+
+	// Scrollable side pane: vertical wheel scrolls sidebar (not transcript),
+	// while horizontal wheel over sidebar must not scroll sidebar down.
+	f.Pane.Plan = []struct{ Content, Status string }{
+		{Content: "Step 1 with enough text to wrap inside the side pane", Status: "completed"},
+		{Content: "Step 2 with enough text to wrap inside the side pane", Status: "in_progress"},
+		{Content: "Step 3 with enough text to wrap inside the side pane", Status: "pending"},
+		{Content: "Step 4 with enough text to wrap inside the side pane", Status: "pending"},
+		{Content: "Step 5 with enough text to wrap inside the side pane", Status: "pending"},
+		{Content: "Step 6 with enough text to wrap inside the side pane", Status: "pending"},
+		{Content: "Step 7 with enough text to wrap inside the side pane", Status: "pending"},
+	}
+	f.Entries = nil
+	f.Follow = false
+	m.height = 18
+	m.apply(f)
+	m.View()
+	paneRegion = findRegion("pane-body")
+	trTop := m.transcript.top
+	m.mouse(tea.MouseMsg{X: paneRegion.x + 2, Y: paneRegion.y + 1, Button: tea.MouseButtonWheelLeft})
+	m.mouse(tea.MouseMsg{X: paneRegion.x + 2, Y: paneRegion.y + 1, Button: tea.MouseButtonWheelRight})
+	if m.paneOffset != 0 || m.transcript.top != trTop {
+		t.Fatalf("horizontal wheel moved sidebar (%d) or transcript (%d -> %d)", m.paneOffset, trTop, m.transcript.top)
+	}
+	m.mouse(tea.MouseMsg{X: paneRegion.x + 2, Y: paneRegion.y + 1, Button: tea.MouseButtonWheelDown})
+	if m.paneOffset == 0 || m.transcript.top != trTop {
+		t.Fatalf("vertical wheel over scrollable sidebar: paneOffset=%d transcript %d->%d", m.paneOffset, trTop, m.transcript.top)
+	}
+
+	// Inline dialog: wheel over panel scrolls panel; wheel over composer scrolls transcript.
+	m.height = 24
+	f.Dialog = &Dialog{
+		ID:     "inline",
+		Kind:   "approval",
+		Title:  "Approve tool",
+		Inline: true,
+		Body:   strings.Repeat("detail line\n", 20),
+	}
+	m.apply(f)
+	m.View()
+	panelRegion := findRegion("panel")
+	composer = findRegion("composer")
+	trTop = m.transcript.top
+	m.mouse(tea.MouseMsg{X: panelRegion.x + 2, Y: panelRegion.y + 1, Button: tea.MouseButtonWheelDown})
+	if m.panel.offset == 0 || m.transcript.top != trTop {
+		t.Fatalf("wheel over inline panel: panel.offset=%d transcript %d->%d", m.panel.offset, trTop, m.transcript.top)
+	}
+	panelOffset := m.panel.offset
+	m.mouse(tea.MouseMsg{X: composer.x + 2, Y: composer.y, Button: tea.MouseButtonWheelUp})
+	if m.transcript.top >= trTop || m.panel.offset != panelOffset {
+		t.Fatalf("wheel over composer during inline dialog: transcript %d->%d panel.offset %d->%d", trTop, m.transcript.top, panelOffset, m.panel.offset)
+	}
+
+	// Compact non-scrollable inline dialog: wheel over panel falls through to transcript.
+	f.Dialog = &Dialog{
+		ID:     "inline-short",
+		Kind:   "approval",
+		Title:  "Approve read",
+		Inline: true,
+		Body:   "read notes.md",
+	}
+	m.apply(f)
+	m.View()
+	panelRegion = findRegion("panel")
+	trTop = m.transcript.top
+	m.mouse(tea.MouseMsg{X: panelRegion.x + 2, Y: panelRegion.y + 1, Button: tea.MouseButtonWheelUp})
+	if m.transcript.top >= trTop {
+		t.Fatalf("wheel over non-scrollable inline panel did not fall back to transcript: top %d->%d", trTop, m.transcript.top)
+	}
+
+	// Modal dialog: wheel at (0,0) outside modal bounds scrolls the modal dialog.
+	f.Dialog = &Dialog{
+		ID:    "modal",
+		Kind:  "help",
+		Title: "Help",
+		Body:  strings.Repeat("help line\n", 40),
+	}
+	m.apply(f)
+	m.View()
+	trTop = m.transcript.top
+	m.mouse(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonWheelDown})
+	if m.panel.offset == 0 || m.transcript.top != trTop {
+		t.Fatalf("wheel outside modal bounds did not scroll modal: panel.offset=%d transcript %d->%d", m.panel.offset, trTop, m.transcript.top)
+	}
+
+	// Command palette: wheel at (0,0) outside menu bounds moves selection without closing menu.
+	f.Dialog = nil
+	m.apply(f)
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	m.View()
+	page := m.menu.current()
+	if page == nil || page.row != 0 {
+		t.Fatalf("expected menu open at row 0, got %+v", page)
+	}
+	m.mouse(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonWheelDown})
+	if m.menu.current() != page || page.row != 1 {
+		t.Fatalf("wheel outside palette bounds: open=%v row=%d", m.menu.current() != nil, page.row)
+	}
+	m.mouse(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonWheelLeft})
+	if m.menu.current() != page || page.row != 1 {
+		t.Fatalf("horizontal wheel changed palette state: open=%v row=%d", m.menu.current() != nil, page.row)
+	}
+}

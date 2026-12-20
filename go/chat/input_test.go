@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -291,5 +292,137 @@ func TestFramedInputSeparatesEscFromMouseAndPaste(t *testing.T) {
 	}
 	if spy.keys[4].Type != tea.KeyUp || !spy.keys[4].Alt {
 		t.Fatalf("key[4] = %+v, want alt+up", spy.keys[4])
+	}
+}
+
+func TestFramedInputWheelFormatsAndSignedSGR(t *testing.T) {
+	// Mix SGR wheel burst, signed SGR coordinates, X10 wheel, URXVT wheel/click/
+	// release/motion coalescing, and Esc immediately before URXVT wheel.
+	var raw strings.Builder
+	// 25 SGR wheel-up events (>300 bytes) must never coalesce or leak keys.
+	for range 25 {
+		raw.WriteString("\x1b[<64;10;12M")
+	}
+	// Signed negative SGR wheel and motion coordinates clamp to 1-based (1,1) -> (0,0).
+	raw.WriteString("\x1b[<64;-2;10M")
+	raw.WriteString("\x1b[<65;5;-4M")
+	raw.WriteString("\x1b[<35;-3;-1M")
+	// X10 wheel up (0x60 = 64+32) and down (0x61 = 65+32) at (10,10) -> '*' = 42 = 10+32.
+	raw.WriteString("\x1b[M\x60**\x1b[M\x61**")
+	// URXVT (?1015h) wheel up (96), wheel down (97), left press (32), release (35),
+	// and two consecutive no-button motions (67) that coalesce into the latest one.
+	raw.WriteString("\x1b[96;15;10M")
+	raw.WriteString("\x1b[97;15;10M")
+	raw.WriteString("\x1b[32;5;3M")
+	raw.WriteString("\x1b[35;5;3M")
+	raw.WriteString("\x1b[67;10;5M\x1b[67;11;5M")
+	// Esc immediately followed by URXVT wheel must stay separate.
+	raw.WriteString("\x1b\x1b[96;12;8M")
+	raw.WriteByte(0x11) // Ctrl+Q
+
+	fi := newFramedInput(bytes.NewReader([]byte(raw.String())), 25*time.Millisecond, nil)
+	defer fi.Close()
+
+	spy := runThroughBubbleTea(t, fi)
+	if len(spy.keys) != 1 || spy.keys[0].Type != tea.KeyEsc || spy.keys[0].Alt {
+		t.Fatalf("expected only one plain Esc key, got %+v", spy.keys)
+	}
+	// Expected mouse events:
+	// 25 SGR wheel up + 3 signed SGR + 2 X10 wheel + 4 URXVT (up, down, press, release)
+	// + 1 coalesced URXVT motion + 1 post-Esc URXVT wheel up = 36.
+	if len(spy.mouse) != 36 {
+		t.Fatalf("got %d mouse events, want 36: %+v", len(spy.mouse), spy.mouse)
+	}
+	for i := range 25 {
+		ev := spy.mouse[i]
+		if ev.Button != tea.MouseButtonWheelUp || ev.X != 9 || ev.Y != 11 {
+			t.Fatalf("sgr wheel[%d] = %+v", i, ev)
+		}
+	}
+	checks := []struct {
+		idx    int
+		button tea.MouseButton
+		action tea.MouseAction
+		x, y   int
+	}{
+		{25, tea.MouseButtonWheelUp, tea.MouseActionPress, 0, 9},
+		{26, tea.MouseButtonWheelDown, tea.MouseActionPress, 4, 0},
+		{27, tea.MouseButtonNone, tea.MouseActionMotion, 0, 0},
+		{28, tea.MouseButtonWheelUp, tea.MouseActionPress, 9, 9},
+		{29, tea.MouseButtonWheelDown, tea.MouseActionPress, 9, 9},
+		{30, tea.MouseButtonWheelUp, tea.MouseActionPress, 14, 9},
+		{31, tea.MouseButtonWheelDown, tea.MouseActionPress, 14, 9},
+		{32, tea.MouseButtonLeft, tea.MouseActionPress, 4, 2},
+		{33, tea.MouseButtonNone, tea.MouseActionRelease, 4, 2},
+		{34, tea.MouseButtonNone, tea.MouseActionMotion, 10, 4},
+		{35, tea.MouseButtonWheelUp, tea.MouseActionPress, 11, 7},
+	}
+	for _, want := range checks {
+		got := spy.mouse[want.idx]
+		if got.Button != want.button || got.Action != want.action || got.X != want.x || got.Y != want.y {
+			t.Fatalf("mouse[%d] = %+v, want button=%v action=%v (%d,%d)", want.idx, got, want.button, want.action, want.x, want.y)
+		}
+	}
+}
+
+func TestFramedInputReassemblesSplitSignedSGRAndURXVT(t *testing.T) {
+	seqs := []string{"\x1b[<64;-2;10M", "\x1b[96;15;10M"}
+	pr, pw := io.Pipe()
+	fi := newFramedInput(pr, 40*time.Millisecond, func() { _ = pr.Close() })
+	defer fi.Close()
+
+	go func() {
+		defer pw.Close()
+		for _, seq := range seqs {
+			for split := 1; split < len(seq); split++ {
+				_, _ = pw.Write([]byte(seq[:split]))
+				time.Sleep(2 * time.Millisecond)
+				_, _ = pw.Write([]byte(seq[split:]))
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+		_, _ = pw.Write([]byte{0x11})
+	}()
+
+	spy := runThroughBubbleTea(t, fi)
+	if len(spy.keys) != 0 {
+		t.Fatalf("expected zero leaked keys, got %+v", spy.keys)
+	}
+	wantCount := (len(seqs[0]) - 1) + (len(seqs[1]) - 1)
+	if len(spy.mouse) != wantCount {
+		t.Fatalf("got %d wheel events, want %d", len(spy.mouse), wantCount)
+	}
+	for i, ev := range spy.mouse {
+		if ev.Button != tea.MouseButtonWheelUp {
+			t.Fatalf("event %d = %+v, want wheel up", i, ev)
+		}
+	}
+}
+
+func TestMouseModeOutputAugmentsMouseTransitions(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	out := &mouseModeOutput{file: w}
+	var v any = out
+	if _, ok := v.(term.File); !ok {
+		t.Fatal("mouseModeOutput must implement term.File")
+	}
+	for _, s := range []string{"\x1b[?1049h", "\x1b[?1003h", "\x1b[?1006h", "frame", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", "\x1b[?1049l"} {
+		n, err := io.WriteString(out, s)
+		if err != nil || n != len(s) {
+			t.Fatalf("Write(%q) = (%d, %v)", s, n, err)
+		}
+	}
+	_ = w.Close()
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "\x1b[?1049h" + mouseModeSetup + "\x1b[?1003h\x1b[?1006hframe\x1b[?1002l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?1049l"
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", string(got), want)
 	}
 }

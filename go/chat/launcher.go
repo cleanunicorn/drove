@@ -258,6 +258,18 @@ func (m *client) menuKey(k tea.KeyMsg) Action {
 
 func (m *client) menuMouse(mouse tea.MouseMsg) Action {
 	page, r := m.menu.current(), m.menu.bounds
+	if tea.MouseEvent(mouse).IsWheel() {
+		if page.kind == "dashboard" || page.pasting {
+			return Action{}
+		}
+		switch mouse.Button {
+		case tea.MouseButtonWheelUp:
+			page.move(-1)
+		case tea.MouseButtonWheelDown:
+			page.move(1)
+		}
+		return Action{}
+	}
 	press := mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft
 	if !r.contains(mouse.X, mouse.Y) || page.kind == "dashboard" {
 		if press {
@@ -267,12 +279,6 @@ func (m *client) menuMouse(mouse tea.MouseMsg) Action {
 	}
 	if page.pasting {
 		return Action{}
-	}
-	switch mouse.Button {
-	case tea.MouseButtonWheelUp:
-		page.move(-1)
-	case tea.MouseButtonWheelDown:
-		page.move(1)
 	}
 	y := mouse.Y - r.y - page.firstY
 	if press && y >= 0 && y < page.size && page.top+y < len(page.matches) {

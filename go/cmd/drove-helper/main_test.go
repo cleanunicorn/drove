@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cleanunicorn/drove/go/internal/status"
 )
 
 func TestInventory(t *testing.T) {
@@ -46,5 +51,32 @@ func TestInvalidRequestsHaveNoOutput(t *testing.T) {
 		if err := run([]string{tc.command}, strings.NewReader(tc.input), &out); err == nil || out.Len() != 0 {
 			t.Errorf("expected failure without output for %.60q", tc.input)
 		}
+	}
+}
+
+func TestStatusSubcommandDispatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"server":{"uptime_seconds":5,"listen":"127.0.0.1:8080"},"models":[],"requests":{"total":0,"active":0,"errors":0},"tokens":{"prompt":0,"completion":0,"total":0}}`))
+	}))
+	defer srv.Close()
+
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+	host, port, _ := strings.Cut(hostPort, ":")
+	var out, errBuf bytes.Buffer
+	code := status.Run(context.Background(), []string{"--host", host, "--port", port}, &out, &errBuf, status.RunDeps{
+		Client: srv.Client(),
+		Getenv: func(k string) string {
+			if k == "NO_COLOR" {
+				return "1"
+			}
+			return ""
+		},
+	})
+	if code != 0 || errBuf.Len() != 0 {
+		t.Fatalf("status dispatch failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "running · up 5s · 0 active requests") {
+		t.Errorf("unexpected status output:\n%s", out.String())
 	}
 }

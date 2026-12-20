@@ -1,8 +1,9 @@
-// Command drove-helper reads one local inventory request from stdin and exits.
+// Command drove-helper runs local read-only helper subcommands for Drove.
 package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cleanunicorn/drove/go/internal/inventory"
+	"github.com/cleanunicorn/drove/go/internal/status"
 )
 
 const (
@@ -32,7 +34,7 @@ type response struct {
 
 func run(args []string, input io.Reader, output io.Writer) error {
 	if len(args) != 1 || args[0] != "inventory" {
-		return errors.New("usage: drove-helper inventory")
+		return errors.New("usage: drove-helper <inventory|status>")
 	}
 
 	data, err := io.ReadAll(io.LimitReader(input, maxRequest+1))
@@ -55,7 +57,16 @@ func run(args []string, input io.Reader, output io.Writer) error {
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "status" {
+		code := status.Run(context.Background(), args[1:], os.Stdout, os.Stderr, status.RunDeps{
+			IsStdoutTTY:   func() bool { return status.IsTerminalFile(os.Stdout) },
+			IsStderrTTY:   func() bool { return status.IsTerminalFile(os.Stderr) },
+			InstallSignal: true,
+		})
+		os.Exit(code)
+	}
+	if err := run(args, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

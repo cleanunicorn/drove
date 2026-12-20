@@ -4,8 +4,10 @@ on:
   pull_request:
     paths:
       - ".github/workflows/status.yml"
+      - "Makefile"
       - "go/**"
       - "scripts/bench_status.py"
+      - "src/drove/helper_binary.py"
       - "src/drove/cli/server.py"
       - "src/drove/cli/status_go.py"
       - "src/drove/cli/output.py"

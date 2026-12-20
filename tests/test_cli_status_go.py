@@ -18,7 +18,13 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
+from drove import helper_binary
 from drove.cli import app, status_go
+from drove.helper_binary import (
+    HelperBinaryError,
+    HelperBinaryUnavailable,
+    resolve_helper_binary,
+)
 
 _FIXTURE = (
     Path(__file__).parent / "fixtures" / "status" / "loaded_single_legacy_process.json"
@@ -113,21 +119,84 @@ def test_default_python_and_unknown_mode_never_start_helper(
         assert not calls.exists()
 
 
-@pytest.mark.parametrize("helper", [None, "", "drove-helper", "/does/not/exist/drove-helper"])
+@pytest.mark.parametrize("helper", ["", "drove-helper", "/does/not/exist/drove-helper"])
 @pytest.mark.parametrize("mode", ["compare", "go"])
-def test_missing_or_relative_helper_falls_back(
-    status_env: Path, helper: str | None, mode: str
+def test_invalid_helper_override_falls_back(
+    status_env: Path, helper: str, mode: str
 ) -> None:
     runner = CliRunner()
     with _serve() as port:
         args = ["server", "status", "--host", "127.0.0.1", "--port", str(port)]
         baseline = runner.invoke(app, args)
-        env = {"DROVE_STATUS_IMPL": mode}
-        if helper is not None:
-            env["DROVE_GO_HELPER"] = helper
-        result = runner.invoke(app, args, env=env)
+        result = runner.invoke(
+            app,
+            args,
+            env={"DROVE_STATUS_IMPL": mode, "DROVE_GO_HELPER": helper},
+        )
         assert result.exit_code == 0 and result.stdout == baseline.stdout
         assert "Using Python" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["compare", "go"])
+def test_unavailable_bundled_helper_falls_back(
+    status_env: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setattr(
+        status_go,
+        "resolve_helper_binary",
+        Mock(side_effect=HelperBinaryUnavailable("Go 1.25 or newer is needed")),
+    )
+    runner = CliRunner()
+    with _serve() as port:
+        args = ["server", "status", "--host", "127.0.0.1", "--port", str(port)]
+        baseline = runner.invoke(app, args)
+        result = runner.invoke(app, args, env={"DROVE_STATUS_IMPL": mode})
+        assert result.exit_code == 0 and result.stdout == baseline.stdout
+        assert "Go 1.25 or newer is needed" in result.stderr
+        assert "Using Python" in result.stderr
+
+
+def test_helper_module_root_prefers_bundled_wheel_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_pkg = tmp_path / "site-packages" / "drove"
+    bundled = fake_pkg / "_go_proxy"
+    (bundled / "cmd" / "drove-helper").mkdir(parents=True)
+    (bundled / "go.mod").write_text("module example.com/test\n\ngo 1.25.0\n", encoding="utf-8")
+    fake_file = fake_pkg / "helper_binary.py"
+    fake_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(helper_binary, "__file__", str(fake_file))
+
+    assert helper_binary._go_module_root() == bundled
+
+
+def test_resolve_helper_binary_precedence_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("DROVE_GO_HELPER", raising=False)
+
+    # Standalone ~/.local/bin/drove-helper is used when present.
+    local_bin = home / ".local" / "bin" / "drove-helper"
+    local_bin.parent.mkdir(parents=True)
+    local_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    local_bin.chmod(0o700)
+    assert resolve_helper_binary() == local_bin
+
+    # Explicit DROVE_GO_HELPER takes precedence over ~/.local/bin/drove-helper.
+    explicit = tmp_path / "custom-helper"
+    explicit.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    explicit.chmod(0o700)
+    monkeypatch.setenv("DROVE_GO_HELPER", str(explicit))
+    assert resolve_helper_binary() == explicit
+
+    # Invalid overrides raise HelperBinaryError.
+    for bad in ("", "relative/drove-helper", str(tmp_path / "missing")):
+        monkeypatch.setenv("DROVE_GO_HELPER", bad)
+        with pytest.raises(HelperBinaryError):
+            resolve_helper_binary()
 
 
 @pytest.mark.parametrize("verbose", [False, True])
@@ -326,7 +395,7 @@ def test_rollback_and_watch_dispatch(status_env: Path, monkeypatch: pytest.Monke
         monkeypatch.setattr("drove.cli.server.time.sleep", Mock(side_effect=KeyboardInterrupt))
         res_watch_fb = runner.invoke(app, [*args, "--watch", "0.1"])
         assert res_watch_fb.exit_code == 0
-        assert "could not run helper" in res_watch_fb.stderr
+        assert "not an executable file" in res_watch_fb.stderr
         assert "qwen3:8b" in res_watch_fb.stdout
 
 
@@ -379,3 +448,35 @@ def test_real_helper_cli_offline(
         expected.stdout,
         expected.stderr,
     )
+
+
+@pytest.mark.skipif("DROVE_TEST_GO_HELPER" not in os.environ, reason="requires Go toolchain")
+def test_real_helper_auto_build_without_override(
+    status_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_fallback(*args: object, **kwargs: object) -> None:
+        pytest.fail("auto-built Go helper must be used without falling back to Python")
+
+    home = status_env / "auto-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("DROVE_GO_HELPER", raising=False)
+
+    runner = CliRunner()
+    with _serve() as port:
+        args = ["server", "status", "--host", "127.0.0.1", "--port", str(port)]
+        expected = runner.invoke(app, args)
+        assert expected.exit_code == 0 and expected.stderr == ""
+
+        monkeypatch.setenv("DROVE_STATUS_IMPL", "go")
+        monkeypatch.setattr(httpx, "get", unexpected_fallback)
+
+        first = runner.invoke(app, args)
+        assert first.exit_code == 0 and first.stdout == expected.stdout
+        assert "Building the Go helper" in first.stderr
+
+        # Second invocation reuses the cached binary with empty stderr.
+        second = runner.invoke(app, args)
+        assert (second.exit_code, second.stdout, second.stderr) == (0, expected.stdout, "")
+        cached = list((home / ".cache" / "drove" / "helper").glob("*/drove-helper"))
+        assert len(cached) == 1 and os.access(cached[0], os.X_OK)

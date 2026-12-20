@@ -1,4 +1,4 @@
-.PHONY: install install-go install-llama install-go-chat build-go-chat install-go-proxy build-go-proxy setup completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-go install-llama install-go-chat build-go-chat install-go-proxy build-go-proxy install-go-helper build-go-helper setup completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -115,6 +115,11 @@ install:
 		case "$$GO_BIN_DIR" in /*) go_path="$$GO_BIN_DIR:$$PATH" ;; esac; \
 		PATH="$$go_path" "$$tool_python" -I -m drove.proxy_binary; \
 	fi; \
+	if [ -z "$${DROVE_GO_HELPER:-}" ] && [ ! -x "$$HOME/.local/bin/drove-helper" ]; then \
+		go_path="$$PATH"; \
+		case "$$GO_BIN_DIR" in /*) go_path="$$GO_BIN_DIR:$$PATH" ;; esac; \
+		PATH="$$go_path" "$$tool_python" -I -m drove.helper_binary; \
+	fi; \
 	uv_bin="$$(uv tool dir --bin 2>/dev/null || echo "$$HOME/.local/bin")"; \
 	case ":$$PATH:" in \
 		*":$$uv_bin:"*) echo "[drove] drove installed: $$($$uv_bin/drove --version 2>/dev/null || echo ok)" ;; \
@@ -190,6 +195,14 @@ build-go-proxy:
 install-go-proxy: build-go-proxy
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 build/drove-proxy "$(HOME)/.local/bin/drove-proxy"
+
+build-go-helper:
+	mkdir -p build
+	go -C go build -o ../build/drove-helper ./cmd/drove-helper
+
+install-go-helper: build-go-helper
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 build/drove-helper "$(HOME)/.local/bin/drove-helper"
 
 # ── Development ────────────────────────────────────────────────────────────────
 

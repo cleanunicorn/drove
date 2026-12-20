@@ -16,6 +16,7 @@ import typer
 from rich.console import Console
 
 from drove.cli.output import console, warning
+from drove.helper_binary import HelperBinaryError, resolve_helper_binary
 
 _TIMEOUT = 10.0
 _MAX_OUTPUT = 4 * 1024 * 1024
@@ -229,16 +230,16 @@ def dispatch_status(
         warning("Go status unavailable (unknown DROVE_STATUS_IMPL). Using Python.")
         return False
 
-    helper = os.environ.get("DROVE_GO_HELPER", "")
     args = _helper_args(host, port, verbose=verbose, watch=watch)
 
     if mode == "go":
         try:
+            helper = str(resolve_helper_binary())
             if watch is not None:
                 return _run_watch_go(helper, args)
             result = _run_bounded(helper, args)
             _validate_oneshot_result(result)
-        except _HelperError as exc:
+        except (_HelperError, HelperBinaryError) as exc:
             reason = str(exc)
         except subprocess.TimeoutExpired:
             reason = "timed out"
@@ -277,9 +278,10 @@ def dispatch_status(
         py_exit = exc.exit_code
 
     try:
+        helper = str(resolve_helper_binary())
         go_result = _run_bounded(helper, args, force_no_color=True)
         _validate_oneshot_result(go_result)
-    except _HelperError as exc:
+    except (_HelperError, HelperBinaryError) as exc:
         warning(f"Go status unavailable ({exc}). Using Python.")
     except subprocess.TimeoutExpired:
         warning("Go status unavailable (timed out). Using Python.")

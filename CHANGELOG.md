@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.50.0 (2026-12-20)
+
 ### Added
 
 - Added `make install-go` (`scripts/install_go.py`) to install Go 1.25+ locally

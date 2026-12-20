@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.51.0 (2026-12-20)
+
 ### Added
 
 - Displayed a copy-pasteable `drove chat --resume <id>` command after exiting

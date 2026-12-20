@@ -331,6 +331,95 @@ func TestTranscriptToolTimeAndOutcomeRemainVisible(t *testing.T) {
 	}
 }
 
+func TestTranscriptViewPreviewPreservesCacheAndReflowsOnRelease(t *testing.T) {
+	m := &client{width: 140, height: 30}
+	f := chatFrame()
+	f.ShowPane = true
+	longLine := "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon"
+	f.Entries = []Entry{
+		{ID: "u1", Role: "user", Body: "explain"},
+		{ID: "a1", Role: "assistant", Model: "bench", Body: longLine},
+	}
+	m.apply(f)
+	m.View()
+
+	initialWidth := m.transcript.width
+	if initialWidth != 140-paneWidth {
+		t.Fatalf("initial transcript width = %d, want %d", initialWidth, 140-paneWidth)
+	}
+	cachedLines := m.transcript.cache["a1"].lines
+
+	// Grab the side-pane divider and drag 26 columns left.
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: initialWidth, Y: 5, Action: tea.MouseActionPress})
+	if !m.resizing {
+		t.Fatal("expected resizing to start on border press")
+	}
+	for x := initialWidth - 1; x >= initialWidth-26; x-- {
+		m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: x, Y: 5, Action: tea.MouseActionMotion})
+		view := m.View()
+		rows := strings.Split(view, "\n")
+		if len(rows) != m.height {
+			t.Fatalf("drag x=%d height = %d, want %d", x, len(rows), m.height)
+		}
+		for _, row := range rows {
+			if w := ansi.StringWidth(row); w > m.width {
+				t.Fatalf("drag x=%d row overflow %d > %d", x, w, m.width)
+			}
+		}
+		// Cache and layout width stay untouched during live drag.
+		if m.transcript.width != initialWidth {
+			t.Fatalf("drag x=%d reflowed transcript width to %d", x, m.transcript.width)
+		}
+		if len(m.transcript.cache["a1"].lines) != len(cachedLines) {
+			t.Fatalf("drag x=%d invalidated cached lines", x)
+		}
+	}
+
+	// Streaming updates still apply during drag without reflowing earlier entries.
+	f.Entries = append(f.Entries, Entry{ID: "a2", Role: "assistant", Model: "bench", Body: "live token", Active: true})
+	m.apply(f)
+	if !strings.Contains(ansi.Strip(m.View()), "live token") {
+		t.Fatal("live update missing during drag preview")
+	}
+	if m.transcript.width != initialWidth {
+		t.Fatalf("live update during drag reflowed width to %d", m.transcript.width)
+	}
+
+	// Releasing finishes the drag and reflows once to the final width.
+	finalX := initialWidth - 26
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: finalX, Y: 5, Action: tea.MouseActionRelease})
+	if m.resizing {
+		t.Fatal("resizing did not clear on release")
+	}
+	released := ansi.Strip(m.View())
+	if m.transcript.width != finalX {
+		t.Fatalf("released transcript width = %d, want %d", m.transcript.width, finalX)
+	}
+	if !strings.Contains(released, "upsilon") {
+		t.Fatalf("expected wrapped tail after release reflow:\n%s", released)
+	}
+
+	// Window resize or hiding the pane cancels an in-progress drag.
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: finalX, Y: 5, Action: tea.MouseActionPress})
+	if !m.resizing {
+		t.Fatal("expected resizing to restart")
+	}
+	m.Update(tea.WindowSizeMsg{Width: 130, Height: 30})
+	if m.resizing {
+		t.Fatal("WindowSizeMsg did not cancel resizing")
+	}
+	m.View()
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: m.width - m.currentPaneCols(), Y: 5, Action: tea.MouseActionPress})
+	if !m.resizing {
+		t.Fatal("expected resizing before hiding pane")
+	}
+	f.ShowPane = false
+	m.apply(f)
+	if m.resizing {
+		t.Fatal("hiding pane did not cancel resizing")
+	}
+}
+
 func BenchmarkTranscriptGrowingReply(b *testing.B) {
 	block := "Example uses **one** change.\n\n```python\ndef increment(value):\n    return value + 1\n```\n\n"
 	entries := transcriptFixture(30)

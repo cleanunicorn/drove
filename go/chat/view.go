@@ -21,14 +21,35 @@ func (r region) contains(x, y int) bool {
 	return x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h
 }
 
-// Drop ordinary pointer motion before it can cause a full transcript redraw.
-// Button-down motion still reaches the selection and composer drag handlers.
+func (m *client) resizePaneCols(x int) int {
+	return max(30, min(m.width-x, m.width/2))
+}
+
+func (m *client) currentPaneCols() int {
+	if m.paneCols > 0 {
+		return min(m.width/2, m.paneCols)
+	}
+	return paneWidth
+}
+
+// Drop ordinary pointer motion and no-op resize drags before they can trigger
+// a full transcript redraw. Other button-down drags still reach selection and
+// composer handlers.
 func filterMotion(model tea.Model, msg tea.Msg) tea.Msg {
 	mouse, ok := msg.(tea.MouseMsg)
-	if !ok || mouse.Action != tea.MouseActionMotion || mouse.Button != tea.MouseButtonNone {
+	if !ok || mouse.Action != tea.MouseActionMotion {
 		return msg
 	}
 	m := model.(*client)
+	if m.resizing {
+		if mouse.Button == tea.MouseButtonLeft && m.resizePaneCols(mouse.X) == m.currentPaneCols() {
+			return nil
+		}
+		return msg
+	}
+	if mouse.Button != tea.MouseButtonNone {
+		return msg
+	}
 	var target hover
 	if m.frame.Dialog == nil && m.menu.current() == nil && !m.resizing {
 		for _, r := range m.regions {
@@ -151,7 +172,7 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 	if m.resizing {
 		m.resizing = mouse.Action == tea.MouseActionMotion && mouse.Button == tea.MouseButtonLeft
 		if m.resizing {
-			m.paneCols = max(30, min(m.width-mouse.X, m.width/2))
+			m.paneCols = m.resizePaneCols(mouse.X)
 		}
 		return Action{}
 	}
@@ -542,10 +563,7 @@ func (m *client) View() string {
 		return strings.Join(rows, "\n")
 	}
 	pane := w >= 120 && f.ShowPane
-	cols := paneWidth
-	if m.paneCols > 0 {
-		cols = min(w/2, m.paneCols)
-	}
+	cols := m.currentPaneCols()
 	top, bottom := 0, h
 	if h >= 4 {
 		rows[0] = m.header(p)
@@ -630,7 +648,12 @@ func (m *client) View() string {
 		if pane {
 			width -= cols
 		}
-		body := m.transcript.View(width, height, p)
+		var body string
+		if pane && m.resizing {
+			body = m.transcript.ViewPreview(width, height, p)
+		} else {
+			body = m.transcript.View(width, height, p)
+		}
 		if len(m.entries) == 0 && !m.transcript.Capturing() {
 			body = m.welcome(width, height, top, p)
 		} else {
@@ -638,6 +661,7 @@ func (m *client) View() string {
 		}
 		copy(rows[top:bottom], strings.Split(body, "\n"))
 		if pane {
+			m.sidebar.resizing = m.resizing
 			m.regions = append(m.regions, region{"pane-body", width, top, cols, height, Action{}})
 			for i, line := range strings.Split(m.sidebar.View(f.Pane, cols, height, m.paneOffset, p), "\n") {
 				rows[top+i] = fit(rows[top+i], width) + line

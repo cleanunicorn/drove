@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"path"
 	"slices"
 	"sort"
@@ -14,23 +13,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/rivo/uniseg"
 )
-
-// Bubble Tea 1.x exposes unknown CSI sequences as fmt.Stringer values.
-// Map Kitty CSI-u and xterm modifyOtherKeys Shift+Enter to Ctrl+J.
-func csiString(sequence string) string { return fmt.Sprintf("?CSI%+v?", []byte(sequence)) }
-
-func normalizeEnter(msg tea.Msg) tea.Msg {
-	if _, ok := msg.(tea.KeyMsg); ok {
-		return msg
-	}
-	if seq, ok := msg.(fmt.Stringer); ok {
-		switch seq.String() {
-		case csiString("13;2u"), csiString("13;2:1u"), csiString("27;2;13~"):
-			return tea.KeyMsg{Type: tea.KeyCtrlJ}
-		}
-	}
-	return msg
-}
 
 // Editing positions are byte offsets on grapheme boundaries. The display and
 // vertical cursor motion share the same cell map, including soft wraps.

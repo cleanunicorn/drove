@@ -17,7 +17,7 @@ the command; subcommand options follow it.
 | `drove runtime` | [Manage private llama.cpp builds](./runtimes.md) | `install`, `build`, `list`, `doctor`, `outdated`, `update`, `rebuild`, `rollback`, `pin`, `unpin`, `gc`, `remove` |
 | `drove doctor` | Inspect hardware, GPU/Metal limits, backends, and effective budgets | — |
 | `drove tune [MODEL]` | Recommend or apply host-wide or per-model tuning | `--all`, `--profile`, `--bench`, `--bench-vars`, `--fix`, `--apply`, `--kv-quant`, `--keep-loaded`, `--vram`, `--memory`, `--platform`, `--wired-limit-mb`, `--perf-cores` |
-| `drove serve` / `drove server` | Start the proxy | `--host`, `--port` |
+| `drove serve` / `drove server` | Start the proxy | `--host`, `--port`, `--proxy python` (default) or [`--proxy go`](./proposals/2026-12-20-go-proxy.md) |
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--accept-edits`, `--dangerously-skip-permissions` |
 | `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |

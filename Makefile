@@ -1,4 +1,4 @@
-.PHONY: install install-llama install-go-chat build-go-chat setup completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-llama install-go-chat build-go-chat install-go-proxy build-go-proxy setup completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -104,6 +104,14 @@ build-go-chat:
 install-go-chat: build-go-chat
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 build/drove-chat "$(HOME)/.local/bin/drove-chat"
+
+build-go-proxy:
+	mkdir -p build
+	go -C go build -o ../build/drove-proxy ./cmd/drove-proxy
+
+install-go-proxy: build-go-proxy
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 build/drove-proxy "$(HOME)/.local/bin/drove-proxy"
 
 # ── Development ────────────────────────────────────────────────────────────────
 

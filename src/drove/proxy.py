@@ -93,7 +93,12 @@ class _ObserveWriter:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
 
-def create_app(config: Config, config_path: Path | None = None) -> FastAPI:
+def create_app(
+    config: Config,
+    config_path: Path | None = None,
+    *,
+    control_token: str | None = None,
+) -> FastAPI:
     manager = ServerManager(config)
     observe_writer = _ObserveWriter()
 
@@ -122,6 +127,9 @@ def create_app(config: Config, config_path: Path | None = None) -> FastAPI:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            proxy_control = getattr(_app.state, "proxy_control", None)
+            if proxy_control is not None:
+                proxy_control.release_all(manager, stats)
             await observe_writer.drain()
             await manager.stop()
             await client.aclose()
@@ -213,6 +221,11 @@ def create_app(config: Config, config_path: Path | None = None) -> FastAPI:
             model_catalog, app.state.config, set(manager.loaded_models), manager.context_snapshot()
         )
         return JSONResponse({"object": "list", "data": model_objects})
+
+    if control_token is not None:
+        from drove.proxy_control import register_control_routes
+
+        register_control_routes(app, token=control_token, startup_error_fn=_startup_error)
 
     @app.api_route(
         "/{path:path}",

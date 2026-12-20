@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.47.0 (2026-12-20)
+
 ### Added
 
 - Documented [how to migrate Drove Chat to Go](docs/go-migration.md),

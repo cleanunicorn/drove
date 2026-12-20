@@ -82,6 +82,8 @@ class Endpoint(BaseHTTPRequestHandler):
                 if not self.server.release.wait(timeout=20):
                     return
                 event(content=" AfterPause")
+            elif msg["content"] == "long":
+                event(content="\n".join(f"ScrollLine{i:02d}" for i in range(60)))
             else:
                 event(content=f"ReplyNumber{len(self.server.requests)}")
             self.wfile.write(b"data: [DONE]\n\n")
@@ -95,6 +97,7 @@ class Terminal:
         self.process, self.master, self.server, self.cwd = process, master, server, cwd
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.output = ""
+        self.raw_history = ""
         self.requests = server.requests
 
     def send(self, keys):
@@ -109,7 +112,9 @@ class Terminal:
                     f"Expected {marker!r}, last output: {CSI.sub('', self.output)[-1000:]!r}"
                 )
             if select.select([self.master], [], [], 0.1)[0]:
-                self.output += self.decoder.decode(os.read(self.master, 65536))
+                chunk = self.decoder.decode(os.read(self.master, 65536))
+                self.output += chunk
+                self.raw_history += chunk
         self.output = (self.output if raw else CSI.sub("", self.output)).partition(marker)[2]
 
     def quit(self):
@@ -663,3 +668,44 @@ def test_go_chat_exit_displays_working_resume_command(tmp_path):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_go_chat_mouse_mode_setup_and_cleanup(chat):
+    setup = "\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1000h\x1b[?1002h\x1b[?1003h"
+    assert setup in chat.raw_history
+    assert "\x1b[?1049h" in chat.raw_history
+    assert "\x1b[?1006h" in chat.raw_history
+    assert chat.raw_history.index("\x1b[?1049h") < chat.raw_history.index(setup)
+    assert chat.raw_history.index(setup) < chat.raw_history.index("\x1b[?1006h")
+    for unsupported in ("\x1b[?9l", "\x1b[?1001l", "\x1b[?1007l"):
+        assert unsupported not in chat.raw_history
+
+    chat.send("\x11")
+    chat.expect("\x1b[?1049l", raw=True)
+    teardown = chat.raw_history.rsplit("\x1b[?1049l", 1)[0]
+    for reset in ("\x1b[?1002l", "\x1b[?1000l", "\x1b[?1003l", "\x1b[?1006l"):
+        assert reset in teardown
+    assert chat.process.wait(timeout=10) == 0
+
+
+def test_go_chat_mouse_wheel_scrolls_messages(chat):
+    chat.send("long\r")
+    chat.expect("ScrollLine59")
+
+    # SGR wheel up at header/fallback (1,1), as sent by multiplexers without
+    # pointer coordinates (e.g. Herdr attach scroll), must scroll the transcript.
+    chat.send("\x1b[<64;1;1M" * 4)
+    chat.expect("↓ Bottom")
+
+    # Signed negative SGR and URXVT (?1015h) wheel up over the composer row
+    # scroll further up into earlier lines without leaking runes.
+    chat.send("\x1b[<64;-2;36M" * 4 + "\x1b[96;10;36M" * 6)
+    chat.expect("ScrollLine10")
+
+    # X10 wheel down and SGR wheel down over the composer scroll back down.
+    chat.send("\x1b[M\x61**" * 4 + "\x1b[<65;10;36M" * 12)
+    chat.expect("ScrollLine59")
+
+    chat.send("after scroll\r")
+    chat.expect("ReplyNumber2")
+    assert chat.requests[-1]["messages"][-1]["content"] == "after scroll"

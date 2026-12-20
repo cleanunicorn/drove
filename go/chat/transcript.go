@@ -460,12 +460,13 @@ func (t *Transcript) Mouse(m tea.MouseMsg) Action {
 	if len(t.blocks) > 0 {
 		return t.pickerMouse(m)
 	}
-	if m.Button == tea.MouseButtonWheelUp {
-		t.scroll(t.top - 3)
-		return Action{}
-	}
-	if m.Button == tea.MouseButtonWheelDown {
-		t.scroll(t.top + 3)
+	if tea.MouseEvent(m).IsWheel() {
+		switch m.Button {
+		case tea.MouseButtonWheelUp:
+			t.scroll(t.top - 3)
+		case tea.MouseButtonWheelDown:
+			t.scroll(t.top + 3)
+		}
 		return Action{}
 	}
 	if m.Y >= t.height && !t.Selecting() {

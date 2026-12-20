@@ -35,6 +35,9 @@ def _config_in_tmp(
     config = tmp_path_factory.mktemp("config") / "config.toml"
     monkeypatch.delenv("DROVE_INVENTORY_IMPL", raising=False)
     monkeypatch.delenv("DROVE_GO_HELPER", raising=False)
+    # Tests that fake a terminal exercise the Textual screens unless they opt into Go.
+    monkeypatch.setenv("DROVE_OBSERVE_IMPL", "python")
+    monkeypatch.setenv("DROVE_PICKER_IMPL", "python")
     monkeypatch.setenv("DROVE_CONFIG", str(config))
     monkeypatch.setitem(Config.model_config, "toml_file", str(config))
 

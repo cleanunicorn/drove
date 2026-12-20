@@ -170,6 +170,49 @@ def _select_go() -> str:
     )
 
 
+# The client renders and reads keys; it gets the terminal and clipboard
+# environment, never API keys or other secrets from the parent.
+_CLIENT_ENV = frozenset(
+    {
+        "TERM",
+        "COLORTERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "NO_COLOR",
+        "TERM_PROGRAM",
+        "PATH",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XAUTHORITY",
+    }
+)
+
+
+def client_environment() -> dict[str, str]:
+    """The environment passed to the Go client."""
+    return {k: v for k, v in os.environ.items() if k in _CLIENT_ENV}
+
+
+def standalone_client() -> Path | None:
+    """A user-installed client: ``DROVE_CHAT_BIN``, else ``~/.local/bin/drove-chat``.
+
+    Returns None when neither is installed. An invalid override raises
+    instead of silently using another build.
+    """
+    override = os.environ.get("DROVE_CHAT_BIN")
+    binary = Path(override) if override is not None else Path.home() / ".local/bin/drove-chat"
+    if binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK):
+        return binary
+    if override is not None:
+        raise BuildUnavailable(
+            "Set DROVE_CHAT_BIN to an absolute path to a trusted executable.",
+            next_step="Unset DROVE_CHAT_BIN or build the client with `make build-go-chat`.",
+        )
+    return None
+
+
 def bundled_client() -> Path:
     source = _sources()
     try:

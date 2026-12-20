@@ -200,6 +200,18 @@ def recommended_tag(candidates: list[QuantCandidate], available: int | None) -> 
     return min(pool, key=lambda candidate: candidate.weight_bytes or 0).tag
 
 
+PICKER_TITLE = "drove download"
+
+
+def picker_guidance(available: int | None) -> str:
+    memory = _size(available) if available is not None else "unknown"
+    return (
+        f"Choose a quantization · available RAM: {memory}\n"
+        "RAM estimates leave 20% headroom; context, KV cache and GPU placement "
+        "affect actual needs. Use ↑/↓ and Enter; Esc cancels."
+    )
+
+
 class QuantPicker(App[str | None]):
     """Choose a variant; None always means cancel, never all."""
 
@@ -223,19 +235,11 @@ class QuantPicker(App[str | None]):
         self.available = available
         self.register_theme(DROVE_THEME)
         self.theme = theme
-        self.title = "drove download"
+        self.title = PICKER_TITLE
 
     def compose(self) -> ComposeResult:
         yield Header()
-        memory = _size(self.available) if self.available is not None else "unknown"
-        yield Static(
-            Text(
-                f"Choose a quantization · available RAM: {memory}\n"
-                "RAM estimates leave 20% headroom; context, KV cache and GPU placement "
-                "affect actual needs. Use ↑/↓ and Enter; Esc cancels."
-            ),
-            id="guidance",
-        )
+        yield Static(Text(picker_guidance(self.available)), id="guidance")
         options: list[Option | None] = []
         for candidate in self.candidates:
             if candidate.tag == ALL_VARIANTS:

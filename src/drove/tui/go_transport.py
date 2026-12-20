@@ -12,7 +12,12 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from drove.chat_binary import BuildUnavailable, bundled_client
+from drove.chat_binary import (
+    BuildUnavailable,
+    bundled_client,
+    client_environment,
+    standalone_client,
+)
 from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
 from drove.tui.go_client import PROTOCOL_VERSION, GoChat
@@ -27,15 +32,12 @@ class ClientError(Exception):
 
 
 def binary_path() -> Path:
-    override = os.environ.get("DROVE_CHAT_BIN")
-    binary = Path(override) if override is not None else Path.home() / ".local/bin/drove-chat"
-    if binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK):
+    try:
+        binary = standalone_client()
+    except BuildUnavailable as exc:
+        raise ClientError(str(exc), next_step=exc.next_step) from exc
+    if binary is not None:
         return binary
-    if override is not None:
-        raise ClientError(
-            "Set DROVE_CHAT_BIN to an absolute path to a trusted executable.",
-            next_step="Unset DROVE_CHAT_BIN or build the client with `make build-go-chat`.",
-        )
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ClientError(
             "Go chat requires an interactive terminal.",
@@ -175,25 +177,7 @@ async def _shutdown(chat: GoChat) -> None:
 async def _run(chat: GoChat, binary: Path, picker: ModelPicker | None) -> str | None:
     parent, child = socket.socketpair()
     with parent, child:
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k
-            in {
-                "TERM",
-                "COLORTERM",
-                "LANG",
-                "LC_ALL",
-                "LC_CTYPE",
-                "NO_COLOR",
-                "TERM_PROGRAM",
-                "PATH",
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XDG_RUNTIME_DIR",
-                "XAUTHORITY",
-            }
-        }
+        env = client_environment()
         fd = child.fileno()
         proc = await asyncio.create_subprocess_exec(
             str(binary), "--fd", str(fd), pass_fds=(fd,), env=env

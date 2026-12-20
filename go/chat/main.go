@@ -438,6 +438,9 @@ func run(conn io.ReadWriter) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && isToolCommand(os.Args[1]) {
+		os.Exit(runToolCommand(os.Args[1], os.Args[2:]))
+	}
 	fd := flag.Int("fd", -1, "inherited chat controller socket")
 	flag.Parse()
 	if *fd < 3 {

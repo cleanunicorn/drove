@@ -3,8 +3,11 @@
 [Go chat guide](../../docs/go-migration.md) · [CLI reference](../../docs/cli.md#go-chat-frontend) · [Chat controls](../../docs/cli.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
 The Go frontend powers interactive `drove chat` and its startup model picker on
-Linux and macOS, and requires **Go 1.25 or newer** locally. The
-[inventory helper](../README.md) is independent.
+Linux and macOS, and requires **Go 1.25 or newer** locally. The same binary
+also provides the `drove observe` request browser (`drove-chat observe`) and
+the download quantization picker (`drove-chat pick`); see
+[the Go guide](../../docs/go-migration.md#request-browser-and-download-picker).
+The [inventory helper](../README.md) is independent.
 
 ## Start chat
 
@@ -168,4 +171,9 @@ go -C go/chat test -race ./...
 go -C go/chat vet ./...
 make build-go-chat
 DROVE_CHAT_BIN="$PWD/build/drove-chat" uv run pytest tests/test_go_chat_*.py tests/test_go_dialogs.py tests/test_go_transport.py
+DROVE_CHAT_BIN="$PWD/build/drove-chat" uv run pytest tests/test_go_screens*.py tests/test_go_observe_parity.py
 ```
+
+`drove-chat observe-page` reads one JSON request on stdin and prints one page
+of observe records, with no terminal. The parity tests run it and the Python
+reader on the same temporary trees; update both readers together.

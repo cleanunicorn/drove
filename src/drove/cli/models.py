@@ -523,11 +523,56 @@ def _prompt_quant_choice(candidates: list[QuantCandidate], theme: str) -> str | 
             err=True,
         )
         raise typer.Exit(1)
+    available = available_memory()
     try:
+        handled, chosen = _go_quant_choice(candidates, available, theme)
+        if handled:
+            return chosen
         with textual_logging():
-            return QuantPicker(candidates, available_memory(), theme).run()
+            return QuantPicker(candidates, available, theme).run()
     except KeyboardInterrupt, EOFError:
         return None
+
+
+def _go_quant_choice(
+    candidates: list[QuantCandidate], available: int | None, theme: str
+) -> tuple[bool, str | None]:
+    """Run the Go picker. ``(False, None)`` means show the Python picker instead."""
+    from drove.cli.quant_picker import (
+        ALL_VARIANTS,
+        PICKER_TITLE,
+        picker_guidance,
+        recommended_tag,
+    )
+    from drove.go_screens import ScreenFailed, ScreenUnavailable, run_picker, selected_impl
+
+    impl = selected_impl("DROVE_PICKER_IMPL")
+    if impl is None:
+        warning("Unknown DROVE_PICKER_IMPL; use auto, go or python. Using the Python picker.")
+        return False, None
+    if impl == "python" or not candidates:
+        return False, None
+    try:
+        chosen = run_picker(
+            title=PICKER_TITLE,
+            guidance=picker_guidance(available),
+            options=[(c.tag, c.label(available).plain, c.tag == ALL_VARIANTS) for c in candidates],
+            selected=recommended_tag(candidates, available),
+            theme=theme,
+        )
+    except ScreenUnavailable as exc:
+        if impl == "go":
+            error(f"The Go quantization picker is unavailable: {exc}.", next_step=exc.next_step)
+            raise typer.Exit(1) from None
+        warning(
+            f"The Go quantization picker is unavailable ({exc}). Using the Python picker.",
+            next_step=exc.next_step or "Set DROVE_PICKER_IMPL=python to skip the Go picker.",
+        )
+        return False, None
+    except ScreenFailed as exc:
+        error(str(exc), next_step="Set DROVE_PICKER_IMPL=python to use the Python picker.")
+        raise typer.Exit(1) from None
+    return True, chosen
 
 
 def _select_quant_variant(

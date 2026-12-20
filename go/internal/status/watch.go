@@ -1,6 +1,7 @@
 package status
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -135,6 +137,7 @@ type RunDeps struct {
 	Getenv        func(string) string
 	IsStdoutTTY   func() bool
 	IsStderrTTY   func() bool
+	TerminalSize  func() (width, height int, ok bool)
 	InstallSignal bool
 }
 
@@ -181,15 +184,44 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps RunD
 	}
 
 	interval := time.Duration(*opts.Watch * float64(time.Second))
+	logoName := ""
+	if stdoutTTY {
+		logoName = ChooseLogoStyle(getenv)
+	}
+	first := true
 	for {
 		if stdoutTTY {
 			io.WriteString(stdout, "\x1b[2J\x1b[H")
 		}
-		_ = runOnce(ctx, deps.Client, baseURL, stdout, stderr, RenderOptions{
+		renderOpts := RenderOptions{
 			Verbose: opts.Verbose,
 			Watch:   true,
 			Color:   colorStdout,
-		}, colorStderr)
+		}
+		if logoName != "" && deps.TerminalSize != nil {
+			if termW, termH, ok := deps.TerminalSize(); ok && termH >= 20 {
+				var snap bytes.Buffer
+				code := runOnce(ctx, deps.Client, baseURL, &snap, stderr, renderOpts, colorStderr)
+				if ctx.Err() != nil {
+					return 0
+				}
+				if code == 0 && snap.Len() > 0 {
+					reserve := countWrappedLines(snap.String(), termW)
+					RenderBanner(ctx, stdout, logoName, termW, termH, reserve, first, colorStdout, getenv)
+					if ctx.Err() != nil {
+						return 0
+					}
+					_, _ = stdout.Write(snap.Bytes())
+					first = false
+				} else if snap.Len() > 0 {
+					_, _ = stdout.Write(snap.Bytes())
+				}
+			} else {
+				_ = runOnce(ctx, deps.Client, baseURL, stdout, stderr, renderOpts, colorStderr)
+			}
+		} else {
+			_ = runOnce(ctx, deps.Client, baseURL, stdout, stderr, renderOpts, colorStderr)
+		}
 
 		if ctx.Err() != nil {
 			return 0
@@ -203,6 +235,45 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps RunD
 		case <-timer.C:
 		}
 	}
+}
+
+func countWrappedLines(s string, width int) int {
+	if s == "" {
+		return 0
+	}
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	if width <= 0 {
+		return len(lines)
+	}
+	total := 0
+	for _, line := range lines {
+		n := utf8.RuneCountInString(stripANSI(line))
+		if n <= width {
+			total++
+		} else {
+			total += (n + width - 1) / width
+		}
+	}
+	return total
+}
+
+func stripANSI(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			i += 2
+			for i < len(s) && !((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z')) {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }
 
 func runOnce(

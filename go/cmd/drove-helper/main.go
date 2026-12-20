@@ -62,6 +62,7 @@ func main() {
 		code := status.Run(context.Background(), args[1:], os.Stdout, os.Stderr, status.RunDeps{
 			IsStdoutTTY:   func() bool { return status.IsTerminalFile(os.Stdout) },
 			IsStderrTTY:   func() bool { return status.IsTerminalFile(os.Stderr) },
+			TerminalSize:  func() (int, int, bool) { return status.TerminalSize(os.Stdout) },
 			InstallSignal: true,
 		})
 		os.Exit(code)

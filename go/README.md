@@ -131,8 +131,9 @@ Flags match `drove server status`: `--config`/`-c`, `--host`, `--port`,
 `--verbose`/`-V`, and `--watch`/`-w [seconds]`. Configuration follows the
 same precedence (`--host`/`--port` > `DROVE_LISTEN_HOST`/`DROVE_LISTEN_PORT` >
 TOML file > defaults), rewriting `0.0.0.0` to `127.0.0.1`. In interactive TTY
-`--watch` mode, the Go client intentionally omits the animated ASCII logo
-banner; non-TTY output matches Python byte for byte.
+`--watch` mode, the Go client renders the Drove logo banner (respecting
+`DROVE_LOGO`, `DROVE_LOGO_ANIMATION`, and terminal height so verbose reports
+stay visible); non-TTY output matches Python byte for byte.
 
 ### Opt-in CLI dispatch and rollback
 

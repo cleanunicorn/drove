@@ -324,3 +324,74 @@ func TestWatchLoopCancellationAndTTYClear(t *testing.T) {
 		t.Errorf("expected TTY clear escape in watch output: %q", out.String())
 	}
 }
+
+func TestWatchTTYLogoBanner(t *testing.T) {
+	raw := readFixture(t, "empty.json")
+	runTTYWatch := func(t *testing.T, extraArgs []string, envExtra map[string]string, width, height int) string {
+		t.Helper()
+		var hits atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) >= 2 {
+				cancel()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(raw)
+		}))
+		defer srv.Close()
+		host, port := serverHostPort(t, srv.URL)
+
+		args := append([]string{"--host", host, "--port", port, "--watch", "0.01"}, extraArgs...)
+		var out, errBuf bytes.Buffer
+		code := Run(ctx, args, &out, &errBuf, RunDeps{
+			Client:       srv.Client(),
+			Getenv:       testEnv(envExtra),
+			IsStdoutTTY:  func() bool { return true },
+			TerminalSize: func() (int, int, bool) { return width, height, true },
+		})
+		if code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("tty watch exit=(%d, %q), want (0, \"\")", code, errBuf.String())
+		}
+		return out.String()
+	}
+
+	// Standard 80x24 non-verbose shows the block logo above the report.
+	normal := runTTYWatch(t, nil, map[string]string{"DROVE_LOGO": "block", "DROVE_LOGO_ANIMATION": "0"}, 80, 24)
+	if !strings.Contains(normal, "▄█▀████") || !strings.Contains(normal, "▄▄▄██") {
+		t.Errorf("expected block logo + wordmark in 80x24 TTY watch:\n%s", normal)
+	}
+
+	// Short 80x24 verbose omits the logo so the verbose report stays visible.
+	verboseShort := runTTYWatch(t, []string{"--verbose"}, map[string]string{"DROVE_LOGO": "block", "DROVE_LOGO_ANIMATION": "0"}, 80, 24)
+	if strings.Contains(verboseShort, "▄█▀████") {
+		t.Errorf("expected logo hidden in short 80x24 verbose TTY:\n%s", verboseShort)
+	}
+	if !strings.Contains(verboseShort, "Traffic since startup") {
+		t.Errorf("expected verbose report in 80x24 TTY:\n%s", verboseShort)
+	}
+
+	// Tall 80x40 verbose shows both the logo and verbose report.
+	verboseTall := runTTYWatch(t, []string{"--verbose"}, map[string]string{"DROVE_LOGO": "block", "DROVE_LOGO_ANIMATION": "0"}, 80, 40)
+	if !strings.Contains(verboseTall, "▄█▀████") || !strings.Contains(verboseTall, "Traffic since startup") {
+		t.Errorf("expected both logo and verbose report in 80x40 TTY:\n%s", verboseTall)
+	}
+
+	// DROVE_LOGO=off suppresses the banner even on a tall TTY.
+	disabled := runTTYWatch(t, nil, map[string]string{"DROVE_LOGO": "off", "DROVE_LOGO_ANIMATION": "0"}, 80, 40)
+	if strings.Contains(disabled, "▄█▀████") {
+		t.Errorf("expected no logo when DROVE_LOGO=off:\n%s", disabled)
+	}
+
+	// All 11 logo styles render non-empty frames at width 80 and respect narrow widths.
+	for _, name := range logoStyleOrder {
+		frame, h := renderLogoFrame(name, 80, logoPose{reveal: 5}, false)
+		if frame == "" || h == 0 {
+			t.Errorf("style %q rendered empty frame at width 80", name)
+		}
+		narrow, _ := renderLogoFrame(name, 5, logoPose{reveal: 5}, false)
+		if narrow != "" {
+			t.Errorf("style %q should return empty frame at width 5", name)
+		}
+	}
+}

@@ -1,0 +1,52 @@
+[
+  {
+    "name": "ipv4_all_interfaces",
+    "listen": "0.0.0.0:8080",
+    "expected_note": "listening on all interfaces (0.0.0.0:8080)"
+  },
+  {
+    "name": "ipv6_all_interfaces",
+    "listen": ":::8080",
+    "expected_note": "listening on all interfaces (:::8080)"
+  },
+  {
+    "name": "empty_host_all_interfaces",
+    "listen": ":8080",
+    "expected_note": "listening on all interfaces (:8080)"
+  },
+  {
+    "name": "lan_ipv4",
+    "listen": "192.168.1.20:8080",
+    "expected_note": "listening on 192.168.1.20:8080"
+  },
+  {
+    "name": "hostname",
+    "listen": "myhost.lan:8080",
+    "expected_note": "listening on myhost.lan:8080"
+  },
+  {
+    "name": "ipv4_loopback",
+    "listen": "127.0.0.1:8080",
+    "expected_note": null
+  },
+  {
+    "name": "ipv4_loopback_alt",
+    "listen": "127.0.1.1:8080",
+    "expected_note": null
+  },
+  {
+    "name": "ipv6_loopback_bracketed",
+    "listen": "[::1]:8080",
+    "expected_note": null
+  },
+  {
+    "name": "ipv6_loopback_unbracketed",
+    "listen": "::1:8080",
+    "expected_note": null
+  },
+  {
+    "name": "localhost",
+    "listen": "localhost:8080",
+    "expected_note": null
+  }
+]

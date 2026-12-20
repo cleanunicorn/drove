@@ -64,11 +64,17 @@ include = [
     "go/chat/go.sum",
     "go/cmd/drove-proxy/*.go",
     "go/internal/proxy/*.go",
+    "go/cmd/drove-helper/*.go",
+    "go/internal/inventory/*.go",
+    "go/internal/status/*.go",
 ]
 exclude = [
     "go/chat/*_test.go",
     "go/cmd/drove-proxy/*_test.go",
     "go/internal/proxy/*_test.go",
+    "go/cmd/drove-helper/*_test.go",
+    "go/internal/inventory/*_test.go",
+    "go/internal/status/*_test.go",
 ]
 
 [tool.hatch.build.targets.sdist.force-include]
@@ -80,6 +86,9 @@ exclude = [
 "go/chat" = "drove/_go_chat"
 "go/cmd/drove-proxy" = "drove/_go_proxy/cmd/drove-proxy"
 "go/internal/proxy" = "drove/_go_proxy/internal/proxy"
+"go/cmd/drove-helper" = "drove/_go_proxy/cmd/drove-helper"
+"go/internal/inventory" = "drove/_go_proxy/internal/inventory"
+"go/internal/status" = "drove/_go_proxy/internal/status"
 
 [tool.hatch.build.targets.wheel.force-include]
 "go/go.mod" = "drove/_go_proxy/go.mod"

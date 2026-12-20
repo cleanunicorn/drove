@@ -1,0 +1,51 @@
+{
+  "server": {
+    "uptime_seconds": 3725.4,
+    "listen": "0.0.0.0:8080"
+  },
+  "models": [
+    {
+      "name": "qwen3:8b",
+      "loaded_seconds": 3665.2,
+      "idle_seconds": 12.0,
+      "idle_timeout_seconds": 300,
+      "active_requests": 2,
+      "port": 18081,
+      "est_memory_bytes": 5368709120
+    }
+  ],
+  "process": {
+    "memory_rss_bytes": 2147483648,
+    "cpu_percent": 12.5
+  },
+  "requests": {
+    "total": 1234,
+    "active": 2,
+    "errors": 3
+  },
+  "audio": {
+    "transcriptions": {
+      "requests": 0,
+      "audio_seconds": 0.0,
+      "processing_seconds": 0.0
+    },
+    "speech": {
+      "requests": 0,
+      "audio_seconds": 0.0,
+      "processing_seconds": 0.0
+    }
+  },
+  "tokens": {
+    "prompt": 100000,
+    "completion": 25000,
+    "total": 125000,
+    "speed": {
+      "last_tok_per_sec": 42.3,
+      "avg_tok_per_sec": 38.7
+    },
+    "ttft": {
+      "last_seconds": 0.145,
+      "avg_seconds": 0.21
+    }
+  }
+}

@@ -113,3 +113,61 @@ helper size. Use `--sizes 0 10 --repeats 1` for a quick smoke test.
 A manual run of the [Inventory workflow](../.github/workflows/inventory.yml)
 also saves the JSON as a separate artifact per platform. Pull requests run
 the correctness tests and skip the timed benchmark.
+
+## Experimental server status client
+
+The same `drove-helper` binary includes a standalone read-only client for
+`GET /status` (`drove-helper status`), which works with both the default Go
+streaming proxy and the Python proxy without changing the `/status` contract.
+`drove server status` still uses Python by default.
+
+The Go helper sources are bundled with the Python package and built
+automatically on first use (cached under `~/.cache/drove/helper/`) when Go
+1.25+ is installed; `make install` pre-builds the cached helper as well. To
+install a standalone copy into `~/.local/bin/drove-helper`, run
+`make install-go-helper`.
+
+Run a standalone build directly (skipping Python startup entirely):
+
+```bash
+make build-go-helper
+"$PWD/build/drove-helper" status --verbose
+"$PWD/build/drove-helper" status --watch 2
+```
+
+Flags match `drove server status`: `--config`/`-c`, `--host`, `--port`,
+`--verbose`/`-V`, and `--watch`/`-w [seconds]`. Configuration follows the
+same precedence (`--host`/`--port` > `DROVE_LISTEN_HOST`/`DROVE_LISTEN_PORT` >
+TOML file > defaults), rewriting `0.0.0.0` to `127.0.0.1`. In interactive TTY
+`--watch` mode, the Go client renders the Drove logo banner (respecting
+`DROVE_LOGO`, `DROVE_LOGO_ANIMATION`, and terminal height so verbose reports
+stay visible); non-TTY output matches Python byte for byte.
+
+### Opt-in CLI dispatch and rollback
+
+To compare or opt into Go through `drove server status`, set
+`DROVE_STATUS_IMPL`. Drove resolves the binary in order: `DROVE_GO_HELPER`
+(explicit absolute executable path), `~/.local/bin/drove-helper`, or the
+auto-built cached helper under `~/.cache/drove/helper/`:
+
+```bash
+# Compare one-shot output with Python (always renders Python; warns on mismatch)
+DROVE_STATUS_IMPL=compare uv run drove server status
+
+# Delegate `drove server status` to the bundled Go helper
+DROVE_STATUS_IMPL=go uv run drove server status --verbose
+```
+
+`compare` mode supports one-shot invocations only (`--watch` warns and runs
+Python). In one-shot `go` mode, an unavailable or invalid helper, timeout
+(>10s), oversized reply (>4 MiB), or unexpected exit/output discards the
+helper reply, emits a short warning on stderr, and falls back to Python.
+
+Return to Python immediately with `unset DROVE_STATUS_IMPL DROVE_GO_HELPER`
+or `DROVE_STATUS_IMPL=python`. No server restart or reinstall is required.
+
+To run the cross-language loopback parity and CLI fallback tests:
+
+```bash
+DROVE_TEST_GO_HELPER="$PWD/build/drove-helper" uv run pytest tests/test_status_parity.py tests/test_cli_status_go.py
+```

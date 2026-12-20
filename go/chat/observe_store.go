@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -82,25 +83,55 @@ func isWithin(base, candidate string) bool {
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
-// Path.resolve() is not strict: a missing tail is kept as written.
+const maxSymlinkHops = 40
+
+// Path.resolve() is not strict: a missing tail is kept as written, while
+// symlinks (including dangling ones) are still followed and cycles or
+// permission errors fail closed.
 func resolvePath(p string) (string, error) {
+	return resolvePathWithLimit(p, 0)
+}
+
+func resolvePathWithLimit(p string, hops int) (string, error) {
+	if hops > maxSymlinkHops {
+		return "", errors.New("too many levels of symbolic links")
+	}
 	p, err := filepath.Abs(p)
 	if err != nil {
 		return "", err
 	}
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		return resolved, nil
+	} else {
+		info, lerr := os.Lstat(p)
+		if lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(p)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				parent, perr := resolvePathWithLimit(filepath.Dir(p), hops)
+				if perr != nil {
+					return "", perr
+				}
+				target = filepath.Join(parent, target)
+			}
+			return resolvePathWithLimit(target, hops+1)
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return "", err
+		}
+		dir, base := filepath.Split(p)
+		dir = filepath.Clean(dir)
+		if dir == p {
+			return "", err
+		}
+		parent, perr := resolvePathWithLimit(dir, hops)
+		if perr != nil {
+			return "", perr
+		}
+		return filepath.Join(parent, base), nil
 	}
-	dir, base := filepath.Split(p)
-	dir = filepath.Clean(dir)
-	if dir == p {
-		return p, nil
-	}
-	parent, err := resolvePath(dir)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(parent, base), nil
 }
 
 // Path.match("*.json") on a name: any name ending in ".json", ".json" included.
@@ -216,6 +247,12 @@ func recordPaths(ctx context.Context, root, model string) ([]string, error) {
 }
 
 func listRecordsPage(ctx context.Context, root, model string, offset, limit int) ([]observeEntry, int, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit < 0 {
+		limit = 0
+	}
 	paths, err := recordPaths(ctx, root, model)
 	if err != nil {
 		return nil, 0, err
@@ -234,6 +271,12 @@ func listRecordsPage(ctx context.Context, root, model string, offset, limit int)
 }
 
 func searchRecordsPage(ctx context.Context, root, query, model string, offset, limit int) ([]observeEntry, int, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit < 0 {
+		limit = 0
+	}
 	paths, err := recordPaths(ctx, root, model)
 	if err != nil {
 		return nil, 0, err
@@ -264,9 +307,20 @@ func loadRecord(path string) (ObserveRecord, error) {
 	if !info.Mode().IsRegular() || info.Size() > maxObserveRecordBytes {
 		return ObserveRecord{}, errors.New("not a record file")
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return ObserveRecord{}, err
+	}
+	defer f.Close()
+	if info, err = f.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > maxObserveRecordBytes {
+		return ObserveRecord{}, errors.New("not a record file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxObserveRecordBytes+1))
+	if err != nil {
+		return ObserveRecord{}, err
+	}
+	if len(data) > maxObserveRecordBytes {
+		return ObserveRecord{}, errors.New("not a record file")
 	}
 	return parseRecord(data)
 }
@@ -279,9 +333,7 @@ func parseRecord(data []byte) (ObserveRecord, error) {
 		return ObserveRecord{}, errors.New("record is not UTF-8")
 	}
 	var fields map[string]json.RawMessage
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if err := dec.Decode(&fields); err != nil || fields == nil {
+	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
 		return ObserveRecord{}, errors.New("record is not a JSON object")
 	}
 	var r ObserveRecord
@@ -422,7 +474,7 @@ func pyFloat(raw json.RawMessage) (float64, error) {
 		text = strings.TrimSpace(s)
 	}
 	f, err := strconv.ParseFloat(text, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, errors.New("invalid number")
 	}
 	return f, nil

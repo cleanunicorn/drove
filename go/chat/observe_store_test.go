@@ -116,6 +116,75 @@ func TestSymlinkedRecordOutsideRootIsIgnored(t *testing.T) {
 	}
 }
 
+func TestDanglingLoopingAndUnreadableOutsideSymlinksAreIgnored(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	writeRecord(t, dir, "m", "20260101-000001-in", nil)
+	danglingAbs := filepath.Join(dir, "m", "20260101-000002-dangling-abs.json")
+	if err := os.Symlink(filepath.Join(outside, "missing.json"), danglingAbs); err != nil {
+		t.Skip(err)
+	}
+	relTarget, err := filepath.Rel(filepath.Join(dir, "m"), filepath.Join(outside, "missing-rel.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	danglingRel := filepath.Join(dir, "m", "20260101-000003-dangling-rel.json")
+	if err := os.Symlink(relTarget, danglingRel); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(dir, "m", "20260101-000004-loop-a.json")
+	loopB := filepath.Join(dir, "m", "20260101-000005-loop-b.json")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{danglingAbs, danglingRel, loopA, loopB} {
+		if isWithin(dir, p) {
+			t.Fatalf("isWithin(%q, %q) = true, want false", dir, p)
+		}
+	}
+	// Symlink into an unreadable directory outside root must also fail closed.
+	if os.Geteuid() != 0 {
+		secretDir := filepath.Join(outside, "secret")
+		if err := os.MkdirAll(secretDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		secretFile := filepath.Join(secretDir, "20260101-000006-secret.json")
+		if err := os.WriteFile(secretFile, []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(secretDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(secretDir, 0o700) })
+		unreadable := filepath.Join(dir, "m", "20260101-000006-secret.json")
+		if err := os.Symlink(secretFile, unreadable); err != nil {
+			t.Fatal(err)
+		}
+		if isWithin(dir, unreadable) {
+			t.Fatalf("isWithin(%q, unreadable) = true, want false", dir)
+		}
+	}
+	page, total, err := listRecordsPage(context.Background(), dir, "", 0, 100)
+	if err != nil || total != 1 || len(page) != 1 || page[0].Record.ID != "20260101-000001-in" {
+		t.Fatalf("total=%d ids=%v err=%v", total, pageIDs(page), err)
+	}
+}
+
+func TestNegativeOffsetAndLimitDoNotPanic(t *testing.T) {
+	dir := t.TempDir()
+	writeRecord(t, dir, "m", "20260101-000001-in", nil)
+	page, total, err := listRecordsPage(context.Background(), dir, "", -5, -1)
+	if err != nil || total != 1 || len(page) != 0 {
+		t.Fatalf("list: total=%d len=%d err=%v", total, len(page), err)
+	}
+	page, total, err = searchRecordsPage(context.Background(), dir, "in", "", -5, -1)
+	if err != nil || total != 1 || len(page) != 0 {
+		t.Fatalf("search: total=%d len=%d err=%v", total, len(page), err)
+	}
+}
+
 func TestSearchMatchesAnyFieldCaseInsensitively(t *testing.T) {
 	dir := t.TempDir()
 	writeRecord(t, dir, "m", "20260101-000001-a", map[string]any{"response_body": "Hello WORLD"})
@@ -169,6 +238,10 @@ func TestParseRecordFollowsPythonDefaults(t *testing.T) {
 		`{"id":"x","timestamp":"t","endpoint":"e","method":"m","response_status":"2.5"}`,
 		`{"id":"x","timestamp":"t","endpoint":"e","method":"m","request_headers":[1]}`,
 		`{"id":"x","timestamp":"t","endpoint":"e","method":"m","ttft_seconds":"soon"}`,
+		`{"id":"x","timestamp":"t","endpoint":"e","method":"m"} GARBAGE`,
+		`{"id":"x","timestamp":"t","endpoint":"e","method":"m","duration_seconds":"NaN"}`,
+		`{"id":"x","timestamp":"t","endpoint":"e","method":"m","tokens_per_second":"Infinity"}`,
+		`{"id":"x","timestamp":"t","endpoint":"e","method":"m","ttft_seconds":"-inf"}`,
 	} {
 		if _, err := parseRecord([]byte(bad)); err == nil {
 			t.Errorf("accepted %s", bad)

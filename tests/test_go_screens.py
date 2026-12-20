@@ -249,3 +249,27 @@ def test_unknown_theme_uses_drove_palette() -> None:
 
     assert theme_palette("no-such-theme") == theme_palette("drove")
     assert theme_palette("textual-light")["Dark"] is False
+
+
+def test_nonzero_exit_after_ready_resets_terminal_and_ignores_tcsetattr_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, terminal: None
+) -> None:
+    import os
+    import termios
+
+    client = _fake_client(
+        tmp_path,
+        'os.write(int(sys.argv[3]), b\'{"Kind":"ready","Value":"1"}\\n\')\nsys.exit(2)',
+    )
+    monkeypatch.setenv("DROVE_CHAT_BIN", str(client))
+    monkeypatch.setattr(termios, "tcgetattr", lambda _fd: [0])
+    monkeypatch.setattr(
+        termios, "tcsetattr", Mock(side_effect=termios.error(5, "Input/output error"))
+    )
+    written: list[bytes] = []
+    monkeypatch.setattr(sys.stdout, "fileno", lambda: 1)
+    monkeypatch.setattr(os, "write", lambda _fd, data: written.append(data) or len(data))
+
+    with pytest.raises(ScreenFailed, match="stopped unexpectedly"):
+        go_screens.run_observe(tmp_path, None, logging_enabled=False, theme="drove")
+    assert written == [go_screens._RESET_TERMINAL]

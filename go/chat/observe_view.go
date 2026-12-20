@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -17,9 +18,10 @@ import (
 )
 
 const (
-	observePageSize    = 100
-	observeSearchDelay = 200 * time.Millisecond
-	observeHScrollStep = 4
+	observePageSize     = 100
+	observeSearchDelay  = 200 * time.Millisecond
+	observeHScrollStep  = 4
+	maxObserveJSONDepth = 64
 )
 
 // Detail sections in display order. Headers and the raw stream start closed.
@@ -187,12 +189,38 @@ func (m *observeModel) receive(p observePage) tea.Cmd {
 	return nil
 }
 
-// pyQuote is Python's repr() for the common case, so messages read the same.
+// pyQuote matches Python's repr() for search messages so single-line status
+// chrome stays intact and messages read like observe_tui.py.
 func pyQuote(s string) string {
-	if strings.Contains(s, "'") && !strings.Contains(s, `"`) {
-		return `"` + s + `"`
+	quote := byte('\'')
+	if strings.ContainsRune(s, '\'') && !strings.ContainsRune(s, '"') {
+		quote = '"'
 	}
-	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "'", `\'`) + "'"
+	var b strings.Builder
+	b.WriteByte(quote)
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r == rune(quote) {
+				b.WriteByte('\\')
+				b.WriteRune(r)
+			} else if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\x%02x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte(quote)
+	return b.String()
 }
 
 func (m *observeModel) selectRow(i int) {
@@ -370,16 +398,21 @@ func (m *observeModel) detailKeyPress(k tea.KeyMsg) tea.Cmd {
 	switch k.String() {
 	case "up", "k":
 		m.detailTop--
+		m.clampDetailTop()
 	case "down", "j":
 		m.detailTop++
+		m.clampDetailTop()
 	case "pgup":
 		m.detailTop -= page
+		m.clampDetailTop()
 	case "pgdown", " ":
 		m.detailTop += page
+		m.clampDetailTop()
 	case "home", "g":
 		m.detailTop = 0
 	case "end", "G":
-		m.detailTop = 1 << 30
+		m.ensureDetail()
+		m.detailTop = max(0, len(m.detail)-m.bodyHeight())
 	}
 	return nil
 }
@@ -407,26 +440,29 @@ func (m *observeModel) mouse(ev tea.MouseMsg) tea.Cmd {
 			hit = &m.regions[i]
 		}
 	}
-	if hit == nil {
-		return nil
-	}
-	switch ev.Button {
-	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
+	if tea.MouseEvent(ev).IsWheel() {
+		if ev.Button != tea.MouseButtonWheelUp && ev.Button != tea.MouseButtonWheelDown {
+			return nil
+		}
 		step := 3
 		if ev.Button == tea.MouseButtonWheelUp {
 			step = -3
 		}
-		if hit.name == "detail" || strings.HasPrefix(hit.name, "section") {
+		switch {
+		case hit != nil && (hit.name == "detail" || strings.HasPrefix(hit.name, "section")):
 			m.detailTop += step
-		} else if hit.name == "list" || strings.HasPrefix(hit.name, "row") {
+			m.clampDetailTop()
+		case hit != nil && (hit.name == "list" || strings.HasPrefix(hit.name, "row") || hit.name == "search" || hit.name == "prev" || hit.name == "next"):
+			m.selectRow(max(0, min(len(m.entries)-1, m.row+step)))
+		case m.focus == "detail":
+			m.detailTop += step
+			m.clampDetailTop()
+		default:
 			m.selectRow(max(0, min(len(m.entries)-1, m.row+step)))
 		}
 		return nil
-	case tea.MouseButtonLeft:
-		if ev.Action != tea.MouseActionPress {
-			return nil
-		}
-	default:
+	}
+	if hit == nil || ev.Button != tea.MouseButtonLeft || ev.Action != tea.MouseActionPress {
 		return nil
 	}
 	switch {
@@ -466,7 +502,7 @@ func (m *observeModel) View() string {
 
 	title := " drove observe"
 	if m.model != "" {
-		title += " · model: " + safeText(m.model)
+		title += " · model: " + panelLine(m.model)
 	}
 	rows = append(rows, lipgloss.NewStyle().Bold(true).Foreground(p.Primary).Background(p.Surface).Render(fit(title, w)))
 
@@ -493,7 +529,7 @@ func (m *observeModel) View() string {
 			rows = append(rows, fit(right[i], w))
 		}
 	}
-	rows = append(rows, lipgloss.NewStyle().Foreground(p.Text).Background(p.Surface).Render(fit(" "+safeText(m.status), w)))
+	rows = append(rows, lipgloss.NewStyle().Foreground(p.Text).Background(p.Surface).Render(fit(" "+panelLine(m.status), w)))
 	rows = append(rows, tint(p.Muted, fit(" "+m.keyHelp(), w)))
 	p.paint(rows)
 	return strings.Join(rows, "\n")
@@ -539,7 +575,9 @@ func (m *observeModel) listView(height int) []string {
 			}
 		}
 		out = append(out, style.Render(fit(line, w)))
-		m.regions = append(m.regions, region{name: "row" + strconv.Itoa(i), x: 0, y: 1 + len(out) - 1, w: w, h: 1})
+		if len(out) <= height {
+			m.regions = append(m.regions, region{name: "row" + strconv.Itoa(i), x: 0, y: 1 + len(out) - 1, w: w, h: 1})
+		}
 	}
 
 	y := 1 + len(out)
@@ -553,9 +591,11 @@ func (m *observeModel) listView(height int) []string {
 	canPrev := !m.loading && m.offset > 0
 	canNext := !m.loading && m.offset+observePageSize < m.total
 	controls := " " + style(canPrev).Render(prev) + "   " + style(canNext).Render(next)
-	m.regions = append(m.regions,
-		region{name: "prev", x: 1, y: y, w: ansi.StringWidth(prev), h: 1},
-		region{name: "next", x: 1 + ansi.StringWidth(prev) + 3, y: y, w: ansi.StringWidth(next), h: 1})
+	if len(out) < height {
+		m.regions = append(m.regions,
+			region{name: "prev", x: 1, y: y, w: ansi.StringWidth(prev), h: 1},
+			region{name: "next", x: 1 + ansi.StringWidth(prev) + 3, y: y, w: ansi.StringWidth(next), h: 1})
+	}
 	out = append(out, controls)
 	for len(out) < height {
 		out = append(out, "")
@@ -638,12 +678,7 @@ func (m *observeModel) detailView(x, height int) []string {
 		}
 		return out
 	}
-	key := fmt.Sprintf("%d:%d:%d:%v", m.gen, m.selected, w, m.open)
-	if m.detailKey != key {
-		m.detail = m.buildDetail(m.entries[m.selected].Record, max(10, w-4))
-		m.detailKey = key
-	}
-	m.detailTop = max(0, min(m.detailTop, len(m.detail)-height))
+	m.clampDetailTop()
 	for i := 0; i < height; i++ {
 		j := m.detailTop + i
 		if j >= len(m.detail) {
@@ -658,6 +693,24 @@ func (m *observeModel) detailView(x, height int) []string {
 	return out
 }
 
+func (m *observeModel) ensureDetail() {
+	if m.selected < 0 || m.selected >= len(m.entries) {
+		m.detail, m.detailKey = nil, ""
+		return
+	}
+	w := m.detailWidth()
+	key := fmt.Sprintf("%d:%d:%d:%v", m.gen, m.selected, w, m.open)
+	if m.detailKey != key {
+		m.detail = m.buildDetail(m.entries[m.selected].Record, max(10, w-4))
+		m.detailKey = key
+	}
+}
+
+func (m *observeModel) clampDetailTop() {
+	m.ensureDetail()
+	m.detailTop = max(0, min(m.detailTop, len(m.detail)-m.bodyHeight()))
+}
+
 func center(s string, w int) string {
 	pad := max(0, (w-ansi.StringWidth(s))/2)
 	return strings.Repeat(" ", pad) + s
@@ -666,17 +719,14 @@ func center(s string, w int) string {
 func (m *observeModel) buildDetail(r ObserveRecord, w int) []observeLine {
 	p := m.pal
 	var lines []observeLine
-	add := func(text string) {
-		for _, l := range strings.Split(text, "\n") {
-			lines = append(lines, observeLine{l, -1})
-		}
-	}
 	model := "unknown"
 	if r.HasModel {
 		model = r.Model
 	}
 	head := fmt.Sprintf("%s /%s  (%s)  %s", r.Method, r.Endpoint, model, r.Timestamp)
-	add(ansi.Wrap(lipgloss.NewStyle().Bold(true).Foreground(p.Text).Render(safeText(head)), w, " /"))
+	for _, l := range wrapLinesWith(lipgloss.NewStyle().Bold(true).Foreground(p.Text).Render(safeText(head)), w, " /") {
+		lines = append(lines, observeLine{l, -1})
+	}
 
 	metrics := []string{
 		"Status: " + strconv.FormatInt(r.ResponseStatus, 10),
@@ -691,8 +741,10 @@ func (m *observeModel) buildDetail(r ObserveRecord, w int) []observeLine {
 	if r.TokensPerSecond != nil {
 		metrics = append(metrics, "Speed: "+strconv.FormatFloat(*r.TokensPerSecond, 'f', 1, 64)+" tok/s")
 	}
-	add(ansi.Wrap(tint(p.Muted, strings.Join(metrics, "  ")), w, " "))
-	add("")
+	for _, l := range wrapLinesWith(tint(p.Muted, strings.Join(metrics, "  ")), w, " ") {
+		lines = append(lines, observeLine{l, -1})
+	}
+	lines = append(lines, observeLine{"", -1})
 
 	section := func(i int, title string, body func() []string) {
 		marker := "▸"
@@ -731,11 +783,51 @@ func (m *observeModel) buildDetail(r ObserveRecord, w int) []observeLine {
 }
 
 func wrapLines(s string, w int) []string {
+	return wrapLinesWith(s, w, " ,")
+}
+
+// wrapLinesWith wraps s to width w while carrying active SGR sequences across
+// line breaks so Palette.paint preserves each row's foreground and bold style.
+func wrapLinesWith(s string, w int, breakpoints string) []string {
 	var out []string
-	for _, l := range strings.Split(s, "\n") {
-		out = append(out, strings.Split(ansi.Wrap(l, w, " ,"), "\n")...)
+	var active []string
+	for _, raw := range strings.Split(s, "\n") {
+		for _, part := range strings.Split(ansi.Wrap(raw, w, breakpoints), "\n") {
+			prefix := strings.Join(active, "")
+			active = updateSGR(active, part)
+			line := prefix + part
+			if len(active) > 0 {
+				line += "\x1b[0m"
+			}
+			out = append(out, line)
+		}
 	}
 	return out
+}
+
+func updateSGR(active []string, s string) []string {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\x1b' || i+1 >= len(s) || s[i+1] != '[' {
+			continue
+		}
+		j := i + 2
+		for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';') {
+			j++
+		}
+		if j < len(s) && s[j] == 'm' {
+			params := s[i+2 : j]
+			switch {
+			case params == "" || params == "0":
+				active = active[:0]
+			case strings.HasPrefix(params, "0;"):
+				active = append(active[:0], s[i:j+1])
+			default:
+				active = append(active, s[i:j+1])
+			}
+			i = j
+		}
+	}
+	return active
 }
 
 func (m *observeModel) headerLines(headers []Header, w int) []string {
@@ -758,7 +850,7 @@ func (m *observeModel) jsonLines(raw string, w int) []string {
 	dec.UseNumber()
 	out, err := m.jsonValue(dec, "", 0, w)
 	if err == nil {
-		if _, extra := dec.Token(); extra == nil {
+		if _, extra := dec.Token(); extra != io.EOF {
 			err = errors.New("trailing data")
 		}
 	}
@@ -773,6 +865,9 @@ func (m *observeModel) jsonKey(key string) string {
 }
 
 func (m *observeModel) jsonValue(dec *json.Decoder, prefix string, depth, w int) ([]string, error) {
+	if depth > maxObserveJSONDepth {
+		return nil, errors.New("json nesting too deep")
+	}
 	indent := strings.Repeat("  ", depth)
 	line := func(s string) []string { return wrapLines(indent+prefix+s, w) }
 	literal := lipgloss.NewStyle().Bold(true).Foreground(m.pal.Primary)

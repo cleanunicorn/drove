@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 func runeKey(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
@@ -255,5 +259,166 @@ func TestObservePageCommandOutput(t *testing.T) {
 	}
 	if got := fmt.Sprint(page.Records[0].Record["request_headers"]); got != "[[b 1] [a 2]]" {
 		t.Fatalf("headers %s", got)
+	}
+}
+
+func TestJsonLinesKeepsTrailingNonJSONText(t *testing.T) {
+	m := newObserveModel(ToolRequest{Dir: t.TempDir()})
+	for _, raw := range []string{
+		`{"a": 1} ERROR: connection reset`,
+		`true story`,
+		`null pointer exception`,
+		`123abc`,
+	} {
+		got := ansi.Strip(strings.Join(m.jsonLines(raw, 80), "\n"))
+		if got != raw {
+			t.Errorf("jsonLines(%q) = %q, want literal %q", raw, got, raw)
+		}
+	}
+	// Valid JSON with trailing whitespace still renders as a tree.
+	tree := ansi.Strip(strings.Join(m.jsonLines("{\"a\": 1}  \n", 80), "\n"))
+	if !strings.Contains(tree, "{...}") || !strings.Contains(tree, `"a": 1`) {
+		t.Fatalf("valid JSON did not render as tree: %q", tree)
+	}
+}
+
+func TestWrappedDetailPreservesStylingAfterPaint(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+
+	m := newObserveModel(ToolRequest{Dir: t.TempDir()})
+	m.pal = Palette{}.resolved()
+	goodSeq := "\x1b[" + termenv.TrueColor.Color(string(m.pal.Good)).Sequence(false) + "m"
+
+	longJSON := `{"content": "hello world this is a fairly long string that wraps across multiple lines"}`
+	lines := m.jsonLines(longJSON, 30)
+	if len(lines) < 3 {
+		t.Fatalf("expected wrapped lines, got %d: %q", len(lines), lines)
+	}
+	painted := append([]string(nil), lines...)
+	m.pal.paint(painted)
+	for i := 1; i < len(painted); i++ {
+		if !strings.Contains(painted[i], goodSeq) {
+			t.Fatalf("wrapped line %d lost Good foreground %q: %q", i, goodSeq, painted[i])
+		}
+	}
+}
+
+func TestFallbackWheelAndUnclampedDetailScroll(t *testing.T) {
+	dir := t.TempDir()
+	longBody := `{"lines": [` + strings.Repeat(`"item",`, 40) + `"last"]}`
+	for i := 0; i < 6; i++ {
+		writeRecord(t, dir, "m", fmt.Sprintf("20260101-00000%d-a", i), map[string]any{"response_body": longBody})
+	}
+	m := newTestObserve(t, dir)
+	_ = m.View()
+
+	// Fallback (0, 0) wheel event scrolls the focused list pane.
+	m.Update(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonWheelDown})
+	if m.row != 3 {
+		t.Fatalf("fallback wheel in list: row=%d, want 3", m.row)
+	}
+	// Horizontal wheel does nothing.
+	m.Update(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonWheelRight})
+	if m.row != 3 {
+		t.Fatalf("horizontal wheel moved row to %d", m.row)
+	}
+
+	// Switch to detail: fallback (0, 0) wheel scrolls detail; G then k steps up immediately.
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.Update(tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonWheelDown})
+	if m.detailTop != 3 {
+		t.Fatalf("fallback wheel in detail: detailTop=%d, want 3", m.detailTop)
+	}
+	m.Update(runeKey("G"))
+	bottom := m.detailTop
+	if bottom <= 3 {
+		t.Fatalf("expected scrollable detail, bottom=%d", bottom)
+	}
+	m.Update(runeKey("k"))
+	if m.detailTop != bottom-1 {
+		t.Fatalf("G then k without render: detailTop=%d, want %d", m.detailTop, bottom-1)
+	}
+}
+
+func TestChromeNewlinesPyQuoteTinyRegionsAndDeepJSON(t *testing.T) {
+	if got := pyQuote(`a\b'c`); got != `"a\\b'c"` {
+		t.Fatalf("pyQuote backslash+apostrophe = %s", got)
+	}
+	if got := pyQuote("line1\nline2"); got != `'line1\nline2'` {
+		t.Fatalf("pyQuote newline = %s", got)
+	}
+
+	dir := t.TempDir()
+	for i := 0; i < 3; i++ {
+		writeRecord(t, dir, "m", fmt.Sprintf("20260101-00000%d-a", i), nil)
+	}
+	m := newObserveModel(ToolRequest{Dir: dir, Model: "org/m\ninjected"})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 10})
+	view := m.View()
+	if n := len(strings.Split(view, "\n")); n != 10 {
+		t.Fatalf("newline in model changed view height to %d (want 10)", n)
+	}
+
+	// Tiny terminal must not register clipped controls overlapping status bar.
+	mTiny := newObserveModel(ToolRequest{Dir: dir})
+	mTiny.Update(tea.WindowSizeMsg{Width: 100, Height: 6})
+	drain(mTiny, mTiny.Init())
+	_ = mTiny.View()
+	for _, r := range mTiny.regions {
+		if r.name == "prev" || r.name == "next" {
+			t.Fatalf("clipped control %s registered at y=%d on height=%d", r.name, r.y, mTiny.height)
+		}
+	}
+
+	pm := newPickModel(ToolRequest{
+		Title:    "drove\ndownload",
+		Guidance: "Line 1\nLine 2\nLine 3",
+		Options:  []PickOption{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}},
+	})
+	pm.Update(tea.WindowSizeMsg{Width: 40, Height: 7})
+	pview := pm.View()
+	if n := len(strings.Split(pview, "\n")); n != 7 {
+		t.Fatalf("newline in picker title changed height to %d (want 7)", n)
+	}
+	for _, r := range pm.regions {
+		if r.y >= pm.height-1 {
+			t.Fatalf("clipped picker region %s at y=%d overlaps footer on height=%d", r.name, r.y, pm.height)
+		}
+	}
+
+	// Deeply nested JSON falls back to raw literal text rather than expanding quadratically.
+	deep := strings.Repeat("[", 200) + strings.Repeat("]", 200)
+	lines := m.jsonLines(deep, 60)
+	if len(lines) > 20 {
+		t.Fatalf("deep JSON expanded to %d lines, expected compact fallback", len(lines))
+	}
+	if got := ansi.Strip(strings.Join(lines, "")); got != deep {
+		t.Fatalf("deep JSON fallback lost content")
+	}
+}
+
+func TestObservePageSkipsNonFiniteFloatRecord(t *testing.T) {
+	dir := t.TempDir()
+	writeRecord(t, dir, "m", "20260101-000001-good", nil)
+	if err := os.WriteFile(
+		filepath.Join(dir, "m", "20260101-000002-nan.json"),
+		[]byte(`{"id":"2","timestamp":"2026-01-01T00:00:00","endpoint":"e","method":"GET","duration_seconds":"NaN"}`),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	in := strings.NewReader(fmt.Sprintf(`{"Version":1,"Dir":%q,"Limit":10}`, dir))
+	if code := observePageCommand(in, &out); code != 0 {
+		t.Fatalf("exit %d, want 0", code)
+	}
+	var page struct {
+		Total   int
+		Records []map[string]any
+	}
+	if err := json.Unmarshal(out.Bytes(), &page); err != nil || page.Total != 2 || len(page.Records) != 1 {
+		t.Fatalf("page=%+v err=%v", page, err)
 	}
 }

@@ -130,7 +130,8 @@ func runTool(kind string, conn io.ReadWriter) error {
 	default:
 		model = newPickModel(req)
 	}
-	final, err := tea.NewProgram(model, tea.WithInput(in), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
+	out := &mouseModeOutput{file: os.Stdout}
+	final, err := tea.NewProgram(model, tea.WithInput(in), tea.WithOutput(out), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	if err != nil {
 		return err
 	}

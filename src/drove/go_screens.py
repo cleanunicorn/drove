@@ -132,44 +132,45 @@ def _run(kind: str, request: dict[str, Any], expected: set[str]) -> dict[str, An
         child.close()
         started = False
         try:
-            stream = parent.makefile("rwb")
-            payload = {"Version": PROTOCOL_VERSION, "Kind": kind, **request}
-            try:
-                stream.write(json.dumps(payload, separators=(",", ":")).encode() + b"\n")
-                stream.flush()
-                parent.settimeout(_READY_TIMEOUT)
-                ready = _read_reply(stream)
-            except (OSError, ValueError) as exc:
-                raise ScreenUnavailable(
-                    f"this drove-chat build has no {kind} screen",
-                    next_step=(
-                        "Run `make install-go-chat`, or remove a stale ~/.local/bin/drove-chat."
-                    ),
-                ) from exc
-            if ready != {"Kind": "ready", "Value": str(PROTOCOL_VERSION)}:
-                raise ScreenUnavailable(f"incompatible drove-chat {kind} screen")
-            started = True
-            parent.settimeout(None)
-            try:
-                reply = _read_reply(stream)
-            except (OSError, ValueError) as exc:
-                raise ScreenFailed(f"The Go {kind} screen stopped unexpectedly.") from exc
-            if reply["Kind"] not in expected:
-                raise ScreenFailed(f"The Go {kind} screen sent an invalid reply.")
-            try:
-                code = proc.wait(timeout=_EXIT_TIMEOUT)
-            except subprocess.TimeoutExpired as exc:
-                raise ScreenFailed(f"The Go {kind} screen did not exit.") from exc
-            if code != 0:
-                raise ScreenFailed(f"The Go {kind} screen exited unsuccessfully.")
-            return reply
+            with parent.makefile("rwb") as stream:
+                payload = {"Version": PROTOCOL_VERSION, "Kind": kind, **request}
+                try:
+                    parent.settimeout(_READY_TIMEOUT)
+                    stream.write(json.dumps(payload, separators=(",", ":")).encode() + b"\n")
+                    stream.flush()
+                    ready = _read_reply(stream)
+                except (OSError, ValueError) as exc:
+                    raise ScreenUnavailable(
+                        f"this drove-chat build has no {kind} screen",
+                        next_step=(
+                            "Run `make install-go-chat`, or remove a stale ~/.local/bin/drove-chat."
+                        ),
+                    ) from exc
+                if ready != {"Kind": "ready", "Value": str(PROTOCOL_VERSION)}:
+                    raise ScreenUnavailable(f"incompatible drove-chat {kind} screen")
+                started = True
+                parent.settimeout(None)
+                try:
+                    reply = _read_reply(stream)
+                except (OSError, ValueError) as exc:
+                    raise ScreenFailed(f"The Go {kind} screen stopped unexpectedly.") from exc
+                if reply["Kind"] not in expected:
+                    raise ScreenFailed(f"The Go {kind} screen sent an invalid reply.")
+                try:
+                    code = proc.wait(timeout=_EXIT_TIMEOUT)
+                except subprocess.TimeoutExpired as exc:
+                    raise ScreenFailed(f"The Go {kind} screen did not exit.") from exc
+                if code != 0:
+                    raise ScreenFailed(f"The Go {kind} screen exited unsuccessfully.")
+                return reply
         finally:
             _stop(proc)
-            if started and proc.returncode is not None and proc.returncode < 0:
-                with suppress(OSError):
+            if started and proc.returncode != 0:
+                with suppress(OSError, ValueError):
                     os.write(sys.stdout.fileno(), _RESET_TERMINAL)
             if saved is not None:
-                termios.tcsetattr(fd, termios.TCSANOW, saved)
+                with suppress(OSError, termios.error):
+                    termios.tcsetattr(fd, termios.TCSANOW, saved)
             stderr.seek(0)
             if diagnostics := stderr.read(4096).strip():
                 logger.debug("drove-chat %s: %s", kind, diagnostics.decode(errors="replace"))

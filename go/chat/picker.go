@@ -113,7 +113,7 @@ func (m *pickModel) View() string {
 	p := m.pal
 	w := m.width
 	m.regions = m.regions[:0]
-	rows := []string{lipgloss.NewStyle().Bold(true).Foreground(p.Primary).Background(p.Surface).Render(fit(" "+safeText(m.title), w)), ""}
+	rows := []string{lipgloss.NewStyle().Bold(true).Foreground(p.Primary).Background(p.Surface).Render(fit(" "+panelLine(m.title), w)), ""}
 	for _, l := range m.guidanceLines() {
 		rows = append(rows, "  "+tint(p.Text, l))
 	}
@@ -155,7 +155,7 @@ func (m *pickModel) View() string {
 		text := ""
 		if j := m.top + i; j < len(items) {
 			text = items[j].text
-			if items[j].index >= 0 {
+			if items[j].index >= 0 && len(rows) < m.height-1 {
 				m.regions = append(m.regions, region{name: strconv.Itoa(items[j].index), x: 4, y: len(rows), w: inner, h: 1})
 			}
 		}

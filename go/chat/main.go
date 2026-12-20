@@ -430,16 +430,20 @@ const (
 )
 
 var (
-	anyEventMouseOn  = []byte("\x1b[?1003h")
-	anyEventMouseOff = []byte("\x1b[?1003l")
+	cellMotionMouseOn  = []byte("\x1b[?1002h")
+	cellMotionMouseOff = []byte("\x1b[?1002l")
+	anyEventMouseOn    = []byte("\x1b[?1003h")
+	anyEventMouseOff   = []byte("\x1b[?1003l")
 )
 
 // mouseModeOutput wraps stdout while preserving term.File so Bubble Tea still
-// detects TTY size. Intercepting Bubble Tea's ?1003h/?1003l writes ensures
-// mouse mode setup runs after raw mode + alt screen are active and ?1000l is
-// emitted before alt-screen exit and ECHO restoration.
+// detects TTY size. Intercepting Bubble Tea's ?1002h/?1002l and ?1003h/?1003l
+// writes ensures mouse mode setup runs after raw mode + alt screen are active
+// and ?1000l is emitted before alt-screen exit and ECHO restoration.
 type mouseModeOutput struct {
-	file *os.File
+	file       *os.File
+	cellMotion bool
+	anyEvent   bool
 }
 
 var _ term.File = (*mouseModeOutput)(nil)
@@ -451,15 +455,35 @@ func (o *mouseModeOutput) Close() error               { return o.file.Close() }
 func (o *mouseModeOutput) Write(p []byte) (int, error) {
 	if len(p) == len(anyEventMouseOn) {
 		switch {
+		case bytes.Equal(p, cellMotionMouseOn):
+			if _, err := io.WriteString(o.file, mouseModeSetup); err != nil {
+				return 0, err
+			}
+			o.cellMotion = true
+			return len(p), nil
+		case bytes.Equal(p, cellMotionMouseOff):
+			if !o.cellMotion {
+				break
+			}
+			if _, err := io.WriteString(o.file, "\x1b[?1000l\x1b[?1002l"); err != nil {
+				return 0, err
+			}
+			o.cellMotion = false
+			return len(p), nil
 		case bytes.Equal(p, anyEventMouseOn):
 			if _, err := io.WriteString(o.file, mouseModeSetup+"\x1b[?1003h"); err != nil {
 				return 0, err
 			}
+			o.anyEvent = true
 			return len(p), nil
 		case bytes.Equal(p, anyEventMouseOff):
+			if !o.anyEvent {
+				break
+			}
 			if _, err := io.WriteString(o.file, "\x1b[?1000l\x1b[?1003l"); err != nil {
 				return 0, err
 			}
+			o.anyEvent = false
 			return len(p), nil
 		}
 	}

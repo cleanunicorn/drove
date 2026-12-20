@@ -98,6 +98,9 @@ def _tree(root: Path) -> Path:
     legacy.write_text(json.dumps(legacy_record()))
     (root / "flat" / "20990101-000000-corrupt.json").write_text("{not json")
     (root / "flat" / "20980101-000000-missing.json").write_text(json.dumps({"id": "x"}))
+    (root / "flat" / "20970101-000000-trailing.json").write_text(
+        json.dumps(legacy_record()) + " GARBAGE"
+    )
     (root / "flat" / "notes.txt").write_text("ignored")
     (root / ".hidden").mkdir()
     return root
@@ -143,6 +146,11 @@ def test_symlinks_out_of_the_tree_are_ignored(tmp_path: Path) -> None:
     (root / "linked").symlink_to(outside / "leak")
     inside = save_record(root, _record("inside", 10))
     (root / "flat" / "20990101-000000-alias.json").symlink_to(inside)
+    # Dangling outside symlinks (absolute and relative) must also be excluded by both readers.
+    (root / "flat" / "20990101-000001-dangling.json").symlink_to(outside / "missing.json")
+    (root / "flat" / "20990101-000002-rel-dangling.json").symlink_to(
+        os.path.relpath(outside / "missing-rel.json", root / "flat")
+    )
     assert _go_page(root) == _python_page(root)
     assert _go_page(root, query="leak") == _python_page(root, query="leak")
 

@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,6 +29,32 @@ from drove.cli import app
 from drove.cli.server import _exposure_note
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "status"
+
+_requires_go_helper = pytest.mark.skipif(
+    "DROVE_TEST_GO_HELPER" not in os.environ,
+    reason="set DROVE_TEST_GO_HELPER to the absolute path of a built drove-helper",
+)
+
+
+def _go_helper() -> Path:
+    helper = Path(os.environ["DROVE_TEST_GO_HELPER"])
+    assert helper.is_absolute() and helper.is_file(), f"Invalid DROVE_TEST_GO_HELPER: {helper}"
+    return helper
+
+
+def _go_env(
+    tmp_path: Path, extra: dict[str, str] | None = None, *, config_env: bool = True
+) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "NO_COLOR": "1",
+        "COLUMNS": "120",
+    }
+    if config_env:
+        env["DROVE_CONFIG"] = str(tmp_path / "missing-config.toml")
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _load_fixture(name: str) -> Any:
@@ -43,12 +70,15 @@ class _StubServer:
         payload: dict[str, Any] | None = None,
         status_code: int = 200,
         body: bytes | None = None,
+        block_until_closed: bool = False,
     ) -> None:
         self.payload = payload
         self.status_code = status_code
         self.body = body
+        self.block_until_closed = block_until_closed
         self.requests: list[str] = []
         self._lock = threading.Lock()
+        self._stop = threading.Event()
         self.second_request = threading.Event()
 
         stub = self
@@ -61,6 +91,10 @@ class _StubServer:
                 if count >= 2:
                     stub.second_request.set()
 
+                if stub.block_until_closed:
+                    stub._stop.wait(timeout=15.0)
+                    return
+
                 if self.path != "/status":
                     self.send_response(404)
                     self.end_headers()
@@ -69,11 +103,14 @@ class _StubServer:
                 raw = (
                     stub.body if stub.body is not None else json.dumps(stub.payload).encode("utf-8")
                 )
-                self.send_response(stub.status_code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(stub.status_code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except BrokenPipeError, ConnectionResetError:
+                    return
 
             def log_message(self, format: str, *args: object) -> None:
                 return
@@ -86,6 +123,7 @@ class _StubServer:
         self._thread.start()
 
     def close(self) -> None:
+        self._stop.set()
         self._httpd.shutdown()
         self._httpd.server_close()
         self._thread.join(timeout=5.0)
@@ -97,8 +135,14 @@ def _serve_status(
     *,
     status_code: int = 200,
     body: bytes | None = None,
+    block_until_closed: bool = False,
 ) -> Iterator[_StubServer]:
-    server = _StubServer(payload=payload, status_code=status_code, body=body)
+    server = _StubServer(
+        payload=payload,
+        status_code=status_code,
+        body=body,
+        block_until_closed=block_until_closed,
+    )
     server.start()
     try:
         yield server
@@ -417,3 +461,293 @@ def test_status_watch_pipe_and_sigint_clean_exit(clean_status_env: Path) -> None
         assert "\x1b" not in stdout
         assert stdout.count("running · up 0s · 0 active requests") >= 2
         assert stdout.count("Watching · Ctrl+C to stop") >= 2
+
+
+# ---------------------------------------------------------------------------
+# Cross-language parity tests (Python CLI vs standalone Go `drove-helper status`)
+# ---------------------------------------------------------------------------
+
+
+def _run_go_status(
+    args: list[str],
+    tmp_path: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 10.0,
+) -> subprocess.CompletedProcess[str]:
+    helper = _go_helper()
+    return subprocess.run(
+        [str(helper), "status", *args],
+        capture_output=True,
+        text=True,
+        env=_go_env(tmp_path, extra_env),
+        timeout=timeout,
+    )
+
+
+@_requires_go_helper
+@pytest.mark.parametrize(
+    "fixture_name",
+    [
+        "empty.json",
+        "loaded_single_legacy_process.json",
+        "loaded_multi_process_and_audio.json",
+    ],
+)
+@pytest.mark.parametrize("verbose", [False, True])
+def test_go_parity_canonical_fixtures(
+    clean_status_env: Path, fixture_name: str, verbose: bool
+) -> None:
+    payload = _load_fixture(fixture_name)
+    runner = CliRunner()
+    with _serve_status(payload) as server:
+        extra = ["--verbose"] if verbose else []
+        status_args = ["--host", "127.0.0.1", "--port", str(server.port), *extra]
+        py_res = runner.invoke(app, ["server", "status", *status_args])
+        go_res = _run_go_status(status_args, clean_status_env)
+
+        assert py_res.exit_code == 0, py_res.stderr
+        assert go_res.returncode == 0, go_res.stderr
+        assert go_res.stderr == ""
+        assert "\x1b" not in go_res.stdout
+        assert go_res.stdout == py_res.stdout
+
+
+@_requires_go_helper
+@pytest.mark.parametrize("model_count", [0, 2])
+def test_go_parity_legacy_process_backend_label(clean_status_env: Path, model_count: int) -> None:
+    payload = _load_fixture("empty.json")
+    payload["models"] = [
+        {"name": f"m{i}", "active_requests": 0, "idle_seconds": 5.0, "idle_timeout_seconds": 60}
+        for i in range(model_count)
+    ]
+    payload["process"] = {"memory_rss_bytes": 1048576, "cpu_percent": 3.0}
+    runner = CliRunner()
+    with _serve_status(payload) as server:
+        status_args = ["--host", "127.0.0.1", "--port", str(server.port), "--verbose"]
+        py_res = runner.invoke(app, ["server", "status", *status_args])
+        go_res = _run_go_status(status_args, clean_status_env)
+
+        assert py_res.exit_code == 0, py_res.stderr
+        assert go_res.returncode == 0, go_res.stderr
+        assert go_res.stderr == ""
+        assert go_res.stdout == py_res.stdout
+
+
+@_requires_go_helper
+@pytest.mark.parametrize(
+    "case",
+    _load_fixture("exposure_variants.json"),
+    ids=lambda case: case["name"],
+)
+def test_go_parity_exposure_variants(clean_status_env: Path, case: dict[str, Any]) -> None:
+    payload = _load_fixture("empty.json")
+    payload["server"]["listen"] = case["listen"]
+    runner = CliRunner()
+    with _serve_status(payload) as server:
+        status_args = ["--host", "127.0.0.1", "--port", str(server.port)]
+        py_res = runner.invoke(app, ["server", "status", *status_args])
+        go_res = _run_go_status(status_args, clean_status_env)
+
+        assert py_res.exit_code == 0, py_res.stderr
+        assert go_res.returncode == 0, go_res.stderr
+        assert go_res.stderr == ""
+        assert go_res.stdout == py_res.stdout
+
+
+@_requires_go_helper
+def test_go_parity_config_and_env_precedence(
+    clean_status_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _load_fixture("empty.json")
+    runner = CliRunner()
+    with _serve_status(payload) as server:
+        cfg_file = clean_status_env / "drove.toml"
+        cfg_file.write_text(
+            f'listen_host = "0.0.0.0"\nlisten_port = {server.port}\n',
+            encoding="utf-8",
+        )
+
+        # 1. --config with 0.0.0.0 rewrite.
+        py_cfg = runner.invoke(app, ["--config", str(cfg_file), "server", "status"])
+        go_cfg = _run_go_status(["--config", str(cfg_file)], clean_status_env)
+        assert py_cfg.exit_code == 0 and go_cfg.returncode == 0
+        assert go_cfg.stdout == py_cfg.stdout
+
+        # 2. DROVE_CONFIG env var.
+        monkeypatch.setenv("DROVE_CONFIG", str(cfg_file))
+        py_dcfg = runner.invoke(app, ["server", "status"])
+        go_dcfg = _run_go_status([], clean_status_env, extra_env={"DROVE_CONFIG": str(cfg_file)})
+        assert py_dcfg.exit_code == 0 and go_dcfg.returncode == 0
+        assert go_dcfg.stdout == py_dcfg.stdout
+
+        # 3. DROVE_LISTEN_HOST / DROVE_LISTEN_PORT override TOML config.
+        wrong_cfg = clean_status_env / "wrong.toml"
+        wrong_cfg.write_text('listen_host = "127.0.0.1"\nlisten_port = 1\n', encoding="utf-8")
+        monkeypatch.setenv("DROVE_LISTEN_HOST", "0.0.0.0")
+        monkeypatch.setenv("DROVE_LISTEN_PORT", str(server.port))
+        py_env = runner.invoke(app, ["--config", str(wrong_cfg), "server", "status"])
+        go_env = _run_go_status(
+            ["--config", str(wrong_cfg)],
+            clean_status_env,
+            extra_env={"DROVE_LISTEN_HOST": "0.0.0.0", "DROVE_LISTEN_PORT": str(server.port)},
+        )
+        assert py_env.exit_code == 0 and go_env.returncode == 0
+        assert go_env.stdout == py_env.stdout
+
+        # 4. --host / --port override env vars.
+        monkeypatch.setenv("DROVE_LISTEN_PORT", "1")
+        py_cli = runner.invoke(
+            app,
+            [
+                "--config",
+                str(wrong_cfg),
+                "server",
+                "status",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(server.port),
+            ],
+        )
+        go_cli = _run_go_status(
+            ["--config", str(wrong_cfg), "--host", "127.0.0.1", "--port", str(server.port)],
+            clean_status_env,
+            extra_env={"DROVE_LISTEN_HOST": "0.0.0.0", "DROVE_LISTEN_PORT": "1"},
+        )
+        assert py_cli.exit_code == 0 and go_cli.returncode == 0
+        assert go_cli.stdout == py_cli.stdout
+
+        # 5. Invalid TOML config fails with exit code 1 and empty stdout.
+        bad_cfg = clean_status_env / "bad.toml"
+        bad_cfg.write_text("listen_port = [unclosed\n", encoding="utf-8")
+        py_bad = runner.invoke(app, ["--config", str(bad_cfg), "server", "status"])
+        go_bad = _run_go_status(["--config", str(bad_cfg)], clean_status_env)
+        assert py_bad.exit_code == 1 and go_bad.returncode == 1
+        assert py_bad.stdout == "" and go_bad.stdout == ""
+        assert "Error:" in py_bad.stderr and "Error:" in go_bad.stderr
+
+
+@_requires_go_helper
+def test_go_parity_offline_server(clean_status_env: Path) -> None:
+    port = _closed_port()
+    runner = CliRunner()
+    status_args = ["--host", "127.0.0.1", "--port", str(port)]
+    py_res = runner.invoke(app, ["server", "status", *status_args])
+    go_res = _run_go_status(status_args, clean_status_env)
+
+    assert py_res.exit_code == 1 and go_res.returncode == 1
+    assert go_res.stdout == py_res.stdout
+    assert go_res.stderr == py_res.stderr
+
+
+@_requires_go_helper
+def test_go_parity_http_500(clean_status_env: Path) -> None:
+    runner = CliRunner()
+    with _serve_status(status_code=500, body=b"internal error") as server:
+        status_args = ["--host", "127.0.0.1", "--port", str(server.port)]
+        py_res = runner.invoke(app, ["server", "status", *status_args])
+        go_res = _run_go_status(status_args, clean_status_env)
+
+        assert py_res.exit_code == 1 and go_res.returncode == 1
+        assert py_res.stdout == "" and go_res.stdout == ""
+        for stderr in (py_res.stderr, go_res.stderr):
+            assert "Error: Failed to connect:" in stderr
+            assert "Next: Check drove server status and the endpoint URL." in stderr
+
+
+@_requires_go_helper
+def test_go_parity_request_timeout(clean_status_env: Path) -> None:
+    runner = CliRunner()
+    with _serve_status(block_until_closed=True) as server:
+        status_args = ["--host", "127.0.0.1", "--port", str(server.port)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            py_future = pool.submit(runner.invoke, app, ["server", "status", *status_args])
+            go_future = pool.submit(_run_go_status, status_args, clean_status_env, timeout=10.0)
+            py_res = py_future.result()
+            go_res = go_future.result()
+
+        assert py_res.exit_code == 1 and go_res.returncode == 1
+        assert py_res.stdout == "" and go_res.stdout == ""
+        for stderr in (py_res.stderr, go_res.stderr):
+            assert "Error: Failed to connect:" in stderr
+            assert "Next: Check drove server status and the endpoint URL." in stderr
+
+
+@_requires_go_helper
+@pytest.mark.parametrize("interval", ["0", "-1", "-0.5", "nan", "inf", "-inf", "1e999", "1e300"])
+def test_go_parity_invalid_watch_intervals(clean_status_env: Path, interval: str) -> None:
+    payload = _load_fixture("empty.json")
+    runner = CliRunner()
+    with _serve_status(payload) as server:
+        status_args = [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(server.port),
+            "--watch",
+            interval,
+        ]
+        py_res = runner.invoke(app, ["server", "status", *status_args])
+        go_res = _run_go_status(status_args, clean_status_env)
+
+        assert py_res.exit_code == 2 and go_res.returncode == 2
+        assert server.requests == []
+
+
+@_requires_go_helper
+@pytest.mark.parametrize("verbose", [False, True])
+def test_go_parity_watch_pipe_and_sigint(clean_status_env: Path, verbose: bool) -> None:
+    helper = _go_helper()
+    payload = _load_fixture("loaded_single_legacy_process.json")
+    runner = CliRunner()
+
+    with _serve_status(payload) as server:
+        extra = ["--verbose"] if verbose else []
+        # Capture the exact one-shot Python snapshot, then compare with Go watch snapshots.
+        py_once = runner.invoke(
+            app,
+            ["server", "status", "--host", "127.0.0.1", "--port", str(server.port), *extra],
+        )
+        assert py_once.exit_code == 0, py_once.stderr
+        expected_snapshot = (
+            py_once.stdout + ("\n" if verbose else "") + "Watching · Ctrl+C to stop\n"
+        )
+
+        # Reset counter before launching Go watch process.
+        server.requests.clear()
+        server.second_request.clear()
+
+        proc = subprocess.Popen(
+            [
+                str(helper),
+                "status",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(server.port),
+                "--watch",
+                "0.05",
+                *extra,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_go_env(clean_status_env),
+        )
+        try:
+            assert server.second_request.wait(timeout=10.0), "expected at least 2 Go watch polls"
+            time.sleep(0.05)
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=5.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+        assert proc.returncode == 0, stderr
+        assert stderr == ""
+        assert "\x1b" not in stdout
+        count = stdout.count(expected_snapshot)
+        assert count >= 2, f"expected >=2 exact snapshots, got {count}:\n{stdout!r}"
+        assert stdout == expected_snapshot * count

@@ -328,9 +328,11 @@ def test_chat_passes_notification_settings(monkeypatch, go_chat) -> None:
 
 
 def test_chat_rejects_removed_ui_flag_and_ignores_env(monkeypatch, go_chat) -> None:
+    from click import unstyle
+
     rejected = CliRunner().invoke(app, ["chat", "--ui", "python", "specific"])
     assert rejected.exit_code == 2
-    assert "No such option: --ui" in rejected.output
+    assert "No such option: --ui" in unstyle(rejected.output)
 
     monkeypatch.setenv("DROVE_CHAT_UI", "python")
     chat = go_chat("chat", "specific")

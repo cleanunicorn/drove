@@ -1,0 +1,86 @@
+{
+  "server": {
+    "uptime_seconds": 125.9,
+    "listen": "192.168.1.20:8080"
+  },
+  "models": [
+    {
+      "name": "[red]org/model-a",
+      "loaded_seconds": 120.0,
+      "idle_seconds": 45.0,
+      "idle_timeout_seconds": 300,
+      "active_requests": 0,
+      "port": 18081,
+      "est_memory_bytes": 4294967296
+    },
+    {
+      "name": "org/model-due",
+      "loaded_seconds": 600.0,
+      "idle_seconds": 300.0,
+      "idle_timeout_seconds": 300,
+      "active_requests": 0,
+      "port": 18082,
+      "est_memory_bytes": 2147483648
+    },
+    {
+      "name": "org/model-pinned",
+      "loaded_seconds": 90.0,
+      "idle_seconds": 90.0,
+      "idle_timeout_seconds": 0,
+      "active_requests": 0,
+      "port": 18083,
+      "est_memory_bytes": 1073741824
+    },
+    {
+      "name": "org/model-no-limit",
+      "idle_seconds": 15.0,
+      "idle_timeout_seconds": null,
+      "active_requests": 0
+    }
+  ],
+  "process": {
+    "[red]org/model-a": {
+      "memory_rss_bytes": 3221225472,
+      "cpu_percent": 4.2
+    },
+    "org/model-due": {
+      "memory_rss_bytes": 262144000,
+      "cpu_percent": 0.0
+    },
+    "org/model-pinned": {
+      "memory_rss_bytes": 524288,
+      "cpu_percent": 1.5
+    },
+    "org/model-no-limit": null
+  },
+  "requests": {
+    "total": 42,
+    "active": 0,
+    "errors": 0
+  },
+  "audio": {
+    "transcriptions": {
+      "requests": 12,
+      "audio_seconds": 184.5,
+      "processing_seconds": 9.2
+    },
+    "speech": {
+      "requests": 5,
+      "audio_seconds": 31.0,
+      "processing_seconds": 3.4
+    }
+  },
+  "tokens": {
+    "prompt": 8400,
+    "completion": 1600,
+    "total": 10000,
+    "speed": {
+      "last_tok_per_sec": 55.0,
+      "avg_tok_per_sec": null
+    },
+    "ttft": {
+      "last_seconds": null,
+      "avg_seconds": null
+    }
+  }
+}

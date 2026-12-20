@@ -1,0 +1,38 @@
+{
+  "server": {
+    "uptime_seconds": 0.0,
+    "listen": "127.0.0.1:8080"
+  },
+  "models": [],
+  "process": null,
+  "requests": {
+    "total": 0,
+    "active": 0,
+    "errors": 0
+  },
+  "audio": {
+    "transcriptions": {
+      "requests": 0,
+      "audio_seconds": 0.0,
+      "processing_seconds": 0.0
+    },
+    "speech": {
+      "requests": 0,
+      "audio_seconds": 0.0,
+      "processing_seconds": 0.0
+    }
+  },
+  "tokens": {
+    "prompt": 0,
+    "completion": 0,
+    "total": 0,
+    "speed": {
+      "last_tok_per_sec": null,
+      "avg_tok_per_sec": null
+    },
+    "ttft": {
+      "last_seconds": null,
+      "avg_seconds": null
+    }
+  }
+}

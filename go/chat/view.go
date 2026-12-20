@@ -322,7 +322,11 @@ func (m *client) palette() Palette {
 	if m.preview != "" {
 		name = m.preview
 	}
-	p := m.palettes[name]
+	return m.palettes[name].resolved()
+}
+
+// resolved substitutes terminal defaults for omitted or theme-relative colors.
+func (p Palette) resolved() Palette {
 	if p.Background == "ansi_default" {
 		// ANSI themes inherit the user's terminal colors. The other fields
 		// are palette indices and should not be replaced with RGB defaults.

@@ -47,10 +47,10 @@ drove --config /path/to/config.toml server status -V
 `-v` is a root option, so it goes before the command: `drove -v chat MODEL`. While a
 full-screen interface runs (`drove chat`, its model picker, `drove observe`, and the
 quantization picker in `drove models download`), Python log records are kept off
-the terminal so they never draw over the screen. For the Textual interfaces
-(`drove observe` and the download picker), you can still watch them by running
-`textual console` in another terminal and launching with `TEXTUAL=devtools`.
-Without a connected console these records are discarded. Every other command,
+the terminal so they never draw over the screen. When `drove observe` or the
+download picker falls back to its Python (Textual) screen, you can still watch
+them by running `textual console` in another terminal and launching with
+`TEXTUAL=devtools`. Without a connected console these records are discarded. Every other command,
 including `drove server`, logs to stderr as before.
 
 For walkthroughs, see [Managing models](./models.md),
@@ -1453,23 +1453,33 @@ to record new requests. In a terminal, the welcome screen opens even before
 the first request. Press **r** after sending a request to load it. A search
 with no matches shows separate instructions.
 
-The browser loads 100 records at a time. Use **Previous** and **Next** below the
-list to change pages, and **r** to refresh from the first page. Press **/** to
-focus search; typing waits briefly before searching all record fields. Disk
-search runs in the background, so the input remains usable even when a complete
-search takes longer. Newer searches replace older results. Full-text search
-still scans the log; paging does not create a search index.
+The browser loads 100 records at a time. Press **]** and **[** (or click
+**Next ›** and **‹ Previous** below the list) to change pages, and **r** to
+refresh from the first page. Press **/** to focus search; typing waits briefly
+before searching all record fields. Disk search runs in the background, so the
+input remains usable even when a complete search takes longer. Newer searches
+replace older results. Full-text search still scans the log; paging does not
+create a search index.
 
-While search has focus, **Esc** clears a nonempty query; another **Esc** returns
-to the list. **q** quits outside the search input, as does **Ctrl+C**; Esc outside
-search retains its quit behavior. Full model names and endpoints are kept in the
-list: use **←/→** to scroll long columns horizontally. Select a row to inspect its
-cached page snapshot; refresh to reload files changed on disk.
+While search has focus, **Esc** clears a nonempty query; another **Esc** (or
+**Enter**) returns to the list. **q** quits outside the search input, as does
+**Ctrl+C**; **Esc** in the list quits too. Full model names and endpoints are
+kept in the list: use **←/→** to scroll long columns horizontally. The
+highlighted row's details show beside the list (on narrow terminals, press
+**Tab** or **Enter** to open them). **Tab** moves focus between the list and the
+details, **↑/↓** and **PgUp/PgDn** scroll the details, and **1**–**5** open or
+close the request headers, request body, response headers, response and raw
+stream sections. Details show the page snapshot; refresh to reload files changed
+on disk.
 
-JSON, headers and raw responses follow the active Textual theme, including
-`textual-dark` and `textual-light` (configured with `tui_theme`). Unreadable
-records are skipped within a page but still counted in an unfiltered total; a
-page containing only unreadable records offers navigation or refresh guidance.
+JSON, headers and raw responses follow the configured `tui_theme`, including
+`textual-dark` and `textual-light`. Unreadable records are skipped within a page
+but still counted in an unfiltered total; a page containing only unreadable
+records offers navigation or refresh guidance.
+
+The browser and the download picker are part of the Go chat client and need
+Go 1.25+ like `drove chat`. Without it they fall back to their Python screens;
+see [the Go guide](./go-migration.md#request-browser-and-download-picker).
 
 ## Shell completions
 

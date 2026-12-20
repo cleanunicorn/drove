@@ -3,7 +3,9 @@
 [Docs](./README.md) · [Chat controls](../go/chat/README.md#controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
 Interactive `drove chat` and its startup model picker use Go exclusively on
-Linux and macOS. The legacy Python (Textual) chat frontend has been removed.
+Linux and macOS. The `drove observe` request browser and the quantization
+picker in `drove models download` use Go by default, with the Python screens
+as a fallback. The legacy Python (Textual) chat frontend has been removed.
 **Your existing saved conversations and configuration continue to work without
 changes.** You do not need to convert files, download models again, or restart
 the server.
@@ -24,7 +26,8 @@ bundled Go terminal client from source.
 - For non-interactive installs, pass `DROVE_INSTALL_GO=1` to install Go
   automatically or `DROVE_INSTALL_GO=0` to skip it.
 - [Headless chat](./cli.md#headless-chat) (`drove chat -p`), `drove serve`,
-  `drove observe`, and `drove models download` do not require Go.
+  `drove observe`, and `drove models download` do not require Go. Without it,
+  `drove observe` and the download picker show their Python screens.
 
 ## Upgrade an existing installation
 
@@ -89,8 +92,33 @@ Go handles terminal input and rendering. In the [Linux streaming benchmark](./pr
 
 The [Python controller](./architecture.md#interactive-chat) still owns model
 requests, tools, permission checks, snapshots, and session storage.
-[Headless chat](./cli.md#headless-chat), the server, the observer, and the
-download picker need no Go client.
+[Headless chat](./cli.md#headless-chat), the server and `drove observe web`
+need no Go client.
+
+## Request browser and download picker
+
+`drove observe` and the quantization picker in `drove models download` run as
+`drove-chat observe` and `drove-chat pick`, from the same client build as chat.
+The Go browser reads the observe log directly from disk, read-only, using the
+same order, paging and search rules as the Python reader. Python still builds
+the picker's options, sizes and recommendation, and downloads the chosen files.
+
+Each screen has its own switch, read on every launch:
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `DROVE_OBSERVE_IMPL` | `auto`, `go`, `python` | `auto` |
+| `DROVE_PICKER_IMPL` | `auto`, `go`, `python` | `auto` |
+
+- `auto` uses Go in a terminal. If the client cannot be built or started, or a
+  standalone `drove-chat` predates these screens, drove prints a warning and
+  opens the Python screen instead. Without a terminal it uses Python silently.
+- `go` never falls back: a missing or outdated client is an error.
+- `python` always uses the Textual screen. Use it to switch back if the Go
+  screen misbehaves. Nothing is converted, so there is nothing to undo.
+
+If the Go screen fails after it has opened, drove reports the error rather
+than opening a second screen.
 
 The [model inventory experiment](../go/README.md) is independent.
 `drove models list` still uses Python by default. With a trusted helper

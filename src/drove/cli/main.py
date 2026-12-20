@@ -841,6 +841,41 @@ observe_app = typer.Typer(
 app.add_typer(observe_app, name="observe")
 
 
+def _run_go_observe(config: Config, model: str | None) -> bool:
+    """Show the Go request browser; False means use the Python browser instead."""
+    from drove.go_screens import (
+        ScreenFailed,
+        ScreenUnavailable,
+        is_terminal,
+        run_observe,
+        selected_impl,
+    )
+
+    impl = selected_impl("DROVE_OBSERVE_IMPL")
+    if impl is None:
+        warning("Unknown DROVE_OBSERVE_IMPL; use auto, go or python. Using the Python browser.")
+        return False
+    if impl == "python" or (impl == "auto" and not is_terminal()):
+        return False
+    try:
+        run_observe(
+            config.observe_dir, model, logging_enabled=config.observe, theme=config.tui_theme
+        )
+    except ScreenUnavailable as exc:
+        if impl == "go":
+            error(f"The Go request browser is unavailable: {exc}.", next_step=exc.next_step)
+            raise typer.Exit(1) from None
+        warning(
+            f"The Go request browser is unavailable ({exc}). Using the Python browser.",
+            next_step=exc.next_step or "Set DROVE_OBSERVE_IMPL=python to skip the Go browser.",
+        )
+        return False
+    except ScreenFailed as exc:
+        error(str(exc), next_step="Set DROVE_OBSERVE_IMPL=python to use the Python browser.")
+        raise typer.Exit(1) from None
+    return True
+
+
 @observe_app.callback()
 def _observe_default(
     ctx: typer.Context,
@@ -873,10 +908,13 @@ def _observe_default(
     if ctx.invoked_subcommand is not None:
         return
 
+    config = ctx.obj["config"]
+    if _run_go_observe(config, model):
+        return
+
     from drove.cli.tui_logging import textual_logging
     from drove.observe_tui import ObserveApp
 
-    config = ctx.obj["config"]
     if not config.observe_dir.exists() and not (sys.stdin.isatty() and sys.stdout.isatty()):
         warning(
             "No observe logs found.",

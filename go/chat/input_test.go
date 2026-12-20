@@ -425,4 +425,27 @@ func TestMouseModeOutputAugmentsMouseTransitions(t *testing.T) {
 	if string(got) != want {
 		t.Fatalf("got %q, want %q", string(got), want)
 	}
+
+	// Cell-motion screens (observe/pick) also reset stale formats and clear ?1000l once.
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	out2 := &mouseModeOutput{file: w2}
+	for _, s := range []string{"\x1b[?1049h", "\x1b[?1002h", "\x1b[?1006h", "frame", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", "\x1b[?1049l"} {
+		n, err := io.WriteString(out2, s)
+		if err != nil || n != len(s) {
+			t.Fatalf("Write(%q) = (%d, %v)", s, n, err)
+		}
+	}
+	_ = w2.Close()
+	got2, err := io.ReadAll(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want2 := "\x1b[?1049h" + mouseModeSetup + "\x1b[?1006hframe\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l"
+	if string(got2) != want2 {
+		t.Fatalf("cell motion got %q, want %q", string(got2), want2)
+	}
 }

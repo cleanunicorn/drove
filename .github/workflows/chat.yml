@@ -52,10 +52,12 @@ jobs:
           tests/test_go_chat_frame_cache.py
           tests/test_go_chat_snapshot.py
           tests/test_go_dialogs.py
+          tests/test_go_observe_parity.py
+          tests/test_go_screens.py
           tests/test_go_transport.py
           tests/test_install_go.py
       - name: Exercise Go terminal over a Linux PTY
         if: runner.os == 'Linux'
         env:
           DROVE_CHAT_BIN: ${{ github.workspace }}/build/drove-chat
-        run: uv run --locked pytest tests/test_go_chat_pty.py
+        run: uv run --locked pytest tests/test_go_chat_pty.py tests/test_go_screens_pty.py

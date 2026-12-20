@@ -46,7 +46,8 @@ test) and sets it as your default, so `drove chat` needs no arguments.
 The [Go chat interface](./go/chat/README.md) is the default. With Go 1.25 or
 newer installed, setup builds it for you. If the frontend is unavailable,
 chat warns and opens the Python interface. Use `drove chat --ui python` to
-choose Python explicitly.
+choose Python explicitly. The [migration guide](./docs/go-migration.md)
+explains how to resume existing sessions and update a standalone client.
 
 **Same endpoint, any OpenAI client** — point it at `http://127.0.0.1:8080/v1` (use the model name from `drove models list`):
 

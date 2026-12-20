@@ -1,8 +1,9 @@
 # Experimental model inventory
 
-[Issue #301](https://github.com/cleanunicorn/drove/issues/301) starts with
-one read-only operation. The helper is an optional developer build. The
-Python package, installer and server have no Go dependency.
+The inventory helper is an optional developer build for one read-only
+operation in [issue #301](https://github.com/cleanunicorn/drove/issues/301).
+`drove models list` uses Python by default. Installing or switching the
+[Go chat frontend](../docs/go-migration.md) leaves this choice unchanged.
 
 From the checkout on Linux or macOS with Go 1.25 or newer and uv installed,
 

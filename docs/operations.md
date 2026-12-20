@@ -112,6 +112,9 @@ login and logs to `~/Library/Logs/drove/server.log`.
 
 ## Upgrade drove
 
+Interactive chat now defaults to Go. The [chat migration guide](./go-migration.md)
+covers saved sessions, older standalone clients and switching back to Python.
+
 Update the installed CLI to the latest `main` on GitHub, keeping its extras,
 Python version, and extra `--with` packages:
 

@@ -1,6 +1,6 @@
 # Go chat frontend
 
-[CLI reference](../../docs/cli.md#go-chat-frontend) · [Chat controls](../../docs/cli.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
+[Migration guide](../../docs/go-migration.md) · [CLI reference](../../docs/cli.md#go-chat-frontend) · [Chat controls](../../docs/cli.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
 The Go frontend is the default for interactive `drove chat` and its startup
 model picker on Linux and macOS. The [inventory helper](../README.md) is
@@ -36,7 +36,7 @@ To test a specific build from a checkout without installing it, run
 
 ```sh
 make build-go-chat
-DROVE_CHAT_BIN="$PWD/build/drove-chat" uv run drove chat
+DROVE_CHAT_BIN="$PWD/build/drove-chat" uv run drove chat --ui go
 ```
 
 An absolute `DROVE_CHAT_BIN` overrides all other builds. A standalone client

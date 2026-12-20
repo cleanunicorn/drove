@@ -215,7 +215,9 @@ Go needs a TTY on both stdin and stdout.
 Go renders the model picker and chat. The Python controller still handles
 model requests, tool execution, grants and session files. A disconnected
 client ends the interactive run without switching renderers or replaying a
-turn. Reopen a saved chat with `uv run drove chat --ui python --continue`.
+turn. Reopen a saved chat with `drove chat --ui python --continue` in the
+same directory at the same endpoint. See the [migration guide](./go-migration.md)
+for upgrade steps and recovery from an incompatible standalone client.
 
 In the Go frontend, press **Ctrl+P** to search commands, browse messages
 and workspace paths, inspect checkpoints or open live inference stats.
@@ -460,18 +462,17 @@ answered in the last minute), **Thinking…** and **Replying…**, with
 the seconds since you sent it. After a tool returns, the row shows that it is
 waiting for the model again. The small marker before the phase advances once per
 streamed event, not on a timer, so it stops when data stops; after 5 seconds without
-data the row adds `· no data Ns`. With `TEXTUAL_ANIMATIONS=none` the marker stays
-still. Chat shows no percentage bars for these waits: neither the endpoint nor the
-model reports how far a load or a reply has progressed. The context meter is the one
-measured fraction, so it is the one gauge: compact in the header, in full in the side
-pane.
+data the row adds `· no data Ns`. In the Python interface,
+`TEXTUAL_ANIMATIONS=none` keeps the marker still. The endpoint does not report
+a percentage for model loading or reply generation. The context meter shows
+the fraction of the context window used.
 
 Scroll up in a chat and the view stays where you put it. The activity row shows
 **↓ Bottom**, which changes to **↓ new output** when more text arrives below.
 Click the button or press **Ctrl+End** to jump to the end and follow new output
 again. Scrolling back to the end yourself also resumes following. On narrow
-terminals, a stalled reply hides the phase name while the button is visible
-so the elapsed time and stall duration still fit.
+terminals Go shortens the status to fit beside the button. Python hides the
+phase name during a stall so the elapsed time and stall duration still fit.
 
 Warnings shown as brief notifications (a session or approval that could not be
 saved, for example) are also kept under **Warnings this run** in Info, so they can

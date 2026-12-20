@@ -218,14 +218,14 @@ func TestPaneLiveSession(t *testing.T) {
 			t.Fatalf("bad width: %q", row)
 		}
 	}
-	if !strings.Contains(view, strings.Repeat("━", 26)+"◆───") {
-		t.Fatalf("missing shared usage and threshold marker: %s", view)
+	if !strings.Contains(view, strings.Repeat("█", 26)+"┃░░░") {
+		t.Fatalf("missing usage and threshold marker: %s", view)
 	}
 	if pane.MaxOffset(s, 34, 8, Palette{}) <= 0 || !strings.Contains(pane.View(s, 34, 8, 999, Palette{}), "1 warning") {
 		t.Fatal("cannot reach last part of pane")
 	}
 	unknown := PaneState{ContextTotal: s.ContextTotal}
-	if v := pane.View(unknown, 34, 25, 0, Palette{}); !strings.Contains(v, "Window 1,000") || strings.ContainsAny(v, "━●┃◆") {
+	if v := pane.View(unknown, 34, 25, 0, Palette{}); !strings.Contains(v, "Window 1,000") || strings.ContainsAny(v, "█░┃") {
 		t.Fatal(v)
 	}
 }

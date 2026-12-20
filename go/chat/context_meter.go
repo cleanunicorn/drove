@@ -9,6 +9,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+var contextMeterEighths = [...]rune{' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'}
+
 // Keep the full window as the scale, even when auto-compaction is enabled.
 type contextMeter struct {
 	fraction  float64
@@ -36,7 +38,7 @@ func (m contextMeter) warning() bool {
 
 func (m contextMeter) colors(p Palette) (lipgloss.Color, lipgloss.Color) {
 	if m.warning() {
-		return p.Bad, p.Warn
+		return p.Warn, p.Bad
 	}
 	return p.Primary, p.Good
 }
@@ -46,7 +48,10 @@ func (m contextMeter) percent(p Palette, showEstimate bool) string {
 	if showEstimate && m.estimated {
 		label = "~" + label
 	}
-	_, color := m.colors(p)
+	color := p.Good
+	if m.warning() {
+		color = p.Warn
+	}
 	return lipgloss.NewStyle().Bold(true).Foreground(color).Render(label)
 }
 
@@ -55,26 +60,35 @@ func (m contextMeter) bar(width int, p Palette) string {
 		return ""
 	}
 	start, end := m.colors(p)
-	fill := progress.WithSolidFill(string(end))
+	solid := p.Good
+	if m.warning() {
+		solid = p.Warn
+	}
+	fill := progress.WithSolidFill(string(solid))
 	// ANSI themes use terminal palette indices. Bubbles gradients require RGB.
 	if strings.HasPrefix(string(start), "#") && strings.HasPrefix(string(end), "#") {
 		fill = progress.WithScaledGradient(string(start), string(end))
 	}
 	bar := progress.New(progress.WithWidth(width), progress.WithoutPercentage(),
-		progress.WithColorProfile(lipgloss.ColorProfile()), progress.WithFillCharacters('━', '─'), fill)
+		progress.WithColorProfile(lipgloss.ColorProfile()), progress.WithFillCharacters('█', '░'), fill)
 	bar.EmptyColor = string(p.Muted)
 	fraction := max(0, min(1, m.fraction))
-	if fraction > 0 {
-		fraction = max(fraction, 1/float64(width))
+	eighths := int(math.Round(fraction * float64(width*8)))
+	if fraction > 0 && eighths == 0 {
+		eighths = 1
 	}
-	line := bar.ViewAs(fraction)
-	tip := strings.LastIndex(line, "━")
+	full, part := eighths/8, eighths%8
+	filledCells := full
+	if part > 0 {
+		filledCells++
+	}
+	line := bar.ViewAs(float64(filledCells) / float64(width))
 	mark := -1
 	if m.threshold > 0 {
 		mark = min(width-1, max(0, int(math.RoundToEven(m.threshold*float64(width)))))
 	}
-	// Bubbles styles each cell separately. Replace only the two known glyphs
-	// without copying the gradient's escape sequences into both sides of a cut.
+	// Replace only the partial leading block and threshold tick so Bubbles'
+	// per-cell gradient escapes remain intact.
 	var out strings.Builder
 	out.Grow(len(line))
 	cell, last := 0, 0
@@ -82,16 +96,14 @@ func (m contextMeter) bar(width int, p Palette) string {
 		if r != bar.Full && r != bar.Empty {
 			continue
 		}
-		if cell == mark || i == tip {
+		switch {
+		case cell == mark:
 			out.WriteString(line[last:i])
-			switch {
-			case cell == mark && i == tip:
-				out.WriteString(tint(p.Accent, "◆"))
-			case cell == mark:
-				out.WriteString(tint(p.Accent, "┃"))
-			default:
-				out.WriteRune('●')
-			}
+			out.WriteString(tint(p.Accent, "┃"))
+			last = i + len(string(r))
+		case part > 0 && cell == full:
+			out.WriteString(line[last:i])
+			out.WriteRune(contextMeterEighths[part])
 			last = i + len(string(r))
 		}
 		cell++

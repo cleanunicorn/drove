@@ -17,14 +17,15 @@ func TestContextMeterScale(t *testing.T) {
 		want      string
 		warn      bool
 	}{
-		{0, .8, "────────┃─", false},
-		{.001, .8, "●───────┃─", false},
-		{.5, .8, "━━━━●───┃─", false},
-		{.75, .8, "━━━━━━━●┃─", true},
-		{.9, .8, "━━━━━━━━◆─", true},
-		{1.1, .8, "━━━━━━━━┃●", true},
-		{.8, 0, "━━━━━━━●──", false},
-		{.95, 0, "━━━━━━━━━●", true},
+		{0, .8, "░░░░░░░░┃░", false},
+		{.001, .8, "▏░░░░░░░┃░", false},
+		{.5, .8, "█████░░░┃░", false},
+		{.75, .8, "███████▌┃░", true},
+		{.9, .8, "████████┃░", true},
+		{.95, .8, "████████┃▌", true},
+		{1.1, .8, "████████┃█", true},
+		{.8, 0, "████████░░", false},
+		{.95, 0, "█████████▌", true},
 	} {
 		m := contextMeter{fraction: tt.fraction, threshold: tt.threshold}
 		if got := ansi.Strip(m.bar(10, Palette{})); got != tt.want || m.warning() != tt.warn {
@@ -47,7 +48,7 @@ func TestContextMeterColors(t *testing.T) {
 			}
 			line := m.bar(30, p)
 			if profile == termenv.Ascii {
-				if line != ansi.Strip(line) || !strings.Contains(line, "●") || !strings.Contains(line, "┃") {
+				if line != ansi.Strip(line) || !strings.Contains(line, "█") || !strings.Contains(line, "┃") {
 					t.Fatal(line)
 				}
 				continue
@@ -56,7 +57,7 @@ func TestContextMeterColors(t *testing.T) {
 			cellbuf.SetContent(grid, line)
 			start, end, tip := p.Primary, p.Good, 14
 			if fraction == .82 {
-				start, end, tip = p.Bad, p.Warn, 24
+				start, end, tip = p.Warn, p.Bad, 24
 			}
 			for x, want := range map[int]lipgloss.Color{0: start, tip: end, 26: p.Accent, 29: p.Muted} {
 				ref := cellbuf.NewBuffer(1, 1)
@@ -65,6 +66,25 @@ func TestContextMeterColors(t *testing.T) {
 					t.Fatalf("%s: usage %g, column %d: got %v, want %s", profile.Name(), fraction, x, got, want)
 				}
 			}
+		}
+	}
+	// ANSI themes use solid fills; cells after the threshold marker must keep their colors.
+	lipgloss.SetColorProfile(termenv.ANSI)
+	ansiPalette := Palette{Primary: "4", Accent: "5", Good: "2", Warn: "3", Bad: "1", Muted: "8"}
+	for _, tc := range []struct {
+		fraction float64
+		after    lipgloss.Color
+	}{
+		{.5, ansiPalette.Muted},
+		{.95, ansiPalette.Warn},
+	} {
+		m := contextMeter{fraction: tc.fraction, threshold: .8}
+		grid := cellbuf.NewBuffer(10, 1)
+		cellbuf.SetContent(grid, m.bar(10, ansiPalette))
+		ref := cellbuf.NewBuffer(1, 1)
+		cellbuf.SetContent(ref, tint(tc.after, "x"))
+		if got := grid.Cell(9, 0).Style.Fg; got != ref.Cell(0, 0).Style.Fg {
+			t.Fatalf("ANSI usage %g: cell after threshold got %v, want %s", tc.fraction, got, tc.after)
 		}
 	}
 }
@@ -80,13 +100,13 @@ func TestContextMeterInDetails(t *testing.T) {
 	m := &client{}
 	m.apply(f)
 	view := ansi.Strip(m.panel.View(19, 16, Palette{}))
-	if !strings.Contains(view, "━━━●────") || strings.Count(view, "▮▮▮▮▯▯▯▯") != 1 {
+	if !strings.Contains(view, "████░░░░") || strings.Count(view, "▮▮▮▮▯▯▯▯") != 1 {
 		t.Fatal(view)
 	}
 	row = 0
 	f.Dialog = &Dialog{ID: "context", Kind: "details", Body: "legacy", ContextBarRow: &row, ContextBarPercent: true}
 	m.apply(f)
-	if view = ansi.Strip(m.panel.View(19, 16, Palette{})); !strings.Contains(view, "━━━━●───── ~50%") {
+	if view = ansi.Strip(m.panel.View(19, 16, Palette{})); !strings.Contains(view, "█████░░░░░ ~50%") {
 		t.Fatal(view)
 	}
 	f.Pane.ContextUsed = nil

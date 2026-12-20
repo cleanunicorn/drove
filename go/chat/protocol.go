@@ -37,11 +37,13 @@ type Dialog struct {
 	ID, Kind, Title, Body, Hint, Value string
 	Rows                               []Choice
 	Inline                             bool
+	ContextBarRow                      *int
+	ContextBarPercent                  bool
 }
 
 type Palette struct {
-	Accent, Muted, Good, Warn, Bad, Text, Surface, Background lipgloss.Color
-	Dark                                                      bool
+	Primary, Accent, Muted, Good, Warn, Bad, Text, Surface, Background lipgloss.Color
+	Dark                                                               bool
 }
 
 // Strip controls before measuring or styling data from tools and models.

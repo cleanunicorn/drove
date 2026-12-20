@@ -206,7 +206,8 @@ func TestPaneLiveSession(t *testing.T) {
 	"messages":2,"warnings":1,"unsafe":true,"title":"My conversation","cost_usd":"$0.30"}`), &s); err != nil {
 		t.Fatal(err)
 	}
-	view := ansi.Strip(RenderPane(s, 34, 40, 0, Palette{}))
+	var pane sidePane
+	view := ansi.Strip(pane.View(s, 34, 40, 0, Palette{}))
 	for _, want := range []string{"890 / 1,000", "89%", "Threshold reached", "12,533 tok", "46.2 tok/s", "Review changes", "1 call", "200ms", "0 / 12 tok", "Stopped", "UNSAFE", "1 warning", "2 messages", "$0.30"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q:\n%s", want, view)
@@ -216,15 +217,15 @@ func TestPaneLiveSession(t *testing.T) {
 		if ansi.StringWidth(row) != 34 {
 			t.Fatalf("bad width: %q", row)
 		}
-		if strings.Contains(row, "┃") && ansi.StringWidth(strings.Split(row, "┃")[0]) != 28 {
-			t.Fatalf("threshold: %q", row)
-		}
 	}
-	if PaneMaxOffset(s, 34, 8) <= 0 || !strings.Contains(RenderPane(s, 34, 8, 999, Palette{}), "1 warning") {
+	if !strings.Contains(view, strings.Repeat("━", 26)+"◆───") {
+		t.Fatalf("missing shared usage and threshold marker: %s", view)
+	}
+	if pane.MaxOffset(s, 34, 8, Palette{}) <= 0 || !strings.Contains(pane.View(s, 34, 8, 999, Palette{}), "1 warning") {
 		t.Fatal("cannot reach last part of pane")
 	}
 	unknown := PaneState{ContextTotal: s.ContextTotal}
-	if v := RenderPane(unknown, 34, 25, 0, Palette{}); !strings.Contains(v, "Window 1,000") || strings.Contains(v, "▮") {
+	if v := pane.View(unknown, 34, 25, 0, Palette{}); !strings.Contains(v, "Window 1,000") || strings.ContainsAny(v, "━●┃◆") {
 		t.Fatal(v)
 	}
 }

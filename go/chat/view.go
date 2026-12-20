@@ -201,7 +201,8 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 				if mouse.Button == tea.MouseButtonWheelUp {
 					step = -step
 				}
-				m.paneOffset = max(0, min(m.paneOffset+step, PaneMaxOffset(m.frame.Pane, r.w, r.h)))
+				limit := m.sidebar.MaxOffset(m.frame.Pane, r.w, r.h, m.palette())
+				m.paneOffset = max(0, min(m.paneOffset+step, limit))
 				return Action{}
 			}
 		case "composer":
@@ -250,6 +251,7 @@ func (m *client) palette() Palette {
 			*color = alt
 		}
 	}
+	fallback(&p.Primary, "#8dc6ff")
 	fallback(&p.Accent, "#ff916a")
 	fallback(&p.Good, "#73dbb2")
 	fallback(&p.Warn, "#f6cb75")
@@ -615,7 +617,7 @@ func (m *client) View() string {
 		copy(rows[top:bottom], strings.Split(body, "\n"))
 		if pane {
 			m.regions = append(m.regions, region{"pane-body", width, top, cols, height, Action{}})
-			for i, line := range strings.Split(RenderPane(f.Pane, cols, height, m.paneOffset, p), "\n") {
+			for i, line := range strings.Split(m.sidebar.View(f.Pane, cols, height, m.paneOffset, p), "\n") {
 				rows[top+i] = fit(rows[top+i], width) + line
 			}
 		}

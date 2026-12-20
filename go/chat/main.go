@@ -40,6 +40,7 @@ type client struct {
 	transcript     Transcript
 	composer       Composer
 	panel          Panel
+	sidebar        sidePane
 	menu           launcher
 	clocks         clocks
 	dashboard      dashboard
@@ -117,6 +118,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 	}
 	m.frame = f
 	m.panel.Set(f.Dialog)
+	m.panel.pane = f.Pane
 	m.composer.Configure(f.Commands, f.History)
 	if f.Commands != nil {
 		m.refreshMenu()

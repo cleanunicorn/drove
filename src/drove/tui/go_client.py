@@ -119,6 +119,7 @@ def _palette(theme: Theme) -> dict[str, str | bool]:
     muted = theme.variables.get("text-muted", "#a0abbd" if theme.dark else "#616970")
     return {
         "Dark": theme.dark,
+        "Primary": text_color("primary"),
         "Accent": text_color("accent"),
         "Good": text_color("success"),
         "Warn": text_color("warning"),

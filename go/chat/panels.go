@@ -16,6 +16,7 @@ import (
 // Only explicit decisions and session edits go back over the socket.
 type Panel struct {
 	dialog                        *Dialog
+	pane                          PaneState
 	visible                       []Choice
 	row, offset, page, lastOffset int
 	allDirs, renaming, reveal     bool
@@ -472,6 +473,26 @@ func (m *Panel) renderBody(w int, p Palette) (panelContent, string) {
 		return m.list(w, p)
 	}
 	content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
+	if d.Kind == "details" && d.ContextBarRow != nil {
+		// The controller marks the original line, before wrapping. Keep its
+		// plain text as a fallback if the window size is unavailable.
+		lines := strings.Split(content, "\n")
+		row := *d.ContextBarRow
+		if meter, ok := m.pane.meter(); ok && row >= 0 && row < len(lines) {
+			if d.ContextBarPercent {
+				percent := meter.percent(p, true)
+				width := w - ansi.StringWidth(percent) - 1
+				lines[row] = percent
+				if width > 0 {
+					lines[row] = meter.bar(width, p) + " " + percent
+				}
+			} else {
+				// The stats dialog aligns its values to a fixed column.
+				lines[row] = meter.bar(min(w, ansi.StringWidth(lines[row])), p)
+			}
+			content = strings.Join(lines, "\n")
+		}
+	}
 	for _, line := range strings.Split(ansi.Hardwrap(content, w, true), "\n") {
 		if d.Kind == "diff" || d.Kind == "approval" {
 			switch {

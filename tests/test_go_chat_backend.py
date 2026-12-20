@@ -126,6 +126,7 @@ async def test_first_frame_resolves_theme_defaults_and_text_colors(running):
         light = palettes[first["Theme"]]
         assert light["Dark"] is False
         assert light["Text"] == "#1F1F1F" and light["Background"] == "#E0E0E0"
+        assert light["Primary"] == chat.get_css_variables()["text-primary"]
         assert light["Accent"] == chat.get_css_variables()["text-accent"]
         dark = palettes["textual-dark"]
         assert dark["Dark"] is True
@@ -145,8 +146,40 @@ async def test_ansi_themes_preserve_terminal_defaults_and_color_indices(running)
             palette = palettes[name]
             assert palette["Dark"] is dark
             assert palette["Text"] == palette["Background"] == palette["Surface"] == "ansi_default"
+            assert palette["Primary"] == "4"
             assert palette["Accent"] == accent and palette["Warn"] == warning
             assert palette["Muted"] == "8"
+
+
+async def test_details_identify_only_the_live_context_bar(running):
+    async with running() as chat:
+        chat._set_context_length(1000)
+        await chat.handle({"Kind": "pane"})
+        assert "ContextBarRow" not in chat.frame()["Dialog"]
+
+        chat._set_context_estimate(200)
+        bar = chat._pane_state().bar().plain
+        chat._session.name = bar  # A title can be identical to the meter.
+        chat._update_status()
+        stats = chat.frame()["Dialog"]
+        rows = stats["Body"].split("\n")
+        row = stats["ContextBarRow"]
+        assert rows[0] == rows[row] == bar and row > 0
+        assert stats["ContextBarPercent"] is False
+
+        chat._record_usage({"prompt_tokens": 0, "completion_tokens": 0})
+        chat._update_status()
+        stats = chat.frame()["Dialog"]
+        assert stats["ContextBarRow"] == row - 1  # Estimate note disappeared.
+        assert stats["Body"].split("\n")[row - 1] == chat._pane_state().bar().plain
+        await answer(chat, stats, "")
+
+        context = await open_dialog(chat, "/context", "details")
+        assert context["ContextBarRow"] == 0 and context["ContextBarPercent"] is True
+        assert context["Body"].split("\n")[0] == chat._pane_state().gauge()
+        chat._set_context_length(None)
+        chat._update_status()
+        assert "ContextBarRow" not in chat.frame()["Dialog"]
 
 
 async def test_display_frames_omit_endpoint_credentials(running):

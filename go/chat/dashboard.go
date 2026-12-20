@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -31,7 +30,6 @@ type dashboard struct {
 	sampledAt                float64
 	since                    time.Time
 	rates                    []float64
-	bar                      progress.Model
 }
 
 func (d *dashboard) Observe(f Frame) {
@@ -180,19 +178,9 @@ func (d *dashboard) View(width, height int, p Palette) string {
 		if s.ContextEstimated {
 			value = "~" + value
 		}
-		if s.ContextTotal != nil && *s.ContextTotal > 0 {
-			fraction := float64(*s.ContextUsed) / float64(*s.ContextTotal)
-			pair("Context", fmt.Sprintf("%s / %s · %.0f%%", value, panelCount(*s.ContextTotal), fraction*100), p.Accent)
-			color := p.Good
-			if fraction >= 0.95 || (s.Threshold != nil && fraction+0.05 >= *s.Threshold) {
-				color = p.Warn
-			}
-			if d.bar.Width == 0 {
-				d.bar = progress.New(progress.WithoutPercentage(), progress.WithColorProfile(lipgloss.ColorProfile()))
-			}
-			d.bar.Width = w
-			d.bar.FullColor, d.bar.EmptyColor = string(color), string(p.Muted)
-			rows = append(rows, d.bar.ViewAs(fraction))
+		if meter, ok := s.meter(); ok {
+			pair("Context", fmt.Sprintf("%s / %s · %.0f%%", value, panelCount(*s.ContextTotal), meter.fraction*100), p.Accent)
+			rows = append(rows, meter.bar(w, p))
 		} else {
 			pair("Context", value+" tokens", p.Accent)
 		}

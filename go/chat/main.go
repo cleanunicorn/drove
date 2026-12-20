@@ -117,6 +117,9 @@ func (m *client) apply(f Frame) tea.Cmd {
 		}
 		m.composer.invalidateCheckpoint()
 	}
+	if !f.ShowPane {
+		m.resizing = false
+	}
 	m.frame = f
 	m.panel.Set(f.Dialog)
 	m.panel.pane = f.Pane
@@ -372,7 +375,7 @@ func (m *client) key(k tea.KeyMsg) Action {
 }
 
 func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch v := normalizeEnter(msg).(type) {
+	switch v := msg.(type) {
 	case Frame:
 		return m, m.apply(v)
 	case failure:
@@ -380,6 +383,7 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case tea.WindowSizeMsg:
 		m.hovered = ""
+		m.resizing = false
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
 		return m, m.dispatch(Action{Kind: "resize", Value: fmt.Sprintf("%dx%d", m.width, m.height)})
 	case nextPose:
@@ -420,7 +424,12 @@ func run(conn io.ReadWriter) error {
 	if err := m.writer.Encode(Action{Kind: "ready", Value: fmt.Sprint(protocolVersion)}); err != nil {
 		return err
 	}
-	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseAllMotion(),
+	in, err := openFramedInput()
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	_, err = tea.NewProgram(m, tea.WithInput(in), tea.WithAltScreen(), tea.WithMouseAllMotion(),
 		tea.WithFilter(filterMotion), tea.WithFPS(60)).Run()
 	if err != nil {
 		return err

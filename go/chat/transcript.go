@@ -510,17 +510,30 @@ func (t *Transcript) Mouse(m tea.MouseMsg) Action {
 }
 
 func (t *Transcript) View(width, height int, p Palette) string {
+	return t.view(width, height, p, false)
+}
+
+// ViewPreview renders the cached transcript clipped or padded to width without
+// invalidating the Markdown cache. Used while dragging the side-pane divider so
+// large conversations track the pointer smoothly and reflow once on release.
+func (t *Transcript) ViewPreview(width, height int, p Palette) string {
+	return t.view(width, height, p, true)
+}
+
+func (t *Transcript) view(width, height int, p Palette, deferReflow bool) string {
 	if width < 1 || height < 1 {
 		return ""
 	}
 	if t.ViewingCode() {
 		return t.viewer.view(width, height, p)
 	}
-	if t.width != width || t.palette != p {
+	if t.palette != p || t.width <= 0 || (!deferReflow && t.width != width) {
 		t.width, t.palette = width, p
 		t.cache = nil
 		t.markdown.reset(max(1, width-2), p)
 		t.dirty = true
+		t.selection.Clear()
+	} else if deferReflow && t.width != width {
 		t.selection.Clear()
 	}
 	h := height

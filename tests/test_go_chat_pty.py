@@ -536,3 +536,22 @@ def test_renderer_crash_restores_terminal_and_denies_pending_write(chat):
     assert chat.process.wait(timeout=10) == 1
     assert not (chat.cwd / "approval.txt").exists()
     assert len(chat.requests) == 1
+
+
+def test_go_chat_side_pane_resize_drag_does_not_leak_mouse_sequences(chat):
+    # Widen the PTY to 140 columns so the side pane opens (border at 1-based X=107).
+    termios.tcsetwinsize(chat.master, (36, 140))
+    os.killpg(chat.process.pid, signal.SIGWINCH)
+    chat.send("/pane on\r")
+    chat.expect("CONTEXT")
+
+    # Burst >400 bytes of SGR left-drag sequences (crossing Bubble Tea's 256-byte
+    # input buffer) followed by release and a normal prompt.
+    burst = "\x1b[<0;107;10M"
+    for x in range(106, 66, -1):
+        burst += f"\x1b[<32;{x};10M"
+    burst += "\x1b[<0;67;10m"
+    chat.send(burst)
+    chat.send("clean prompt\r")
+    chat.expect("ReplyNumber1")
+    assert chat.requests[-1]["messages"][-1]["content"] == "clean prompt"

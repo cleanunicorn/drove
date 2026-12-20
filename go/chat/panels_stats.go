@@ -107,6 +107,7 @@ type sidePane struct {
 	collapsed map[string]bool
 	hits      []paneHit
 	offset    int
+	resizing  bool
 }
 
 func (v *sidePane) IsCollapsed(id string) bool {
@@ -544,7 +545,11 @@ func (v *sidePane) View(state PaneState, width, height, offset int, p Palette) s
 	offset = max(0, min(offset, len(lines)-height))
 	v.offset = offset
 	result := make([]string, height)
-	border := lipgloss.NewStyle().Foreground(p.Muted).Render("│")
+	borderColor := p.Muted
+	if v.resizing {
+		borderColor = p.Accent
+	}
+	border := lipgloss.NewStyle().Foreground(borderColor).Render("│")
 	w := max(1, width-4)
 	for i := range result {
 		row := ""

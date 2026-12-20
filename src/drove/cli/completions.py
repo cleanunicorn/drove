@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 from pathlib import Path
 from shlex import quote
@@ -51,8 +53,11 @@ _SHELL_RC: dict[str, Path] = {
 
 
 def _generate_script(shell: str) -> str:
-    """Generate the completion script for the given shell via Click's API."""
-    from click.shell_completion import get_completion_class
+    """Generate the completion script for the given shell via Typer's completion API."""
+    if shell not in _SHELLS:
+        raise ValueError(f"Unsupported shell '{shell}'. Choose from: {', '.join(_SHELLS)}")
+
+    from typer.completion import shell_complete
     from typer.main import get_command
 
     from drove.cli.main import app as drove_app  # avoid circular at import time
@@ -61,12 +66,16 @@ def _generate_script(shell: str) -> str:
     cli = get_command(drove_app)
     complete_var = f"_{prog_name.upper()}_COMPLETE"
 
-    complete_cls = get_completion_class(shell)
-    if complete_cls is None:
-        raise ValueError(f"Unsupported shell '{shell}'. Choose from: {', '.join(_SHELLS)}")
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        exit_code = shell_complete(cli, {}, prog_name, complete_var, f"source_{shell}")
 
-    complete = complete_cls(cli, {}, prog_name, complete_var)
-    return complete.source()
+    if exit_code != 0:
+        detail = stderr.getvalue().strip() or f"exit code {exit_code}"
+        raise RuntimeError(f"Failed to generate completion for '{shell}': {detail}")
+
+    return stdout.getvalue().strip() + "\n"
 
 
 @completions_app.command("generate")

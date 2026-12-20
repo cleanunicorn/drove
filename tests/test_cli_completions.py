@@ -1,8 +1,14 @@
 """Shell completion generation, detection, and install failure contracts."""
 
+import contextlib
+import io
+import re
+import sys
 from pathlib import Path
 
 import pytest
+import typer.completion
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from drove.cli import completions
@@ -92,6 +98,77 @@ def test_generate_script_returns_real_completion_source() -> None:
         script = completions._generate_script(shell)
         for marker in markers:
             assert marker in script, f"{shell} script lacks {marker!r}"
+        assert f"{shell}_complete" not in script
+    assert completions._generate_script("zsh").startswith("#compdef drove\n")
+
+
+def test_generate_script_delegates_to_typer_shell_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Generation must go through Typer's shell_complete, not standalone click."""
+    calls: list[tuple[str, str, str]] = []
+
+    def fake_shell_complete(
+        _cli: object,
+        _ctx_args: object,
+        prog_name: str,
+        complete_var: str,
+        instruction: str,
+    ) -> int:
+        calls.append((prog_name, complete_var, instruction))
+        print(f"# generated for {instruction}")
+        return 0
+
+    monkeypatch.setattr(typer.completion, "shell_complete", fake_shell_complete)
+    script = completions._generate_script("zsh")
+    assert script == "# generated for source_zsh\n"
+    assert calls == [("drove", "_DROVE_COMPLETE", "source_zsh")]
+
+
+def test_generate_script_raises_when_shell_complete_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing_shell_complete(*_args: object) -> int:
+        print("boom", file=sys.stderr)
+        return 1
+
+    monkeypatch.setattr(typer.completion, "shell_complete", failing_shell_complete)
+    with pytest.raises(RuntimeError, match="boom"):
+        completions._generate_script("zsh")
+
+
+@pytest.mark.parametrize(
+    ("shell", "env"),
+    [
+        ("bash", {"COMP_WORDS": "drove ", "COMP_CWORD": "1"}),
+        ("zsh", {"_TYPER_COMPLETE_ARGS": "drove "}),
+        ("fish", {"_TYPER_COMPLETE_ARGS": "drove ", "_TYPER_COMPLETE_FISH_ACTION": "get-args"}),
+        ("powershell", {"_TYPER_COMPLETE_ARGS": "drove ", "_TYPER_COMPLETE_WORD_TO_COMPLETE": ""}),
+    ],
+)
+def test_generated_instruction_completes_subcommands(
+    monkeypatch: pytest.MonkeyPatch,
+    shell: str,
+    env: dict[str, str],
+) -> None:
+    """The instruction embedded in each shell's script must work with Typer's runtime handler."""
+    script = completions._generate_script(shell)
+    match = re.search(r'_DROVE_COMPLETE\s*=\s*"?([a-z_]+)"?', script)
+    assert match is not None
+    instruction = match.group(1)
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        exit_code = typer.completion.shell_complete(
+            get_command(app), {}, "drove", "_DROVE_COMPLETE", instruction
+        )
+
+    assert exit_code == 0, stderr.getvalue()
+    assert "not supported" not in stderr.getvalue()
+    assert "models" in stdout.getvalue()
+    assert "completions" in stdout.getvalue()
 
 
 def test_generate_script_rejects_unsupported_shell() -> None:

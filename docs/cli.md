@@ -21,7 +21,7 @@ the command; subcommand options follow it.
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--accept-edits`, `--dangerously-skip-permissions` |
 | `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |
-| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume [ID]`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -303,8 +303,15 @@ needs `--force`. Export files are created readable only by you.
 `drove chat MODEL` uses that model. Without `MODEL`, it uses `default_model`
 from configuration, or opens the existing model picker when no default is set.
 The same order applies with `--endpoint`; an explicit model overrides the
-configured identifier for remote APIs too. `--resume` looks up sessions for
-the selected model and endpoint. Endpoint identity includes the scheme, host,
+configured identifier for remote APIs too. `--resume` (`-r`) without an argument
+looks up the latest session for the selected model and endpoint. Pass a session
+id (or a unique prefix of one) — `drove chat --resume ID` — to reopen that exact
+conversation with its saved model, bypassing `default_model` and the model
+picker; passing `MODEL` alongside `ID` narrows ambiguous matches to that model.
+When you exit an interactive `drove chat` whose active session is saved on disk,
+drove prints the command to reopen that session (including `--config`,
+`--endpoint`, `--host`, or `--port` when specified, without echoing API keys or
+URL credentials). Endpoint identity includes the scheme, host,
 port and base path. The CLI accepts endpoint URLs with or without the final `/v1`;
 trailing slashes and explicit default ports are normalized in session identity.
 International domain names and encoded paths follow the HTTP client's URL rules.
@@ -1057,8 +1064,9 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
 - **Task:** `-p -` reads the whole of stdin as the task; stdin is read only then.
 - **Sessions:** every run is saved as a normal chat session, so `/sessions` in the
   TUI shows it. `-r -p TASK` sends TASK as the next message of the latest session for
-  that model and endpoint (the same session `drove chat MODEL -r` would open), and
-  `-c -p TASK` continues the latest session started in this directory.
+  that model and endpoint (the same session `drove chat MODEL -r` would open),
+  `-r ID -p TASK` continues the saved session matching `ID` (or a unique prefix) with
+  its saved model, and `-c -p TASK` continues the latest session started in this directory.
   `-s` sets the system prompt of a new session, as in the TUI.
 - **Permissions:** nobody can answer an approval prompt, so a tool call that would
   ask (see [Chat controls](#chat-controls)) is denied: the model receives a denial

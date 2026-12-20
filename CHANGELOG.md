@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Displayed a copy-pasteable `drove chat --resume <id>` command after exiting
+  an interactive `drove chat` session when the active conversation is saved on
+  disk (preserving explicit `--config`, `--endpoint`, `--host`, and `--port`
+  flags without echoing API keys or URL credentials).
+- Extended `drove chat --resume` (`-r`) to accept an optional session ID (or
+  unique prefix) to reopen a specific saved conversation with its saved model
+  in both interactive and headless (`-p`) modes.
+
 ## v0.50.0 (2026-12-20)
 
 ### Added

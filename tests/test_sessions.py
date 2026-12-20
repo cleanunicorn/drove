@@ -16,6 +16,7 @@ from drove.chat_images import ImageAttachment, user_content
 from drove.sessions import (
     MAX_SESSION_NAME,
     Session,
+    SessionLookupError,
     delete_session,
     find_session,
     fork_session,
@@ -29,6 +30,7 @@ from drove.sessions import (
     relocate_session,
     save_session,
     session_endpoint,
+    session_exists,
 )
 
 
@@ -784,13 +786,71 @@ def test_find_session_by_id_prefix_and_model(tmp_path: Path) -> None:
     for session in (first, twin, other):
         save_session(tmp_path, session)
     assert find_session(tmp_path, "20260202").id == other.id
-    with pytest.raises(LookupError, match="more than one"):
+    with pytest.raises(SessionLookupError, match="more than one") as ambiguous:
         find_session(tmp_path, "20260101-120000-a")
+    assert ambiguous.value.ambiguous is True
     assert find_session(tmp_path, "20260101-120000-a", model="m2").model == "m2"
-    with pytest.raises(LookupError, match="No saved session"):
+    with pytest.raises(SessionLookupError, match="No saved session") as missing:
         find_session(tmp_path, "2030")
-    with pytest.raises(LookupError):
+    assert missing.value.ambiguous is False
+    with pytest.raises(SessionLookupError):
         find_session(tmp_path, "../etc")
+
+
+def test_find_session_filters_by_endpoint_and_excludes_legacy(tmp_path: Path) -> None:
+    local = Session("m", "20260101-120000-local", [], endpoint="http://127.0.0.1:8080")
+    remote = Session("m", "20260101-120000-remote", [], endpoint="https://remote.test")
+    legacy = Session("m", "20260101-120000-legacy", [], endpoint=None)
+    for session in (local, remote, legacy):
+        save_session(tmp_path, session)
+
+    assert find_session(tmp_path, local.id, endpoint="http://127.0.0.1:8080").id == local.id
+    assert find_session(tmp_path, "20260101-120000", endpoint="https://remote.test").id == remote.id
+
+    with pytest.raises(SessionLookupError, match="at this endpoint") as exc:
+        find_session(tmp_path, remote.id, endpoint="http://127.0.0.1:8080")
+    assert exc.value.ambiguous is False
+
+    with pytest.raises(SessionLookupError, match="at this endpoint"):
+        find_session(tmp_path, legacy.id, endpoint="http://127.0.0.1:8080")
+
+    with pytest.raises(SessionLookupError, match="Pass a session id"):
+        find_session(tmp_path, "   ", endpoint="http://127.0.0.1:8080")
+
+
+def test_session_exists_tracks_disk_state_and_rejects_symlinks(tmp_path: Path) -> None:
+    session = new_session("m", endpoint="http://127.0.0.1:8080")
+    assert session_exists(tmp_path, session) is False
+
+    save_session(tmp_path, session)
+    assert session_exists(tmp_path, session) is True
+
+    assert delete_session(tmp_path, session) is True
+    assert session_exists(tmp_path, session) is False
+
+    # Symlinked session file or ancestor directory must not report as saved.
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    model_dir = tmp_path / "sessions" / "m"
+    model_dir.mkdir(parents=True)
+    link_file = model_dir / f"{session.id}.json"
+    link_file.symlink_to(outside)
+    assert session_exists(tmp_path / "sessions", session) is False
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / f"{session.id}.json").write_text("{}")
+    linked_sessions = tmp_path / "linked"
+    linked_sessions.mkdir()
+    (linked_sessions / "m").symlink_to(real_dir)
+    assert session_exists(linked_sessions, session) is False
+
+    bad = Session("m", "../escape", [])
+    assert session_exists(tmp_path, bad) is False
+
+    # Unreadable directories or filesystem errors return False instead of raising.
+    with patch.object(Path, "is_file", side_effect=PermissionError("denied")):
+        assert session_exists(tmp_path, session) is False
 
 
 def test_save_without_touch_keeps_updated_at(tmp_path: Path) -> None:

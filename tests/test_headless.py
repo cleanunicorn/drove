@@ -261,6 +261,37 @@ def test_resume_without_a_session_cannot_start(env) -> None:
     assert "No saved sessions" in result.stderr
 
 
+def test_resume_by_id_headless_loads_exact_session_without_extra_output(env) -> None:
+    assert _invoke(env, FakeStream(_text("One")), "m1", "-p", "first").exit_code == 0
+    first = latest_session(env["sessions"], "m1", endpoint="http://127.0.0.1:8080")
+    assert first is not None
+    assert _invoke(env, FakeStream(_text("Other")), "m2", "-p", "other").exit_code == 0
+
+    second = FakeStream(_text("Two"))
+    result = _invoke(env, second, "--resume", first.id, "-p", "follow up")
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "Two\n"
+    assert result.stderr == ""
+    assert [m["content"] for m in second.requests[0][1:]] == ["first", "One", "follow up"]
+    resumed = latest_session(env["sessions"], "m1", endpoint="http://127.0.0.1:8080")
+    assert resumed is not None and resumed.id == first.id
+
+
+def test_resume_by_missing_id_headless_exits_2(env) -> None:
+    result = _invoke(env, FakeStream(), "--resume", "missing-id", "-p", "next")
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "No saved session" in result.stderr
+
+
+def test_task_argument_matching_resume_flag_is_not_misparsed(env) -> None:
+    stream = FakeStream(_text("ok"))
+    result = _invoke(env, stream, "m", "-p", "-r")
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "ok\n"
+    assert stream.requests[0][-1] == {"role": "user", "content": "-r"}
+
+
 def test_system_prompt_starts_the_saved_session(env) -> None:
     stream = FakeStream(_text("ok"))
     assert _invoke(env, stream, "m", "-s", "Be brief.", "-p", "hi").exit_code == 0

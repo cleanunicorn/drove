@@ -520,6 +520,11 @@ class ChatApp:
             self._history = list(self._session.messages)
 
     @property
+    def session(self) -> Session:
+        """The active conversation session."""
+        return self._session
+
+    @property
     def size(self) -> TerminalSize:
         return self.terminal
 

@@ -905,26 +905,57 @@ def latest_session_in_directory(
     return None
 
 
+class SessionLookupError(LookupError):
+    """Raised when a session reference matches zero or multiple saved sessions."""
+
+    def __init__(self, message: str, *, ambiguous: bool = False) -> None:
+        super().__init__(message)
+        self.ambiguous = ambiguous
+
+
 def find_session(
-    sessions_dir: Path, ref: str, *, model: str | None = None, warn: Warn | None = None
+    sessions_dir: Path,
+    ref: str,
+    *,
+    model: str | None = None,
+    endpoint: str | None = None,
+    warn: Warn | None = None,
 ) -> Session:
     """Return the one readable session (of *model*, if given) whose id equals or starts with *ref*.
 
-    Raises ``LookupError`` when no session or more than one matches.
+    When *endpoint* is provided, only sessions assigned to that endpoint are considered.
+    Raises ``SessionLookupError`` (a ``LookupError``) when no session or more than one matches.
     """
     ref = ref.strip()
     if not ref:
-        raise LookupError("Pass a session id.")
+        raise SessionLookupError("Pass a session id.")
     sessions = [
-        s for s in list_all_sessions(sessions_dir, warn=warn) if model is None or s.model == model
+        s
+        for s in list_all_sessions(sessions_dir, endpoint=endpoint, warn=warn)
+        if model is None or s.model == model
     ]
     matches = [s for s in sessions if s.id == ref] or [s for s in sessions if s.id.startswith(ref)]
     if not matches:
-        raise LookupError(f"No saved session matches '{ref}'.")
+        owner = f" for model '{model}'" if model else ""
+        scope = " at this endpoint" if endpoint is not None else ""
+        raise SessionLookupError(f"No saved session matches '{ref}'{owner}{scope}.")
     if len(matches) > 1:
         listed = ", ".join(f"{s.id} ({s.model})" for s in matches[:5])
-        raise LookupError(f"'{ref}' matches more than one session: {listed}")
+        raise SessionLookupError(f"'{ref}' matches more than one session: {listed}", ambiguous=True)
     return matches[0]
+
+
+def session_exists(sessions_dir: Path, session: Session) -> bool:
+    """Return True when *session*'s file is stored on disk inside *sessions_dir*."""
+    try:
+        path = _session_path(sessions_dir, session.model, session.id)
+        rel = path.relative_to(sessions_dir)
+        cur = sessions_dir
+        if any((cur := cur / part).is_symlink() for part in rel.parts[:-1]):
+            return False
+        return not path.is_symlink() and is_within(sessions_dir, path) and path.is_file()
+    except OSError, ValueError:
+        return False
 
 
 def relocate_session(

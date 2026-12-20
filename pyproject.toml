@@ -51,8 +51,17 @@ mlx = [
 
 
 [build-system]
-requires = ["uv_build>=0.10.2,<0.11.0"]
-build-backend = "uv_build"
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+# Include the matching terminal sources in local and Git installs, including
+# drove upgrade. The Python wheel itself stays platform independent.
+[tool.hatch.build]
+include = ["src/drove/**", "go/chat/*.go", "go/chat/go.mod", "go/chat/go.sum"]
+exclude = ["go/chat/*_test.go"]
+
+[tool.hatch.build.targets.wheel]
+sources = {"src/drove" = "drove", "go/chat" = "drove/_go_chat"}
 
 [dependency-groups]
 dev = [

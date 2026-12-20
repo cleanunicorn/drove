@@ -14,6 +14,7 @@ it goes idle.
 | Serve a first model | [Getting started](./getting-started.md) | Install, download a named model, start the proxy, verify a response |
 | Manage local models | [Managing models](./models.md) | Choose quantizations, inspect names, set defaults, remove models |
 | Chat or send images | [Text and vision](./text-and-vision.md) | Use an SDK, stream text, send images, connect coding agents |
+| Upgrade terminal chat | [Moving Drove Chat to Go](./go-migration.md) | Resume saved chats, update a standalone client, switch back to Python |
 | Manage llama.cpp | [Runtimes](./runtimes.md) | Build, verify, upgrade and roll back private CPU or GPU profiles |
 | Score decisions | [Clef-2](./clef.md) | Serve a GGUF backbone and joint classification head |
 | Transcribe audio | [Speech-to-text](./speech-to-text.md) | Install ASR support, download ONNX weights, upload audio |

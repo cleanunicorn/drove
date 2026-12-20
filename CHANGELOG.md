@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+### Added
+
+- Documented [how to migrate Drove Chat to Go](docs/go-migration.md),
+  resume saved conversations, update standalone clients and return to Python.
+- Benchmarked [Drove Chat and an experimental Go terminal UI](docs/proposals/2026-12-19-tui-benchmark.md)
+  with repeatable tests for typing, scrolling, startup and streaming Markdown.
+- Documented the [inventory benchmark](docs/proposals/2026-12-19-go-inventory.md)
+  and added a repeatable comparison of the original CLI, single-scan Python and Go.
+- Added an opt-in Go inventory for `drove models list` with automatic Python
+  fallback when the helper fails. Python remains the default.
+- Added `DROVE_INVENTORY_IMPL=compare` to check the optional reader while
+  retaining Python output for `drove models list`.
+- Added a standalone Go model inventory reader and direct comparisons with
+  Python on Linux and macOS CI for the [migration experiment](go/README.md).
+
+### Changed
+
+- Interactive `drove chat` and the model picker now default to the
+  [Go frontend](go/chat/README.md). Setup builds it with Go 1.25 or newer.
+  Chat falls back to Python if the default frontend is unavailable.
+  Use `--ui python` to keep using Textual.
+- Made `drove models list` collect models and incomplete downloads in one
+  directory scan, including in verbose mode.
+
+### Fixed
+
+- Go chat fills the screen with the active theme on startup and while replies
+  stream. Switching between light and dark themes also recolors code blocks.
+- Both chat frontends finish saving a completed reply when you quit during
+  a workspace snapshot.
+- Go chat keeps pastes and subsequent keystrokes in order, protects restored
+  drafts from approval shortcuts and responds to Esc and quit during image
+  lookups. Refresh standalone clients with `make install-go-chat` after updating.
+- Go chat reuses completed tool output and queued image descriptions when
+  preparing screen updates.
+
 ## v0.46.0 (2026-12-19)
 
 ### Changed

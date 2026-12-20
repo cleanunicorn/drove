@@ -89,7 +89,17 @@ def assert_routed_to_textual(seen: list[list[logging.Handler]], output: str) -> 
 @pytest.mark.parametrize("verbose", [False, True])
 def test_chat_keeps_logging_off_the_terminal(cfg: Path, verbose: bool) -> None:
     seen: list[list[logging.Handler]] = []
-    args = ["-c", str(cfg), *(["-v"] if verbose else []), "chat", "a", "-e", "http://x.test"]
+    args = [
+        "-c",
+        str(cfg),
+        *(["-v"] if verbose else []),
+        "chat",
+        "--ui",
+        "python",
+        "a",
+        "-e",
+        "http://x.test",
+    ]
     with patch.object(ChatApp, "run", emitting_run(seen)):
         result = invoke(args)
     assert result.exit_code == 0, result.output
@@ -106,7 +116,7 @@ def test_initial_model_picker_keeps_logging_off_the_terminal(
         patch("drove.model_picker.ModelPickerApp") as picker,
     ):
         picker.return_value.run.side_effect = emitting_run(seen)
-        result = invoke(["-c", str(cfg), "chat"])
+        result = invoke(["-c", str(cfg), "chat", "--ui", "python"])
     assert result.exit_code == 0, result.output
     assert_routed_to_textual(seen, result.output)
 

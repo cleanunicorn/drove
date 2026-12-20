@@ -1,0 +1,632 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/cursor"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"golang.org/x/text/cases"
+)
+
+// Panel keeps all transient browsing, confirmation, and editing state in Go.
+// Only explicit decisions and session edits go back over the socket.
+type Panel struct {
+	dialog                        *Dialog
+	visible                       []Choice
+	row, offset, page, lastOffset int
+	allDirs, renaming, reveal     bool
+	pendingDelete, warning        string
+	filter, name                  textinput.Model
+	grants                        grantEditor
+	button                        int
+	selection                     TextSelection
+	lines                         []string
+	hits                          []panelHit
+}
+
+type panelHit struct {
+	x, y, width int
+	kind        string
+	index       int
+}
+
+func panelInput(placeholder, value string) textinput.Model {
+	m := textinput.New()
+	m.Cursor.SetMode(cursor.CursorStatic)
+	m.Prompt = "❯ "
+	m.Placeholder = placeholder
+	m.SetValue(clean(value))
+	m.Focus()
+	return m
+}
+
+// Set can run many times while the same dialog is open, e.g. for live info.
+func (m *Panel) Set(d *Dialog) {
+	if d == nil {
+		*m = Panel{}
+		return
+	}
+	// Messages can reuse the storage for a dialog. Keep our own token and
+	// kind so a new prompt never inherits a highlighted approval button.
+	snapshot := *d
+	d = &snapshot
+	if m.dialog != nil && m.dialog.ID == d.ID && m.dialog.Kind == d.Kind {
+		m.dialog = d
+		if d.Kind == "sessions" {
+			curr := m.current().ID
+			m.refilter(curr)
+			if m.current().ID != curr {
+				m.pendingDelete = ""
+				m.renaming = false
+			}
+		}
+		return
+	}
+	*m = Panel{dialog: d, button: -1, reveal: true}
+	var preferred string
+	switch d.Kind {
+	case "sessions":
+		m.allDirs = d.Value == ""
+		m.filter = panelInput("Filter by name, message, model, directory or date…", "")
+	case "history":
+		m.filter = panelInput("Search sent messages…", "")
+	case "model":
+		m.filter = panelInput("Filter models…", "")
+	case "rename":
+		m.startRename(d.Value)
+	case "permissions":
+		m.grants.init(d)
+		return
+	}
+	if d.Kind == "model" || d.Kind == "theme" {
+		for _, c := range d.Rows {
+			if c.Selected || c.ID == d.Value {
+				preferred = c.ID
+				break
+			}
+		}
+	}
+	m.refilter(preferred)
+}
+
+func (m *Panel) searchable() bool {
+	switch m.dialog.Kind {
+	case "sessions", "history", "model":
+		return true
+	}
+	return false
+}
+
+func (m *Panel) current() Choice {
+	if m.row < 0 || m.row >= len(m.visible) {
+		return Choice{}
+	}
+	return m.visible[m.row]
+}
+
+func (m *Panel) refilter(preferred string) {
+	fold := cases.Fold()
+	needle := fold.String(strings.TrimSpace(m.filter.Value()))
+	m.visible = nil
+	m.row = 0
+	for _, c := range m.dialog.Rows {
+		match := c.Label
+		switch m.dialog.Kind {
+		case "sessions":
+			if !m.allDirs && !c.Selected {
+				continue
+			}
+			match += "\n" + c.Search + "\n" + c.Group
+		case "model":
+			match = c.ID
+		}
+		if needle != "" && !strings.Contains(fold.String(match), needle) {
+			continue
+		}
+		if c.ID == preferred {
+			m.row = len(m.visible)
+		}
+		m.visible = append(m.visible, c)
+	}
+	m.reveal = true
+}
+
+func (m *Panel) startRename(initial string) {
+	m.renaming = true
+	m.pendingDelete = ""
+	m.name = panelInput("Name (empty uses the first message)", initial)
+	m.name.CharLimit = 120
+}
+
+func (m *Panel) answer(value string, values ...string) Action {
+	return Action{Kind: "answer", ID: m.dialog.ID, Value: value, Values: values}
+}
+
+func (m *Panel) choose(newChat bool) Action {
+	c := m.current()
+	if c.ID == "" {
+		return Action{}
+	}
+	if newChat && m.dialog.Kind == "model" && m.dialog.Value != "" {
+		return m.answer(c.ID, "new")
+	}
+	return m.answer(c.ID)
+}
+
+func (m *Panel) move(row int) Action {
+	row = max(0, min(row, len(m.visible)-1))
+	if row != m.row {
+		m.pendingDelete = ""
+		m.row = row
+		m.reveal = true
+		m.selection.Clear()
+		if m.dialog.Kind == "theme" {
+			return Action{Kind: "preview", ID: m.dialog.ID, Value: m.current().ID}
+		}
+	}
+	return Action{}
+}
+
+func (m *Panel) deleteSession() Action {
+	row := m.current()
+	if row.ID == "" {
+		return Action{}
+	}
+	if row.Disabled {
+		m.warning = "Cannot delete the currently open conversation."
+		return Action{}
+	}
+	if m.pendingDelete == row.ID {
+		m.pendingDelete = ""
+		return Action{Kind: "session-delete", ID: m.dialog.ID, Value: row.ID}
+	}
+	m.pendingDelete = row.ID
+	return Action{}
+}
+
+func (m *Panel) scroll(delta int) {
+	m.selection.Clear()
+	m.offset = max(0, min(m.lastOffset, m.offset+delta))
+}
+
+func (m *Panel) Key(key tea.KeyMsg) Action {
+	d := m.dialog
+	if d == nil {
+		return Action{}
+	}
+	m.warning = ""
+	k := key.String()
+	// Bracketed paste and batched printable input must never choose a grant,
+	// trigger a deletion or impersonate a key name like "enter".
+	if key.Paste || key.Type == tea.KeyRunes && len(key.Runes) != 1 {
+		k = ""
+	}
+	if k == "esc" || k == "ctrl+c" {
+		switch {
+		case m.pendingDelete != "":
+			m.pendingDelete = ""
+		case m.renaming && d.Kind == "sessions":
+			m.renaming = false
+		case d.Kind == "permissions" && m.grants.editing:
+			m.grants.editing = false
+			m.grants.index = max(0, min(m.grants.index, len(m.grants.rules)-1))
+			m.reveal = true
+		default:
+			return m.answer("")
+		}
+		return Action{}
+	}
+	if m.renaming {
+		if k == "enter" {
+			name := strings.TrimSpace(m.name.Value())
+			if d.Kind == "rename" {
+				return m.answer("rename", name)
+			}
+			m.renaming = false
+			return Action{Kind: "session-rename", ID: d.ID, Value: m.current().ID, Values: []string{name}}
+		}
+		m.name, _ = m.name.Update(key)
+		return Action{}
+	}
+	if d.Kind == "permissions" {
+		return m.permissionKey(k, key)
+	}
+	if m.searchable() || d.Kind == "theme" {
+		switch k {
+		case "down", "tab":
+			return m.move(m.row + 1)
+		case "up", "shift+tab":
+			return m.move(m.row - 1)
+		case "pgdown":
+			return m.move(m.row + max(1, m.page/2))
+		case "pgup":
+			return m.move(m.row - max(1, m.page/2))
+		case "enter":
+			return m.choose(false)
+		case "ctrl+n":
+			if d.Kind == "model" {
+				return m.choose(true)
+			}
+		case "ctrl+x":
+			if d.Kind == "sessions" {
+				return m.deleteSession()
+			}
+		case "ctrl+r":
+			if d.Kind == "sessions" && m.current().ID != "" {
+				m.startRename(m.current().Key)
+			}
+		case "ctrl+t":
+			if d.Kind == "sessions" && d.Value != "" {
+				m.pendingDelete = ""
+				m.allDirs = !m.allDirs
+				m.refilter(m.current().ID)
+			}
+		default:
+			if m.searchable() {
+				prev := m.filter.Value()
+				m.filter, _ = m.filter.Update(key)
+				if prev != m.filter.Value() {
+					m.pendingDelete = ""
+					preferred := m.current().ID
+					if d.Kind == "history" {
+						preferred = ""
+					}
+					m.refilter(preferred)
+				}
+			}
+		}
+		return Action{}
+	}
+	switch k {
+	case "down":
+		m.scroll(1)
+	case "up":
+		m.scroll(-1)
+	case "pgdown":
+		m.scroll(max(1, m.page-1))
+	case "pgup":
+		m.scroll(-max(1, m.page-1))
+	case "home":
+		m.scroll(-m.lastOffset)
+	case "end":
+		m.scroll(m.lastOffset)
+	case "tab", "right", "shift+tab", "left":
+		if n := len(d.Rows); n > 0 {
+			if k == "tab" || k == "right" {
+				m.button = (m.button + 1) % n
+			} else {
+				m.button = (max(0, m.button) + n - 1) % n
+			}
+		}
+	case "enter":
+		if len(d.Rows) == 0 {
+			return m.answer("")
+		}
+		if m.button >= 0 && m.button < len(d.Rows) && !d.Rows[m.button].Disabled {
+			return m.answer(d.Rows[m.button].ID)
+		}
+	case "f2":
+		if d.Kind == "details" {
+			return m.answer("")
+		}
+	default:
+		if k != "" && key.Type == tea.KeyRunes && !key.Alt {
+			for _, row := range d.Rows {
+				if k == row.Key && !row.Disabled {
+					return m.answer(row.ID)
+				}
+			}
+		}
+	}
+	return Action{}
+}
+
+func (m *Panel) Mouse(mouse tea.MouseMsg) Action {
+	if m.dialog == nil {
+		return Action{}
+	}
+	switch mouse.Button {
+	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
+		delta := 1
+		if mouse.Button == tea.MouseButtonWheelUp {
+			delta = -1
+		}
+		if (m.searchable() || m.dialog.Kind == "theme") && !m.renaming {
+			return m.move(m.row + delta)
+		}
+		m.scroll(3 * delta)
+		return Action{}
+	}
+	if mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {
+		for _, h := range m.hits {
+			if h.y != mouse.Y || mouse.X < h.x || mouse.X >= h.x+h.width {
+				continue
+			}
+			switch h.kind {
+			case "row":
+				m.move(h.index)
+				return m.choose(false)
+			case "button":
+				if h.index >= 0 && h.index < len(m.dialog.Rows) && !m.dialog.Rows[h.index].Disabled {
+					return m.answer(m.dialog.Rows[h.index].ID)
+				}
+			case "close":
+				return m.Key(tea.KeyMsg{Type: tea.KeyEscape})
+			case "input":
+				// Editable fields do not automatically copy on mouse-up.
+				m.selection.Clear()
+				return Action{}
+			case "grant":
+				m.grants.selectRule(h.index)
+				m.reveal = true
+			default:
+				return m.permissionKey(h.kind, tea.KeyMsg{})
+			}
+			return Action{}
+		}
+	}
+	mouse.X -= 2 // Exclude the border and padding from copied text.
+	return m.selection.Mouse(mouse, m.lines)
+}
+
+type panelContent struct {
+	lines      []string
+	hits       []panelHit
+	start, end int // selected row spans [start,end)
+}
+
+func (body *panelContent) row(lines []string, selected bool, kind string, index, width int, p Palette) {
+	if selected {
+		body.start = len(body.lines)
+	}
+	for i, line := range lines {
+		if line == "" {
+			continue
+		}
+		lead := "  "
+		style := lipgloss.NewStyle().Foreground(p.Text)
+		if i > 0 {
+			style = style.Foreground(p.Muted)
+		}
+		if selected {
+			if i == 0 {
+				lead = "› "
+			}
+			style = lipgloss.NewStyle().Foreground(p.Accent).Reverse(true).Bold(i == 0)
+		}
+		body.hits = append(body.hits, panelHit{0, len(body.lines), width, kind, index})
+		body.lines = append(body.lines, style.Width(width).Render(ansi.Truncate(lead+line, width, "…")))
+	}
+	if selected {
+		body.end = len(body.lines)
+	}
+}
+
+func (m *Panel) list(w int, p Palette) (panelContent, string) {
+	d := m.dialog
+	var b panelContent
+	hint := "↑/↓ choose · Enter use · Esc cancel"
+	switch d.Kind {
+	case "theme":
+		hint = "↑/↓ preview · Enter apply · Esc cancel"
+	case "model":
+		if d.Value != "" {
+			hint = "Enter switch · Ctrl+N new chat · Esc cancel"
+		}
+		if len(m.visible) == 0 {
+			hint = "No matching models · Esc cancel"
+		}
+	case "sessions":
+		scope := ""
+		if d.Value != "" {
+			scope = "Ctrl+T all dirs · "
+			if m.allDirs {
+				scope = "Ctrl+T this dir · "
+			}
+		}
+		hint = scope + "Enter resume · Ctrl+R rename · Ctrl+X delete · Esc cancel"
+		if len(m.visible) == 0 {
+			hint = scope + "No matching conversations · Esc cancel"
+		}
+	case "history":
+		if len(m.visible) == 0 {
+			hint = "No matching messages · Esc cancel"
+		}
+	}
+	for i, c := range m.visible {
+		label, detail := panelLine(c.Label), panelLine(c.Detail)
+		switch d.Kind {
+		case "sessions":
+			if m.allDirs {
+				detail += " · " + panelLine(c.Group)
+			}
+		case "history":
+			label = panelLine(strings.ReplaceAll(strings.TrimSpace(c.Label), "\n", " ⏎ "))
+		case "theme":
+			if c.ID == d.Value {
+				label += "  (current)"
+			}
+		}
+		b.row([]string{label, detail}, m.row == i, "row", i, w, p)
+	}
+	return b, hint
+}
+
+func (m *Panel) renderBody(w int, p Palette) (panelContent, string) {
+	d := m.dialog
+	var b panelContent
+	if m.renaming {
+		m.name.Width = max(1, w-3)
+		m.name.SetCursor(m.name.Position())
+		b.lines = []string{m.name.View()}
+		return b, "Enter save · Esc cancel"
+	}
+	if d.Kind == "permissions" {
+		return m.permissionBody(w, p)
+	}
+	if m.searchable() || d.Kind == "theme" {
+		return m.list(w, p)
+	}
+	content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
+	for _, line := range strings.Split(ansi.Hardwrap(content, w, true), "\n") {
+		if d.Kind == "diff" || d.Kind == "approval" {
+			switch {
+			case strings.HasPrefix(line, "+"):
+				line = lipgloss.NewStyle().Foreground(p.Good).Render(line)
+			case strings.HasPrefix(line, "-"):
+				line = lipgloss.NewStyle().Foreground(p.Bad).Render(line)
+			}
+		}
+		b.lines = append(b.lines, line)
+	}
+	return b, ""
+}
+
+func (m *Panel) buttons(w int, p Palette) ([]string, []panelHit) {
+	var lines []string
+	var hits []panelHit
+	line := ""
+	for i, c := range m.dialog.Rows {
+		label := ansi.Truncate(" "+panelLine(c.Label)+" ", w, "…")
+		style := lipgloss.NewStyle().Foreground(p.Accent).Bold(true)
+		if i == m.button {
+			style = style.Reverse(true)
+		}
+		if ansi.StringWidth(line+label) > w {
+			lines = append(lines, line)
+			line = ""
+		}
+		hits = append(hits, panelHit{ansi.StringWidth(line), len(lines), ansi.StringWidth(label), "button", i})
+		line += style.Render(label)
+	}
+	return append(lines, line), hits
+}
+
+// View uses terminal cells throughout, including hit boxes and selection
+// offsets. Keep approval choices and deletion warnings outside the scroll area.
+func (m *Panel) View(width, maxHeight int, p Palette) string {
+	d := m.dialog
+	if d == nil || width <= 0 || maxHeight <= 0 {
+		return ""
+	}
+	m.hits = nil
+	m.lines = nil
+	w := max(1, width-4)
+	edge := lipgloss.NewStyle().Foreground(p.Accent)
+	title := panelLine(d.Title)
+	if m.renaming {
+		title = "Rename conversation"
+	} else if d.Kind == "sessions" {
+		if m.allDirs {
+			title += " · all directories"
+		} else {
+			title += " · this directory"
+		}
+	}
+	header := []string{edge.Bold(true).Render(title)}
+	if m.searchable() && !m.renaming {
+		m.filter.Width = max(1, w-3)
+		m.filter.SetCursor(m.filter.Position())
+		header = append(header, m.filter.View())
+	}
+	body, hint := m.renderBody(w, p)
+	if len(body.lines) == 0 {
+		body.lines = []string{""}
+	}
+	var footer []string
+	var footerHits []panelHit
+	switch {
+	case d.Kind == "permissions" || hint != "":
+		footer = []string{lipgloss.NewStyle().Foreground(p.Muted).Render(hint)}
+	case len(d.Rows) > 0:
+		footer, footerHits = m.buttons(w, p)
+	default:
+		footer = []string{edge.Render("Close · Esc") + "    ↑/↓ PgUp PgDn scroll"}
+		footerHits = []panelHit{{0, 0, 11, "close", 0}}
+	}
+	if m.pendingDelete != "" {
+		footer = []string{lipgloss.NewStyle().Foreground(p.Bad).Bold(true).Render("Ctrl+X delete · Esc keep"),
+			"Delete “" + panelLine(m.current().Label) + "”?"}
+	} else if m.warning != "" || d.Hint != "" {
+		msg := m.warning
+		if msg == "" {
+			msg = panelLine(d.Hint)
+		}
+		footer = append(footer, lipgloss.NewStyle().Foreground(p.Warn).Render(msg))
+	}
+	showBorder := maxHeight >= len(header)+len(footer)+3 && width >= 6
+	space := maxHeight - len(header) - len(footer)
+	if showBorder {
+		space -= 2
+	}
+	m.page = max(1, space)
+	m.lastOffset = max(0, len(body.lines)-m.page)
+	if m.reveal && body.end > body.start {
+		if body.end > m.offset+m.page {
+			m.offset = body.end - m.page
+		}
+		m.offset = min(m.offset, body.start)
+		m.reveal = false
+	}
+	m.offset = min(m.lastOffset, max(0, m.offset))
+	if m.lastOffset > 0 {
+		header[0] += fmt.Sprintf("  ↑↓ %d/%d", m.offset+1, m.lastOffset+1)
+	}
+	if showBorder {
+		m.lines = append(m.lines, "")
+	}
+	appendLine := func(s string) {
+		line := ansi.Truncate(s, w, "…")
+		line += strings.Repeat(" ", w-ansi.StringWidth(line))
+		m.lines = append(m.lines, line)
+	}
+	for _, s := range header {
+		appendLine(s)
+	}
+	offset := len(m.lines)
+	if m.searchable() && !m.renaming {
+		m.hits = append(m.hits, panelHit{2, offset - 1, w, "input", 0})
+	}
+	if m.renaming || (d.Kind == "permissions" && m.grants.editing) {
+		m.hits = append(m.hits, panelHit{2, offset + body.start - m.offset, w, "input", 0})
+	}
+	for _, hit := range body.hits {
+		if hit.y >= m.offset && hit.y < m.offset+m.page {
+			hit.x += 2
+			hit.y += offset - m.offset
+			m.hits = append(m.hits, hit)
+		}
+	}
+	for _, s := range body.lines[m.offset:min(len(body.lines), m.offset+m.page)] {
+		appendLine(s)
+	}
+	for _, hit := range footerHits {
+		hit.x += 2
+		hit.y += len(m.lines)
+		m.hits = append(m.hits, hit)
+	}
+	for _, s := range footer {
+		appendLine(s)
+	}
+	if showBorder {
+		m.lines = append(m.lines, "")
+	}
+	m.lines = m.lines[:min(len(m.lines), maxHeight)]
+	out := make([]string, len(m.lines))
+	for i, line := range m.lines {
+		switch {
+		case showBorder && i == 0:
+			out[i] = edge.Render("╭" + strings.Repeat("─", width-2) + "╮")
+		case showBorder && i == len(m.lines)-1:
+			out[i] = edge.Render("╰" + strings.Repeat("─", width-2) + "╯")
+		default:
+			framed := edge.Render("│") + " " + m.selection.Highlight(line, i) + " " + edge.Render("│")
+			out[i] = ansi.Truncate(framed, width, "")
+		}
+	}
+	return strings.Join(out, "\n")
+}

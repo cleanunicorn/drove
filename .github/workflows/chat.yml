@@ -1,0 +1,48 @@
+name: Go chat
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/chat.yml"
+      - "go/chat/**"
+      - "Makefile"
+      - "src/drove/**"
+      - "tests/test_go*.py"
+      - "pyproject.toml"
+      - "uv.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chat:
+    name: Go chat (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/chat/go.mod
+          cache-dependency-path: go/chat/go.sum
+      - name: Check Go frontend
+        working-directory: go/chat
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+      - name: Build chat binary
+        run: make build-go-chat
+      - if: runner.os == 'Linux'
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - name: Exercise Go terminal with Python controller
+        if: runner.os == 'Linux'
+        env:
+          DROVE_CHAT_BIN: ${{ github.workspace }}/build/drove-chat
+        run: uv run --locked pytest tests/test_go_chat_*.py tests/test_go_dialogs.py tests/test_go_transport.py

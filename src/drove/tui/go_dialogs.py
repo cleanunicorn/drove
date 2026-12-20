@@ -1,0 +1,325 @@
+"""Dialog data for the Go frontend. Commands keep their existing result types.
+
+No widget is mounted here. The terminal receives display values and identifiers,
+never the session objects or permission grants it can select.
+"""
+
+import asyncio
+import json
+from typing import Any
+
+from drove.model_picker import ModelPicker, model_label
+from drove.permissions import PermissionsModal, make_rule
+from drove.sessions import Session, delete_session, save_session, validate_session_name
+from drove.tool_policy import Grant
+from drove.tui.approval import InlineToolApproval, ProjectContextPrompt, UpdatePrompt
+from drove.tui.modals import (
+    ChatDetails,
+    DiffViewer,
+    HistorySearch,
+    LegacySessionConfirmation,
+    RenameSession,
+    SessionPicker,
+    ThemePicker,
+    _short_dir,
+)
+from drove.tui.previews import format_tool_target, shell_details
+
+
+def _button(key: str, action: str, label: str) -> dict[str, str]:
+    return {"ID": action, "Label": f"{key}·{label}", "Key": key}
+
+
+def _tool_request(prompt: InlineToolApproval) -> dict[str, Any]:
+    diff = prompt._diff
+    target = format_tool_target(
+        prompt._tool_name, prompt._arguments, diff_stat=diff[0] if diff else None
+    )
+    lines = [prompt._reason]
+    rows = [_button("y", "allow-once", "allow"), _button("n", "deny-once", "deny")]
+    if not prompt._per_call:
+        if prompt._scope:
+            lines.append(f"Session and Always allow {prompt._scope}.")
+        rows.extend(
+            [_button("s", "allow-session", "session"), _button("a", "allow-always", "always")]
+        )
+    rows.append(_button("g", "allow-all", "all"))
+    if prompt._destination:
+        detail = prompt._destination
+        if prompt._tool_name == "shell_execute":
+            detail += " · " + shell_details(prompt._arguments)
+        lines.append(detail)
+    if diff:
+        lines.append(diff[1])
+    lines.append(prompt._arguments)
+    return {
+        "Kind": "approval",
+        "Title": f"⚡ Approve {prompt._tool_name}  {target}".rstrip(),
+        "Body": "\n".join(filter(None, lines)),
+        "Rows": rows,
+        "Inline": True,
+    }
+
+
+def _session_row(screen: SessionPicker, key: str, session: Session) -> dict[str, Any]:
+    active = session.model == screen._current_model
+    model = ("● " if active else "") + session.model.rsplit("/", 1)[-1]
+    date = session.updated_at[:16].replace("T", " ")
+    return {
+        "ID": key,
+        "Label": session.title + (" [legacy]" if session.endpoint is None else ""),
+        "Detail": f"{date}  ·  {model}  ·  {session.message_count} turns",
+        "Group": _short_dir(session.cwd),
+        "Key": session.name or "",
+        "Search": "\n".join(
+            [session.derived_title, session.model, session.cwd or "", session.updated_at]
+        ),
+        "Selected": session.cwd is None or session.cwd == screen._cwd,
+        "Disabled": active and session.id == screen._active_session_id,
+    }
+
+
+def _permissions(screen: PermissionsModal) -> dict[str, Any]:
+    return {
+        "Kind": "permissions",
+        "Title": "Chat permissions — current conversation",
+        "Body": (
+            "Changes apply to this conversation only. New, clear, model switch and session load "
+            "restore saved defaults. Local reads within the working directory need no rule. "
+            "Remote reads always ask unless Allow all is on. Background task status needs no "
+            f"approval.\nWorking directory: {screen._cwd}"
+        ),
+        "Rows": [
+            {
+                "ID": str(i),
+                "Label": screen._row(grant),
+                "Key": grant.tool,
+                "Group": grant.command or grant.directory or grant.origin or "",
+                "Selected": grant.internal,
+            }
+            for i, grant in enumerate(screen.rules)
+        ],
+        "Value": "all" if screen._allow_all else "rules",
+    }
+
+
+def _parse_permissions(
+    screen: PermissionsModal, values: list[str]
+) -> tuple[frozenset[Grant], bool]:
+    """Resolve unchanged grants by ID and validate new rules using the shared policy."""
+    if not values or values[0] not in {"all", "rules"}:
+        raise ValueError("Invalid permission setting.")
+    known = {str(i): grant for i, grant in enumerate(screen.rules)}
+    grants = set()
+    for raw in values[1:]:
+        data = json.loads(raw)
+        match data:
+            case {"id": str(key)} if len(data) == 1 and key in known:
+                grants.add(known[key])
+            case {"tool": str(tool), "scope": str(scope), "internal": bool(internal)}:
+                grants.add(make_rule(tool, scope, screen._cwd, internal))
+            case _:
+                raise ValueError("Invalid permission rule.")
+    return frozenset(grants), values[0] == "all"
+
+
+class DialogAdapter:
+    """One prompt lifetime, identified by a unique token supplied by the controller."""
+
+    def __init__(self, screen: Any, token: str):
+        self.screen = screen
+        self.token = token
+        self.hint = ""
+        self._closed = False
+        # Keep identifiers stable as the session picker deletes rows.
+        self._sessions = (
+            {str(i): s for i, s in enumerate(screen._sessions)}
+            if isinstance(screen, SessionPicker)
+            else {}
+        )
+
+    @property
+    def data(self) -> dict[str, Any]:
+        return {"ID": self.token, "Hint": self.hint, **self._describe()}
+
+    def _describe(self) -> dict[str, Any]:
+        s = self.screen
+        if isinstance(s, ChatDetails):
+            body = s._text()
+            return {
+                "Kind": "details",
+                "Title": s.heading,
+                "Body": body if isinstance(body, str) else body.plain,
+            }
+        if isinstance(s, DiffViewer):
+            return {"Kind": "diff", "Title": s.title_text, "Body": s.diff}
+        if isinstance(s, InlineToolApproval):
+            return _tool_request(s)
+        if isinstance(s, ProjectContextPrompt):
+            size = f"{s._tokens / 1000:.1f}k" if s._tokens >= 1000 else str(s._tokens)
+            return {
+                "Kind": "project",
+                "Inline": True,
+                "Title": "Load project instructions?",
+                "Body": f"{', '.join(s._labels)} · ~{size} tokens\n"
+                "They are sent to the model as instructions. Load only folders you trust.",
+                "Rows": [
+                    _button("y", "load-once", "load"),
+                    _button("n", "skip-once", "skip"),
+                    _button("a", "load-always", "always here"),
+                    _button("x", "skip-always", "never here"),
+                ],
+            }
+        if isinstance(s, UpdatePrompt):
+            info = s._info
+            return {
+                "Kind": "update",
+                "Inline": True,
+                "Title": f"Update available: drove {info.current_version} → {info.latest_version}",
+                "Body": "Exit chat and run drove upgrade now?",
+                "Rows": [
+                    _button("y", "upgrade", "upgrade"),
+                    _button("n", "later", "later"),
+                    _button("x", "disable", "don't check"),
+                ],
+            }
+        if isinstance(s, LegacySessionConfirmation):
+            return {
+                "Kind": "legacy",
+                "Title": "Assign saved conversation",
+                "Body": "This older conversation has no saved endpoint. Loading it assigns it to "
+                f"{s._endpoint}. Future messages send its history to this endpoint.",
+                "Rows": [_button("n", "cancel", "cancel"), _button("y", "assign", "assign")],
+            }
+        if isinstance(s, PermissionsModal):
+            return _permissions(s)
+        if isinstance(s, ModelPicker):
+            return {
+                "Kind": "model",
+                "Title": (
+                    "Switch model — continues this conversation"
+                    if s._switching
+                    else "Choose a model"
+                ),
+                "Value": s._current or "",
+                "Rows": [
+                    {
+                        "ID": m.id,
+                        "Label": m.id + (" · ● active" if m.id == s._current else ""),
+                        "Detail": model_label(m).plain.partition("\n")[2].strip(),
+                        "Selected": m.id == s._preferred,
+                    }
+                    for m in s._models
+                ],
+            }
+        if isinstance(s, SessionPicker):
+            return {
+                "Kind": "sessions",
+                "Title": "Saved conversations — all models",
+                "Value": s._cwd or "",
+                "Rows": [_session_row(s, k, row) for k, row in self._sessions.items()],
+            }
+        if isinstance(s, ThemePicker):
+            return {
+                "Kind": "theme",
+                "Title": "Theme",
+                "Value": s._original,
+                "Rows": [{"ID": t, "Label": t, "Selected": t == s._original} for t in s._themes],
+            }
+        if isinstance(s, HistorySearch):
+            return {
+                "Kind": "history",
+                "Title": "Search sent messages",
+                "Rows": [{"ID": str(i), "Label": e} for i, e in enumerate(s._entries)],
+            }
+        if isinstance(s, RenameSession):
+            return {"Kind": "rename", "Title": "Rename conversation", "Value": s._initial}
+        raise TypeError(f"Unknown Go chat dialog: {type(s).__name__}")
+
+    async def _edit_session(
+        self, screen: SessionPicker, kind: str, key: str, values: list[str]
+    ) -> bool:
+        target = self._sessions.get(key)
+        directory = screen._sessions_dir
+        if directory is None or target is None:
+            return False
+        if kind == "session-rename" and len(values) == 1:
+            previous = target.name
+            target.name = validate_session_name(values[0]) or None
+            try:
+                await asyncio.to_thread(save_session, directory, target, touch=False)
+            except OSError, ValueError:
+                target.name = previous
+                self.hint = "Could not rename the conversation."
+                return False
+            screen.renamed[(target.model, target.id)] = target.name
+        elif kind == "session-delete":
+            if target.id == screen._active_session_id and target.model == screen._current_model:
+                self.hint = "Cannot delete the currently open conversation."
+                return False
+            try:
+                await asyncio.to_thread(delete_session, directory, target)
+            except OSError, ValueError:
+                self.hint = "Could not delete the conversation."
+                return False
+            del self._sessions[key]
+            return not self._sessions
+        return False
+
+    async def handle(self, action: dict[str, Any]) -> tuple[bool, Any]:
+        """Return (closed, result). Ignore stale answers and unoffered choices."""
+        if self._closed or action.get("ID") != self.token:
+            return False, None
+        kind = action.get("Kind")
+        key = action.get("Value", "")
+        values = action.get("Values")
+        if values is None:
+            values = []
+        if (
+            not isinstance(key, str)
+            or not isinstance(values, list)
+            or not all(isinstance(v, str) for v in values)
+        ):
+            return False, None
+        screen = self.screen
+        self.hint = ""
+        try:
+            if kind in ("session-rename", "session-delete") and isinstance(screen, SessionPicker):
+                self._closed = await self._edit_session(screen, kind, key, values)
+                return self._closed, None
+            if kind != "answer":
+                return False, None
+            result: Any = None
+            if not key:
+                if isinstance(screen, LegacySessionConfirmation):
+                    result = False
+                elif isinstance(screen, InlineToolApproval):
+                    result = "deny-once"
+                elif isinstance(screen, ProjectContextPrompt):
+                    result = "skip-once"
+                elif isinstance(screen, UpdatePrompt):
+                    result = "later"
+            elif isinstance(screen, PermissionsModal) and key == "apply":
+                result = _parse_permissions(screen, values)
+            elif isinstance(screen, RenameSession) and key == "rename" and len(values) == 1:
+                result = validate_session_name(values[0])
+            elif key not in {row["ID"] for row in self.data.get("Rows", [])}:
+                return False, None
+            elif isinstance(screen, ModelPicker):
+                screen.start_new = screen._switching and values == ["new"]
+                result = key
+            elif isinstance(screen, SessionPicker):
+                result = self._sessions[key]
+            elif isinstance(screen, HistorySearch):
+                result = screen._entries[int(key)]
+            elif isinstance(screen, LegacySessionConfirmation):
+                result = key == "assign"
+            elif isinstance(screen, PermissionsModal):
+                return False, None
+            else:
+                result = key
+        except ValueError as exc:
+            self.hint = str(exc)
+            return False, None
+        self._closed = True
+        return True, result

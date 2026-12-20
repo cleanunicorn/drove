@@ -179,7 +179,9 @@ def test_cli_chat_passes_update_check_file_from_config(
     )
     with patch("drove.tui.ChatApp") as chat, patch("drove.cli.main.upgrade") as run_upgrade:
         chat.return_value.upgrade_requested = False
-        result = CliRunner().invoke(cli_app, ["-c", str(config), "chat", "my-model"])
+        result = CliRunner().invoke(
+            cli_app, ["-c", str(config), "chat", "--ui", "python", "my-model"]
+        )
     assert result.exit_code == 0, result.output
     expected = cache if expect_path else None
     assert chat.call_args.kwargs["update_check_file"] == expected
@@ -191,6 +193,8 @@ def test_cli_chat_runs_upgrade_when_requested(tmp_path: Path) -> None:
     config.write_text("", encoding="utf-8")
     with patch("drove.tui.ChatApp") as chat, patch("drove.cli.main.upgrade") as run_upgrade:
         chat.return_value.upgrade_requested = True
-        result = CliRunner().invoke(cli_app, ["-c", str(config), "chat", "my-model"])
+        result = CliRunner().invoke(
+            cli_app, ["-c", str(config), "chat", "--ui", "python", "my-model"]
+        )
     assert result.exit_code == 0, result.output
     run_upgrade.assert_called_once_with()

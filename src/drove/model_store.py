@@ -152,14 +152,14 @@ class ModelStore:
         whose names break the naming rule stay hidden until renamed, and
         incomplete downloads stay hidden until finished (see incomplete()).
         """
-        return self._scan()[0]
+        return self.inventory()[0]
 
     def incomplete(self) -> builtins.list[str]:
         """Return the names list() hides because their download is incomplete."""
-        return self._scan()[1]
+        return self.inventory()[1]
 
-    def _scan(self) -> tuple[builtins.list[ModelEntry], builtins.list[str]]:
-        """Walk the models directory once: (complete entries, incomplete names)."""
+    def inventory(self) -> tuple[builtins.list[ModelEntry], builtins.list[str]]:
+        """Return complete entries and incomplete names from one directory scan."""
         results: builtins.list[ModelEntry] = []
         hidden: builtins.list[str] = []
         if not self._dir.exists():
@@ -193,12 +193,7 @@ class ModelStore:
         """
         return [e.name for e in self.list() if e.name.lower().startswith(prefix.lower())]
 
-    # ── private helpers ──────────────────────────────────────────────────────
-
-    def _contains(self, path: Path) -> bool:
-        return is_within(self._dir, path)
-
-    def _servable(self, primary: Path) -> bool:
+    def contains_primary_and_sidecar(self, primary: Path) -> bool:
         """True when *primary* and its sidecar TOML (if any) stay inside the store.
 
         Config reads and writes follow the sidecar, so an outward (or dangling)
@@ -208,6 +203,11 @@ class ModelStore:
             return False
         sidecar = primary.with_suffix(".toml")
         return not (sidecar.exists() or sidecar.is_symlink()) or self._contains(sidecar)
+
+    # ── private helpers ──────────────────────────────────────────────────────
+
+    def _contains(self, path: Path) -> bool:
+        return is_within(self._dir, path)
 
     def _alias(self, ref: str) -> str | None:
         """Resolve a HuggingFace alias, dropping any result that is not a safe name."""
@@ -241,7 +241,11 @@ class ModelStore:
 
         Shared by list() and _find_primary so both accept the same flat files.
         """
-        return not MMPROJ_RE.search(path.name) and path.is_file() and self._servable(path)
+        return (
+            not MMPROJ_RE.search(path.name)
+            and path.is_file()
+            and self.contains_primary_and_sidecar(path)
+        )
 
     def _select_primary(self, directory: Path) -> Path | None:
         """Choose a model directory's primary: the first servable file by format priority.
@@ -265,7 +269,11 @@ class ModelStore:
             and f.is_file()
         )
         for suffix in _PRIMARY_EXTS:
-            servable = [f for f in files if f.suffix.lower() == suffix and self._servable(f)]
+            servable = [
+                f
+                for f in files
+                if f.suffix.lower() == suffix and self.contains_primary_and_sidecar(f)
+            ]
             if not servable:
                 continue
             if suffix == ".gguf":

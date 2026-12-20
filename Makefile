@@ -1,4 +1,4 @@
-.PHONY: install install-llama setup completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-llama install-go-chat build-go-chat setup completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -44,9 +44,13 @@ install:
 	fi; \
 	echo "[drove] installing drove ($$spec) with Python $(DROVE_PYTHON) ..."; \
 	uv tool install --force --reinstall-package drove --python "$(DROVE_PYTHON)" "$$spec"; \
+	tool_python="$$(uv tool dir)/drove/bin/python"; \
 	if [ -n "$$revision" ]; then \
-		"$$(uv tool dir)/drove/bin/python" -I -m drove.checkout "$$revision" || \
+		"$$tool_python" -I -m drove.checkout "$$revision" || \
 			echo "[drove] warning: could not record checkout revision." >&2; \
+	fi; \
+	if [ "$${DROVE_CHAT_UI:-go}" = go ] && [ -z "$${DROVE_CHAT_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-chat" ]; then \
+		"$$tool_python" -I -m drove.chat_binary; \
 	fi; \
 	uv_bin="$$(uv tool dir --bin 2>/dev/null || echo "$$HOME/.local/bin")"; \
 	case ":$$PATH:" in \
@@ -91,6 +95,15 @@ install-llama:
 
 setup:
 	@./install.sh
+
+# Standalone builds for development or use on machines without a Go toolchain.
+build-go-chat:
+	mkdir -p build
+	go -C go/chat build -o ../../build/drove-chat .
+
+install-go-chat: build-go-chat
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 build/drove-chat "$(HOME)/.local/bin/drove-chat"
 
 # ── Development ────────────────────────────────────────────────────────────────
 

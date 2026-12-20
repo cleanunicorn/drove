@@ -176,11 +176,6 @@ def _detect_capabilities(primary: Path) -> list[str]:
     return caps
 
 
-def _iter_models(models_dir: Path) -> list[tuple[str, Path, int]]:
-    """Return (name, primary_path, total_bytes) for each model."""
-    return [(e.name, e.primary, e.total_bytes) for e in ModelStore(models_dir).list()]
-
-
 @models_app.command("add-tts")
 def add_tts_model(
     ctx: typer.Context,
@@ -256,12 +251,13 @@ def list_models(
     ] = False,
 ) -> None:
     """List all downloaded models."""
+    from drove.cli.inventory import list_inventory
+
     models_dir = _models_dir(ctx)
-    models = _iter_models(models_dir)
+    models, hidden = list_inventory(models_dir)
 
     out = console()
     heading(out, "Models", str(models_dir) if verbose else None)
-    hidden = ModelStore(models_dir).incomplete()
     if not models:
         out.print("No models found.")
         _hint_incomplete(out, hidden)
@@ -273,24 +269,25 @@ def list_models(
         listing.add_column("CONFIG", overflow="fold")
     listing.columns[0].style = "cyan"
     listing.columns[2].justify = "right"
-    for name, primary, total_bytes in models:
-        has_cfg = config_path_for_model(primary).exists()
-        caps = ", ".join(_detect_capabilities(primary)) or "text"
-        row = [Text(name), Text(caps), Text(_fmt_size(total_bytes))]
+    for model in models:
+        caps = ", ".join(_detect_capabilities(model.primary)) or "text"
+        row = [Text(model.name), Text(caps), Text(_fmt_size(model.total_bytes))]
         if verbose:
+            has_cfg = config_path_for_model(model.primary).exists()
             row.append(Text("custom" if has_cfg else "defaults"))
         listing.add_row(*row)
     out.print(listing)
-    hint(out, f"{len(models)} model(s) · {_fmt_size(sum(m[2] for m in models))} on disk")
+    total_bytes = sum(model.total_bytes for model in models)
+    hint(out, f"{len(models)} model(s) · {_fmt_size(total_bytes)} on disk")
     _hint_incomplete(out, hidden)
     if not verbose:
         hint(out, "Inspect a model: drove models info <name>")
 
     if verbose:
-        for name, primary, _ in models:
-            dl = load_download_info(primary)
+        for model in models:
+            dl = load_download_info(model.primary)
             if dl:
-                section(out, name)
+                section(out, model.name)
                 fields(out, [("Origin", dl.repo_id), *(("File", f) for f in dl.files)])
 
 

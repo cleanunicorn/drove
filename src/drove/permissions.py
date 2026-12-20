@@ -34,10 +34,10 @@ def make_rule(tool: str, scope: str, cwd: Path, internal: bool = False) -> Grant
         return Grant(tool, origin=origin[0], internal=internal)
     if tool == "shell_execute":
         return Grant(tool, directory=str(cwd), command=scope.strip())
-    directory = Path(scope.strip()).expanduser()
-    if not directory.is_absolute():
-        directory = cwd / directory
     try:
+        directory = Path(scope.strip()).expanduser()
+        if not directory.is_absolute():
+            directory = cwd / directory
         directory = directory.resolve()
     except (OSError, RuntimeError) as exc:
         raise ValueError("Could not resolve that directory.") from exc

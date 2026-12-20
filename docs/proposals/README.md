@@ -8,6 +8,8 @@ the current design.
 
 | Proposal | Topic |
 | --- | --- |
+| [Chat terminal benchmark](./2026-12-19-tui-benchmark.md) | Compare Drove Chat, minimal Textual and Go with Bubble Tea |
+| [Go inventory pilot](./2026-12-19-go-inventory.md) | Compare a reversible Go reader with single-scan Python |
 | [ACP agent](./2026-12-12-acp-agent.md) | Run drove chat in bb and other ACP clients |
 | [Backend adapter](./2026-08-24-backend-adapter.md) | Extract backend-specific behavior from the server manager |
 | [SSE delta parsing](./2026-09-28-sse-delta-parsing.md) | Share event parsing across the proxy, observation, and TUI code |

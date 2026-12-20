@@ -1,0 +1,232 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func chatFrame() Frame {
+	return Frame{Version: protocolVersion, Model: "bench", Theme: "drove", Cwd: "~/demo",
+		Pane:    PaneState{Title: "Trial", Generated: "20 tok", Speed: "10 tok/s"},
+		Entries: []Entry{{ID: "a", Role: "user", Body: "question"}, {ID: "b", Role: "assistant", Body: "**answer**"}},
+	}
+}
+
+func TestFramePatchesAndFocus(t *testing.T) {
+	m := &client{width: 90, height: 25}
+	m.apply(chatFrame())
+	m.View()
+	m.focus = "info"
+	m.apply(Frame{Version: protocolVersion, Start: 1, Entries: []Entry{{ID: "b", Role: "assistant", Body: "streaming"}}})
+	if len(m.entries) != 2 || m.entries[1].Body != "streaming" || m.focus != "info" {
+		t.Fatal("lost patch or focused control")
+	}
+	m.apply(Frame{Version: protocolVersion, Start: 1, Entries: []Entry{}})
+	if len(m.entries) != 1 {
+		t.Fatal("failed to remove tail")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyCtrlF})
+	m.apply(Frame{Version: protocolVersion, Events: []Action{{Kind: "focus"}}})
+	if !m.transcript.Capturing() {
+		t.Fatal("a completed turn closed find")
+	}
+	m.apply(Frame{Version: protocolVersion, Start: 3, Entries: []Entry{}})
+	if m.err == nil {
+		t.Fatal("out of order patch accepted")
+	}
+}
+
+func TestLayoutBoundsAndPasteSafety(t *testing.T) {
+	m := &client{}
+	f := chatFrame()
+	f.Phase = "thinking"
+	f.Busy = true
+	f.ShowPane = true
+	f.Images = []Choice{{ID: "10", Label: "📷 illustration.png"}}
+	f.Pane.Unsafe = true
+	f.Status = "status"
+	f.Pane.Queued = 1
+	f.Model = "long/名\x1b]52;c;NO\x07" + strings.Repeat("x", 130)
+	m.composer.SetText("🙂\nx\nhello")
+	for _, d := range []*Dialog{nil, {Kind: "details", Title: "Test", Body: "Body"}, {Kind: "approval", Inline: true, Title: "Approve?", Rows: []Choice{{Key: "y", ID: "yes", Label: "yes"}}}} {
+		f.Dialog = d
+		m.apply(f)
+		for _, size := range [][2]int{{1, 1}, {4, 3}, {6, 5}, {22, 11}, {48, 20}, {80, 24}, {120, 30}, {160, 44}} {
+			m.width, m.height = size[0], size[1]
+			body := m.View()
+			if strings.Contains(body, "\x1b]52;") || strings.Contains(body, "\x07") {
+				t.Fatal("untrusted terminal control")
+			}
+			rows := strings.Split(body, "\n")
+			if len(rows) != m.height {
+				t.Fatalf("height for %v is %d", size, len(rows))
+			}
+			for _, row := range rows {
+				if n := ansi.StringWidth(row); n > m.width {
+					t.Fatalf("width for %v is %d: %q", size, n, row)
+				}
+			}
+		}
+	}
+	if a := m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y"), Paste: true}); a.Kind != "" {
+		t.Fatal("paste approved")
+	}
+}
+
+func TestToolbarClicksAndKeyboard(t *testing.T) {
+	m := &client{width: 130, height: 35}
+	f := chatFrame()
+	f.Images = []Choice{{Label: "notes.png", ID: "7"}}
+	m.apply(f)
+	m.View()
+	for _, name := range []string{"model", "sessions", "new", "info", "pane", "image7", "send"} {
+		var found bool
+		for _, r := range m.regions {
+			if r.name != name {
+				continue
+			}
+			found = true
+			action := m.mouse(tea.MouseMsg{X: r.x, Y: r.y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+			if action.Kind != r.action.Kind || action.Value != r.action.Value {
+				t.Fatalf("%s click %v", name, action)
+			}
+		}
+		if !found {
+			t.Fatalf("missing %s", name)
+		}
+	}
+	m.focus = "image7"
+	if a := m.key(tea.KeyMsg{Type: tea.KeyDelete}); a.ID != "7" || a.Kind != "remove-image" {
+		t.Fatal(a)
+	}
+	if a := m.key(tea.KeyMsg{Type: tea.KeyF2}); a.Kind != "pane" {
+		t.Fatal(a)
+	}
+	if a := m.key(tea.KeyMsg{Type: tea.KeyCtrlO}); a.Kind != "tools" {
+		t.Fatal(a)
+	}
+}
+
+func TestHeaderHover(t *testing.T) {
+	m := &client{width: 100, height: 24}
+	f := chatFrame()
+	used, total := 12345, 65432
+	f.Pane.ContextUsed, f.Pane.ContextTotal = &used, &total
+	f.Pane.ContextEstimated, f.Pane.Resumed = true, true
+	m.apply(f)
+	view := ansi.Strip(m.View())
+	x := strings.Index(view, "ctx ")
+	move := tea.MouseMsg{X: x, Y: 0, Action: tea.MouseActionMotion}
+	if x < 0 || filterMotion(m, move) != hover("meter") {
+		t.Fatal("no hover target on the context meter")
+	}
+	m.Update(filterMotion(m, move))
+	if !strings.Contains(ansi.Strip(m.View()), "~12,345 / 65,432 tokens · estimated on resume") {
+		t.Fatal("missing exact context counts")
+	}
+	if filterMotion(m, move) != nil {
+		t.Fatal("redundant redraw")
+	}
+	move.Y++
+	m.Update(filterMotion(m, move))
+	if ansi.Strip(m.View()) != view {
+		t.Fatal("hover changed layout or did not clear")
+	}
+	move.Button = tea.MouseButtonLeft
+	if filterMotion(m, move) != move {
+		t.Fatal("filtered a drag")
+	}
+	f.Dialog = &Dialog{ID: "approve", Kind: "approval", Inline: true}
+	m.apply(f)
+	move.Y, move.Button = 0, tea.MouseButtonNone
+	if filterMotion(m, move) != nil {
+		t.Fatal("tooltip can obscure a prompt")
+	}
+}
+
+func TestHistoryAndSlowDraft(t *testing.T) {
+	var out bytes.Buffer
+	m := &client{writer: json.NewEncoder(&out), width: 80, height: 25}
+	m.apply(chatFrame())
+	m.composer.SetText("replaced")
+	m.apply(Frame{Version: protocolVersion, Events: []Action{{Kind: "history", Value: "old"}}})
+	if m.composer.Text() != "old" {
+		t.Fatal(m.composer.Text())
+	}
+	m.dispatch(m.key(tea.KeyMsg{Type: tea.KeyEnter}))
+	if !strings.Contains(out.String(), `"Value":"old"`) {
+		t.Fatal(out.String())
+	}
+	m.composer.SetText("next")
+	m.apply(Frame{Version: protocolVersion, Events: []Action{{Kind: "draft", Value: "rejected"}}})
+	if m.composer.Text() != "rejected\nnext" {
+		t.Fatal(m.composer.Text())
+	}
+}
+
+func TestLogoAndStartupPicker(t *testing.T) {
+	m := &client{width: 100, height: 32}
+	f := Frame{Version: protocolVersion, Logo: &Logo{Art: []string{"███"}, Wordmark: []string{"wordmark"}, Block: true, Poses: []pose{{Reveal: 5, MS: 20}}}}
+	m.apply(f)
+	if !strings.Contains(ansi.Strip(m.View()), "wordmark") {
+		t.Fatal("logo missing")
+	}
+	m.advanceLogo(1)
+	if !strings.Contains(ansi.Strip(m.View()), "███") {
+		t.Fatal("resting pose missing")
+	}
+	f.Dialog = &Dialog{Kind: "model", ID: "start", Title: "Choose model"}
+	m.apply(f)
+	if strings.Contains(ansi.Strip(m.View()), "Message…") {
+		t.Fatal("composer visible during initial model choice")
+	}
+}
+
+func TestApprovalDoesNotInterceptDraft(t *testing.T) {
+	m := &client{width: 90, height: 25}
+	m.apply(chatFrame())
+	m.composer.SetText("try a")
+	f := chatFrame()
+	f.Dialog = &Dialog{Kind: "approval", ID: "request-1", Inline: true, Rows: []Choice{{ID: "allow-all", Key: "g", Label: "g·all"}, {ID: "allow-once", Key: "y", Label: "y·allow"}}}
+	m.apply(f)
+	if !strings.Contains(ansi.Strip(m.View()), "Tab to review") {
+		t.Fatal("missing focus prompt")
+	}
+	for _, r := range "gain" {
+		if a := m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}); a.Kind != "" {
+			t.Fatal(a)
+		}
+	}
+	if m.composer.Text() != "try again" {
+		t.Fatal(m.composer.Text())
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyTab})
+	m.apply(f)
+	if a := m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}}); a.ID != "request-1" || a.Value != "allow-once" {
+		t.Fatal(a)
+	}
+	f.Dialog = &Dialog{Kind: "approval", ID: "request-2", Inline: true}
+	m.apply(f)
+	if !m.reviewRequired {
+		t.Fatal("review leaked to later approval")
+	}
+	if a := m.key(tea.KeyMsg{Type: tea.KeyEsc}); a.ID != "request-2" || a.Kind != "answer" || a.Value != "" {
+		t.Fatal(a)
+	}
+}
+
+func TestNarrowAndShortScreen(t *testing.T) {
+	m := &client{width: 48, height: 20}
+	f := chatFrame()
+	f.Pane.Unsafe = true
+	m.apply(f)
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "UNSAFE") || !strings.Contains(view, "+new") || !strings.Contains(view, "info") || strings.Contains(view, "sessions") || strings.Contains(view, "Trial") {
+		t.Fatal(view)
+	}
+}

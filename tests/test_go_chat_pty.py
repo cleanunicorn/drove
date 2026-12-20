@@ -1,0 +1,534 @@
+"""End-to-end interactive Go chat checks. Set DROVE_CHAT_BIN to the built executable."""
+
+import base64
+import codecs
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import psutil
+import pytest
+
+from drove.input_history import load_history
+from drove.sessions import latest_session, new_session, save_session
+from drove.snapshots import SnapshotStore
+
+pytestmark = pytest.mark.skipif(not os.environ.get("DROVE_CHAT_BIN"), reason="no Go chat binary")
+CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+
+class Endpoint(BaseHTTPRequestHandler):
+    """Loopback SSE only. A test event makes the streaming window deterministic."""
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.server.catalog_waiting is not None:
+            self.server.catalog_waiting.set()
+            self.server.catalog_release.wait(timeout=20)
+            return
+        meta = {
+            "chat": True,
+            "loaded": True,
+            "capabilities": ["vision", "tools"],
+            "context_length": 32768,
+        }
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"data": [{"id": "bench", "drove": meta}]}).encode())
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.send_error(404)
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(request)
+        msg = request["messages"][-1]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def event(**delta):
+            payload = {"choices": [{"index": 0, "delta": delta}]}
+            self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
+
+        try:
+            if msg["role"] == "user" and msg["content"] in ("ask", "interrupt"):
+                if msg["content"] == "interrupt":
+                    event(content="waiting for approval test")
+                    if not self.server.release.wait(timeout=20):
+                        return
+                args = json.dumps({"path": "approval.txt", "content": "allowed"})
+                function = {"name": "write_file", "arguments": args}
+                event(
+                    tool_calls=[
+                        {"index": 0, "id": "write", "type": "function", "function": function}
+                    ]
+                )
+            elif msg["content"] in ("hold", "stop"):
+                event(content="**BeforePause**" if msg["content"] == "hold" else "StopPoint")
+                if not self.server.release.wait(timeout=20):
+                    return
+                event(content=" AfterPause")
+            else:
+                event(content=f"ReplyNumber{len(self.server.requests)}")
+            self.wfile.write(b"data: [DONE]\n\n")
+        except BrokenPipeError, ConnectionResetError:
+            # Stopping the response closes the client first.
+            pass
+
+
+class Terminal:
+    def __init__(self, process, master, server, cwd):
+        self.process, self.master, self.server, self.cwd = process, master, server, cwd
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.output = ""
+        self.requests = server.requests
+
+    def send(self, keys):
+        self.output = ""
+        os.write(self.master, keys.encode())
+
+    def expect(self, marker, *, raw=False, timeout=10):
+        deadline = time.monotonic() + timeout
+        while marker not in (self.output if raw else CSI.sub("", self.output)):
+            if time.monotonic() >= deadline or self.process.poll() is not None:
+                pytest.fail(
+                    f"Expected {marker!r}, last output: {CSI.sub('', self.output)[-1000:]!r}"
+                )
+            if select.select([self.master], [], [], 0.1)[0]:
+                self.output += self.decoder.decode(os.read(self.master, 65536))
+        self.output = (self.output if raw else CSI.sub("", self.output)).partition(marker)[2]
+
+    def quit(self):
+        if self.process.poll() is None:
+            self.send("\x11")  # Ctrl+Q
+        assert self.process.wait(timeout=10) == 0
+
+
+@pytest.fixture
+def chat(tmp_path, request):
+    binary = Path(os.environ["DROVE_CHAT_BIN"])
+    assert binary.is_absolute() and binary.is_file()
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "LANG": "C.UTF-8",
+        "TERM": "xterm-256color",
+        "DROVE_CONFIG": str(tmp_path / "config.toml"),
+        "DROVE_CHAT_BIN": str(binary),
+        "DROVE_CHAT_HISTORY_FILE": str(tmp_path / "history.json"),
+        "DROVE_SESSIONS_DIR": str(tmp_path / "sessions"),
+        "DROVE_SNAPSHOTS": "false",
+        "DROVE_CHECK_UPDATES": "false",
+        "DROVE_CHAT_NOTIFY": "off",
+    }
+    if getattr(request, "param", None) == "snapshots":
+        env["DROVE_SNAPSHOTS"] = "true"
+        env["DROVE_SNAPSHOTS_DIR"] = str(tmp_path / "snapshots")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        server.requests = []
+        server.release = threading.Event()
+        server.catalog_waiting = None
+        server.catalog_release = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        master, slave = os.openpty()
+        try:
+            termios.tcsetwinsize(slave, (36, 110))
+            original = termios.tcgetattr(slave)
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+            cli = Path(sys.executable).with_name("drove")
+            picker = getattr(request, "param", None) == "picker"
+            argv = [cli, "chat", "--endpoint", endpoint]
+            if not picker:
+                argv.append("bench")
+            with subprocess.Popen(
+                argv,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+            ) as process:
+                term = Terminal(process, master, server, cwd)
+                try:
+                    if picker:
+                        term.expect("Choose a model")
+                        term.send("ben\r")
+                        term.expect("\x1b[?1049l", raw=True)  # picker releases the alternate screen
+                    term.expect("Message…")
+                    assert not termios.tcgetattr(slave)[3] & termios.ECHO
+                    yield term
+                    if getattr(request, "param", None) == "crash":
+                        assert process.wait(timeout=10) == 1
+                    else:
+                        term.quit()
+                    assert termios.tcgetattr(slave) == original
+                finally:
+                    server.release.set()
+                    server.catalog_release.set()
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+        finally:
+            os.close(master)
+            os.close(slave)
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("chat", ["picker"], indirect=True)
+def test_go_chat_startup_picker_and_narrow_stats(chat):
+    chat.send("\x1bOQ")  # F2 below 120 columns shows stats in a dialog.
+    chat.expect("Session stats")
+    chat.send("\x1bOQ")
+    chat.expect("Ask a question, edit files")
+    chat.send("picked\r")
+    chat.expect("ReplyNumber1")
+    assert chat.requests[0]["model"] == "bench"
+
+
+def test_go_chat_legacy_session_needs_confirmation(chat, tmp_path):
+    sessions = tmp_path / "sessions"
+    session = new_session("bench", cwd=chat.cwd)
+    session.messages = [
+        {"role": "user", "content": "LegacyQuestion"},
+        {"role": "assistant", "content": "LegacyResponse"},
+    ]
+    save_session(sessions, session)
+    for choice in ("n", "y"):
+        chat.send("/sessions\r")
+        chat.expect("[legacy]")
+        chat.send("\r")
+        chat.expect("Assign saved conversation")
+        chat.send(choice)
+        if choice == "n":
+            chat.expect("Message…")
+            assert latest_session(sessions, "bench").endpoint is None
+        else:
+            chat.expect("LegacyResponse")
+            endpoint = f"http://127.0.0.1:{chat.server.server_port}"
+            assert latest_session(sessions, "bench").endpoint == endpoint
+    assert chat.requests == []
+
+
+def test_go_chat_commands_find_and_history(chat, tmp_path):
+    chat.send("/plan on\r")
+    chat.expect("Plan mode is on")
+    chat.send("/plan off\r")
+    chat.expect("Plan mode is off")
+    chat.send("\x1bOP")  # F1
+    chat.expect("F1 this help")
+    chat.send("\x06Ctrl+End")  # Ctrl+F
+    chat.expect("1/1")
+    chat.send("\x1b")
+    chat.expect("Message…")
+    chat.send("alpha\x1b[13;2ubeta\r")  # Shift+Enter via CSI-u
+    chat.expect("ReplyNumber1")
+    assert chat.requests[0]["messages"][-1]["content"] == "alpha\nbeta"
+    chat.send("replace this draft\x12")  # Ctrl+R
+    chat.expect("Search sent messages")
+    chat.send("alp\r")
+    chat.expect("❯ alpha")
+    chat.send("!\r")
+    chat.expect("ReplyNumber2")
+    assert chat.requests[1]["messages"][-1]["content"] == "alpha\nbeta!"
+    assert load_history(tmp_path / "history.json") == ["alpha\nbeta", "alpha\nbeta!"]
+    chat.send("/rename\r")
+    chat.expect("Use /rename NAME")
+    chat.send(" Fixture\r")  # The rejected command should still be the draft.
+    chat.expect("Conversation renamed")
+    chat.send("/save\r")
+    chat.expect("Session saved")
+    chat.send("/resume\r")
+    chat.expect("Saved conversations")
+    chat.send("\x1b")
+    chat.expect("Message…")
+
+
+def test_go_palette_while_streaming_and_checkpoint_preview(chat):
+    chat.send("hold\r")
+    chat.expect("BeforePause")
+    chat.send("draft\x10dashboard\r")
+    chat.expect("Live inference")
+    chat.server.release.set()
+    chat.expect("Last stream")
+    chat.send("\x1b")
+    chat.expect("❯ draft")
+    chat.send("\x10timer\r30s\r")
+    chat.expect("Timer ")
+    chat.send("\x10stopwatch\r")
+    chat.expect("Stopwatch ")
+    chat.send("\x10checkpoints\r")
+    chat.expect("Chat only · hold")
+    chat.send("hold\r")
+    chat.expect("Finish your current draft")
+    chat.send("\r")
+    chat.expect("ReplyNumber2")
+    assert chat.requests[1]["messages"][-1]["content"] == "draft"
+
+
+@pytest.mark.parametrize("chat", ["snapshots"], indirect=True)
+def test_go_checkpoint_cannot_restore_another_session_workspace(chat, tmp_path):
+    endpoint = f"http://127.0.0.1:{chat.server.server_port}"
+    other = new_session("bench", cwd=chat.cwd, endpoint=endpoint)
+    other.name = "OtherSession"
+    marker = chat.cwd / "marker.txt"
+    marker.write_text("OtherSession workspace")
+    snapshot = SnapshotStore(tmp_path / "snapshots", chat.cwd).snapshot()
+    other.messages = [
+        {"role": "user", "content": "OtherQuestion", "snapshot": snapshot},
+        {"role": "assistant", "content": "OtherReply"},
+    ]
+    save_session(tmp_path / "sessions", other)
+    marker.write_text("Current workspace")
+    chat.send("ThisQuestion\r")
+    chat.expect("Finished")
+    chat.send("\x10checkpoints\r")
+    chat.expect("Files + chat · ThisQuestion")
+    chat.send("ThisQuestion\r")
+    chat.expect("❯ /undo 1")
+    chat.send("\x10/sessions\r")
+    chat.expect("Saved conversations")
+    chat.send("OtherSession\r")
+    chat.expect("OtherReply")
+    chat.expect("Message…")
+    chat.send("\r\x10checkpoints\r")
+    chat.expect("Files + chat · OtherQuestion")
+    assert marker.read_text() == "Current workspace"
+    # A fresh selection and explicit confirmation can still restore this snapshot.
+    chat.send("OtherQuestion\r")
+    chat.expect("❯ /undo 1")
+    chat.send("\r")
+    chat.expect("Rewound")
+    assert marker.read_text() == "OtherSession workspace"
+
+
+def test_go_palette_workspace_path(chat):
+    (chat.cwd / "notes.md").write_text("only insert the path")
+    chat.send("review\x10workspace\r")
+    chat.expect("notes.md")
+    chat.send("ntsm\r\r")
+    chat.expect("ReplyNumber1")
+    assert chat.requests[0]["messages"][-1]["content"] == "review notes.md"
+
+
+def test_go_palette_sampling_reaches_chat_and_can_be_reset(chat):
+    chat.send("\x10parameters\rtemperature\r0.35\r")
+    chat.send("\x10parameters\rtop p\r0.94\rfirst\r")
+    chat.expect("Finished")
+    assert chat.requests[0]["temperature"] == 0.35
+    assert chat.requests[0]["top_p"] == 0.94
+    chat.send("\x10parameters\rtemp\r\rsecond\r")
+    chat.expect("ReplyNumber2")
+    assert "temperature" not in chat.requests[1]
+    assert chat.requests[1]["top_p"] == 0.94
+
+
+def test_go_chat_queue_takeback_and_cancel(chat):
+    chat.send("hold\r")
+    chat.expect("BeforePause")
+    chat.send("queued\r")
+    chat.expect("cancel queued")
+    chat.send("\x1b[A")
+    chat.expect("❯ queued")
+    chat.send("Again\r")
+    chat.expect("cancel queued")
+    assert len(chat.requests) == 1
+    chat.server.release.set()
+    chat.expect("ReplyNumber2")
+    assert chat.requests[1]["messages"][-1]["content"] == "queuedAgain"
+    assert chat.requests[1]["messages"][-2]["content"] == "**BeforePause** AfterPause"
+    chat.server.release.clear()
+    chat.send("stop\r")
+    chat.expect("StopPoint")
+    chat.send("\x1b")
+    chat.expect("Stopped")
+
+
+def test_go_chat_files_and_image_paste(chat):
+    (chat.cwd / "cat image.png").write_bytes(base64.b64decode(PNG))
+    (chat.cwd / "notes.md").write_text("only insert the path")
+    chat.send("\x1b[200~'cat image.png'\x1b[201~")
+    chat.expect("cat image.png")
+    chat.send("inspect @not")
+    chat.expect("notes.md")
+    chat.send("\t\r")
+    chat.expect("ReplyNumber1")
+    text, attachment = chat.requests[0]["messages"][-1]["content"]
+    assert text == {"type": "text", "text": "inspect notes.md"}
+    assert attachment["image_url"]["url"] == "data:image/png;base64," + PNG
+
+
+def test_go_chat_paste_before_enter_in_queued_message(chat):
+    chat.send("hold\r")
+    chat.expect("BeforePause")
+    # One terminal write. Enter must not overtake the file check in Python.
+    chat.send("review \x1b[200~the missing file foo.png\x1b[201~\r")
+    chat.expect("cancel queued")
+    chat.server.release.set()
+    chat.expect("ReplyNumber2")
+    chat.send("next\r")
+    chat.expect("ReplyNumber3")
+    assert [r["messages"][-1]["content"] for r in chat.requests] == [
+        "hold",
+        "review the missing file foo.png",
+        "next",
+    ]
+
+
+@pytest.mark.parametrize("caption", ["", "inspect"], ids=["image-only", "with-caption"])
+def test_go_chat_image_drop_and_immediate_enter(chat, caption):
+    (chat.cwd / "photo.png").write_bytes(base64.b64decode(PNG))
+    chat.send(caption + "\x1b[200~photo.png\x1b[201~\r")
+    chat.expect("ReplyNumber1")
+    *text, image = chat.requests[0]["messages"][-1]["content"]
+    assert text == ([{"type": "text", "text": caption}] if caption else [])
+    assert image["image_url"]["url"] == "data:image/png;base64," + PNG
+
+
+def test_image_command_precedes_immediate_caption(chat):
+    (chat.cwd / "photo.png").write_bytes(base64.b64decode(PNG))
+    chat.send("/image photo.png\rdescribe it\r")
+    chat.expect("ReplyNumber1")
+    text, image = chat.requests[0]["messages"][-1]["content"]
+    assert text == {"type": "text", "text": "describe it"}
+    assert image["image_url"]["url"] == "data:image/png;base64," + PNG
+
+
+def test_can_deny_tool_during_image_lookup(chat):
+    (chat.cwd / "photo.png").write_bytes(base64.b64decode(PNG))
+    chat.send("interrupt\r")
+    chat.expect("waiting for approval test")
+    chat.server.catalog_waiting = threading.Event()
+    chat.send("\x1b[200~photo.png\x1b[201~")
+    assert chat.server.catalog_waiting.wait(timeout=3)
+    chat.server.release.set()
+    chat.expect("Approve write_file")
+    chat.send("\x1b")
+    chat.expect("ReplyNumber2", timeout=3)
+    assert "denied by user" in chat.requests[1]["messages"][-1]["content"]
+    assert not (chat.cwd / "approval.txt").exists()
+
+
+@pytest.mark.parametrize("key", ["\x1b", "\x11"], ids=["esc", "ctrl-q"])
+def test_go_chat_interrupt_during_vision_lookup(chat, key):
+    (chat.cwd / "photo.png").write_bytes(base64.b64decode(PNG))
+    chat.send("hold\r")
+    chat.expect("BeforePause")
+    chat.server.catalog_waiting = threading.Event()
+    chat.send("\x1b[200~photo.png\x1b[201~")
+    assert chat.server.catalog_waiting.wait(timeout=3)
+    # The catalog request times out after five seconds. Stop and quit must
+    # work while both it and the streaming response are still blocked.
+    chat.send(key)
+    if key == "\x1b":
+        chat.expect("Stopped", timeout=3)
+    else:
+        assert chat.process.wait(timeout=3) == 0
+    assert len(chat.requests) == 1
+
+
+def test_go_chat_shell_output_scope(chat):
+    chat.send("!!printf 'private_%s' output\r")
+    chat.expect("private_output")
+    chat.send("!printf 'shared_%s' output\r")
+    chat.expect("shared_output")
+    chat.send("explain\r")
+    chat.expect("ReplyNumber1")
+    content = chat.requests[0]["messages"][-1]["content"]
+    assert "private_output" not in content
+    assert "shared_output" in content and content.endswith("explain")
+    chat.send("\\!literal\r")
+    chat.expect("ReplyNumber2")
+    assert chat.requests[1]["messages"][-1]["content"] == "!literal"
+
+
+@pytest.mark.parametrize("decision", ["n", "\x1b", "y"], ids=["deny", "escape", "allow-once"])
+def test_go_chat_tool_approval(chat, decision):
+    chat.send("ask\r")
+    chat.expect("Approve write_file")
+    target = chat.cwd / "approval.txt"
+    assert not target.exists()
+    # A pasted grant must never approve a pending write. The explicit key decides.
+    chat.send("\x1b[200~y\x1b[201~" + decision)
+    chat.expect("ReplyNumber2")
+    result = chat.requests[1]["messages"][-1]
+    assert result["role"] == "tool" and result["tool_call_id"] == "write"
+    if decision == "y":
+        assert target.read_text() == "allowed"
+        assert "Successfully wrote" in result["content"]
+    else:
+        assert not target.exists()
+        assert "denied by user" in result["content"]
+
+
+@pytest.mark.parametrize("quit_key", ["\x11", "\x03"], ids=["ctrl-q", "ctrl-c"])
+def test_go_chat_quitting_during_approval_never_runs_the_tool(chat, quit_key):
+    chat.send("ask\r")
+    chat.expect("Approve write_file")
+    chat.send(quit_key)
+    assert chat.process.wait(timeout=5) == 0
+    assert not (chat.cwd / "approval.txt").exists()
+    assert len(chat.requests) == 1
+
+
+def test_palette_search_immediately_after_approval_cannot_grant_tools(chat):
+    chat.send("ask\r")
+    chat.expect("Approve write_file")
+    chat.send("\x10")
+    chat.expect("Tab to review")
+    for i, letter in enumerate("toggle", start=1):
+        chat.send(letter)
+        chat.expect("❯ " + "toggle"[:i])
+    chat.send("\r\tn")
+    chat.expect("ReplyNumber2")
+    assert not (chat.cwd / "approval.txt").exists()
+    assert "denied by user" in chat.requests[1]["messages"][-1]["content"]
+
+
+def test_approval_during_follow_up_typing(chat):
+    chat.send("interrupt\r")
+    chat.expect("waiting for approval test")
+    chat.send("try a")
+    chat.expect("❯ try a")
+    chat.server.release.set()
+    chat.expect("Tab to review")
+    for letter in "gain":
+        chat.send(letter)
+    chat.expect("❯ try again")
+    chat.send("\tn")
+    chat.expect("ReplyNumber2")
+    assert not (chat.cwd / "approval.txt").exists()
+    chat.send("\r")
+    chat.expect("ReplyNumber3")
+    assert chat.requests[-1]["messages"][-1]["content"] == "try again"
+
+
+@pytest.mark.parametrize("chat", ["crash"], indirect=True)
+def test_renderer_crash_restores_terminal_and_denies_pending_write(chat):
+    chat.send("ask\r")
+    chat.expect("Approve write_file")
+    binary = Path(os.environ["DROVE_CHAT_BIN"]).resolve()
+    (child,) = [
+        p for p in psutil.Process(chat.process.pid).children() if Path(p.exe()).resolve() == binary
+    ]
+    child.kill()
+    chat.expect("\x1b[?1049l", raw=True)
+    assert chat.process.wait(timeout=10) == 1
+    assert not (chat.cwd / "approval.txt").exists()
+    assert len(chat.requests) == 1

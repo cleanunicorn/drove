@@ -385,28 +385,33 @@ func (m *client) header(p Palette) string {
 
 func (m *client) activity(y int, p Palette) string {
 	f := m.frame
-	status := panelLine(f.Activity)
-	if f.Phase != "" {
-		frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
-		glyph := frames[f.Pulse%len(frames)]
-		if strings.HasPrefix(f.Phase, "waiting") {
-			glyph = '○'
-		}
-		status = fmt.Sprintf("%c %s %ds", glyph, status, f.Elapsed)
-		if f.Quiet >= 5 {
-			status += fmt.Sprintf(" · no data %ds", f.Quiet)
-		}
-	}
-	if f.Status != "" {
-		if status != "" {
-			status += " · "
-		}
-		status += panelLine(f.Status)
-	}
+	var parts []string
 	if m.quitting {
-		status = "Stopping…"
+		parts = append(parts, tint(p.Accent, "Stopping…"))
+	} else {
+		activity := panelLine(f.Activity)
+		if f.Phase != "" {
+			head := string(m.spinner.Glyph())
+			if activity != "" {
+				head += " " + activity
+			}
+			elapsed := fmt.Sprintf("%ds", f.Elapsed)
+			if f.Quiet >= quietAfterSeconds {
+				elapsed += fmt.Sprintf(" · no data %ds", f.Quiet)
+			}
+			parts = append(parts, tint(p.Accent, head)+" "+tint(p.Muted, elapsed))
+		} else if activity != "" {
+			parts = append(parts, tint(p.Accent, activity))
+		}
+		if note := panelLine(f.Status); note != "" {
+			sep := ""
+			if len(parts) > 0 {
+				sep = " · "
+			}
+			parts = append(parts, tint(p.Muted, sep+note))
+		}
 	}
-	status = tint(p.Warn, " "+status)
+	status := " " + strings.Join(parts, "")
 	if m.transcript.ScrolledBack() {
 		label := "↓ Bottom"
 		if m.transcript.NewBelow() {

@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Paced the chat activity spinner to 100 ms per frame across Go and Python
+  (animating during waiting phases too while still freezing on stream stalls),
+  and matched the Go activity row colors to Python with an accent glyph/label
+  and muted elapsed time.
 - Redesigned the Go chat context meter as a theme-aware shaded block bar with
   eighth-cell precision and a distinct auto-compaction marker in the pane,
   dashboard and `/context`.

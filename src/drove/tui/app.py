@@ -250,10 +250,10 @@ def _cap_diff(diff: str) -> str:
     return f"{shown}\n… (+{len(lines) - DIFF_VIEW_MAX_LINES} more diff lines)"
 
 
-#: Pulse frames: one step per streamed event, so a stalled stream stops moving.
+#: Pulse frames: calm braille rotation, paced to one step per PULSE_INTERVAL_SECONDS.
 PULSE_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-#: Shown before the first event: nothing has arrived yet.
-PULSE_IDLE = "○"
+#: Seconds between spinner steps (100 ms = 10 fps, one rotation per second).
+PULSE_INTERVAL_SECONDS = 0.1
 #: Seconds without a streamed event before the activity row says so.
 QUIET_AFTER_SECONDS = 5
 #: A model that produced tokens this recently is not probed for a cold start.
@@ -378,8 +378,12 @@ class ChatTurn:
     auto_compact_failed: bool = False
     # When the turn was created, on the plain clock, for the activity row's elapsed time.
     created_at: float = field(default_factory=time.monotonic)
-    # Advances once per streamed event, so the pulse moves only when data arrives.
+    # Counts streamed events for metrics and stall detection.
     pulse: int = 0
+    # Current spinner step, last streamed event count reflected, and time of last step.
+    pulse_frame: int = 0
+    pulse_seen: int = 0
+    pulse_advanced_at: float | None = None
 
 
 @dataclass
@@ -1046,8 +1050,10 @@ class ChatApp(App[None]):
         self.watch(transcript, "scrolled_back", self._update_status, init=False)
         self.watch(transcript, "new_below", self._on_new_below, init=False)
         self._tool_timer = self.set_interval(0.1, self._tick_tool, pause=True)
-        # Elapsed seconds tick on the clock; only the two small labels are touched.
-        self._activity_timer = self.set_interval(1, self._update_activity_meta, pause=True)
+        # Ticks the spinner and elapsed seconds; paused whenever no reply phase is shown.
+        self._activity_timer = self.set_interval(
+            PULSE_INTERVAL_SECONDS, self._tick_activity_meta, pause=True
+        )
         self._start_job(self._refresh_context_length(), exit_on_error=False)
         if self._update_check_file is not None:
             self._start_job(self._check_for_updates(), exit_on_error=False)
@@ -4665,8 +4671,37 @@ class ChatApp(App[None]):
         else:
             self._update_activity_meta()
 
+    def _advance_pulse(self, turn: ChatTurn, now: float, *, quiet: int, from_tick: bool) -> str:
+        """Advance the spinner by at most one frame per interval; freeze on stall."""
+        if self.animation_level == "none":
+            return PULSE_FRAMES[0]
+        min_gap = PULSE_INTERVAL_SECONDS * 0.85 if from_tick else PULSE_INTERVAL_SECONDS
+        if turn.phase in {"waiting", "waiting_after_tool"}:
+            turn.pulse_seen = turn.pulse
+            if quiet < QUIET_AFTER_SECONDS:
+                if turn.pulse_advanced_at is None:
+                    turn.pulse_advanced_at = now
+                elif now - turn.pulse_advanced_at >= min_gap:
+                    turn.pulse_frame += 1
+                    turn.pulse_advanced_at = now
+        elif turn.pulse > turn.pulse_seen:
+            if turn.pulse_advanced_at is None:
+                turn.pulse_advanced_at = now
+                turn.pulse_seen = turn.pulse
+            elif now - turn.pulse_advanced_at >= min_gap:
+                turn.pulse_frame += 1
+                turn.pulse_seen = turn.pulse
+                turn.pulse_advanced_at = now
+        return PULSE_FRAMES[turn.pulse_frame % len(PULSE_FRAMES)]
+
+    def _tick_activity_meta(self) -> None:
+        self._refresh_activity_meta(from_tick=True)
+
     def _update_activity_meta(self) -> None:
         """Pulse glyph and elapsed seconds beside the turn's phase; empty otherwise."""
+        self._refresh_activity_meta(from_tick=False)
+
+    def _refresh_activity_meta(self, *, from_tick: bool) -> None:
         try:
             pulse = self.query_one("#activity-pulse", Label)
             elapsed = self.query_one("#activity-elapsed", Label)
@@ -4678,21 +4713,15 @@ class ChatApp(App[None]):
         if turn is not None and turn is self._turn:
             now = time.monotonic()
             text = f"{int(now - turn.created_at)}s"
-            if turn.phase in {"waiting", "waiting_after_tool"}:
-                glyph = PULSE_IDLE
-            elif self.animation_level == "none":
-                glyph = PULSE_FRAMES[0]
-            else:
-                glyph = PULSE_FRAMES[turn.pulse % len(PULSE_FRAMES)]
-            if turn.last_event_at is not None:
-                quiet = int(now - turn.last_event_at)
-                if quiet >= QUIET_AFTER_SECONDS:
-                    # A stalled stream must not look busy: say how long nothing arrived.
-                    text += f" · no data {quiet}s"
-                    # Keep both the stall duration and the jump button readable.
-                    show_phase = not (
-                        self.has_class("narrow") and self.query_one(Transcript).scrolled_back
-                    )
+            quiet = int(now - turn.last_event_at) if turn.last_event_at is not None else 0
+            glyph = self._advance_pulse(turn, now, quiet=quiet, from_tick=from_tick)
+            if turn.last_event_at is not None and quiet >= QUIET_AFTER_SECONDS:
+                # A stalled stream must not look busy: say how long nothing arrived.
+                text += f" · no data {quiet}s"
+                # Keep both the stall duration and the jump button readable.
+                show_phase = not (
+                    self.has_class("narrow") and self.query_one(Transcript).scrolled_back
+                )
         self.query_one("#activity-label").display = show_phase
         if str(pulse.render()) != glyph:
             pulse.update(glyph, layout=False)  # Fixed-width cell, one line on every frame.

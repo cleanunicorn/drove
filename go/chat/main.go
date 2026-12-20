@@ -43,6 +43,7 @@ type client struct {
 	sidebar        sidePane
 	menu           launcher
 	clocks         clocks
+	spinner        activitySpinner
 	dashboard      dashboard
 	bookmarks      map[string]bool
 	compact        bool
@@ -173,6 +174,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 			m.composer.invalidateCheckpoint()
 			m.transcript = Transcript{}
 			m.dashboard = dashboard{}
+			m.spinner.reset()
 			m.menu = launcher{}
 			m.bookmarks = nil
 			m.paneOffset = 0
@@ -184,6 +186,9 @@ func (m *client) apply(f Frame) tea.Cmd {
 		m.reviewRequired = true
 	}
 	m.dashboard.Observe(f)
+	if cmd := m.spinner.Observe(f, m.quitting); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	m.transcript.Set(m.entries, f.Thinking, f.Tools)
 	if f.Follow {
 		m.transcript.Follow()
@@ -248,6 +253,7 @@ func (m *client) dispatch(a Action) tea.Cmd {
 		fmt.Fprintf(os.Stdout, "\x1b]52;c;%s\a", base64.StdEncoding.EncodeToString([]byte(a.Value)))
 	case "quit":
 		m.quitting = true
+		m.spinner.reset()
 	case "stop":
 		m.paste.interrupt()
 	case "paste":
@@ -377,6 +383,8 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.dispatch(Action{Kind: "resize", Value: fmt.Sprintf("%dx%d", m.width, m.height)})
 	case nextPose:
 		return m, m.advanceLogo(int(v))
+	case spinnerTick:
+		return m, m.spinner.Tick(v, m.frame, m.quitting)
 	case clockNotice:
 		m.refreshMenu()
 		return m, m.toast(string(v))

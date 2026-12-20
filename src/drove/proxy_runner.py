@@ -198,7 +198,15 @@ def run_go_proxy_server(
     config: Config,
     *,
     config_path: Path | None = None,
+    proxy_bin: Path | None = None,
     on_ready: Callable[[str], None] | None = None,
 ) -> None:
     """Synchronous entry point used by ``drove server`` when Go proxy is selected."""
-    asyncio.run(serve_with_go_proxy(config, config_path=config_path, on_ready=on_ready))
+    asyncio.run(
+        serve_with_go_proxy(
+            config,
+            config_path=config_path,
+            proxy_bin=proxy_bin,
+            on_ready=on_ready,
+        )
+    )

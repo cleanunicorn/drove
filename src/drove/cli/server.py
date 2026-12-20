@@ -37,7 +37,7 @@ def _server_default(
     proxy: Annotated[
         str | None,
         typer.Option(
-            help="Proxy implementation: 'python' (default) or 'go' (opt-in).",
+            help="Proxy implementation. Go is the default. Use 'python' for FastAPI/Uvicorn.",
         ),
     ] = None,
 ) -> None:
@@ -47,13 +47,32 @@ def _server_default(
 
     banner()
     from drove.proxy import create_app
-    from drove.proxy_binary import ProxyBinaryUnavailable, selected_proxy_impl
+    from drove.proxy_binary import (
+        ProxyBinaryError,
+        ProxyBinaryUnavailable,
+        resolve_proxy_binary,
+        resolve_proxy_selection,
+    )
 
     try:
-        proxy_impl = selected_proxy_impl(proxy)
+        proxy_impl, explicit_proxy = resolve_proxy_selection(proxy)
     except ValueError as e:
         error(str(e))
         raise typer.Exit(code=2) from e
+
+    proxy_bin: Path | None = None
+    if proxy_impl == "go":
+        try:
+            proxy_bin = resolve_proxy_binary()
+        except ProxyBinaryUnavailable as e:
+            if explicit_proxy:
+                error(str(e))
+                raise typer.Exit(code=1) from e
+            warning(f"{e} Falling back to Python proxy.")
+            proxy_impl = "python"
+        except ProxyBinaryError as e:
+            error(str(e))
+            raise typer.Exit(code=1) from e
 
     config = ctx.obj["config"]
     if host:
@@ -88,9 +107,8 @@ def _server_default(
             else "disabled (keep loaded)",
         ),
         ("Config", f"{cfg_path} (watching for changes)" if cfg_path.exists() else "defaults"),
+        ("Proxy", proxy_impl),
     ]
-    if proxy_impl == "go":
-        info_fields.append(("Proxy", "go (opt-in)"))
     fields(out, info_fields)
     out.print()
 
@@ -101,9 +119,10 @@ def _server_default(
             run_go_proxy_server(
                 config,
                 config_path=cfg_path if cfg_path.exists() else None,
+                proxy_bin=proxy_bin,
                 on_ready=lambda addr: info(f"Go proxy listening on {addr}"),
             )
-        except (ProxyBinaryUnavailable, RuntimeError) as e:
+        except (ProxyBinaryError, RuntimeError) as e:
             error(str(e))
             raise typer.Exit(code=1) from e
         return

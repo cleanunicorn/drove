@@ -15,9 +15,13 @@ import pytest
 
 from drove.config import Config
 from drove.proxy_binary import (
+    PROXY_BIN_ENV,
     PROXY_IMPL_ENV,
+    ProxyBinaryError,
+    ProxyBinaryUnavailable,
     _go_module_root,
     resolve_proxy_binary,
+    resolve_proxy_selection,
     selected_proxy_impl,
 )
 from drove.proxy_runner import format_listen_addr, serve_with_go_proxy
@@ -49,17 +53,81 @@ def test_format_listen_addr_brackets_ipv6() -> None:
 
 def test_selected_proxy_impl_defaults_and_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(PROXY_IMPL_ENV, raising=False)
-    assert selected_proxy_impl() == "python"
+    assert resolve_proxy_selection() == ("go", False)
+    assert selected_proxy_impl() == "go"
 
     monkeypatch.setenv(PROXY_IMPL_ENV, "go")
-    assert selected_proxy_impl() == "go"
-    assert selected_proxy_impl("python") == "python"
+    assert resolve_proxy_selection() == ("go", True)
+    assert resolve_proxy_selection("python") == ("python", True)
+
+    monkeypatch.setenv(PROXY_IMPL_ENV, "python")
+    assert resolve_proxy_selection() == ("python", True)
+    assert selected_proxy_impl() == "python"
+    assert resolve_proxy_selection("go") == ("go", True)
 
     monkeypatch.delenv(PROXY_IMPL_ENV, raising=False)
-    assert selected_proxy_impl() == "python"
+    assert resolve_proxy_selection() == ("go", False)
 
     with pytest.raises(ValueError, match="Unsupported proxy implementation"):
         selected_proxy_impl("rust")
+
+
+def test_invalid_proxy_bin_raises_hard_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(PROXY_BIN_ENV, "relative/path/drove-proxy")
+    with pytest.raises(ProxyBinaryError) as exc_info:
+        resolve_proxy_binary()
+    assert not isinstance(exc_info.value, ProxyBinaryUnavailable)
+
+
+def test_cli_default_falls_back_to_python_when_go_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from drove.cli import app as cli_app
+
+    monkeypatch.delenv(PROXY_IMPL_ENV, raising=False)
+    monkeypatch.delenv(PROXY_BIN_ENV, raising=False)
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(f'models_dir = "{tmp_path / "models"}"\n')
+
+    runner = CliRunner()
+    with (
+        patch(
+            "drove.proxy_binary.resolve_proxy_binary", side_effect=ProxyBinaryUnavailable("no go")
+        ),
+        patch("uvicorn.run") as mock_uvicorn,
+    ):
+        # Implicit default falls back to Python with a warning.
+        res = runner.invoke(cli_app, ["--config", str(cfg_path), "server"])
+        assert res.exit_code == 0, res.output
+        assert "Falling back to Python proxy" in res.output
+        mock_uvicorn.assert_called_once()
+
+        # Explicit --proxy go fails instead of falling back.
+        mock_uvicorn.reset_mock()
+        res_strict = runner.invoke(cli_app, ["--config", str(cfg_path), "server", "--proxy", "go"])
+        assert res_strict.exit_code == 1
+        mock_uvicorn.assert_not_called()
+
+    # Invalid DROVE_PROXY_BIN always fails even without --proxy go.
+    with (
+        patch("drove.proxy_binary.resolve_proxy_binary", side_effect=ProxyBinaryError("bad bin")),
+        patch("uvicorn.run") as mock_uvicorn,
+    ):
+        res_bad_bin = runner.invoke(cli_app, ["--config", str(cfg_path), "server"])
+        assert res_bad_bin.exit_code == 1
+        mock_uvicorn.assert_not_called()
+
+    # Explicit --proxy python skips Go binary resolution completely.
+    with (
+        patch("drove.proxy_binary.resolve_proxy_binary") as mock_resolve,
+        patch("uvicorn.run") as mock_uvicorn,
+    ):
+        res_py = runner.invoke(cli_app, ["--config", str(cfg_path), "server", "--proxy", "python"])
+        assert res_py.exit_code == 0, res_py.output
+        mock_resolve.assert_not_called()
+        mock_uvicorn.assert_called_once()
 
 
 class _FakeSSEHandler(BaseHTTPRequestHandler):

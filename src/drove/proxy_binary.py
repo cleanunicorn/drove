@@ -1,4 +1,4 @@
-"""Resolve or build the opt-in Go streaming proxy binary (drove-proxy)."""
+"""Resolve or build the Go streaming proxy binary (drove-proxy)."""
 
 from __future__ import annotations
 
@@ -15,19 +15,43 @@ PROXY_IMPL_ENV = "DROVE_PROXY_IMPL"
 PROXY_BIN_ENV = "DROVE_PROXY_BIN"
 
 
-class ProxyBinaryUnavailable(Exception):
-    """The Go proxy binary cannot be found or built."""
+class ProxyBinaryError(Exception):
+    """Hard configuration error for the Go proxy (never falls back silently)."""
+
+
+class ProxyBinaryUnavailable(ProxyBinaryError):
+    """The Go proxy cannot be built on this machine; implicit default may fall back to Python."""
+
+
+def resolve_proxy_selection(cli_override: str | None = None) -> tuple[str, bool]:
+    """Return ``(impl, explicit)`` for the proxy implementation.
+
+    Defaults to ``("go", False)`` when neither ``--proxy`` nor ``DROVE_PROXY_IMPL``
+    is set. Explicit ``--proxy go`` or ``DROVE_PROXY_IMPL=go`` marks selection strict
+    so startup fails instead of falling back to Python.
+    """
+    env_raw = os.environ.get(PROXY_IMPL_ENV)
+    if cli_override is not None:
+        raw = cli_override
+        explicit = True
+    elif env_raw is not None and env_raw.strip():
+        raw = env_raw
+        explicit = True
+    else:
+        return "go", False
+
+    value = raw.strip().lower()
+    if value == "go":
+        return "go", explicit
+    if value == "python":
+        return "python", explicit
+    raise ValueError(f"Unsupported proxy implementation {raw!r}; expected 'go' or 'python'.")
 
 
 def selected_proxy_impl(cli_override: str | None = None) -> str:
-    """Return 'python' (default) or 'go' from CLI override or DROVE_PROXY_IMPL."""
-    raw = cli_override if cli_override is not None else os.environ.get(PROXY_IMPL_ENV, "python")
-    value = raw.strip().lower()
-    if value in ("", "python"):
-        return "python"
-    if value == "go":
-        return "go"
-    raise ValueError(f"Unsupported proxy implementation {raw!r}; expected 'python' or 'go'.")
+    """Return 'go' (default) or 'python' from CLI override or DROVE_PROXY_IMPL."""
+    impl, _ = resolve_proxy_selection(cli_override)
+    return impl
 
 
 def _go_module_root() -> Path:
@@ -69,12 +93,12 @@ def resolve_proxy_binary() -> Path:
     override = os.environ.get(PROXY_BIN_ENV)
     if override is not None:
         if not override.strip():
-            raise ProxyBinaryUnavailable(f"{PROXY_BIN_ENV} is set but empty.")
+            raise ProxyBinaryError(f"{PROXY_BIN_ENV} is set but empty.")
         candidate = Path(override)
         if not candidate.is_absolute():
-            raise ProxyBinaryUnavailable(f"{PROXY_BIN_ENV} must be an absolute path: {override!r}")
+            raise ProxyBinaryError(f"{PROXY_BIN_ENV} must be an absolute path: {override!r}")
         if not (candidate.is_file() and os.access(candidate, os.X_OK)):
-            raise ProxyBinaryUnavailable(f"{PROXY_BIN_ENV} is not an executable file: {override!r}")
+            raise ProxyBinaryError(f"{PROXY_BIN_ENV} is not an executable file: {override!r}")
         return candidate
 
     installed = Path.home() / ".local/bin/drove-proxy"
@@ -122,3 +146,10 @@ def resolve_proxy_binary() -> Path:
         return target
     except (OSError, subprocess.SubprocessError) as exc:
         raise ProxyBinaryUnavailable("Could not build drove-proxy.") from exc
+
+
+if __name__ == "__main__":
+    try:
+        resolve_proxy_binary()
+    except ProxyBinaryError as err:
+        print(f"[drove] {err} Python proxy remains available.", file=sys.stderr)

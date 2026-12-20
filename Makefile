@@ -52,6 +52,9 @@ install:
 	if [ "$${DROVE_CHAT_UI:-go}" = go ] && [ -z "$${DROVE_CHAT_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-chat" ]; then \
 		"$$tool_python" -I -m drove.chat_binary; \
 	fi; \
+	if [ "$${DROVE_PROXY_IMPL:-go}" = go ] && [ -z "$${DROVE_PROXY_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-proxy" ]; then \
+		"$$tool_python" -I -m drove.proxy_binary; \
+	fi; \
 	uv_bin="$$(uv tool dir --bin 2>/dev/null || echo "$$HOME/.local/bin")"; \
 	case ":$$PATH:" in \
 		*":$$uv_bin:"*) echo "[drove] drove installed: $$($$uv_bin/drove --version 2>/dev/null || echo ok)" ;; \

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.49.0 (2026-12-20)
+
 ### Added
 
 - Made each section in the chat side pane (**Context**, **Last request**, **Plan**,

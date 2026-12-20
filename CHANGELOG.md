@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.48.0 (2026-12-20)
+
 ### Changed
 
 - Redesigned the Go chat context meter as a theme-aware shaded block bar with

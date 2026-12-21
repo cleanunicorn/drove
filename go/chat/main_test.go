@@ -501,3 +501,46 @@ func TestMouseWheelScrollsTranscriptAcrossRegionsAndOverlays(t *testing.T) {
 		t.Fatalf("horizontal wheel changed palette state: open=%v row=%d", m.menu.current() != nil, page.row)
 	}
 }
+
+func TestPaneLinkOpensPalettePage(t *testing.T) {
+	m := &client{width: 140, height: 24}
+	m.apply(Frame{Version: protocolVersion, Model: "bench", ShowPane: true, Pane: PaneState{Snapshots: true}})
+	m.View()
+	m.dispatch(Action{Kind: "open-page", Value: "checkpoints"})
+	if page := m.menu.current(); page == nil || page.kind != "checkpoints" {
+		t.Fatalf("expected the Checkpoints page, got %+v", page)
+	}
+
+	// A dialog blocks the palette, so the link does nothing.
+	m.menu = launcher{}
+	m.apply(Frame{Version: protocolVersion, Model: "bench", Dialog: &Dialog{ID: "d", Kind: "help"}})
+	m.dispatch(Action{Kind: "open-page", Value: "checkpoints"})
+	if m.menu.current() != nil {
+		t.Fatal("palette opened over a dialog")
+	}
+}
+
+func TestPaneTitlePreparesRename(t *testing.T) {
+	var sent bytes.Buffer
+	m := &client{width: 140, height: 24, writer: json.NewEncoder(&sent)}
+	f := chatFrame()
+	f.ShowPane = true
+	m.apply(f)
+	m.View()
+	handled, action := m.sidebar.Click(0)
+	if !handled {
+		t.Fatal("title was not clickable")
+	}
+	m.dispatch(action)
+	if got := m.composer.Text(); got != "/rename " {
+		t.Fatalf("rename draft = %q", got)
+	}
+	m.composer.SetText("unfinished message")
+	m.dispatch(action)
+	if got := m.composer.Text(); got != "unfinished message" {
+		t.Fatalf("overwrote draft with %q", got)
+	}
+	if sent.Len() != 0 {
+		t.Fatalf("sent command before entering a name: %s", sent.String())
+	}
+}

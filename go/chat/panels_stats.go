@@ -93,10 +93,13 @@ var paneSections = []paneSection{
 	{"workspace", "Workspace"},
 }
 
+// A paneHit maps a rendered row to a section toggle or to an action, so the
+// figures in the pane open the view that explains or changes them.
 type paneHit struct {
 	row    int
-	kind   string // "section" or "plan"
+	kind   string // "section" or "action"
 	target string
+	action Action
 }
 
 type sidePane struct {
@@ -143,8 +146,8 @@ func (v *sidePane) Click(localY int) (bool, Action) {
 		case "section":
 			v.Toggle(hit.target)
 			return true, Action{}
-		case "plan":
-			return true, Action{Kind: "command", Value: "/plan"}
+		case "action":
+			return true, hit.action
 		}
 	}
 	return false, Action{}
@@ -247,6 +250,28 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		row := left + strings.Repeat(" ", padding) + right
 		lines = append(lines, strings.Split(ansi.Hardwrap(row, w, true), "\n")...)
 	}
+	// link makes every row that draw appends open a; the first match wins in
+	// Click, so a narrower link inside a wider one must be added first.
+	link := func(a Action, draw func()) {
+		start := len(lines)
+		draw()
+		for row := start; row < len(lines); row++ {
+			v.hits = append(v.hits, paneHit{row: row, kind: "action", action: a})
+		}
+	}
+	// linkPair underlines the label so rows that open something look different.
+	linkPair := func(a Action, label, value string, color lipgloss.Color) {
+		if value == "" {
+			return
+		}
+		label, value = panelLine(label), panelLine(value)
+		padding := max(1, w-ansi.StringWidth(label)-ansi.StringWidth(value))
+		style := lipgloss.NewStyle().Foreground(color)
+		row := style.Underline(true).Render(label) + style.Render(strings.Repeat(" ", padding)+value)
+		link(a, func() { lines = append(lines, strings.Split(ansi.Hardwrap(row, w, true), "\n")...) })
+	}
+	command := func(cmd string) Action { return Action{Kind: "command", Value: cmd} }
+	page := func(kind string) Action { return Action{Kind: "open-page", Value: kind} }
 	anySection := false
 	prevCollapsed := false
 	heading := func(id, label, detail string, detailColor lipgloss.Color) bool {
@@ -283,7 +308,7 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 	if title == "" {
 		title = "New conversation"
 	}
-	add(panelTruncate(title, 2*w), p.Text, true)
+	link(Action{Kind: "prepare", Value: "/rename "}, func() { add(panelTruncate(title, 2*w), p.Text, true) })
 	if s.Location != "" {
 		add(panelTruncate(panelLine(s.Location), w), p.Muted, false)
 	}
@@ -294,23 +319,25 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 	if speed == "" {
 		speed = "—"
 	}
-	if ansi.StringWidth(s.Generated+speed)+2 > w {
-		pair(label, s.Generated, p.Good)
-		pair("Speed", speed, p.Accent)
-	} else {
-		pair(label, "Last speed", p.Muted)
-		pair(s.Generated, speed, p.Accent)
-	}
-	if s.CostUSD != "" {
-		pair("Token cost", s.CostUSD, p.Accent)
-		pair("Total spent", s.TotalTokens, p.Text)
-	} else {
-		pair("Token cost", s.TotalTokens, p.Text)
-	}
-	pair("Input", s.InputTokens, p.Text)
-	if s.TotalTokens != "" || s.CostUSD != "" || s.InputTokens != "" {
-		pair("Output", s.Generated, p.Text)
-	}
+	link(page("dashboard"), func() {
+		if ansi.StringWidth(s.Generated+speed)+2 > w {
+			pair(label, s.Generated, p.Good)
+			pair("Speed", speed, p.Accent)
+		} else {
+			pair(label, "Last speed", p.Muted)
+			pair(s.Generated, speed, p.Accent)
+		}
+		if s.CostUSD != "" {
+			pair("Token cost", s.CostUSD, p.Accent)
+			pair("Total spent", s.TotalTokens, p.Text)
+		} else {
+			pair("Token cost", s.TotalTokens, p.Text)
+		}
+		pair("Input", s.InputTokens, p.Text)
+		if s.TotalTokens != "" || s.CostUSD != "" || s.InputTokens != "" {
+			pair("Output", s.Generated, p.Text)
+		}
+	})
 
 	prefix := ""
 	if s.ContextEstimated {
@@ -329,65 +356,67 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		}
 	}
 	if heading("context", "Context", ctxDetail, ctxDetailColor) {
-		colour := p.Muted
-		distance := s.CompactStatus
-		threshold, setting := 1.0, "off"
-		if s.Threshold != nil {
-			threshold = *s.Threshold
-			setting = strconv.FormatFloat(threshold*100, 'f', -1, 64) + "%"
-		}
-		switch {
-		case s.ContextUsed == nil:
-			add("Not reported yet", p.Muted, false)
-			if s.ContextTotal != nil && *s.ContextTotal > 0 {
-				add("Window "+panelCount(*s.ContextTotal)+" tokens", p.Text, false)
+		link(command("/context"), func() {
+			colour := p.Muted
+			distance := s.CompactStatus
+			threshold, setting := 1.0, "off"
+			if s.Threshold != nil {
+				threshold = *s.Threshold
+				setting = strconv.FormatFloat(threshold*100, 'f', -1, 64) + "%"
 			}
-		case s.ContextTotal == nil || *s.ContextTotal <= 0:
-			add(prefix+panelCount(*s.ContextUsed)+" tokens · size unknown", p.Text, false)
-		default:
-			used, total := *s.ContextUsed, *s.ContextTotal
-			meter, _ := s.meter()
-			if meter.warning() {
-				colour = p.Warn
-			}
-			counts := tint(p.Text, prefix+panelCount(used)) + tint(p.Muted, " / "+panelCount(total))
-			styledPair(counts, meter.percent(p, false))
-			if v.meter != meter || v.width != w || v.palette != p || v.bar == "" {
-				v.meter, v.width, v.palette, v.bar = meter, w, p, meter.bar(w, p)
-			}
-			lines = append(lines, v.bar)
-			if distance == "" {
-				left := int(math.Ceil(float64(total)*threshold)) - used
-				switch {
-				case s.Threshold == nil:
-					distance = prefix + panelCount(max(0, left)) + " tok free in window"
-				case left > 0:
-					distance = prefix + panelCount(left) + " tok to threshold"
-				case s.ContextEstimated:
-					distance = "Est. threshold reached"
-				default:
-					distance = "Threshold reached"
+			switch {
+			case s.ContextUsed == nil:
+				add("Not reported yet", p.Muted, false)
+				if s.ContextTotal != nil && *s.ContextTotal > 0 {
+					add("Window "+panelCount(*s.ContextTotal)+" tokens", p.Text, false)
+				}
+			case s.ContextTotal == nil || *s.ContextTotal <= 0:
+				add(prefix+panelCount(*s.ContextUsed)+" tokens · size unknown", p.Text, false)
+			default:
+				used, total := *s.ContextUsed, *s.ContextTotal
+				meter, _ := s.meter()
+				if meter.warning() {
+					colour = p.Warn
+				}
+				counts := tint(p.Text, prefix+panelCount(used)) + tint(p.Muted, " / "+panelCount(total))
+				styledPair(counts, meter.percent(p, false))
+				if v.meter != meter || v.width != w || v.palette != p || v.bar == "" {
+					v.meter, v.width, v.palette, v.bar = meter, w, p, meter.bar(w, p)
+				}
+				lines = append(lines, v.bar)
+				if distance == "" {
+					left := int(math.Ceil(float64(total)*threshold)) - used
+					switch {
+					case s.Threshold == nil:
+						distance = prefix + panelCount(max(0, left)) + " tok free in window"
+					case left > 0:
+						distance = prefix + panelCount(left) + " tok to threshold"
+					case s.ContextEstimated:
+						distance = "Est. threshold reached"
+					default:
+						distance = "Threshold reached"
+					}
 				}
 			}
-		}
-		if s.ContextEstimated && s.ContextUsed != nil {
-			estimate := "Estimated after compaction"
-			if s.Resumed {
-				estimate = "Estimated on resume"
+			if s.ContextEstimated && s.ContextUsed != nil {
+				estimate := "Estimated after compaction"
+				if s.Resumed {
+					estimate = "Estimated on resume"
+				}
+				add(estimate, p.Muted, false)
 			}
-			add(estimate, p.Muted, false)
-		}
-		if s.Threshold != nil {
-			styledPair(tint(p.Text, "Auto-compact"), tint(p.Accent, setting))
-		} else {
-			pair("Auto-compact", setting, p.Text)
-		}
-		if distance != "" {
-			if s.CompactStatus != "" {
-				colour = p.Warn
+			if s.Threshold != nil {
+				styledPair(tint(p.Text, "Auto-compact"), tint(p.Accent, setting))
+			} else {
+				pair("Auto-compact", setting, p.Text)
 			}
-			add(panelLine(distance), colour, false)
-		}
+			if distance != "" {
+				if s.CompactStatus != "" {
+					colour = p.Warn
+				}
+				add(panelLine(distance), colour, false)
+			}
+		})
 	}
 
 	replyDetail := ""
@@ -401,34 +430,36 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		}
 	}
 	if heading("last_request", "Last request", replyDetail, replyDetailColor) {
-		if s.LastReplyAt == "" {
-			add("None yet", p.Muted, false)
-		} else {
-			color := p.Text
-			if s.Outcome == "Failed" {
-				color = p.Bad
-			}
-			if s.Outcome == "Stopped" {
-				color = p.Warn
-			}
-			pair(s.Outcome, s.LastReplyAt, color)
-			var in, out string
-			if s.PromptTokens != nil {
-				in = panelCount(*s.PromptTokens) + " tok"
-			}
-			if s.CompletionTokens != nil {
-				out = panelCount(*s.CompletionTokens) + " tok"
-			}
-			combined := strings.TrimSuffix(in, " tok") + " / " + out
-			if in != "" && out != "" && len(combined)+len("In / out ") <= w {
-				pair("In / out", combined, p.Text)
+		link(command("/info"), func() {
+			if s.LastReplyAt == "" {
+				add("None yet", p.Muted, false)
 			} else {
-				pair("Input", in, p.Text)
-				pair("Output", out, p.Text)
+				color := p.Text
+				if s.Outcome == "Failed" {
+					color = p.Bad
+				}
+				if s.Outcome == "Stopped" {
+					color = p.Warn
+				}
+				pair(s.Outcome, s.LastReplyAt, color)
+				var in, out string
+				if s.PromptTokens != nil {
+					in = panelCount(*s.PromptTokens) + " tok"
+				}
+				if s.CompletionTokens != nil {
+					out = panelCount(*s.CompletionTokens) + " tok"
+				}
+				combined := strings.TrimSuffix(in, " tok") + " / " + out
+				if in != "" && out != "" && len(combined)+len("In / out ") <= w {
+					pair("In / out", combined, p.Text)
+				} else {
+					pair("Input", in, p.Text)
+					pair("Output", out, p.Text)
+				}
+				pair("Cost", s.LastCostUSD, p.Accent)
+				pair("First token of turn", s.TTFT, p.Text)
 			}
-			pair("Cost", s.LastCostUSD, p.Accent)
-			pair("First token of turn", s.TTFT, p.Text)
-		}
+		})
 	}
 	if len(s.Plan) > 0 {
 		done := 0
@@ -460,9 +491,9 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 					lines = append(lines, ansi.Truncate(rendered, w, ""))
 				}
 			}
-			link := tint(p.Accent, "↗") + tint(p.Muted, " Full plan · /plan")
-			v.hits = append(v.hits, paneHit{row: len(lines), kind: "plan"})
-			lines = append(lines, ansi.Truncate(link, w, "…"))
+			full := tint(p.Accent, "↗") + tint(p.Muted, " Full plan · /plan")
+			v.hits = append(v.hits, paneHit{row: len(lines), kind: "action", action: command("/plan")})
+			lines = append(lines, ansi.Truncate(full, w, "…"))
 		}
 	}
 	stats := s.ToolStats
@@ -472,28 +503,30 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 			toolColor = p.Bad
 		}
 		if heading("tools", "Tools", panelPlural(stats.Calls, "call"), toolColor) {
-			if stats.Timed > 0 {
-				pair("Total time", panelDuration(float64(stats.TotalMS)), p.Text)
-				avg := panelDuration(float64(stats.TotalMS) / float64(stats.Timed))
-				last := panelDuration(float64(stats.LastMS))
-				if len("Avg / last ")+len(avg)+len(last)+3 <= w {
-					pair("Avg / last", avg+" · "+last, p.Text)
-				} else {
-					pair("Avg time", avg, p.Text)
-					pair("Last tool", last, p.Text)
+			link(Action{Kind: "tools", Value: "expand"}, func() {
+				if stats.Timed > 0 {
+					pair("Total time", panelDuration(float64(stats.TotalMS)), p.Text)
+					avg := panelDuration(float64(stats.TotalMS) / float64(stats.Timed))
+					last := panelDuration(float64(stats.LastMS))
+					if len("Avg / last ")+len(avg)+len(last)+3 <= w {
+						pair("Avg / last", avg+" · "+last, p.Text)
+					} else {
+						pair("Avg time", avg, p.Text)
+						pair("Last tool", last, p.Text)
+					}
+				} else if stats.Failed == 0 {
+					pair("Timing", "Not recorded", p.Muted)
 				}
-			} else if stats.Failed == 0 {
-				pair("Timing", "Not recorded", p.Muted)
-			}
+			})
 			if stats.Failed > 0 {
-				pair("Failed", strconv.Itoa(stats.Failed), p.Bad)
+				linkPair(Action{Kind: "failure"}, "Failed", strconv.Itoa(stats.Failed), p.Bad)
 			}
 		}
 	}
 
 	if heading("session", "Session", panelPlural(s.Turns, "turn"), p.Text) {
-		pair("In context", panelPlural(s.Messages, "message"), p.Text)
-		pair("Compactions", strconv.Itoa(s.Compactions), p.Text)
+		linkPair(page("outline"), "In context", panelPlural(s.Messages, "message"), p.Text)
+		linkPair(command("/context"), "Compactions", strconv.Itoa(s.Compactions), p.Text)
 		if s.Queued > 0 {
 			pair("Queued", strconv.Itoa(s.Queued), p.Warn)
 		}
@@ -511,24 +544,25 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 	}
 	if heading("workspace", "Workspace", wsDetail, wsColor) {
 		if s.Files != nil {
-			pair("Last turn files", strconv.Itoa(*s.Files), p.Text)
+			linkPair(command("/diff"), "Last turn files", strconv.Itoa(*s.Files), p.Text)
 		}
-		snapshots := "Off"
 		if s.Snapshots {
-			snapshots = "On"
+			linkPair(page("checkpoints"), "Snapshots", "On", p.Text)
+		} else {
+			pair("Snapshots", "Off", p.Text)
 		}
-		pair("Snapshots", snapshots, p.Text)
+		permissions := command("/permissions")
 		switch {
 		case s.Unsafe:
-			pair("Permissions", "Off · UNSAFE", p.Bad)
+			linkPair(permissions, "Permissions", "Off · UNSAFE", p.Bad)
 		case s.AllowAll:
-			pair("Permissions", "Allow all", p.Warn)
+			linkPair(permissions, "Permissions", "Allow all", p.Warn)
 		default:
-			pair("Permissions", "By rule", p.Text)
+			linkPair(permissions, "Permissions", "By rule", p.Text)
 		}
 	}
 	if s.Warnings > 0 {
-		add(panelPlural(s.Warnings, "warning")+" · see Info", p.Warn, false)
+		link(command("/info"), func() { add(panelPlural(s.Warnings, "warning")+" · see Info", p.Warn, false) })
 	}
 	return lines
 }

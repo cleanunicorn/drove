@@ -501,3 +501,21 @@ func TestMouseWheelScrollsTranscriptAcrossRegionsAndOverlays(t *testing.T) {
 		t.Fatalf("horizontal wheel changed palette state: open=%v row=%d", m.menu.current() != nil, page.row)
 	}
 }
+
+func TestPaneLinkOpensPalettePage(t *testing.T) {
+	m := &client{width: 140, height: 24}
+	m.apply(Frame{Version: protocolVersion, Model: "bench", ShowPane: true, Pane: PaneState{Snapshots: true}})
+	m.View()
+	m.dispatch(Action{Kind: "open-page", Value: "checkpoints"})
+	if page := m.menu.current(); page == nil || page.kind != "checkpoints" {
+		t.Fatalf("expected the Checkpoints page, got %+v", page)
+	}
+
+	// A dialog blocks the palette, so the link does nothing.
+	m.menu = launcher{}
+	m.apply(Frame{Version: protocolVersion, Model: "bench", Dialog: &Dialog{ID: "d", Kind: "help"}})
+	m.dispatch(Action{Kind: "open-page", Value: "checkpoints"})
+	if m.menu.current() != nil {
+		t.Fatal("palette opened over a dialog")
+	}
+}

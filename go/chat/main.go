@@ -213,6 +213,13 @@ func (m *client) dispatch(a Action) tea.Cmd {
 	case "palette":
 		m.openMenu()
 		return nil
+	case "open-page":
+		// The side pane links straight to a palette page such as Checkpoints.
+		m.openMenu()
+		if m.menu.current() == nil {
+			return nil
+		}
+		return m.dispatch(m.subMenu(a.Value))
 	case "palette-clipboard":
 		return m.menuClipboard()
 	case "timer-start", "timer-toggle", "timer-clear", "stopwatch-start", "stopwatch-toggle", "stopwatch-clear":

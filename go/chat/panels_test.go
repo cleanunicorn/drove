@@ -405,3 +405,50 @@ func TestPlanDialogRenderingAndBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestPaneRowsOpenTheirViews(t *testing.T) {
+	var s PaneState
+	if err := json.Unmarshal([]byte(`{"context_used":500,"context_total":1000,"threshold":0.85,
+	"generated":"12 tok","speed":"4 tok/s","tool_stats":{"calls":2,"failed":1},
+	"last_reply_at":"12:34:56","outcome":"Ended","turns":1,"messages":2,"warnings":1,
+	"files":3,"snapshots":true,"allow_all":true,"title":"Click check"}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	var pane sidePane
+	view := ansi.Strip(pane.View(s, 34, 60, 0, Palette{}))
+	rowOf := func(needle string) int {
+		for i, line := range strings.Split(view, "\n") {
+			if strings.Contains(line, needle) {
+				return i
+			}
+		}
+		t.Fatalf("missing %q:\n%s", needle, view)
+		return -1
+	}
+	for _, tc := range []struct {
+		needle, kind, value string
+	}{
+		{"Click check", "command", "/rename"},
+		{"500 / 1,000", "command", "/context"},
+		{"Auto-compact", "command", "/context"},
+		{"12:34:56", "command", "/info"},
+		{"Failed", "failure", ""},
+		{"In context", "open-page", "outline"},
+		{"Last turn files", "command", "/diff"},
+		{"Snapshots", "open-page", "checkpoints"},
+		{"Permissions", "command", "/permissions"},
+		{"1 warning", "command", "/info"},
+	} {
+		handled, act := pane.Click(rowOf(tc.needle))
+		if !handled || act.Kind != tc.kind || act.Value != tc.value {
+			t.Fatalf("%s: handled=%v act=%+v", tc.needle, handled, act)
+		}
+	}
+
+	// Snapshots that are off have nothing to browse.
+	s.Snapshots = false
+	view = ansi.Strip(pane.View(s, 34, 60, 0, Palette{}))
+	if handled, _ := pane.Click(rowOf("Snapshots")); handled {
+		t.Fatal("disabled snapshots should not be clickable")
+	}
+}

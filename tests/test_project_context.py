@@ -156,4 +156,6 @@ def test_coding_guidelines_appear_after_environment_and_before_instructions(tmp_
     assert text is not None
     assert "# Coding guidelines" in text
     assert "edit_file" in text and "read_file" in text
+    assert "batch independent read-only calls" in text
+    assert "workdir" in text and "cd <path> &&" in text
     assert text.index("# Environment") < text.index("# Coding guidelines") < text.index("repo rule")

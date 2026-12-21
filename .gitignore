@@ -11,3 +11,6 @@ wheels/
 
 # Local coverage report
 .coverage
+
+# Go build output (go build in go/chat)
+/go/chat/chat

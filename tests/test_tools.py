@@ -1362,6 +1362,37 @@ def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell(
         shell_guard.record("shell_execute", '{"command": "pytest"}', failed=False)
 
 
+def test_tool_loop_guard_blocks_alternating_repeat_reads_and_resets_on_mutation() -> None:
+    from drove.tools import ToolLoopGuard
+
+    read_a = '{"path": "a.py"}'
+    read_b = '{"path": "b.py"}'
+
+    for mutator, mut_args in (
+        ("edit_file", '{"path": "a.py", "old_string": "1", "new_string": "2"}'),
+        ("write_file", '{"path": "a.py", "content": "x = 2"}'),
+        ("shell_execute", '{"command": "pytest"}'),
+    ):
+        guard = ToolLoopGuard()
+        for call_args in (read_a, read_b, read_a, read_b, read_a):
+            assert guard.check("read_file", call_args) is None
+            guard.record("read_file", call_args, failed=False)
+
+        # 4th read of A is blocked even though it was non-consecutive.
+        blocked = guard.check("read_file", '{"path":"a.py"}')
+        assert isinstance(blocked, ToolFailure)
+        assert "Loop detected" in blocked
+        assert "already in context" in blocked
+
+        # A failed mutation does not reset the read counts.
+        guard.record(mutator, mut_args, failed=True)
+        assert isinstance(guard.check("read_file", read_a), ToolFailure)
+
+        # A successful mutation resets the read counts.
+        guard.record(mutator, mut_args, failed=False)
+        assert guard.check("read_file", read_a) is None
+
+
 def test_ruff_diagnostics_are_opt_in_and_never_fix_files(tmp_path):
     args = json.dumps({"path": "example.py", "content": "import os\n"})
     ctx = ToolContext(cwd=tmp_path)
@@ -1503,3 +1534,46 @@ def test_tools_reject_nul_bytes_in_path_and_workdir(tmp_path: Path) -> None:
     )
     assert isinstance(r1, ToolFailure) and "NUL" in r1
     assert isinstance(r2, ToolFailure) and "NUL" in r2
+
+
+def test_timeout_includes_partial_output_and_strips_ansi() -> None:
+    code = (
+        "import sys, time\n"
+        "sys.stdout.write('\\x1b[32mstep 1 ok\\x1b[0m\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('\\x1b[31mwaiting...\\x1b[0m\\n'); sys.stderr.flush()\n"
+        "time.sleep(30)\n"
+    )
+    started = time.monotonic()
+    result = _shell(_python(code), timeout=1)
+
+    assert time.monotonic() - started < 5
+    assert isinstance(result, ToolFailure)
+    assert result.startswith("Error: command timed out after 1 seconds\nOutput so far:\n")
+    assert "step 1 ok" in result
+    assert "waiting..." in result
+    assert "\x1b" not in result
+
+
+def test_shell_execute_strips_ansi_from_stdout_and_stderr() -> None:
+    code = (
+        "import sys\n"
+        "sys.stdout.write('\\x1b[1;32mred\\x1b[0m \\x1b]0;win\\x07"
+        "\\x1b]8;;https://example.com\\x1b\\\\link\\x1b]8;;\\x1b\\\\\\x1b[?25h\\n')\n"
+        "sys.stderr.write('\\x1b[31mwarn\\x1b[0m\\n')\n"
+    )
+    result = _shell(_python(code))
+
+    assert not isinstance(result, ToolFailure)
+    assert result == "STDOUT:\nred link\n\nSTDERR:\nwarn\n\nReturn code: 0"
+    assert "\x1b" not in result
+
+
+def test_shell_execute_sets_no_color_and_force_color_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    code = "import os; print(os.environ.get('NO_COLOR'), os.environ.get('FORCE_COLOR'))"
+
+    result = _shell(_python(code))
+
+    assert not isinstance(result, ToolFailure)
+    assert result == "STDOUT:\n1 0\n\nReturn code: 0"

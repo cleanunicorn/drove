@@ -2767,6 +2767,8 @@ class ChatApp:
 
             async def advance() -> None:
                 self._drop_preparing(turn)
+                if not turn.committed and turn.bubble is not None:
+                    await self._discard(turn.bubble)
                 turn.phase = "waiting_after_tool"
                 turn.last_event_at = time.monotonic()
                 self._update_status()

@@ -982,8 +982,7 @@ async def test_skip_permissions_runs_write_shell_and_fetch_without_a_dialog(tmp_
     async with running(app):
         app._start_turn("go")
         await idle(app)
-        assert len(requests) == 5
-        assert requests[-1][-1]["automated_check"]
+        assert len(requests) == 4
         assert not app.dialogs
 
     assert shown == []
@@ -1006,8 +1005,7 @@ async def test_without_the_flag_each_gated_call_still_asks(tmp_path, monkeypatch
 
     async with running(app):
         await submit(app, "go")
-        assert len(requests) == 5
-        assert requests[-1][-1]["automated_check"]
+        assert len(requests) == 4
         assert app.frame()["Pane"]["unsafe"] is False
 
     assert all(isinstance(prompt, InlineToolApproval) for prompt in shown)

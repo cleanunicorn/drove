@@ -882,3 +882,231 @@ def test_explore_codebase_error_returns_tool_failure_without_crashing_parent(env
     result = _invoke(env, flaky_stream, "m", "-p", "find main")
     assert result.exit_code == 0, result.stderr
     assert result.stdout == "Recovered after explore failure.\n"
+
+
+def test_empty_reply_after_tool_retries_once_and_recovers(env) -> None:
+    stream = FakeStream(
+        _call("list_files", {"path": "."}),
+        [],
+        _text("Recovered answer"),
+    )
+    with patch("drove.headless.execute_tool", return_value="a.txt"):
+        result = _invoke(env, stream, "m", "-p", "list")
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == "Recovered answer\n"
+    assert len(stream.requests) == 3
+    nudge = stream.requests[2][-1]
+    assert nudge["role"] == "user"
+    assert nudge["content"].startswith("[Empty response]")
+    assert nudge["automated_check"] is True
+    assert nudge["restated"] is True
+    # No empty assistant message committed between the tool result and the nudge.
+    assert stream.requests[2][-2]["role"] == "tool"
+    session = latest_session(env["sessions"], "m")
+    assert session is not None
+    assistant_msgs = [m for m in session.messages if m["role"] == "assistant"]
+    assert all(m.get("content") or m.get("tool_calls") for m in assistant_msgs)
+    assert session.messages[-1]["content"] == "Recovered answer"
+
+
+def test_empty_reply_after_tool_stops_after_one_retry(env) -> None:
+    stream = FakeStream(
+        _call("list_files", {"path": "."}),
+        [{"kind": "content", "chunk": "   \n"}],
+        [],
+    )
+    with patch("drove.headless.execute_tool", return_value="a.txt"):
+        result = _invoke(env, stream, "m", "-p", "list")
+    assert result.exit_code == 0, result.stderr
+    assert len(stream.requests) == 3
+    assert stream.requests[2][-1]["content"].startswith("[Empty response]")
+
+
+def test_empty_reply_not_after_tool_does_not_retry(env) -> None:
+    stream = FakeStream([])
+    result = _invoke(env, stream, "m", "-p", "hello")
+    assert result.exit_code == 0, result.stderr
+    assert len(stream.requests) == 1
+
+
+def test_non_empty_reply_after_tool_does_not_trigger_empty_nudge(env) -> None:
+    stream = FakeStream(
+        _call("list_files", {"path": "."}),
+        _text("All good"),
+    )
+    with patch("drove.headless.execute_tool", return_value="a.txt"):
+        result = _invoke(env, stream, "m", "-p", "list")
+    assert result.exit_code == 0, result.stderr
+    assert len(stream.requests) == 2
+    assert result.stdout == "All good\n"
+
+
+def test_parallel_read_batch_executes_concurrently_and_preserves_order(tmp_path: Path) -> None:
+    import threading
+
+    def tc(index: int, cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "kind": "tool_call",
+            "index": index,
+            "id": cid,
+            "name": name,
+            "arguments": json.dumps(args),
+        }
+
+    mixed_turn = [
+        tc(0, "r1", "read_file", {"path": "a.py"}),
+        tc(1, "r2", "search_files", {"content_query": "x"}),
+        tc(2, "w1", "write_file", {"path": "out.py", "content": "1"}),
+        tc(3, "r3", "read_file", {"path": "b.py"}),
+        tc(4, "r4", "list_files", {"path": "."}),
+        tc(5, "s1", "shell_execute", {"command": "pytest -q"}),
+    ]
+    stream = FakeStream(mixed_turn, _text("All done"))
+    stdout, stderr = io.StringIO(), io.StringIO()
+    run = HeadlessRun(
+        base_url="http://127.0.0.1:8080",
+        model="m",
+        task="inspect and edit",
+        sessions_dir=tmp_path / "sessions",
+        cwd=tmp_path,
+        skip_permissions=True,
+    )
+
+    first_batch_barrier = threading.Barrier(2, timeout=5)
+    second_batch_barrier = threading.Barrier(2, timeout=5)
+    lock = threading.Lock()
+    in_flight: set[str] = set()
+    overlaps: dict[str, set[str]] = {}
+    timeline: list[tuple[str, str]] = []
+
+    def fake_execute(name: str, arguments: str, **kwargs: Any) -> str:
+        args = json.loads(arguments)
+        label = (
+            "r1"
+            if name == "read_file" and args.get("path") == "a.py"
+            else "r2"
+            if name == "search_files"
+            else "w1"
+            if name == "write_file"
+            else "r3"
+            if name == "read_file" and args.get("path") == "b.py"
+            else "r4"
+            if name == "list_files"
+            else "s1"
+        )
+        with lock:
+            in_flight.add(label)
+            overlaps[label] = set(in_flight)
+            timeline.append(("start", label))
+        try:
+            if label in {"r1", "r2"}:
+                first_batch_barrier.wait()
+                if label == "r1":
+                    # Finish r1 after r2 to verify history still preserves call order.
+                    time.sleep(0.05)
+            elif label in {"r3", "r4"}:
+                second_batch_barrier.wait()
+                if label == "r3":
+                    time.sleep(0.05)
+            return f"result:{label}"
+        finally:
+            with lock:
+                in_flight.remove(label)
+                timeline.append(("end", label))
+
+    with (
+        patch("drove.headless.stream_chat_events", stream),
+        patch("drove.headless.execute_tool", fake_execute),
+    ):
+        code = asyncio.run(run_headless(run, stdout=stdout, stderr=stderr))
+
+    assert code == 0, stderr.getvalue()
+    assert stdout.getvalue() == "All done\n"
+    # Tool messages in the follow-up request must match the exact original call order.
+    tool_msgs = [m for m in stream.requests[1] if m["role"] == "tool"]
+    assert [(m["tool_call_id"], m["content"]) for m in tool_msgs] == [
+        ("r1", "result:r1"),
+        ("r2", "result:r2"),
+        ("w1", "result:w1"),
+        ("r3", "result:r3"),
+        ("r4", "result:r4"),
+        ("s1", "result:s1"),
+    ]
+    # Write and shell calls must never overlap with any other call.
+    assert overlaps["w1"] == {"w1"}
+    assert overlaps["s1"] == {"s1"}
+    # Ordering barriers: w1 starts after r1 & r2 end, and ends before r3 & r4 start.
+    end_r1 = timeline.index(("end", "r1"))
+    end_r2 = timeline.index(("end", "r2"))
+    start_w1 = timeline.index(("start", "w1"))
+    end_w1 = timeline.index(("end", "w1"))
+    start_r3 = timeline.index(("start", "r3"))
+    start_r4 = timeline.index(("start", "r4"))
+    end_r3 = timeline.index(("end", "r3"))
+    end_r4 = timeline.index(("end", "r4"))
+    start_s1 = timeline.index(("start", "s1"))
+    assert max(end_r1, end_r2) < start_w1
+    assert end_w1 < min(start_r3, start_r4)
+    assert max(end_r3, end_r4) < start_s1
+
+
+def test_interactive_read_approvals_stay_sequential(tmp_path: Path) -> None:
+    from drove.agent_loop import AgentLoop, AgentRun, _SilentOutput
+
+    work = tmp_path / "work"
+    work.mkdir()
+    outside_a = tmp_path / "outside_a.txt"
+    outside_b = tmp_path / "outside_b.txt"
+    outside_a.write_text("alpha")
+    outside_b.write_text("beta")
+
+    two_outside_reads = [
+        {
+            "kind": "tool_call",
+            "index": 0,
+            "id": "o1",
+            "name": "read_file",
+            "arguments": json.dumps({"path": str(outside_a)}),
+        },
+        {
+            "kind": "tool_call",
+            "index": 1,
+            "id": "o2",
+            "name": "read_file",
+            "arguments": json.dumps({"path": str(outside_b)}),
+        },
+    ]
+    stream = FakeStream(two_outside_reads, _text("Done"))
+    active_approvals = 0
+    max_concurrent_approvals = 0
+
+    async def approve(call: dict[str, str], decision: Any) -> str:
+        nonlocal active_approvals, max_concurrent_approvals
+        active_approvals += 1
+        max_concurrent_approvals = max(max_concurrent_approvals, active_approvals)
+        await asyncio.sleep(0.02)
+        active_approvals -= 1
+        return "once"
+
+    run = AgentRun(
+        base_url="http://127.0.0.1:8080",
+        model="m",
+        task="read outside",
+        sessions_dir=tmp_path / "sessions",
+        cwd=work,
+    )
+    agent = AgentLoop(run, _SilentOutput(), approve=approve, stream=stream)
+    # Inside-cwd read can parallelize; outside-cwd read needing prompt cannot.
+    assert agent._can_parallelize_read(
+        {"id": "i1", "name": "read_file", "arguments": json.dumps({"path": "local.txt"})}
+    )
+    assert not agent._can_parallelize_read(
+        {"id": "o1", "name": "read_file", "arguments": json.dumps({"path": str(outside_a)})}
+    )
+
+    asyncio.run(agent.prompt("read outside"))
+    assert max_concurrent_approvals == 1
+    tool_msgs = [m for m in stream.requests[1] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["o1", "o2"]
+    assert "alpha" in tool_msgs[0]["content"]
+    assert "beta" in tool_msgs[1]["content"]

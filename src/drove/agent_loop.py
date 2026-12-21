@@ -28,6 +28,7 @@ from drove.compaction import (
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.snapshots import SnapshotStore
 from drove.tool_policy import (
+    READ_TOOLS,
     WRITE_TOOLS,
     Decision,
     Grant,
@@ -67,6 +68,10 @@ HEADLESS_DENIED = (
     "--dangerously-skip-permissions. Continue without it."
 )
 _NOT_RUN = "Error: Tool not executed because the reply was stopped."
+_EMPTY_REPLY_NUDGE = (
+    "[Empty response] Your previous reply after the tool result was empty. "
+    "Continue the task or summarize what happened."
+)
 _PREVIEW_CHARS = 200
 
 
@@ -733,6 +738,15 @@ class AgentLoop:
             self.finish_tool_history(self)
             raise
 
+    def _can_parallelize_read(self, call: Call) -> bool:
+        """Only parallelize read-only calls that will not trigger an interactive approval prompt."""
+        if call["name"] not in READ_TOOLS:
+            return False
+        if self.approve is None or self.run.skip_permissions or self.policy.allow_all:
+            return True
+        server = self.external.server(call["name"]) if self.external else None
+        return not decide(call["name"], call["arguments"], self.policy, mcp_server=server).prompt
+
     def _can_run_shell(self) -> bool:
         if self.plan_mode:
             return False
@@ -779,6 +793,7 @@ class AgentLoop:
             stopped=lambda: self.interrupted,
             finished=lambda: self.stop_reason != "end_turn",
             can_run_shell=self._can_run_shell(),
+            can_parallelize=self._can_parallelize_read,
         )
         self.reply = self.record["content"]
 
@@ -793,15 +808,40 @@ class AgentLoop:
         stopped: Callable[[], bool],
         finished: Callable[[], bool],
         can_run_shell: bool = True,
+        can_parallelize: Callable[[Call], bool] | None = None,
     ) -> None:
         """Own call ordering, history and verification across all chat front ends."""
+
+        def parallel_read(call: Call) -> bool:
+            return (
+                can_parallelize is not None and call["name"] in READ_TOOLS and can_parallelize(call)
+            )
+
         nudged = False
+        empty_retried = False
         while True:
             calls = await reply()
             if finished():
                 commit()
                 return
             if not calls:
+                if (
+                    not empty_retried
+                    and not str(state.record.get("content") or "").strip()
+                    and state.history
+                    and state.history[-1].get("role") == "tool"
+                ):
+                    empty_retried = True
+                    state.history.append(
+                        {
+                            "role": "user",
+                            "content": _EMPTY_REPLY_NUDGE,
+                            "automated_check": True,
+                            RESTATED: True,
+                        }
+                    )
+                    await advance()
+                    continue
                 commit()
                 if nudged:
                     return
@@ -828,15 +868,66 @@ class AgentLoop:
                     for _, call in ordered
                 ]
                 commit()
-                for index, call in ordered:
+                pos = 0
+                while pos < len(ordered):
                     if stopped():
                         raise asyncio.CancelledError
-                    result, _ = await execute(index, call)
-                    state.history.append(
-                        {"role": "tool", "tool_call_id": call["id"], "content": cap_output(result)}
-                    )
-                    if stopped():
-                        raise asyncio.CancelledError
+                    if parallel_read(ordered[pos][1]):
+                        end = pos + 1
+                        while end < len(ordered) and parallel_read(ordered[end][1]):
+                            end += 1
+                        batch = ordered[pos:end]
+                        pos = end
+                    else:
+                        batch = [ordered[pos]]
+                        pos += 1
+                    if len(batch) == 1:
+                        index, call = batch[0]
+                        result, _ = await execute(index, call)
+                        state.history.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call["id"],
+                                "content": cap_output(result),
+                            }
+                        )
+                        if stopped():
+                            raise asyncio.CancelledError
+                    else:
+
+                        async def _run_call(index: int, call: Call) -> tuple[str, str]:
+                            return await execute(index, call)
+
+                        tasks: list[asyncio.Task[tuple[str, str]]] = [
+                            asyncio.create_task(_run_call(index, call)) for index, call in batch
+                        ]
+                        pending = asyncio.gather(*tasks, return_exceptions=True)
+                        while True:
+                            try:
+                                outcomes = await asyncio.shield(pending)
+                                break
+                            except asyncio.CancelledError:
+                                for task in tasks:
+                                    if not task.done():
+                                        task.cancel()
+                        first_error: BaseException | None = None
+                        for (_, call), outcome in zip(batch, outcomes, strict=True):
+                            if isinstance(outcome, BaseException):
+                                if first_error is None:
+                                    first_error = outcome
+                                continue
+                            result, _ = outcome
+                            state.history.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call["id"],
+                                    "content": cap_output(result),
+                                }
+                            )
+                        if first_error is not None:
+                            raise first_error
+                        if stopped():
+                            raise asyncio.CancelledError
             await advance()
 
 

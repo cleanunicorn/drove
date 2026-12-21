@@ -364,9 +364,9 @@ async def test_undo_restores_files_of_a_turn_compacted_on_its_first_request(
     async def stream(history, model=None):
         requests.append([dict(m) for m in history])
         step = len(requests)
-        if step == 4:
+        if step == 3:
             raise ContextOverflowError("Request failed (HTTP 400): too long.")
-        if step in (1, 5):
+        if step in (1, 4):
             yield write("new\n" if step == 1 else "newer\n")
         else:
             yield {"kind": "content", "chunk": "Done"}
@@ -401,11 +401,11 @@ async def test_review_actions_after_summary_keep_the_last_snapshot(tmp_path, wor
         yield {"kind": "content", "chunk": "Edited a.txt"}
 
     async with open_chat(tmp_path) as chat:
-        monkeypatch.setattr(chat, "_stream_chat", writes([]))
+        monkeypatch.setattr(chat, "_stream_chat", writes([], "a.py", "x = 1\n"))
         monkeypatch.setattr(chat, "_stream_summary", summary)
         await submit(chat, "/pane on")
         await submit(chat, "/tips off")
-        await submit(chat, "Edit a.txt")
+        await submit(chat, "Edit a.py")
         assert chat._last_files == 1
         turn_summary = messages(chat, "assistant")[-1].summary
         assert turn_summary is not None and "1 file changed" in turn_summary.text
@@ -420,7 +420,7 @@ async def test_review_actions_after_summary_keep_the_last_snapshot(tmp_path, wor
         await answer(chat, context, "")
 
         diff = await open_dialog(chat, "/diff", "diff")
-        assert "-old\n+new" in diff["Body"]
+        assert "+x = 1" in diff["Body"]
         await answer(chat, diff, "")
 
 
@@ -437,7 +437,7 @@ async def test_queued_turn_skips_redundant_workspace_scan(tmp_path, work, monkey
         chat._start_turn("write")
         chat._start_turn("write again")
         await idle(chat)
-        assert len(requests) == 6
+        assert len(requests) == 4
         snapshots = [
             m["snapshot"]
             for m in chat._history

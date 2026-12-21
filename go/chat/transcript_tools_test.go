@@ -125,3 +125,65 @@ func TestTranscriptExpandedToolIsHighlighted(t *testing.T) {
 		t.Fatalf("expanded read not highlighted: %q", view)
 	}
 }
+
+func TestDiffLexesOldAndNewSidesSeparately(t *testing.T) {
+	withTrueColor(t)
+	// The removed line opens a string that the added line does not, so lexing
+	// both together would color the context line after them as a string.
+	diff := "Diff (+1 -1):\n--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@\n-a = \"\"\"\n+a = 1\n b = 2"
+	styled := styleToolBody(diff, toolPalette)
+	if ansi.Strip(styled) != diff {
+		t.Fatalf("highlighting changed the text: %q", ansi.Strip(styled))
+	}
+	want := highlightCode("a = 1\nb = 2", "x.py", toolPalette)
+	if got := styledLine(t, styled, " b = 2"); got != tint(toolPalette.Muted, " ")+want[1] {
+		t.Fatalf("context line lexed with the old side:\n got %q\nwant %q", got, want[1])
+	}
+	old := highlightCode("a = \"\"\"\nb = 2", "x.py", toolPalette)
+	if got := styledLine(t, styled, "-a = \"\"\""); got != tint(toolPalette.Bad, "-")+old[0] {
+		t.Fatalf("removed line not lexed with the old side: %q", got)
+	}
+}
+
+func TestHighlightCodeIsCachedPerTheme(t *testing.T) {
+	withTrueColor(t)
+	src := "package main // cache probe"
+	first := highlightCode(src, "go", toolPalette)
+	key := highlightKey{src, "go", toolPalette, termenv.TrueColor}
+	highlights.Lock()
+	_, cached := highlights.done[key]
+	highlights.Unlock()
+	if first == nil || !cached {
+		t.Fatal("result not cached")
+	}
+	// Callers own the returned slice; changing it must not change the cache.
+	first[0] = "changed"
+	if again := highlightCode(src, "go", toolPalette); again[0] == "changed" {
+		t.Fatal("cache shares its slice with callers")
+	}
+	light := toolPalette
+	light.Dark, light.Background = false, "#ffffff"
+	if dark, other := highlightCode(src, "go", toolPalette), highlightCode(src, "go", light); dark[0] == other[0] {
+		t.Fatal("theme change reused the cached colors")
+	}
+	lipgloss.SetColorProfile(termenv.Ascii)
+	if highlightCode(src, "go", toolPalette) != nil {
+		t.Fatal("color profile change reused the cached colors")
+	}
+}
+
+func TestHighlightCodeKeepsRowsWhenLexerAddsNewline(t *testing.T) {
+	withTrueColor(t)
+	for _, src := range []string{"x := 1 // note", "x := 1 // note\n", "package main\n\nfunc f() {} // end"} {
+		lines := highlightCode(src, "go", toolPalette)
+		want := strings.Split(strings.TrimSuffix(src, "\n"), "\n")
+		if len(lines) != len(want) {
+			t.Fatalf("%q: got %d rows, want %d: %q", src, len(lines), len(want), lines)
+		}
+		for i := range want {
+			if ansi.Strip(lines[i]) != want[i] || !strings.Contains(lines[i], "\x1b[") {
+				t.Fatalf("%q row %d: %q", src, i, lines[i])
+			}
+		}
+	}
+}

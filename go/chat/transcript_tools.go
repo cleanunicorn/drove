@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 
 	glam "github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 // highlightCode colors src with the theme's Chroma style. language is a
@@ -16,6 +19,40 @@ import (
 // the terminal has no colors or highlighting would change the text, so callers
 // can always fall back to the plain lines.
 func highlightCode(src, language string, p Palette) []string {
+	key := highlightKey{src, language, p, lipgloss.ColorProfile()}
+	highlights.Lock()
+	lines, ok := highlights.done[key]
+	highlights.Unlock()
+	if !ok {
+		lines = highlightUncached(src, language, p)
+		highlights.Lock()
+		if len(highlights.done) >= maxHighlights {
+			clear(highlights.done)
+		}
+		highlights.done[key] = lines
+		highlights.Unlock()
+	}
+	return slices.Clone(lines)
+}
+
+// A running tool re-renders on every tick because its title shows the elapsed
+// time, while its arguments and diff stay the same. Remember recent results so
+// the same source is lexed once per theme. Sources are capped by the tool
+// output limit, so the cache stays within a few megabytes.
+const maxHighlights = 64
+
+type highlightKey struct {
+	src, language string
+	palette       Palette
+	profile       termenv.Profile
+}
+
+var highlights = struct {
+	sync.Mutex
+	done map[highlightKey][]string
+}{done: make(map[highlightKey][]string)}
+
+func highlightUncached(src, language string, p Palette) []string {
 	options := markdownOptions(0, p)
 	if options.Styles.CodeBlock.Theme == "" || strings.TrimSpace(src) == "" {
 		return nil
@@ -28,15 +65,15 @@ func highlightCode(src, language string, p Palette) []string {
 		return nil
 	}
 	highlighted := styledMarkdown(out.String())
-	if ansi.Strip(highlighted) != src {
+	// Some lexers end a line comment with its newline and add one when the
+	// source lacks it ("x // note" in Go). Accept that extra newline only.
+	if plain := ansi.Strip(highlighted); plain != src && plain != src+"\n" {
 		return nil
 	}
-	lines := strings.Split(highlighted, "\n")
-	if strings.HasSuffix(src, "\n") {
-		// A highlighter may append a style reset after the final newline.
-		lines = lines[:len(lines)-1]
-	}
-	return lines
+	// Keep one row per source line. A highlighter may append a style reset
+	// after the final newline, which only ends the last row's colors.
+	rows := strings.Count(strings.TrimSuffix(src, "\n"), "\n") + 1
+	return strings.Split(highlighted, "\n")[:rows]
 }
 
 // A read_file result line: "12| code".
@@ -101,8 +138,9 @@ func toolFile(arguments string) string {
 
 // styleDiff colors a unified diff in place. Headers are bold, hunks use the
 // accent, and each changed or context line keeps its code highlighted after a
-// colored marker. Old and new lines are lexed together, which is close enough
-// for display and keeps multi-line strings and comments in step.
+// colored marker. The old side (context and removed lines) and the new side
+// (context and added lines) are each lexed as one source, so a change that
+// opens or closes a string or comment colors each side as its own file would.
 func styleDiff(lines []string, file string, p Palette) {
 	if file == "" {
 		for _, line := range lines {
@@ -116,7 +154,11 @@ func styleDiff(lines []string, file string, p Palette) {
 			}
 		}
 	}
-	var code []string
+	// Each side lists the rows it shows, in order.
+	var old, updated struct {
+		code []string
+		rows []int
+	}
 	var rows []int
 	inHunk := false
 	for i, line := range lines {
@@ -128,17 +170,32 @@ func styleDiff(lines []string, file string, p Palette) {
 		case !inHunk && (strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "--- ")):
 			lines[i] = lipgloss.NewStyle().Bold(true).Foreground(p.Muted).Render(line)
 		case strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, " "):
-			code = append(code, line[1:])
 			rows = append(rows, i)
+			if line[0] != '+' {
+				old.code, old.rows = append(old.code, line[1:]), append(old.rows, i)
+			}
+			if line[0] != '-' {
+				updated.code, updated.rows = append(updated.code, line[1:]), append(updated.rows, i)
+			}
 		default:
 			lines[i] = tint(p.Muted, line) // "… (+N more diff lines)", "\ No newline at end of file"
 		}
 	}
-	var styled []string
+	// Removed lines take the old side's colors; added and context lines the new side's.
+	styled := make(map[int]string, len(rows))
 	if file != "" {
-		styled = highlightCode(strings.Join(code, "\n"), file, p)
+		for _, side := range []struct {
+			code []string
+			rows []int
+		}{old, updated} {
+			if out := highlightCode(strings.Join(side.code, "\n"), file, p); len(out) == len(side.rows) {
+				for k, i := range side.rows {
+					styled[i] = out[k]
+				}
+			}
+		}
 	}
-	for k, i := range rows {
+	for _, i := range rows {
 		marker, color := lines[i][:1], p.Muted
 		switch marker {
 		case "+":
@@ -146,12 +203,9 @@ func styleDiff(lines []string, file string, p Palette) {
 		case "-":
 			color = p.Bad
 		}
-		switch {
-		case len(styled) == len(rows):
-			lines[i] = tint(color, marker) + styled[k]
-		case marker == " ":
-			lines[i] = tint(p.Muted, lines[i])
-		default:
+		if code, ok := styled[i]; ok {
+			lines[i] = tint(color, marker) + code
+		} else {
 			lines[i] = tint(color, lines[i])
 		}
 	}

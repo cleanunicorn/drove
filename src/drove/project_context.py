@@ -39,9 +39,10 @@ CODING_GUIDELINES = "\n".join(
         "- If the task is ambiguous in a way that changes the result, ask before editing.",
         "",
         (
-            "- Locate before reading: use `search_files` (regex/text with line numbers) or"
-            " `list_files` to pinpoint files and line ranges, then `read_file` with"
-            " `start_line`/`end_line` around the target."
+            "- Locate before reading: prefer `search_files` (regex/text with line numbers),"
+            " `list_files`, and `read_file` (with `start_line`/`end_line`) over `shell_execute`"
+            " (`rg`/`grep`/`find`/`cat`), and batch independent read-only calls in one turn to"
+            " avoid redundant round-trips."
         ),
         (
             "- Read before editing: always inspect the relevant lines of an existing file with"
@@ -61,7 +62,8 @@ CODING_GUIDELINES = "\n".join(
         ),
         (
             "- Verify changes: after editing code, run focused tests, typechecks, or linters via"
-            " `shell_execute` when permitted, and fix regressions before concluding."
+            " `shell_execute` when permitted (pass `workdir` instead of `cd <path> && ...`), and"
+            " fix regressions before concluding."
         ),
         (
             "- Safe workspace hygiene: match existing project style, avoid unrelated edits, and"

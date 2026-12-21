@@ -222,8 +222,8 @@ func (t *Transcript) render(e Entry, expanded bool) renderedEntry {
 	if isTool(e) {
 		r.toggle = 0
 		title(toolTitle(sign+heading, width), color)
-		if expanded {
-			body(e.Body)
+		if expanded && e.Body != "" {
+			r.lines = append(r.lines, transcriptLines(styleToolBody(clean(e.Body), p), width)...)
 		}
 		if !expanded || !strings.Contains(e.Body, e.Tail) {
 			body(e.Tail)

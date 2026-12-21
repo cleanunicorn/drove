@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Syntax-highlighted expanded tool calls in `drove chat`: `edit_file` and
+  `write_file` diffs (colored `+`/`-` markers, code lexed by the file's
+  language), numbered `read_file` results, and `$ command` lines, using the
+  same theme-aware Chroma styles as code blocks in replies.
+
 ## v0.51.0 (2026-12-20)
 
 ### Added

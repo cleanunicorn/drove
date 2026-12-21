@@ -1141,6 +1141,9 @@ failed tests are reported separately. Any unsolved task exits nonzero.
 Assistant replies render Markdown headings, lists and highlighted code blocks while
 streaming and when a saved session is resumed. User messages, reasoning, errors and
 system notes remain literal text. Links are displayed without opening a browser.
+Expanded tool calls highlight `edit_file`/`write_file` diffs (green `+` and red `-`
+markers, code colored by the file's language), numbered `read_file` results and the
+`$ command` of shell calls; other tool output stays literal.
 
 Tab to a message, then press **Ctrl+Y** to copy its original text (including Markdown
 source), or **Ctrl+B** to choose a code block with the arrow keys and Enter. The code

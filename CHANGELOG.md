@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.52.0 (2026-12-21)
+
 ### Added
 
 - Syntax-highlighted expanded tool calls in `drove chat`: `edit_file` and

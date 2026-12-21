@@ -43,6 +43,9 @@ TOOL_ARGUMENTS_PREVIEW = 500
 CHARS_PER_TOKEN = 4
 # A mid-turn summary must replace at least this share of the history's characters.
 MIN_SUMMARY_SHARE = 0.25
+# Minimum share of the context window that automatic masking must reclaim below
+# summary_limit, so KV-cache invalidation happens in substantial batches.
+MIN_AUTO_MASK_SHARE = 0.10
 
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
@@ -466,10 +469,10 @@ def automatic_mask(
     masked, saved = mask_old_observations(history)
     if saved <= 0 or current - saved >= summary_limit:
         return None
-    # Below summary_limit, require masking to either drop below mask_limit or save a
-    # meaningful batch so we do not bust the KV cache on every single tool step.
+    # Below summary_limit, always require masking to reclaim a meaningful batch so we do
+    # not bust the prefix KV cache on every few tool steps while hovering near mask_limit.
     if current < summary_limit:
-        min_batch = max(1, int(0.05 * total))
-        if current - saved >= mask_limit and saved < min_batch:
+        min_batch = max(1, int(MIN_AUTO_MASK_SHARE * total))
+        if saved < min_batch:
             return None
     return masked

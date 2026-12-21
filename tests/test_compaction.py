@@ -702,14 +702,41 @@ def test_verification_prompt_preserves_the_original_turn_when_compacting():
 def test_automatic_mask_avoids_single_observation_thrashing_below_summary_threshold():
     from drove.compaction import automatic_mask
 
-    # 1 old observation saving ~100 tokens (< 5% of 10,000 = 500) while staying above 70%
-    # should not thrash the prefix KV cache below the 85% summary limit.
+    # 1 old observation saving ~105 tokens (< 10% of 10,000 = 1,000) should not thrash
+    # the prefix KV cache below the 85% summary limit — even when hovering just above the
+    # 70% mask_limit where masking would drop current - saved back below 70%.
     history = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 500} for i in range(7)] + [
         {"role": "assistant", "content": "working"}
     ]
+    assert automatic_mask(history, 7050, 10000, 0.85) is None
     assert automatic_mask(history, 7500, 10000, 0.85) is None
-    # Once at the summary threshold, even a small mask is taken to avoid LLM summarization.
+    # Once at the summary threshold, even a small mask is taken to avoid LLM summarization
+    # as long as it brings the request below summary_limit.
     assert automatic_mask(history, 8500, 10000, 0.85) is not None
+    # If the small mask cannot bring current below summary_limit, return None so summary runs.
+    assert automatic_mask(history, 8700, 10000, 0.85) is None
+
+
+def test_automatic_mask_triggers_once_savings_reach_min_batch():
+    from drove.compaction import automatic_mask, mask_old_observations
+
+    # Build a history with 2 old bulky observations plus 6 recent ones.
+    # Each old observation of 2,100 chars saves ~505 tokens (~1,010 total >= 10% of 10,000).
+    small_history = [
+        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(7)
+    ] + [{"role": "assistant", "content": "working"}]
+    _, small_saved = mask_old_observations(small_history)
+    assert small_saved < 1000
+    assert automatic_mask(small_history, 7100, 10000, 0.85) is None
+
+    batch_history = [
+        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(8)
+    ] + [{"role": "assistant", "content": "working"}]
+    _, batch_saved = mask_old_observations(batch_history)
+    assert batch_saved >= 1000
+    masked = automatic_mask(batch_history, 7100, 10000, 0.85)
+    assert masked is not None
+    assert masked.archived == batch_history[:2]
 
 
 def test_worth_summarising_ignores_stripped_prior_turn_thinking():

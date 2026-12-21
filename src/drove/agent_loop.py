@@ -67,6 +67,10 @@ HEADLESS_DENIED = (
     "--dangerously-skip-permissions. Continue without it."
 )
 _NOT_RUN = "Error: Tool not executed because the reply was stopped."
+_EMPTY_REPLY_NUDGE = (
+    "[Empty response] Your previous reply after the tool result was empty. "
+    "Continue the task or summarize what happened."
+)
 _PREVIEW_CHARS = 200
 
 
@@ -796,12 +800,30 @@ class AgentLoop:
     ) -> None:
         """Own call ordering, history and verification across all chat front ends."""
         nudged = False
+        empty_retried = False
         while True:
             calls = await reply()
             if finished():
                 commit()
                 return
             if not calls:
+                if (
+                    not empty_retried
+                    and not str(state.record.get("content") or "").strip()
+                    and state.history
+                    and state.history[-1].get("role") == "tool"
+                ):
+                    empty_retried = True
+                    state.history.append(
+                        {
+                            "role": "user",
+                            "content": _EMPTY_REPLY_NUDGE,
+                            "automated_check": True,
+                            RESTATED: True,
+                        }
+                    )
+                    await advance()
+                    continue
                 commit()
                 if nudged:
                     return

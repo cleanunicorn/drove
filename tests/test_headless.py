@@ -882,3 +882,60 @@ def test_explore_codebase_error_returns_tool_failure_without_crashing_parent(env
     result = _invoke(env, flaky_stream, "m", "-p", "find main")
     assert result.exit_code == 0, result.stderr
     assert result.stdout == "Recovered after explore failure.\n"
+
+
+def test_empty_reply_after_tool_retries_once_and_recovers(env) -> None:
+    stream = FakeStream(
+        _call("list_files", {"path": "."}),
+        [],
+        _text("Recovered answer"),
+    )
+    with patch("drove.headless.execute_tool", return_value="a.txt"):
+        result = _invoke(env, stream, "m", "-p", "list")
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == "Recovered answer\n"
+    assert len(stream.requests) == 3
+    nudge = stream.requests[2][-1]
+    assert nudge["role"] == "user"
+    assert nudge["content"].startswith("[Empty response]")
+    assert nudge["automated_check"] is True
+    assert nudge["restated"] is True
+    # No empty assistant message committed between the tool result and the nudge.
+    assert stream.requests[2][-2]["role"] == "tool"
+    session = latest_session(env["sessions"], "m")
+    assert session is not None
+    assistant_msgs = [m for m in session.messages if m["role"] == "assistant"]
+    assert all(m.get("content") or m.get("tool_calls") for m in assistant_msgs)
+    assert session.messages[-1]["content"] == "Recovered answer"
+
+
+def test_empty_reply_after_tool_stops_after_one_retry(env) -> None:
+    stream = FakeStream(
+        _call("list_files", {"path": "."}),
+        [{"kind": "content", "chunk": "   \n"}],
+        [],
+    )
+    with patch("drove.headless.execute_tool", return_value="a.txt"):
+        result = _invoke(env, stream, "m", "-p", "list")
+    assert result.exit_code == 0, result.stderr
+    assert len(stream.requests) == 3
+    assert stream.requests[2][-1]["content"].startswith("[Empty response]")
+
+
+def test_empty_reply_not_after_tool_does_not_retry(env) -> None:
+    stream = FakeStream([])
+    result = _invoke(env, stream, "m", "-p", "hello")
+    assert result.exit_code == 0, result.stderr
+    assert len(stream.requests) == 1
+
+
+def test_non_empty_reply_after_tool_does_not_trigger_empty_nudge(env) -> None:
+    stream = FakeStream(
+        _call("list_files", {"path": "."}),
+        _text("All good"),
+    )
+    with patch("drove.headless.execute_tool", return_value="a.txt"):
+        result = _invoke(env, stream, "m", "-p", "list")
+    assert result.exit_code == 0, result.stderr
+    assert len(stream.requests) == 2
+    assert result.stdout == "All good\n"

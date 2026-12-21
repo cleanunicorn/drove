@@ -308,7 +308,7 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 	if title == "" {
 		title = "New conversation"
 	}
-	link(command("/rename"), func() { add(panelTruncate(title, 2*w), p.Text, true) })
+	link(Action{Kind: "prepare", Value: "/rename "}, func() { add(panelTruncate(title, 2*w), p.Text, true) })
 	if s.Location != "" {
 		add(panelTruncate(panelLine(s.Location), w), p.Muted, false)
 	}
@@ -503,7 +503,7 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 			toolColor = p.Bad
 		}
 		if heading("tools", "Tools", panelPlural(stats.Calls, "call"), toolColor) {
-			link(Action{Kind: "tools"}, func() {
+			link(Action{Kind: "tools", Value: "expand"}, func() {
 				if stats.Timed > 0 {
 					pair("Total time", panelDuration(float64(stats.TotalMS)), p.Text)
 					avg := panelDuration(float64(stats.TotalMS) / float64(stats.Timed))

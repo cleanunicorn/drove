@@ -519,3 +519,28 @@ func TestPaneLinkOpensPalettePage(t *testing.T) {
 		t.Fatal("palette opened over a dialog")
 	}
 }
+
+func TestPaneTitlePreparesRename(t *testing.T) {
+	var sent bytes.Buffer
+	m := &client{width: 140, height: 24, writer: json.NewEncoder(&sent)}
+	f := chatFrame()
+	f.ShowPane = true
+	m.apply(f)
+	m.View()
+	handled, action := m.sidebar.Click(0)
+	if !handled {
+		t.Fatal("title was not clickable")
+	}
+	m.dispatch(action)
+	if got := m.composer.Text(); got != "/rename " {
+		t.Fatalf("rename draft = %q", got)
+	}
+	m.composer.SetText("unfinished message")
+	m.dispatch(action)
+	if got := m.composer.Text(); got != "unfinished message" {
+		t.Fatalf("overwrote draft with %q", got)
+	}
+	if sent.Len() != 0 {
+		t.Fatalf("sent command before entering a name: %s", sent.String())
+	}
+}

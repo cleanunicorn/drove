@@ -334,7 +334,7 @@ class GoChat(ChatApp):
                 self._queue_paused = True
             self.action_stop_generation()
         elif kind == "tools":
-            self._tool_output_expanded = not self._tool_output_expanded
+            self._tool_output_expanded = value == "expand" or not self._tool_output_expanded
         elif kind == "pane":
             self.action_toggle_pane()
         elif kind == "history":

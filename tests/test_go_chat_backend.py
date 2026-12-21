@@ -416,6 +416,16 @@ async def test_permission_dialog_stale_answers_and_new_conversation_reset(runnin
         assert not (await submit(chat, "/new"))["Pane"]["allow_all"]
 
 
+async def test_pane_expands_tools_without_toggling(running):
+    async with running() as chat:
+        assert not chat.frame()["Tools"]
+        for _ in range(2):
+            await chat.handle({"Kind": "tools", "Value": "expand"})
+            assert chat.frame()["Tools"]
+        await chat.handle({"Kind": "tools"})
+        assert not chat.frame()["Tools"]
+
+
 async def test_theme_reasoning_and_pane_settings_survive_relaunch(running, tmp_path):
     async with running() as chat:
         dialog = await open_dialog(chat, "/theme", "theme")

@@ -10,7 +10,7 @@
   `/context`, Last request and the warning count open `/info`, Failed tools
   jump to the previous failure, Tools opens the output view, In context opens
   the conversation outline, the token figures open the live dashboard, and the
-  title opens `/rename`. Clickable labels are underlined.
+  title prepares `/rename` in the composer. Clickable labels are underlined.
 
 ## v0.51.0 (2026-12-20)
 

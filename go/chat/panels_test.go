@@ -409,7 +409,7 @@ func TestPlanDialogRenderingAndBounds(t *testing.T) {
 func TestPaneRowsOpenTheirViews(t *testing.T) {
 	var s PaneState
 	if err := json.Unmarshal([]byte(`{"context_used":500,"context_total":1000,"threshold":0.85,
-	"generated":"12 tok","speed":"4 tok/s","tool_stats":{"calls":2,"failed":1},
+	"generated":"12 tok","speed":"4 tok/s","tool_stats":{"calls":2,"failed":1,"timed":1},
 	"last_reply_at":"12:34:56","outcome":"Ended","turns":1,"messages":2,"warnings":1,
 	"files":3,"snapshots":true,"allow_all":true,"title":"Click check"}`), &s); err != nil {
 		t.Fatal(err)
@@ -428,7 +428,8 @@ func TestPaneRowsOpenTheirViews(t *testing.T) {
 	for _, tc := range []struct {
 		needle, kind, value string
 	}{
-		{"Click check", "command", "/rename"},
+		{"Click check", "prepare", "/rename "},
+		{"Total time", "tools", "expand"},
 		{"500 / 1,000", "command", "/context"},
 		{"Auto-compact", "command", "/context"},
 		{"12:34:56", "command", "/info"},

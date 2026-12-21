@@ -213,6 +213,11 @@ func (m *client) dispatch(a Action) tea.Cmd {
 	case "palette":
 		m.openMenu()
 		return nil
+	case "prepare":
+		if m.paste.active() || m.frame.Dialog != nil || m.transcript.Capturing() {
+			return nil
+		}
+		return m.dispatch(m.chooseItem(a))
 	case "open-page":
 		// The side pane links straight to a palette page such as Checkpoints.
 		m.openMenu()

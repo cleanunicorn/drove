@@ -1020,6 +1020,14 @@ def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
     return target.resolve()
 
 
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI CSI and OSC escape sequences from command output."""
+    return _ANSI_RE.sub("", text)
+
+
 def _shell_execute(
     args: dict[str, Any], context: ToolContext, on_output: OutputCallback | None = None
 ) -> str:
@@ -1042,14 +1050,19 @@ def _shell_execute(
                 command, timeout, seen, run_cwd, context.stop
             )
         except CommandStopped:
-            partial = (seen.text() or "(no output)") + seen.log_note()
+            partial = (_strip_ansi(seen.text()) or "(no output)") + seen.log_note()
             return ToolStopped(f"Error: the user stopped the command.\nOutput so far:\n{partial}")
         except subprocess.TimeoutExpired:
-            return ToolFailure(
-                f"Error: command timed out after {timeout:g} seconds" + seen.log_note()
-            )
+            partial = _strip_ansi(seen.text())
+            note = seen.log_note()
+            msg = f"Error: command timed out after {timeout:g} seconds"
+            if partial:
+                msg += f"\nOutput so far:\n{partial}"
+            return ToolFailure(msg + note)
         except Exception as e:
             return ToolFailure(f"Error executing command: {e}" + seen.log_note())
+        stdout = _strip_ansi(stdout)
+        stderr = _strip_ansi(stderr)
         output = f"STDOUT:\n{cap_middle_output(stdout, _STDOUT_LIMIT)}"
         if stderr:
             output += f"\nSTDERR:\n{cap_middle_output(stderr, _STDERR_LIMIT)}"
@@ -1270,19 +1283,20 @@ def _run_background(
         stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
         update = {
             "status": "finished",
-            "output": cap_middle_output(stdout, _STDOUT_LIMIT),
-            "error": cap_middle_output(stderr, _STDERR_LIMIT),
+            "output": cap_middle_output(_strip_ansi(stdout), _STDOUT_LIMIT),
+            "error": cap_middle_output(_strip_ansi(stderr), _STDERR_LIMIT),
             "returncode": returncode,
         }
     except CommandStopped:
         update = {
             "status": "stopped",
-            "output": seen.text(),
+            "output": _strip_ansi(seen.text()),
             "error": "Error: the user stopped the command",
         }
     except subprocess.TimeoutExpired:
         update = {
             "status": "timed out",
+            "output": _strip_ansi(seen.text()),
             "error": f"Error: command timed out after {timeout:g} seconds",
         }
     except Exception as e:
@@ -1348,7 +1362,12 @@ def _run_streaming(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
-        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        env={
+            **os.environ,
+            "PYTHONUNBUFFERED": "1",
+            "NO_COLOR": "1",
+            "FORCE_COLOR": "0",
+        },
     )
     assert proc.stdout is not None and proc.stderr is not None
     streams: dict[IO[bytes], _BoundedHeadTail] = {

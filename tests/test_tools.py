@@ -1503,3 +1503,46 @@ def test_tools_reject_nul_bytes_in_path_and_workdir(tmp_path: Path) -> None:
     )
     assert isinstance(r1, ToolFailure) and "NUL" in r1
     assert isinstance(r2, ToolFailure) and "NUL" in r2
+
+
+def test_timeout_includes_partial_output_and_strips_ansi() -> None:
+    code = (
+        "import sys, time\n"
+        "sys.stdout.write('\\x1b[32mstep 1 ok\\x1b[0m\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('\\x1b[31mwaiting...\\x1b[0m\\n'); sys.stderr.flush()\n"
+        "time.sleep(30)\n"
+    )
+    started = time.monotonic()
+    result = _shell(_python(code), timeout=1)
+
+    assert time.monotonic() - started < 5
+    assert isinstance(result, ToolFailure)
+    assert result.startswith("Error: command timed out after 1 seconds\nOutput so far:\n")
+    assert "step 1 ok" in result
+    assert "waiting..." in result
+    assert "\x1b" not in result
+
+
+def test_shell_execute_strips_ansi_from_stdout_and_stderr() -> None:
+    code = (
+        "import sys\n"
+        "sys.stdout.write('\\x1b[1;32mred\\x1b[0m \\x1b]0;win\\x07"
+        "\\x1b]8;;https://example.com\\x1b\\\\link\\x1b]8;;\\x1b\\\\\\x1b[?25h\\n')\n"
+        "sys.stderr.write('\\x1b[31mwarn\\x1b[0m\\n')\n"
+    )
+    result = _shell(_python(code))
+
+    assert not isinstance(result, ToolFailure)
+    assert result == "STDOUT:\nred link\n\nSTDERR:\nwarn\n\nReturn code: 0"
+    assert "\x1b" not in result
+
+
+def test_shell_execute_sets_no_color_and_force_color_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    code = "import os; print(os.environ.get('NO_COLOR'), os.environ.get('FORCE_COLOR'))"
+
+    result = _shell(_python(code))
+
+    assert not isinstance(result, ToolFailure)
+    assert result == "STDOUT:\n1 0\n\nReturn code: 0"

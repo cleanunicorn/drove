@@ -814,9 +814,7 @@ class AgentLoop:
 
         def parallel_read(call: Call) -> bool:
             return (
-                can_parallelize is not None
-                and call["name"] in READ_TOOLS
-                and can_parallelize(call)
+                can_parallelize is not None and call["name"] in READ_TOOLS and can_parallelize(call)
             )
 
         nudged = False
@@ -896,7 +894,13 @@ class AgentLoop:
                         if stopped():
                             raise asyncio.CancelledError
                     else:
-                        tasks = [asyncio.create_task(execute(index, call)) for index, call in batch]
+
+                        async def _run_call(index: int, call: Call) -> tuple[str, str]:
+                            return await execute(index, call)
+
+                        tasks: list[asyncio.Task[tuple[str, str]]] = [
+                            asyncio.create_task(_run_call(index, call)) for index, call in batch
+                        ]
                         pending = asyncio.gather(*tasks, return_exceptions=True)
                         while True:
                             try:

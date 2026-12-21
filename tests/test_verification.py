@@ -26,9 +26,7 @@ from drove.verification import TurnVerification
         "LICENSE-MIT",
     ],
 )
-async def test_non_code_edits_do_not_trigger_verification(
-    tmp_path: Path, filename: str
-) -> None:
+async def test_non_code_edits_do_not_trigger_verification(tmp_path: Path, filename: str) -> None:
     target = tmp_path / filename
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("hello\n")
@@ -61,9 +59,7 @@ async def test_non_code_edits_do_not_trigger_verification(
         ("Makefile", "all:\n\t@true\n"),
     ],
 )
-async def test_code_edits_trigger_verification(
-    tmp_path: Path, filename: str, content: str
-) -> None:
+async def test_code_edits_trigger_verification(tmp_path: Path, filename: str, content: str) -> None:
     target = tmp_path / filename
     target.write_text(content)
 

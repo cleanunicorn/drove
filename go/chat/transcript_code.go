@@ -7,7 +7,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
-	glam "github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/cellbuf"
@@ -181,22 +180,9 @@ func (t *Transcript) viewerMouse(m tea.MouseMsg) Action {
 // Glamour margins and wrapping, leaving those to the viewport.
 func (v *codeViewer) highlight(p Palette) {
 	src := strings.ReplaceAll(clean(v.block.code), "\t", "    ")
-	trailingNewline := strings.HasSuffix(src, "\n")
-	options := markdownOptions(0, p)
-	options.Styles.CodeBlock.Indent, options.Styles.CodeBlock.Margin = nil, nil
-	options.Styles.CodeBlock.BlockPrefix, options.Styles.CodeBlock.BlockSuffix = "", ""
-	elem := glam.CodeBlockElement{Code: src, Language: panelLine(v.block.language)}
-	var out strings.Builder
-	if options.Styles.CodeBlock.Theme != "" && elem.Render(&out, glam.NewRenderContext(options)) == nil {
-		highlighted := styledMarkdown(out.String())
-		if ansi.Strip(highlighted) == src {
-			src = highlighted
-		}
-	}
-	v.styled = strings.Split(src, "\n")
-	if trailingNewline {
-		// A highlighter may append a style reset after the final newline.
-		v.styled = v.styled[:len(v.styled)-1]
+	v.styled = highlightCode(src, v.block.language, p)
+	if v.styled == nil {
+		v.styled = strings.Split(strings.TrimSuffix(src, "\n"), "\n")
 	}
 	v.palette = p
 }

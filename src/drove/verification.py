@@ -60,6 +60,7 @@ def _verification_command(call: dict[str, str]) -> bool:
 class TurnVerification:
     touched: set[Path] = field(default_factory=set)
     needs_check: bool = False
+    outcome: str = "not_run"
 
     async def execute(
         self,
@@ -76,16 +77,20 @@ class TurnVerification:
                 if path is not None and _needs_verification(path):
                     self.touched.add(path)
                     self.needs_check = True
+                    self.outcome = "unverified"
             return result
         if _verification_command(call):
             result = await run()
             # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
-            if (
-                not isinstance(result, ToolFailure)
-                or "\nReturn code:" in result
-                or "timed out after" in result
-            ):
-                self.needs_check = False
+            if not isinstance(result, ToolFailure):
+                self.outcome = "passed"
+            elif result.startswith("Error: command timed out after "):
+                self.outcome = "inconclusive"
+            elif re.search(r"\nReturn code: -?\d+\Z", result):
+                self.outcome = "failed"
+            else:
+                return result
+            self.needs_check = False
             return result
         if self.needs_check or snapshots is None or snapshots.disabled:
             return await run()
@@ -98,6 +103,8 @@ class TurnVerification:
             self.needs_check = before != await asyncio.to_thread(snapshots.workspace_version)
         except SnapshotError, OSError:
             pass
+        if self.needs_check:
+            self.outcome = "unverified"
         return result
 
     async def reminder(self, *, can_run_shell: bool = True) -> str | None:
@@ -109,6 +116,11 @@ class TurnVerification:
             )
             if errors:
                 return "[Automated syntax check] " + " ".join(errors)
+        if self.outcome in {"failed", "inconclusive"} and can_run_shell:
+            return (
+                f"[Verification] Last check was {self.outcome}. Diagnose and rerun if appropriate "
+                "or report what remains unresolved."
+            )
         if self.needs_check and can_run_shell:
             return (
                 "[Verification] Files changed without a subsequent check. "

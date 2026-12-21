@@ -96,6 +96,8 @@ async def run_headless(
     status, code, message = "success", EXIT_OK, None
     try:
         await agent.prompt(run.task)
+        if agent.paused:
+            status, code, message = "error", EXIT_ERROR, agent.reply
     except asyncio.CancelledError, KeyboardInterrupt:
         status, code, message = "interrupted", EXIT_INTERRUPTED, "Interrupted."
         stop_background_tasks()  # in their own process groups, they would outlive the run

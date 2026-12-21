@@ -111,8 +111,29 @@ async def test_timed_out_verification_command_clears_needs_check(tmp_path: Path)
 
     # A timed-out verification command clears needs_check.
     async def timed_out() -> str:
-        return ToolFailure("Error: command timed out after 120 seconds")
+        return ToolFailure(
+            "Error: command timed out after 120 seconds\nOutput so far:\nReturn code: 0"
+        )
 
     await verification.execute(test_call, timed_out, tmp_path, snapshots=None)
     assert not verification.needs_check
+    assert verification.outcome == "inconclusive"
+    assert "inconclusive" in (await verification.reminder() or "")
+
+
+async def test_failed_check_then_success(tmp_path):
+    verification = TurnVerification()
+    call = {"name": "shell_execute", "arguments": json.dumps({"command": "pytest"})}
+
+    async def fail():
+        return ToolFailure("STDOUT:\nfailed\nReturn code: 1")
+
+    async def passed():
+        return "STDOUT:\nok\nReturn code: 0"
+
+    await verification.execute(call, fail, tmp_path, None)
+    assert verification.outcome == "failed"
+    assert "failed" in (await verification.reminder() or "")
+    await verification.execute(call, passed, tmp_path, None)
+    assert verification.outcome == "passed"
     assert await verification.reminder() is None

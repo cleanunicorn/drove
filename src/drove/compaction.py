@@ -109,9 +109,9 @@ def _outgoing_call(call: Any) -> Any:
 
 def _without_tool_runs(message: dict[str, Any]) -> dict[str, Any]:
     """Local execution metadata belongs neither in the prompt nor its size estimate."""
-    if "tool_runs" not in message:
+    if "tool_runs" not in message and "progress" not in message:
         return message
-    return {k: v for k, v in message.items() if k != "tool_runs"}
+    return {k: v for k, v in message.items() if k not in {"tool_runs", "progress"}}
 
 
 def outgoing_message(message: dict[str, Any], *, keep_thinking: bool = False) -> dict[str, Any]:
@@ -145,10 +145,34 @@ def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for index, msg in enumerate(messages):
         if msg.get("role") == "user" and not msg.get("automated_check"):
             last_user = index
-    return [
-        outgoing_message(msg, keep_thinking=last_user >= 0 and index > last_user)
-        for index, msg in enumerate(messages)
-    ]
+    outgoing = []
+    visible: set[str] = set()
+    for index, msg in enumerate(messages):
+        item = outgoing_message(msg, keep_thinking=last_user >= 0 and index > last_user)
+        if msg.get("role") == "user" and not msg.get("automated_check"):
+            visible.clear()
+        if msg.get("role") == "tool":
+            content = _prompt_result(msg, visible)
+            if content != msg.get("content"):
+                item = {**item, "content": content}
+        outgoing.append(item)
+    return outgoing
+
+
+def _prompt_result(message: dict[str, Any], visible: set[str]) -> str:
+    """Only point to a full result that survived the latest compaction."""
+    content = message.get("content", "")
+    if not isinstance(content, str):
+        return ""
+    progress = message.get("progress", {})
+    notice = str(progress.get("notice", ""))
+    if is_masked_tool_output(content):
+        return content + notice
+    if len(content) > 100 and progress.get("repeat_read") and content in visible:
+        content = "[Unchanged. See prior read_file result or request a narrower range.]"
+    else:
+        visible.add(content)
+    return content + notice
 
 
 def _start(history: list[dict[str, Any]]) -> int:
@@ -237,11 +261,14 @@ def pending_tokens(history: list[dict[str, Any]]) -> int:
     They were appended after the endpoint last reported usage, so it has not counted
     them; about four characters make a token.
     """
-    pending = 0
-    for message in reversed(history):
-        if message.get("role") != "tool":
-            break
-        pending += len(content_text(message.get("content")))
+    start = len(history)
+    while start and history[start - 1].get("role") == "tool":
+        start -= 1
+    pending_messages = history[start:]
+    if any(m.get("progress") for m in pending_messages):
+        # Count references and checkpoint notices as the endpoint sees them.
+        pending_messages = outgoing_messages(history)[start:]
+    pending = sum(len(content_text(m.get("content"))) for m in pending_messages)
     return pending // CHARS_PER_TOKEN
 
 
@@ -449,6 +476,14 @@ def mask_old_observations(
         archived.append(message)
         rewritten[index] = {**message, "content": stub}
         chars_saved += len(content) - len(stub)
+    if archived and any(history[i].get("progress") for i in tools):
+        # Masking the first copy may expand a later reference back to full text.
+        def tool_chars(messages: list[dict[str, Any]]) -> int:
+            return sum(
+                len(m["content"]) for m in outgoing_messages(messages) if m["role"] == "tool"
+            )
+
+        chars_saved = max(0, tool_chars(history) - tool_chars(rewritten))
     return Compaction(rewritten, archived), chars_saved // CHARS_PER_TOKEN
 
 

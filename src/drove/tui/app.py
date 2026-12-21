@@ -2378,6 +2378,10 @@ class ChatApp:
 
         async def authorize() -> bool:
             allowed = await self._tool_allowed(call["name"], call["arguments"])
+            # Verification may inspect the workspace before run(). Let the initial
+            # snapshot finish creating its private Git repo before that inspection.
+            if allowed and call["name"] == "shell_execute":
+                await self._await_snapshot(turn)
             if turn.stop_requested:
                 raise asyncio.CancelledError
             return allowed
@@ -2790,6 +2794,7 @@ class ChatApp:
                     advance=advance,
                     stopped=lambda: turn.stop_requested,
                     finished=lambda: stop_reason != "end_turn",
+                    paused=self._show_note,
                 )
                 successful = True
             finally:
@@ -2956,6 +2961,7 @@ class ChatApp:
             self._turn.model if self._turn is not None and self._turn.model else self._model
         )
         from drove.agent_loop import AgentLoop
+        from drove.progress import adaptive_options
 
         messages = await AgentLoop.prepare_messages(
             messages,
@@ -2969,7 +2975,9 @@ class ChatApp:
             messages=messages,
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
-            request_options=self._chat_request_options(active_model),
+            request_options=adaptive_options(
+                active_model, messages, self._chat_request_options(active_model)
+            ),
         ):
             yield event
 

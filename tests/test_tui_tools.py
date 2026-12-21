@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from drove import tools
+from drove.compaction import outgoing_messages
 from drove.sessions import Session, new_session
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, Grant, cap_output
 from drove.tools import ToolFailure
@@ -127,7 +128,8 @@ async def test_running_entry_names_tool_then_finishes_in_place(tmp_path, monkeyp
             assert entry.duration_ms is not None and entry.duration_ms >= 5000
             assert title(app, entry).endswith(f"{entry.duration_ms / 1000:.1f}s")
             assert "Result:\nthe result" in body(app, entry)
-            assert requests[1][-1] == {
+            assert requests[1][-1]["progress"]["read_key"]
+            assert outgoing_messages(requests[1])[-1] == {
                 "role": "tool",
                 "tool_call_id": "c1",
                 "content": "the result",

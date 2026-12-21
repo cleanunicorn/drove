@@ -2785,6 +2785,11 @@ class ChatApp:
                     if turn.stop_requested:
                         raise asyncio.CancelledError
 
+            async def paused(text: str) -> None:
+                self._queue_paused = True
+                self._last_reply_outcome = "Paused"
+                await self._show_note(text)
+
             try:
                 await AgentLoop.drive_turn(
                     turn,
@@ -2794,7 +2799,7 @@ class ChatApp:
                     advance=advance,
                     stopped=lambda: turn.stop_requested,
                     finished=lambda: stop_reason != "end_turn",
-                    paused=self._show_note,
+                    paused=paused,
                 )
                 successful = True
             finally:
@@ -2859,7 +2864,10 @@ class ChatApp:
                     self._generation_worker = None
                     self.is_generating = False
                     if not turn.stop_requested and self._turn_ran_long(turn, t_end):
-                        self._notify("done" if successful else "failed")
+                        if self._last_reply_outcome == "Paused":
+                            self._notify("paused")
+                        else:
+                            self._notify("done" if successful else "failed")
                     self._update_status()
                     self._focus_default_target()
                 if self._quit_requested:

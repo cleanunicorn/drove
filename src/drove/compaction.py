@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -159,19 +160,23 @@ def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return outgoing
 
 
-def _prompt_result(message: dict[str, Any], visible: set[str]) -> str:
+def _prompt_result(
+    message: dict[str, Any], visible: set[str], *, preview: int | None = None
+) -> str:
     """Only point to a full result that survived the latest compaction."""
     content = message.get("content", "")
     if not isinstance(content, str):
         return ""
     progress = message.get("progress", {})
     notice = str(progress.get("notice", ""))
-    if is_masked_tool_output(content):
-        return content + notice
-    if len(content) > 100 and progress.get("repeat_read") and content in visible:
-        content = "[Unchanged. See prior read_file result or request a narrower range.]"
-    else:
-        visible.add(content)
+    key = progress.get("read_key")
+    if isinstance(key, str) and not is_masked_tool_output(content):
+        if len(content) > 100 and progress.get("repeat_read") and key in visible:
+            content = "[Unchanged. See prior read_file result or request a narrower range.]"
+        else:
+            visible.add(key)
+    if preview is not None:
+        content = _clip(content, preview)
     return content + notice
 
 
@@ -223,6 +228,55 @@ def is_masked_tool_output(content: object) -> bool:
     )
 
 
+def restore_tool_outputs(
+    messages: list[dict[str, Any]], archives: list[dict[str, Any]], *, undo_latest: bool = False
+) -> list[dict[str, Any]]:
+    """Restore only unambiguous matches, leaving unresolved placeholders intact.
+
+    Within an archive, results are in conversation order. Across archives, automatic
+    masking may have selected a large result before a manual pass took a smaller,
+    earlier one with the same call ID. Only a read fingerprint can disambiguate them.
+    """
+
+    type ResultKey = tuple[str, str | None]
+
+    def key(message: dict[str, Any]) -> ResultKey:
+        fingerprint = message.get("progress", {}).get("read_key")
+        return message["tool_call_id"], fingerprint if isinstance(fingerprint, str) else None
+
+    positions: dict[ResultKey, list[int]] = defaultdict(list)
+    for i, message in enumerate(messages):
+        if message.get("role") == "tool" and is_masked_tool_output(message.get("content")):
+            positions[key(message)].append(i)
+
+    originals: dict[ResultKey, list[str]] = defaultdict(list)
+    ambiguous: set[ResultKey] = set()
+    for archive in archives:
+        if archive["kind"] != "tools":
+            continue
+        batch: dict[ResultKey, list[str]] = defaultdict(list)
+        for tool in archive["messages"]:
+            if tool.get("role") == "tool" and isinstance(tool.get("content"), str):
+                batch[key(tool)].append(tool["content"])
+        for identity, contents in batch.items():
+            if identity[1] is None and identity in originals:
+                ambiguous.add(identity)
+            originals[identity].extend(contents)
+
+    restored = list(messages)
+    for identity, indices in positions.items():
+        contents = originals[identity]
+        if undo_latest and identity[1] and contents:
+            # Identical reads meet the same masking criteria, oldest first.
+            # Earlier placeholders belong to compactions still in effect.
+            indices = indices[-len(contents) :]
+        if identity in ambiguous or len(indices) != len(contents):
+            continue
+        for index, content in zip(indices, contents, strict=True):
+            restored[index] = {**messages[index], "content": content}
+    return restored
+
+
 def revert_compaction(
     history: list[dict[str, Any]], record: dict[str, Any], previous_summary: str | None
 ) -> list[dict[str, Any]]:
@@ -235,13 +289,7 @@ def revert_compaction(
     """
     archived: list[dict[str, Any]] = record["messages"]
     if record.get("kind") == "tools":
-        originals = {m.get("tool_call_id"): m for m in archived}
-        return [
-            originals.get(m.get("tool_call_id"), m)
-            if m.get("role") == "tool" and is_masked_tool_output(m.get("content"))
-            else m
-            for m in history
-        ]
+        return restore_tool_outputs(history, [record], undo_latest=True)
     head, rest = history[0], history[1:]
     if rest and rest[0].get(RESTATED):
         rest = rest[1:]
@@ -265,7 +313,7 @@ def pending_tokens(history: list[dict[str, Any]]) -> int:
     while start and history[start - 1].get("role") == "tool":
         start -= 1
     pending_messages = history[start:]
-    if any(m.get("progress") for m in pending_messages):
+    if any(m.get("progress", {}).get("repeat_read") for m in pending_messages):
         # Count references and checkpoint notices as the endpoint sees them.
         pending_messages = outgoing_messages(history)[start:]
     pending = sum(len(content_text(m.get("content"))) for m in pending_messages)
@@ -325,12 +373,15 @@ def _clip(text: str, limit: int) -> str:
 def render_transcript(messages: list[dict[str, Any]], previous_summary: str | None) -> str:
     """Plain-text transcript of *messages* for the summary request, with long items clipped."""
     parts: list[str] = []
+    visible: set[str] = set()
     if previous_summary:
         parts.append(f"Summary of the conversation before this:\n{previous_summary}")
     for message in messages:
         role = message.get("role")
         content = content_text(message.get("content"))
         if role == "user":
+            if not message.get("automated_check"):
+                visible.clear()
             parts.append(f"User:\n{content}")
         elif role == "assistant":
             if content:
@@ -340,7 +391,8 @@ def render_transcript(messages: list[dict[str, Any]], previous_summary: str | No
                 arguments = _clip(function.get("arguments", ""), TOOL_ARGUMENTS_PREVIEW)
                 parts.append(f"Assistant called {function.get('name', '')}({arguments})")
         elif role == "tool":
-            parts.append(f"Tool result:\n{_clip(content, TOOL_RESULT_PREVIEW)}")
+            preview = _prompt_result(message, visible, preview=TOOL_RESULT_PREVIEW)
+            parts.append(f"Tool result:\n{preview}")
         elif role == "system" and content:
             parts.append(f"System:\n{content}")
     return "\n\n".join(parts)
@@ -440,8 +492,17 @@ def mask_old_observations(
     Returns ``(Compaction, estimated_tokens_saved)``. Preserves conversation structure,
     user messages, assistant reasoning/tool calls, and recent observations verbatim.
     """
+    tools = [i for i, message in enumerate(history) if message.get("role") == "tool"]
+    older = tools[: max(len(tools) - keep_results, 0)]
+    rewritten = list(history)
+    archived: list[dict[str, Any]] = []
+    chars_saved = 0
     calls_by_id: dict[str, tuple[str, str]] = {}
-    for message in history:
+    for index, message in enumerate(history):
+        if not older or index > older[-1]:
+            break
+        if message.get("role") != "tool":
+            calls_by_id.clear()
         if message.get("role") == "assistant":
             for call in message.get("tool_calls", []):
                 if isinstance(call, dict) and isinstance(call.get("id"), str):
@@ -451,14 +512,8 @@ def mask_old_observations(
                             str(fn.get("name", "")),
                             str(fn.get("arguments", "")),
                         )
-
-    tools = [i for i, message in enumerate(history) if message.get("role") == "tool"]
-    older = tools[: max(len(tools) - keep_results, 0)]
-    rewritten = list(history)
-    archived: list[dict[str, Any]] = []
-    chars_saved = 0
-    for index in older:
-        message = history[index]
+        if message.get("role") != "tool":
+            continue
         content = message.get("content")
         if (
             not isinstance(content, str)
@@ -476,7 +531,7 @@ def mask_old_observations(
         archived.append(message)
         rewritten[index] = {**message, "content": stub}
         chars_saved += len(content) - len(stub)
-    if archived and any(history[i].get("progress") for i in tools):
+    if archived and any(history[i].get("progress", {}).get("repeat_read") for i in tools):
         # Masking the first copy may expand a later reference back to full text.
         def tool_chars(messages: list[dict[str, Any]]) -> int:
             return sum(

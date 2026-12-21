@@ -29,7 +29,7 @@ def adaptive_options(
 
 class TurnProgress:
     def __init__(self) -> None:
-        self.seen: dict[tuple[str, int, int, bool], bytes] = {}
+        self.seen: dict[tuple[str, int, int, bool], str] = {}
         self.window: deque[bool] = deque(maxlen=20)
         self.calls = self.duplicates = self.recoveries = 0
         self.stalls = 0
@@ -63,19 +63,26 @@ class TurnProgress:
             args = json.loads(call["arguments"])
             offset, limit, numbered = read_range(args)
             key = (args.get("path", ""), offset, limit, numbered)
-            digest = hashlib.sha256(result.encode("utf-8", "surrogatepass")).digest()
-            duplicate = self.seen.get(key) == digest
-            self.seen[key] = digest
-            label = f"{key[0][-80:]}:{offset + 1}-{offset + limit}"
+            # The same text can occur at different paths or ranges. Keep the
+            # fingerprint on both the archived result and its masked copy.
+            digest = hashlib.sha256(json.dumps(key).encode())
+            digest.update(result.encode("utf-8", "surrogatepass"))
+            fingerprint = digest.hexdigest()
+            duplicate = self.seen.get(key) == fingerprint
+            self.seen[key] = fingerprint
+            message["progress"] = {"read_key": fingerprint}
             if duplicate:
                 self.duplicates += 1
-                message["progress"] = {"repeat_read": True}
+                message["progress"]["repeat_read"] = True
             else:
-                self.recent.append(label)
+                self.recent.append(f"{key[0][-80:]}:{offset + 1}-{offset + limit}")
         if status == "done" and name in {"write_file", "edit_file"}:
             self.window.clear()
             self.stalls = 0
-        if self.checkpoint_sent:
+        if self.checkpoint_sent and duplicate:
+            # Extra repeats in this response break a clean streak but cannot
+            # contribute to another checkpoint before the model can react.
+            self.window.clear()
             return message
         self.window.append(duplicate)
         if len(self.window) == 20 and not any(self.window):

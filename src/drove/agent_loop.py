@@ -898,11 +898,18 @@ class AgentLoop:
                 metrics["batch_size"] = len(ordered)
                 if all(call["name"] in READ_TOOLS for _, call in ordered):
                     metrics["next_effort"] = "low"
+                runs: list[dict[str, str] | None] = []
 
                 def append_result(call: Call, result: str, status: str) -> None:
+                    # Preserve TUI clocks. Other clients save results in model
+                    # order as they arrive, even if the batch is interrupted.
+                    runs.append({"state": status})
+                    state.record.setdefault("tool_runs", runs)
                     state.history.append(
                         progress.observe(call, cap_output(result), status, metrics)
                     )
+                    metrics.update(progress.totals())
+                    metrics["verification"] = state.verification.outcome
 
                 pos = 0
                 while pos < len(ordered):
@@ -942,6 +949,7 @@ class AgentLoop:
                         first_error: BaseException | None = None
                         for (_, call), outcome in zip(batch, outcomes, strict=True):
                             if isinstance(outcome, BaseException):
+                                runs.append(None)
                                 if first_error is None:
                                     first_error = outcome
                                 continue
@@ -950,8 +958,6 @@ class AgentLoop:
                             raise first_error
                         if stopped():
                             raise asyncio.CancelledError
-                metrics.update(progress.totals())
-                metrics["verification"] = state.verification.outcome
                 if progress.stalls >= 3:
                     await advance()
                     state.record["content"] = (

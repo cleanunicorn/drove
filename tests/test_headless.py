@@ -423,6 +423,8 @@ def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Pat
     saved = load_session(next((tmp_path / "sessions").rglob("*.json")))
     assistant, first, second = saved.messages[-3:]
     assert assistant["stopped"] is True
+    assert assistant["tool_runs"][0]["state"] == "done"
+    assert assistant["progress"]["calls"] == 1
     assert (first["tool_call_id"], first["content"]) == ("c1", "finished")
     assert second["tool_call_id"] == "c2"
     assert "not executed" in second["content"]
@@ -1123,6 +1125,7 @@ def test_interactive_read_approvals_stay_sequential(tmp_path: Path) -> None:
 @pytest.mark.parametrize("json_mode", [False, True])
 def test_stalled_reads_pause_with_progress(env, json_mode):
     from drove.compaction import outgoing_messages
+    from scripts.replay_progress import replay
 
     (env["work"] / "a").write_text("x" * 300)
     stream = FakeStream(*[_call("read_file", {"path": "a"}, str(i)) for i in range(37)])
@@ -1139,6 +1142,9 @@ def test_stalled_reads_pause_with_progress(env, json_mode):
     assert "Unchanged" in outgoing_messages(stream.requests[2])[-1]["content"]
     assert "Recovery checkpoint" in outgoing_messages(stream.requests[13])[-1]["content"]
     assert saved.messages[-1]["progress"]["duplicate_reads"] == 36
+    assert replay(saved.to_dict()) == dict(
+        session=saved.id, calls=37, missing=0, duplicates=36, first_checkpoint=13
+    )
 
 
 def test_single_response_cannot_exhaust_recovery(env):

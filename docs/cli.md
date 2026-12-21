@@ -989,33 +989,40 @@ moves the images with the session, and deleting a session deletes them.
 
 ## Tool progress and recovery
 
-During a user turn, Drove remembers file ranges and fingerprints of returned
-text across automatic compaction and shell commands. Each read still checks
-permissions and runs again. When a large result is unchanged and still visible,
-the next prompt gets a short reference. Drove keeps the full read in the
-session and builds references after compaction. If the earlier copy disappears,
-the next matching read supplies the full text again.
+During a user turn, Drove remembers file reads across automatic compaction and
+shell commands. Each read still checks permissions and runs again. Drove keeps
+the full result in the session. Prompts and summaries can shorten a large
+repeat only when an earlier read of the same path, line range and numbering
+mode returned the same text and is still visible. If that copy disappears,
+the next matching read supplies the text again.
 
 Eight unchanged reads in the last 20 tool calls trigger a reminder. At 12,
 the model gets a recovery checkpoint with recent file ranges and the window
 resets. Each model response can trigger at most one checkpoint, even when it
-requests many reads. The turn pauses on the third stalled response. A successful file edit or
-write, or 20 calls without duplicate reads, resets the stall count. Send a new
-message to continue with a fresh window.
+requests many reads. A successful file edit or write, or 20 calls without
+duplicate reads, resets the stall count even within that response.
+The third stalled response pauses the turn. Chat holds any queued messages
+until you select **▸ resume queued**. The next turn starts with a fresh window.
 
 Saved assistant messages in tool-using turns include local `progress` data.
 Call, duplicate and recovery counts are cumulative within the turn. Request
 time and batch size are per response. Tool-calling responses also store prompt
 and completion counts when available. The latest recognized check can be
-`not_run`, `unverified`, `passed`, `failed` or `inconclusive`. A successful
-command alone does not establish that the user's task succeeded.
+`not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
+timeouts, pipelines and compound shell commands as `inconclusive` because
+the final status may come from a different command. Run the check on its own
+to record its exit status. A passing check alone does not establish that the
+user's task succeeded.
 
 To examine historical sessions from the source checkout, run
 `uv run python scripts/replay_progress.py path/to/session.json`. The script
 reads archived outputs and reports the first checkpoint without executing
-commands. Results are matched within each assistant response. Missing or ambiguous
-results and calls without run metadata are counted separately. Use full-output
-traces for comparisons because older sessions may contain abbreviated results. Replay cannot predict how a live model will respond.
+commands. Results are matched within each assistant response. Replay counts
+missing or ambiguous results and calls without run metadata under `missing`.
+This includes older sessions where different compactions archived the same
+call ID without a read fingerprint. Use full-output traces for comparisons
+because older sessions may contain abbreviated results. Replay cannot predict
+how a live model will respond.
 
 ## Compacting the context
 

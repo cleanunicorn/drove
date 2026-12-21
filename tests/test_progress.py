@@ -1,10 +1,92 @@
+import json
+
+import pytest
+
 from drove.compaction import (
     TOOL_OUTPUT_DROPPED,
     automatic_mask,
+    drop_tool_outputs,
+    mask_old_observations,
     outgoing_message,
     outgoing_messages,
+    revert_compaction,
+    summary_request,
 )
 from drove.progress import TurnProgress, adaptive_options
+from scripts.replay_progress import replay
+
+
+def _read(tracker, args, text, key="r", status="done"):
+    tracker.begin_batch()
+    fn = {"name": "read_file", "arguments": json.dumps(args)}
+    return [
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": key, "type": "function", "function": fn}],
+            "tool_runs": [{"state": status} if status != "denied" else None],
+        },
+        tracker.observe({**fn, "id": key}, text, status, {}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "other", [{"path": "b"}, {"path": "a", "offset": 1}, {"path": "a", "numbered": False}]
+)
+def test_matching_text_from_another_read_does_not_replace_a_masked_source(other):
+    tracker = TurnProgress()
+    body = "matching text" * 50
+    history = _read(tracker, {"path": "a"}, body)
+    history += _read(tracker, other, body)
+    for _ in range(2):
+        history += _read(tracker, {"path": "a", "start_line": 1, "end_line": 200}, body)
+    masked, _ = mask_old_observations(history, keep_results=3)
+    payload = outgoing_messages(masked.history)
+    assert payload[-3]["content"] == body
+    assert "Unchanged" in payload[-1]["content"]
+    assert all("progress" not in msg for msg in payload)
+    assert summary_request(masked.history, slice(0, len(history)))[-1]["content"].count(body) == 2
+
+
+def test_reused_id_in_separate_archives_out_of_order():
+    tracker = TurnProgress()
+    history = _read(tracker, {"path": "a"}, "a" * 100)
+    history += _read(tracker, {"path": "b"}, "b" * 1000)
+    history += _read(tracker, {"path": "a"}, "a" * 100)
+    auto, _ = mask_old_observations(history, keep_results=1)
+    manual = drop_tool_outputs(auto.history, keep_results=1)
+    archives = [{"kind": "tools", "messages": c.archived} for c in (auto, manual)]
+    session = {"id": "test", "messages": manual.history, "compactions": archives}
+    assert replay(session) == dict(
+        session="test", calls=3, missing=0, duplicates=1, first_checkpoint=None
+    )
+    assert "read_file b " in auto.history[3]["content"]
+    assert revert_compaction(manual.history, archives[-1], None) == auto.history
+    # Older sessions have no fingerprint tying the placeholder to the original.
+    for msg in [*manual.history, *auto.archived, *manual.archived]:
+        msg.pop("progress", None)
+    assert replay(session)["missing"] == 2
+
+
+def test_denied_calls_still_occupy_the_replay_window():
+    tracker = TurnProgress()
+    history = _read(tracker, {"path": "a"}, "same")
+    for _ in range(12):
+        history += _read(tracker, {"path": "b"}, "denied", status="denied")
+        history += _read(tracker, {"path": "a"}, "same")
+    report = replay({"id": "test", "messages": history})
+    assert report["missing"] == report["duplicates"] == 12
+    assert report["first_checkpoint"] is None
+
+
+def test_undo_only_restores_reads_masked_by_the_last_compaction():
+    tracker = TurnProgress()
+    history = []
+    for _ in range(4):
+        history += _read(tracker, {"path": "a"}, "a" * 1000)
+    first, _ = mask_old_observations(history, keep_results=3)
+    second = drop_tool_outputs(first.history, keep_results=1)
+    record = {"kind": "tools", "messages": second.archived}
+    assert revert_compaction(second.history, record, None) == first.history
 
 
 def test_repeated_observations_across_shell_and_compaction():
@@ -53,8 +135,6 @@ def test_local_metrics_and_reasoning_opt_in(monkeypatch):
 
 
 def test_replay_across_mask_and_summary_with_equivalent_ranges():
-    from scripts.replay_progress import replay
-
     def read(index):
         args = '{"path":"a","start_line":1,"end_line":200}' if index else '{"path":"a"}'
         return [
@@ -90,8 +170,6 @@ def test_replay_across_mask_and_summary_with_equivalent_ranges():
 
 
 def test_replay_reused_id_and_ambiguous_results():
-    from scripts.replay_progress import replay
-
     call = {"id": "same", "function": {"name": "read_file", "arguments": '{"path":"file"}'}}
     assistant = {"role": "assistant", "tool_calls": [call], "tool_runs": [{"state": "done"}]}
 
@@ -116,11 +194,21 @@ def test_replay_reused_id_and_ambiguous_results():
     assert replay(session)["missing"] == 2
     session["messages"] = [assistant, assistant, result("b"), result("a")]
     assert replay(session)["missing"] == 2
+    session["messages"] = [{**assistant, "tool_runs": [None]}, result("denied")]
+    assert replay(session)["missing"] == 1
+
+
+def test_summary_shortens_repeated_reads_and_keeps_checkpoint():
+    tracker = TurnProgress()
+    history = [{"role": "user", "content": "go"}]
+    for i in range(13):
+        history += _read(tracker, {"path": "file"}, "file text" * 500, str(i))
+    transcript = summary_request(history, slice(0, len(history)))[-1]["content"]
+    assert transcript.count("Tool result:\nfile text") == 1
+    assert transcript.count("[Recovery checkpoint]") == 1
 
 
 def test_checkpoint_survives_masking_in_a_long_batch():
-    from drove.compaction import mask_old_observations
-
     tracker = TurnProgress()
     read = {"name": "read_file", "arguments": '{"path":"file"}'}
     history = [tracker.observe({**read, "id": str(i)}, "a" * 500, "done", {}) for i in range(37)]
@@ -133,3 +221,7 @@ def test_checkpoint_survives_masking_in_a_long_batch():
     for _ in range(12):
         tracker.observe(read, "a" * 500, "done", {})
     assert tracker.stalls == 2
+    # The same response can make progress after it reaches a checkpoint.
+    for i in range(20):
+        tracker.observe(read, str(i), "done", {})
+    assert tracker.stalls == 0

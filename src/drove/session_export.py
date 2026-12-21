@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from drove.atomic_write import write_text_atomic, write_text_new
 from drove.chat_images import content_text
-from drove.compaction import RESTATED, TOOL_OUTPUT_DROPPED
+from drove.compaction import RESTATED, restore_tool_outputs
 from drove.sessions import Session
 
 ExportFormat = Literal["md", "html"]
@@ -107,20 +107,8 @@ def full_conversation(session: Session) -> list[dict[str, Any]]:
         if record.get("kind") == "summary"
         for message in record["messages"]
     ]
-    originals = {
-        message.get("tool_call_id"): message
-        for record in session.compactions
-        if record.get("kind") == "tools"
-        for message in record["messages"]
-    }
-    restored = []
-    for message in [*head, *archived, *live[len(head) :]]:
-        if message.get(RESTATED):
-            continue
-        original = originals.get(message.get("tool_call_id"))
-        stubbed = message.get("role") == "tool" and message.get("content") == TOOL_OUTPUT_DROPPED
-        restored.append(original if stubbed and original is not None else message)
-    return restored
+    messages = [m for m in [*head, *archived, *live[len(head) :]] if not m.get(RESTATED)]
+    return restore_tool_outputs(messages, session.compactions)
 
 
 def export_markdown(session: Session) -> str:

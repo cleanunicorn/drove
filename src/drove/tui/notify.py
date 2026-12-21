@@ -17,11 +17,12 @@ from typing import Literal
 NOTIFY_TITLE = "drove chat"
 NOTIFY_TIMEOUT_SECONDS = 5.0
 
-NotifyEvent = Literal["done", "failed", "approval"]
+NotifyEvent = Literal["done", "failed", "approval", "paused"]
 
 NOTIFY_MESSAGES: dict[NotifyEvent, str] = {
     "done": "Reply finished.",
     "failed": "Reply failed.",
+    "paused": "Reply paused after repeated reads.",
     "approval": "A tool is waiting for approval.",
 }
 

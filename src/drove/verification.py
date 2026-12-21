@@ -3,9 +3,11 @@
 import asyncio
 import json
 import re
+import shlex
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from drove.snapshots import SnapshotError, SnapshotStore
 from drove.tools import ToolFailure, check_file_syntax, resolve_edited_path
@@ -35,25 +37,40 @@ def _needs_verification(path: Path) -> bool:
     return True
 
 
-def _verification_command(call: dict[str, str]) -> bool:
+def _verification_command(call: dict[str, str]) -> Literal["direct", "compound"] | None:
     if call["name"] != "shell_execute":
-        return False
+        return None
     try:
         args = json.loads(call["arguments"])
     except ValueError:
-        return False
+        return None
     if not isinstance(args, dict) or args.get("background"):
-        return False
-    return bool(
-        re.search(
-            r"(?:^|&&|;|\|\|)\s*(?:uv run |poetry run |npx |bunx |python[0-9.]* -m )?"
-            r"(?:pytest|unittest|ruff check|mypy|pyright|flake8|vitest|jest|tsc|eslint"
-            r"|go test|cargo (?:test|check)|make (?:test|check|lint)"
-            r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check"
-            r"|python[0-9.]* [^\s]*test[^\s]*)(?:\s|$)",
-            str(args.get("command", "")),
-        )
+        return None
+    command = str(args.get("command", "")).strip()
+    match = re.search(
+        r"(?:^|[;&|\n])\s*(?:uv run |poetry run |npx |bunx |python[0-9.]* -m )?"
+        r"(?:pytest|unittest|ruff check|mypy|pyright|flake8|vitest|jest|tsc|eslint"
+        r"|go test|cargo (?:test|check)|make (?:test|check|lint)"
+        r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check"
+        r"|python[0-9.]* [^\s]*test[^\s]*)(?=[\s;&|<>]|$)",
+        command,
     )
+    if not match:
+        return None
+    # A shell list can skip a check or report another command's exit code.
+    # Respect quoted arguments and redirections such as 2>&1.
+    if "\n" in command:
+        return "compound"
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        if any(re.fullmatch(r"[;|&][;|&<>]*", token) for token in lexer):
+            return "compound"
+    except ValueError:
+        return "compound"
+    # A match inside an argument such as echo 'x; pytest -q' is not a check.
+    return "direct" if match.start() == 0 else None
 
 
 @dataclass
@@ -79,17 +96,17 @@ class TurnVerification:
                     self.needs_check = True
                     self.outcome = "unverified"
             return result
-        if _verification_command(call):
+        if check := _verification_command(call):
             result = await run()
             # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
-            if not isinstance(result, ToolFailure):
-                self.outcome = "passed"
-            elif result.startswith("Error: command timed out after "):
-                self.outcome = "inconclusive"
-            elif re.search(r"\nReturn code: -?\d+\Z", result):
-                self.outcome = "failed"
-            else:
+            failed = isinstance(result, ToolFailure)
+            timed_out = failed and result.startswith("Error: command timed out after ")
+            if failed and not timed_out and not re.search(r"\nReturn code: -?\d+\Z", result):
                 return result
+            if timed_out or check == "compound":
+                self.outcome = "inconclusive"
+            else:
+                self.outcome = "failed" if failed else "passed"
             self.needs_check = False
             return result
         if self.needs_check or snapshots is None or snapshots.disabled:

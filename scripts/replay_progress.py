@@ -2,11 +2,11 @@
 
 import argparse
 import json
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from drove.compaction import is_masked_tool_output
+from drove.compaction import is_masked_tool_output, restore_tool_outputs
 from drove.progress import TurnProgress
 
 
@@ -14,18 +14,7 @@ def replay(session: dict[str, Any]) -> dict[str, Any]:
     archives = session.get("compactions", [])
     messages = [m for c in archives if c["kind"] == "summary" for m in c["messages"]]
     messages.extend(session["messages"])
-    # Archives contain only the masked occurrences, in conversation order.
-    originals: dict[str, deque[str]] = defaultdict(deque)
-    for archive in archives:
-        if archive["kind"] == "tools":
-            for tool in archive["messages"]:
-                originals[tool["tool_call_id"]].append(tool["content"])
-    masked = Counter(
-        m["tool_call_id"]
-        for m in messages
-        if m["role"] == "tool" and is_masked_tool_output(m.get("content"))
-    )
-    ambiguous = {key for key, count in masked.items() if len(originals[key]) != count}
+    messages = restore_tool_outputs(messages, archives)
     tracker = TurnProgress()
     calls = duplicates = unknown = 0
     first = None
@@ -37,28 +26,29 @@ def replay(session: dict[str, Any]) -> dict[str, Any]:
             continue
         tracker.begin_batch()
         # A call ID is local to this response. Never borrow another batch's output.
-        results: dict[str, list[str]] = defaultdict(list)
+        results: dict[str, list[str | None]] = defaultdict(list)
         for pos in range(index + 1, len(messages)):
             tool = messages[pos]
             if tool["role"] != "tool":
                 break
-            key = tool["tool_call_id"]
-            content = tool["content"]
-            if is_masked_tool_output(content):
-                if key in ambiguous:
-                    continue
-                content = originals[key].popleft()
-            results[key].append(content)
+            results[tool["tool_call_id"]].append(tool.get("content"))
         counts = Counter(c.get("id") for c in batch)
         runs = message.get("tool_runs", [])
         for i, call in enumerate(batch):
             calls += 1
             key = call.get("id")
-            if i >= len(runs) or not key or counts[key] != 1 or len(results[key]) != 1:
+            run = runs[i] if isinstance(runs, list) and i < len(runs) else None
+            status = run.get("state") if isinstance(run, dict) else None
+            matches = results[key] if key and counts[key] == 1 else []
+            content = matches[0] if len(matches) == 1 else None
+            if not isinstance(status, str) or content is None or is_masked_tool_output(content):
+                # Skipped TUI calls have no clock. They still occupy a slot in
+                # the detector's window, even when their outcome is unknown.
                 unknown += 1
+                tracker.observe(call["function"], "", "unknown", {})
                 continue
             before = tracker.duplicates
-            tracker.observe(call["function"], results[key][0], runs[i]["state"], {})
+            tracker.observe(call["function"], content, status, {})
             duplicates += tracker.duplicates - before
             if tracker.recoveries and first is None:
                 first = calls

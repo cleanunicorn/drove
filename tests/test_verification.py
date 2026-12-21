@@ -137,3 +137,55 @@ async def test_failed_check_then_success(tmp_path):
     await verification.execute(call, passed, tmp_path, None)
     assert verification.outcome == "passed"
     assert await verification.reminder() is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -m pytest -q | tail -n 2",
+        "pytest -q || true",
+        "true || pytest",
+        "pytest; echo done",
+        "pytest\necho done",
+        "pytest& wait",
+        "cd src && pytest -q | tee results",
+        "pytest $(echo tests)|tail -n 2",
+    ],
+)
+async def test_compound_status_does_not_prove_check_passed(tmp_path: Path, command: str) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    call = {"name": "shell_execute", "arguments": json.dumps({"command": command})}
+
+    async def run() -> str:
+        return "STDOUT:\n\nReturn code: 0"
+
+    await verification.execute(call, run, tmp_path, snapshots=None)
+    assert verification.outcome == "inconclusive"
+    assert "inconclusive" in (await verification.reminder() or "")
+
+
+@pytest.mark.parametrize("command", ["go test -run 'One|Two' ./...", "uv run pytest -q 2>&1"])
+async def test_quoted_arguments_and_redirections_keep_check_status(
+    tmp_path: Path, command: str
+) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    call = {"name": "shell_execute", "arguments": json.dumps({"command": command})}
+
+    async def run() -> str:
+        return "STDOUT:\nok\nReturn code: 0"
+
+    await verification.execute(call, run, tmp_path, snapshots=None)
+    assert verification.outcome == "passed"
+    assert await verification.reminder() is None
+
+
+async def test_quoted_check_is_not_a_command(tmp_path: Path) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    call = {"name": "shell_execute", "arguments": json.dumps({"command": "echo 'x; pytest -q'"})}
+
+    async def run() -> str:
+        return "STDOUT:\nx; pytest -q\nReturn code: 0"
+
+    await verification.execute(call, run, tmp_path, snapshots=None)
+    assert verification.outcome == "unverified"
+    assert verification.needs_check

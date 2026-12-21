@@ -1362,6 +1362,37 @@ def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell(
         shell_guard.record("shell_execute", '{"command": "pytest"}', failed=False)
 
 
+def test_tool_loop_guard_blocks_alternating_repeat_reads_and_resets_on_mutation() -> None:
+    from drove.tools import ToolLoopGuard
+
+    read_a = '{"path": "a.py"}'
+    read_b = '{"path": "b.py"}'
+
+    for mutator, mut_args in (
+        ("edit_file", '{"path": "a.py", "old_string": "1", "new_string": "2"}'),
+        ("write_file", '{"path": "a.py", "content": "x = 2"}'),
+        ("shell_execute", '{"command": "pytest"}'),
+    ):
+        guard = ToolLoopGuard()
+        for call_args in (read_a, read_b, read_a, read_b, read_a):
+            assert guard.check("read_file", call_args) is None
+            guard.record("read_file", call_args, failed=False)
+
+        # 4th read of A is blocked even though it was non-consecutive.
+        blocked = guard.check("read_file", '{"path":"a.py"}')
+        assert isinstance(blocked, ToolFailure)
+        assert "Loop detected" in blocked
+        assert "already in context" in blocked
+
+        # A failed mutation does not reset the read counts.
+        guard.record(mutator, mut_args, failed=True)
+        assert isinstance(guard.check("read_file", read_a), ToolFailure)
+
+        # A successful mutation resets the read counts.
+        guard.record(mutator, mut_args, failed=False)
+        assert guard.check("read_file", read_a) is None
+
+
 def test_ruff_diagnostics_are_opt_in_and_never_fix_files(tmp_path):
     args = json.dumps({"path": "example.py", "content": "import os\n"})
     ctx = ToolContext(cwd=tmp_path)

@@ -10,6 +10,30 @@ from pathlib import Path
 from drove.snapshots import SnapshotError, SnapshotStore
 from drove.tools import ToolFailure, check_file_syntax, resolve_edited_path
 
+_NON_CODE_NAMES = frozenset(
+    {
+        ".gitignore",
+        ".dockerignore",
+        ".npmignore",
+        ".editorconfig",
+    }
+)
+_NON_CODE_SUFFIXES = frozenset({".md", ".txt", ".rst"})
+
+
+def _needs_verification(path: Path) -> bool:
+    name = path.name
+    lower_name = name.lower()
+    if lower_name in _NON_CODE_NAMES or path.suffix.lower() in _NON_CODE_SUFFIXES:
+        return False
+    if (
+        name.startswith("LICENSE")
+        or lower_name == "license"
+        or lower_name.startswith(("license-", "license_"))
+    ):
+        return False
+    return True
+
 
 def _verification_command(call: dict[str, str]) -> bool:
     if call["name"] != "shell_execute":
@@ -49,14 +73,18 @@ class TurnVerification:
             result = await run()
             if not isinstance(result, ToolFailure):
                 path = resolve_edited_path(call["name"], call["arguments"], cwd)
-                if path is not None:
+                if path is not None and _needs_verification(path):
                     self.touched.add(path)
                     self.needs_check = True
             return result
         if _verification_command(call):
             result = await run()
-            # A failing test ran too. Permission errors and invalid arguments did not.
-            if not isinstance(result, ToolFailure) or "\nReturn code:" in result:
+            # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
+            if (
+                not isinstance(result, ToolFailure)
+                or "\nReturn code:" in result
+                or "timed out after" in result
+            ):
                 self.needs_check = False
             return result
         if self.needs_check or snapshots is None or snapshots.disabled:

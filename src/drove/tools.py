@@ -491,9 +491,11 @@ class ToolLoopGuard:
 
     MAX_IDENTICAL_FAILURES = 2
     MAX_CONSECUTIVE_IDENTICAL = 3
+    MAX_REPEAT_READS = 3
 
     def __init__(self) -> None:
         self._failures: dict[tuple[str, str], int] = {}
+        self._read_counts: dict[tuple[str, str], int] = {}
         self._last_sig: tuple[str, str] | None = None
         self._streak = 0
 
@@ -524,6 +526,14 @@ class ToolLoopGuard:
                 " identical arguments. Use the result already in context or advance to the next"
                 " step."
             )
+        if name in READ_TOOLS:
+            reads = self._read_counts.get(sig, 0)
+            if reads >= self.MAX_REPEAT_READS:
+                return ToolFailure(
+                    f"Error: Loop detected — {name} already succeeded {reads} times this turn"
+                    " with identical arguments and no intervening changes. The result is already"
+                    " in context; advance to the next step."
+                )
         return None
 
     def record(self, name: str, arguments: str, *, failed: bool) -> None:
@@ -537,8 +547,11 @@ class ToolLoopGuard:
             self._failures[sig] = self._failures.get(sig, 0) + 1
         else:
             self._failures.pop(sig, None)
-            if name in {"write_file", "edit_file", "shell_execute"}:
+            if name in READ_TOOLS:
+                self._read_counts[sig] = self._read_counts.get(sig, 0) + 1
+            elif name in {"write_file", "edit_file", "shell_execute"}:
                 self._failures.clear()
+                self._read_counts.clear()
 
 
 def execute_tool(

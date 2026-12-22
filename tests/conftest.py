@@ -2,6 +2,8 @@
 
 import pytest
 
+from drove.agent_loop import AgentLoop
+
 
 @pytest.fixture(autouse=True)
 def _offline_context_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -11,6 +13,9 @@ def _offline_context_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
         return None
 
     monkeypatch.setattr("drove.tui.fetch_context_length", unknown)
+    monkeypatch.setattr("drove.headless.fetch_context_length", unknown)
+    # AgentLoop (chat, headless and subagents) binds the lookup as a default at import.
+    monkeypatch.setitem(AgentLoop.__init__.__kwdefaults__, "context_size", unknown)
 
     async def not_reported(base_url: str, api_key: str | None, model: str) -> None:
         return None
@@ -33,8 +38,6 @@ def _config_in_tmp(
     from drove.config import Config
 
     config = tmp_path_factory.mktemp("config") / "config.toml"
-    monkeypatch.delenv("DROVE_INVENTORY_IMPL", raising=False)
-    monkeypatch.delenv("DROVE_GO_HELPER", raising=False)
     # Tests that fake a terminal exercise the Textual screens unless they opt into Go.
     monkeypatch.setenv("DROVE_OBSERVE_IMPL", "python")
     monkeypatch.setenv("DROVE_PICKER_IMPL", "python")

@@ -119,10 +119,3 @@ Each screen has its own switch, read on every launch:
 
 If the Go screen fails after it has opened, drove reports the error rather
 than opening a second screen.
-
-The [model inventory experiment](../go/README.md) is independent.
-`drove models list` still uses Python by default. With a trusted helper
-configured, `DROVE_INVENTORY_IMPL=compare` checks both readers and shows
-the Python result. `DROVE_INVENTORY_IMPL=go` tries Go and falls back to
-Python if the read fails. Run `unset DROVE_INVENTORY_IMPL DROVE_GO_HELPER`
-to restore the default.

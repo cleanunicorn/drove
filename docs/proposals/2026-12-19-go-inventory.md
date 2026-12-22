@@ -1,6 +1,11 @@
 # Go inventory pilot
 
-[Design proposals](./README.md) · [Epic #301](https://github.com/cleanunicorn/drove/issues/301) · [Build and rollback](../../go/README.md)
+[Design proposals](./README.md) · [Epic #301](https://github.com/cleanunicorn/drove/issues/301) · [Build and rollback](https://github.com/cleanunicorn/drove/blob/v0.54.0/go/README.md)
+
+**Outcome on 2026-12-22** — Removed. The Go reader and the `drove-helper`
+binary were never enabled by default, and keeping two implementations in step
+cost more in tests and CI than the pilot returned. Python is the only reader.
+The rest of this page records the pilot as it stood.
 
 **Decision on 2026-12-19** — Keep the single-scan Python implementation as
 the default. Retain the Go reader as an opt-in developer experiment for
@@ -27,7 +32,7 @@ and 24.3 ms to the 95th percentile.
 | 1,000 | Go | 682.5 | 706.4 | 143.95 | 64.8 |
 
 [Raw samples and first runs](./2026-12-19-go-inventory.json) ·
-[Reproduction commands](../../go/README.md#reproduce-the-benchmark)
+[Reproduction commands](https://github.com/cleanunicorn/drove/blob/v0.54.0/go/README.md#reproduce-the-benchmark)
 
 This run used Linux x86-64 on an AMD Ryzen 9 3900X, Python 3.14.4 and Go
 1.27.5. Each variant ran once before 30 measured repetitions. Each directory

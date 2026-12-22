@@ -76,7 +76,6 @@ def _cache_path(go_root: Path) -> Path:
     digest = hashlib.sha256()
     files = [
         go_root / "go.mod",
-        go_root / "go.sum",
         *sorted((go_root / "cmd/drove-proxy").glob("*.go")),
         *sorted((go_root / "internal/proxy").glob("*.go")),
     ]

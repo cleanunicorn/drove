@@ -64,35 +64,24 @@ include = [
     "go/chat/go.sum",
     "go/cmd/drove-proxy/*.go",
     "go/internal/proxy/*.go",
-    "go/cmd/drove-helper/*.go",
-    "go/internal/inventory/*.go",
-    "go/internal/status/*.go",
 ]
 exclude = [
     "go/chat/*_test.go",
     "go/cmd/drove-proxy/*_test.go",
     "go/internal/proxy/*_test.go",
-    "go/cmd/drove-helper/*_test.go",
-    "go/internal/inventory/*_test.go",
-    "go/internal/status/*_test.go",
 ]
 
 [tool.hatch.build.targets.sdist.force-include]
 "go/go.mod" = "go/go.mod"
-"go/go.sum" = "go/go.sum"
 
 [tool.hatch.build.targets.wheel.sources]
 "src/drove" = "drove"
 "go/chat" = "drove/_go_chat"
 "go/cmd/drove-proxy" = "drove/_go_proxy/cmd/drove-proxy"
 "go/internal/proxy" = "drove/_go_proxy/internal/proxy"
-"go/cmd/drove-helper" = "drove/_go_proxy/cmd/drove-helper"
-"go/internal/inventory" = "drove/_go_proxy/internal/inventory"
-"go/internal/status" = "drove/_go_proxy/internal/status"
 
 [tool.hatch.build.targets.wheel.force-include]
 "go/go.mod" = "drove/_go_proxy/go.mod"
-"go/go.sum" = "drove/_go_proxy/go.sum"
 
 [dependency-groups]
 dev = [
@@ -102,6 +91,7 @@ dev = [
     "pytest-asyncio>=1.3.0",
     "ruff>=0.15.7",
     "types-psutil>=7.2.2.20260518",
+    "pytest-xdist>=3.8.0",
 ]
 
 [tool.ruff]

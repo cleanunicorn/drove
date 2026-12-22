@@ -165,7 +165,7 @@ async def test_go_proxy_end_to_end_sse_stats_and_observe(tmp_path: Path) -> None
     backend = ThreadingHTTPServer(("127.0.0.1", 0), _FakeSSEHandler)
     backend_port = backend.server_address[1]
     backend_url = f"http://127.0.0.1:{backend_port}"
-    backend_thread = Thread(target=backend.serve_forever, daemon=True)
+    backend_thread = Thread(target=backend.serve_forever, args=(0.01,), daemon=True)
     backend_thread.start()
 
     proxy_bin = resolve_proxy_binary()
@@ -304,7 +304,7 @@ class _SlowSSEHandler(BaseHTTPRequestHandler):
 async def test_go_proxy_midstream_disconnect_releases_without_error(tmp_path: Path) -> None:
     backend = ThreadingHTTPServer(("127.0.0.1", 0), _SlowSSEHandler)
     backend_url = f"http://127.0.0.1:{backend.server_address[1]}"
-    Thread(target=backend.serve_forever, daemon=True).start()
+    Thread(target=backend.serve_forever, args=(0.01,), daemon=True).start()
 
     proxy_bin = resolve_proxy_binary()
     config = Config(

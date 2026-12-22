@@ -67,7 +67,12 @@ jobs:
           python-version: "3.14"
           enable-cache: true
 
+      # Only the tests that need the binary; `make test` in the check job runs the rest.
       - name: Exercise Go terminal with Python controller
         env:
           DROVE_CHAT_BIN: ${{ github.workspace }}/build/drove-chat
-        run: uv run --locked pytest tests/test_go_chat_*.py tests/test_go_dialogs.py tests/test_go_transport.py
+        run: >
+          uv run --locked pytest -n auto
+          tests/test_go_chat_pty.py
+          tests/test_go_screens_pty.py
+          tests/test_go_observe_parity.py

@@ -79,7 +79,7 @@ Expected: `false`, `false`, `true`, `PR_TITLE`, `PR_BODY`, respectively.
 
 1. Calls Check on the pushed commit: `uv lock --check`, `make lint`,
    `make typecheck`, `make test`, and the `go-chat` job (Go checks, build, and
-   PTY/dialog/transport tests). A failed check prevents release work.
+   the tests that need the chat binary). A failed check prevents release work.
 2. Installs uv and Python 3.14 on the host. Runs PSR 9.21.2 via `uvx` on
    Python 3.12, with `version --no-changelog --no-vcs-release`.
 3. PSR examines commits since the latest version tag. A bumping commit stamps

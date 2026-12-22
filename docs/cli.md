@@ -1321,8 +1321,7 @@ The `CAPABILITY` column in `drove models list` shows model capabilities:
 `vision` (multimodal projection), `stt` (speech-to-text), and `tts` (text-to-speech).
 
 The command collects visible models and incomplete downloads in a single
-Python scan. Developers can [compare or try the experimental Go reader](../go/README.md)
-for this command only. Listing models requires no Go toolchain.
+scan. Listing models requires no Go toolchain.
 
 ### Download progress and recovery
 

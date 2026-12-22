@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.54.0 (2026-12-22)
+
 ### Added
 
 - Added the `chat_permissions` setting: `drove config chat_permissions allow-all`

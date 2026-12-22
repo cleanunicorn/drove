@@ -442,6 +442,8 @@ _STDERR_LIMIT = 6 * 1024
 _MAX_BACKGROUND_RUNNING = 4
 _MAX_BACKGROUND_FINISHED = 16
 _BACKGROUND_RETENTION_SECONDS = 600.0
+_BACKGROUND_ID_CHARS = 8
+_BACKGROUND_STARTED = "Started background task with ID: "
 _FETCH_MAX_REDIRECTS = 5
 _FETCH_TIMEOUT = 30.0
 
@@ -1305,7 +1307,7 @@ def _start_background(command: str, timeout: float, cwd: Path, owner: str | None
                 f"Error: {running} background tasks are already running;"
                 " wait for one to finish (check_background_task) before starting another"
             )
-        task_id = uuid.uuid4().hex[:8]
+        task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
         _background_tasks[task_id] = {
             "owner": owner,
             "command": command,
@@ -1313,12 +1315,50 @@ def _start_background(command: str, timeout: float, cwd: Path, owner: str | None
             "output": "",
             "error": "",
             "stop": threading.Event(),
+            "started": time.monotonic(),
         }
         stop = _background_tasks[task_id]["stop"]
     threading.Thread(
         target=_run_background, args=(task_id, command, timeout, cwd, stop), daemon=True
     ).start()
-    return f"Started background task with ID: {task_id}"
+    return f"{_BACKGROUND_STARTED}{task_id}"
+
+
+@dataclass(frozen=True)
+class BackgroundRun:
+    """How long a background command has run, and how it ended once it has."""
+
+    status: str  # "running", "finished", "stopped", "timed out" or "failed"
+    seconds: float
+    returncode: int | None = None
+
+    @property
+    def state(self) -> str:
+        """The tool-call state that matches how the command is doing."""
+        if self.status == "finished":
+            return "done" if self.returncode == 0 else "failed"
+        return {"running": "running", "stopped": "interrupted"}.get(self.status, "failed")
+
+
+def _background_seconds(task: dict[str, Any]) -> float:
+    end: float = task.get("finished_at", time.monotonic())
+    return max(0.0, end - float(task["started"]))
+
+
+def launched_task(result: str) -> str | None:
+    """The ID of the background task that a ``shell_execute`` *result* reports starting."""
+    if not result.startswith(_BACKGROUND_STARTED):
+        return None
+    return result.removeprefix(_BACKGROUND_STARTED)[:_BACKGROUND_ID_CHARS]
+
+
+def background_run(task_id: str) -> BackgroundRun | None:
+    """How *task_id* is doing, or None when this process does not remember it."""
+    with _background_lock:
+        task = _background_tasks.get(task_id)
+        if task is None:
+            return None
+        return BackgroundRun(task["status"], _background_seconds(task), task.get("returncode"))
 
 
 def background_tasks_running() -> bool:
@@ -1895,7 +1935,9 @@ def _check_background_task(args: dict[str, Any], owner: str | None) -> str:
         return ToolFailure(f"Error: task ID '{task_id}' not found")
 
     status = task["status"]
-    res = f"Task {task_id} status: {status}\nCommand: {task['command']}\n"
+    word = "for" if status == "running" else "after"
+    clock = f"{word} {_background_seconds(task):.1f}s"
+    res = f"Task {task_id} status: {status} {clock}\nCommand: {task['command']}\n"
     if status != "running":
         res += f"Output:\n{task['output']}\n"
         if task["error"]:

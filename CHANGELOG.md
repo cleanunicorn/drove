@@ -21,6 +21,17 @@
 
 - Stopped the headless chat tests querying a real drove server on port 8080.
 
+## v0.55.0 (2026-12-22)
+
+### Fixed
+
+- Showed how long background commands run in `drove chat`. The launch row now
+  counts elapsed seconds while the command runs, including after the reply ends,
+  then shows its exit status and duration instead of the few milliseconds the
+  launch took. `check_background_task` reports the elapsed time too. The outcome and
+  duration are saved with the session, so they survive a restart and count toward the
+  side pane's tool time.
+
 ## v0.54.0 (2026-12-22)
 
 ### Added

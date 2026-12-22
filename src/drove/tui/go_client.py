@@ -384,12 +384,15 @@ class GoChat(ChatApp):
             self._event("history", text)
 
     def _tool_data(self, entry: ToolCallEntry) -> dict[str, Any]:
-        active = entry.state in {"preparing", "pending", "running"}
+        if entry not in self._finished_tools:
+            entry.poll_background()
+        state = entry.shown_state()
+        active = state in {"preparing", "pending", "running"}
         # Final output is immutable. Only the timestamp in its title depends
         # on the terminal width. Active calls still change on every tick.
         show_time = entry.started_at is not None and self.terminal.width >= 80
         if not active and (cached := self._finished_tools.get(entry)):
-            if cached[0] == show_time and cached[1]["State"] == entry.state:
+            if cached[0] == show_time and cached[1]["State"] == state:
                 return cached[1]
 
         shell = isinstance(entry, ShellCommandEntry)
@@ -402,8 +405,8 @@ class GoChat(ChatApp):
         if entry.state == "running":
             tail = self._shell_tail if shell else self._live_tail
         title = entry._title_text()
-        if entry.duration_ms is not None:
-            title += f" · {format_duration(entry.duration_ms / 1000)}"
+        if (seconds := entry.shown_seconds()) is not None:
+            title += f" · {format_duration(seconds)}"
         if show_time:
             title = f"{entry.started_at:%H:%M:%S}  {title}"
         row: dict[str, Any] = {
@@ -413,7 +416,7 @@ class GoChat(ChatApp):
             "Body": "\n".join(filter(None, (entry._timing(), body))),
             "Tail": tail,
             "SearchText": entry.search_text() if not shell else body,
-            "State": entry.state,
+            "State": state,
             "Active": active,
         }
         if entry.batch is not None:

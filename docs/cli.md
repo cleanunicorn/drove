@@ -687,8 +687,14 @@ calls. A small bar on each call compares its run time with the longest in the gr
 terminals below about 50 columns leave the bars out. Press Enter on the group row, or
 click it, to fold its calls. Groups stay visible when a session is resumed. The finished row keeps its outcome and duration.
 The execution clock starts after approval. A denied or skipped call has no time.
-Background launches show launch time only. On terminals below 80 columns, expand
-the entry to see its local start time. The same timing display applies to your
+A background launch keeps counting after the call returns, even once the reply is
+done: its row shows **running** with elapsed seconds, then the command's exit status
+and full duration. `check_background_task` reports the same time to the model. The
+outcome and duration are saved with the conversation and count toward its tool time;
+quitting records commands still running as stopped. If drove was killed first, or an
+older version saved the launch, a resumed row shows only when the command started.
+
+On terminals below 80 columns, expand the entry to see its local start time. The same timing display applies to your
 `!` and `!!` commands. Private commands stay out of saved history.
 
 **Alt+←** and **Alt+→** move between failed commands. Press **Enter** to inspect

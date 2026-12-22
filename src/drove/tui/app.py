@@ -2467,6 +2467,10 @@ class ChatApp:
 
         async def authorize() -> bool:
             allowed = await self._tool_allowed(call["name"], call["arguments"])
+            # Verification may inspect the workspace before run(). Let the initial
+            # snapshot finish creating its private Git repo before that inspection.
+            if allowed and call["name"] == "shell_execute":
+                await self._await_snapshot(turn)
             if turn.stop_requested:
                 raise asyncio.CancelledError
             return allowed
@@ -2892,6 +2896,11 @@ class ChatApp:
                     if turn.stop_requested:
                         raise asyncio.CancelledError
 
+            async def paused(text: str) -> None:
+                self._queue_paused = True
+                self._last_reply_outcome = "Paused"
+                await self._show_note(text)
+
             try:
                 await AgentLoop.drive_turn(
                     turn,
@@ -2901,6 +2910,7 @@ class ChatApp:
                     advance=advance,
                     stopped=lambda: turn.stop_requested,
                     finished=lambda: stop_reason != "end_turn",
+                    paused=paused,
                 )
                 successful = True
             finally:
@@ -2965,7 +2975,10 @@ class ChatApp:
                     self._generation_worker = None
                     self.is_generating = False
                     if not turn.stop_requested and self._turn_ran_long(turn, t_end):
-                        self._notify("done" if successful else "failed")
+                        if self._last_reply_outcome == "Paused":
+                            self._notify("paused")
+                        else:
+                            self._notify("done" if successful else "failed")
                     self._update_status()
                     self._focus_default_target()
                 if self._quit_requested:
@@ -3067,6 +3080,7 @@ class ChatApp:
             self._turn.model if self._turn is not None and self._turn.model else self._model
         )
         from drove.agent_loop import AgentLoop
+        from drove.progress import adaptive_options
 
         messages = await AgentLoop.prepare_messages(
             messages,
@@ -3080,7 +3094,9 @@ class ChatApp:
             messages=messages,
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
-            request_options=self._chat_request_options(active_model),
+            request_options=adaptive_options(
+                active_model, messages, self._chat_request_options(active_model)
+            ),
         ):
             yield event
 

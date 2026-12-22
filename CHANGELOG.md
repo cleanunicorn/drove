@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.53.0 (2026-12-22)
+
 ### Added
 
 - Made the chat side pane's figures clickable: Permissions opens

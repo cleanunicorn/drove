@@ -2,17 +2,8 @@
 
 ## [Unreleased]
 
-## v0.53.0 (2026-12-22)
-
 ### Added
 
-- Made the chat side pane's figures clickable: Permissions opens
-  `/permissions`, Snapshots opens the Checkpoints page to review or rewind,
-  Last turn files opens `/diff`, the context meter and Compactions open
-  `/context`, Last request and the warning count open `/info`, Failed tools
-  jump to the previous failure, Tools opens the output view, In context opens
-  the conversation outline, the token figures open the live dashboard, and the
-  title prepares `/rename` in the composer. Clickable labels are underlined.
 - Added the `chat_permissions` setting: `drove config chat_permissions allow-all`
   starts every interactive `drove chat` conversation with Allow all on, so no
   flag is needed at each launch. The default stays `ask`; `/permissions` still
@@ -33,6 +24,21 @@
 - Returned queued messages to the composer instead of discarding them on
   `/new`, `/clear` or opening another conversation.
 - Kept queued messages sending after Esc cancels `/title`.
+- Fixed `/undo` sometimes having no file snapshot to restore for the first
+  message in a new directory, when a shell command or another chat set up the
+  snapshot store at the same moment.
+
+## v0.53.0 (2026-12-22)
+
+### Added
+
+- Made the chat side pane's figures clickable: Permissions opens
+  `/permissions`, Snapshots opens the Checkpoints page to review or rewind,
+  Last turn files opens `/diff`, the context meter and Compactions open
+  `/context`, Last request and the warning count open `/info`, Failed tools
+  jump to the previous failure, Tools opens the output view, In context opens
+  the conversation outline, the token figures open the live dashboard, and the
+  title prepares `/rename` in the composer. Clickable labels are underlined.
 
 ## v0.52.0 (2026-12-21)
 

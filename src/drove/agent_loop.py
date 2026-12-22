@@ -57,6 +57,7 @@ from drove.tools import (
     ToolLoopGuard,
     ToolStopped,
     execute_tool,
+    normalize_cd_workdir,
     validate_explore_args,
     with_plan_mode_note,
 )
@@ -425,7 +426,7 @@ class AgentLoop:
                 else ("failed" if isinstance(result, ToolFailure) else "done")
             )
         if guard:
-            guard.record(name, args, failed=status != "done")
+            guard.record(name, args, failed=status != "done", result=str(result))
         return str(result), status
 
     @staticmethod
@@ -884,6 +885,11 @@ class AgentLoop:
                     }
                 )
             else:
+                # Normalize `cd X && cmd` into an explicit workdir before the call is
+                # recorded, graded for permission and sent back in the prompt, so the
+                # stored and transmitted form is the stable `{command, workdir}` one.
+                for call in calls.values():
+                    call["arguments"] = normalize_cd_workdir(call["name"], call["arguments"])
                 ordered = sorted(calls.items())
                 state.record["tool_calls"] = [
                     {

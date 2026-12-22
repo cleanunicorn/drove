@@ -45,9 +45,17 @@ TOOL_ARGUMENTS_PREVIEW = 500
 CHARS_PER_TOKEN = 4
 # A mid-turn summary must replace at least this share of the history's characters.
 MIN_SUMMARY_SHARE = 0.25
-# Minimum share of the context window that automatic masking must reclaim below
-# summary_limit, so KV-cache invalidation happens in substantial batches.
-MIN_AUTO_MASK_SHARE = 0.10
+# Minimum share of the context window that automatic masking must reclaim before it
+# is worth firing, so KV-cache invalidation happens in substantial batches. Every mask
+# rewrites tool outputs near the start of the kept window, which busts llama-server's
+# prompt (KV prefix) cache for the whole suffix and forces a large re-ingestion; on a
+# single-user local server that re-ingestion latency dominates, so we prefer to mask
+# rarely and reclaim a lot each time. 0.15 (vs the earlier 0.10) means a mask must free
+# at least ~15% of the window — e.g. three bulky observations rather than two — trading
+# a little context frugality for a longer-lived prefix cache. This floor is waived only
+# when we are already at/above the summary limit, where masking must fire to avoid an
+# otherwise-forced (and far more expensive) LLM summary (see automatic_mask).
+MIN_AUTO_MASK_SHARE = 0.15
 
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
@@ -577,9 +585,15 @@ def automatic_mask(
     summary_limit = threshold_tokens(total, summary_threshold)
     masked, saved = mask_old_observations(history)
     if saved <= 0 or current - saved >= summary_limit:
+        # Nothing reclaimable, or masking cannot keep the next request below the summary
+        # limit: leave it to the summary path. This is the hard overflow-safety contract.
         return None
-    # Below summary_limit, always require masking to reclaim a meaningful batch so we do
-    # not bust the prefix KV cache on every few tool steps while hovering near mask_limit.
+    # A mask rewrites tool outputs near the start of the kept window, invalidating the
+    # prefix KV cache for the whole suffix, so require each mask to reclaim a meaningful
+    # batch before busting the cache. The one exception: once we are at/above the summary
+    # limit, masking MUST fire if it brings us under (the guard above already proved it
+    # does), because the alternative is a far costlier LLM summary -- so the floor is
+    # waived there and never blocks a mask that is actually needed to avoid overflow.
     if current < summary_limit:
         min_batch = max(1, int(MIN_AUTO_MASK_SHARE * total))
         if saved < min_batch:

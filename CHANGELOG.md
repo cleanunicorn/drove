@@ -18,6 +18,19 @@
   messages no longer wait for a `!!` command.
 - Esc now stops only the background tasks the current turn started. Press Esc
   twice quickly to stop all of them, including while idle.
+- The tool-loop circuit breaker now also stops a `shell_execute` or `search_files`
+  call repeated three times in a row, not only repeated reads and repeated failures,
+  so a model cannot spin on an identical successful probe. A repeated shell command
+  counts only when its output is also identical, so a deliberate poll that watches
+  changing output (a health-check curl, `ps`, `git status` during a build) is not
+  interrupted.
+- A `shell_execute` command of the simple form `cd <path> && <rest>` is now
+  recorded as `<rest>` with an explicit `workdir`, keeping repeated commands
+  byte-identical in context (preserving the prompt cache) and keeping
+  per-directory permission grants from fragmenting. Ambiguous forms run unchanged.
+- Automatic context masking now reclaims a larger batch (15% of the window, up
+  from 10%) before rewriting older tool outputs, so it busts the prompt cache
+  less often; a mask needed to stay under the summary limit still always fires.
 
 ### Fixed
 

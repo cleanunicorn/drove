@@ -14,7 +14,8 @@ it goes idle.
 | Serve a first model | [Getting started](./getting-started.md) | Install, download a named model, start the proxy, verify a response |
 | Manage local models | [Managing models](./models.md) | Choose quantizations, inspect names, set defaults, remove models |
 | Chat or send images | [Text and vision](./text-and-vision.md) | Use an SDK, stream text, send images, connect coding agents |
-| Terminal chat in Go | [Drove Chat in Go](./go-migration.md) | Set up Go 1.25+, resume saved chats, update a standalone client |
+| Code with an agent | [The coding harness](./harness.md) | Open a project in `drove chat`, approve edits and commands, review and undo changes |
+| Set up the Go chat client | [Drove Chat in Go](./go-migration.md) | Set up Go 1.25+, resume saved chats, update a standalone client |
 | Manage llama.cpp | [Runtimes](./runtimes.md) | Build, verify, upgrade and roll back private CPU or GPU profiles |
 | Score decisions | [Clef-2](./clef.md) | Serve a GGUF backbone and joint classification head |
 | Transcribe audio | [Speech-to-text](./speech-to-text.md) | Install ASR support, download ONNX weights, upload audio |

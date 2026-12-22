@@ -1091,12 +1091,36 @@ def normalize_cd_workdir(name: str, arguments: str) -> str:
     return json.dumps({**args, "command": rest, "workdir": path})
 
 
-_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+# CSI (colors, cursor), string sequences such as OSC titles and links, and short escapes.
+_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]"
+    r"|[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|[ -/]+[0-~]"
+    r"|[0-OQ-WYZ\\`-~])"
+)
+# The start of any of those at the end of a chunk, which the next chunk may complete.
+_ANSI_PARTIAL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*\x1b?|[ -/]*)\Z")
+# Room for sequences with a payload, such as inline images and clipboard writes.
+_ANSI_PARTIAL_LIMIT = 64 * 1024
 
 
-def _strip_ansi(text: str) -> str:
-    """Remove ANSI CSI and OSC escape sequences from command output."""
-    return _ANSI_RE.sub("", text)
+class _AnsiStripper:
+    """Remove terminal escape sequences from streamed text, even when split across chunks."""
+
+    def __init__(self) -> None:
+        self._held = ""
+
+    def feed(self, text: str, *, final: bool = False) -> str:
+        text = _ANSI_RE.sub("", self._held + text)
+        self._held = ""
+        if final:
+            return text
+        partial = _ANSI_PARTIAL_RE.search(text)
+        # An unterminated one also holds back the lines after it, so stop at the limit.
+        if partial and len(partial[0]) <= _ANSI_PARTIAL_LIMIT:
+            self._held = partial[0]
+            return text[: partial.start()]
+        return text
 
 
 def _shell_execute(
@@ -1121,10 +1145,10 @@ def _shell_execute(
                 command, timeout, seen, run_cwd, context.stop
             )
         except CommandStopped:
-            partial = (_strip_ansi(seen.text()) or "(no output)") + seen.log_note()
+            partial = (seen.text() or "(no output)") + seen.log_note()
             return ToolStopped(f"Error: the user stopped the command.\nOutput so far:\n{partial}")
         except subprocess.TimeoutExpired:
-            partial = _strip_ansi(seen.text())
+            partial = seen.text()
             note = seen.log_note()
             msg = f"Error: command timed out after {timeout:g} seconds"
             if partial:
@@ -1132,8 +1156,6 @@ def _shell_execute(
             return ToolFailure(msg + note)
         except Exception as e:
             return ToolFailure(f"Error executing command: {e}" + seen.log_note())
-        stdout = _strip_ansi(stdout)
-        stderr = _strip_ansi(stderr)
         output = f"STDOUT:\n{cap_middle_output(stdout, _STDOUT_LIMIT)}"
         if stderr:
             output += f"\nSTDERR:\n{cap_middle_output(stderr, _STDERR_LIMIT)}"
@@ -1406,20 +1428,20 @@ def _run_background(
         stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
         update = {
             "status": "finished",
-            "output": cap_middle_output(_strip_ansi(stdout), _STDOUT_LIMIT),
-            "error": cap_middle_output(_strip_ansi(stderr), _STDERR_LIMIT),
+            "output": cap_middle_output(stdout, _STDOUT_LIMIT),
+            "error": cap_middle_output(stderr, _STDERR_LIMIT),
             "returncode": returncode,
         }
     except CommandStopped:
         update = {
             "status": "stopped",
-            "output": _strip_ansi(seen.text()),
+            "output": seen.text(),
             "error": "Error: the user stopped the command",
         }
     except subprocess.TimeoutExpired:
         update = {
             "status": "timed out",
-            "output": _strip_ansi(seen.text()),
+            "output": seen.text(),
             "error": f"Error: command timed out after {timeout:g} seconds",
         }
     except Exception as e:
@@ -1469,9 +1491,12 @@ def _run_streaming(
 
     Programs block-buffer output to a pipe, which would hold it back until they exit, so
     the command runs line-buffered: Python through PYTHONUNBUFFERED, and C stdio programs
-    through coreutils stdbuf where it exists. Unlike a terminal, this keeps colour codes,
-    pagers and progress redraws out of the result. Stdin is closed, so a command that
-    waits for input ends instead of reading the chat's terminal.
+    through coreutils stdbuf where it exists. Unlike a terminal, this keeps pagers and
+    progress redraws out of the result. Colour is turned off through the environment, and
+    escape sequences from programs that ignore that are removed before anything sees the
+    output: the result, *on_output*, and so the chat and saved logs.
+    Stdin is closed, so a command that waits for input ends instead of reading the chat's
+    terminal.
 
     Setting *stop* kills the command and raises :class:`CommandStopped`.
     """
@@ -1503,6 +1528,16 @@ def _run_streaming(
         )
         for stream in streams
     }
+    strippers = {stream: _AnsiStripper() for stream in streams}
+
+    def emit(source: IO[bytes], text: str, *, final: bool) -> None:
+        text = strippers[source].feed(text, final=final)
+        if text:
+            # Keep draining past the limit so the command never blocks on a pipe.
+            streams[source].append(text)
+            if on_output is not None:
+                on_output(text)
+
     try:
         with selectors.DefaultSelector() as selector:
             for stream in streams:
@@ -1515,11 +1550,7 @@ def _run_streaming(
                     if not chunk:
                         selector.unregister(source)
                     text = decoders[source].decode(chunk, final=not chunk)
-                    if text:
-                        # Keep draining past the limit so the command never blocks on a pipe.
-                        streams[source].append(text)
-                        if on_output is not None:
-                            on_output(text)
+                    emit(source, text, final=not chunk)
         while (returncode := proc.poll()) is None:
             # The command let go of its pipes but has not exited yet.
             wait = _time_left(command, timeout, deadline, stop)  # raises at the deadline
@@ -1527,9 +1558,12 @@ def _run_streaming(
                 proc.wait(timeout=wait)
             except subprocess.TimeoutExpired:
                 pass
-    except BaseException:
+    except BaseException as error:
         _kill_group(proc)
         proc.wait()
+        if isinstance(error, (CommandStopped, subprocess.TimeoutExpired)):
+            for stream in streams:
+                emit(stream, "", final=True)  # text held back for an unfinished sequence
         raise
     finally:
         _kill_group(proc)  # descendants that let go of the pipes but are still running

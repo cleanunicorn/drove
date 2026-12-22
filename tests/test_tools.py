@@ -10,6 +10,7 @@ import shlex
 import shutil
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1689,6 +1690,86 @@ def test_shell_execute_strips_ansi_from_stdout_and_stderr() -> None:
     assert not isinstance(result, ToolFailure)
     assert result == "STDOUT:\nred link\n\nSTDERR:\nwarn\n\nReturn code: 0"
     assert "\x1b" not in result
+
+
+def test_user_command_strips_ansi_from_live_output_and_context(tmp_path: Path) -> None:
+    seen: list[str] = []
+    code = (
+        "import os, time\n"
+        "os.write(1, b'[\\x1b[3'); time.sleep(0.2)\n"  # one escape split across reads
+        "os.write(1, b'5mCloudflare\\x1b[0m]\\n')\n"
+    )
+    result = tools.run_user_command(_python(code), tmp_path, on_output=seen.append)
+
+    assert result.output == "".join(seen) == "[Cloudflare]\n"
+    assert "\x1b" not in result.as_context()
+
+
+def test_shell_log_has_no_ansi() -> None:
+    result = _shell(_python("print('\\x1b[35mcolored\\x1b[0m\\n' * 20_000)"))
+
+    match = re.search(r"\[Full log: (.+)\]", result)
+    assert match
+    log = Path(match[1])
+    try:
+        assert log.read_text() == "colored\n" * 20_000 + "\n"
+    finally:
+        log.unlink()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "a\x1b[1;35mb\x1b[0mc",
+        "a\x1b[38:2::1:2:3mb\x1b[mc",
+        "a\x1b(B\x1b[mbc",
+        "a\x1b]8;;https://example.com\x1b\\b\x1b]8;;\x07c",
+        "a\x1b7b\x1b8\x1bMc",
+        "a\x1b]0;two\nlines\x07b\x1bPq#0\n~~\x1b\\c",
+    ],
+)
+def test_ansi_stripper_handles_every_chunk_split(raw: str) -> None:
+    for size in range(1, len(raw) + 1):
+        stripper = tools._AnsiStripper()
+        out = "".join(stripper.feed(raw[i : i + size]) for i in range(0, len(raw), size))
+        assert out + stripper.feed("", final=True) == "abc"
+
+
+def test_ansi_stripper_keeps_text_after_an_unterminated_sequence() -> None:
+    stripper = tools._AnsiStripper()
+    out = stripper.feed("\x1b]oops\nplain\n") + stripper.feed("more\n", final=True)
+    assert out.endswith("oops\nplain\nmore\n")
+    long = "\x1b]" + "x" * tools._ANSI_PARTIAL_LIMIT
+    assert stripper.feed(long) == long
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_ended_command_keeps_text_after_an_unterminated_sequence(
+    tmp_path: Path, stopped: bool
+) -> None:
+    stop = threading.Event()
+    seen: list[str] = []
+
+    def on_output(text: str) -> None:
+        seen.append(text)
+        if stopped:
+            stop.set()
+
+    code = "import os, time; os.write(1, b'ready \\x1b]oops'); time.sleep(30)"
+    result = tools.run_user_command(
+        _python(code), tmp_path, on_output=on_output, stop=stop, timeout=30 if stopped else 1
+    )
+
+    assert result.status == ("stopped" if stopped else "timed out")
+    assert result.output == "".join(seen)
+    assert result.output.startswith("ready ") and result.output.endswith("oops")
+
+
+def test_ansi_stripper_removes_a_long_payload_split_across_reads() -> None:
+    raw = "a\x1b]1337;File=:" + "A" * 20_000 + "\x07b"
+    stripper = tools._AnsiStripper()
+    chunks = [raw[i : i + tools._READ_CHUNK] for i in range(0, len(raw), tools._READ_CHUNK)]
+    assert "".join(map(stripper.feed, chunks)) == "ab"
 
 
 def test_shell_execute_sets_no_color_and_force_color_env(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a [guide to the coding harness](docs/harness.md): a first task from start to
+  finish, what each built-in tool may do without asking, and how to choose permissions.
+
 ### Changed
 
 - Ran the test suite in parallel (`make test`, `make cov`), removed idle waits
@@ -19,6 +24,10 @@
 
 ### Fixed
 
+- Removed colors and other terminal escape sequences from the output of `!` and `!!`
+  commands in `drove chat`, including from programs that ignore `NO_COLOR`. They
+  showed up as stray text such as `[35m` and cost the model tokens. Live output and
+  saved full logs of shell commands are now clean too.
 - Stopped the headless chat tests querying a real drove server on port 8080.
 
 ## v0.55.0 (2026-12-22)

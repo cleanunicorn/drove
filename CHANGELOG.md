@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.55.0 (2026-12-22)
+
 ### Fixed
 
 - Showed how long background commands run in `drove chat`. The launch row now

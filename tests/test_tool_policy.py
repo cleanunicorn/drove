@@ -673,3 +673,24 @@ def test_permissions_modal_renders_explore_codebase_grant(tree) -> None:
     modal = PermissionsModal(frozenset({grant}), False, tree["cwd"], False)
     row = modal._row(grant)
     assert "Explore codebase" in row
+
+
+def test_grant_saved_for_a_cd_command_covers_its_normalized_form(tree) -> None:
+    from drove.tools import normalize_cd_workdir
+
+    cwd = tree["cwd"]
+    grant = Grant("shell_execute", directory=str(cwd), command="cd sub && pytest")
+    ctx = context(cwd, grants=frozenset({grant}))
+
+    def prompts(**args: str) -> bool:
+        arguments = normalize_cd_workdir("shell_execute", json.dumps(args))
+        return decide("shell_execute", arguments, ctx).prompt
+
+    assert not prompts(command="cd sub && pytest")
+    assert not prompts(command="pytest", workdir="sub")
+    assert prompts(command="pytest")
+    assert prompts(command="cd sub && pytest -x")
+    assert prompts(command="cd .. && pytest")
+    # The grant is bound to its own directory, not to wherever "sub" exists.
+    other = context(tree["root"], grants=frozenset({grant}))
+    assert decide("shell_execute", '{"command":"pytest","workdir":"sub"}', other).prompt

@@ -1316,27 +1316,31 @@ def test_shell_execute_workdir_runs_in_resolved_subdirectory(
 
 
 def test_split_leading_cd_only_rewrites_the_simple_unambiguous_form() -> None:
-    from drove.tools import _split_leading_cd
+    from drove.tool_policy import split_leading_cd
 
     # Simple unquoted, quoted-without-spaces, and quoted-with-spaces forms are split.
-    assert _split_leading_cd("cd pkg && pytest") == ("pkg", "pytest")
-    assert _split_leading_cd('cd "pkg" && ls -la') == ("pkg", "ls -la")
-    assert _split_leading_cd("cd 'my dir' && ls") == ("my dir", "ls")
-    assert _split_leading_cd("cd /abs/path && echo hi") == ("/abs/path", "echo hi")
+    assert split_leading_cd("cd pkg && pytest") == ("pkg", "pytest")
+    assert split_leading_cd('cd "pkg" && ls -la') == ("pkg", "ls -la")
+    assert split_leading_cd("cd 'my dir' && ls") == ("my dir", "ls")
+    assert split_leading_cd("cd /abs/path && echo hi") == ("/abs/path", "echo hi")
 
     # Anything ambiguous or with more structure is left unchanged (None).
-    assert _split_leading_cd("cd a && cd b && x") is None  # second cd / two &&
-    assert _split_leading_cd('cd foo && echo "a && b"') is None  # && inside a string
-    assert _split_leading_cd('cd "a && b" && ls') is None  # && inside the path
-    assert _split_leading_cd("cd foo; ls") is None  # no && separator
-    assert _split_leading_cd("cd foo || ls") is None
-    assert _split_leading_cd("cd foo &&ls") is None  # separator is not exactly ' && '
-    assert _split_leading_cd("cd foo &&") is None  # empty rest
-    assert _split_leading_cd("cd && ls") is None  # no path token
-    assert _split_leading_cd("cd a b && ls") is None  # unquoted path with a space
-    assert _split_leading_cd("cd $HOME && ls") is None  # expansion in unquoted path
-    assert _split_leading_cd('cd "$HOME" && ls') is None  # expansion in quoted path
-    assert _split_leading_cd("ls && pwd") is None  # not a cd prefix
+    assert split_leading_cd("cd a && cd b && x") is None  # second cd / two &&
+    assert split_leading_cd('cd foo && echo "a && b"') is None  # && inside a string
+    assert split_leading_cd('cd "a && b" && ls') is None  # && inside the path
+    assert split_leading_cd("cd foo; ls") is None  # no && separator
+    assert split_leading_cd("cd foo || ls") is None
+    assert split_leading_cd("cd foo &&ls") is None  # separator is not exactly ' && '
+    assert split_leading_cd("cd foo &&") is None  # empty rest
+    assert split_leading_cd("cd && ls") is None  # no path token
+    assert split_leading_cd("cd a b && ls") is None  # unquoted path with a space
+    assert split_leading_cd("cd $HOME && ls") is None  # expansion in unquoted path
+    assert split_leading_cd('cd "$HOME" && ls') is None  # expansion in quoted path
+    assert split_leading_cd("ls && pwd") is None  # not a cd prefix
+    assert split_leading_cd("cd ~/x && ls") == ("~/x", "ls")
+    # Paths that workdir would read differently from the shell.
+    for path in ("'~/x'", '"~"', "~+", "~-/x", "-", "'-'", "-P", "[s]ub", "{a,b}", "#x", "''"):
+        assert split_leading_cd(f"cd {path} && ls") is None, path
 
 
 def test_normalize_cd_workdir_rewrites_only_the_simple_form() -> None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,71 @@ _GRANT_VERSION = 1
 def normalize_command(command: str) -> str:
     """Trim only shell whitespace, identically for execution and command grants."""
     return command.strip(" \t\n")
+
+
+#: Characters that make an unquoted ``cd`` path token too ambiguous to rewrite.
+_CD_PATH_METACHARS = frozenset(" \t\n&|;$`*?[]{}()<>#\"'\\")
+
+
+def _parse_cd_token(text: str) -> tuple[str | None, str]:
+    """Parse one shell path token at the start of *text*; return (literal, remainder).
+
+    Handles a single-quoted or double-quoted token (quotes stripped, no expansions
+    allowed inside double quotes) or an unquoted token with no shell metacharacters.
+    Returns ``(None, text)`` when *text* does not begin with such a simple token.
+    """
+    if not text:
+        return None, text
+    if text[0] == "'":
+        end = text.find("'", 1)
+        if end == -1:
+            return None, text
+        return text[1:end], text[end + 1 :]
+    if text[0] == '"':
+        end = text.find('"', 1)
+        if end == -1:
+            return None, text
+        inner = text[1:end]
+        if any(ch in inner for ch in ("$", "`", "\\")):
+            return None, text  # a double-quoted expansion is not a literal path
+        return inner, text[end + 1 :]
+    index = 0
+    while index < len(text) and text[index] not in " \t":
+        index += 1
+    token = text[:index]
+    if not token or any(ch in _CD_PATH_METACHARS for ch in token):
+        return None, text
+    return token, text[index:]
+
+
+def split_leading_cd(command: str) -> tuple[str, str] | None:
+    """Split a strict ``cd <path> && <rest>`` *command* into ``(path, rest)``.
+
+    Returns ``None`` unless *command* is the simple, unambiguous form: ``cd`` then a
+    single unquoted (no shell metacharacters) or quoted (no expansions) path token,
+    then exactly ``" && "``, then a non-empty rest. Anything with more structure (a
+    second ``cd``, extra operators, ``&&`` inside the path, ...) is left alone, as is a
+    path that ``workdir`` would read differently from the shell.
+    """
+    if command.count("&&") != 1:  # exactly one keeps the separator unambiguous
+        return None
+    match = re.match(r"cd[ \t]+", command)
+    if match is None:
+        return None
+    path, after = _parse_cd_token(command[match.end() :])
+    if path is None or not after.startswith(" && "):
+        return None
+    if not path.strip() or path.startswith("-"):  # no-op, `cd -` or an option
+        return None
+    # workdir expands a leading ~, which the shell does only when it is unquoted; and
+    # only ~ and ~/... mean the same to both (not ~+ or ~-).
+    quoted = command[match.end()] in "'\""
+    if path.startswith("~") and (quoted or (path != "~" and not path.startswith("~/"))):
+        return None
+    rest = after[len(" && ") :]
+    if not rest.strip():
+        return None
+    return path, rest
 
 
 def cap_prefix(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
@@ -399,6 +465,25 @@ def valid_command(command: Any) -> TypeGuard[str]:
     return True
 
 
+def _covers_command(grant: Grant, command: str, directory: str) -> bool:
+    """Whether a shell *grant* allows exactly *command* in *directory*.
+
+    Calls of the form ``cd X && rest`` arrive rewritten as ``rest`` in X (see
+    normalize_cd_workdir), so a grant for the original spelling covers that form too.
+    """
+    if grant.command is None or grant.directory is None:
+        return False
+    if grant.command == command and grant.directory == directory:
+        return True
+    split = split_leading_cd(grant.command)
+    if split is None or split[1] != command:
+        return False
+    try:
+        return str(resolve_path(split[0], Path(grant.directory))) == directory
+    except OSError, RuntimeError:
+        return False
+
+
 def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
     try:
         args = json.loads(arguments)
@@ -421,11 +506,7 @@ def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
     normalized = normalize_command(command)
     # Check existing grants for this exact command and directory
     for grant in ctx.grants:
-        if (
-            grant.tool == "shell_execute"
-            and grant.command == normalized
-            and grant.directory == cwd_str
-        ):
+        if grant.tool == "shell_execute" and _covers_command(grant, normalized, cwd_str):
             return Decision(prompt=False, grant=grant)
     grant = Grant("shell_execute", directory=cwd_str, command=normalized)
     reason = (

@@ -932,8 +932,15 @@ class AgentLoop:
                     if stopped():
                         raise asyncio.CancelledError
                     if parallel_read(ordered[pos][1]):
-                        end = pos + 1
-                        while end < len(ordered) and parallel_read(ordered[end][1]):
+                        # A repeat waits for the next batch: the loop guard can only
+                        # count calls whose result is already recorded.
+                        end, seen = pos, set[tuple[str, str]]()
+                        while end < len(ordered) and (end == pos or parallel_read(ordered[end][1])):
+                            candidate = ordered[end][1]
+                            sig = ToolLoopGuard.signature(candidate["name"], candidate["arguments"])
+                            if sig in seen:
+                                break
+                            seen.add(sig)
                             end += 1
                         batch = ordered[pos:end]
                         pos = end

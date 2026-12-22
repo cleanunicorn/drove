@@ -554,6 +554,14 @@ def test_acp_tool_emits_diffs_for_multi_edit(tmp_path: Path) -> None:
     ]
 
 
+def test_acp_shell_title_names_its_directory(tmp_path: Path) -> None:
+    from drove.acp import _tool
+
+    args = json.dumps({"command": "rm -rf build", "workdir": "/etc"})
+    title = _tool(tmp_path, "c1", "shell_execute", args)["title"]
+    assert title == "shell_execute rm -rf build (in /etc)"
+
+
 async def test_overlapping_calls_are_tracked_until_each_ends(tmp_path):
     from types import SimpleNamespace
 

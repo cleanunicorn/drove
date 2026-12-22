@@ -171,3 +171,51 @@ def test_group_title_reports_the_worst_outcome_and_headless_runs_have_no_time():
     for tool, state, ms in zip(tools, ("done", "failed", "done"), (40, 90, 10), strict=True):
         tool.state, tool.duration_ms = state, ms
     assert batch_title(tools) == "✗ 3 in parallel · 2 done, 1 failed · 90ms"
+
+
+async def test_identical_calls_in_one_reply_do_not_overlap_past_the_loop_guard(
+    tmp_path, monkeypatch
+):
+    app = chat_app(tmp_path)
+    ran = []
+
+    def execute(name, arguments, **kwargs):
+        ran.append(json.loads(arguments)["pattern"])
+        return "ok"
+
+    same = ("search_files", {"pattern": "a"})
+    stream = replying(("search_files", {"pattern": "b"}), *[same] * 6)
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", execute)
+    async with running(app):
+        app._start_turn("go")
+        await idle(app)
+    assert sorted(ran) == ["a", "a", "a", "b"]
+    outputs = [m["content"] for m in stream.requests[1] if m["role"] == "tool"]
+    assert outputs[:4] == ["ok"] * 4
+    assert all("Loop detected" in output for output in outputs[4:])
+
+
+async def test_cd_command_shows_its_directory_when_asking_live_and_resumed(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    target = tmp_path / "sub"
+    target.mkdir()
+    asked = []
+
+    async def ask(approval):
+        asked.append(approval)
+        return "allow-once"
+
+    monkeypatch.setattr(
+        app, "_stream_chat", replying(("shell_execute", {"command": f"cd {target} && make"}))
+    )
+    monkeypatch.setattr(app, "_ask_approval", ask)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *a, **k: "ok")
+    async with running(app):
+        app._start_turn("go")
+        await idle(app)
+        assert asked[0]._destination.startswith(f"{app._short_cwd(target.resolve())} · ")
+        live = chat_tools(app)[0]._target()
+        assert live.startswith("$ make (in ")
+        await app._load_session(load_session(next(tmp_path.rglob("*.json"))))
+        assert chat_tools(app)[0]._target() == live

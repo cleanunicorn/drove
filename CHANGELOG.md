@@ -11,7 +11,8 @@
 - Ran neighbouring read-only tool calls at the same time in `drove chat`, as
   headless and ACP runs already did, and showed them under a foldable
   "N in parallel" row with a small timing bar on each call. Groups are saved
-  with the session and reappear on resume.
+  with the session and reappear on resume. Identical calls in one reply never
+  overlap, so the tool-loop circuit breaker still limits them.
 
 ### Changed
 
@@ -22,16 +23,18 @@
   messages no longer wait for a `!!` command.
 - Esc now stops only the background tasks the current turn started. Press Esc
   twice quickly to stop all of them, including while idle.
-- The tool-loop circuit breaker now also stops a `shell_execute` or `search_files`
-  call repeated three times in a row, not only repeated reads and repeated failures,
-  so a model cannot spin on an identical successful probe. A repeated shell command
+- The tool-loop circuit breaker now also stops a `shell_execute` call repeated
+  three times in a row, not only repeated reads and repeated failures, so a model
+  cannot spin on an identical successful probe. A repeated shell command
   counts only when its output is also identical, so a deliberate poll that watches
   changing output (a health-check curl, `ps`, `git status` during a build) is not
   interrupted.
 - A `shell_execute` command of the simple form `cd <path> && <rest>` is now
   recorded as `<rest>` with an explicit `workdir`, keeping repeated commands
   byte-identical in context (preserving the prompt cache) and keeping
-  per-directory permission grants from fragmenting. Ambiguous forms run unchanged.
+  per-directory permission grants from fragmenting. Ambiguous forms run unchanged,
+  and grants saved for the `cd` form still apply. Approval prompts and tool rows
+  name the directory a command runs in when it sets one.
 - Automatic context masking now reclaims a larger batch (15% of the window, up
   from 10%) before rewriting older tool outputs, so it busts the prompt cache
   less often; a mask needed to stay under the summary limit still always fires.

@@ -40,6 +40,7 @@ from drove.tool_policy import (
     is_blocked_address,
     join_tool_path,
     normalize_command,
+    split_leading_cd,
     url_port,
 )
 from drove.tools_edit import (
@@ -511,10 +512,15 @@ class ToolLoopGuard:
         except ValueError:
             return arguments.strip()
 
+    @classmethod
+    def signature(cls, name: str, arguments: str) -> tuple[str, str]:
+        """What makes two calls identical: the tool and its arguments, however spelled."""
+        return name, cls._normalize(arguments)
+
     def check(
         self, name: str, arguments: str, *, compare_content: bool = False
     ) -> ToolFailure | None:
-        sig = (name, self._normalize(arguments))
+        sig = self.signature(name, arguments)
         fails = self._failures.get(sig, 0)
         if fails >= self.MAX_IDENTICAL_FAILURES:
             return ToolFailure(
@@ -545,7 +551,7 @@ class ToolLoopGuard:
         return None
 
     def record(self, name: str, arguments: str, *, failed: bool, result: str = "") -> None:
-        sig = (name, self._normalize(arguments))
+        sig = self.signature(name, arguments)
         # A shell command repeated with identical arguments is only a stuck loop when it
         # also returns identical output. A deliberate poll (a health-check curl, `ps`,
         # `git status` during a build) reuses the same command to watch changing output,
@@ -1053,63 +1059,6 @@ def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
     return target.resolve()
 
 
-#: Characters that make an unquoted ``cd`` path token too ambiguous to rewrite.
-_CD_PATH_METACHARS = frozenset(" \t\n&|;$`*?()<>\"'\\")
-
-
-def _parse_cd_token(text: str) -> tuple[str | None, str]:
-    """Parse one shell path token at the start of *text*; return (literal, remainder).
-
-    Handles a single-quoted or double-quoted token (quotes stripped, no expansions
-    allowed inside double quotes) or an unquoted token with no shell metacharacters.
-    Returns ``(None, text)`` when *text* does not begin with such a simple token.
-    """
-    if not text:
-        return None, text
-    if text[0] == "'":
-        end = text.find("'", 1)
-        if end == -1:
-            return None, text
-        return text[1:end], text[end + 1 :]
-    if text[0] == '"':
-        end = text.find('"', 1)
-        if end == -1:
-            return None, text
-        inner = text[1:end]
-        if any(ch in inner for ch in ("$", "`", "\\")):
-            return None, text  # a double-quoted expansion is not a literal path
-        return inner, text[end + 1 :]
-    index = 0
-    while index < len(text) and text[index] not in " \t":
-        index += 1
-    token = text[:index]
-    if not token or any(ch in _CD_PATH_METACHARS for ch in token):
-        return None, text
-    return token, text[index:]
-
-
-def _split_leading_cd(command: str) -> tuple[str, str] | None:
-    """Split a strict ``cd <path> && <rest>`` *command* into ``(path, rest)``.
-
-    Returns ``None`` unless *command* is the simple, unambiguous form: ``cd`` then a
-    single unquoted (no shell metacharacters) or quoted (no expansions) path token,
-    then exactly ``" && "``, then a non-empty rest. Anything with more structure (a
-    second ``cd``, extra operators, ``&&`` inside the path, ...) is left alone.
-    """
-    if command.count("&&") != 1:  # exactly one keeps the separator unambiguous
-        return None
-    match = re.match(r"cd[ \t]+", command)
-    if match is None:
-        return None
-    path, after = _parse_cd_token(command[match.end() :])
-    if path is None or not after.startswith(" && "):
-        return None
-    rest = after[len(" && ") :]
-    if not rest.strip():
-        return None
-    return path, rest
-
-
 def normalize_cd_workdir(name: str, arguments: str) -> str:
     """Rewrite a ``shell_execute`` ``cd <path> && <rest>`` command into an explicit workdir.
 
@@ -1133,7 +1082,7 @@ def normalize_cd_workdir(name: str, arguments: str) -> str:
     command = args.get("command")
     if not isinstance(command, str):
         return arguments
-    split = _split_leading_cd(normalize_command(command))
+    split = split_leading_cd(normalize_command(command))
     if split is None:
         return arguments
     path, rest = split

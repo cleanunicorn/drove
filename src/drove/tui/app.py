@@ -130,6 +130,7 @@ from drove.tools import (
     OriginApproval,
     ToolLoopGuard,
     UserCommandResult,
+    normalize_cd_workdir,
     running_background_tasks,
     stop_background_tasks,
 )
@@ -602,15 +603,17 @@ class ChatApp:
         self.closed.set()
         self.changed.set()
 
-    def _short_cwd(self) -> str:
+    def _short_cwd(self, directory: Path | None = None) -> str:
+        """*directory*, by default the chat's own, with the home directory as ``~``."""
+        directory = directory or self._cwd
         try:
             home = Path.home().resolve()
-            if self._cwd.is_relative_to(home):
-                rel = self._cwd.relative_to(home)
+            if directory.is_relative_to(home):
+                rel = directory.relative_to(home)
                 return "~" if str(rel) == "." else f"~/{rel}"
         except OSError, RuntimeError, ValueError:
             pass
-        return str(self._cwd)
+        return str(directory)
 
     def _start_job(
         self,
@@ -2704,12 +2707,16 @@ class ChatApp:
             diff = await asyncio.to_thread(compute_write_diff, arguments, self._cwd)
         elif diff is None and name == "edit_file":
             diff = await asyncio.to_thread(compute_edit_diff, arguments, self._cwd)
+        # A shell command's grant names the directory it runs in, which may not be the chat's.
+        runs_in = None
+        if name == "shell_execute" and decision.grant and decision.grant.directory:
+            runs_in = Path(decision.grant.directory)
         approval = InlineToolApproval(
             name,
             arguments,
             reason=decision.reason,
             destination=(
-                f"{self._short_cwd()} · output to "
+                f"{self._short_cwd(runs_in)} · output to "
                 f"{'remote' if self._remote_endpoint else 'local'} model"
             ),
             scope=grant.describe() if grant is not None else "",
@@ -2914,6 +2921,10 @@ class ChatApp:
                         positions[index] = position
                         if (entry := entries.get(index)) is not None:
                             self._order_tool(turn.bubble, entry)
+                            # Show the form that is saved, so a resumed chat looks the same.
+                            entry.arguments = normalize_cd_workdir(
+                                entry.tool_name, tool_calls[index]["arguments"]
+                            )
                             entry.ready()
                     self._update_status()
                 return tool_calls

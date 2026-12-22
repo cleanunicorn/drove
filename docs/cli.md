@@ -772,6 +772,8 @@ What asks for approval by default (before editor overrides or Allow all):
   and execution; all remaining characters must match, including shell operators.
   Background calls follow the same rule; timeout and background settings do not
   change the command scope. A grant never covers another directory or a subdirectory.
+  A simple `cd sub && make` is run, shown and granted as `make` in `sub`; a grant saved
+  for the `cd` spelling still covers it.
 - `write_file` and `edit_file` ask on every call by default. The inline prompt offers allow once, deny once or
   allow all tools for this chat.
 - `fetch_url` asks once per origin: scheme, host and port, so `https://example.com`

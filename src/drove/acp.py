@@ -89,6 +89,9 @@ def _tool(cwd: Path, id: str, name: str, arguments: str) -> Json:
         detail = args.get("command") or args.get("question") or path or args.get("url")
         if isinstance(detail, str):
             info["title"] = f"{name} {detail}"
+            workdir = args.get("workdir")
+            if name == "shell_execute" and isinstance(workdir, str) and workdir.strip():
+                info["title"] += f" (in {workdir})"
     return info
 
 

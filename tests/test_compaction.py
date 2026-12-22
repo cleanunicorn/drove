@@ -648,9 +648,12 @@ def test_mask_old_observations_leaves_breadcrumbs_keeps_recent_six_and_reverts()
         assert kept_msg["content"].startswith("1| code ")
     assert_paired(compaction.history)
 
-    # Second pass does not re-archive already-masked entries.
-    again, _ = mask_old_observations(compaction.history)
+    # Second pass is a no-op: already-masked entries are neither re-archived nor
+    # rewritten, so the byte-identical history keeps the prefix KV cache intact.
+    again, again_saved = mask_old_observations(compaction.history)
     assert again.archived == []
+    assert again_saved == 0
+    assert again.history == compaction.history
 
     # revert_compaction restores exact original tool outputs for /undo.
     restored = revert_compaction(
@@ -720,23 +723,46 @@ def test_automatic_mask_avoids_single_observation_thrashing_below_summary_thresh
 def test_automatic_mask_triggers_once_savings_reach_min_batch():
     from drove.compaction import automatic_mask, mask_old_observations
 
-    # Build a history with 2 old bulky observations plus 6 recent ones.
-    # Each old observation of 2,100 chars saves ~505 tokens (~1,010 total >= 10% of 10,000).
+    # The min-batch floor is MIN_AUTO_MASK_SHARE (0.15) of the window = 1,500 tokens here.
+    # Two old 2,100-char observations save ~1,011 tokens total (below the floor): masking
+    # them is not worth busting the prefix KV cache while we are still below summary_limit.
     small_history = [
-        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(7)
-    ] + [{"role": "assistant", "content": "working"}]
-    _, small_saved = mask_old_observations(small_history)
-    assert small_saved < 1000
-    assert automatic_mask(small_history, 7100, 10000, 0.85) is None
-
-    batch_history = [
         {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(8)
     ] + [{"role": "assistant", "content": "working"}]
+    _, small_saved = mask_old_observations(small_history)
+    assert small_saved < 1500
+    assert automatic_mask(small_history, 7100, 10000, 0.85) is None
+
+    # Three old observations save ~1,516 tokens (>= the 1,500 floor): a batch big enough
+    # that reclaiming it is worth the single cache invalidation, so masking fires.
+    batch_history = [
+        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(9)
+    ] + [{"role": "assistant", "content": "working"}]
     _, batch_saved = mask_old_observations(batch_history)
-    assert batch_saved >= 1000
+    assert batch_saved >= 1500
     masked = automatic_mask(batch_history, 7100, 10000, 0.85)
     assert masked is not None
-    assert masked.archived == batch_history[:2]
+    assert masked.archived == batch_history[:3]
+
+
+def test_automatic_mask_floor_is_waived_at_the_summary_threshold():
+    from drove.compaction import automatic_mask, mask_old_observations
+
+    # One old 2,100-char observation saves ~505 tokens, far below the 1,500-token floor.
+    history = [
+        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(7)
+    ] + [{"role": "assistant", "content": "working"}]
+    _, saved = mask_old_observations(history)
+    assert saved < 1500
+    # Below the summary limit the floor blocks this sub-floor batch (cache stability wins).
+    assert automatic_mask(history, 7200, 10000, 0.85) is None
+    # At/above the summary limit the floor is waived: the modest mask fires because it
+    # brings the next request back under summary_limit, avoiding a costlier LLM summary.
+    masked = automatic_mask(history, 8500, 10000, 0.85)
+    assert masked is not None
+    assert masked.archived == history[:1]
+    # But if even that mask cannot get us back under the summary limit, we yield to summary.
+    assert automatic_mask(history, 9100, 10000, 0.85) is None
 
 
 def test_worth_summarising_ignores_stripped_prior_turn_thinking():

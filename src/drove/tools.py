@@ -1094,12 +1094,12 @@ def normalize_cd_workdir(name: str, arguments: str) -> str:
 # CSI (colors, cursor), string sequences such as OSC titles and links, and short escapes.
 _ANSI_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]"
-    r"|[\]PX^_][^\x07\x1b\n]*(?:\x07|\x1b\\)"
+    r"|[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)"
     r"|[ -/]+[0-~]"
     r"|[0-OQ-WYZ\\`-~])"
 )
 # The start of any of those at the end of a chunk, which the next chunk may complete.
-_ANSI_PARTIAL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b\n]*\x1b?|[ -/]*)\Z")
+_ANSI_PARTIAL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*\x1b?|[ -/]*)\Z")
 # Room for sequences with a payload, such as inline images and clipboard writes.
 _ANSI_PARTIAL_LIMIT = 64 * 1024
 
@@ -1116,7 +1116,7 @@ class _AnsiStripper:
         if final:
             return text
         partial = _ANSI_PARTIAL_RE.search(text)
-        # Past the limit it is most likely not a sequence; stop holding output back for it.
+        # An unterminated one also holds back the lines after it, so stop at the limit.
         if partial and len(partial[0]) <= _ANSI_PARTIAL_LIMIT:
             self._held = partial[0]
             return text[: partial.start()]
@@ -1529,6 +1529,15 @@ def _run_streaming(
         for stream in streams
     }
     strippers = {stream: _AnsiStripper() for stream in streams}
+
+    def emit(source: IO[bytes], text: str, *, final: bool) -> None:
+        text = strippers[source].feed(text, final=final)
+        if text:
+            # Keep draining past the limit so the command never blocks on a pipe.
+            streams[source].append(text)
+            if on_output is not None:
+                on_output(text)
+
     try:
         with selectors.DefaultSelector() as selector:
             for stream in streams:
@@ -1541,12 +1550,7 @@ def _run_streaming(
                     if not chunk:
                         selector.unregister(source)
                     text = decoders[source].decode(chunk, final=not chunk)
-                    text = strippers[source].feed(text, final=not chunk)
-                    if text:
-                        # Keep draining past the limit so the command never blocks on a pipe.
-                        streams[source].append(text)
-                        if on_output is not None:
-                            on_output(text)
+                    emit(source, text, final=not chunk)
         while (returncode := proc.poll()) is None:
             # The command let go of its pipes but has not exited yet.
             wait = _time_left(command, timeout, deadline, stop)  # raises at the deadline
@@ -1554,9 +1558,12 @@ def _run_streaming(
                 proc.wait(timeout=wait)
             except subprocess.TimeoutExpired:
                 pass
-    except BaseException:
+    except BaseException as error:
         _kill_group(proc)
         proc.wait()
+        if isinstance(error, (CommandStopped, subprocess.TimeoutExpired)):
+            for stream in streams:
+                emit(stream, "", final=True)  # text held back for an unfinished sequence
         raise
     finally:
         _kill_group(proc)  # descendants that let go of the pipes but are still running

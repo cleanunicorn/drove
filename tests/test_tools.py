@@ -10,6 +10,7 @@ import shlex
 import shutil
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1724,6 +1725,7 @@ def test_shell_log_has_no_ansi() -> None:
         "a\x1b(B\x1b[mbc",
         "a\x1b]8;;https://example.com\x1b\\b\x1b]8;;\x07c",
         "a\x1b7b\x1b8\x1bMc",
+        "a\x1b]0;two\nlines\x07b\x1bPq#0\n~~\x1b\\c",
     ],
 )
 def test_ansi_stripper_handles_every_chunk_split(raw: str) -> None:
@@ -1735,9 +1737,32 @@ def test_ansi_stripper_handles_every_chunk_split(raw: str) -> None:
 
 def test_ansi_stripper_keeps_text_after_an_unterminated_sequence() -> None:
     stripper = tools._AnsiStripper()
-    assert stripper.feed("\x1b]oops\nplain\n").endswith("plain\n")
+    out = stripper.feed("\x1b]oops\nplain\n") + stripper.feed("more\n", final=True)
+    assert out.endswith("oops\nplain\nmore\n")
     long = "\x1b]" + "x" * tools._ANSI_PARTIAL_LIMIT
     assert stripper.feed(long) == long
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_ended_command_keeps_text_after_an_unterminated_sequence(
+    tmp_path: Path, stopped: bool
+) -> None:
+    stop = threading.Event()
+    seen: list[str] = []
+
+    def on_output(text: str) -> None:
+        seen.append(text)
+        if stopped:
+            stop.set()
+
+    code = "import os, time; os.write(1, b'ready \\x1b]oops'); time.sleep(30)"
+    result = tools.run_user_command(
+        _python(code), tmp_path, on_output=on_output, stop=stop, timeout=30 if stopped else 1
+    )
+
+    assert result.status == ("stopped" if stopped else "timed out")
+    assert result.output == "".join(seen)
+    assert result.output.startswith("ready ") and result.output.endswith("oops")
 
 
 def test_ansi_stripper_removes_a_long_payload_split_across_reads() -> None:

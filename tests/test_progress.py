@@ -9,6 +9,7 @@ from drove.compaction import (
     mask_old_observations,
     outgoing_message,
     outgoing_messages,
+    restore_tool_outputs,
     revert_compaction,
     summary_request,
 )
@@ -87,6 +88,19 @@ def test_undo_only_restores_reads_masked_by_the_last_compaction():
     second = drop_tool_outputs(first.history, keep_results=1)
     record = {"kind": "tools", "messages": second.archived}
     assert revert_compaction(second.history, record, None) == first.history
+
+
+def test_undo_restores_outputs_when_call_ids_repeat():
+    history = [
+        {"role": "tool", "tool_call_id": "call_0", "content": str(i) * 1000} for i in range(4)
+    ]
+    first, _ = mask_old_observations(history, keep_results=3)
+    second = drop_tool_outputs(first.history, keep_results=1)
+    archives = [{"kind": "tools", "messages": c.archived} for c in (first, second)]
+    assert restore_tool_outputs(second.history, archives) == history
+    assert revert_compaction(second.history, archives[1], None) == first.history
+    assert revert_compaction(first.history, archives[0], None) == history
+    assert all("progress" not in message for message in outgoing_messages(second.history))
 
 
 def test_repeated_observations_across_shell_and_compaction():

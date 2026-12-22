@@ -20,6 +20,7 @@ results with a short stub, which keeps each call paired with its result.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections import defaultdict
@@ -228,26 +229,42 @@ def is_masked_tool_output(content: object) -> bool:
     )
 
 
+def _output_key(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _masked(message: dict[str, Any], stub: str) -> dict[str, Any]:
+    """*message* with *stub* for its output, and a local key to find the original by."""
+    progress = {**message.get("progress", {}), "output_key": _output_key(message["content"])}
+    return {**message, "content": stub, "progress": progress}
+
+
+def _unmasked(message: dict[str, Any], content: str) -> dict[str, Any]:
+    """Undo :func:`_masked`."""
+    restored = {**message, "content": content}
+    progress = {k: v for k, v in message.get("progress", {}).items() if k != "output_key"}
+    restored.pop("progress", None)
+    return {**restored, "progress": progress} if progress else restored
+
+
 def restore_tool_outputs(
     messages: list[dict[str, Any]], archives: list[dict[str, Any]], *, undo_latest: bool = False
 ) -> list[dict[str, Any]]:
     """Restore only unambiguous matches, leaving unresolved placeholders intact.
 
-    Within an archive, results are in conversation order. Across archives, automatic
-    masking may have selected a large result before a manual pass took a smaller,
-    earlier one with the same call ID. Only a read fingerprint can disambiguate them.
+    Call IDs can repeat, so each placeholder carries a hash of the output it replaced.
+    Older sessions lack it. Theirs are matched by call ID and order, which is ambiguous
+    across archives: automatic masking may have selected a large result before a manual
+    pass took a smaller, earlier one with the same ID.
     """
 
     type ResultKey = tuple[str, str | None]
 
-    def key(message: dict[str, Any]) -> ResultKey:
-        fingerprint = message.get("progress", {}).get("read_key")
-        return message["tool_call_id"], fingerprint if isinstance(fingerprint, str) else None
-
     positions: dict[ResultKey, list[int]] = defaultdict(list)
     for i, message in enumerate(messages):
         if message.get("role") == "tool" and is_masked_tool_output(message.get("content")):
-            positions[key(message)].append(i)
+            output_key = message.get("progress", {}).get("output_key")
+            positions[message["tool_call_id"], output_key].append(i)
 
     originals: dict[ResultKey, list[str]] = defaultdict(list)
     ambiguous: set[ResultKey] = set()
@@ -257,7 +274,9 @@ def restore_tool_outputs(
         batch: dict[ResultKey, list[str]] = defaultdict(list)
         for tool in archive["messages"]:
             if tool.get("role") == "tool" and isinstance(tool.get("content"), str):
-                batch[key(tool)].append(tool["content"])
+                call_id, content = tool["tool_call_id"], tool["content"]
+                exact = (call_id, _output_key(content))
+                batch[exact if exact in positions else (call_id, None)].append(content)
         for identity, contents in batch.items():
             if identity[1] is None and identity in originals:
                 ambiguous.add(identity)
@@ -267,13 +286,13 @@ def restore_tool_outputs(
     for identity, indices in positions.items():
         contents = originals[identity]
         if undo_latest and identity[1] and contents:
-            # Identical reads meet the same masking criteria, oldest first.
+            # Identical outputs meet the same masking criteria, oldest first.
             # Earlier placeholders belong to compactions still in effect.
             indices = indices[-len(contents) :]
         if identity in ambiguous or len(indices) != len(contents):
             continue
         for index, content in zip(indices, contents, strict=True):
-            restored[index] = {**messages[index], "content": content}
+            restored[index] = _unmasked(messages[index], content)
     return restored
 
 
@@ -443,7 +462,7 @@ def drop_tool_outputs(
             and len(content) > len(TOOL_OUTPUT_DROPPED)
         ):
             archived.append(message)
-            rewritten[index] = {**message, "content": TOOL_OUTPUT_DROPPED}
+            rewritten[index] = _masked(message, TOOL_OUTPUT_DROPPED)
     return Compaction(rewritten, archived)
 
 
@@ -529,7 +548,7 @@ def mask_old_observations(
         if len(stub) >= len(content):
             continue
         archived.append(message)
-        rewritten[index] = {**message, "content": stub}
+        rewritten[index] = _masked(message, stub)
         chars_saved += len(content) - len(stub)
     if archived and any(history[i].get("progress", {}).get("repeat_read") for i in tools):
         # Masking the first copy may expand a later reference back to full text.

@@ -122,7 +122,7 @@ async def test_timed_out_verification_command_clears_needs_check(tmp_path: Path)
 
 
 async def test_failed_check_then_success(tmp_path):
-    verification = TurnVerification()
+    verification = TurnVerification(needs_check=True, outcome="unverified")
     call = {"name": "shell_execute", "arguments": json.dumps({"command": "pytest"})}
 
     async def fail():
@@ -187,5 +187,75 @@ async def test_quoted_check_is_not_a_command(tmp_path: Path) -> None:
         return "STDOUT:\nx; pytest -q\nReturn code: 0"
 
     await verification.execute(call, run, tmp_path, snapshots=None)
+    assert verification.outcome == "unverified"
+    assert verification.needs_check
+
+
+async def _run(verification: TurnVerification, command: str, cwd: Path, code: int = 0) -> None:
+    async def run() -> str:
+        output = f"STDOUT:\nok\nReturn code: {code}"
+        return ToolFailure(output) if code else output
+
+    call = {"name": "shell_execute", "arguments": json.dumps({"command": command})}
+    await verification.execute(call, run, cwd, snapshots=None)
+
+
+@pytest.mark.parametrize(
+    ("command", "code", "outcome"),
+    [
+        ("pytest -q", 1, "failed"),
+        ("pytest -q | tail -5", 0, "inconclusive"),
+        ("cd go && go test ./...", 1, "inconclusive"),
+    ],
+)
+async def test_check_without_file_changes_sends_no_reminder(
+    tmp_path: Path, command: str, code: int, outcome: str
+) -> None:
+    verification = TurnVerification()
+    await _run(verification, command, tmp_path, code)
+    assert verification.outcome == outcome
+    assert await verification.reminder() is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd go && go test ./...",
+        "ruff check . && pytest -q",
+        "cd go &&\n  go test ./...",
+        "cd go && \\\n  go test ./...",
+        "(cd src && pytest)",
+        "pytest -q &> out.log",
+        "pytest -q # it's quick; really",
+    ],
+)
+async def test_successful_and_chain_passes(tmp_path: Path, command: str) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    await _run(verification, command, tmp_path)
+    assert verification.outcome == "passed"
+    assert await verification.reminder() is None
+
+
+async def test_failed_and_chain_after_changes_is_inconclusive(tmp_path: Path) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    await _run(verification, "cd go && go test ./...", tmp_path, 1)
+    assert verification.outcome == "inconclusive"
+    assert "inconclusive" in (await verification.reminder() or "")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'rg -n "mypy|pytest|ruff" . | head',
+        "grep -E --regexp='a|pytest ' f && sed -i s/a/b/ f",
+        'git commit -m "x; pytest " && git push',
+        "grep '|' pytest",
+        r'echo "a\"; pytest " | cat',
+        "cat > run.sh <<'EOF'\npytest -q\nit's done\nEOF\nchmod +x run.sh",
+    ],
+)
+async def test_naming_a_check_does_not_run_it(tmp_path: Path, command: str) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    await _run(verification, command, tmp_path)
     assert verification.outcome == "unverified"
     assert verification.needs_check

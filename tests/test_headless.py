@@ -1166,3 +1166,13 @@ def test_single_response_cannot_exhaust_recovery(env):
         )
         == 1
     )
+
+
+def test_passing_check_without_edits_keeps_the_answer(env):
+    (env["work"] / "sub").mkdir()
+    (env["work"] / "sub" / "test_ok.py").write_text("")
+    command = "cd sub && python3 test_ok.py"
+    stream = FakeStream(_call("shell_execute", {"command": command}), _text("All tests pass."))
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "run the tests")
+    assert result.exit_code == 0 and result.stdout == "All tests pass.\n"
+    assert len(stream.requests) == 2

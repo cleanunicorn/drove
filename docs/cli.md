@@ -837,7 +837,9 @@ before retrying a refused edit. Both edit tools check Python, JSON and TOML
 syntax. When the model tries to finish, Drove checks edited files again.
 It sends at most one follow-up per turn, prioritizing syntax errors. If edits
 have no subsequent recognized check, it asks the model to run a focused check
-or explain what remains unverified. A failed check still counts as an attempt.
+or explain what remains unverified. If the last check covering those edits failed or
+was inconclusive, it asks the model to diagnose it or report what is unresolved.
+Checks in a turn without detected edits send no reminder.
 This reminder does not grant permission to execute commands.
 
 With snapshots enabled, the TUI, ACP and headless chat also compare file
@@ -1010,8 +1012,9 @@ time and batch size are per response. Tool-calling responses also store prompt
 and completion counts when available. The latest recognized check can be
 `not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
 timeouts, pipelines and compound shell commands as `inconclusive` because
-the final status may come from a different command. Run the check on its own
-to record its exit status. A passing check alone does not establish that the
+the final status may come from a different command. Commands joined only by
+`&&` count as `passed` when they all succeed and `inconclusive` otherwise.
+Run the check on its own to record its exit status. A passing check alone does not establish that the
 user's task succeeded.
 
 To examine historical sessions from the source checkout, run
@@ -1020,7 +1023,7 @@ reads archived outputs and reports the first checkpoint without executing
 commands. Results are matched within each assistant response. Replay counts
 missing or ambiguous results and calls without run metadata under `missing`.
 This includes older sessions where different compactions archived the same
-call ID without a read fingerprint. Use full-output traces for comparisons
+call ID without an output fingerprint. Use full-output traces for comparisons
 because older sessions may contain abbreviated results. Replay cannot predict
 how a live model will respond.
 

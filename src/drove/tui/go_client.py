@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
+from itertools import groupby
 from typing import Any
 
 from drove import logo
@@ -20,7 +22,13 @@ from drove.tui.app import ChatApp, TerminalSize, _output_tail
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
 from drove.tui.modals import HistorySearch
 from drove.tui.pane import format_duration
-from drove.tui.widgets import Message, ShellCommandEntry, ToolCallEntry
+from drove.tui.widgets import (
+    Message,
+    ShellCommandEntry,
+    ToolCallEntry,
+    batch_state,
+    batch_title,
+)
 from drove.ui_palette import palette
 
 PROTOCOL_VERSION = 2
@@ -398,7 +406,7 @@ class GoChat(ChatApp):
             title += f" · {format_duration(entry.duration_ms / 1000)}"
         if show_time:
             title = f"{entry.started_at:%H:%M:%S}  {title}"
-        row = {
+        row: dict[str, Any] = {
             "ID": f"tool-{id(entry)}",
             "Role": "shell" if shell else "tool",
             "Title": title,
@@ -408,9 +416,38 @@ class GoChat(ChatApp):
             "State": entry.state,
             "Active": active,
         }
+        if entry.batch is not None:
+            # The client draws timing bars from this. Their scale is the batch's
+            # longest call, so a finished row stays valid while others still run.
+            # Half-second steps keep a running batch from redrawing on every tick.
+            elapsed = entry.elapsed_ms()
+            row["Millis"] = elapsed - elapsed % 500 if active else elapsed
         if not active:
             self._finished_tools[entry] = (show_time, row)
         return row
+
+    def _tool_rows(self, tools: list[ToolCallEntry]) -> Iterator[dict[str, Any]]:
+        """Tool rows in call order, with a parent row before calls that ran together."""
+        for batch, run in groupby(tools, key=lambda tool: tool.batch):
+            members = list(run)
+            if batch is None or len(members) < 2:
+                yield from (self._tool_data(tool) for tool in members)
+                continue
+            parent = f"batch-{id(members[0])}"
+            state = batch_state(members)
+            title = batch_title(members)
+            started = next((tool.started_at for tool in members if tool.started_at), None)
+            if started is not None and self.terminal.width >= 80:
+                title = f"{started:%H:%M:%S}  {title}"
+            yield {
+                "ID": parent,
+                "Role": "batch",
+                "Title": title,
+                "State": state,
+                "Active": state == "running",
+            }
+            for tool in members:
+                yield {**self._tool_data(tool), "Group": parent}
 
     def _entries(self) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
@@ -433,7 +470,7 @@ class GoChat(ChatApp):
                         "Stopped": item._stopped,
                     }
                 )
-            entries.extend(self._tool_data(tool) for tool in item.tools)
+            entries.extend(self._tool_rows(item.tools))
             if item.summary is not None:
                 entries.append(
                     {

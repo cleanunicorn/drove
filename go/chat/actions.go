@@ -97,7 +97,7 @@ func (m *client) rootItems() []menuItem {
 func (m *client) outline(messages bool) {
 	var items []menuItem
 	for _, e := range m.entries {
-		if e.Role == "summary" || e.ID == "" || (messages && e.Body == "") {
+		if e.Role == "summary" || isBatch(e) || e.ID == "" || (messages && e.Body == "") {
 			continue
 		}
 		kind := "jump"
@@ -325,6 +325,7 @@ func (m *client) messageAction(a Action) Action {
 				option(label, "This conversation", "bookmark", e.ID),
 			})
 		case "jump":
+			m.transcript.unfold(e)
 			m.transcript.focus = transcriptPart{id: e.ID}
 			m.transcript.reveal(m.transcript.focus)
 		case "copy-message":

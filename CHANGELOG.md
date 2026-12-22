@@ -8,6 +8,10 @@
   starts every interactive `drove chat` conversation with Allow all on, so no
   flag is needed at each launch. The default stays `ask`; `/permissions` still
   overrides it per conversation, and headless and ACP runs ignore it.
+- Ran neighbouring read-only tool calls at the same time in `drove chat`, as
+  headless and ACP runs already did, and showed them under a foldable
+  "N in parallel" row with a small timing bar on each call. Groups are saved
+  with the session and reappear on resume.
 
 ### Changed
 
@@ -40,6 +44,8 @@
 - Fixed `/undo` sometimes having no file snapshot to restore for the first
   message in a new directory, when a shell command or another chat set up the
   snapshot store at the same moment.
+- Closed every unfinished tool call when an ACP client cancels a prompt while
+  several calls run at the same time, instead of only the latest one.
 
 ## v0.53.0 (2026-12-22)
 

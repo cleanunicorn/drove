@@ -680,7 +680,12 @@ tool output limit below. Commands run line-buffered (Python through
 `PYTHONUNBUFFERED`, C programs through coreutils `stdbuf` where it is installed, so
 not on macOS), which streams most output without a terminal; programs with their own
 buffering may still print only when they exit. Several calls in one reply run in the
-order the model wrote them. The finished row keeps its outcome and duration.
+order the model wrote them, except neighbouring read-only calls (`read_file`,
+`list_files`, `search_files` and `explore_codebase`) that need no approval: those run
+at the same time under one **N in parallel** row, which counts the finished and running
+calls. A small bar on each call compares its run time with the longest in the group;
+terminals below about 50 columns leave the bars out. Press Enter on the group row, or
+click it, to fold its calls. Groups stay visible when a session is resumed. The finished row keeps its outcome and duration.
 The execution clock starts after approval. A denied or skipped call has no time.
 Background launches show launch time only. On terminals below 80 columns, expand
 the entry to see its local start time. The same timing display applies to your

@@ -19,6 +19,8 @@ type Action struct {
 
 type Entry struct {
 	ID, Role, Body, Model, Timestamp, Thinking, State, Title, Tail, SearchText string
+	Group                                                                      string // ID of the batch row this call ran in
+	Millis                                                                     int    // run time of a call in a batch
 	Stopped, Continuation, Active, Expanded                                    bool
 }
 

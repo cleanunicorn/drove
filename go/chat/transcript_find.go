@@ -79,7 +79,7 @@ func (t *Transcript) search(step int, reveal bool) {
 		return
 	}
 	for _, e := range t.entries {
-		if e.Role == "queue" || e.Role == "summary" {
+		if e.Role == "queue" || e.Role == "summary" || isBatch(e) {
 			continue
 		}
 		source := e.Body
@@ -110,6 +110,7 @@ func (t *Transcript) search(step int, reveal bool) {
 	for _, e := range t.entries {
 		if e.ID == current.id && (current.thinking || isTool(e)) {
 			t.overrides[e.ID] = true
+			t.unfold(e)
 			t.dirty = true
 			break
 		}

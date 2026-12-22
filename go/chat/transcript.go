@@ -28,7 +28,8 @@ type renderedEntry struct {
 	expanded bool
 	lines    []string
 	headers  []codeHeader
-	toggle   int // thinking, tool or cancel-queued control, -1 if absent
+	toggle   int    // thinking, tool or cancel-queued control, -1 if absent
+	bar      string // timing bar of a call in a batch
 }
 
 type Transcript struct {
@@ -75,6 +76,10 @@ func (t *Transcript) Blur() {
 
 func isTool(e Entry) bool { return e.Role == "tool" || e.Role == "shell" }
 
+// A batch row heads the tool calls that ran at the same time. They follow it
+// and name it in Group.
+func isBatch(e Entry) bool { return e.Role == "batch" }
+
 func (t *Transcript) Set(entries []Entry, thinkingDisplay string, toolsExpanded bool) {
 	if t.thinking == thinkingDisplay && t.toolsExpanded == toolsExpanded && slices.Equal(t.entries, entries) {
 		return
@@ -91,7 +96,7 @@ func (t *Transcript) Set(entries []Entry, thinkingDisplay string, toolsExpanded 
 			delete(t.cache, e.ID)
 		}
 		if value, ok := t.overrides[e.ID]; ok {
-			if (isTool(e) && toolsExpanded == t.toolsExpanded) || (!isTool(e) && thinkingDisplay == t.thinking) {
+			if isBatch(e) || (isTool(e) && toolsExpanded == t.toolsExpanded) || (!isTool(e) && thinkingDisplay == t.thinking) {
 				overrides[e.ID] = value
 			}
 		}
@@ -128,7 +133,30 @@ func (t *Transcript) expanded(e Entry) bool {
 	if isTool(e) {
 		return t.toolsExpanded || e.Expanded
 	}
+	if isBatch(e) {
+		return true
+	}
 	return t.thinking == "show"
+}
+
+// unfold opens the batch that hides e, if any.
+func (t *Transcript) unfold(e Entry) {
+	if open, ok := t.overrides[e.Group]; e.Group != "" && ok && !open {
+		t.overrides[e.Group] = true
+		t.dirty = true
+	}
+}
+
+const batchBarWidth = 8
+
+// batchBar compares one call's run time with the longest in its batch. The
+// calls start together, so every bar starts at the left edge.
+func batchBar(millis, longest int) string {
+	filled := 0
+	if millis > 0 && longest > 0 {
+		filled = max(1, min(batchBarWidth, (millis*batchBarWidth+longest/2)/longest))
+	}
+	return strings.Repeat("█", filled) + strings.Repeat("░", batchBarWidth-filled)
 }
 
 func (t *Transcript) Follow() {
@@ -165,7 +193,7 @@ func transcriptTitle(e Entry, p Palette) (string, lipgloss.Color) {
 		heading = "─ Note"
 	case "queue":
 		heading, color = "› You · queued", p.Warn
-	case "tool", "shell":
+	case "tool", "shell", "batch":
 		heading = e.Title
 		switch e.State {
 		case "done":
@@ -200,10 +228,15 @@ func toolTitle(label string, width int) string {
 	return ansi.Truncate(label, width-ansi.StringWidth(end), "…") + end
 }
 
-func (t *Transcript) render(e Entry, expanded bool) renderedEntry {
+func (t *Transcript) render(e Entry, expanded bool, bar string) renderedEntry {
 	p := t.palette
 	width := max(1, t.width-2)
-	r := renderedEntry{entry: e, expanded: expanded, toggle: -1}
+	r := renderedEntry{entry: e, expanded: expanded, toggle: -1, bar: bar}
+	indent := ""
+	if e.Group != "" && width > 10 {
+		indent = "  "
+		width -= len(indent)
+	}
 	title := func(label string, color lipgloss.Color) {
 		style := lipgloss.NewStyle().Bold(true).Foreground(color)
 		r.lines = append(r.lines, style.Render(ansi.Truncate(label, width, "…")))
@@ -219,14 +252,26 @@ func (t *Transcript) render(e Entry, expanded bool) renderedEntry {
 	if expanded {
 		sign = "− "
 	}
+	if isBatch(e) {
+		r.toggle = 0
+		title(toolTitle(sign+heading, width), color)
+		return r
+	}
 	if isTool(e) {
 		r.toggle = 0
+		// Narrow terminals need the room for the call itself.
+		if bar != "" && width >= 48 {
+			sign += bar + " "
+		}
 		title(toolTitle(sign+heading, width), color)
 		if expanded && e.Body != "" {
 			r.lines = append(r.lines, transcriptLines(styleToolBody(clean(e.Body), p), width)...)
 		}
 		if !expanded || !strings.Contains(e.Body, e.Tail) {
 			body(e.Tail)
+		}
+		for i := range r.lines {
+			r.lines[i] = indent + r.lines[i]
 		}
 		return r
 	}
@@ -264,14 +309,29 @@ func (t *Transcript) layout() {
 	t.lines = nil
 	t.targets = nil
 	cache := make(map[string]renderedEntry, len(t.entries))
+	longest := make(map[string]int)
+	folded := make(map[string]bool)
+	for _, e := range t.entries {
+		if isBatch(e) {
+			folded[e.ID] = !t.expanded(e)
+		} else if e.Group != "" {
+			longest[e.Group] = max(longest[e.Group], e.Millis)
+		}
+	}
 	for i, e := range t.entries {
-		expanded := t.expanded(e)
+		if e.Group != "" && folded[e.Group] {
+			continue
+		}
+		expanded, bar := t.expanded(e), ""
+		if longest[e.Group] > 0 {
+			bar = batchBar(e.Millis, longest[e.Group])
+		}
 		r, ok := t.cache[e.ID]
-		if !ok || r.entry != e || r.expanded != expanded {
-			r = t.render(e, expanded)
+		if !ok || r.entry != e || r.expanded != expanded || r.bar != bar {
+			r = t.render(e, expanded, bar)
 		}
 		cache[e.ID] = r
-		if len(t.lines) > 0 && !e.Continuation && !isTool(e) && e.Role != "summary" {
+		if len(t.lines) > 0 && !e.Continuation && !isTool(e) && !isBatch(e) && e.Role != "summary" {
 			t.lines = append(t.lines, "")
 		}
 		row := len(t.lines)
@@ -320,7 +380,7 @@ func (t *Transcript) toggle(i int) Action {
 	}
 	t.overrides[e.ID] = !t.expanded(e)
 	t.dirty = true
-	t.reveal(transcriptPart{e.ID, !isTool(e)})
+	t.reveal(transcriptPart{e.ID, !isTool(e) && !isBatch(e)})
 	return Action{}
 }
 
@@ -329,11 +389,11 @@ func (t *Transcript) toggle(i int) Action {
 func (t *Transcript) move(direction int, failures bool) Action {
 	targets := t.targets
 	if failures {
+		// Include failures inside folded batches, which have no row yet.
 		targets = nil
-		for _, item := range t.targets {
-			e := t.entries[item.index]
+		for i, e := range t.entries {
 			if isTool(e) && e.State == "failed" {
-				targets = append(targets, item)
+				targets = append(targets, transcriptTarget{transcriptPart{e.ID, false}, i, 0})
 			}
 		}
 		if len(targets) == 0 {
@@ -354,6 +414,11 @@ func (t *Transcript) move(direction int, failures bool) Action {
 	}
 	item := targets[index]
 	t.focus = item.transcriptPart
+	if failures {
+		t.unfold(t.entries[item.index])
+		t.layout()
+		item = *t.target(t.focus)
+	}
 	if item.row < t.top || item.row >= t.top+t.height {
 		t.scroll(item.row)
 	}
@@ -434,10 +499,13 @@ func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
 		case tea.KeyEnd:
 			t.Follow()
 		case tea.KeyEnter, tea.KeySpace:
-			if item.thinking || isTool(e) || e.Role == "queue" {
+			if item.thinking || isTool(e) || isBatch(e) || e.Role == "queue" {
 				return true, t.toggle(item.index)
 			}
 		case tea.KeyCtrlY:
+			if isBatch(e) {
+				return true, Action{Kind: "copy", Value: e.Title, ID: "message"}
+			}
 			return true, Action{Kind: "copy", Value: e.Body, ID: "message"}
 		case tea.KeyCtrlB:
 			t.blocks = codeBlocks(e.Body)

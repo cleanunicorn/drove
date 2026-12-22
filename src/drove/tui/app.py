@@ -273,8 +273,10 @@ class ChatTurn:
     verification: TurnVerification = field(default_factory=TurnVerification)
     tool_count: int = 0
     may_change_files: bool = False
-    tool_task: asyncio.Task[str] | None = None
-    tool_entry: ToolCallEntry | None = None
+    # Calls being authorized or run. Read-only calls can overlap; others run alone.
+    tool_entries: list[ToolCallEntry] = field(default_factory=list)
+    tool_tasks: set[asyncio.Task[str]] = field(default_factory=set)
+    # Live output of a call that runs alone. Parallel reads do not stream any.
     tool_output: ToolOutputTail | None = None
     # Entries shown while the model writes their calls, until they run or are dropped
     preparing: list[ToolCallEntry] = field(default_factory=list)
@@ -293,6 +295,10 @@ class ChatTurn:
     created_at: float = field(default_factory=time.monotonic)
     # Counts streamed events for metrics and stall detection.
     pulse: int = 0
+
+    @property
+    def tool_entry(self) -> ToolCallEntry | None:
+        return self.tool_entries[-1] if self.tool_entries else None
 
 
 @dataclass
@@ -2351,7 +2357,11 @@ class ChatApp:
         self._update_status()
 
     async def _run_tool_call(
-        self, turn: ChatTurn, call: dict[str, str], entry: ToolCallEntry | None = None
+        self,
+        turn: ChatTurn,
+        call: dict[str, str],
+        entry: ToolCallEntry | None = None,
+        position: int | None = None,
     ) -> str:
         diff_fn = (
             compute_write_diff
@@ -2372,12 +2382,17 @@ class ChatApp:
             )
         elif diff is not None:
             entry.set_diff(diff)
-        turn.tool_entry = entry
+        turn.tool_entries.append(entry)
+        output: ToolOutputTail | None = None
+        grant: Grant | None = None
         self._scroll_to_bottom()
         from drove.agent_loop import AgentLoop
 
         async def authorize() -> bool:
+            nonlocal grant
             allowed = await self._tool_allowed(call["name"], call["arguments"])
+            # Take this call's grant before another parallel call can replace it.
+            grant, self._call_grant = self._call_grant, None
             # Verification may inspect the workspace before run(). Let the initial
             # snapshot finish creating its private Git repo before that inspection.
             if allowed and call["name"] == "shell_execute":
@@ -2387,16 +2402,20 @@ class ChatApp:
             return allowed
 
         async def run() -> str:
+            nonlocal output
             await self._await_snapshot(turn)
             if turn.stop_requested:
                 raise asyncio.CancelledError
-            turn.tool_output = ToolOutputTail()
+            if entry.batch is None:
+                turn.tool_output = output = ToolOutputTail()
             entry.start()
             turn.tool_count += 1
             turn.may_change_files |= call["name"] in {*WRITE_TOOLS, "shell_execute"}
             self._tool_clock(True)
             self._update_status()
-            return await self._run_tool(turn, call["name"], call["arguments"])
+            return await self._run_tool(
+                turn, call["name"], call["arguments"], grant=grant, output=output
+            )
 
         try:
             result, state = await AgentLoop.dispatch(
@@ -2422,20 +2441,42 @@ class ChatApp:
             if entry.state in {"pending", "running"}:
                 entry.finish(None, "interrupted" if entry.started is not None else "stopped")
             # Positional, since call IDs can repeat across requests. Skips have no clock.
-            turn.record.setdefault("tool_runs", []).append(entry.run_record())
-            if turn.tool_output is not None:
-                turn.tool_output.close()
-            turn.tool_entry = turn.tool_output = None
-            self._tool_clock(False)
+            # Parallel calls finish in any order, so each fills its own slot.
+            runs = turn.record.setdefault("tool_runs", [])
+            slot = len(runs) if position is None else position
+            runs.extend([None] * (slot + 1 - len(runs)))
+            runs[slot] = entry.run_record()
+            if output is not None:
+                output.close()
+                turn.tool_output = None
+            turn.tool_entries.remove(entry)
+            if not turn.tool_entries:
+                self._tool_clock(False)
             self._update_status()
 
-    async def _run_tool(self, turn: ChatTurn, name: str, arguments: str) -> str:
+    async def _run_tool(
+        self,
+        turn: ChatTurn,
+        name: str,
+        arguments: str,
+        *,
+        grant: Grant | None = None,
+        output: ToolOutputTail | None = None,
+    ) -> str:
         import drove.tui as _tui
         from drove.agent_loop import AgentLoop
 
-        grant, self._call_grant = self._call_grant, None
         active_model = turn.model or self._model
         stop = threading.Event()
+        running: asyncio.Task[str] | None = None
+
+        def track(task: asyncio.Task[str] | None) -> None:
+            nonlocal running
+            if running is not None:
+                turn.tool_tasks.discard(running)
+            running = task
+            if task is not None:
+                turn.tool_tasks.add(task)
 
         def interrupted() -> None:
             turn.stop_requested = True
@@ -2460,8 +2501,8 @@ class ChatApp:
             stream=lambda **kw: stream_chat_events(client_factory=_tui.httpx.AsyncClient, **kw),
             execute=_tui.execute_tool,
             interrupted=interrupted,
-            track=lambda task: setattr(turn, "tool_task", task),
-            on_output=turn.tool_output.append if turn.tool_output is not None else None,
+            track=track,
+            on_output=output.append if output is not None else None,
         )
 
     def _configured_grants(self) -> frozenset[Grant]:
@@ -2650,6 +2691,7 @@ class ChatApp:
             from drove.agent_loop import AgentLoop
 
             entries: dict[int, ToolCallEntry] = {}
+            positions: dict[int, int] = {}  # a call's place in the saved reply
             stop_reason = "end_turn"
 
             async def recover() -> bool:
@@ -2756,16 +2798,30 @@ class ChatApp:
                     if not turn.record.get("content") and not turn.record.get("thinking"):
                         turn.bubble.tool_only = True
                     had_tool_calls = True
-                    for index in sorted(tool_calls):
+                    positions.clear()
+                    for position, index in enumerate(sorted(tool_calls)):
+                        positions[index] = position
                         if (entry := entries.get(index)) is not None:
                             self._order_tool(turn.bubble, entry)
                             entry.ready()
                     self._update_status()
                 return tool_calls
 
+            def can_parallelize(call: dict[str, str]) -> bool:
+                # Approval prompts open one at a time, so a call that asks runs alone.
+                return (
+                    self._skip_permissions
+                    or not decide(call["name"], call["arguments"], self._policy_context()).prompt
+                )
+
+            def batched(number: int, indexes: list[int]) -> None:
+                for index in indexes:
+                    if (entry := entries.get(index)) is not None:
+                        entry.batch = number
+
             async def execute(index: int, call: dict[str, str]) -> tuple[str, str]:
                 entry = entries.get(index)
-                result = await self._run_tool_call(turn, call, entry)
+                result = await self._run_tool_call(turn, call, entry, positions[index])
                 self._scroll_to_bottom()
                 return result, entry.state if entry else "done"
 
@@ -2800,6 +2856,8 @@ class ChatApp:
                     stopped=lambda: turn.stop_requested,
                     finished=lambda: stop_reason != "end_turn",
                     paused=paused,
+                    can_parallelize=can_parallelize,
+                    batched=batched,
                 )
                 successful = True
             finally:
@@ -3671,9 +3729,10 @@ class ChatApp:
         writing = next((e for e in reversed(preparing) if e.state == "preparing"), None)
         if writing is not None:
             activity = f"Preparing {writing.tool_name}…"
-        entry = self._turn.tool_entry if self._turn is not None else None
-        if entry is not None and entry.state == "running":
-            activity = f"Running {entry.tool_name}… {entry.elapsed()}s"
+        tools = self._turn.tool_entries if self._turn is not None else []
+        if active := [entry for entry in tools if entry.state == "running"]:
+            what = active[0].tool_name if len(active) == 1 else f"{len(active)} tools in parallel"
+            activity = f"Running {what}… {max(entry.elapsed() for entry in active)}s"
         if (run := self._shell_run) is not None and run.entry.state == "running":
             activity = f"Running {run.entry.command}… {run.entry.elapsed()}s · Esc stops"
             if run.stop.is_set():
@@ -3701,12 +3760,9 @@ class ChatApp:
         if self._queue:
             paused = " (paused)" if self._queue_paused else ""
             parts.append(f"{len(self._queue)} queued{paused}")
-        if (
-            self._turn is not None
-            and self._turn.stop_requested
-            and self._turn.tool_task is not None
-        ):
-            parts.append("Stopping: waiting for running tool")
+        if self._turn is not None and self._turn.stop_requested and self._turn.tool_tasks:
+            plural = "" if len(self._turn.tool_tasks) == 1 else "s"
+            parts.append(f"Stopping: waiting for running tool{plural}")
         return activity, parts
 
     async def _probe_cold_start(self, turn: ChatTurn) -> None:

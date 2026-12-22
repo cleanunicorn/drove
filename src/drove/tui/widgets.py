@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -58,6 +60,8 @@ class ToolCallEntry:
         self.last_output_at: datetime | None = None
         self.expanded = expanded
         self._live_output: str | None = None
+        # Calls of one reply that ran at the same time share a number.
+        self.batch: int | None = None
         if preparing:
             self.state = "preparing"
         elif result is None:
@@ -70,20 +74,33 @@ class ToolCallEntry:
             return self.duration_ms // 1000
         return max(0, int(_monotonic() - self.started)) if self.started is not None else 0
 
+    def elapsed_ms(self) -> int:
+        if self.duration_ms is not None:
+            return self.duration_ms
+        if self.started is None:
+            return 0
+        return max(0, round((_monotonic() - self.started) * 1000))
+
     def run_record(self) -> dict[str, Any] | None:
         if self.started_at is None or self.ended_at is None:
             return None
-        return {
+        record = {
             "start": self.started_at.isoformat(timespec="seconds"),
             "end": self.ended_at.isoformat(timespec="seconds"),
             "duration_ms": self.duration_ms,
             "state": self.state,
         }
+        if self.batch is not None:
+            record["batch"] = self.batch
+        return record
 
     def restore_run(self, data: object) -> None:
         """Old sessions have only a result. Ignore incomplete or malformed clocks."""
         if not isinstance(data, dict):
             return
+        # Headless runs save the batch without clocks.
+        if type(batch := data.get("batch")) is int:
+            self.batch = batch
         duration = data.get("duration_ms")
         state = data.get("state")
         if type(duration) is not int or not 0 <= duration < 10**15:
@@ -187,6 +204,35 @@ class ToolCallEntry:
             # The result replaces the live output; a stopped tool keeps what it printed.
             self._live_output = None
         self.state = state
+
+
+def batch_state(tools: Sequence[ToolCallEntry]) -> str:
+    """One state for calls that ran together: unfinished work first, then the worst outcome."""
+    states = {tool.state for tool in tools}
+    if states & {"preparing", "pending", "running"}:
+        return "running"
+    for state in ("failed", "interrupted", "stopped", "denied", "finished"):
+        if state in states:
+            return state
+    return "done"
+
+
+def batch_title(tools: Sequence[ToolCallEntry]) -> str:
+    """``⟳ 3 in parallel · 1 done, 2 running · 2s``, or the outcome and longest duration."""
+    state = batch_state(tools)
+    mark = {"running": "⟳", "done": "✓", "failed": "✗", "finished": "⚙"}.get(state, "⊘")
+    counts = Counter(
+        "running" if tool.state in {"preparing", "pending"} else tool.state for tool in tools
+    )
+    parts = [f"{mark} {len(tools)} in parallel"]
+    if state not in {"done", "finished"}:
+        order = ("done", "failed", "denied", "interrupted", "stopped", "running")
+        parts.append(", ".join(f"{counts[name]} {name}" for name in order if counts[name]))
+    if state == "running":
+        parts.append(f"{max(tool.elapsed() for tool in tools)}s")
+    elif durations := [tool.duration_ms for tool in tools if tool.duration_ms is not None]:
+        parts.append(format_duration(max(durations) / 1000))
+    return " · ".join(parts)
 
 
 class ShellCommandEntry(ToolCallEntry):

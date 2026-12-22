@@ -262,12 +262,13 @@ async def test_stop_waits_for_running_tool_and_pairs_remaining_calls(tmp_path, m
 
     async def stream(history):
         requests.append(list(history))
-        for idx in range(2):
+        # The shell call cannot join the read, so it is still waiting at the stop.
+        for idx, name in enumerate(("read_file", "shell_execute")):
             yield {
                 "kind": "tool_call",
                 "index": idx,
                 "id": f"c{idx}",
-                "name": "read_file",
+                "name": name,
                 "arguments": "{}",
             }
 

@@ -825,8 +825,13 @@ class AgentLoop:
         can_run_shell: bool = True,
         can_parallelize: Callable[[Call], bool] | None = None,
         paused: Callable[[str], Awaitable[None]] | None = None,
+        batched: Callable[[int, list[int]], None] | None = None,
     ) -> None:
-        """Own call ordering, history and verification across all chat front ends."""
+        """Own call ordering, history and verification across all chat front ends.
+
+        ``batched`` receives a number, unique within the reply, and the call indexes
+        of each group just before its calls start together.
+        """
 
         def parallel_read(call: Call) -> bool:
             return (
@@ -898,12 +903,17 @@ class AgentLoop:
                 metrics["batch_size"] = len(ordered)
                 if all(call["name"] in READ_TOOLS for _, call in ordered):
                     metrics["next_effort"] = "low"
-                runs: list[dict[str, str] | None] = []
+                runs: list[dict[str, Any] | None] = []
+                batches = 0
 
-                def append_result(call: Call, result: str, status: str) -> None:
+                def append_result(
+                    call: Call, result: str, status: str, group: int | None = None
+                ) -> None:
                     # Preserve TUI clocks. Other clients save results in model
                     # order as they arrive, even if the batch is interrupted.
-                    runs.append({"state": status})
+                    runs.append(
+                        {"state": status} if group is None else {"state": status, "batch": group}
+                    )
                     state.record.setdefault("tool_runs", runs)
                     state.history.append(
                         progress.observe(call, cap_output(result), status, metrics)
@@ -930,6 +940,9 @@ class AgentLoop:
                         if stopped():
                             raise asyncio.CancelledError
                     else:
+                        batches += 1
+                        if batched is not None:
+                            batched(batches, [index for index, _ in batch])
 
                         async def _run_call(index: int, call: Call) -> tuple[str, str]:
                             return await execute(index, call)
@@ -953,7 +966,7 @@ class AgentLoop:
                                 if first_error is None:
                                     first_error = outcome
                                 continue
-                            append_result(call, *outcome)
+                            append_result(call, *outcome, group=batches)
                         if first_error is not None:
                             raise first_error
                         if stopped():

@@ -111,7 +111,8 @@ class Conversation:
         self.id = self.agent.session.id
         self.commands = SlashCommands(self, config)
         self.active: asyncio.Task[Any] | None = None
-        self.pending: Json = {}
+        # Tool calls without a result yet, by ID. Read-only calls can overlap.
+        self.pending: dict[str, Json] = {}
         self.conn_closed = False
 
     def progress(self, message: str) -> None:
@@ -146,13 +147,13 @@ class Conversation:
             if used is not None and self.agent.context_length:
                 await self.update("usage_update", used=used, size=self.agent.context_length)
         elif kind == "tool_start":
-            self.pending = _tool(self.agent.run.cwd, **data)
-            await self.update("tool_call", **self.pending)
+            tool = self.pending[data["id"]] = _tool(self.agent.run.cwd, **data)
+            await self.update("tool_call", **tool)
         elif kind == "tool_running":
             await self.update("tool_call_update", toolCallId=data["id"], status="in_progress")
         elif kind == "tool_end":
             output = data.get("output", data["status"])
-            self.pending = {}
+            self.pending.pop(data["id"], None)
             await self.update(
                 "tool_call_update",
                 toolCallId=data["id"],
@@ -182,7 +183,7 @@ class Conversation:
                     }
                 )
         options.append({"optionId": "deny", "kind": "reject_once", "name": "Deny once"})
-        tool = dict(self.pending)
+        tool = dict(self.pending[call["id"]])
         if decision.reason:
             tool["title"] += f" — {decision.reason}"
         response = await self.conn.send_request(
@@ -265,8 +266,8 @@ class Conversation:
             return {"stopReason": self.agent.stop_reason}
         except asyncio.CancelledError:
             stop_background_tasks(self.id)
-            if self.pending:
-                await self.event("tool_end", id=self.pending["toolCallId"], status="cancelled")
+            for call_id in list(self.pending):
+                await self.event("tool_end", id=call_id, status="cancelled")
             return {"stopReason": "cancelled"}
         except ContextOverflowError:
             return {"stopReason": "max_tokens"}
@@ -274,6 +275,7 @@ class Conversation:
             raise RequestError(-32603, _chat_error(exc, self.agent.run.base_url)) from exc
         finally:
             self.active = None
+            self.pending.clear()
             self.agent.save()
 
     async def replay(self) -> None:

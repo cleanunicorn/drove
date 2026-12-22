@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- Ran neighbouring read-only tool calls at the same time in `drove chat`, as
+  headless and ACP runs already did, and showed them under a foldable
+  "N in parallel" row with a small timing bar on each call. Groups are saved
+  with the session and reappear on resume.
+
+### Fixed
+
+- Closed every unfinished tool call when an ACP client cancels a prompt while
+  several calls run at the same time, instead of only the latest one.
+
 ## v0.53.0 (2026-12-22)
 
 ### Added

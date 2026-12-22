@@ -7,7 +7,6 @@ Linux and macOS, and requires **Go 1.25 or newer** locally. The same binary
 also provides the `drove observe` request browser (`drove-chat observe`) and
 the download quantization picker (`drove-chat pick`); see
 [the Go guide](../../docs/go-migration.md#request-browser-and-download-picker).
-The [inventory helper](../README.md) is independent.
 
 ## Start chat
 

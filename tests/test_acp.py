@@ -69,7 +69,7 @@ def endpoint(tmp_path):
             f"listen_port = {server.server_port}\n"
             f'sessions_dir = "{tmp_path}/sessions"\ndefault_model = "beta"\n'
         )
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
         try:
             yield replies, requests

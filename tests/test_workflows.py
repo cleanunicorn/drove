@@ -60,7 +60,9 @@ def test_go_chat_job_builds_and_tests_go_frontend() -> None:
     assert "go vet ./..." in runs
     assert "go test -race ./..." in runs
     assert "make build-go-chat" in runs
-    assert "tests/test_go_chat_*.py" in runs
+    # Every test file that skips without DROVE_CHAT_BIN must run here: `make test` skips them.
+    for name in ("test_go_chat_pty", "test_go_screens_pty", "test_go_observe_parity"):
+        assert f"tests/{name}.py" in runs
 
 
 def test_check_job_uses_project_python() -> None:

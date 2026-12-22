@@ -1,6 +1,6 @@
 # Chat terminal benchmark
 
-[Results and decision](../../docs/proposals/2026-12-19-tui-benchmark.md) · [Go inventory experiment](../../go/README.md)
+[Results and decision](../../docs/proposals/2026-12-19-tui-benchmark.md)
 
 From the repository root on Linux or macOS with uv and Go 1.25 or newer,
 build the integrated Go chat binary and the isolated Go prototype once. Run
@@ -22,7 +22,7 @@ benchmark only `drove chat`, or `--native PATH` to test an alternate build of
 the Go frontend. Use `--rate` for deltas per second; increasing it with the
 same duration also lengthens the reply. The runner rounds up to whole
 16-delta blocks plus a closing marker. The Go prototype module is separate
-from both the app and its optional inventory helper.
+from the app.
 
 ## What runs
 

@@ -5,7 +5,6 @@ on:
     paths:
       - ".github/workflows/proxy.yml"
       - "go/go.mod"
-      - "go/go.sum"
       - "go/cmd/drove-proxy/**"
       - "go/internal/proxy/**"
       - "Makefile"
@@ -44,7 +43,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
+          cache-dependency-path: go/go.mod
 
       - name: Check and test Go streaming proxy
         working-directory: go

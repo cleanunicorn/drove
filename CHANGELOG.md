@@ -15,6 +15,9 @@
   from test servers and duplicate test runs from CI, and added the Go screen and
   observe parity tests to the release gate, so checks and releases finish sooner.
 
+- Corrected the contributing and release guides: PRs land as merge commits, and
+  the branch's commits, not the PR title, decide the version bump.
+
 ### Removed
 
 - Removed the experimental Go readers for `drove models list` and

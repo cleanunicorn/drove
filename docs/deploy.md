@@ -20,7 +20,14 @@ release notes. Commit messages determine only whether to bump and by how much.
 
 ## Step 1 — Write the PR
 
-### PR title (drives the version bump)
+### Commit messages (drive the version bump)
+
+PRs land as merge commits, so every commit on the branch reaches `main` and
+python-semantic-release reads each one. The highest bump among them wins. The
+PR title does **not** affect the version: a `feat:` PR whose commits are all
+`docs:` releases nothing, and a `docs:` PR with one `feat:` commit releases a
+minor version. Use Conventional Commits for every commit, and give the PR the
+title of its most significant one.
 
 Allowed types (from `pr-title.yml` and `pyproject.toml`):
 
@@ -32,11 +39,11 @@ Use `<type>(optional-scope)!?: <subject>`. Subjects start with a letter and
 have no final period. The allowed types and bump rules are configured in
 `[tool.semantic_release.commit_parser_options]`:
 
-| PR title prefix | Result |
+| Commit prefix | Result |
 | --- | --- |
 | `fix:`, `perf:` | Patch |
 | `feat:` | Minor |
-| Any `type!:`, or a breaking footer in the squash body | Major |
+| Any `type!:`, or a breaking footer in a commit body | Major |
 | `build:`, `chore:`, `ci:`, `docs:`, `refactor:`, `style:`, `test:` | No release |
 
 Examples: `fix(proxy): return 503 when the backend is unreachable`,
@@ -44,9 +51,8 @@ Examples: `fix(proxy): return 503 when the backend is unreachable`,
 
 ### Breaking changes
 
-Put `!` in the title or put a `BREAKING CHANGE:` footer in the PR description.
-The squash body defaults to the PR description, preserving that footer. When
-merely discussing the footer syntax, quote it with backticks; a line beginning
+Put `!` in a commit subject or a `BREAKING CHANGE:` footer in a commit body.
+A footer in the PR description alone has no effect. When merely discussing the footer syntax, quote it with backticks; a line beginning
 with the bare token is interpreted as a breaking change.
 
 ### CHANGELOG entry (required for every PR)
@@ -61,19 +67,18 @@ unchanged, including old generated notes.
 
 ## Step 2 — Merge to main
 
-Use **Squash and merge**. Repository settings disable merge commits and rebase
-merges, set the default squash title to **PR title**, and the squash body to
-**PR description**. Check the final title and any breaking footer before merging.
+Use **Create a merge commit**. Repository settings disable squash and rebase
+merges. Check the branch's commit subjects and any breaking footers before merging.
 Do not push directly to `main`; the merge-method settings do not themselves
 protect the branch against direct pushes.
 
 Maintainers can audit these settings with:
 
 ```bash
-gh api repos/cleanunicorn/drove --jq '{allow_merge_commit,allow_rebase_merge,allow_squash_merge,squash_merge_commit_title,squash_merge_commit_message}'
+gh api repos/cleanunicorn/drove --jq '{allow_merge_commit,allow_rebase_merge,allow_squash_merge}'
 ```
 
-Expected: `false`, `false`, `true`, `PR_TITLE`, `PR_BODY`, respectively.
+Expected: `true`, `false`, `false`, respectively.
 
 ## Step 3 — What the Release workflow does
 
@@ -121,10 +126,9 @@ that section's body, without its version heading or any older sections.
 
 Before merging:
 
-- [ ] Conventional Commit title matches the intended bump; PR Title and Check are green.
+- [ ] The highest bump among the branch commits is the intended one; PR Title and Check are green.
 - [ ] Unreleased contains the change under the appropriate group.
 - [ ] Breaking footers are intentional; literal examples use backticks.
-- [ ] Squash title is the PR title and body retains intentional breaking footers.
 - [ ] No manual version, versioned changelog, tag, or release changes.
 - [ ] For release changes, `make release-check` passes in addition to the normal gate.
 
@@ -139,8 +143,8 @@ After merging:
 **PR Title fails.** Fix its Conventional Commit type and subject; editing the
 PR title re-runs the check.
 
-**No release, or the wrong bump.** Inspect the squash title and any breaking
-footer. PSR chooses the highest bump since the last tag. Fix forward through
+**No release, or the wrong bump.** Inspect the merged commits' subjects and
+any breaking footers; the PR title does not count. PSR chooses the highest bump since the last tag. Fix forward through
 a PR; do not retag or edit versions manually.
 
 **Empty or invalid Unreleased.** Preparation aborts before a release commit.

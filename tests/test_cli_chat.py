@@ -265,6 +265,16 @@ def test_skip_permissions_flag_is_opt_in_per_run(go_chat, flags: list[str], expe
     assert chat._skip_permissions is expected
 
 
+@pytest.mark.parametrize("value,expected", [("ask", False), ("allow-all", True)])
+def test_chat_permissions_setting_needs_no_flag(
+    go_chat, monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
+) -> None:
+    monkeypatch.setenv("DROVE_CHAT_PERMISSIONS", value)
+    chat = go_chat("chat", "specific")
+    assert chat._policy_context().allow_all is expected
+    assert not chat._skip_permissions
+
+
 @pytest.mark.parametrize("force_terminal", [False, True])
 def test_help_lists_skip_permissions_with_its_risk(monkeypatch, force_terminal: bool) -> None:
     # Typer detects CI at import time and Rich can style parts of a flag separately.

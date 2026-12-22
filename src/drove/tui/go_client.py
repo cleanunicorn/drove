@@ -119,7 +119,8 @@ class GoChat(ChatApp):
         return super()._chat_request_options(model) | self._sampling.get(model, {})
 
     def _set_sampling(self, action: dict[str, Any]) -> None:
-        if self.is_generating or self.dialogs or self._session_command:
+        # Read for each request, so a change mid-reply applies from the next one.
+        if self.dialogs or self._session_command:
             self.notify("Wait for the current action to finish before changing sampling.")
             return
         if action.get("Values") != [self._model]:
@@ -330,8 +331,6 @@ class GoChat(ChatApp):
             self._start_job(self._dispatch_command(value, checkpoint=action.get("ID") or ""))
         elif kind == "stop":
             self.stop_count += 1
-            if self._queue:
-                self._queue_paused = True
             self.action_stop_generation()
         elif kind == "tools":
             self._tool_output_expanded = value == "expand" or not self._tool_output_expanded
@@ -393,7 +392,7 @@ class GoChat(ChatApp):
             else:
                 tail = _output_tail(entry.output)
         if entry.state == "running":
-            tail = self._live_tail
+            tail = self._shell_tail if shell else self._live_tail
         title = entry._title_text()
         if entry.duration_ms is not None:
             title += f" · {format_duration(entry.duration_ms / 1000)}"

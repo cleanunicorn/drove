@@ -1281,16 +1281,30 @@ def background_tasks_running() -> bool:
         return any(task["status"] == "running" for task in _background_tasks.values())
 
 
-def stop_background_tasks(owner: str | None = None) -> int:
+def running_background_tasks() -> frozenset[str]:
+    """IDs of the background commands still running."""
+    with _background_lock:
+        return frozenset(
+            i
+            for i, t in _background_tasks.items()
+            if t["status"] == "running" and not t["stop"].is_set()
+        )
+
+
+def stop_background_tasks(owner: str | None = None, *, keep: frozenset[str] = frozenset()) -> int:
     """Stop background commands for one session or all sessions and return the count.
 
-    Each one ends with status "stopped" and keeps the output it printed so far.
+    Task IDs in *keep* are left running. Each stopped one ends with status "stopped" and
+    keeps the output it printed so far.
     """
     with _background_lock:
         running = [
             t
-            for t in _background_tasks.values()
-            if t["status"] == "running" and (owner is None or t.get("owner") == owner)
+            for task_id, t in _background_tasks.items()
+            if t["status"] == "running"
+            and not t["stop"].is_set()
+            and task_id not in keep
+            and (owner is None or t.get("owner") == owner)
         ]
         for task in running:
             task["stop"].set()

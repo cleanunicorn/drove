@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 
@@ -397,3 +398,26 @@ def test_restore_keeps_a_private_file_private(store: SnapshotStore, project: Pat
 
 def stat_mode(path: Path) -> int:
     return path.stat().st_mode & 0o777
+
+
+def test_simultaneous_first_uses_share_one_repository(tmp_path: Path, project: Path) -> None:
+    (project / "f.txt").write_text("1\n")
+    for attempt in range(5):
+        store = SnapshotStore(tmp_path / f"fresh-{attempt}", project, home=tmp_path / "home")
+        ready = Barrier(4)
+
+        def first_use(use: Callable[[], object], ready: Barrier = ready) -> object:
+            ready.wait(5)
+            return use()
+
+        with ThreadPoolExecutor(4) as pool:
+            uses = [store.snapshot, store.workspace_version] * 2
+            results = [future.result() for future in [pool.submit(first_use, u) for u in uses]]
+        assert is_snapshot_id(results[0]) and is_snapshot_id(results[2])
+        assert [p.name for p in store.repo.parent.iterdir()] == [store.repo.name]
+
+
+def test_a_half_made_repository_is_completed(tmp_path: Path, project: Path) -> None:
+    store = SnapshotStore(tmp_path / "partial", project, home=tmp_path / "home")
+    (store.repo / "hooks").mkdir(parents=True)
+    assert is_snapshot_id(store.snapshot())

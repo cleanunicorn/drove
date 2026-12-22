@@ -271,17 +271,35 @@ class SnapshotStore:
         return env
 
     def _ensure_repo(self) -> None:
+        """Create the repository once, even when several threads or processes need it first.
+
+        ``git init`` fails when two run on one path, and its lock file lives inside the
+        repository. Each caller builds a complete one aside; the first rename wins.
+        """
         if (self.repo / "HEAD").is_file():
             return
-        self.repo.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        parent = self.repo.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(prefix="init-", dir=parent) as scratch:
+            built = Path(scratch) / self.repo.name
+            self._init_repo(built)
+            try:
+                os.rename(built, self.repo)
+            except OSError:
+                if (self.repo / "HEAD").is_file():
+                    return  # another caller finished first
+                # Left half-made by an interrupted run: git init completes it in place.
+                self._init_repo(self.repo)
+
+    def _init_repo(self, repo: Path) -> None:
         env = _base_env()
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        _git(["init", "--bare", "-q", str(self.repo)], cwd=self.repo.parent, env=env)
-        info = self.repo / "info"
+        _git(["init", "--bare", "-q", str(repo)], cwd=repo.parent, env=env)
+        info = repo / "info"
         info.mkdir(exist_ok=True)
         (info / "attributes").write_text(_ATTRIBUTES)
         (info / "exclude").write_text("".join(f"{name}/\n" for name in sorted(REGENERABLE_DIRS)))
-        (self.repo / "drove-worktree").write_text(f"{self.cwd}\n")
+        (repo / "drove-worktree").write_text(f"{self.cwd}\n")
 
     @contextmanager
     def _locked(self) -> Iterator[None]:

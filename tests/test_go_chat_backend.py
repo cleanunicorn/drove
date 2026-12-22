@@ -528,7 +528,7 @@ async def test_sampling_overrides_only_chat_and_reverts_to_defaults(running, mon
         assert requests[-1] == reasoning
 
 
-async def test_sampling_rejects_invalid_busy_and_stale_changes(running, monkeypatch):
+async def test_sampling_rejects_invalid_and_stale_changes_but_not_busy_ones(running, monkeypatch):
     async def models(*args):
         return [ChatModel("demo"), ChatModel("second")]
 
@@ -551,7 +551,10 @@ async def test_sampling_rejects_invalid_busy_and_stale_changes(running, monkeypa
             assert await sampling(chat, name, value) == expected
         await chat.handle({"Kind": "submit", "Value": "busy"})
         assert chat.is_generating
-        assert await sampling(chat, "temperature", "") == expected
+        await chat.handle({"Kind": "sampling", "ID": "top_p", "Value": "0.9", "Values": ["demo"]})
+        assert chat.is_generating
+        assert chat._chat_request_options("demo")["top_p"] == 0.9
+        assert await sampling(chat, "top_p", "1") == expected
         await idle(chat)
         dialog = await open_dialog(chat, "/model", "model")
         assert (await answer(chat, dialog, "second"))["Sampling"] == {}

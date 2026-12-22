@@ -101,6 +101,7 @@ ChatHint = Literal["send", "newline", "commands", "details", "stop"]
 # A remembered answer to "load this folder's AGENTS.md?" in drove chat.
 ProjectContextChoice = Literal["always", "never"]
 ChatNotify = Literal["bell", "system", "off"]
+ChatPermissions = Literal["ask", "allow-all"]
 ReasoningEffort = Literal["low", "medium", "high"]
 ThinkingDisplay = Literal["show", "fold", "hide"]
 
@@ -183,6 +184,10 @@ class Config(BaseSettings):
     # drove chat: include concise built-in coding agent guidelines in the system message.
     chat_coding_prompt: bool = True
     chat_ruff_check: bool = False
+    # What each interactive drove chat conversation starts with: "ask" before tool calls
+    # that need approval, or "allow-all" to run them all. /permissions overrides it for
+    # one conversation. Headless and ACP runs ignore it and need their explicit flag.
+    chat_permissions: ChatPermissions = "ask"
     chat_command_groups: dict[str, list[Literal["git", "ruff", "pytest"]]] = {}
     # drove chat: remembered answers to loading a folder's AGENTS.md / CLAUDE.md,
     # keyed by the folder's git root (or the directory, outside a repository).
@@ -514,6 +519,7 @@ def write_default_config(
         "chat_environment_context": defaults.chat_environment_context,
         "chat_coding_prompt": defaults.chat_coding_prompt,
         "chat_ruff_check": defaults.chat_ruff_check,
+        "chat_permissions": defaults.chat_permissions,
         "chat_command_groups": defaults.chat_command_groups,
         "chat_project_context": defaults.chat_project_context,
         "chat_notify": defaults.chat_notify,

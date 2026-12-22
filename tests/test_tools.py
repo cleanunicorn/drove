@@ -1416,7 +1416,7 @@ def test_todo_write_tracks_progress_and_validates_items(tmp_path: Path) -> None:
     assert isinstance(bad, ToolFailure)
 
 
-def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell() -> None:
+def test_tool_loop_guard_blocks_fourth_identical_read() -> None:
     from drove.tools import ToolLoopGuard
 
     guard = ToolLoopGuard()
@@ -1428,10 +1428,56 @@ def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell(
     assert isinstance(blocked, ToolFailure)
     assert "Loop detected" in blocked
 
-    shell_guard = ToolLoopGuard()
+
+def test_tool_loop_guard_breaks_identical_successful_shell_and_search() -> None:
+    from drove.tools import ToolLoopGuard
+
+    for name, call_args in (
+        ("shell_execute", '{"command": "node -e \'1+1\'"}'),
+        ("search_files", '{"content_query": "needle"}'),
+    ):
+        guard = ToolLoopGuard()
+        # Three identical successful calls with the same result are allowed; the fourth
+        # is broken.
+        for _ in range(3):
+            assert guard.check(name, call_args) is None
+            guard.record(name, call_args, failed=False, result="same output")
+        blocked = guard.check(name, call_args)
+        assert isinstance(blocked, ToolFailure)
+        assert "Loop detected" in blocked
+        assert "3 times in a row" in blocked
+
+
+def test_tool_loop_guard_allows_a_shell_poll_with_changing_output() -> None:
+    from drove.tools import ToolLoopGuard
+
+    guard = ToolLoopGuard()
+    poll = '{"command": "curl -sf http://localhost/health"}'
+    # A deliberate poll reuses the same command to watch changing output: fresh output
+    # resets the streak, so even many identical-argument calls never trip the breaker.
+    for i in range(8):
+        assert guard.check("shell_execute", poll) is None
+        guard.record("shell_execute", poll, failed=False, result=f"attempt {i}: 503")
+    # Once the output stops changing, three such calls in a row is a real loop again.
+    for _ in range(3):
+        assert guard.check("shell_execute", poll) is None
+        guard.record("shell_execute", poll, failed=False, result="200 OK")
+    assert isinstance(guard.check("shell_execute", poll), ToolFailure)
+
+
+def test_tool_loop_guard_allows_shell_rerun_with_other_calls_in_between() -> None:
+    from drove.tools import ToolLoopGuard
+
+    guard = ToolLoopGuard()
+    shell_args = '{"command": "pytest"}'
+    read_args = '{"path": "a.py"}'
+    # The same shell command, separated by other work each time, never trips the breaker.
     for _ in range(5):
-        assert shell_guard.check("shell_execute", '{"command": "pytest"}') is None
-        shell_guard.record("shell_execute", '{"command": "pytest"}', failed=False)
+        assert guard.check("shell_execute", shell_args) is None
+        guard.record("shell_execute", shell_args, failed=False)
+        assert guard.check("read_file", read_args) is None
+        guard.record("read_file", read_args, failed=False)
+    assert guard.check("shell_execute", shell_args) is None
 
 
 def test_tool_loop_guard_blocks_alternating_repeat_reads_and_resets_on_mutation() -> None:

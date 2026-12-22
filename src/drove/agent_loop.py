@@ -426,7 +426,7 @@ class AgentLoop:
                 else ("failed" if isinstance(result, ToolFailure) else "done")
             )
         if guard:
-            guard.record(name, args, failed=status != "done")
+            guard.record(name, args, failed=status != "done", result=str(result))
         return str(result), status
 
     @staticmethod

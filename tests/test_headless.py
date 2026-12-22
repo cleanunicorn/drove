@@ -484,7 +484,9 @@ def _tool(call_id: str, usage: dict[str, int]) -> Script:
             "index": 0,
             "id": call_id,
             "name": "shell_execute",
-            "arguments": "{}",
+            # Distinct per call so the repetition circuit breaker does not fire on a
+            # fixture that exercises compaction with several successful shell steps.
+            "arguments": json.dumps({"command": f"echo {call_id}"}),
         },
         {"kind": "usage", "usage": usage},
     ]

@@ -15,9 +15,9 @@ import pytest
 
 from drove import tools
 from drove.compaction import outgoing_messages
-from drove.sessions import Session, new_session
+from drove.sessions import Session, load_session, new_session, session_tool_stats
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, Grant, cap_output
-from drove.tools import ToolFailure
+from drove.tools import ToolFailure, stop_background_tasks
 from drove.tui import (
     TOOL_DENIED,
     TOOL_OUTPUT_LINES,
@@ -1264,7 +1264,6 @@ async def test_write_file_inline_approval_and_entry_show_unified_diff(tmp_path, 
 
 async def test_failed_command_replays_wall_time_and_frozen_duration(tmp_path, monkeypatch):
     from drove.compaction import outgoing_message
-    from drove.sessions import load_session
 
     app = chat_app(tmp_path)
     now = 100.0
@@ -1369,3 +1368,144 @@ async def test_tui_syntax_gate_retries_only_once(tmp_path, monkeypatch):
         assert len(requests) == 3
         assert "[Automated syntax check]" in requests[-1][-1]["content"]
         assert "broken.py" in requests[-1][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    ("command", "timeout", "state", "outcome"),
+    [
+        # The row shows "1s" for 0.9s, longer than the half second between redraws.
+        ("sleep 1.9", 30, "done", "✓ shell_execute  $ sleep 1.9 [bg] → exit 0 · "),
+        (
+            "sleep 1.9; exit 3",
+            30,
+            "failed",
+            "✗ shell_execute failed  $ sleep 1.9; exit 3 [bg] → exit 3 · ",
+        ),
+        ("sleep 30", 1, "failed", "✗ shell_execute failed  $ sleep 30 [bg] → timed out · "),
+    ],
+)
+async def test_background_launch_row_times_the_command_after_the_reply(
+    tmp_path, monkeypatch, command, timeout, state, outcome
+):
+    app = chat_app(tmp_path)
+    arguments = json.dumps({"command": command, "background": True, "timeout": timeout})
+    monkeypatch.setattr(app, "_stream_chat", tool_then_reply([], "shell_execute", arguments))
+    monkeypatch.setattr(app, "_skip_permissions", True)
+    async with running(app, size=(105, 32), with_tick=True):
+        await submit(app, "go")
+        [entry] = chat_tools(app)
+        assert "→ running " in title(app, entry)
+        assert "ended" not in body(app, entry)
+        # Only the tick can wake the client now that the reply is over.
+        titles = []
+        while app._tool_data(entry)["State"] == "running":
+            app.changed.clear()
+            await asyncio.wait_for(app.changed.wait(), 5)
+            titles.append(title(app, entry))
+        assert any("→ running 1s" in t for t in titles) or timeout == 1
+        row = app._tool_data(entry)
+        assert row["State"] == state and outcome in row["Title"]
+        assert entry.background.seconds >= (1 if timeout == 1 else 1.9)
+        assert " · ended " in row["Body"]
+        assert app._tool_data(entry) is row  # an ended command's row is final
+
+
+async def test_stopped_background_launch_row_shows_when_it_stopped(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    arguments = json.dumps({"command": "sleep 30", "background": True})
+    monkeypatch.setattr(app, "_stream_chat", tool_then_reply([], "shell_execute", arguments))
+    monkeypatch.setattr(app, "_skip_permissions", True)
+    async with running(app, with_tick=True):
+        await submit(app, "go")
+        [entry] = chat_tools(app)
+        stop_background_tasks()
+        await until(lambda: app._tool_data(entry)["State"] == "interrupted")
+        assert "⊘ shell_execute  $ sleep 30 [bg] → stopped · " in title(app, entry)
+
+
+def launch_app(tmp_path, monkeypatch, command: str) -> GoChat:
+    app = chat_app(tmp_path)
+    arguments = json.dumps({"command": command, "background": True})
+    monkeypatch.setattr(app, "_stream_chat", tool_then_reply([], "shell_execute", arguments))
+    monkeypatch.setattr(app, "_skip_permissions", True)
+    return app
+
+
+def saved_run(path: Path) -> dict:
+    return next(m for m in load_session(path).messages if "tool_runs" in m)["tool_runs"][0]
+
+
+async def resumed_row(tmp_path, monkeypatch, path: Path) -> dict:
+    """The launch's row in a new process, which remembers no tasks."""
+    monkeypatch.setattr("drove.tools._background_tasks", {})
+    fresh = chat_app(tmp_path)
+    async with running(fresh, size=(105, 32)):
+        await fresh._load_session(load_session(path))
+        [entry] = chat_tools(fresh)
+        return fresh._tool_data(entry)
+
+
+@pytest.mark.parametrize(("code", "state"), [(0, "done"), (3, "failed")])
+async def test_background_outcome_survives_a_restart_and_counts_as_tool_time(
+    tmp_path, monkeypatch, code, state
+):
+    app = launch_app(tmp_path, monkeypatch, f"sleep 0.6; exit {code}")
+    async with running(app, with_tick=True):
+        await submit(app, "go")
+        [path] = tmp_path.rglob("*.json")
+        assert saved_run(path)["state"] == "running" and "duration_ms" not in saved_run(path)
+        assert session_tool_stats(app._session).timed == 0  # not the launch's milliseconds
+        await until(lambda: not app._launches)
+        stats = session_tool_stats(app._session)
+        assert (stats.calls, stats.timed, stats.failed) == (1, 1, int(code != 0))
+        assert stats.total_ms >= 600
+        assert app.frame()["Pane"]["tool_stats"]["total_ms"] == stats.total_ms
+    assert session_tool_stats(load_session(path)) == stats
+    row = await resumed_row(tmp_path, monkeypatch, path)
+    assert row["State"] == state and f"→ exit {code} · " in row["Title"]
+    assert " · ended " in row["Body"]
+
+
+async def test_background_outcome_reaches_a_fork_and_a_conversation_left_open(
+    tmp_path, monkeypatch
+):
+    app = launch_app(tmp_path, monkeypatch, "sleep 30")
+    async with running(app, with_tick=True):
+        await submit(app, "go")
+        await submit(app, "/fork")
+        await submit(app, "/new")
+        paths = list(tmp_path.rglob("*.json"))
+        assert len(paths) == 2 and {saved_run(p)["state"] for p in paths} == {"running"}
+        stop_background_tasks()
+        await until(lambda: not app._launches)
+        for path in paths:
+            assert saved_run(path)["state"] == "interrupted"
+            assert saved_run(path)["background"]["status"] == "stopped"
+
+
+async def test_quitting_saves_a_running_background_command_as_stopped(tmp_path, monkeypatch):
+    app = launch_app(tmp_path, monkeypatch, "sleep 30")
+    async with running(app):
+        await submit(app, "go")
+        await app.action_quit()
+    [path] = tmp_path.rglob("*.json")
+    row = await resumed_row(tmp_path, monkeypatch, path)
+    assert row["State"] == "interrupted" and "→ stopped · " in row["Title"]
+
+
+@pytest.mark.parametrize("old", [False, True])
+async def test_unrecorded_background_outcome_is_not_shown_as_success(tmp_path, monkeypatch, old):
+    app = launch_app(tmp_path, monkeypatch, "sleep 30")
+    async with running(app):  # no tick, as if drove was killed
+        await submit(app, "go")
+        [path] = tmp_path.rglob("*.json")
+        if old:  # v0.54.0 saved the launch itself
+            data = json.loads(path.read_text())
+            run = next(m for m in data["messages"] if "tool_runs" in m)["tool_runs"][0]
+            del run["background"]
+            run.update(end=run["start"], duration_ms=12, state="done")
+            path.write_text(json.dumps(data))
+    stop_background_tasks()
+    row = await resumed_row(tmp_path, monkeypatch, path)
+    assert row["State"] == "finished" and "✓" not in row["Title"] and "ms" not in row["Title"]
+    assert row["Body"].startswith("Started ") and "ended" not in row["Body"]

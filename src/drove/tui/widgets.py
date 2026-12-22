@@ -6,11 +6,11 @@ import json
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from drove.chat_images import ImageAttachment
-from drove.tools import USER_COMMAND_TIMEOUT
+from drove.tools import USER_COMMAND_TIMEOUT, BackgroundRun, background_run, launched_task
 from drove.tui.pane import format_duration
 from drove.tui.previews import (
     TOOL_DENIED,
@@ -62,6 +62,8 @@ class ToolCallEntry:
         self._live_output: str | None = None
         # Calls of one reply that ran at the same time share a number.
         self.batch: int | None = None
+        # The command this call launched in the background, as last polled.
+        self.background: BackgroundRun | None = None
         if preparing:
             self.state = "preparing"
         elif result is None:
@@ -81,9 +83,37 @@ class ToolCallEntry:
             return 0
         return max(0, round((_monotonic() - self.started) * 1000))
 
+    def launched_task(self) -> str | None:
+        """The ID of the background task this call started, if it started one."""
+        return launched_task(self.result or "") if self.tool_name == "shell_execute" else None
+
+    def poll_background(self) -> None:
+        """Refresh the launched command's clock. Its last known state outlives the task."""
+        if self.background is not None and self.background.status != "running":
+            return
+        if (task_id := self.launched_task()) is not None:
+            self.background = background_run(task_id) or self.background
+
+    def shown_state(self) -> str:
+        """The state to display: a launch takes that of the command it started."""
+        return self.state if self.background is None else self.background.state
+
+    def shown_seconds(self) -> float | None:
+        """The final run time to display, or None while there is none."""
+        if self.background is not None:
+            return None if self.background.status == "running" else self.background.seconds
+        return self.duration_ms / 1000 if self.duration_ms is not None else None
+
     def run_record(self) -> dict[str, Any] | None:
         if self.started_at is None or self.ended_at is None:
             return None
+        if (task_id := self.launched_task()) is not None:
+            # The command is still going: settle_background_run() adds how it ends.
+            return {
+                "start": self.started_at.isoformat(timespec="seconds"),
+                "state": "running",
+                "background": {"id": task_id},
+            }
         record = {
             "start": self.started_at.isoformat(timespec="seconds"),
             "end": self.ended_at.isoformat(timespec="seconds"),
@@ -101,6 +131,15 @@ class ToolCallEntry:
         # Headless runs save the batch without clocks.
         if type(batch := data.get("batch")) is int:
             self.batch = batch
+        task = data.get("background")
+        if self.launched_task() is not None and not (isinstance(task, dict) and "status" in task):
+            # Only the launch was recorded. Its few milliseconds and success are not the
+            # command's, so show when it started and nothing about how it ended.
+            try:
+                self.started_at = datetime.fromisoformat(data["start"])
+            except KeyError, TypeError, ValueError:
+                pass
+            return
         duration = data.get("duration_ms")
         state = data.get("state")
         if type(duration) is not int or not 0 <= duration < 10**15:
@@ -114,15 +153,22 @@ class ToolCallEntry:
             return
         self.started_at, self.ended_at, self.duration_ms = start, end, duration
         self.state = state
+        if isinstance(task, dict) and isinstance(status := task.get("status"), str):
+            code = task.get("returncode")
+            self.background = BackgroundRun(
+                status, duration / 1000, code if type(code) is int else None
+            )
 
     def _timing(self) -> str:
         if self.started_at is None:
             return ""
-        end = self.ended_at
+        end, seconds = self.ended_at, self.shown_seconds()
+        if self.background is not None:
+            end = self.started_at + timedelta(seconds=seconds) if seconds is not None else None
         fmt = "%Y-%m-%d %H:%M:%S" if end and end.date() != self.started_at.date() else "%H:%M:%S"
         parts = [f"Started {self.started_at.strftime(fmt)}"]
-        if end and self.duration_ms is not None:
-            parts.extend([f"ended {end.strftime(fmt)}", format_duration(self.duration_ms / 1000)])
+        if end and seconds is not None:
+            parts.extend([f"ended {end.strftime(fmt)}", format_duration(seconds)])
         if self.tool_name == "shell_execute":
             if isinstance(self, ShellCommandEntry):
                 parts.append(f"timeout {USER_COMMAND_TIMEOUT:g}s")
@@ -144,6 +190,15 @@ class ToolCallEntry:
         name = self.tool_name
         target = self._target()
         spaced = f"  {target}" if target else ""
+        if (run := self.background) is not None:
+            mark = {"running": "⟳", "done": "✓", "failed": "✗"}.get(self.shown_state(), "⊘")
+            outcome = run.status
+            if outcome == "running":
+                outcome += f" {int(run.seconds)}s"
+            elif run.returncode is not None:
+                outcome = f"exit {run.returncode}"
+            failed = " failed" if self.shown_state() == "failed" else ""
+            return f"{mark} {name}{failed}{spaced} → {outcome}"
         if self.state == "preparing":
             return f"⋯ {name}{spaced} · preparing {len(self.arguments):,} chars"
         if self.state == "pending":

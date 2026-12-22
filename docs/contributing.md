@@ -37,6 +37,8 @@ make test
 make cov        # optional, report-only coverage
 ```
 
+`make test` runs the suite in parallel, one worker per CPU core.
+
 For Python formatting, run `make fmt` before lint. Use the make targets rather
 than invoking their underlying tools directly. The sanctioned exception for
 a focused test is `uv run pytest tests/test_proxy.py` (or a test node within it).
@@ -64,7 +66,7 @@ release. See [Release process](./deploy.md) before choosing a type.
 The PR Title, Check, and Install CI checks must pass. Check runs
 `uv lock --check`, `make lint`, `make typecheck`, and `make test`, plus the
 `go-chat` job (`gofmt`, `go vet`, `go test -race`, `make build-go-chat`, and
-the Go PTY/dialog/transport tests); run them locally first. Releases wait for
+the PTY and parity tests that need the chat binary); run them locally first. Releases wait for
 the same check on `main`. Maintainers squash-merge with the PR
 title as the commit message. Never push directly to `main`, edit the project
 version, or create release tags by hand.

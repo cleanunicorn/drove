@@ -19,12 +19,9 @@ permissions:
 
 jobs:
   chat:
-    name: Go chat (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    # Linux, including the PTY tests, is covered by the go-chat job in check.yml.
+    name: Go chat (macos-latest)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
@@ -46,7 +43,7 @@ jobs:
         env:
           DROVE_CHAT_BIN: ${{ github.workspace }}/build/drove-chat
         run: >
-          uv run --locked pytest
+          uv run --locked pytest -n auto
           tests/test_go_chat_backend.py
           tests/test_go_chat_binary.py
           tests/test_go_chat_frame_cache.py
@@ -56,8 +53,3 @@ jobs:
           tests/test_go_screens.py
           tests/test_go_transport.py
           tests/test_install_go.py
-      - name: Exercise Go terminal over a Linux PTY
-        if: runner.os == 'Linux'
-        env:
-          DROVE_CHAT_BIN: ${{ github.workspace }}/build/drove-chat
-        run: uv run --locked pytest tests/test_go_chat_pty.py tests/test_go_screens_pty.py

@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Ran the test suite in parallel (`make test`, `make cov`), removed idle waits
+  from test servers and duplicate test runs from CI, and added the Go screen and
+  observe parity tests to the release gate, so checks and releases finish sooner.
+
+### Removed
+
+- Removed the experimental Go readers for `drove models list` and
+  `drove server status`, which were off by default. `DROVE_INVENTORY_IMPL`,
+  `DROVE_STATUS_IMPL` and `DROVE_GO_HELPER` no longer have any effect, and
+  `make build-go-helper` and `make install-go-helper` are gone. You can delete
+  `~/.local/bin/drove-helper` and `~/.cache/drove/helper/`. The Go proxy, chat
+  client, request browser and download picker are unchanged.
+
+### Fixed
+
+- Stopped the headless chat tests querying a real drove server on port 8080.
+
 ## v0.55.0 (2026-12-22)
 
 ### Fixed

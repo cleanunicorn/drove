@@ -160,6 +160,7 @@ def _launchd_harness(
         "uname": "#!/bin/sh\necho Darwin\n",
         "pkill": f"#!/bin/sh\necho pkill >> '{events}'\n",
         "tool-python": f"#!/bin/sh\necho plist >> '{events}'\n",
+        "sleep": "#!/bin/sh\n",  # the recipe's retry delays need no real waiting
         "launchctl": f"""#!/bin/sh
 echo "launchctl $1" >> '{events}'
 count() {{ n=$(cat '{state}/'$1 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{state}/'$1; }}

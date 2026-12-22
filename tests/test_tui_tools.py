@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import threading
-import time
 import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -673,7 +673,7 @@ async def test_fetch_asks_again_mid_fetch_for_an_internal_address(tmp_path, monk
 # ── Responsiveness and saved output (AC4, AC5) ──────────────────────────────────
 
 
-async def test_input_stays_responsive_during_a_five_second_shell_tool(tmp_path, monkeypatch):
+async def test_input_stays_responsive_during_a_running_shell_tool(tmp_path, monkeypatch):
     app = chat_app(tmp_path)
     requests: list = []
     threads: list[int] = []
@@ -683,25 +683,26 @@ async def test_input_stays_responsive_during_a_five_second_shell_tool(tmp_path, 
         threads.append(threading.get_ident())
         return real_execute(*args, **kwargs)
 
-    command = json.dumps({"command": "sleep 5", "timeout": 10})
+    # The command runs until the test releases it, so no timing is assumed.
+    release = tmp_path / "release"
+    wait = f"while [ ! -e {shlex.quote(str(release))} ]; do sleep 0.02; done"
+    command = json.dumps({"command": wait, "timeout": 10})
     monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "shell_execute", command))
     monkeypatch.setattr(app, "_tool_allowed", lambda *args: asyncio.sleep(0, True))
     monkeypatch.setattr("drove.tui.execute_tool", execute)
 
     async with running(app):
-        started = time.monotonic()
         app._start_turn("go")
         await until(lambda: bool(threads))
         await app.handle({"Kind": "submit", "Value": "still typing"})
         assert [p.text for p in app._queue] == ["still typing"]
         await app.handle({"Kind": "takeback"})
         frame = app.frame()
-        typed_after = time.monotonic() - started
 
         assert {"Kind": "draft", "Value": "still typing"} in frame["Events"]
         assert not app._queue
-        assert typed_after < 4  # handled while the 5 s command was still running
-        assert app.is_generating
+        assert app.is_generating  # handled while the command was still running
+        release.touch()
         await idle(app, timeout=15.0)
 
     assert threads[0] != threading.get_ident()

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.55.1 (2026-12-22)
+
 ### Added
 
 - Added a [guide to the coding harness](docs/harness.md): a first task from start to

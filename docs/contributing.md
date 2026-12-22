@@ -50,8 +50,8 @@ separate from [design proposals](./proposals/README.md).
 
 ## Open a pull request
 
-Commit with a Conventional Commits subject, push the branch, and open a PR
-against `main`. Include what changed, why, and the checks you ran. Every PR
+Give every commit a Conventional Commits subject, push the branch, and open a
+PR against `main`. Include what changed, why, and the checks you ran. Every PR
 title must be a valid Conventional Commits string, for example:
 
 ```text
@@ -59,16 +59,16 @@ docs: clarify model naming in the quickstart
 fix(proxy): handle a failed backend connection
 ```
 
-`docs:` does not trigger a release. `feat:` triggers a minor release; `fix:`
-and `perf:` trigger patches. Breaking-change titles or footers trigger a major
-release. See [Release process](./deploy.md) before choosing a type.
+The commits, not the PR title, decide the release. `docs:` does not trigger one.
+`feat:` triggers a minor release; `fix:` and `perf:` trigger patches.
+Breaking-change commit subjects or footers trigger a major release. See [Release process](./deploy.md) before choosing a type.
 
 The PR Title, Check, and Install CI checks must pass. Check runs
 `uv lock --check`, `make lint`, `make typecheck`, and `make test`, plus the
 `go-chat` job (`gofmt`, `go vet`, `go test -race`, `make build-go-chat`, and
 the PTY and parity tests that need the chat binary); run them locally first. Releases wait for
-the same check on `main`. Maintainers squash-merge with the PR
-title as the commit message. Never push directly to `main`, edit the project
+the same check on `main`. Maintainers merge PRs with a merge
+commit, keeping the branch's commits. Never push directly to `main`, edit the project
 version, or create release tags by hand.
 
 [Docs](./README.md) · [Architecture](./architecture.md) · [Release process](./deploy.md)

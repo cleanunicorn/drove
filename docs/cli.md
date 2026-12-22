@@ -195,6 +195,8 @@ more than 1.5%.
 
 ## Go chat frontend
 
+New to `drove chat`? Start with [the coding harness guide](./harness.md).
+
 Interactive `drove chat` uses Go on Linux and macOS and requires **Go 1.25 or
 newer** locally. During `make install`, drove checks for Go 1.25+, offers to
 install it if missing (or run `make install-go`), and builds the frontend.

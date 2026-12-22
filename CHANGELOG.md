@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a [guide to the coding harness](docs/harness.md): a first task from start to
+  finish, what each built-in tool may do without asking, and how to choose permissions.
+
 ### Fixed
 
 - Removed colors and other terminal escape sequences from the output of `!` and `!!`

@@ -232,7 +232,7 @@ and `make service-install` runs it as a `systemd`/`launchd` user service
 ### `drove chat` — the harness
 
 A terminal chat and coding agent for your local models (or any OpenAI-compatible
-endpoint via `-e`).
+endpoint via `-e`). New to it? Follow [the harness guide](./docs/harness.md).
 
 - **Chat:** searchable model picker (`/model`), image attachments (`/image` or
   drag-and-drop), reasoning controls (`/effort`, `/thinking`), search (`Ctrl+F`),
@@ -285,6 +285,7 @@ Browse the [documentation hub](./docs/README.md) or jump straight to a topic:
 | --- | --- |
 | Install drove and verify my first request | [Getting started](./docs/getting-started.md) |
 | Download, name, inspect, or tune models | [Managing models](./docs/models.md) |
+| Edit code with `drove chat` | [The coding harness](./docs/harness.md) |
 | Stream text, send images, or connect a coding agent | [Text and vision](./docs/text-and-vision.md) |
 | Transcribe audio or generate speech | [Speech-to-text](./docs/speech-to-text.md) · [Text-to-speech](./docs/text-to-speech.md) |
 | Run a background service or inspect traffic | [Running drove](./docs/operations.md) |

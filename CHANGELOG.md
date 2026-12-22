@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Corrected the contributing and release guides: PRs land as merge commits, and
+  the branch's commits, not the PR title, decide the version bump.
+
 ## v0.55.1 (2026-12-22)
 
 ### Added
@@ -14,9 +19,6 @@
 - Ran the test suite in parallel (`make test`, `make cov`), removed idle waits
   from test servers and duplicate test runs from CI, and added the Go screen and
   observe parity tests to the release gate, so checks and releases finish sooner.
-
-- Corrected the contributing and release guides: PRs land as merge commits, and
-  the branch's commits, not the PR title, decide the version bump.
 
 ### Removed
 

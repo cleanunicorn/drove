@@ -150,21 +150,16 @@ async def test_cancel_or_current_selection_preserves_chat(tmp_path: Path, choice
     assert list_sessions(tmp_path, "a") == []
 
 
-@pytest.mark.parametrize("busy", ["generating", "queued"])
-async def test_busy_chat_does_not_fetch_or_switch(tmp_path: Path, busy: str) -> None:
+async def test_busy_chat_does_not_fetch_or_switch(tmp_path: Path) -> None:
     chat = make_chat(tmp_path)
     with patch("drove.tui.fetch_models_async") as fetch:
         async with running_chat(chat):
-            if busy == "generating":
-                chat.is_generating = True
-            else:
-                chat._enqueue("pending")
+            chat.is_generating = True
             try:
                 await chat._dispatch_command("/model")
                 assert chat._model == "a"
                 fetch.assert_not_called()
             finally:
-                chat._clear_queue()
                 chat.is_generating = False
 
 

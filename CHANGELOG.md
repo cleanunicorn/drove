@@ -2,6 +2,54 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `chat_permissions` setting: `drove config chat_permissions allow-all`
+  starts every interactive `drove chat` conversation with Allow all on, so no
+  flag is needed at each launch. The default stays `ask`; `/permissions` still
+  overrides it per conversation, and headless and ACP runs ignore it.
+- Ran neighbouring read-only tool calls at the same time in `drove chat`, as
+  headless and ACP runs already did, and showed them under a foldable
+  "N in parallel" row with a small timing bar on each call. Groups are saved
+  with the session and reappear on resume. Identical calls in one reply never
+  overlap, so the tool-loop circuit breaker still limits them.
+
+### Changed
+
+- Stopped `drove chat` refusing actions that a running reply, queued messages or
+  a `!` command do not affect. `/permissions`, sampling settings and browsing
+  `/sessions` work during a reply; `/model` and `/fork` work with messages
+  queued; `/model`, `/title` and `/fork` work while a `!` command runs; and
+  messages no longer wait for a `!!` command.
+- Esc now stops only the background tasks the current turn started. Press Esc
+  twice quickly to stop all of them, including while idle.
+- The tool-loop circuit breaker now also stops a `shell_execute` call repeated
+  three times in a row, not only repeated reads and repeated failures, so a model
+  cannot spin on an identical successful probe. A repeated shell command
+  counts only when its output is also identical, so a deliberate poll that watches
+  changing output (a health-check curl, `ps`, `git status` during a build) is not
+  interrupted.
+- A `shell_execute` command of the simple form `cd <path> && <rest>` is now
+  recorded as `<rest>` with an explicit `workdir`, keeping repeated commands
+  byte-identical in context (preserving the prompt cache) and keeping
+  per-directory permission grants from fragmenting. Ambiguous forms run unchanged,
+  and grants saved for the `cd` form still apply. Approval prompts and tool rows
+  name the directory a command runs in when it sets one.
+- Automatic context masking now reclaims a larger batch (15% of the window, up
+  from 10%) before rewriting older tool outputs, so it busts the prompt cache
+  less often; a mask needed to stay under the summary limit still always fires.
+
+### Fixed
+
+- Returned queued messages to the composer instead of discarding them on
+  `/new`, `/clear` or opening another conversation.
+- Kept queued messages sending after Esc cancels `/title`.
+- Fixed `/undo` sometimes having no file snapshot to restore for the first
+  message in a new directory, when a shell command or another chat set up the
+  snapshot store at the same moment.
+- Closed every unfinished tool call when an ACP client cancels a prompt while
+  several calls run at the same time, instead of only the latest one.
+
 ## v0.53.0 (2026-12-22)
 
 ### Added

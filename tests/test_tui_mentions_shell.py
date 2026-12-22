@@ -293,6 +293,66 @@ async def test_session_commands_wait_for_a_running_command(
             await idle(chat)
 
 
+async def test_private_command_runs_beside_a_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with running_chat(tmp_path, monkeypatch) as (chat, _, requests):
+        replying = asyncio.Event()
+
+        async def stream(msgs: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
+            requests.append(msgs)
+            yield {"kind": "content", "chunk": "partial"}
+            replying.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        timer = asyncio.create_task(chat.tick())
+        try:
+            await chat.handle({"Kind": "submit", "Value": "!!echo private; sleep 30"})
+            await until(lambda: "private" in chat._shell_tail)
+            await chat.handle({"Kind": "submit", "Value": "hello"})
+            await asyncio.wait_for(replying.wait(), 2)
+            assert not chat._queue and requests[0][-1]["content"] == "hello"
+            frame = chat.frame()
+            assert "echo private" in frame["Status"] and "echo private" not in frame["Activity"]
+            [row] = [e for e in frame["Entries"] if e["Role"] == "shell"]
+            assert row["State"] == "running" and "private" in row["Tail"]
+
+            await chat.handle({"Kind": "submit", "Value": "queued"})
+            await chat.handle({"Kind": "stop"})  # the reply first
+            await until(lambda: not chat.is_generating)
+            assert chat._shell_run is not None and not chat._shell_run.stop.is_set()
+            await chat.handle({"Kind": "stop"})  # then the command
+            await idle(chat)
+            assert chat._shell_run is None
+            assert chat._queue_paused and len(chat._queue) == 1
+        finally:
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+
+
+async def test_quit_beside_a_private_command_saves_the_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with running_chat(tmp_path, monkeypatch) as (chat, _, _):
+        replying = asyncio.Event()
+
+        async def stream(msgs: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
+            yield {"kind": "content", "chunk": "partial"}
+            replying.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        await chat.handle({"Kind": "submit", "Value": "!!sleep 30"})
+        await until(lambda: chat._shell_run is not None)
+        await chat.handle({"Kind": "submit", "Value": "hello"})
+        await asyncio.wait_for(replying.wait(), 2)
+        await chat.handle({"Kind": "quit"})
+        await asyncio.wait_for(chat.closed.wait(), 5)
+        assert chat._history[-1]["content"] == "partial" and chat._history[-1]["stopped"]
+        assert not chat.is_generating
+
+
 async def test_stopping_a_command_pauses_messages_queued_behind_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

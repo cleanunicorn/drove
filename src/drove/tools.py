@@ -40,6 +40,7 @@ from drove.tool_policy import (
     is_blocked_address,
     join_tool_path,
     normalize_command,
+    split_leading_cd,
     url_port,
 )
 from drove.tools_edit import (
@@ -492,11 +493,15 @@ class ToolLoopGuard:
     MAX_IDENTICAL_FAILURES = 2
     MAX_CONSECUTIVE_IDENTICAL = 3
     MAX_REPEAT_READS = 3
+    #: Tools whose consecutive byte-identical repeats are a loop worth breaking, even
+    #: when every call succeeds: reads, repeated shell probes and repeated searches.
+    CONSECUTIVE_LOOP_TOOLS = READ_TOOLS | {"shell_execute"}
 
     def __init__(self) -> None:
         self._failures: dict[tuple[str, str], int] = {}
         self._read_counts: dict[tuple[str, str], int] = {}
         self._last_sig: tuple[str, str] | None = None
+        self._last_output: str | None = None
         self._streak = 0
 
     @staticmethod
@@ -507,10 +512,15 @@ class ToolLoopGuard:
         except ValueError:
             return arguments.strip()
 
+    @classmethod
+    def signature(cls, name: str, arguments: str) -> tuple[str, str]:
+        """What makes two calls identical: the tool and its arguments, however spelled."""
+        return name, cls._normalize(arguments)
+
     def check(
         self, name: str, arguments: str, *, compare_content: bool = False
     ) -> ToolFailure | None:
-        sig = (name, self._normalize(arguments))
+        sig = self.signature(name, arguments)
         fails = self._failures.get(sig, 0)
         if fails >= self.MAX_IDENTICAL_FAILURES:
             return ToolFailure(
@@ -521,14 +531,14 @@ class ToolLoopGuard:
         if compare_content and name == "read_file":
             return None  # Compare fresh results in model order after authorization.
         if (
-            name in READ_TOOLS
+            name in self.CONSECUTIVE_LOOP_TOOLS
             and self._last_sig == sig
             and self._streak >= self.MAX_CONSECUTIVE_IDENTICAL
         ):
             return ToolFailure(
                 f"Error: Loop detected — {name} was called {self._streak} times in a row with"
-                " identical arguments. Use the result already in context or advance to the next"
-                " step."
+                " identical arguments and the same result. Use the result already in context or"
+                " change your approach."
             )
         if name in READ_TOOLS:
             reads = self._read_counts.get(sig, 0)
@@ -540,13 +550,19 @@ class ToolLoopGuard:
                 )
         return None
 
-    def record(self, name: str, arguments: str, *, failed: bool) -> None:
-        sig = (name, self._normalize(arguments))
-        if self._last_sig == sig:
+    def record(self, name: str, arguments: str, *, failed: bool, result: str = "") -> None:
+        sig = self.signature(name, arguments)
+        # A shell command repeated with identical arguments is only a stuck loop when it
+        # also returns identical output. A deliberate poll (a health-check curl, `ps`,
+        # `git status` during a build) reuses the same command to watch changing output,
+        # so fresh output resets the consecutive-repeat streak and never trips the breaker.
+        output_changed = name == "shell_execute" and result != self._last_output
+        if self._last_sig == sig and not output_changed:
             self._streak += 1
         else:
-            self._last_sig = sig
             self._streak = 1
+        self._last_sig = sig
+        self._last_output = result
         if failed:
             self._failures[sig] = self._failures.get(sig, 0) + 1
         else:
@@ -1043,6 +1059,36 @@ def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
     return target.resolve()
 
 
+def normalize_cd_workdir(name: str, arguments: str) -> str:
+    """Rewrite a ``shell_execute`` ``cd <path> && <rest>`` command into an explicit workdir.
+
+    Small models habitually prefix shell commands with ``cd <path> &&``. Collapsing that
+    into the ``workdir`` argument is done here, where the call is recorded, so the stored
+    history, the permission grant and the outgoing prompt all carry the stable
+    ``{command: rest, workdir: path}`` form: repeated commands become byte-identical
+    (preserving the prefix KV cache) and per-directory grants stop fragmenting. Execution
+    already honours ``workdir``. Only the simple, unambiguous form is rewritten; *arguments*
+    is returned unchanged for any other tool, non-object arguments, an explicit ``workdir``,
+    or a command that is not exactly ``cd <single-token-path> && <non-empty rest>``.
+    """
+    if name != "shell_execute":
+        return arguments
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return arguments
+    if not isinstance(args, dict) or args.get("workdir") is not None:
+        return arguments
+    command = args.get("command")
+    if not isinstance(command, str):
+        return arguments
+    split = split_leading_cd(normalize_command(command))
+    if split is None:
+        return arguments
+    path, rest = split
+    return json.dumps({**args, "command": rest, "workdir": path})
+
+
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
 
@@ -1281,16 +1327,30 @@ def background_tasks_running() -> bool:
         return any(task["status"] == "running" for task in _background_tasks.values())
 
 
-def stop_background_tasks(owner: str | None = None) -> int:
+def running_background_tasks() -> frozenset[str]:
+    """IDs of the background commands still running."""
+    with _background_lock:
+        return frozenset(
+            i
+            for i, t in _background_tasks.items()
+            if t["status"] == "running" and not t["stop"].is_set()
+        )
+
+
+def stop_background_tasks(owner: str | None = None, *, keep: frozenset[str] = frozenset()) -> int:
     """Stop background commands for one session or all sessions and return the count.
 
-    Each one ends with status "stopped" and keeps the output it printed so far.
+    Task IDs in *keep* are left running. Each stopped one ends with status "stopped" and
+    keeps the output it printed so far.
     """
     with _background_lock:
         running = [
             t
-            for t in _background_tasks.values()
-            if t["status"] == "running" and (owner is None or t.get("owner") == owner)
+            for task_id, t in _background_tasks.items()
+            if t["status"] == "running"
+            and not t["stop"].is_set()
+            and task_id not in keep
+            and (owner is None or t.get("owner") == owner)
         ]
         for task in running:
             task["stop"].set()

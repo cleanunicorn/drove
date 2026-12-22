@@ -34,6 +34,7 @@ from drove.chat_commands import (
 from drove.chat_extensions import (
     CustomCommand,
     Skill,
+    one_line,
     takes_arguments,
 )
 from drove.chat_images import (
@@ -129,6 +130,8 @@ from drove.tools import (
     OriginApproval,
     ToolLoopGuard,
     UserCommandResult,
+    normalize_cd_workdir,
+    running_background_tasks,
     stop_background_tasks,
 )
 from drove.tui.approval import (
@@ -254,6 +257,13 @@ class RequestStream:
     events: int = 0
 
 
+_TITLING = "Generating title…"
+_WAIT_FOR_COMMAND = "Wait for the command to finish, or stop it with Esc, first."
+_WAIT_TO_SWITCH = "Wait for the reply, or stop it with Esc, before switching models."
+# A second Esc within this long of the last one also stops every background command.
+STOP_ALL_WINDOW_SECONDS = 1.0
+
+
 @dataclass
 class ChatTurn:
     session: Session
@@ -264,6 +274,8 @@ class ChatTurn:
     started: bool = False
     # Monotonic time the turn began sending; drives long-turn notifications
     started_at: float | None = None
+    # Background commands already running when the turn began; Esc leaves them alone.
+    earlier_tasks: frozenset[str] = frozenset()
     stop_requested: bool = False
     finalizing: bool = False
     record: dict[str, Any] = field(default_factory=lambda: {"role": "assistant", "content": ""})
@@ -273,8 +285,10 @@ class ChatTurn:
     verification: TurnVerification = field(default_factory=TurnVerification)
     tool_count: int = 0
     may_change_files: bool = False
-    tool_task: asyncio.Task[str] | None = None
-    tool_entry: ToolCallEntry | None = None
+    # Calls being authorized or run. Read-only calls can overlap; others run alone.
+    tool_entries: list[ToolCallEntry] = field(default_factory=list)
+    tool_tasks: set[asyncio.Task[str]] = field(default_factory=set)
+    # Live output of a call that runs alone. Parallel reads do not stream any.
     tool_output: ToolOutputTail | None = None
     # Entries shown while the model writes their calls, until they run or are dropped
     preparing: list[ToolCallEntry] = field(default_factory=list)
@@ -294,6 +308,10 @@ class ChatTurn:
     # Counts streamed events for metrics and stall detection.
     pulse: int = 0
 
+    @property
+    def tool_entry(self) -> ToolCallEntry | None:
+        return self.tool_entries[-1] if self.tool_entries else None
+
 
 @dataclass
 class ShellRun:
@@ -302,6 +320,25 @@ class ShellRun:
     entry: ShellCommandEntry
     tail: ToolOutputTail = field(default_factory=ToolOutputTail)
     stop: threading.Event = field(default_factory=threading.Event)
+
+
+def _take_output(entry: ToolCallEntry, output: ToolOutputTail) -> str | None:
+    """New live output for *entry*'s view, or None when nothing arrived since last time."""
+    if (tail := output.take()) is not None:
+        entry._live_output, _ = output.full()
+        entry.last_output_at = datetime.now()
+    return tail
+
+
+def _escape_draft(text: str) -> str:
+    """Escape *text* so Enter sends it as a message rather than running it as a command."""
+    if text.startswith("/"):
+        return f"/{text}"
+    return f"\\{text}" if text.startswith("!") else text
+
+
+def _background_commands(count: int) -> str:
+    return f"{count} background command{'s' if count != 1 else ''}"
 
 
 def _output_tail(output: str) -> str:
@@ -350,6 +387,7 @@ class ChatApp:
         api_key: str | None = None,
         skip_permissions: bool = False,
         accept_edits: bool = False,
+        allow_all: bool = False,
         plan_mode: bool = False,
         project_context: ProjectContext | None = None,
         notify: ChatNotify = "bell",
@@ -368,6 +406,11 @@ class ChatApp:
         self._dialog_number = 0
         self._ticking = False
         self._live_tail = ""
+        self._shell_tail = ""
+        self._last_stop_at: float | None = None
+        # Cleared while the /permissions editor is open: calls that would ask wait for it.
+        self._permissions_settled = asyncio.Event()
+        self._permissions_settled.set()
         self._want_follow = True
         self._pane_dirty = True
         self._is_generating = False
@@ -460,7 +503,10 @@ class ChatApp:
         self._theme = theme if theme in self.available_themes else DEFAULT_TUI_THEME
         self._session_allowed_tools: set[str] = set()
         self._conversation_rules: frozenset[Grant] | None = None
-        self._allow_all = False
+        # chat_permissions = "allow-all": the state every conversation starts with.
+        # /permissions can turn it off for the open conversation.
+        self._default_allow_all = allow_all
+        self._allow_all = allow_all
         # --dangerously-skip-permissions: approve every call for the whole app run. Never
         # reset by /new, /model or loading a session, and never saved to allowed_tools.
         self._skip_permissions = skip_permissions
@@ -557,15 +603,17 @@ class ChatApp:
         self.closed.set()
         self.changed.set()
 
-    def _short_cwd(self) -> str:
+    def _short_cwd(self, directory: Path | None = None) -> str:
+        """*directory*, by default the chat's own, with the home directory as ``~``."""
+        directory = directory or self._cwd
         try:
             home = Path.home().resolve()
-            if self._cwd.is_relative_to(home):
-                rel = self._cwd.relative_to(home)
+            if directory.is_relative_to(home):
+                rel = directory.relative_to(home)
                 return "~" if str(rel) == "." else f"~/{rel}"
         except OSError, RuntimeError, ValueError:
             pass
-        return str(self._cwd)
+        return str(directory)
 
     def _start_job(
         self,
@@ -1118,27 +1166,19 @@ class ChatApp:
         if self._shell_run is not None and cmd in {
             "/new",
             "/clear",
-            "/sessions",
-            "/model",
-            "/title",
-            "/fork",
         }:
-            await self._show_note("Wait for the command to finish, or stop it with Esc, first.")
+            await self._show_note(_WAIT_FOR_COMMAND)
             return
 
-        if self.is_generating and cmd in {"/new", "/clear", "/sessions", "/fork"}:
+        if self.is_generating and cmd in {"/new", "/clear", "/fork"}:
             await self._show_note(
                 "Stop the reply and wait for any running tool before changing sessions."
             )
             return
 
         if cmd == "/permissions":
-            if self.is_generating or self._queue:
-                await self._show_note(
-                    "Stop the reply and clear pending prompts before editing permissions."
-                )
-                return
             policy = self._policy_context()
+            self._permissions_settled.clear()
             self._open_dialog(
                 PermissionsModal(
                     policy.grants,
@@ -1200,6 +1240,7 @@ class ChatApp:
                 f"Available commands:\n{lines}\n\n"
                 f"{self._custom_help()}"
                 "Enter send · Shift+Enter newline · Esc stop reply\n"
+                "Esc twice quickly also stops every background command\n"
                 "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
                 "Project instructions: y load · n/Esc skip · a always here · x never here\n"
                 "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
@@ -1222,6 +1263,8 @@ class ChatApp:
 
         elif cmd == "/model":
             await self._choose_model()
+            # A command that finished behind the picker left its queued messages waiting.
+            await self._dispatch_queued()
 
         elif cmd == "/effort":
             await self._set_effort(arg.lower())
@@ -1243,7 +1286,7 @@ class ChatApp:
             )
             self._history = list(self._session.messages)
             self._shell_context.clear()
-            self._clear_queue()
+            self._return_queue()
             self._reset_permissions()
             self._reset_last_reply_metrics()
             self._update_status()
@@ -1269,14 +1312,15 @@ class ChatApp:
                 sessions_dir=self._sessions_dir,
                 active_session_id=self._session.id,
                 cwd=str(self._cwd),
+                rename_active=self._set_name,
             )
             result = await self.push_screen_wait(picker)
-            # The picker renames its own copies; keep the open conversation's name in step
-            # so the next autosave does not undo a rename made there.
-            key = (self._session.model, self._session.id)
-            if key in picker.renamed:
-                self._session.name = picker.renamed[key]
             if result is not None:
+                if (result.model, result.id) == (self._session.model, self._session.id):
+                    # Already open; the picker's copy may predate a reply that ran behind it.
+                    return
+                if await self._session_change_blocked():
+                    return
                 if result.endpoint is None and not await self.push_screen_wait(
                     LegacySessionConfirmation(self._endpoint)
                 ):
@@ -1524,25 +1568,30 @@ class ChatApp:
             if self._quit_requested:
                 self.exit()
 
-    async def _rename(self, name: str) -> None:
+    def _set_name(self, name: str | None) -> None:
+        """Name the open conversation and save it, keeping the old name if that fails."""
         previous = self._session.name
-        self._session.name = validate_session_name(name)
+        self._session.name = name
         if self._session.message_count > 0:
             try:
                 self._save_current(touch=False)
-            except Exception as error:
+            except Exception:
                 self._session.name = previous
-                await self._show_note(f"Could not save the new name: {error}")
-                return
+                raise
         self._update_status()
+
+    async def _rename(self, name: str) -> None:
+        name = validate_session_name(name)
+        try:
+            self._set_name(name)
+        except Exception as error:
+            await self._show_note(f"Could not save the new name: {error}")
+            return
         await self._show_note(f"Conversation renamed to “{self._session.name}”.")
 
     async def _fork(self) -> None:
         import drove.tui as _tui
 
-        if self._queue:
-            await self._show_note("Send or clear pending prompts before forking.")
-            return
         if self._session.message_count == 0:
             await self._show_note("Nothing to fork yet: send a message first.")
             return
@@ -1607,8 +1656,8 @@ class ChatApp:
 
         if self._model_picker_open:
             return
-        if self.is_generating or self._queue:
-            await self._show_note("Wait for pending replies before switching models.")
+        if self.is_generating:
+            await self._show_note(_WAIT_TO_SWITCH)
             return
         self._model_picker_open = True
         try:
@@ -1617,16 +1666,19 @@ class ChatApp:
             except CatalogError as exc:
                 await self._show_note(str(exc))
                 return
-            if self.is_generating or self._queue:
-                await self._show_note("Wait for pending replies before switching models.")
+            if self.is_generating:
+                await self._show_note(_WAIT_TO_SWITCH)
                 return
             picker = ModelPicker(models, self._model)
             selected = await self.push_screen_wait(picker)
             start_new = getattr(picker, "start_new", False)
             if selected is None:
                 return
-            if self.is_generating or self._queue:
-                await self._show_note("Wait for pending replies before switching models.")
+            if self.is_generating:
+                await self._show_note(_WAIT_TO_SWITCH)
+                return
+            if start_new and self._shell_run is not None:
+                await self._show_note(_WAIT_FOR_COMMAND)
                 return
             selected_model = next(model for model in models if model.id == selected)
             if selected == self._model and not start_new:
@@ -1656,6 +1708,7 @@ class ChatApp:
                 self._history = list(self._session.messages)
                 self._shell_context.clear()
                 await self._reset_transcript()
+                self._return_queue()
                 await self._maybe_ask_project_context()
             else:
                 try:
@@ -1789,12 +1842,7 @@ class ChatApp:
         content = message["content"]
         typed = message.get("typed")
         text = typed if isinstance(typed, str) else content_text(content, images=False)
-        # Escape it again, so Enter resends it as a message rather than a command.
-        if text.startswith("/"):
-            text = f"/{text}"
-        elif text.startswith("!"):
-            text = f"\\{text}"
-        self._restore_draft(text)
+        self._restore_draft(_escape_draft(text))
         session = self._session
         images, missing = await asyncio.to_thread(
             content_images, content, lambda asset: read_asset(self._sessions_dir, session, asset)
@@ -1832,11 +1880,20 @@ class ChatApp:
             return
         self._open_dialog(DiffViewer(f"Changes since {since} · {stat}", _cap_diff(diff)))
 
+    async def _session_change_blocked(self) -> bool:
+        """Say why another conversation cannot be opened now, if it cannot."""
+        if self.is_generating:
+            await self._show_note("Stop the reply before changing sessions.")
+        elif self._shell_run is not None:
+            await self._show_note(_WAIT_FOR_COMMAND)
+        else:
+            return False
+        return True
+
     async def _load_session(self, session: Session) -> None:
         import drove.tui as _tui
 
-        if self.is_generating:
-            await self._show_note("Stop the reply before changing sessions.")
+        if await self._session_change_blocked():
             return
         if session.endpoint not in {None, self._endpoint}:
             await self._show_note("This conversation belongs to a different endpoint.")
@@ -1864,7 +1921,7 @@ class ChatApp:
             self._context_length = None
             self._start_job(self._refresh_context_length(), exit_on_error=False)
         await self._reset_transcript()
-        self._clear_queue()
+        self._return_queue()
         self._update_status()
         await self._replay_history()
 
@@ -1941,7 +1998,7 @@ class ChatApp:
         textarea.clear()
         self._record_sent(typed)
         images = self._take_attachments()
-        if self.is_generating or self._queue or self._shell_run is not None:
+        if self.is_generating or self._queue or self._awaiting_command():
             self._enqueue(text, typed, images)
             self._focus_default_target()
         else:
@@ -2078,7 +2135,7 @@ class ChatApp:
         try:
             await self._display_item(entry)
             entry.start()
-            self._tool_clock(True)
+            self._shell_tail = ""
             self._update_status()
             self._scroll_to_bottom(force=True)
             task = asyncio.ensure_future(
@@ -2099,18 +2156,17 @@ class ChatApp:
             run.tail.close()
             if self._shell_run is run:
                 self._shell_run = None
-            if self._turn is None:
-                self._tool_clock(False)
             if result is None and entry.state == "running":
                 entry.finish_command("stopped", "", "stopped")
         assert result is not None
         if result.status == "stopped":
             # Esc means "never mind": a stopped command's partial output is not shared,
             # and messages queued behind it pause, as they do after a stopped reply.
+            # Nothing queues behind an unshared one.
+            if self._queue and entry.shared:
+                self._queue_paused = True
             entry.shared = False
             state = "stopped"
-            if self._queue:
-                self._queue_paused = True
         else:
             state = "done" if result.ok else "failed"
             if entry.shared:
@@ -2119,9 +2175,18 @@ class ChatApp:
         self._update_status()
         self._scroll_to_bottom()
         if self._quit_requested:
-            self.exit()
+            # A reply running beside the command saves first, then exits itself.
+            if not self.is_generating:
+                self.exit()
             return
         await self._dispatch_queued()
+
+    def _awaiting_command(self) -> bool:
+        """Whether messages wait for a running ``!cmd``, whose output goes with the next one.
+
+        ``!!cmd`` output is never sent, so nothing waits for it.
+        """
+        return self._shell_run is not None and self._shell_run.entry.shared
 
     def _take_shell_context(self, text: str) -> str:
         """*text* behind the shared ``!`` command output waiting for it, capped together."""
@@ -2168,29 +2233,47 @@ class ChatApp:
             self.exit()
 
     def action_stop_generation(self) -> None:
+        """Stop what is running now; pressed again at once, stop background commands too.
+
+        One press reaches only the commands the current turn started, so a server left
+        running by an earlier turn survives it.
+        """
+        now, last = time.monotonic(), self._last_stop_at
+        self._last_stop_at = now
+        repeated = last is not None and now - last <= STOP_ALL_WINDOW_SECONDS
+        turn = self._turn
+        if repeated:
+            if stopped := stop_background_tasks():
+                self.notify(f"Stopped {_background_commands(stopped)}")
+        else:
+            if turn is not None and not turn.stop_requested:
+                stop_background_tasks(keep=turn.earlier_tasks)
+                left = running_background_tasks() & turn.earlier_tasks
+            else:
+                left = running_background_tasks()
+            if left:
+                self.notify(
+                    f"{_background_commands(len(left))} still running · "
+                    "press Esc twice quickly to stop"
+                )
         task = self._summary_task
         if task is not None and not task.done():
             self._learn_hint("stop")
             self._summary_stopped = True
-            self._queue_paused = True
+            # A cancelled title changes nothing queued messages depend on.
+            if repeated or task.get_name() != _TITLING:
+                self._queue_paused = True
             task.cancel()
             self._update_status()
             return
-        if (run := self._shell_run) is not None:
-            run.stop.set()
+        if turn is None or turn.stop_requested:
+            if (run := self._shell_run) is not None:
+                run.stop.set()
+            if self._queue and (run is None or run.entry.shared):
+                self._queue_paused = True
             self._update_status()
             return
-        turn = self._turn
-        if turn is None:
-            # Idle: Esc is the only way to stop commands the model left running.
-            if stopped := stop_background_tasks():
-                plural = "s" if stopped > 1 else ""
-                self.notify(f"Stopped {stopped} background command{plural}")
-            return
-        if turn.stop_requested:
-            return
         self._learn_hint("stop")
-        stop_background_tasks()
         self._queue_paused = True
         if turn.finalizing:
             # The reply has ended. Pause follow-up work without cancelling
@@ -2219,10 +2302,25 @@ class ChatApp:
         self._queued_rows.clear()
         self._queue_paused = False
 
+    def _return_queue(self) -> None:
+        """Put queued messages back in the composer: their conversation is no longer open."""
+        prompts = list(self._queue)
+        self._clear_queue()
+        if not prompts:
+            return
+        if len(prompts) == 1:
+            text = prompts[0].typed or prompts[0].text
+        else:
+            text = _escape_draft("\n\n".join(p.text for p in prompts if p.text))
+        self._restore_draft(text)
+        self._reattach([image for p in prompts for image in p.images])
+        self.notify("Your queued messages are back in the composer.")
+
     async def _dispatch_queued(self) -> None:
         if (
             self.is_generating
-            or self._shell_run is not None
+            or self._awaiting_command()
+            or self._model_picker_open
             or self._queue_paused
             or not self._queue
         ):
@@ -2238,6 +2336,7 @@ class ChatApp:
             return
         if (
             self.is_generating
+            or self._model_picker_open
             or self._queue_paused
             or not self._queue
             or self._queue[0] is not prompt
@@ -2255,7 +2354,7 @@ class ChatApp:
         return record
 
     def _start_turn(self, text: str, images: tuple[ImageAttachment, ...] = ()) -> None:
-        if self.is_generating or self._shell_run is not None:
+        if self.is_generating or self._awaiting_command():
             self._enqueue(text, images=images)
             return
         if not self._queue:
@@ -2267,6 +2366,7 @@ class ChatApp:
             model=self._model,
             images=images,
             record=self._new_turn_record(self._model),
+            earlier_tasks=running_background_tasks(),
         )
         # The bubble shows what was typed; the model also gets any shared `!` output.
         turn.session.assets.update((image.asset, image.data) for image in images)
@@ -2310,16 +2410,14 @@ class ChatApp:
     async def tick(self) -> None:
         while not self.closed.is_set():
             await asyncio.sleep(PULSE_INTERVAL_SECONDS)
-            if self._ticking:
-                run, turn = self._shell_run, self._turn
-                entry = run.entry if run else turn.tool_entry if turn else None
-                output = run.tail if run else turn.tool_output if turn else None
-                if entry and output and (tail := output.take()) is not None:
+            run, turn = self._shell_run, self._turn
+            # An unshared command can run beside a reply; each keeps its own live output.
+            if run is not None and (tail := _take_output(run.entry, run.tail)) is not None:
+                self._shell_tail = tail
+            if self._ticking and turn is not None and turn.tool_entry and turn.tool_output:
+                if (tail := _take_output(turn.tool_entry, turn.tool_output)) is not None:
                     self._live_tail = tail
-                    entry._live_output, _ = output.full()
-                    entry.last_output_at = datetime.now()
-                self.changed.set()
-            elif self.is_generating:
+            if run is not None or self._ticking or self.is_generating:
                 self.changed.set()
 
     async def _show_preparing(
@@ -2351,7 +2449,11 @@ class ChatApp:
         self._update_status()
 
     async def _run_tool_call(
-        self, turn: ChatTurn, call: dict[str, str], entry: ToolCallEntry | None = None
+        self,
+        turn: ChatTurn,
+        call: dict[str, str],
+        entry: ToolCallEntry | None = None,
+        position: int | None = None,
     ) -> str:
         diff_fn = (
             compute_write_diff
@@ -2372,12 +2474,17 @@ class ChatApp:
             )
         elif diff is not None:
             entry.set_diff(diff)
-        turn.tool_entry = entry
+        turn.tool_entries.append(entry)
+        output: ToolOutputTail | None = None
+        grant: Grant | None = None
         self._scroll_to_bottom()
         from drove.agent_loop import AgentLoop
 
         async def authorize() -> bool:
+            nonlocal grant
             allowed = await self._tool_allowed(call["name"], call["arguments"])
+            # Take this call's grant before another parallel call can replace it.
+            grant, self._call_grant = self._call_grant, None
             # Verification may inspect the workspace before run(). Let the initial
             # snapshot finish creating its private Git repo before that inspection.
             if allowed and call["name"] == "shell_execute":
@@ -2387,16 +2494,20 @@ class ChatApp:
             return allowed
 
         async def run() -> str:
+            nonlocal output
             await self._await_snapshot(turn)
             if turn.stop_requested:
                 raise asyncio.CancelledError
-            turn.tool_output = ToolOutputTail()
+            if entry.batch is None:
+                turn.tool_output = output = ToolOutputTail()
             entry.start()
             turn.tool_count += 1
             turn.may_change_files |= call["name"] in {*WRITE_TOOLS, "shell_execute"}
             self._tool_clock(True)
             self._update_status()
-            return await self._run_tool(turn, call["name"], call["arguments"])
+            return await self._run_tool(
+                turn, call["name"], call["arguments"], grant=grant, output=output
+            )
 
         try:
             result, state = await AgentLoop.dispatch(
@@ -2422,20 +2533,42 @@ class ChatApp:
             if entry.state in {"pending", "running"}:
                 entry.finish(None, "interrupted" if entry.started is not None else "stopped")
             # Positional, since call IDs can repeat across requests. Skips have no clock.
-            turn.record.setdefault("tool_runs", []).append(entry.run_record())
-            if turn.tool_output is not None:
-                turn.tool_output.close()
-            turn.tool_entry = turn.tool_output = None
-            self._tool_clock(False)
+            # Parallel calls finish in any order, so each fills its own slot.
+            runs = turn.record.setdefault("tool_runs", [])
+            slot = len(runs) if position is None else position
+            runs.extend([None] * (slot + 1 - len(runs)))
+            runs[slot] = entry.run_record()
+            if output is not None:
+                output.close()
+                turn.tool_output = None
+            turn.tool_entries.remove(entry)
+            if not turn.tool_entries:
+                self._tool_clock(False)
             self._update_status()
 
-    async def _run_tool(self, turn: ChatTurn, name: str, arguments: str) -> str:
+    async def _run_tool(
+        self,
+        turn: ChatTurn,
+        name: str,
+        arguments: str,
+        *,
+        grant: Grant | None = None,
+        output: ToolOutputTail | None = None,
+    ) -> str:
         import drove.tui as _tui
         from drove.agent_loop import AgentLoop
 
-        grant, self._call_grant = self._call_grant, None
         active_model = turn.model or self._model
         stop = threading.Event()
+        running: asyncio.Task[str] | None = None
+
+        def track(task: asyncio.Task[str] | None) -> None:
+            nonlocal running
+            if running is not None:
+                turn.tool_tasks.discard(running)
+            running = task
+            if task is not None:
+                turn.tool_tasks.add(task)
 
         def interrupted() -> None:
             turn.stop_requested = True
@@ -2460,8 +2593,8 @@ class ChatApp:
             stream=lambda **kw: stream_chat_events(client_factory=_tui.httpx.AsyncClient, **kw),
             execute=_tui.execute_tool,
             interrupted=interrupted,
-            track=lambda task: setattr(turn, "tool_task", task),
-            on_output=turn.tool_output.append if turn.tool_output is not None else None,
+            track=track,
+            on_output=output.append if output is not None else None,
         )
 
     def _configured_grants(self) -> frozenset[Grant]:
@@ -2478,10 +2611,11 @@ class ChatApp:
         self._file_versions.clear()
         self._session_allowed_tools.clear()
         self._conversation_rules = None
-        self._allow_all = False
+        self._allow_all = self._default_allow_all
         self._call_grant = None
 
     def _apply_permissions(self, result: tuple[frozenset[Grant], bool] | None) -> None:
+        self._permissions_settled.set()
         if result is not None:
             self._conversation_rules, self._allow_all = result
             self._update_status()
@@ -2509,6 +2643,8 @@ class ChatApp:
 
     async def _tool_allowed(self, name: str, arguments: str) -> bool:
         decision = decide(name, arguments, self._policy_context())
+        if decision.prompt and await self._permission_edit_finished():
+            decision = decide(name, arguments, self._policy_context())
         diff = (
             self._turn.tool_entry.diff
             if self._turn is not None and self._turn.tool_entry is not None
@@ -2517,6 +2653,21 @@ class ChatApp:
         allowed = not decision.prompt or await self._confirm(name, arguments, decision, diff=diff)
         self._call_grant = decision.grant if allowed and not self._allow_all else None
         return allowed
+
+    async def _permission_edit_finished(self) -> bool:
+        """Wait out an open /permissions editor; True if there was one.
+
+        Asking over it would discard the user's edits, and applying them afterwards would
+        overwrite whatever the approval granted.
+        """
+        if self._permissions_settled.is_set() or self._skip_permissions:
+            return False
+        for pending in self.dialogs:
+            if isinstance(pending.dialog.screen, PermissionsModal):
+                pending.dialog.hint = "A tool call is waiting for these permissions."
+        self._update_status()
+        await self._permissions_settled.wait()
+        return True
 
     def _dismiss_approval_sync(self, approval: InlineToolApproval | None = None) -> None:
         self._active_approval = None
@@ -2556,12 +2707,16 @@ class ChatApp:
             diff = await asyncio.to_thread(compute_write_diff, arguments, self._cwd)
         elif diff is None and name == "edit_file":
             diff = await asyncio.to_thread(compute_edit_diff, arguments, self._cwd)
+        # A shell command's grant names the directory it runs in, which may not be the chat's.
+        runs_in = None
+        if name == "shell_execute" and decision.grant and decision.grant.directory:
+            runs_in = Path(decision.grant.directory)
         approval = InlineToolApproval(
             name,
             arguments,
             reason=decision.reason,
             destination=(
-                f"{self._short_cwd()} · output to "
+                f"{self._short_cwd(runs_in)} · output to "
                 f"{'remote' if self._remote_endpoint else 'local'} model"
             ),
             scope=grant.describe() if grant is not None else "",
@@ -2615,11 +2770,15 @@ class ChatApp:
         if turn.stop_requested:
             return False
         arguments = json.dumps({"origin": origin})
-        policy = self._policy_context()
-        allowed = policy.allow_all or any(
-            g.tool == "fetch_url" and g.origin == origin and (not internal or g.internal)
-            for g in policy.grants
-        )
+
+        def granted() -> bool:
+            policy = self._policy_context()
+            return policy.allow_all or any(
+                g.tool == "fetch_url" and g.origin == origin and (not internal or g.internal)
+                for g in policy.grants
+            )
+
+        allowed = granted() or (await self._permission_edit_finished() and granted())
         if not allowed:
             allowed = await self._confirm("fetch_url", arguments, origin_decision(origin, internal))
         return allowed and not turn.stop_requested
@@ -2650,6 +2809,7 @@ class ChatApp:
             from drove.agent_loop import AgentLoop
 
             entries: dict[int, ToolCallEntry] = {}
+            positions: dict[int, int] = {}  # a call's place in the saved reply
             stop_reason = "end_turn"
 
             async def recover() -> bool:
@@ -2756,16 +2916,34 @@ class ChatApp:
                     if not turn.record.get("content") and not turn.record.get("thinking"):
                         turn.bubble.tool_only = True
                     had_tool_calls = True
-                    for index in sorted(tool_calls):
+                    positions.clear()
+                    for position, index in enumerate(sorted(tool_calls)):
+                        positions[index] = position
                         if (entry := entries.get(index)) is not None:
                             self._order_tool(turn.bubble, entry)
+                            # Show the form that is saved, so a resumed chat looks the same.
+                            entry.arguments = normalize_cd_workdir(
+                                entry.tool_name, tool_calls[index]["arguments"]
+                            )
                             entry.ready()
                     self._update_status()
                 return tool_calls
 
+            def can_parallelize(call: dict[str, str]) -> bool:
+                # Approval prompts open one at a time, so a call that asks runs alone.
+                return (
+                    self._skip_permissions
+                    or not decide(call["name"], call["arguments"], self._policy_context()).prompt
+                )
+
+            def batched(number: int, indexes: list[int]) -> None:
+                for index in indexes:
+                    if (entry := entries.get(index)) is not None:
+                        entry.batch = number
+
             async def execute(index: int, call: dict[str, str]) -> tuple[str, str]:
                 entry = entries.get(index)
-                result = await self._run_tool_call(turn, call, entry)
+                result = await self._run_tool_call(turn, call, entry, positions[index])
                 self._scroll_to_bottom()
                 return result, entry.state if entry else "done"
 
@@ -2800,6 +2978,8 @@ class ChatApp:
                     stopped=lambda: turn.stop_requested,
                     finished=lambda: stop_reason != "end_turn",
                     paused=paused,
+                    can_parallelize=can_parallelize,
+                    batched=batched,
                 )
                 successful = True
             finally:
@@ -3047,7 +3227,7 @@ class ChatApp:
         self._summary_stopped = False
         task = asyncio.create_task(
             self._collect_summary(request, model, title=title),
-            name="Generating title…" if title else COMPACTING,
+            name=_TITLING if title else COMPACTING,
         )
         self._summary_task = task
         self._update_status()
@@ -3671,10 +3851,14 @@ class ChatApp:
         writing = next((e for e in reversed(preparing) if e.state == "preparing"), None)
         if writing is not None:
             activity = f"Preparing {writing.tool_name}…"
-        entry = self._turn.tool_entry if self._turn is not None else None
-        if entry is not None and entry.state == "running":
-            activity = f"Running {entry.tool_name}… {entry.elapsed()}s"
-        if (run := self._shell_run) is not None and run.entry.state == "running":
+        tools = self._turn.tool_entries if self._turn is not None else []
+        if active := [entry for entry in tools if entry.state == "running"]:
+            what = active[0].tool_name if len(active) == 1 else f"{len(active)} tools in parallel"
+            activity = f"Running {what}… {max(entry.elapsed() for entry in active)}s"
+        run = self._shell_run
+        running = run is not None and run.entry.state == "running"
+        beside = running and self.is_generating
+        if run is not None and running and not beside:
             activity = f"Running {run.entry.command}… {run.entry.elapsed()}s · Esc stops"
             if run.stop.is_set():
                 activity = "Stopping…"
@@ -3694,6 +3878,8 @@ class ChatApp:
             parts.append("Allow all tools · this conversation")
         elif self._accept_edits and not self._skip_permissions:
             parts.append("Accept edits · workspace")
+        if run is not None and beside:
+            parts.append(f"Running {one_line(run.entry.command, 40)}… {run.entry.elapsed()}s")
         if self._shell_context:
             count = len(self._shell_context)
             plural = "" if count == 1 else "s"
@@ -3701,12 +3887,9 @@ class ChatApp:
         if self._queue:
             paused = " (paused)" if self._queue_paused else ""
             parts.append(f"{len(self._queue)} queued{paused}")
-        if (
-            self._turn is not None
-            and self._turn.stop_requested
-            and self._turn.tool_task is not None
-        ):
-            parts.append("Stopping: waiting for running tool")
+        if self._turn is not None and self._turn.stop_requested and self._turn.tool_tasks:
+            plural = "" if len(self._turn.tool_tasks) == 1 else "s"
+            parts.append(f"Stopping: waiting for running tool{plural}")
         return activity, parts
 
     async def _probe_cold_start(self, turn: ChatTurn) -> None:

@@ -1315,6 +1315,82 @@ def test_shell_execute_workdir_runs_in_resolved_subdirectory(
     assert isinstance(missing, ToolFailure)
 
 
+def test_split_leading_cd_only_rewrites_the_simple_unambiguous_form() -> None:
+    from drove.tool_policy import split_leading_cd
+
+    # Simple unquoted, quoted-without-spaces, and quoted-with-spaces forms are split.
+    assert split_leading_cd("cd pkg && pytest") == ("pkg", "pytest")
+    assert split_leading_cd('cd "pkg" && ls -la') == ("pkg", "ls -la")
+    assert split_leading_cd("cd 'my dir' && ls") == ("my dir", "ls")
+    assert split_leading_cd("cd /abs/path && echo hi") == ("/abs/path", "echo hi")
+
+    # Anything ambiguous or with more structure is left unchanged (None).
+    assert split_leading_cd("cd a && cd b && x") is None  # second cd / two &&
+    assert split_leading_cd('cd foo && echo "a && b"') is None  # && inside a string
+    assert split_leading_cd('cd "a && b" && ls') is None  # && inside the path
+    assert split_leading_cd("cd foo; ls") is None  # no && separator
+    assert split_leading_cd("cd foo || ls") is None
+    assert split_leading_cd("cd foo &&ls") is None  # separator is not exactly ' && '
+    assert split_leading_cd("cd foo &&") is None  # empty rest
+    assert split_leading_cd("cd && ls") is None  # no path token
+    assert split_leading_cd("cd a b && ls") is None  # unquoted path with a space
+    assert split_leading_cd("cd $HOME && ls") is None  # expansion in unquoted path
+    assert split_leading_cd('cd "$HOME" && ls') is None  # expansion in quoted path
+    assert split_leading_cd("ls && pwd") is None  # not a cd prefix
+    assert split_leading_cd("cd ~/x && ls") == ("~/x", "ls")
+    # Paths that workdir would read differently from the shell.
+    for path in ("'~/x'", '"~"', "~+", "~-/x", "-", "'-'", "-P", "[s]ub", "{a,b}", "#x", "''"):
+        assert split_leading_cd(f"cd {path} && ls") is None, path
+
+
+def test_normalize_cd_workdir_rewrites_only_the_simple_form() -> None:
+    from drove.tools import normalize_cd_workdir
+
+    def norm(command: str, **extra: object) -> dict:
+        return json.loads(
+            normalize_cd_workdir("shell_execute", json.dumps({"command": command, **extra}))
+        )
+
+    # The simple forms move the cd target into workdir and keep other keys.
+    assert norm("cd pkg && pytest") == {"command": "pytest", "workdir": "pkg"}
+    assert norm("cd 'my dir' && ls", timeout=5) == {
+        "command": "ls",
+        "workdir": "my dir",
+        "timeout": 5,
+    }
+    assert norm("  cd pkg && pytest  ") == {"command": "pytest", "workdir": "pkg"}
+
+    # Ambiguous or structured commands are left untouched (no workdir added).
+    for command in ("cd a && cd b && x", 'cd foo && echo "a && b"', "cd $HOME && ls", "ls && pwd"):
+        assert "workdir" not in norm(command)
+
+    # An explicit workdir is never overridden, and non-shell tools pass through verbatim.
+    both = json.dumps({"command": "cd pkg && ls", "workdir": "other"})
+    assert normalize_cd_workdir("shell_execute", both) == both
+    assert normalize_cd_workdir("read_file", '{"path": "cd x && y"}') == '{"path": "cd x && y"}'
+    assert normalize_cd_workdir("shell_execute", "not json") == "not json"
+
+
+def test_shell_execute_runs_normalized_cd_in_workdir(tmp_path: Path) -> None:
+    from drove.tools import normalize_cd_workdir
+
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    ctx = ToolContext(cwd=tmp_path)
+
+    # The normalized `{command, workdir}` form executes in the resolved subdirectory.
+    args = normalize_cd_workdir("shell_execute", json.dumps({"command": "cd pkg && pwd"}))
+    res = execute_tool("shell_execute", args, context=ctx)
+    assert not isinstance(res, ToolFailure)
+    assert str(sub.resolve()) in res
+
+    # A nonexistent target fails cleanly as a not-found workdir, not a crash.
+    missing = normalize_cd_workdir("shell_execute", json.dumps({"command": "cd nope && pwd"}))
+    res = execute_tool("shell_execute", missing, context=ctx)
+    assert isinstance(res, ToolFailure)
+    assert "workdir not found" in res
+
+
 def test_todo_write_tracks_progress_and_validates_items(tmp_path: Path) -> None:
     ctx = ToolContext(cwd=tmp_path, background_owner="sess-1")
     res = execute_tool(
@@ -1344,7 +1420,7 @@ def test_todo_write_tracks_progress_and_validates_items(tmp_path: Path) -> None:
     assert isinstance(bad, ToolFailure)
 
 
-def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell() -> None:
+def test_tool_loop_guard_blocks_fourth_identical_read() -> None:
     from drove.tools import ToolLoopGuard
 
     guard = ToolLoopGuard()
@@ -1356,10 +1432,56 @@ def test_tool_loop_guard_blocks_fourth_identical_read_but_allows_repeated_shell(
     assert isinstance(blocked, ToolFailure)
     assert "Loop detected" in blocked
 
-    shell_guard = ToolLoopGuard()
+
+def test_tool_loop_guard_breaks_identical_successful_shell_and_search() -> None:
+    from drove.tools import ToolLoopGuard
+
+    for name, call_args in (
+        ("shell_execute", '{"command": "node -e \'1+1\'"}'),
+        ("search_files", '{"content_query": "needle"}'),
+    ):
+        guard = ToolLoopGuard()
+        # Three identical successful calls with the same result are allowed; the fourth
+        # is broken.
+        for _ in range(3):
+            assert guard.check(name, call_args) is None
+            guard.record(name, call_args, failed=False, result="same output")
+        blocked = guard.check(name, call_args)
+        assert isinstance(blocked, ToolFailure)
+        assert "Loop detected" in blocked
+        assert "3 times in a row" in blocked
+
+
+def test_tool_loop_guard_allows_a_shell_poll_with_changing_output() -> None:
+    from drove.tools import ToolLoopGuard
+
+    guard = ToolLoopGuard()
+    poll = '{"command": "curl -sf http://localhost/health"}'
+    # A deliberate poll reuses the same command to watch changing output: fresh output
+    # resets the streak, so even many identical-argument calls never trip the breaker.
+    for i in range(8):
+        assert guard.check("shell_execute", poll) is None
+        guard.record("shell_execute", poll, failed=False, result=f"attempt {i}: 503")
+    # Once the output stops changing, three such calls in a row is a real loop again.
+    for _ in range(3):
+        assert guard.check("shell_execute", poll) is None
+        guard.record("shell_execute", poll, failed=False, result="200 OK")
+    assert isinstance(guard.check("shell_execute", poll), ToolFailure)
+
+
+def test_tool_loop_guard_allows_shell_rerun_with_other_calls_in_between() -> None:
+    from drove.tools import ToolLoopGuard
+
+    guard = ToolLoopGuard()
+    shell_args = '{"command": "pytest"}'
+    read_args = '{"path": "a.py"}'
+    # The same shell command, separated by other work each time, never trips the breaker.
     for _ in range(5):
-        assert shell_guard.check("shell_execute", '{"command": "pytest"}') is None
-        shell_guard.record("shell_execute", '{"command": "pytest"}', failed=False)
+        assert guard.check("shell_execute", shell_args) is None
+        guard.record("shell_execute", shell_args, failed=False)
+        assert guard.check("read_file", read_args) is None
+        guard.record("read_file", read_args, failed=False)
+    assert guard.check("shell_execute", shell_args) is None
 
 
 def test_tool_loop_guard_blocks_alternating_repeat_reads_and_resets_on_mutation() -> None:

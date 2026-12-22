@@ -488,16 +488,24 @@ def test_chat_notify_defaults_and_round_trip(tmp_path: Path) -> None:
     assert reloaded.chat_notify_after_seconds == 45
 
 
+def test_chat_permissions_default_and_round_trip(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    assert load_config(cfg_file).chat_permissions == "ask"
+    set_config_value("chat_permissions", "allow-all", cfg_file)
+    assert load_config(cfg_file).chat_permissions == "allow-all"
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
+        ("chat_permissions", "all"),
         ("chat_notify", "loud"),
         ("chat_notify", ""),
         ("chat_notify_after_seconds", 0),
         ("chat_notify_after_seconds", -5),
     ],
 )
-def test_chat_notify_rejects_invalid_values(tmp_path: Path, key: str, value: object) -> None:
+def test_chat_settings_reject_invalid_values(tmp_path: Path, key: str, value: object) -> None:
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_bytes(tomli_w.dumps({key: value}).encode())
     with pytest.raises(ConfigError, match=key):

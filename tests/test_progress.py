@@ -107,7 +107,7 @@ def test_repeated_observations_across_shell_and_compaction():
     tracker = TurnProgress()
     metrics = {}
     read = {"name": "read_file", "arguments": '{"path":"file","offset":null,"limit":null}'}
-    body = "x" * 6000
+    body = "x" * 7000
     history = [tracker.observe(read, body, "done", metrics)]
     for _ in range(5):
         history.append(tracker.observe({"name": "shell_execute"}, "ok", "done", metrics))
@@ -115,7 +115,7 @@ def test_repeated_observations_across_shell_and_compaction():
     assert "Unchanged" in outgoing_messages(history)[-1]["content"]
     assert history[-1]["content"] == body
     assert automatic_mask(history, 8000, 10000, 0.85) is None
-    history.insert(0, {"role": "tool", "content": "y" * 6000, "tool_call_id": "other"})
+    history.insert(0, {"role": "tool", "content": "y" * 7000, "tool_call_id": "other"})
     history.insert(-1, {"role": "assistant", "content": ""})
     masked = automatic_mask(history, 8000, 10000, 0.85)
     assert masked is not None

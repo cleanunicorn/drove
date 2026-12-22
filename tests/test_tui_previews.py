@@ -22,6 +22,10 @@ def test_format_tool_target_summarizes_each_builtin_tool() -> None:
         == "$ pytest -q [bg]"
     )
     assert (
+        format_tool_target("shell_execute", json.dumps({"command": "rm -rf b", "workdir": "/etc"}))
+        == "$ rm -rf b (in /etc)"
+    )
+    assert (
         format_tool_target("write_file", json.dumps({"path": "src/main.py", "content": "a\nb\n"}))
         == "src/main.py (2 lines)"
     )

@@ -78,7 +78,11 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
     if name == "shell_execute" and isinstance(parsed.get("command"), str):
         cmd = _truncate(parsed["command"], TOOL_ARGUMENTS_PREVIEW)
         bg = " [bg]" if parsed.get("background") is True else ""
-        return f"$ {cmd}{bg}" if cmd else _preview_arguments(arguments)
+        workdir = parsed.get("workdir")
+        where = ""
+        if isinstance(workdir, str) and workdir.strip():
+            where = f" (in {middle_truncate(' '.join(workdir.split()), 44)})"
+        return f"$ {cmd}{bg}{where}" if cmd else _preview_arguments(arguments)
 
     if name == "write_file" and isinstance(parsed.get("path"), str):
         path = middle_truncate(" ".join(parsed["path"].split()), 44)

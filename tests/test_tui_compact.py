@@ -511,7 +511,7 @@ def auto_app(tmp_path: Path, monkeypatch, *, turns: int = 4) -> GoChat:
     async def lookup(base_url, api_key, model):
         return 1000
 
-    async def run_tool(turn, call, entry=None):
+    async def run_tool(turn, call, entry=None, position=None):
         return "r" * 600
 
     monkeypatch.setattr("drove.tui.fetch_context_length", lookup)
@@ -766,7 +766,7 @@ async def test_mid_turn_compaction_is_skipped_when_the_kept_call_dominates(tmp_p
     # One old turn stays below 25% of a capped 20 KiB observation.
     app = auto_app(tmp_path, monkeypatch, turns=1)
 
-    async def huge_tool(turn, call, entry=None):
+    async def huge_tool(turn, call, entry=None, position=None):
         return "r" * 200_000
 
     monkeypatch.setattr(app, "_run_tool_call", huge_tool)

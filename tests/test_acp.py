@@ -552,3 +552,34 @@ def test_acp_tool_emits_diffs_for_multi_edit(tmp_path: Path) -> None:
         {"type": "diff", "path": str(tmp_path / "a.py"), "oldText": "x = 1", "newText": "x = 2"},
         {"type": "diff", "path": str(tmp_path / "a.py"), "oldText": "y = 3", "newText": "y = 4"},
     ]
+
+
+def test_acp_shell_title_names_its_directory(tmp_path: Path) -> None:
+    from drove.acp import _tool
+
+    args = json.dumps({"command": "rm -rf build", "workdir": "/etc"})
+    title = _tool(tmp_path, "c1", "shell_execute", args)["title"]
+    assert title == "shell_execute rm -rf build (in /etc)"
+
+
+async def test_overlapping_calls_are_tracked_until_each_ends(tmp_path):
+    from types import SimpleNamespace
+
+    from drove import acp
+
+    [cls] = [c for c in vars(acp).values() if isinstance(c, type) and "replay" in vars(c)]
+    session = object.__new__(cls)
+    updates = []
+
+    async def update(kind, /, **fields):
+        updates.append((kind, fields))
+
+    session.pending = {}
+    session.update = update
+    session.agent = SimpleNamespace(run=SimpleNamespace(cwd=tmp_path))
+    for id in ("a", "b", "c"):
+        await session.event("tool_start", id=id, name="read_file", arguments='{"path":"f"}')
+    await session.event("tool_end", id="b", name="read_file", status="done", output="ok")
+    # A cancelled prompt closes exactly these.
+    assert list(session.pending) == ["a", "c"]
+    assert updates[-1][1]["toolCallId"] == "b"

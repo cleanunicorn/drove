@@ -94,7 +94,7 @@ Pass a model name or configure `default_model` if stdin or stdout is redirected.
 
 Inside chat, `/model` opens the same picker with the current model selected.
 Choosing another saves the current conversation and starts a separate one,
-preserving its system prompt. Wait for pending replies to finish before switching.
+preserving its system prompt. Wait for the current reply to finish before switching.
 Cancel or select the current model to keep the conversation unchanged. Saved
 conversations can be reopened through `/sessions` when using their model.
 Type `/help` for all commands, including `/theme`.
@@ -108,7 +108,7 @@ while idle no longer quits. Use **Ctrl+C** or **Ctrl+Q** to quit. Prompts entere
 while a reply runs appear as removable queued messages; stopping pauses the
 queue until you choose **Resume queued**. Tool dialogs support **y**, **n/Esc**,
 **s**, and **a** for their four choices. Stopping kills a running shell command and
-any background tasks (the model sees their output so far); other already-started tools finish before a
+the background tasks this turn started; press **Esc** twice quickly to kill all of them (the model sees their output so far); other already-started tools finish before a
 stop settles. Running tools show live progress, including streamed shell output;
 **Ctrl+O** shows or folds every tool's full output. A header meter shows how full
 the context is after each reply. See [Chat controls](./cli.md#chat-controls) for details.

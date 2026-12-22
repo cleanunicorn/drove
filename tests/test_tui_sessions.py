@@ -340,6 +340,71 @@ async def test_title_needs_a_message_and_can_be_stopped(tmp_path, project, monke
         assert chat._session.name is None
 
 
+async def test_stopping_a_title_still_sends_queued_messages(tmp_path, project, monkeypatch):
+    pending = asyncio.Event()
+
+    async def stream(messages, model):
+        pending.set()
+        await asyncio.Event().wait()
+        yield {}
+
+    async def reply(messages):
+        yield {"kind": "content", "chunk": "answer"}
+
+    async with open_chat(tmp_path, seed="first question") as chat:
+        monkeypatch.setattr(chat, "_stream_summary", stream)
+        monkeypatch.setattr(chat, "_stream_chat", reply)
+        await chat.handle({"Kind": "submit", "Value": "/title"})
+        await asyncio.wait_for(pending.wait(), 2)
+        await chat.handle({"Kind": "submit", "Value": "queued"})
+        assert len(chat._queue) == 1
+        await chat.handle({"Kind": "stop"})
+        await idle(chat)
+        assert not chat._queue and not chat._queue_paused
+        assert any(m.get("content") == "queued" for m in chat._history)
+
+
+async def test_sessions_can_be_browsed_and_renamed_but_not_opened_during_a_reply(tmp_path, project):
+    async with open_chat(tmp_path, seed="first question") as chat:
+        first = chat._session
+        await submit(chat, "/new")
+        await send(chat, "second question")
+        current = chat._session
+        chat.is_generating = True
+        try:
+            dialog = await open_dialog(chat, "/sessions", "sessions")
+            rows = {row["Selected"] and row["Disabled"]: row["ID"] for row in dialog["Rows"]}
+            # Something the picker's copy does not have must survive a rename made in it.
+            chat._session.messages.append({"role": "user", "content": "newer than the picker"})
+            await chat.handle(
+                {
+                    "Kind": "session-rename",
+                    "ID": dialog["ID"],
+                    "Value": rows[True],
+                    "Values": ["Renamed"],
+                }
+            )
+            assert chat._session.name == "Renamed"
+            [saved] = [s for s in list_sessions(tmp_path, "m") if s.id == current.id]
+            assert saved.name == "Renamed"
+            assert saved.messages[-1]["content"] == "newer than the picker"
+            await chat.handle({"Kind": "answer", "ID": dialog["ID"], "Value": rows[False]})
+            await until(lambda: notes(chat) and "Stop the reply" in notes(chat)[-1])
+            assert chat._session is current and first is not current
+        finally:
+            chat.is_generating = False
+
+
+async def test_fork_takes_queued_messages_along(tmp_path, project):
+    async with open_chat(tmp_path, seed="first question") as chat:
+        original = chat._session
+        chat._enqueue("later")
+        chat._queue_paused = True
+        await submit(chat, "/fork")
+        assert chat._session is not original
+        assert [p.text for p in chat._queue] == ["later"]
+
+
 async def test_manual_rename_wins_while_title_is_pending(tmp_path, project, monkeypatch):
     pending = asyncio.Event()
     release = asyncio.Event()

@@ -51,12 +51,16 @@ class SessionPicker:
         sessions_dir: Path | None = None,
         active_session_id: str | None = None,
         cwd: str | None = None,
+        rename_active: Callable[[str | None], None] | None = None,
     ) -> None:
         self._sessions = list(sessions)
         self._current_model = current_model
         self._sessions_dir = sessions_dir
         self._active_session_id = active_session_id
         self._cwd = cwd
+        # Renames the open conversation itself: the copy listed here goes stale while a
+        # reply runs, and saving it would drop that reply.
+        self.rename_active = rename_active
         self.renamed: dict[tuple[str, str], str | None] = {}
 
 

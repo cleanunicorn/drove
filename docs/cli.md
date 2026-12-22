@@ -252,8 +252,9 @@ Inside chat, the header always shows the active model; choose **model** or type
 **Enter** switches in-place and continues the current conversation, relocating its
 session file atomically; press **Ctrl+N** in the picker to save the current chat and
 start a fresh conversation on the selected model instead. Cancel or select the active
-model with Enter to leave the chat unchanged. Switching is unavailable while
-replies or queued messages are pending, and a failed catalog fetch or session save
+model with Enter to leave the chat unchanged. Switching waits for the current reply;
+queued messages go to the newly selected model, or back to the composer with
+**Ctrl+N**. A failed catalog fetch or session save
 leaves the active model unchanged.
 
 Use `/sessions` to search and resume saved conversations across all models for the
@@ -267,7 +268,8 @@ still matches it). Resuming a
 conversation from another model switches the active model automatically. The
 picker opens on conversations started in the current directory, plus older ones
 saved before drove recorded directories; press **Ctrl+T** to show all directories,
-with a directory column.
+with a directory column. You can browse, rename and delete while a reply runs;
+opening another conversation needs the reply to finish or stop first.
 
 Each new conversation records the directory `drove chat` was started in.
 `drove chat --continue` (`-c`) reopens the latest conversation started in the
@@ -279,7 +281,7 @@ considers that model's conversations. `--continue` cannot be combined with
 
 After a reply, run `/title` to have the active model name the open conversation.
 It makes one extra request with a short text excerpt and no tools. Press **Esc**
-to cancel. If the response is interrupted, the current title stays in place.
+to cancel; queued messages are then sent. If the response is interrupted, the current title stays in place.
 A successful request replaces the title in the picker, `/info`
 and exports without adding a chat turn. Run `/title` again to regenerate it, or
 use `/rename NAME` to set it yourself. Clear the name in the picker's rename box
@@ -288,7 +290,7 @@ to restore the first message as the title.
 `/fork` saves the conversation and continues in a
 copy, named after it with " (fork)": the same model, endpoint and directory, while
 the original stays as it was in `/sessions`. Forking needs at least one message and
-an idle chat.
+no reply in progress; queued messages follow the copy.
 
 `/export [md|html] [PATH]` writes the open conversation, including system prompt,
 thinking, tool calls and tool results, to Markdown (default) or a self-contained HTML
@@ -632,7 +634,9 @@ The partial text and thinking stay visible, are saved to the session, and show a
 streams, that first Esc only closes them and the next one stops the reply. A shell
 command the model is running is killed along with everything it started, and the
 model is told it was stopped, with the output it printed so far. Esc also kills the
-model's background tasks, during a reply or while idle.
+background tasks the current turn started. Tasks from earlier turns, such as a
+development server, keep running: press **Esc twice quickly** (within a second),
+during a reply or while idle, to kill every background task.
 
 A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
 when it finishes or fails, so you can switch windows while a local model works. A
@@ -676,7 +680,12 @@ tool output limit below. Commands run line-buffered (Python through
 `PYTHONUNBUFFERED`, C programs through coreutils `stdbuf` where it is installed, so
 not on macOS), which streams most output without a terminal; programs with their own
 buffering may still print only when they exit. Several calls in one reply run in the
-order the model wrote them. The finished row keeps its outcome and duration.
+order the model wrote them, except neighbouring read-only calls (`read_file`,
+`list_files`, `search_files` and `explore_codebase`) that need no approval: those run
+at the same time under one **N in parallel** row, which counts the finished and running
+calls. A small bar on each call compares its run time with the longest in the group;
+terminals below about 50 columns leave the bars out. Press Enter on the group row, or
+click it, to fold its calls. Groups stay visible when a session is resumed. The finished row keeps its outcome and duration.
 The execution clock starts after approval. A denied or skipped call has no time.
 Background launches show launch time only. On terminals below 80 columns, expand
 the entry to see its local start time. The same timing display applies to your
@@ -717,7 +726,8 @@ permissions before a tool asks. Select a rule to edit it, or choose **New rule**
 choose a readable tool name, enter the scope, then **Save rule**. **Remove** deletes
 the selected rule from the draft. **Apply** installs the draft; **Cancel** or **Esc**
 leaves the active permissions unchanged. Save or clear a pending scope before Apply.
-The editor is available while no reply or queued prompt is pending.
+The editor is available at any time, including while a reply runs. A tool call that
+would ask for approval waits until the editor closes, then follows the new rules.
 
 Rules identify their tool, scope and lifetime. Read and write scopes are directories
 and their descendants, with `~` and relative paths resolved against the working
@@ -739,7 +749,7 @@ affect subsequent tool calls.
 
 Allow all and other conversation settings, such as shell/write rules in the editor,
 last only for the current conversation. `/new`, `/clear`, switching model, or
-loading a saved conversation clears them. They are never saved to config or
+loading a saved conversation restores your saved defaults. They are never saved to config or
 conversation files. Saved config rules appear as **saved defaults**; removing or
 changing one in this editor overrides it for this conversation only, and a new
 conversation restores the saved default.
@@ -762,6 +772,8 @@ What asks for approval by default (before editor overrides or Allow all):
   and execution; all remaining characters must match, including shell operators.
   Background calls follow the same rule; timeout and background settings do not
   change the command scope. A grant never covers another directory or a subdirectory.
+  A simple `cd sub && make` is run, shown and granted as `make` in `sub`; a grant saved
+  for the `cd` spelling still covers it.
 - `write_file` and `edit_file` ask on every call by default. The inline prompt offers allow once, deny once or
   allow all tools for this chat.
 - `fetch_url` asks once per origin: scheme, host and port, so `https://example.com`
@@ -807,6 +819,19 @@ commands, remote endpoints and URL fetches continue to prompt as usual. Use `/pl
 `shell_execute` are blocked while `read_file`, `search_files`, `list_files`,
 `explore_codebase` and `todo_write` remain available; `/plan` opens the full current
 plan and `/plan off` returns to normal tool permissions.
+
+**`chat_permissions = "allow-all"` makes Allow all the default.** Set it once to start
+every interactive conversation, including after `/new`, a model switch or loading a
+session, without approval prompts:
+
+```bash
+drove config chat_permissions allow-all   # `ask` restores the prompts
+```
+
+The model can then do everything described for `--dangerously-skip-permissions` below,
+in every directory you open and on remote endpoints too. Unlike the flag, `/permissions`
+can turn it off for the open conversation, and plan mode still blocks edits and shell
+commands. `drove chat -p` and `drove acp` ignore the setting and still need the flag.
 
 **`--dangerously-skip-permissions` skips every approval prompt above.** With it, the
 model can run shell commands, write or overwrite files, read outside the working
@@ -857,8 +882,8 @@ Shell timeouts are 1–600 seconds (default 30). A command runs in its own proce
 anything still running in it when the command ends or times out is killed: use
 `"background": true` for long-running jobs. At most four background tasks run at once
 under the same timeout; their results stay available to `check_background_task` for ten
-minutes. Esc (while a reply runs, or while idle with background tasks still running),
-quitting the chat, and Ctrl+C in `drove chat -p` kill every running background task;
+minutes. Esc kills those the current turn started. Pressing Esc twice quickly, quitting
+the chat, and Ctrl+C in `drove chat -p` kill every running background task;
 `check_background_task` then reports it as `stopped`, with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.
 Any other tool that has already started cannot be undone: stopping shows a waiting
@@ -866,8 +891,10 @@ status, retains its actual result, and prevents any remaining calls or follow-up
 request. New turns, session changes, and an explicit quit wait until that tool finishes. Closing the client
 stream does not guarantee that a remote backend immediately stops computation.
 
-Use `/save` to save a partial reply without stopping it. `/new`, `/clear`,
-`/fork`, and `/sessions` require the current reply (and any running tool) to finish or stop.
+Use `/save` to save a partial reply without stopping it. `/new`, `/clear`, `/fork`,
+and opening a conversation from `/sessions` require the current reply (and any running
+tool) to finish or stop. Queued messages left behind by a new or opened conversation
+return to the composer.
 
 To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
@@ -946,12 +973,14 @@ shared too; a command you stop with Esc is not. `/new`, `/clear`, a new-chat
 model switch and loading another conversation discard outputs not yet sent.
 
 - `!!cmd` runs the command and only shows its output: nothing is sent to the
-  model.
+  model, so messages you send meanwhile do not wait for it. While a reply runs
+  beside it, Esc stops the reply first and the command next.
 - `\!` sends a literal leading `!`: `\!important` sends `!important`.
 - Commands cannot start while a reply is generating, and one runs at a time.
-  Messages you send while a command runs are queued until it finishes, so they
+  Messages you send while a `!cmd` runs are queued until it finishes, so they
   carry its output; stopping the command pauses them, like stopping a reply.
-  `/new`, `/clear`, `/sessions` and `/model` wait for it.
+  `/new`, `/clear`, `/undo`, a new-chat model switch and opening another
+  conversation wait for any running command.
 
 Shared output becomes part of the conversation: it is saved in the session (a
 resumed conversation shows it in that message) and sent to the chat endpoint,

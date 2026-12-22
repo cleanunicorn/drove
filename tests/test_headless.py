@@ -423,6 +423,8 @@ def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Pat
     saved = load_session(next((tmp_path / "sessions").rglob("*.json")))
     assistant, first, second = saved.messages[-3:]
     assert assistant["stopped"] is True
+    assert assistant["tool_runs"][0]["state"] == "done"
+    assert assistant["progress"]["calls"] == 1
     assert (first["tool_call_id"], first["content"]) == ("c1", "finished")
     assert second["tool_call_id"] == "c2"
     assert "not executed" in second["content"]
@@ -837,6 +839,9 @@ def test_shell_edit_triggers_verification_at_stop(env, tmp_path):
 
 
 def test_verification_applies_only_to_preceding_edits(env):
+    (env["work"] / "test_check.py").write_text(
+        "import unittest\nclass Check(unittest.TestCase):\n    def test_ok(self): pass\n"
+    )
     stream = FakeStream(
         _call("write_file", {"path": "a", "content": "one"}, "a"),
         _call("shell_execute", {"command": "python -m unittest"}, "b"),
@@ -848,7 +853,12 @@ def test_verification_applies_only_to_preceding_edits(env):
     assert result.stdout == "Checked\n"
 
 
-def test_new_edit_after_check_reopens_verification(env):
+def test_new_edit_after_check_reopens_verification(env, tmp_path):
+    with env["config"].open("a") as f:
+        f.write(f'snapshots_dir = "{tmp_path / "snapshots"}"\n')
+    (env["work"] / "test_check.py").write_text(
+        "import unittest\nclass Check(unittest.TestCase):\n    def test_ok(self): pass\n"
+    )
     stream = FakeStream(
         _call("shell_execute", {"command": "python -m unittest"}, "a"),
         _call("shell_execute", {"command": "echo x > created.txt"}, "b"),
@@ -1110,3 +1120,59 @@ def test_interactive_read_approvals_stay_sequential(tmp_path: Path) -> None:
     assert [m["tool_call_id"] for m in tool_msgs] == ["o1", "o2"]
     assert "alpha" in tool_msgs[0]["content"]
     assert "beta" in tool_msgs[1]["content"]
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_stalled_reads_pause_with_progress(env, json_mode):
+    from drove.compaction import outgoing_messages
+    from scripts.replay_progress import replay
+
+    (env["work"] / "a").write_text("x" * 300)
+    stream = FakeStream(*[_call("read_file", {"path": "a"}, str(i)) for i in range(37)])
+    flags = ["--json"] if json_mode else []
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "read", *flags)
+    assert result.exit_code == 1, result.stderr
+    assert "Paused" in result.stderr
+    saved = latest_session(env["sessions"], "m")
+    if json_mode:
+        event = _events(result.stdout)[-1]
+        assert event["status"] == "error" and event["exit_code"] == 1
+        assert event["session_id"] == saved.id
+        assert "Paused" in event["reply"] == event["error"]
+    assert "Unchanged" in outgoing_messages(stream.requests[2])[-1]["content"]
+    assert "Recovery checkpoint" in outgoing_messages(stream.requests[13])[-1]["content"]
+    assert saved.messages[-1]["progress"]["duplicate_reads"] == 36
+    assert replay(saved.to_dict()) == dict(
+        session=saved.id, calls=37, missing=0, duplicates=36, first_checkpoint=13
+    )
+
+
+def test_single_response_cannot_exhaust_recovery(env):
+    from drove.compaction import outgoing_messages
+
+    (env["work"] / "a").write_text("x" * 300)
+    batch = [
+        dict(kind="tool_call", index=i, id=str(i), name="read_file", arguments='{"path":"a"}')
+        for i in range(37)
+    ]
+    stream = FakeStream(batch, _text("Recovered"))
+    result = _invoke(env, stream, "m", "-p", "read")
+    assert result.exit_code == 0 and result.stdout == "Recovered\n"
+    assert (
+        sum(
+            "Recovery checkpoint" in m["content"]
+            for m in outgoing_messages(stream.requests[1])
+            if m["role"] == "tool"
+        )
+        == 1
+    )
+
+
+def test_passing_check_without_edits_keeps_the_answer(env):
+    (env["work"] / "sub").mkdir()
+    (env["work"] / "sub" / "test_ok.py").write_text("")
+    command = "cd sub && python3 test_ok.py"
+    stream = FakeStream(_call("shell_execute", {"command": command}), _text("All tests pass."))
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "run the tests")
+    assert result.exit_code == 0 and result.stdout == "All tests pass.\n"
+    assert len(stream.requests) == 2

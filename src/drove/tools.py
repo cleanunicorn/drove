@@ -507,7 +507,9 @@ class ToolLoopGuard:
         except ValueError:
             return arguments.strip()
 
-    def check(self, name: str, arguments: str) -> ToolFailure | None:
+    def check(
+        self, name: str, arguments: str, *, compare_content: bool = False
+    ) -> ToolFailure | None:
         sig = (name, self._normalize(arguments))
         fails = self._failures.get(sig, 0)
         if fails >= self.MAX_IDENTICAL_FAILURES:
@@ -516,6 +518,8 @@ class ToolLoopGuard:
                 " arguments. Stop repeating this call: inspect the error or surrounding file lines"
                 " and try a different approach."
             )
+        if compare_content and name == "read_file":
+            return None  # Compare fresh results in model order after authorization.
         if (
             name in READ_TOOLS
             and self._last_sig == sig
@@ -677,8 +681,8 @@ def _check_roots(path: Path, context: ToolContext) -> None:
         )
 
 
-def _read_file(args: dict[str, Any], context: ToolContext) -> str:
-    path = _path_arg(args, context, "")
+def read_range(args: dict[str, Any]) -> tuple[int, int, bool]:
+    """Normalize equivalent offset/limit and inclusive line requests."""
     offset = _count_arg(args, "offset", 0)
     limit = _count_arg(args, "limit", _READ_DEFAULT_LINES)
     if args.get("start_line") is not None:
@@ -695,6 +699,12 @@ def _read_file(args: dict[str, Any], context: ToolContext) -> str:
     if not isinstance(numbered, bool):
         raise _Refused("Error: numbered must be a boolean")
 
+    return offset, limit, numbered
+
+
+def _read_file(args: dict[str, Any], context: ToolContext) -> str:
+    path = _path_arg(args, context, "")
+    offset, limit, numbered = read_range(args)
     _check_roots(path, context)  # first, so missing paths outside the roots are not revealed
     if not path.exists():
         return ToolFailure(f"Error: file not found: {path}")

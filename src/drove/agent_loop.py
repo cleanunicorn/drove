@@ -3,6 +3,7 @@
 import asyncio
 import concurrent.futures
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -25,6 +26,7 @@ from drove.compaction import (
     turn_summary_span,
     worth_summarising,
 )
+from drove.progress import TurnProgress, adaptive_options
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.snapshots import SnapshotStore
 from drove.tool_policy import (
@@ -218,6 +220,7 @@ class AgentLoop:
         self.record: dict[str, Any] = {}
         self.committed = False
         self.reply = ""
+        self.paused = False
         self.usage: dict[str, int] = {}
         # The latest reply's usage, for the auto-compaction threshold.
         self.last_usage: dict[str, int] = {}
@@ -291,6 +294,12 @@ class AgentLoop:
             session.context_tokens = _context_used(usage)
         finally:
             if received:
+                if calls:
+                    record["progress"] = {
+                        key: usage[key]
+                        for key in ("prompt_tokens", "completion_tokens")
+                        if type(usage.get(key)) is int
+                    }
                 cost = cost_fn(usage) if cost_fn is not None else usage.get("cost")
                 session.generation.record(
                     usage.get("completion_tokens"),
@@ -319,7 +328,7 @@ class AgentLoop:
         messages = await self.prepare_messages(
             self.history, self.plan_mode, self.session, self.run.sessions_dir
         )
-        options = dict(self.request_options)
+        options = adaptive_options(self.run.model, self.history, dict(self.request_options))
         if not allow_tools:
             options.pop("tools", None)
         elif not self.plan_mode and self.external and self.external.definitions:
@@ -402,7 +411,7 @@ class AgentLoop:
     ) -> tuple[str, str]:
         """Apply the same guard, plan restrictions and outcome accounting in every client."""
         name, args = call["name"], call["arguments"]
-        if guard and (blocked := guard.check(name, args)) is not None:
+        if guard and (blocked := guard.check(name, args, compare_content=True)) is not None:
             return blocked, "failed"
         if plan_mode and (name in PLAN_MODE_BLOCKED_TOOLS or external):
             result, status = PLAN_MODE_DENIED, "failed"
@@ -724,6 +733,7 @@ class AgentLoop:
         self.interrupted = False
         self.compact_failed = False
         self.reply = ""
+        self.paused = False
         self.usage = {}
         self.history.append({"role": "user", "content": content})
         self._new_record()
@@ -784,6 +794,10 @@ class AgentLoop:
                 if await self._compact():
                     self.save()
 
+        async def paused(text: str) -> None:
+            self.paused = True
+            await self.out.event("text", delta=text)
+
         await self.drive_turn(
             self,
             reply=self._reply,
@@ -794,6 +808,7 @@ class AgentLoop:
             finished=lambda: self.stop_reason != "end_turn",
             can_run_shell=self._can_run_shell(),
             can_parallelize=self._can_parallelize_read,
+            paused=paused,
         )
         self.reply = self.record["content"]
 
@@ -809,6 +824,7 @@ class AgentLoop:
         finished: Callable[[], bool],
         can_run_shell: bool = True,
         can_parallelize: Callable[[Call], bool] | None = None,
+        paused: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         """Own call ordering, history and verification across all chat front ends."""
 
@@ -817,10 +833,20 @@ class AgentLoop:
                 can_parallelize is not None and call["name"] in READ_TOOLS and can_parallelize(call)
             )
 
+        progress = TurnProgress()
         nudged = False
         empty_retried = False
         while True:
+            started = time.monotonic()
             calls = await reply()
+            metrics: dict[str, Any] = state.record.get("progress", {})
+            if calls or progress.calls:
+                metrics.update(progress.totals())
+                metrics.update(
+                    request_ms=round((time.monotonic() - started) * 1000),
+                    verification=state.verification.outcome,
+                )
+                state.record["progress"] = metrics
             if finished():
                 commit()
                 return
@@ -868,6 +894,23 @@ class AgentLoop:
                     for _, call in ordered
                 ]
                 commit()
+                progress.begin_batch()
+                metrics["batch_size"] = len(ordered)
+                if all(call["name"] in READ_TOOLS for _, call in ordered):
+                    metrics["next_effort"] = "low"
+                runs: list[dict[str, str] | None] = []
+
+                def append_result(call: Call, result: str, status: str) -> None:
+                    # Preserve TUI clocks. Other clients save results in model
+                    # order as they arrive, even if the batch is interrupted.
+                    runs.append({"state": status})
+                    state.record.setdefault("tool_runs", runs)
+                    state.history.append(
+                        progress.observe(call, cap_output(result), status, metrics)
+                    )
+                    metrics.update(progress.totals())
+                    metrics["verification"] = state.verification.outcome
+
                 pos = 0
                 while pos < len(ordered):
                     if stopped():
@@ -883,14 +926,7 @@ class AgentLoop:
                         pos += 1
                     if len(batch) == 1:
                         index, call = batch[0]
-                        result, _ = await execute(index, call)
-                        state.history.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": call["id"],
-                                "content": cap_output(result),
-                            }
-                        )
+                        append_result(call, *await execute(index, call))
                         if stopped():
                             raise asyncio.CancelledError
                     else:
@@ -913,21 +949,32 @@ class AgentLoop:
                         first_error: BaseException | None = None
                         for (_, call), outcome in zip(batch, outcomes, strict=True):
                             if isinstance(outcome, BaseException):
+                                runs.append(None)
                                 if first_error is None:
                                     first_error = outcome
                                 continue
-                            result, _ = outcome
-                            state.history.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call["id"],
-                                    "content": cap_output(result),
-                                }
-                            )
+                            append_result(call, *outcome)
                         if first_error is not None:
                             raise first_error
                         if stopped():
                             raise asyncio.CancelledError
+                if progress.stalls >= 3:
+                    await advance()
+                    state.record["content"] = (
+                        "Paused after repeated unchanged file reads. "
+                        "I couldn't make further progress. Last verification status: "
+                        + state.verification.outcome
+                        + "."
+                    )
+                    state.record["progress"] = {
+                        **progress.totals(),
+                        "paused": True,
+                        "verification": state.verification.outcome,
+                    }
+                    commit()
+                    if paused:
+                        await paused(state.record["content"])
+                    return
             await advance()
 
 

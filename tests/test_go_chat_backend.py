@@ -400,6 +400,42 @@ async def test_pause_resume_takeback_and_cancel_queued_prompts(running):
         assert chat.frame()["Pane"]["queued"] == 0
 
 
+async def test_stall_pauses_queued_prompts(running, tmp_path, monkeypatch):
+    (tmp_path / "a").write_text("unchanged")
+    started, release = asyncio.Event(), asyncio.Event()
+    notifications = []
+    requests = 0
+
+    async def stream(messages):
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            started.set()
+            await release.wait()
+        if requests <= 3:
+            for i in range(13):
+                yield dict(
+                    kind="tool_call", index=i, id=str(i), name="read_file", arguments='{"path":"a"}'
+                )
+        else:
+            yield {"kind": "content", "chunk": "Follow-up"}
+
+    async with running(stream=stream) as chat:
+        monkeypatch.setattr(chat, "_notify", notifications.append)
+        monkeypatch.setattr(chat, "_turn_ran_long", lambda *args: True)
+        await chat.handle({"Kind": "submit", "Value": "go"})
+        await asyncio.wait_for(started.wait(), 5)
+        await chat.handle({"Kind": "submit", "Value": "follow-up"})
+        release.set()
+        await idle(chat)
+        assert requests == 3 and chat._queue_paused
+        assert notifications == ["paused"]
+        assert chat._last_reply_outcome == "Paused"
+        await chat.handle({"Kind": "resume"})
+        await idle(chat)
+        assert requests == 4 and not chat._queue
+
+
 async def test_permission_dialog_stale_answers_and_new_conversation_reset(running):
     async with running() as chat:
         first = await open_dialog(chat, "/permissions", "permissions")

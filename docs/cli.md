@@ -579,6 +579,14 @@ name never hides it.
 
 ### Reasoning controls
 
+For models that accept `reasoning_effort`, set `DROVE_ADAPTIVE_REASONING` to a
+comma-separated list of exact model names before starting chat. For example,
+`DROVE_ADAPTIVE_REASONING=qwen3 drove chat qwen3` opts in just that model.
+After a successful read-only batch, Drove requests low effort on the next
+response. A tool failure or recovery checkpoint requests high effort.
+Explicit effort and disabled thinking take precedence. This experimental
+setting is off by default. It sets an effort hint, not a hard token limit.
+
 Reasoning models can be steered per model, from the next request on:
 
 | Command | Effect |
@@ -829,7 +837,9 @@ before retrying a refused edit. Both edit tools check Python, JSON and TOML
 syntax. When the model tries to finish, Drove checks edited files again.
 It sends at most one follow-up per turn, prioritizing syntax errors. If edits
 have no subsequent recognized check, it asks the model to run a focused check
-or explain what remains unverified. A failed check still counts as an attempt.
+or explain what remains unverified. If the last check covering those edits failed or
+was inconclusive, it asks the model to diagnose it or report what is unresolved.
+Checks in a turn without detected edits send no reminder.
 This reminder does not grant permission to execute commands.
 
 With snapshots enabled, the TUI, ACP and headless chat also compare file
@@ -979,6 +989,44 @@ the session file, never as base64 inside it. Resuming shows each image as
 `[image: name.png]` and sends it again with the conversation. Switching models
 moves the images with the session, and deleting a session deletes them.
 
+## Tool progress and recovery
+
+During a user turn, Drove remembers file reads across automatic compaction and
+shell commands. Each read still checks permissions and runs again. Drove keeps
+the full result in the session. Prompts and summaries can shorten a large
+repeat only when an earlier read of the same path, line range and numbering
+mode returned the same text and is still visible. If that copy disappears,
+the next matching read supplies the text again.
+
+Eight unchanged reads in the last 20 tool calls trigger a reminder. At 12,
+the model gets a recovery checkpoint with recent file ranges and the window
+resets. Each model response can trigger at most one checkpoint, even when it
+requests many reads. A successful file edit or write, or 20 calls without
+duplicate reads, resets the stall count even within that response.
+The third stalled response pauses the turn. Chat holds any queued messages
+until you select **▸ resume queued**. The next turn starts with a fresh window.
+
+Saved assistant messages in tool-using turns include local `progress` data.
+Call, duplicate and recovery counts are cumulative within the turn. Request
+time and batch size are per response. Tool-calling responses also store prompt
+and completion counts when available. The latest recognized check can be
+`not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
+timeouts, pipelines and compound shell commands as `inconclusive` because
+the final status may come from a different command. Commands joined only by
+`&&` count as `passed` when they all succeed and `inconclusive` otherwise.
+Run the check on its own to record its exit status. A passing check alone does not establish that the
+user's task succeeded.
+
+To examine historical sessions from the source checkout, run
+`uv run python scripts/replay_progress.py path/to/session.json`. The script
+reads archived outputs and reports the first checkpoint without executing
+commands. Results are matched within each assistant response. Replay counts
+missing or ambiguous results and calls without run metadata under `missing`.
+This includes older sessions where different compactions archived the same
+call ID without an output fingerprint. Use full-output traces for comparisons
+because older sessions may contain abbreviated results. Replay cannot predict
+how a live model will respond.
+
 ## Compacting the context
 
 The whole conversation is sent with every request, so a long chat, and tool output
@@ -1094,7 +1142,7 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
 - **Logging:** httpx request lines are kept off stderr unless `drove -v` is set.
 
 Exit codes: `0` the task finished (even if some tool calls were denied), `1` the run
-failed (for example, the server could not be reached or returned an error), `2` it
+failed (including a pause for repeated unchanged reads, reported as JSON status `error`), `2` it
 could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
 saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
 started cannot be undone: Ctrl+C kills a running shell command and any background tasks,

@@ -526,6 +526,9 @@ async def test_quit_during_optional_file_count(tmp_path, work, monkeypatch):
 async def test_shell_after_check_only_requires_reverification_for_new_changes(
     tmp_path, work, monkeypatch
 ):
+    (work / "test_check.py").write_text(
+        "import unittest\nclass Check(unittest.TestCase):\n    def test_ok(self): pass\n"
+    )
     commands = iter(["echo changed > a.txt", "python -m unittest", "cat a.txt"])
     requests = []
 

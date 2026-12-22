@@ -9,9 +9,9 @@ import logging
 import math
 import re
 import shutil
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path, PurePath
 from typing import Any
 from uuid import uuid4
@@ -30,6 +30,7 @@ from drove.compaction import RESTATED, CompactionKind
 from drove.model_store import is_within, validate_model_name
 from drove.project_context import compose_system_prompt
 from drove.tool_policy import cap_tool_messages
+from drove.tools import BackgroundRun
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +245,32 @@ class ToolStats:
 
 
 _VALID_TODO_STATUSES = frozenset({"pending", "in_progress", "completed"})
+
+
+def settle_background_run(
+    messages: Iterable[dict[str, Any]], task_id: str, ended: BackgroundRun
+) -> bool:
+    """Record how background command *task_id* ended; True if *messages* launched it.
+
+    A launch is saved as ``running`` without a duration, since the command outlives the
+    call. This fills in the command's own end, duration and outcome, once.
+    """
+    settled = False
+    for message in messages:
+        runs = message.get("tool_runs")
+        for run in runs if isinstance(runs, list) else ():
+            task = run.get("background") if isinstance(run, dict) else None
+            if not isinstance(task, dict) or task.get("id") != task_id or "status" in task:
+                continue
+            end = datetime.fromisoformat(run["start"]) + timedelta(seconds=ended.seconds)
+            run["end"] = end.isoformat(timespec="seconds")
+            run["duration_ms"] = round(ended.seconds * 1000)
+            run["state"] = ended.state
+            task["status"] = ended.status
+            if ended.returncode is not None:
+                task["returncode"] = ended.returncode
+            settled = True
+    return settled
 
 
 def session_tool_stats(session: Session) -> ToolStats:
@@ -603,6 +630,11 @@ def _session_path(sessions_dir: Path, model: str, session_id: str) -> Path:
     if not is_within(directory, path):
         raise ValueError(f"Session file {path} is outside {directory}.")
     return path
+
+
+def session_path(sessions_dir: Path, session: Session) -> Path:
+    """The file *session* is saved in."""
+    return _session_path(sessions_dir, session.model, session.id)
 
 
 def _assets_dir(sessions_dir: Path, model: str, session_id: str) -> Path:

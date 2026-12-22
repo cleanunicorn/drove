@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -239,7 +240,7 @@ def test_background_task_output_is_capped(no_background_tasks) -> None:
         assert time.monotonic() < deadline
         time.sleep(0.05)
 
-    assert "status: finished" in status
+    assert re.search(r"status: finished after \d+\.\ds\n", status)
     assert _within_cap(status)
     assert TRUNCATION_NOTICE in status
 

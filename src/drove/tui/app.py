@@ -96,12 +96,15 @@ from drove.sessions import (
     fork_session,
     format_cost,
     list_all_sessions,
+    load_session,
     new_session,
     read_asset,
     relocate_session,
     session_endpoint,
+    session_path,
     session_plan,
     session_tool_stats,
+    settle_background_run,
     validate_session_name,
 )
 from drove.snapshots import (
@@ -127,9 +130,12 @@ from drove.tool_policy import (
     parse_grants,
 )
 from drove.tools import (
+    BackgroundRun,
     OriginApproval,
     ToolLoopGuard,
     UserCommandResult,
+    background_run,
+    background_tasks_running,
     normalize_cd_workdir,
     running_background_tasks,
     stop_background_tasks,
@@ -408,6 +414,8 @@ class ChatApp:
         self._live_tail = ""
         self._shell_tail = ""
         self._last_stop_at: float | None = None
+        # Background tasks whose end is not saved yet, with the sessions that show them.
+        self._launches: dict[str, list[Session]] = {}
         # Cleared while the /permissions editor is open: calls that would ask wait for it.
         self._permissions_settled = asyncio.Event()
         self._permissions_settled.set()
@@ -1604,6 +1612,9 @@ class ChatApp:
         except Exception as error:
             await self._show_note(f"Could not fork the conversation: {error}")
             return
+        for sessions in self._launches.values():
+            if any(session.id == self._session.id for session in sessions):
+                sessions.append(fork)
         self._session = fork
         self._history = fork.messages
         self._reset_last_reply_metrics()
@@ -2224,6 +2235,7 @@ class ChatApp:
     async def action_quit(self) -> None:
         # Background commands run in their own process groups and would outlive the chat.
         stop_background_tasks()
+        self._settle_background(quitting=True)
         if self._shell_run is not None:
             self._shell_run.stop.set()
         if self.is_generating:
@@ -2407,7 +2419,45 @@ class ChatApp:
         self._live_tail = ""
         self._ticking = enabled
 
+    def _settle_background(self, *, quitting: bool = False) -> None:
+        """Save how background commands ended, in every conversation that launched them.
+
+        When *quitting*, commands still running were just stopped and count as ended now.
+        """
+        for task_id in list(self._launches):
+            run = background_run(task_id)
+            if run is not None and run.status == "running":
+                if not quitting:
+                    continue
+                run = BackgroundRun("stopped", run.seconds)
+            sessions = self._launches.pop(task_id)
+            if run is None:
+                continue
+            try:
+                if settle_background_run(
+                    [*self._session._all_messages(), *self._history], task_id, run
+                ):
+                    self._save_current(touch=False)
+                for session in sessions:
+                    if session.id != self._session.id:
+                        self._settle_saved(session, task_id, run)
+            except (OSError, ValueError) as error:
+                self._warn(f"Could not save how a background command ended: {error}")
+            self._update_status()
+
+    def _settle_saved(self, session: Session, task_id: str, run: BackgroundRun) -> None:
+        """Update a conversation that is not open, from its file: it may have moved on."""
+        import drove.tui as _tui
+
+        try:
+            saved = load_session(session_path(self._sessions_dir, session))
+        except FileNotFoundError:
+            return  # deleted since
+        if settle_background_run(saved._all_messages(), task_id, run):
+            _tui.save_session(self._sessions_dir, saved, touch=False)
+
     async def tick(self) -> None:
+        clock: int | None = None
         while not self.closed.is_set():
             await asyncio.sleep(PULSE_INTERVAL_SECONDS)
             run, turn = self._shell_run, self._turn
@@ -2417,7 +2467,12 @@ class ChatApp:
             if self._ticking and turn is not None and turn.tool_entry and turn.tool_output:
                 if (tail := _take_output(turn.tool_entry, turn.tool_output)) is not None:
                     self._live_tail = tail
-            if run is not None or self._ticking or self.is_generating:
+            # Background commands outlive the reply. Twice a second keeps their clocks from
+            # skipping one; the change to None shows how the last command ended.
+            self._settle_background()
+            last = clock
+            clock = int(time.monotonic() * 2) if background_tasks_running() else None
+            if run is not None or self._ticking or self.is_generating or clock != last:
                 self.changed.set()
 
     async def _show_preparing(
@@ -2538,6 +2593,8 @@ class ChatApp:
             slot = len(runs) if position is None else position
             runs.extend([None] * (slot + 1 - len(runs)))
             runs[slot] = entry.run_record()
+            if (task_id := entry.launched_task()) is not None:
+                self._launches[task_id] = [turn.session]
             if output is not None:
                 output.close()
                 turn.tool_output = None

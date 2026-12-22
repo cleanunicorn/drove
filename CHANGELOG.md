@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Removed colors and other terminal escape sequences from the output of `!` and `!!`
+  commands in `drove chat`, including from programs that ignore `NO_COLOR`. They
+  showed up as stray text such as `[35m` and cost the model tokens. Live output and
+  saved full logs of shell commands are now clean too.
+
 ## v0.55.0 (2026-12-22)
 
 ### Fixed

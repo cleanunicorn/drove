@@ -970,7 +970,8 @@ Start a message with `!` to run the rest as a shell command, such as
 **your** permissions: `/bin/sh -c` in the chat's working directory (the shell
 tool's runner, not your login shell, so aliases and shell-specific syntax are
 unavailable), with stdin read from `/dev/null`. The transcript shows the command
-and its output as it arrives; **Esc** stops it and kills everything it started.
+and its output as it arrives, with colors and other terminal escape sequences
+removed; **Esc** stops it and kills everything it started.
 It is stopped after 600 seconds. The command line, its exit status and its
 output (stdout and stderr interleaved, capped at 19 KiB per command and 20 KiB
 together) are added in front of your **next message**, not sent on their own;

@@ -1043,6 +1043,93 @@ def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
     return target.resolve()
 
 
+#: Characters that make an unquoted ``cd`` path token too ambiguous to rewrite.
+_CD_PATH_METACHARS = frozenset(" \t\n&|;$`*?()<>\"'\\")
+
+
+def _parse_cd_token(text: str) -> tuple[str | None, str]:
+    """Parse one shell path token at the start of *text*; return (literal, remainder).
+
+    Handles a single-quoted or double-quoted token (quotes stripped, no expansions
+    allowed inside double quotes) or an unquoted token with no shell metacharacters.
+    Returns ``(None, text)`` when *text* does not begin with such a simple token.
+    """
+    if not text:
+        return None, text
+    if text[0] == "'":
+        end = text.find("'", 1)
+        if end == -1:
+            return None, text
+        return text[1:end], text[end + 1 :]
+    if text[0] == '"':
+        end = text.find('"', 1)
+        if end == -1:
+            return None, text
+        inner = text[1:end]
+        if any(ch in inner for ch in ("$", "`", "\\")):
+            return None, text  # a double-quoted expansion is not a literal path
+        return inner, text[end + 1 :]
+    index = 0
+    while index < len(text) and text[index] not in " \t":
+        index += 1
+    token = text[:index]
+    if not token or any(ch in _CD_PATH_METACHARS for ch in token):
+        return None, text
+    return token, text[index:]
+
+
+def _split_leading_cd(command: str) -> tuple[str, str] | None:
+    """Split a strict ``cd <path> && <rest>`` *command* into ``(path, rest)``.
+
+    Returns ``None`` unless *command* is the simple, unambiguous form: ``cd`` then a
+    single unquoted (no shell metacharacters) or quoted (no expansions) path token,
+    then exactly ``" && "``, then a non-empty rest. Anything with more structure (a
+    second ``cd``, extra operators, ``&&`` inside the path, ...) is left alone.
+    """
+    if command.count("&&") != 1:  # exactly one keeps the separator unambiguous
+        return None
+    match = re.match(r"cd[ \t]+", command)
+    if match is None:
+        return None
+    path, after = _parse_cd_token(command[match.end() :])
+    if path is None or not after.startswith(" && "):
+        return None
+    rest = after[len(" && ") :]
+    if not rest.strip():
+        return None
+    return path, rest
+
+
+def normalize_cd_workdir(name: str, arguments: str) -> str:
+    """Rewrite a ``shell_execute`` ``cd <path> && <rest>`` command into an explicit workdir.
+
+    Small models habitually prefix shell commands with ``cd <path> &&``. Collapsing that
+    into the ``workdir`` argument is done here, where the call is recorded, so the stored
+    history, the permission grant and the outgoing prompt all carry the stable
+    ``{command: rest, workdir: path}`` form: repeated commands become byte-identical
+    (preserving the prefix KV cache) and per-directory grants stop fragmenting. Execution
+    already honours ``workdir``. Only the simple, unambiguous form is rewritten; *arguments*
+    is returned unchanged for any other tool, non-object arguments, an explicit ``workdir``,
+    or a command that is not exactly ``cd <single-token-path> && <non-empty rest>``.
+    """
+    if name != "shell_execute":
+        return arguments
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return arguments
+    if not isinstance(args, dict) or args.get("workdir") is not None:
+        return arguments
+    command = args.get("command")
+    if not isinstance(command, str):
+        return arguments
+    split = _split_leading_cd(normalize_command(command))
+    if split is None:
+        return arguments
+    path, rest = split
+    return json.dumps({**args, "command": rest, "workdir": path})
+
+
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
 

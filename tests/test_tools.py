@@ -1315,6 +1315,78 @@ def test_shell_execute_workdir_runs_in_resolved_subdirectory(
     assert isinstance(missing, ToolFailure)
 
 
+def test_split_leading_cd_only_rewrites_the_simple_unambiguous_form() -> None:
+    from drove.tools import _split_leading_cd
+
+    # Simple unquoted, quoted-without-spaces, and quoted-with-spaces forms are split.
+    assert _split_leading_cd("cd pkg && pytest") == ("pkg", "pytest")
+    assert _split_leading_cd('cd "pkg" && ls -la') == ("pkg", "ls -la")
+    assert _split_leading_cd("cd 'my dir' && ls") == ("my dir", "ls")
+    assert _split_leading_cd("cd /abs/path && echo hi") == ("/abs/path", "echo hi")
+
+    # Anything ambiguous or with more structure is left unchanged (None).
+    assert _split_leading_cd("cd a && cd b && x") is None  # second cd / two &&
+    assert _split_leading_cd('cd foo && echo "a && b"') is None  # && inside a string
+    assert _split_leading_cd('cd "a && b" && ls') is None  # && inside the path
+    assert _split_leading_cd("cd foo; ls") is None  # no && separator
+    assert _split_leading_cd("cd foo || ls") is None
+    assert _split_leading_cd("cd foo &&ls") is None  # separator is not exactly ' && '
+    assert _split_leading_cd("cd foo &&") is None  # empty rest
+    assert _split_leading_cd("cd && ls") is None  # no path token
+    assert _split_leading_cd("cd a b && ls") is None  # unquoted path with a space
+    assert _split_leading_cd("cd $HOME && ls") is None  # expansion in unquoted path
+    assert _split_leading_cd('cd "$HOME" && ls') is None  # expansion in quoted path
+    assert _split_leading_cd("ls && pwd") is None  # not a cd prefix
+
+
+def test_normalize_cd_workdir_rewrites_only_the_simple_form() -> None:
+    from drove.tools import normalize_cd_workdir
+
+    def norm(command: str, **extra: object) -> dict:
+        return json.loads(
+            normalize_cd_workdir("shell_execute", json.dumps({"command": command, **extra}))
+        )
+
+    # The simple forms move the cd target into workdir and keep other keys.
+    assert norm("cd pkg && pytest") == {"command": "pytest", "workdir": "pkg"}
+    assert norm("cd 'my dir' && ls", timeout=5) == {
+        "command": "ls",
+        "workdir": "my dir",
+        "timeout": 5,
+    }
+    assert norm("  cd pkg && pytest  ") == {"command": "pytest", "workdir": "pkg"}
+
+    # Ambiguous or structured commands are left untouched (no workdir added).
+    for command in ("cd a && cd b && x", 'cd foo && echo "a && b"', "cd $HOME && ls", "ls && pwd"):
+        assert "workdir" not in norm(command)
+
+    # An explicit workdir is never overridden, and non-shell tools pass through verbatim.
+    both = json.dumps({"command": "cd pkg && ls", "workdir": "other"})
+    assert normalize_cd_workdir("shell_execute", both) == both
+    assert normalize_cd_workdir("read_file", '{"path": "cd x && y"}') == '{"path": "cd x && y"}'
+    assert normalize_cd_workdir("shell_execute", "not json") == "not json"
+
+
+def test_shell_execute_runs_normalized_cd_in_workdir(tmp_path: Path) -> None:
+    from drove.tools import normalize_cd_workdir
+
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    ctx = ToolContext(cwd=tmp_path)
+
+    # The normalized `{command, workdir}` form executes in the resolved subdirectory.
+    args = normalize_cd_workdir("shell_execute", json.dumps({"command": "cd pkg && pwd"}))
+    res = execute_tool("shell_execute", args, context=ctx)
+    assert not isinstance(res, ToolFailure)
+    assert str(sub.resolve()) in res
+
+    # A nonexistent target fails cleanly as a not-found workdir, not a crash.
+    missing = normalize_cd_workdir("shell_execute", json.dumps({"command": "cd nope && pwd"}))
+    res = execute_tool("shell_execute", missing, context=ctx)
+    assert isinstance(res, ToolFailure)
+    assert "workdir not found" in res
+
+
 def test_todo_write_tracks_progress_and_validates_items(tmp_path: Path) -> None:
     ctx = ToolContext(cwd=tmp_path, background_owner="sess-1")
     res = execute_tool(

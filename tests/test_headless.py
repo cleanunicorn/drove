@@ -1176,3 +1176,22 @@ def test_passing_check_without_edits_keeps_the_answer(env):
     result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "run the tests")
     assert result.exit_code == 0 and result.stdout == "All tests pass.\n"
     assert len(stream.requests) == 2
+
+
+def test_leading_cd_is_recorded_as_workdir(env) -> None:
+    (env["work"] / "pkg").mkdir()
+    stream = FakeStream(_call("shell_execute", {"command": "cd pkg && pwd"}), _text("done"))
+    result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "where")
+    assert result.exit_code == 0
+    saved = latest_session(env["sessions"], "m", endpoint="http://127.0.0.1:8080")
+    assert saved is not None
+    # The stored (and re-transmitted) call is the normalized {command, workdir} form, so
+    # repeated commands stay byte-identical and per-directory grants do not fragment.
+    recorded = next(
+        m["tool_calls"][0]["function"]["arguments"]
+        for m in saved.messages
+        if m["role"] == "assistant" and m.get("tool_calls")
+    )
+    assert json.loads(recorded) == {"command": "pwd", "workdir": "pkg"}
+    tool_out = next(m["content"] for m in saved.messages if m["role"] == "tool")
+    assert str((env["work"] / "pkg").resolve()) in tool_out

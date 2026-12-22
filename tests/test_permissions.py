@@ -1,5 +1,6 @@
 """Conversation permissions: policy, editor transactions, wiring and lifecycle."""
 
+import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -7,6 +8,7 @@ import httpx
 import pytest
 
 from drove import tools
+from drove.chat_models import ChatModel
 from drove.permissions import PermissionsModal, make_rule
 from drove.sessions import new_session
 from drove.tool_policy import Grant, PolicyContext, decide, parse_grants
@@ -170,6 +172,90 @@ async def test_modal_rule_crud_and_apply(tmp_path):
         await shutdown_chat(chat)
 
 
+async def test_permissions_edited_during_a_reply_apply_to_the_waiting_call(tmp_path, monkeypatch):
+    chat = app_for(tmp_path)
+    ask = AsyncMock(return_value="deny-once")
+    monkeypatch.setattr(chat, "_ask_approval", ask)
+    try:
+        await chat.start()
+        await idle(chat)
+        chat.is_generating = True
+        chat._enqueue("later")
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        # Both would prompt over the editor; they wait for its answer instead.
+        shell = asyncio.create_task(
+            chat._tool_allowed("shell_execute", json.dumps({"command": "make test"}))
+        )
+        fetch = asyncio.create_task(
+            chat._approve_origin(ChatTurn(chat._session, [], ""), "https://example.com:443", False)
+        )
+        await asyncio.sleep(0.05)
+        assert not shell.done() and not fetch.done()
+        assert "waiting" in chat.frame()["Dialog"]["Hint"]
+        new = [
+            json.dumps({"tool": "shell_execute", "scope": "make test", "internal": False}),
+            json.dumps({"tool": "fetch_url", "scope": "https://example.com", "internal": False}),
+        ]
+        await chat.handle(
+            {"Kind": "answer", "ID": dialog["ID"], "Value": "apply", "Values": ["rules", *new]}
+        )
+        assert await asyncio.wait_for(shell, 2) and await asyncio.wait_for(fetch, 2)
+        ask.assert_not_awaited()
+
+        # Cancelling the editor leaves the rules alone, so the call asks as usual.
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        other = asyncio.create_task(
+            chat._tool_allowed("shell_execute", json.dumps({"command": "rm x"}))
+        )
+        await asyncio.sleep(0.05)
+        await chat.handle({"Kind": "answer", "ID": dialog["ID"], "Value": ""})
+        assert not await asyncio.wait_for(other, 2)
+        ask.assert_awaited_once()
+    finally:
+        chat.is_generating = False
+        await shutdown_chat(chat)
+
+
+async def test_model_switch_keeps_queued_messages_for_the_new_model(tmp_path, monkeypatch):
+    chat = app_for(tmp_path)
+    monkeypatch.setattr(
+        "drove.tui.fetch_models_async",
+        AsyncMock(return_value=[ChatModel("m"), ChatModel("other")]),
+    )
+    try:
+        await chat.start()
+        await idle(chat)
+        chat._enqueue("later")
+        chat._queue_paused = True
+        dialog = await open_dialog(chat, "/model", "model")
+        await answer(chat, dialog, "other")
+        assert chat._model == "other"
+        assert [p.text for p in chat._queue] == ["later"]
+        dialog = await open_dialog(chat, "/model", "model")
+        frame = await answer(chat, dialog, "m", "new")
+        assert not chat._queue
+        assert [e["Value"] for e in frame["Events"] if e["Kind"] == "draft"] == ["later"]
+    finally:
+        await shutdown_chat(chat)
+
+
+async def test_allow_all_default_can_be_turned_off_for_one_conversation(tmp_path):
+    chat = GoChat("http://localhost:8080", "m", tmp_path, None, allow_all=True)
+    try:
+        await chat.start()
+        await idle(chat)
+        assert chat.frame()["Pane"]["allow_all"]
+        assert await chat._tool_allowed("shell_execute", json.dumps({"command": "ls"}))
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        assert dialog["Value"] == "all"
+        await answer(chat, dialog, "apply", "rules")
+        assert not chat._policy_context().allow_all
+        await submit(chat, "/new")
+        assert chat._policy_context().allow_all
+    finally:
+        await shutdown_chat(chat)
+
+
 @pytest.mark.parametrize("command", ["/new", "/clear", "load"])
 async def test_permissions_reset_on_session_change(tmp_path, command):
     chat = app_for(tmp_path)
@@ -283,7 +369,7 @@ async def test_allow_all_execution_redirect_private_and_read_limits(tmp_path, mo
         await shutdown_chat(chat)
 
 
-async def test_remote_rules_are_labelled_inactive_and_editor_blocks_during_generation(tmp_path):
+async def test_remote_rules_are_labelled_inactive_and_editor_opens_during_generation(tmp_path):
     chat = app_for(tmp_path, remote=True)
     rule = make_rule("read_file", str(tmp_path), chat._cwd)
     try:
@@ -298,7 +384,7 @@ async def test_remote_rules_are_labelled_inactive_and_editor_blocks_during_gener
         await answer(chat, dialog, "")
         chat.is_generating = True
         await chat._dispatch_command("/permissions")
-        assert not chat.dialogs
+        assert [type(p.dialog.screen) for p in chat.dialogs] == [PermissionsModal]
         chat.is_generating = False
     finally:
         chat.is_generating = False
@@ -308,7 +394,6 @@ async def test_remote_rules_are_labelled_inactive_and_editor_blocks_during_gener
 async def test_model_switch_resets_and_session_save_does_not_persist_permissions(
     tmp_path, monkeypatch
 ):
-    from drove.chat_models import ChatModel
     from drove.sessions import load_session
 
     chat = app_for(tmp_path)

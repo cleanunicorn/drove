@@ -257,8 +257,15 @@ class DialogAdapter:
         if kind == "session-rename" and len(values) == 1:
             previous = target.name
             target.name = validate_session_name(values[0]) or None
+            active = (target.id, target.model) == (
+                screen._active_session_id,
+                screen._current_model,
+            )
             try:
-                await asyncio.to_thread(save_session, directory, target, touch=False)
+                if active and screen.rename_active is not None:
+                    screen.rename_active(target.name)
+                else:
+                    await asyncio.to_thread(save_session, directory, target, touch=False)
             except OSError, ValueError:
                 target.name = previous
                 self.hint = "Could not rename the conversation."

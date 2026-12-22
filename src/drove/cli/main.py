@@ -651,6 +651,7 @@ def chat(
         api_key=api_key,
         skip_permissions=dangerously_skip_permissions,
         accept_edits=accept_edits,
+        allow_all=config.chat_permissions == "allow-all",
         plan_mode=plan_mode,
         project_context=project_context,
         notify=config.chat_notify,

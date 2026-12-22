@@ -11,6 +11,26 @@
   jump to the previous failure, Tools opens the output view, In context opens
   the conversation outline, the token figures open the live dashboard, and the
   title prepares `/rename` in the composer. Clickable labels are underlined.
+- Added the `chat_permissions` setting: `drove config chat_permissions allow-all`
+  starts every interactive `drove chat` conversation with Allow all on, so no
+  flag is needed at each launch. The default stays `ask`; `/permissions` still
+  overrides it per conversation, and headless and ACP runs ignore it.
+
+### Changed
+
+- Stopped `drove chat` refusing actions that a running reply, queued messages or
+  a `!` command do not affect. `/permissions`, sampling settings and browsing
+  `/sessions` work during a reply; `/model` and `/fork` work with messages
+  queued; `/model`, `/title` and `/fork` work while a `!` command runs; and
+  messages no longer wait for a `!!` command.
+- Esc now stops only the background tasks the current turn started. Press Esc
+  twice quickly to stop all of them, including while idle.
+
+### Fixed
+
+- Returned queued messages to the composer instead of discarding them on
+  `/new`, `/clear` or opening another conversation.
+- Kept queued messages sending after Esc cancels `/title`.
 
 ## v0.52.0 (2026-12-21)
 

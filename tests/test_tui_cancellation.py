@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from drove import tools as tools_module
 from drove.sessions import load_session, new_session
 from drove.tools import ToolStopped
 from drove.tui import (
@@ -321,7 +322,9 @@ async def test_escape_stops_a_running_shell_command(tmp_path, monkeypatch):
 
     monkeypatch.setattr("drove.tui.execute_tool", execute)
     background = []
-    monkeypatch.setattr("drove.tui.app.stop_background_tasks", lambda: background.append(1) or 0)
+    monkeypatch.setattr(
+        "drove.tui.app.stop_background_tasks", lambda **kw: background.append(kw) or 0
+    )
     async with open_chat(tmp_path) as chat:
         monkeypatch.setattr(chat, "_stream_chat", stream)
         chat._allow_all = True
@@ -342,15 +345,54 @@ async def test_escape_stops_a_running_shell_command(tmp_path, monkeypatch):
         assert "shell_execute stopped" in entry._title_text()
 
 
-async def test_idle_escape_stops_background_commands(tmp_path, monkeypatch):
-    counts = iter([2, 0])
-    monkeypatch.setattr("drove.tui.app.stop_background_tasks", lambda: next(counts))
+def start_background(cwd):
+    result = tools_module._start_background("sleep 30", 60, cwd, None)
+    return result.rsplit(" ", 1)[1]
+
+
+@pytest.fixture
+def background():
+    yield
+    tools_module.stop_background_tasks()
+
+
+async def test_idle_escape_twice_quickly_stops_background_commands(tmp_path, background):
     async with open_chat(tmp_path) as chat:
+        ids = {start_background(tmp_path), start_background(tmp_path)}
         await chat.handle({"Kind": "stop"})
+        chat._last_stop_at -= 60  # a slow second press is another first one
+        await chat.handle({"Kind": "stop"})
+        assert ids <= tools_module.running_background_tasks()
+        assert all("2 background commands still running" in t for t in toasts(chat.frame()))
+        await chat.handle({"Kind": "stop"})
+        assert not ids & tools_module.running_background_tasks()
         assert toasts(chat.frame()) == ["Stopped 2 background commands"]
         await chat.handle({"Kind": "stop"})  # none left: nothing to say
         assert toasts(chat.frame()) == []
         assert chat.is_running
+
+
+async def test_escape_spares_earlier_background_commands(tmp_path, monkeypatch, background):
+    ready = asyncio.Event()
+
+    async def stream(history):
+        ready.set()
+        await asyncio.Event().wait()
+        yield {}
+
+    async with open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        server = start_background(tmp_path)
+        await chat.handle({"Kind": "submit", "Value": "hello"})
+        await asyncio.wait_for(ready.wait(), 2)
+        mine = start_background(tmp_path)
+        await chat.handle({"Kind": "stop"})
+        running = tools_module.running_background_tasks()
+        assert server in running and mine not in running
+        assert "1 background command still running" in toasts(chat.frame())[0]
+        await idle(chat)
+        await chat.handle({"Kind": "stop"})
+        assert server not in tools_module.running_background_tasks()
 
 
 async def test_queue_is_visible_removable_and_resumes_fifo(tmp_path, monkeypatch):
@@ -516,6 +558,20 @@ async def test_session_reset_clears_paused_queue_entries(tmp_path, monkeypatch):
         assert not chat._queue
         assert not any(e["Role"] == "queue" for e in chat._entries())
         assert not chat._queue_paused
+        # The message is handed back rather than lost.
+        events = chat.frame()["Events"]
+        assert [e["Value"] for e in events if e["Kind"] == "draft"] == ["queued"]
+
+
+async def test_new_returns_every_queued_message_as_one_literal_draft(tmp_path):
+    async with open_chat(tmp_path) as chat:
+        for text in ("/tmp is full", "second"):
+            chat._enqueue(text)
+        chat._queue_paused = True
+        frame = await submit(chat, "/new")
+        drafts = [e["Value"] for e in frame["Events"] if e["Kind"] == "draft"]
+        assert drafts == ["//tmp is full\n\nsecond"]
+        assert not chat._queue
 
 
 async def test_stop_before_worker_starts_finalizes_once(tmp_path, monkeypatch):

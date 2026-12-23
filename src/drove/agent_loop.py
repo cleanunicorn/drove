@@ -626,6 +626,9 @@ class AgentLoop:
             await self.out.event("tool_end", id=call["id"], name=name, status=status)
             return result, status
         if not running:
+            # Blocked before it could run, which took no time rather than an unknown one.
+            now = datetime.now().isoformat(timespec="seconds")
+            self.clocks[id(call)] = {"start": now, "end": now, "duration_ms": 0}
             await self.out.event("tool_running", id=call["id"])
         return await self._tool_result(call, result, status)
 
@@ -835,14 +838,7 @@ class AgentLoop:
         guard = ToolLoopGuard()
 
         async def execute(index: int, call: Call) -> tuple[str, str]:
-            try:
-                return await self._run_tool(call, guard)
-            except BaseException:
-                # The user may cancel instead of answering, hours after the question. Calls
-                # that ask run alone, so this is the next one in the saved order.
-                if "approval_ms" in (clock := self.clocks.pop(id(call), {})):
-                    self.record.setdefault("tool_runs", []).append({**clock, "state": "stopped"})
-                raise
+            return await self._run_tool(call, guard)
 
         async def advance() -> None:
             self.save()
@@ -990,6 +986,23 @@ class AgentLoop:
                     metrics.update(progress.totals())
                     metrics["verification"] = state.verification.outcome
 
+                def append_unfinished(
+                    call: Call, error: BaseException, group: int | None = None
+                ) -> None:
+                    """Keep the times of a call that raised, and its place in the saved order."""
+                    run = clock(call) if clock else {}
+                    if not run:
+                        runs.append(None)
+                        return
+                    if "start" not in run:
+                        run["state"] = "stopped"  # cancelled instead of answering the question
+                    elif isinstance(error, asyncio.CancelledError):
+                        run["state"] = "interrupted"
+                    else:
+                        run["state"] = "failed"
+                    runs.append(run if group is None else {**run, "batch": group})
+                    state.record.setdefault("tool_runs", runs)
+
                 pos = 0
                 while pos < len(ordered):
                     if stopped():
@@ -1012,7 +1025,12 @@ class AgentLoop:
                         pos += 1
                     if len(batch) == 1:
                         index, call = batch[0]
-                        append_result(call, *await execute(index, call))
+                        try:
+                            outcome = await execute(index, call)
+                        except BaseException as error:
+                            append_unfinished(call, error)
+                            raise
+                        append_result(call, *outcome)
                         if stopped():
                             raise asyncio.CancelledError
                     else:
@@ -1036,13 +1054,13 @@ class AgentLoop:
                                     if not task.done():
                                         task.cancel()
                         first_error: BaseException | None = None
-                        for (_, call), outcome in zip(batch, outcomes, strict=True):
-                            if isinstance(outcome, BaseException):
-                                runs.append(None)
+                        for (_, call), ended in zip(batch, outcomes, strict=True):
+                            if isinstance(ended, BaseException):
+                                append_unfinished(call, ended, batches)
                                 if first_error is None:
-                                    first_error = outcome
+                                    first_error = ended
                                 continue
-                            append_result(call, *outcome, group=batches)
+                            append_result(call, *ended, group=batches)
                         if first_error is not None:
                             raise first_error
                         if stopped():

@@ -240,6 +240,66 @@ async def test_a_question_that_is_denied_or_cancelled_keeps_its_wait(tmp_path, c
     assert saved.messages[0]["progress"]["outcome"] == ("stopped" if cancel else "answered")
 
 
+@pytest.mark.parametrize("asks", [False, True])
+@pytest.mark.parametrize("stops", [False, True])
+async def test_a_call_that_never_returned_still_saves_its_run(tmp_path, asks, stops):
+    class Server:
+        definitions: list[dict[str, Any]] = []
+
+        def server(self, name: str) -> str:
+            return "docs"
+
+        async def call(self, name: str, arguments: str) -> str:
+            await asyncio.sleep(0.05)
+            raise asyncio.CancelledError if stops else OSError("gone")
+
+    async def approve(call: Any, decision: Any) -> str:
+        return "once"
+
+    allowed: dict[str, Any] = {"approve": approve} if asks else {"skip_permissions": True}
+    loop = _loop(tmp_path, Stream([_call("mcp__docs__find")]), external=Server(), **allowed)
+    with pytest.raises(asyncio.CancelledError if stops else OSError):
+        await loop.prompt("go")
+    saved = _saved(loop)
+    [run] = saved.messages[1]["tool_runs"]
+    assert run["state"] == ("interrupted" if stops else "failed") and run["duration_ms"] >= 40
+    assert ("approval_ms" in run) == asks
+    assert session_tool_stats(saved).timed == 1
+
+
+async def test_stopped_parallel_calls_keep_their_own_places(tmp_path):
+    (tmp_path / "a.txt").write_text("a\n")
+    explored = asyncio.Event()
+
+    async def stream(**kwargs: Any) -> AsyncGenerator[dict[str, Any]]:
+        if kwargs["messages"][-1]["content"] == "go":
+            yield {**_call("explore_codebase", question="where?"), "id": "slow"}
+            yield {**_call("read_file", path="a.txt"), "index": 1}
+        else:
+            explored.set()
+            await asyncio.Event().wait()
+
+    loop = _loop(tmp_path, stream, skip_permissions=True, execute=execute_tool)
+    turn = asyncio.create_task(loop.prompt("go"))
+    await asyncio.wait_for(explored.wait(), 3)
+    await asyncio.sleep(0.05)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    runs = _saved(loop).messages[1]["tool_runs"]
+    assert [(run["state"], run["batch"]) for run in runs] == [("interrupted", 1), ("done", 1)]
+    assert runs[0]["duration_ms"] >= 40
+
+
+async def test_a_call_blocked_before_it_ran_took_no_time(tmp_path):
+    stream = Stream([_call("write_file", path="a.txt", content="x")], [_text("ok")])
+    loop = _loop(tmp_path, stream, skip_permissions=True)
+    loop.plan_mode = True
+    await loop.prompt("go")
+    [run] = _saved(loop).messages[1]["tool_runs"]
+    assert run == {"start": ANY, "end": ANY, "duration_ms": 0, "state": "failed"}
+
+
 async def test_background_launch_is_not_timed_as_the_command(tmp_path):
     launch = _call("shell_execute", command="exit 0", background=True)
     loop = _loop(tmp_path, Stream([launch], [_text("ok")]), skip_permissions=True)

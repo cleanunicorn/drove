@@ -205,8 +205,8 @@ def outgoing_message(message: dict[str, Any], *, keep_thinking: bool = False) ->
 
     The summary is joined to the content, and tool calls whose arguments are not a
     JSON object carry ``{}`` instead (the saved message keeps the original). When
-    *keep_thinking* is True (assistant steps inside the active user turn), non-empty
-    saved ``thinking`` is exposed as ``reasoning_content`` so interleaved-thinking
+    *keep_thinking* is True (see :func:`outgoing_messages`), non-empty saved
+    ``thinking`` is exposed as ``reasoning_content`` so interleaved-thinking
     templates retain reasoning continuity and prefix KV-cache alignment.
     """
     message = _without_tool_runs(message)
@@ -225,30 +225,39 @@ def outgoing_message(message: dict[str, Any], *, keep_thinking: bool = False) ->
     return {**message, "content": f"{base}\n\n{block}" if base else block}
 
 
-def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Transform *messages* for an outgoing chat request, keeping active-turn reasoning.
+def outgoing_messages(
+    messages: list[dict[str, Any]], *, keep_reasoning: bool = False
+) -> list[dict[str, Any]]:
+    """Transform *messages* for an outgoing chat request.
+
+    With *keep_reasoning*, for local endpoints, the reasoning of every turn is sent. Without
+    it, only that of the active turn is: some remote APIs charge for the rest or reject it.
+    Dropping it when a turn ends would change the prompt from the start of that turn, and
+    llama-server would have to process all of it again before the next reply.
 
     Steps before the newest automatically masked output lose their reasoning and the bulk
-    of their call arguments too. Nothing else moves that boundary, so the prompt prefix
-    changes only when a mask has already invalidated it, and undoing the mask undoes this.
+    of their call arguments too; before one that /compact tools dropped, only their
+    reasoning. Nothing else moves that boundary, so the prompt prefix changes only when a
+    mask has already invalidated it, and undoing the mask undoes this.
     """
-    last_user = masked_until = -1
+    last_user = masked_until = dropped_until = -1
     for index, msg in enumerate(messages):
         if msg.get("role") == "user" and not msg.get("automated_check"):
             last_user = index
-        elif (
-            msg.get("role") == "tool"
-            and _was_masked(msg)
-            and str(msg.get("content")).startswith(TOOL_OUTPUT_MASKED_PREFIX)
-        ):
-            masked_until = index
+        elif msg.get("role") == "tool" and _was_masked(msg):
+            if msg.get("content") == TOOL_OUTPUT_DROPPED:
+                dropped_until = index
+            elif is_masked_tool_output(msg.get("content")):
+                masked_until = index
+    if keep_reasoning:
+        reasoning_after = max(masked_until, dropped_until)
+    else:
+        reasoning_after = max(masked_until, last_user) if last_user >= 0 else len(messages)
     outgoing = []
     visible: set[str] = set()
     for index, msg in enumerate(messages):
         elided = index < masked_until
-        item = outgoing_message(
-            msg, keep_thinking=last_user >= 0 and index > last_user and not elided
-        )
+        item = outgoing_message(msg, keep_thinking=index > reasoning_after)
         if elided and isinstance(calls := item.get("tool_calls"), list):
             item["tool_calls"] = [_elided_call(call) for call in calls]
         if msg.get("role") == "user" and not msg.get("automated_check"):
@@ -466,20 +475,24 @@ _LOCAL_ONLY_KEYS = frozenset(
 )
 
 
-def outgoing_payload_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def outgoing_payload_messages(
+    messages: list[dict[str, Any]], *, keep_reasoning: bool = False
+) -> list[dict[str, Any]]:
     """Outgoing message dicts stripped of local-only persistence metadata."""
     return [
         {k: v for k, v in msg.items() if k not in _LOCAL_ONLY_KEYS}
-        for msg in outgoing_messages(messages)
+        for msg in outgoing_messages(messages, keep_reasoning=keep_reasoning)
     ]
 
 
-def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
+def worth_summarising(
+    history: list[dict[str, Any]], span: slice, *, keep_reasoning: bool = False
+) -> bool:
     """Whether ``history[span]`` holds enough of the text for a mid-turn summary to pay.
 
     When the kept tool call dominates, summarising after every call gains little.
     """
-    outgoing = outgoing_payload_messages(history)
+    outgoing = outgoing_payload_messages(history, keep_reasoning=keep_reasoning)
 
     def chars(messages: list[dict[str, Any]]) -> int:
         return len(json.dumps(messages, ensure_ascii=False))
@@ -571,8 +584,8 @@ def cached_summary_options(
 def with_summary_prompt(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """*messages* followed by :data:`SUMMARY_PROMPT`.
 
-    It is marked as automated, so that it does not count as a new user turn: that would
-    drop the reasoning of the current one and change the prompt before it.
+    It is marked as automated because it is not a new user turn, which could change how
+    the turn before it is sent.
     """
     return [*messages, {"role": "user", "content": SUMMARY_PROMPT, "automated_check": True}]
 
@@ -659,6 +672,8 @@ def mask_old_observations(
     history: list[dict[str, Any]],
     keep_results: int = KEEP_RECENT_OBSERVATIONS,
     min_chars: int = MIN_MASKABLE_OBSERVATION_CHARS,
+    *,
+    keep_reasoning: bool = False,
 ) -> tuple[Compaction, int]:
     """Replace bulky tool outputs older than *keep_results* with 1-line breadcrumbs.
 
@@ -706,14 +721,15 @@ def mask_old_observations(
         return Compaction(rewritten, archived), 0
     # Compare whole requests: masking also elides older arguments and reasoning, and may
     # expand a later reference to a masked read back to full text.
-    saved = max(0, _payload_chars(history) - _payload_chars(rewritten))
+    before = _payload_chars(history, keep_reasoning)
+    saved = max(0, before - _payload_chars(rewritten, keep_reasoning))
     return Compaction(rewritten, archived), saved // CHARS_PER_TOKEN
 
 
-def _payload_chars(history: list[dict[str, Any]]) -> int:
+def _payload_chars(history: list[dict[str, Any]], keep_reasoning: bool) -> int:
     """Characters of *history* that vary with masking, as the endpoint sees them."""
     total = 0
-    for message in outgoing_messages(history):
+    for message in outgoing_messages(history, keep_reasoning=keep_reasoning):
         total += len(content_text(message.get("content")))
         total += len(message.get("reasoning_content") or "")
         for call in message.get("tool_calls") or []:
@@ -726,6 +742,8 @@ def automatic_mask(
     used: int | None,
     total: int | None,
     summary_threshold: float,
+    *,
+    keep_reasoning: bool = False,
 ) -> Compaction | None:
     """Mask older outputs when that frees enough and keeps the next request below summary size."""
     if used is None or total is None or total <= 0:
@@ -735,7 +753,7 @@ def automatic_mask(
     if current < mask_limit:
         return None
     summary_limit = threshold_tokens(total, summary_threshold)
-    masked, saved = mask_old_observations(history)
+    masked, saved = mask_old_observations(history, keep_reasoning=keep_reasoning)
     if saved < max(1, int(MIN_AUTO_MASK_SHARE * total)) or current - saved >= summary_limit:
         # Too little to be worth processing the prompt again, or not enough to stay below
         # the summary limit. Below that limit carry on as is; past it, summarise.

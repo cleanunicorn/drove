@@ -357,9 +357,10 @@ def _output_tail(output: str) -> str:
     return shown
 
 
-def _request_chars(history: list[dict[str, Any]]) -> int:
+def _request_chars(history: list[dict[str, Any]], *, keep_reasoning: bool) -> int:
     """Characters *history* adds to a request, to scale and extend token estimates."""
-    return len(json.dumps(outgoing_payload_messages(history), ensure_ascii=False))
+    sent = outgoing_payload_messages(history, keep_reasoning=keep_reasoning)
+    return len(json.dumps(sent, ensure_ascii=False))
 
 
 class Draft(Protocol):
@@ -3422,6 +3423,7 @@ class ChatApp:
             _context_used(self._last_usage),
             self._context_length,
             self._auto_compact_threshold,
+            keep_reasoning=not self._remote_endpoint,
         )
         if masked is None:
             return False
@@ -3487,6 +3489,7 @@ class ChatApp:
             try_mask=mask,
             above_threshold=lambda: self._should_auto_compact(pending=pending_tokens(turn.history)),
             summarise=summarise,
+            keep_reasoning=not self._remote_endpoint,
         )
 
     def _estimate_compaction(self, new_history: list[dict[str, Any]]) -> tuple[int, int] | None:
@@ -3496,7 +3499,8 @@ class ChatApp:
         *new_history* keeps; real token counts arrive with the next reply. Without a
         report since an earlier compaction or a resume, that estimate is the base.
         """
-        before = _request_chars(self._history)
+        size = partial(_request_chars, keep_reasoning=not self._remote_endpoint)
+        before = size(self._history)
         used = _context_used(self._last_usage)
         if used is not None:
             # Tool results appended since that report are in the history too.
@@ -3507,7 +3511,7 @@ class ChatApp:
             used = self._context_estimate + grown // CHARS_PER_TOKEN
         if used is None:
             return None
-        after = round(used * _request_chars(new_history) / before) if before else used
+        after = round(used * size(new_history) / before) if before else used
         return used, min(used, after)
 
     def _usage_cost(self, usage: dict[str, Any], model: str | None = None) -> float | None:
@@ -3526,7 +3530,11 @@ class ChatApp:
     def _set_context_estimate(self, tokens: int | None) -> None:
         self._resumed_estimate = False
         self._context_estimate = tokens
-        self._context_estimate_chars = _request_chars(self._history) if tokens is not None else 0
+        self._context_estimate_chars = (
+            _request_chars(self._history, keep_reasoning=not self._remote_endpoint)
+            if tokens is not None
+            else 0
+        )
 
     def _restore_context_estimate(self) -> None:
         """Show a resumed session's saved context use, plus tool output it ends with."""

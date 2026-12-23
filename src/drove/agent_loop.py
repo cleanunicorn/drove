@@ -626,6 +626,7 @@ class AgentLoop:
             _context_used(self.last_usage),
             self.context_length,
             self.run.auto_compact_threshold,
+            keep_reasoning=not self.policy.remote_endpoint,
         )
         if masked is None:
             return False
@@ -642,6 +643,7 @@ class AgentLoop:
         try_mask: Callable[[], Awaitable[bool]],
         above_threshold: Callable[[], bool],
         summarise: Callable[[slice, int | None], Awaitable[bool]],
+        keep_reasoning: bool,
     ) -> bool:
         """Prefer local masking. On overflow include the last tool batch in the summary."""
         if not forced:
@@ -650,7 +652,9 @@ class AgentLoop:
             if not above_threshold():
                 return False
         cut = turn_summary_span(history, keep_latest=not forced)
-        if cut is None or not (forced or worth_summarising(history, cut.span)):
+        if cut is None or not (
+            forced or worth_summarising(history, cut.span, keep_reasoning=keep_reasoning)
+        ):
             return False
         return await summarise(cut.span, cut.carried)
 
@@ -666,6 +670,7 @@ class AgentLoop:
                 self.run.auto_compact_threshold,
             ),
             summarise=partial(self._summarise_turn, overflowed=forced),
+            keep_reasoning=not self.policy.remote_endpoint,
         )
 
     async def _summarise_turn(

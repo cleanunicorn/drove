@@ -24,6 +24,11 @@
   now follows the conversation as the server already has it, instead of sending the
   conversation again in another form. In long sessions that repeated about a minute and a
   half of work for each summary. The length of the reply is limited too.
+- Local models answer a new message sooner after a turn with tool calls or reasoning. Their
+  reasoning now stays in the context until older tool output is replaced or the
+  conversation is summarised. Before, sending a message removed the reasoning of the
+  previous turn, and the server had to process that turn again. Conversations with much
+  reasoning fill the context a little faster. Other endpoints work as before.
 - Summaries now quote refusals and blocks that trying again cannot change under their own
   heading, so the model is less likely to try the same thing again.
 - When a file changed since the model read it, a refused `edit_file` call now shows the

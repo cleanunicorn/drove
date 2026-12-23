@@ -1097,7 +1097,8 @@ starting over:
   endpoints always get, has no tool definitions and clips long tool output and
   arguments, so it fits even when the context is nearly full.
 - **`/compact tools`** keeps every message but replaces the output of all except the
-  two most recent tool results with a short placeholder. It makes no model request,
+  two most recent tool results with a short placeholder. The reasoning before the last
+  replaced result is no longer sent either. It makes no model request,
   and it also helps inside a single long turn.
 
 Nothing is lost on disk: the saved session keeps every compacted message, in order,
@@ -1146,6 +1147,12 @@ checked during and after replies.
 The threshold checks need an endpoint that reports both token usage and the context
 length; otherwise they do nothing. The same setting applies to
 [headless chat](#headless-chat), which compacts during its run in the same way.
+
+A model on this computer keeps getting its reasoning from earlier turns until older tool
+output is replaced or the conversation is summarised. Removing it as soon as you send a
+new message would save some context, but the server would have to process the previous
+turn again before it could answer. Other endpoints get the reasoning of the current turn
+only.
 
 `/undo` reaches messages a summary replaced: undoing one undoes the compactions made
 since it, newest first, so the conversation and its saved session return to how they

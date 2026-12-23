@@ -424,7 +424,10 @@ def decide(
     if name == "shell_execute":
         return _decide_shell(arguments, ctx)
     if name == "read_tool_output" and ctx.remote_endpoint:
-        return Decision(True, reason="This sends saved command output to a remote server.")
+        from drove.efficiency import enabled
+
+        if enabled("preview"):
+            return Decision(True, reason="This sends saved command output to a remote server.")
     if name in PER_CALL_TOOLS:
         if ctx.accept_edits and not ctx.remote_endpoint and name in WRITE_TOOLS:
             try:

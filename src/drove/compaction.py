@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from drove.chat_images import content_text
-from drove.efficiency import enabled, shell_preview
+from drove.efficiency import PREVIEW_BYTES, enabled, shell_preview
 from drove.tool_policy import cap_middle_output
 
 CompactionKind = Literal["summary", "tools"]
@@ -62,6 +62,7 @@ MIN_AUTO_MASK_SHARE = 0.15
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
 TOOL_OUTPUT_MASKED_PREFIX = "[Tool output masked from context:"
+_MASK_RETRY = " Re-read or re-run if needed.]"
 # Marks the copy of a turn's user message carried after a mid-turn summary; the
 # original is archived, so exports and replays of the full conversation skip it.
 RESTATED = "restated"
@@ -185,7 +186,12 @@ def _prompt_result(
     output_id = progress.get("output_id")
     if is_masked_tool_output(content):
         if output_id and enabled("preview"):
-            return f"{TOOL_OUTPUT_MASKED_PREFIX} read_tool_output output_id={output_id}.]{notice}"
+            prefix = (
+                content.removesuffix(_MASK_RETRY)
+                if content.endswith(_MASK_RETRY)
+                else TOOL_OUTPUT_MASKED_PREFIX
+            )
+            return f"{prefix} read_tool_output output_id={output_id}.]{notice}"
         return content + notice
     terminal = (
         progress.get("terminal_task") if "terminal_task" in progress and enabled("wait") else None
@@ -196,7 +202,8 @@ def _prompt_result(
             content = content.partition("\n")[0] + "\nFinal. See earlier result. Do not poll again."
         visible.add(task_key)
     if output_id and enabled("preview"):
-        return shell_preview(content, output_id, preview) + notice
+        budget = min(preview or PREVIEW_BYTES, PREVIEW_BYTES) - len(notice.encode("utf-8"))
+        return shell_preview(content, output_id, budget) + notice
     key = progress.get("read_key")
     if isinstance(key, str):
         if len(content) > 100 and progress.get("repeat_read") and key in visible:
@@ -536,10 +543,7 @@ def _observation_breadcrumb(call_info: tuple[str, str] | None, content: str) -> 
             if exit_code.removeprefix("-").isdigit():
                 exit_note = f"exit {exit_code}, "
     lines_label = f"{line_count} line{'s' if line_count != 1 else ''}"
-    return (
-        f"{TOOL_OUTPUT_MASKED_PREFIX} {label}{target} ({exit_note}{lines_label})."
-        " Re-read or re-run if needed.]"
-    )
+    return f"{TOOL_OUTPUT_MASKED_PREFIX} {label}{target} ({exit_note}{lines_label}).{_MASK_RETRY}"
 
 
 def mask_old_observations(

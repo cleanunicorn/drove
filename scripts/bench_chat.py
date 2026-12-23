@@ -150,6 +150,13 @@ class Fixture:
     def shell(self, args):
         command = str(args.get("command", "")).strip()
         self.commands[command] += 1
+        workdir = args.get("workdir")
+        if workdir is not None and (
+            not isinstance(workdir, str) or not workdir or self.root / workdir != self.root
+        ):
+            return ToolFailure("Run fixture commands in the repository root")
+        if args.get("background") and command != "make build":
+            return ToolFailure("Only make build supports background execution in this fixture")
         if re.search(r"(?:\bnohup\b|(?<!&)&(?!&))", command):
             self.unmanaged_launches += 1
         if m := re.fullmatch(r"sleep (\d{1,4}(?:\.\d+)?)", command):

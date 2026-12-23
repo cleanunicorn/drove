@@ -90,6 +90,7 @@ def read_tool_output(
     archives: list[dict[str, Any]],
 ) -> str:
     """Resolve a saved result in this conversation only. No path or command is accepted."""
+    from drove.compaction import restore_tool_outputs
     from drove.tools import ToolFailure
 
     try:
@@ -105,17 +106,28 @@ def read_tool_output(
     ):
         return ToolFailure("Error: specify inclusive lines or an offset and limit.")
 
-    archived = (m for record in archives for m in record["messages"])
-    matches = {
-        m["content"]
+    # /undo can leave original tool outputs in storage. Only the retained
+    # conversation and its summaries can authorize a lookup of a masked result.
+    archived = (m for record in archives if record["kind"] == "summary" for m in record["messages"])
+    matches = [
+        m
         for m in chain(history, archived)
-        if m["role"] == "tool"
-        and (progress := m.get("progress", {})).get("output_id") == output_id
-        and "output_key" not in progress
-    }
-    if len(matches) != 1:
+        if m["role"] == "tool" and m.get("progress", {}).get("output_id") == output_id
+    ]
+    if len(matches) == 1 and "output_key" in matches[0]["progress"]:
+        # A repeated call ID can even have identical output. Select by handle
+        # before the standard restoration check compares the output fingerprint.
+        originals = [
+            m
+            for record in archives
+            if record["kind"] == "tools"
+            for m in record["messages"]
+            if m.get("progress", {}).get("output_id") == output_id
+        ]
+        matches = restore_tool_outputs(matches, [{"kind": "tools", "messages": originals}])
+    if len(matches) != 1 or "output_key" in matches[0]["progress"]:
         return ToolFailure("Error: no unique saved result for this output_id in this session.")
-    text = matches.pop()
+    text = matches[0]["content"]
     if lines:
         parts = text.splitlines(keepends=True)
         start = args.get("start_line", 1) - 1

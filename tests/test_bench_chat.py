@@ -297,6 +297,15 @@ async def test_last_invalid_command_overrides_previously_correct_check():
     assert row["verified_ms"] is not None and not row["passed"]
 
 
+async def test_fake_shell_rejects_unsupported_execution_modes():
+    for args in ({"background": True}, {"workdir": "missing/path"}):
+        report = ("shell_execute", {"command": "build-report", **args})
+        row = await _run("log-tail", report, "widget-238d")
+        assert row["failed_calls"] == 1 and not row["passed"]
+    report = ("shell_execute", {"command": "build-report", "workdir": "."})
+    assert (await _run("log-tail", report, "widget-238d"))["passed"]
+
+
 async def test_simulated_wait_consumes_the_task_budget():
     case = next(c for c in bench["CASES"] if c["instance_id"] == "slow-build")
     stream = _script(

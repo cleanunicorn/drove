@@ -82,6 +82,29 @@ def test_summary_respects_its_smaller_budget_and_disabled_wait(monkeypatch):
     assert render_transcript([task], None) == render_transcript([result(task["content"])], None)
 
 
+def test_preview_budgets_include_recovery_notices(monkeypatch):
+    from drove.compaction import TOOL_RESULT_PREVIEW, outgoing_messages, render_transcript
+
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "preview,recovery")
+    msg = result("STDOUT:\n" + "step\n" * 1000 + "Return code: 0")
+    notice = "\n[Verification] Check passed. Finish if all requested outcomes are covered."
+    msg["progress"]["recovery_notice"] = notice
+    outgoing = outgoing_messages([msg])[0]["content"]
+    summary = render_transcript([msg], None).removeprefix("Tool result:\n")
+    for shown, budget in [(outgoing, 2048), (summary, TOOL_RESULT_PREVIEW)]:
+        assert len(shown.encode()) <= budget
+        assert "read_tool_output" in shown and shown.endswith("Return code: 0" + notice)
+
+
+def test_disabled_preview_needs_no_remote_approval(monkeypatch, tmp_path):
+    from drove.tool_policy import PolicyContext, decide
+
+    monkeypatch.delenv("DROVE_HARNESS_EXPERIMENTS", raising=False)
+    assert not decide(
+        "read_tool_output", "{}", PolicyContext(tmp_path, remote_endpoint=True)
+    ).prompt
+
+
 async def test_schema_wire_and_cache_coverage(monkeypatch):
     import json
 
@@ -146,6 +169,34 @@ def test_retrieve_saved_lines_after_mask_resume_and_export(tmp_path, monkeypatch
     assert isinstance(read(output_id="../../other-session"), ToolFailure)
     loaded.compactions.clear()
     assert isinstance(read(), ToolFailure)
+
+
+def test_retrieval_requires_a_retained_reference_after_undo(monkeypatch):
+    import json
+
+    from drove.compaction import drop_tool_outputs
+    from drove.efficiency import read_tool_output
+    from drove.tools import ToolFailure
+
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "preview")
+    old, undone = result("before\n" * 500), result("after\n" * 500)
+    duplicate = result(old["content"])
+    compacted = drop_tool_outputs([old, undone, duplicate], keep_results=0)
+    archives = [{"kind": "tools", "messages": compacted.archived}]
+    kept = compacted.history[:1]
+
+    def read(message):
+        args = {"output_id": message["progress"]["output_id"], "end_line": 1}
+        return read_tool_output(json.dumps(args), kept, archives)
+
+    assert read(old) == "before\n"
+    assert isinstance(read(undone), ToolFailure)
+    assert isinstance(read(duplicate), ToolFailure)
+    archives.append({"kind": "summary", "messages": kept})
+    kept = []
+    assert read(old) == "before\n"
+    old["content"] = "mismatched output"
+    assert isinstance(read(old), ToolFailure)
 
 
 async def test_real_loop_recovers_middle_without_a_second_execution(tmp_path, monkeypatch):
@@ -218,6 +269,24 @@ def test_masked_handle_respects_resume_mode_and_archived_content(monkeypatch):
         assert "read_tool_output" not in outgoing_messages(remaining)[0]["content"]
         monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "preview")
         assert key in outgoing_messages(remaining)[0]["content"]
+
+
+def test_automatic_mask_keeps_command_and_exit_with_preview(monkeypatch):
+    import json
+
+    from drove.compaction import mask_old_observations, outgoing_messages, render_transcript
+
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "preview")
+    fn = {"name": "shell_execute", "arguments": json.dumps({"command": "make build"})}
+    request = {"role": "assistant", "tool_calls": [{"id": "reused", "function": fn}]}
+    original = result("STDOUT:\n" + "ok\n" * 1000 + "Return code: 0")
+    masked, _ = mask_old_observations([request, original], keep_results=0)
+    for shown in [
+        outgoing_messages(masked.history)[-1]["content"],
+        render_transcript(masked.history, None),
+    ]:
+        assert "make build" in shown and "exit 0" in shown and "1002 lines" in shown
+        assert "read_tool_output" in shown and "re-run" not in shown
 
 
 def test_multibyte_pages_are_contiguous_and_requests_are_guarded(monkeypatch):

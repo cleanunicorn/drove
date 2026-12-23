@@ -142,7 +142,7 @@ without modifying its sidecar file:
 
 - **Host-wide `llama-server` defaults:** enables Flash Attention (`flash_attn = "on"`),
   KV block shifting (`cache_reuse = 256`), host-RAM prompt caching (`cache_ram`
-  scaled to system RAM), GPU batch sizes (`batch_size = 2048`, `ubatch_size = 512`),
+  scaled to system RAM, and lowered for models that keep many weights there), GPU batch sizes (`batch_size = 2048`, `ubatch_size = 512`),
   `no_warmup = true`, and physical/performance-core `--threads` (with a Linux
   CPU affinity mask when topology is exposed).
 - **MoE models exceeding discrete GPU VRAM:** inspects the GGUF tensor table to
@@ -243,7 +243,9 @@ choose a size again after a manual override, run
 `drove models config qwen4 --unset ctx_size` before tuning.
 
 `drove tune <model> --apply` writes **only** model-specific settings into the
-sidecar and leaves host defaults like `threads` and `cache_ram` in `config.toml`.
+sidecar and leaves host defaults like `threads` in `config.toml`. It writes
+`cache_ram` only when the model's weights need so much host RAM that the host
+default would not fit.
 It skips rewriting a sidecar that already matches every recommendation
 and preserves unrelated sidecar keys (such as
 `mmproj`, sampling, or existing speculative decoding choices), `[download]`

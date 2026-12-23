@@ -848,6 +848,9 @@ def _tune_model(
     # silently override the user's choice. A key the sidecar already sets is
     # per-model already and may be updated.
     llama_set = {key: getattr(conf.llama_server, key) for key in conf.llama_server.model_fields_set}
+    if "cache_ram" in rec_settings and llama_set.get("cache_ram") == hw.recommended_cache_ram_mb:
+        # Written by host-wide tuning, not chosen by the user (see resolve_llama_tuning_layer).
+        del llama_set["cache_ram"]
     host_explicit: dict[str, tuple[str, Any]] = {
         **{k: ("config.toml [llama_server]", v) for k, v in llama_set.items() if v is not None},
         **{k: ("_global.toml", v) for k, v in global_dict.items()},

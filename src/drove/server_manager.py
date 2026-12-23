@@ -1646,6 +1646,7 @@ class ServerManager:
         except OSError as e:
             logger.warning("Prompt cache disabled for model=%s: %s", model_name, e)
             return None
+        _make_private(cache_dir, 0o700)  # one made by an earlier version is not
         self.prune_prompt_cache(keep=cache_dir)
         return cache_dir
 
@@ -1707,8 +1708,11 @@ class ServerManager:
         for cache_dir in cache_dirs:
             if cache_dir not in restoring:
                 self._prune_expired(cache_dir)
-            _make_private(cache_dir, 0o700)
-            for path in self._cache_files(cache_dir):
+            cache_files = self._cache_files(cache_dir)
+            if cache_files:
+                # Without any, it may be a folder of the user's, such as "photos-20240101".
+                _make_private(cache_dir, 0o700)
+            for path in cache_files:
                 _make_private(path, 0o600)
                 try:
                     info = path.stat()

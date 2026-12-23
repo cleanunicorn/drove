@@ -307,6 +307,11 @@ def test_new_cache_directories_are_private(tmp_path: Path) -> None:
     assert cache_dir is not None
     assert mode(cache_dir) == mode(config.prompt_cache_dir) == 0o700
 
+    # One left empty by an earlier version is about to get a file again.
+    cache_dir.chmod(0o755)
+    ServerManager(config)._prepare_prompt_cache_dir("org/mymodel")
+    assert mode(cache_dir) == 0o700
+
 
 def test_existing_caches_are_made_private_in_a_directory_the_user_shares(tmp_path: Path) -> None:
     config = make_config(tmp_path)
@@ -314,11 +319,12 @@ def test_existing_caches_are_made_private_in_a_directory_the_user_shares(tmp_pat
     manager = ServerManager(config)
     cache = write_cache_file(manager._prompt_cache_dir_for("a"), "slot-0.bin")
     foreign = write_cache_file(root / "shared", "slot-0.bin", age_seconds=10_000_000)
+    dated = write_cache_file(root / "photos-20240101", "beach.jpg")  # looks like drove's names
     moved = write_cache_file(tmp_path / "other-disk", "slot-0.bin")
     manager._prompt_cache_dir_for("moved").symlink_to(moved.parent)
-    for path in (root, cache.parent, foreign.parent, moved.parent):
+    for path in (root, cache.parent, foreign.parent, dated.parent, moved.parent):
         path.chmod(0o755)
-    for path in (cache, foreign, moved):
+    for path in (cache, foreign, dated, moved):
         path.chmod(0o644)
 
     manager.prune_prompt_cache()
@@ -326,7 +332,8 @@ def test_existing_caches_are_made_private_in_a_directory_the_user_shares(tmp_pat
     assert mode(cache.parent) == 0o700 and mode(cache) == mode(moved) == 0o600
     # The directory itself, and anything drove did not put there, stays as the user set it.
     assert mode(root) == mode(moved.parent) == mode(foreign.parent) == 0o755
-    assert mode(foreign) == 0o644
+    assert mode(dated.parent) == 0o755
+    assert mode(foreign) == mode(dated) == 0o644
 
 
 def test_the_default_cache_directory_is_made_private(tmp_path: Path, monkeypatch) -> None:

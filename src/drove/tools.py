@@ -1369,7 +1369,11 @@ def _start_background(command: str, timeout: float, cwd: Path, owner: str | None
             "output_chars": 0,
             "started": time.monotonic(),
         }
-    threading.Thread(target=_run_background, args=(task, cwd), daemon=True).start()
+        try:
+            threading.Thread(target=_run_background, args=(task, cwd), daemon=True).start()
+        except (RuntimeError, OSError) as exc:
+            del _background_tasks[task_id]
+            return ToolFailure(f"Error: could not start background command: {exc}")
     return format_background_launch(task_id, timeout)
 
 
@@ -1421,10 +1425,13 @@ def background_run(task_id: str) -> BackgroundRun | None:
         return BackgroundRun(task["status"], _background_seconds(task), task.get("returncode"))
 
 
-def background_tasks_running() -> bool:
-    """Whether any background command is still running."""
+def background_tasks_running(owner: str | None = None) -> bool:
+    """Include commands still shutting down until their workers publish completion."""
     with _background_lock:
-        return any(task["status"] == "running" for task in _background_tasks.values())
+        return any(
+            task["status"] == "running" and (owner is None or task.get("owner") == owner)
+            for task in _background_tasks.values()
+        )
 
 
 def running_background_tasks() -> frozenset[str]:
@@ -1437,27 +1444,47 @@ def running_background_tasks() -> frozenset[str]:
         )
 
 
-def stop_background_tasks(owner: str | None = None, *, keep: frozenset[str] = frozenset()) -> int:
-    """Stop background commands for one session or all sessions and return the count.
+def stop_background_tasks(
+    owner: str | None = None, *, keep: frozenset[str] = frozenset(), wait: bool = False
+) -> int:
+    """Signal background commands and return the number newly asked to stop.
 
-    Task IDs in *keep* are left running. Each stopped one ends with status "stopped" and
-    keeps the output it printed so far.
+    With wait=True, also drain jobs already stopping. Workers need the registry
+    lock to publish completion after killing and reaping their process groups.
     """
     with _background_lock:
         running = [
             t
             for task_id, t in _background_tasks.items()
             if t["status"] == "running"
-            and not t["stop"].is_set()
             and task_id not in keep
             and (owner is None or t.get("owner") == owner)
         ]
+        stopped = 0
         for task in running:
-            task["stop"].set()
-    return len(running)
+            if not task["stop"].is_set():
+                task["stop"].set()
+                stopped += 1
+    if wait:
+        for task in running:
+            task["done"].wait()
+    return stopped
 
 
 def _run_background(task: dict[str, Any], cwd: Path) -> None:
+    # Shutdown must also wake up if setup or log finalization fails.
+    update: dict[str, Any] = {"status": "failed", "error": "Background worker interrupted"}
+    try:
+        update = _background_result(task, cwd)
+    except Exception as exc:
+        update["error"] = str(exc)
+    finally:
+        with _background_lock:
+            task.update(update, finished_at=time.monotonic())
+            task["done"].set()
+
+
+def _background_result(task: dict[str, Any], cwd: Path) -> dict[str, Any]:
     update: dict[str, Any]
     timeout = task["timeout"]
     tail = _BoundedHeadTail(_STDOUT_LIMIT) if enabled("wait") else None
@@ -1473,6 +1500,8 @@ def _run_background(task: dict[str, Any], cwd: Path) -> None:
 
     seen = _OutputSoFar(observe if tail else None, spill=True)
     try:
+        if task["stop"].is_set():
+            raise CommandStopped(task["command"])
         stdout, stderr, returncode = _run_streaming(
             task["command"], timeout, seen, cwd, task["stop"]
         )
@@ -1500,10 +1529,7 @@ def _run_background(task: dict[str, Any], cwd: Path) -> None:
     note = seen.log_note(keep=truncated or update["status"] != "finished")
     if note:
         update["output"] = update.get("output", "") + note
-    update["finished_at"] = time.monotonic()
-    with _background_lock:
-        task.update(update)
-        task["done"].set()
+    return update
 
 
 def _prune_background() -> None:

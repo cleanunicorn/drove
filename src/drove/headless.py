@@ -22,7 +22,7 @@ from drove.agent_loop import HEADLESS_DENIED as HEADLESS_DENIED
 from drove.agent_loop import AgentLoop, AgentRun
 from drove.agent_loop import _origin_approver as _origin_approver
 from drove.chat_models import fetch_context_length
-from drove.tools import execute_tool, stop_background_tasks
+from drove.tools import background_tasks_running, execute_tool, stop_background_tasks
 from drove.tui.stream import _chat_error, stream_chat_events
 
 HeadlessRun = AgentRun
@@ -100,9 +100,23 @@ async def run_headless(
             status, code, message = "error", EXIT_ERROR, agent.reply
     except asyncio.CancelledError, KeyboardInterrupt:
         status, code, message = "interrupted", EXIT_INTERRUPTED, "Interrupted."
-        stop_background_tasks()  # in their own process groups, they would outlive the run
     except Exception as exc:
         status, code, message = "error", EXIT_ERROR, _chat_error(exc, run.base_url)
+    finally:
+        # The daemon workers supervise separate process groups. Keep them alive
+        # until those groups have been stopped, even if Ctrl+C arrives here.
+        if background_tasks_running(agent.background_owner):
+            cleanup = asyncio.create_task(
+                asyncio.to_thread(stop_background_tasks, agent.background_owner, wait=True)
+            )
+            while True:
+                try:
+                    await asyncio.shield(cleanup)
+                    break
+                except asyncio.CancelledError:
+                    if cleanup.cancelled():
+                        raise
+                    status, code, message = "interrupted", EXIT_INTERRUPTED, "Interrupted."
     try:
         agent.save()
     except Exception as exc:

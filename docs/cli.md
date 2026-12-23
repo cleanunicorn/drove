@@ -890,8 +890,8 @@ Shell timeouts are 1–600 seconds (default 30). A command runs in its own proce
 anything still running in it when the command ends or times out is killed: use
 `"background": true` for long-running jobs. At most four background tasks run at once
 under the same timeout; their results stay available to `check_background_task` for ten
-minutes. Esc kills those the current turn started. Pressing Esc twice quickly, quitting
-the chat, and Ctrl+C in `drove chat -p` kill every running background task;
+minutes. Esc kills those the current turn started. Pressing Esc twice quickly or quitting
+interactive chat kills every running background task.
 `check_background_task` then reports it as `stopped`, with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.
 Any other tool that has already started cannot be undone: stopping shows a waiting
@@ -1048,7 +1048,8 @@ Saved assistant messages in tool-using turns include local `progress` data.
 Call, duplicate and recovery counts are cumulative within the turn. Request
 time and batch size are per response. Tool-calling responses also store prompt
 and completion counts when available. The latest recognized check can be
-`not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
+`not_run`, `unverified`, `passed`, `failed` or `inconclusive`. The recovery
+experiment can also record `unavailable` for a denied or unavailable check. Drove reports
 timeouts, pipelines and compound shell commands as `inconclusive` because
 the final status may come from a different command. Commands joined only by
 `&&` count as `passed` when they all succeed and `inconclusive` otherwise.
@@ -1215,8 +1216,13 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   Denials and errors are also written to stderr.
 - **Logging:** httpx request lines are kept off stderr unless `drove -v` is set.
 
+Background commands belong to one headless run. Before returning its result,
+`drove chat -p` stops any of its commands still running and waits for cleanup.
+This also applies on a recovery pause, an error or Ctrl+C. Commands started by
+other runs are unaffected.
+
 Exit codes: `0` the task finished (even if some tool calls were denied), `1` the run
-failed (including a pause for repeated unchanged reads, reported as JSON status `error`), `2` it
+failed (including a recovery pause, reported as JSON status `error`), `2` it
 could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
 saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
 started cannot be undone: Ctrl+C kills a running shell command and any background tasks,

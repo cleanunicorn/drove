@@ -10,6 +10,11 @@
 - Added [paired coding benchmarks](docs/cli.md#coding-benchmark) with simulated
   jobs and logs, plus timing and token costs per verified solve.
 
+### Fixed
+
+- Fixed headless chat leaving background commands running after a recovery
+  pause. Each run now stops its own jobs and waits for cleanup before exiting.
+
 ## v0.55.2 (2026-12-23)
 
 ### Changed

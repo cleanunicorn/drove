@@ -533,6 +533,28 @@ def test_running_background_tasks_are_limited(no_background_tasks) -> None:
     assert "already running" in refused
 
 
+def test_background_start_failure_leaves_no_job_to_drain(monkeypatch, no_background_tasks):
+    def fail_start(self):
+        raise RuntimeError("no worker available")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    result = execute_tool("shell_execute", '{"command":"build","background":true}')
+    assert isinstance(result, ToolFailure) and "no worker available" in result
+    assert not no_background_tasks
+
+
+def test_background_finalization_failure_wakes_waiters(monkeypatch, no_background_tasks):
+    def fail_log(self, **kwargs):
+        raise OSError("log failed")
+
+    monkeypatch.setattr(tools._OutputSoFar, "log_note", fail_log)
+    reply = execute_tool("shell_execute", '{"command":"true","background":true}')
+    job = no_background_tasks[tools.launched_task(reply)]
+    assert job["done"].wait(3)
+    assert job["status"] == "failed" and "log failed" in job["error"]
+    assert not tools.background_tasks_running()
+
+
 def test_finished_background_tasks_expire_and_are_bounded(no_background_tasks) -> None:
     now = time.monotonic()
     for i in range(tools._MAX_BACKGROUND_FINISHED + 5):

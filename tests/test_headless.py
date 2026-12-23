@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import threading
 import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -14,6 +16,7 @@ from unittest.mock import Mock, patch
 import pytest
 from typer.testing import CliRunner
 
+from drove import tools
 from drove.cli.main import app
 from drove.headless import HEADLESS_DENIED, SCHEMA_VERSION, HeadlessRun, run_headless
 from drove.sessions import latest_session, load_session
@@ -366,6 +369,109 @@ def test_unreachable_server_is_actionable(env) -> None:
     assert "Cannot reach drove server" in result.stderr
 
 
+async def test_recovery_pause_reaps_background_command_before_return(tmp_path, monkeypatch):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "wait,recovery")
+    work = tmp_path / "work"
+    work.mkdir()
+    run = HeadlessRun(
+        "http://localhost",
+        "m",
+        "go",
+        tmp_path / "sessions",
+        cwd=work,
+        skip_permissions=True,
+        json_output=True,
+    )
+    launch = _call(
+        "shell_execute",
+        {"command": "echo $$ > pid; sleep 2; echo late > after", "background": True},
+    )
+    replies = FakeStream(launch, *[_call("list_files", {})] * 4, _text("unexpected"))
+    task_id = None
+
+    async def stream(**kwargs):
+        nonlocal task_id
+        if len(replies.requests) == 1:
+            task_id = tools.launched_task(kwargs["messages"][-1]["content"])
+            async with asyncio.timeout(5):
+                while not (work / "pid").exists() or not (work / "pid").read_text().strip():
+                    await asyncio.sleep(0.01)
+        async for event in replies(**kwargs):
+            yield event
+
+    monkeypatch.setattr("drove.headless.stream_chat_events", stream)
+    stdout = io.StringIO()
+    code = await run_headless(run, stdout=stdout, stderr=io.StringIO())
+    assert code == 1 and task_id
+    result = _events(stdout.getvalue())[-1]
+    assert result["status"] == "error" and "Paused" in result["reply"]
+    assert tools.background_run(task_id).status == "stopped"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((work / "pid").read_text()), 0)
+    assert not (work / "after").exists()
+
+
+@pytest.mark.parametrize(
+    "outcome,code", [("success", 0), ("error", 1), ("interrupt", 130), ("interrupt_cleanup", 130)]
+)
+async def test_headless_exit_stops_only_its_own_jobs(tmp_path, monkeypatch, outcome, code):
+    started = threading.Event()
+    stopping = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    finished = threading.Event()
+    other_stop = threading.Event()
+    other = {"owner": "other", "status": "running", "stop": other_stop, "done": threading.Event()}
+    monkeypatch.setattr(tools, "_background_tasks", {"other": other})
+
+    def command(cmd, timeout, output, cwd, stop):
+        started.set()
+        if not stop.wait(5):
+            raise TimeoutError
+        if outcome == "interrupt_cleanup":
+            loop.call_soon_threadsafe(stopping.set)
+            if not release.wait(5):
+                raise TimeoutError
+        finished.set()
+        raise tools.CommandStopped(cmd)
+
+    monkeypatch.setattr(tools, "_run_streaming", command)
+    run = HeadlessRun(
+        "http://localhost", "m", "go", tmp_path / "sessions", cwd=tmp_path, skip_permissions=True
+    )
+
+    async def stream(messages, **kwargs):
+        if messages[-1]["role"] == "user":
+            for event in _call("shell_execute", {"command": "build", "background": True}):
+                yield event
+            return
+        assert await asyncio.to_thread(started.wait, 2)
+        if outcome == "interrupt":
+            raise asyncio.CancelledError
+        if outcome == "error":
+            raise RuntimeError("model disconnected")
+        yield {"kind": "content", "chunk": "done"}
+
+    monkeypatch.setattr("drove.headless.stream_chat_events", stream)
+    try:
+        task = asyncio.create_task(run_headless(run, stdout=io.StringIO(), stderr=io.StringIO()))
+        if outcome == "interrupt_cleanup":
+            await asyncio.wait_for(stopping.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+        assert await task == code
+        assert not other_stop.is_set()
+        assert finished.is_set()
+    finally:
+        release.set()
+        for job in list(tools._background_tasks.values()):
+            if job is not other:
+                job["stop"].set()
+                assert job["done"].wait(2)
+
+
 def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Path) -> None:
     two_calls = [
         {"kind": "tool_call", "index": 0, "id": "c1", "name": "shell_execute", "arguments": "{}"},
@@ -402,6 +508,7 @@ def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Pat
         with (
             patch("drove.headless.stream_chat_events", stream),
             patch("drove.headless.execute_tool", slow_tool),
+            patch("drove.headless.background_tasks_running", return_value=True),
             patch("drove.headless.stop_background_tasks", stop_background),
         ):
             task = asyncio.create_task(run_headless(run, stdout=stdout, stderr=stderr))

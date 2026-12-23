@@ -8,6 +8,7 @@ the current design.
 
 | Proposal | Topic |
 | --- | --- |
+| [Harness efficiency](./2026-12-23-harness-efficiency.md) | Reduce waiting, repeated tool calls and prompt size while tracking verified task completion |
 | [Go streaming proxy pilot](./2026-12-20-go-proxy.md) | Opt-in Go HTTP/SSE data plane over a private Python control plane |
 | [Chat terminal benchmark](./2026-12-19-tui-benchmark.md) | Compare Drove Chat, minimal Textual and Go with Bubble Tea |
 | [Go inventory pilot](./2026-12-19-go-inventory.md) | Compare a reversible Go reader with single-scan Python (removed) |

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a [harness efficiency proposal](docs/proposals/2026-12-23-harness-efficiency.md)
+  covering background waits, shorter tool results and how to measure time to a verified result.
+
 ## v0.55.2 (2026-12-23)
 
 ### Changed

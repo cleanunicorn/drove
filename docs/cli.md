@@ -886,10 +886,14 @@ supports regex matches with surrounding lines and respects Git ignore rules.
 For batches of files, Drove can use ripgrep (`rg`) to find candidates. Python
 handles unsupported patterns and formats the matches.
 
-Shell timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
+Shell commands run with `bash -c`, or `/bin/sh -c` where bash is not installed. In bash,
+`echo` prints escapes such as `\t` as written; `echo -e` and `printf` interpret them.
+Their timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
 anything still running in it when the command ends or times out is killed: use
-`"background": true` for long-running jobs. At most four background tasks run at once
-under the same timeout; their results stay available to `check_background_task` for ten
+`"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
+most four background tasks run at once. `check_background_task` shows a running task's
+latest output, and with `"wait": 300` it returns as soon as the task ends or after that
+many seconds (up to 600). Results stay available to `check_background_task` for ten
 minutes. Esc kills those the current turn started. Pressing Esc twice quickly, quitting
 the chat, and Ctrl+C in `drove chat -p` kill every running background task;
 `check_background_task` then reports it as `stopped`, with the output it printed so far.
@@ -969,9 +973,9 @@ entries and dependency, cache and build directories (`node_modules`, `venv`,
 
 Start a message with `!` to run the rest as a shell command, such as
 `!git status` or `!make test`. It runs at once, without an approval prompt, with
-**your** permissions: `/bin/sh -c` in the chat's working directory (the shell
-tool's runner, not your login shell, so aliases and shell-specific syntax are
-unavailable), with stdin read from `/dev/null`. The transcript shows the command
+**your** permissions: `bash -c` in the chat's working directory, or `/bin/sh -c`
+where bash is not installed (the shell tool's runner, not your login shell, so your
+aliases and zsh or fish syntax are unavailable), with stdin read from `/dev/null`. The transcript shows the command
 and its output as it arrives, with colors and other terminal escape sequences
 removed; **Esc** stops it and kills everything it started.
 It is stopped after 600 seconds. The command line, its exit status and its

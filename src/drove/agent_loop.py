@@ -53,6 +53,7 @@ from drove.tools import (
     TOOL_DEFINITIONS,
     OriginApproval,
     OutputCallback,
+    ToolBusy,
     ToolContext,
     ToolFailure,
     ToolLoopGuard,
@@ -433,7 +434,9 @@ class AgentLoop:
                 if isinstance(result, ToolStopped)
                 else ("failed" if isinstance(result, ToolFailure) else "done")
             )
-        if guard:
+        if guard and isinstance(result, ToolBusy):
+            result = guard.busy(result)
+        elif guard:
             guard.record(name, args, failed=status != "done", result=str(result))
         return str(result), status
 

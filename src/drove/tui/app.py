@@ -1265,7 +1265,7 @@ class ChatApp:
                 "/ lists commands: Enter or a click runs one · Tab fills it in to add arguments\n"
                 "Start with // to send literal text beginning with /\n"
                 "@ picks a file path from the working directory (Tab/Enter insert, Esc closes)\n"
-                "!cmd runs cmd with /bin/sh here and sends its output with your next message\n"
+                "!cmd runs cmd with bash here and sends its output with your next message\n"
                 "!!cmd runs it without sharing · Esc stops it · \\! sends a literal !"
             )
 

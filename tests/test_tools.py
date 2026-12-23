@@ -20,6 +20,7 @@ import pytest
 from drove import tools
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE
 from drove.tools import ToolContext, ToolFailure, execute_tool
+from drove.tui.previews import shell_details
 
 
 def _python(code: str) -> str:
@@ -290,6 +291,85 @@ def test_missing_timeout_defaults_to_30_seconds(monkeypatch) -> None:
     assert seen == [30, 30]
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, 600), ("10", 600), (0, 1), (45, 45), (9999, 3600)]
+)
+def test_background_commands_get_a_longer_timeout(
+    monkeypatch, no_background_tasks, value: object, expected: float
+) -> None:
+    seen: list[float] = []
+
+    def spy(command, timeout, on_output, cwd, stop=None):
+        seen.append(timeout)
+        return "", "", 0
+
+    monkeypatch.setattr(tools, "_run_streaming", spy)
+    args = {"command": "true", "background": True, "timeout": value}
+    task_id = _start(args)
+    execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 5}))
+
+    assert seen == [expected]
+    assert shell_details(json.dumps(args)) == f"background · timeout {expected}s"
+
+
+def _start(args: dict) -> str:
+    return execute_tool("shell_execute", json.dumps(args)).rsplit(" ", 1)[-1]
+
+
+def test_waiting_for_a_background_task_returns_when_it_ends(no_background_tasks) -> None:
+    task_id = _start({"command": "sleep 0.3; echo built", "background": True})
+    started = time.monotonic()
+    result = execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 30}))
+
+    assert "status: finished" in result and "built" in result
+    assert time.monotonic() - started < 10
+
+
+def test_waiting_ends_at_its_limit_with_the_latest_output(no_background_tasks) -> None:
+    task_id = _start({"command": "echo step 1; sleep 30", "background": True})
+    try:
+        result = execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 1}))
+        assert "status: running" in result
+        assert "Latest output:\nstep 1" in result
+        assert not isinstance(result, ToolFailure)
+    finally:
+        tools.stop_background_tasks()
+
+
+def test_stopping_the_reply_ends_the_wait(no_background_tasks) -> None:
+    task_id = _start({"command": "sleep 30", "background": True})
+    stop = threading.Event()
+    stop.set()
+    try:
+        result = execute_tool(
+            "check_background_task",
+            json.dumps({"task_id": task_id, "wait": 30}),
+            context=ToolContext(stop=stop),
+        )
+        assert isinstance(result, tools.ToolStopped)
+    finally:
+        tools.stop_background_tasks()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_shell_runs_bash_syntax() -> None:
+    result = _shell("cat <(echo sub); x=abc; echo ${x//b/-}")
+    assert result == "STDOUT:\nsub\na-c\n\nReturn code: 0"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_shell_does_not_source_bash_env(monkeypatch, tmp_path) -> None:
+    startup = tmp_path / "env.sh"
+    startup.write_text("echo sourced\n")
+    monkeypatch.setenv("BASH_ENV", str(startup))
+    assert _shell("echo ok") == "STDOUT:\nok\n\nReturn code: 0"
+
+
+def test_shell_falls_back_to_sh_and_works_without_stdbuf(monkeypatch) -> None:
+    monkeypatch.setattr(tools.shutil, "which", lambda name: None)
+    assert _shell("echo ok") == "STDOUT:\nok\n\nReturn code: 0"
+
+
 def _alive(pid: int) -> bool:
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
@@ -361,7 +441,7 @@ def test_background_tasks_time_out_with_their_group(no_background_tasks) -> None
 
     assert isinstance(status, str)
     assert "status: timed out" in status
-    assert "timed out after 1 seconds" in status
+    assert "timed out after 1 seconds and was killed" in status
 
 
 def test_stopping_background_tasks_kills_them_and_keeps_their_output(
@@ -404,7 +484,7 @@ def test_running_background_tasks_are_limited(no_background_tasks) -> None:
     refused = execute_tool("shell_execute", start)
 
     assert all(r.startswith("Started background task with ID: ") for r in replies)
-    assert isinstance(refused, ToolFailure)
+    assert isinstance(refused, tools.ToolBusy)
     assert "already running" in refused
 
 
@@ -1536,8 +1616,8 @@ def test_stale_read_refuses_edit_until_reread(tmp_path):
     edit = '{"path":"module.py","old_string":"x = 1","new_string":"x = 2"}'
     execute_tool("read_file", read, context=ctx)
     target.write_text("x = 1\ny = 3\n")
-    assert "changed since" in execute_tool("edit_file", edit, context=ctx)
-    assert "changed since" in execute_tool("write_file", read, context=ctx)
+    for _ in range(2):  # repeating a whole-file write never gets past the check
+        assert "Use read_file again" in execute_tool("write_file", read, context=ctx)
     assert target.read_text() == "x = 1\ny = 3\n"
     execute_tool("read_file", read, context=ctx)
     assert "Successfully" in execute_tool("edit_file", edit, context=ctx)
@@ -1553,6 +1633,27 @@ def test_write_without_content_leaves_the_file_alone(tmp_path):
     assert target.read_text() == "x = 1\n"
     execute_tool("write_file", '{"path":"module.py","content":""}', context=ctx)
     assert target.read_text() == ""
+
+
+def test_stale_edit_shows_the_current_text_and_can_be_retried(tmp_path):
+    ctx = ToolContext(cwd=tmp_path)
+    target = tmp_path / "module.py"
+    target.write_text("x = 1\n")
+    edit = '{"path":"module.py","old_string":"x = 1","new_string":"x = 2"}'
+    execute_tool("read_file", '{"path":"module.py"}', context=ctx)
+    target.write_text("x = 1\ny = 3\n")
+
+    refused = execute_tool("edit_file", edit, context=ctx)
+    assert isinstance(refused, ToolFailure)
+    assert "Nothing was written" in refused and "2| y = 3" in refused
+    assert target.read_text() == "x = 1\ny = 3\n"
+    assert "Successfully" in execute_tool("edit_file", edit, context=ctx)
+    assert target.read_text() == "x = 2\ny = 3\n"
+
+    # A file too long to show whole still has to be read.
+    target.write_text("x = 1\n" + "y = 3\n" * 300)
+    for _ in range(2):
+        assert "Use read_file again" in execute_tool("edit_file", edit, context=ctx)
 
 
 def test_shell_spills_complete_private_log(tmp_path):

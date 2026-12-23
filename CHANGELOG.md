@@ -2,15 +2,32 @@
 
 ## [Unreleased]
 
+### Added
+
+- `check_background_task` can wait for a background command to end, so the model no
+  longer needs `sleep` loops. It also shows a running command's latest output.
+
 ### Changed
 
+- Background commands in `drove chat` now run for up to 10 minutes by default, and up to
+  an hour on request. Before, they were killed after 30 seconds unless the model asked
+  for more.
+- Shell commands in `drove chat`, including `!` and `!!`, now run with bash where it is
+  installed, instead of `/bin/sh`, which rejected syntax that models often use. Where
+  `/bin/sh` is dash, as on Debian and Ubuntu, `echo 'a\tb'` used to print a tab and now
+  prints the backslash; use `echo -e` or `printf` for escapes.
 - Long conversations stall less often on local models. Older tool output is now replaced
   at 80% context use instead of 70%, only when that frees at least 15% of the context,
   and older reasoning and long tool-call arguments are left out of requests with it. The
   saved session and `/undo` keep everything.
+- When a file changed since the model read it, a refused `edit_file` call now shows the
+  current text of files up to 200 lines, which saves a separate read.
 
 ### Fixed
 
+- Starting a background command while all four slots are in use no longer counts as a
+  repeated failure, which blocked the same command after a slot became free. After five
+  refused launches in a row, the model is told to stop launching and wait.
 - A `write_file` call without `content` is refused instead of emptying the file.
 
 ## v0.55.2 (2026-12-23)

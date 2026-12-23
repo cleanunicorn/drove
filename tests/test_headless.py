@@ -685,6 +685,35 @@ def test_doom_loop_breaker_intercepts_third_identical_failing_call(env) -> None:
     assert "Loop detected" in third_tool_msg
 
 
+def test_full_background_slots_do_not_count_as_a_failing_call(env, monkeypatch) -> None:
+    from drove import tools
+
+    monkeypatch.setattr(tools, "_MAX_BACKGROUND_RUNNING", 0)
+    args = {"command": "true", "background": True}
+    stream = FakeStream(
+        *(_call("shell_execute", args, f"c{i}") for i in range(5)), _text("Gave up")
+    )
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    assert "already running" in stream.requests[4][-1]["content"]
+    assert "Loop detected" in stream.requests[5][-1]["content"]
+
+
+def test_a_launch_runs_once_a_slot_frees_however_often_it_was_refused(env, monkeypatch) -> None:
+    from drove import tools
+
+    replies = [tools.ToolBusy("Error: busy")] * 7 + ["Started", tools.ToolBusy("Error: busy")]
+    monkeypatch.setattr(tools, "_start_background", lambda *_: replies.pop(0))
+    args = {"command": "true", "background": True}
+    stream = FakeStream(*(_call("shell_execute", args, f"c{i}") for i in range(9)), _text("Done"))
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    seen = [request[-1]["content"] for request in stream.requests[1:]]
+    assert all("Loop detected" in reply for reply in seen[4:7])
+    assert seen[7] == "Started"
+    assert seen[8] == "Error: busy"  # the count started again
+
+
 def test_a_copied_elision_placeholder_is_never_written(env) -> None:
     content = "x = 1\n… [1,234 characters left out of context]"
     stream = FakeStream(

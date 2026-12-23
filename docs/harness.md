@@ -130,7 +130,7 @@ These are the built-in tools and what happens by default with a local server:
 | `edit_file` | Replaces text in a file | Every time |
 | `write_file` | Creates or replaces a file | Every time |
 | `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory |
-| `check_background_task` | Reads a background command's status and output | Never |
+| `check_background_task` | Reads a background command's status and output, or waits for it to end | Never |
 | `fetch_url` | Downloads a web page | Once per site until you allow it; private addresses get a separate warning |
 | `todo_write` | Updates the plan shown in the side pane | Never |
 
@@ -227,8 +227,8 @@ To use the harness from an editor or another app, see
 - **A command hangs or fails waiting for input.** Commands cannot read from the
   terminal. Use a non-interactive flag such as `--yes`.
 - **A long command is killed.** The model's commands stop after 30 seconds unless
-  it asks for longer, up to 600. Tell it to use a longer timeout. Background
-  commands have the same limit.
+  it asks for longer, up to 600. Tell it to use a longer timeout, or to run the
+  command in the background, where the limit is 10 minutes and can be raised to an hour.
 
 For server and model problems, see [Troubleshooting](./troubleshooting.md).
 

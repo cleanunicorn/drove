@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import codecs
+import copy
 import fnmatch
 import io
 import json
@@ -29,6 +30,7 @@ from typing import IO, Any
 
 import httpx
 
+from drove.efficiency import enabled
 from drove.tool_policy import (
     READ_TOOLS,
     TOOL_OUTPUT_LIMIT,
@@ -451,6 +453,31 @@ _FETCH_TIMEOUT = 30.0
 _fetch_transport: httpx.BaseTransport | None = None
 
 
+def background_definitions() -> list[dict[str, Any]]:
+    """Advertise managed waits without changing the shared schemas."""
+    if not enabled("wait"):
+        return TOOL_DEFINITIONS
+    definitions = copy.deepcopy(TOOL_DEFINITIONS)
+    functions = {item["function"]["name"]: item["function"] for item in definitions}
+    functions["shell_execute"]["description"] = (
+        "Run a shell command. Set timeout for long jobs (default 30s). Use background when "
+        "other work can proceed. "
+        "Batch independent reads while it runs, then wait using check_background_task."
+    )
+    check = functions["check_background_task"]
+    check["description"] = (
+        "Check a background task. When blocked use wait_seconds instead of sleeping or polling. "
+        "Returns on completion or wait expiry, without extending the command timeout."
+    )
+    check["parameters"]["properties"]["wait_seconds"] = {
+        "type": "number",
+        "minimum": 0,
+        "maximum": _SHELL_MAX_TIMEOUT,
+        "default": 0,
+    }
+    return definitions
+
+
 class ToolFailure(str):
     """A tool result that reports a failure; its text is sent to the model unchanged."""
 
@@ -645,7 +672,7 @@ def _dispatch(
         elif name == "search_files":
             return _search_files(args, context)
         elif name == "check_background_task":
-            return _check_background_task(args, context.background_owner)
+            return _check_background_task(args, context)
         elif name == "todo_write":
             return _todo_write(args, context)
         elif name == "explore_codebase":
@@ -1330,20 +1357,31 @@ def _start_background(command: str, timeout: float, cwd: Path, owner: str | None
                 " wait for one to finish (check_background_task) before starting another"
             )
         task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
-        _background_tasks[task_id] = {
+        task = _background_tasks[task_id] = {
             "owner": owner,
             "command": command,
             "status": "running",
             "output": "",
             "error": "",
             "stop": threading.Event(),
+            "done": threading.Event(),
+            "timeout": timeout,
+            "output_chars": 0,
             "started": time.monotonic(),
         }
-        stop = _background_tasks[task_id]["stop"]
-    threading.Thread(
-        target=_run_background, args=(task_id, command, timeout, cwd, stop), daemon=True
-    ).start()
-    return f"{_BACKGROUND_STARTED}{task_id}"
+    threading.Thread(target=_run_background, args=(task, cwd), daemon=True).start()
+    return format_background_launch(task_id, timeout)
+
+
+def format_background_launch(task_id: str, timeout: float) -> str:
+    """Keep the original launch line so the UI can always recover the task ID."""
+    result = f"{_BACKGROUND_STARTED}{task_id}"
+    if enabled("wait"):
+        result += (
+            f"\nCommand timeout: {timeout:g}s. "
+            f"When blocked use check_background_task with wait_seconds={timeout:g}."
+        )
+    return result
 
 
 @dataclass(frozen=True)
@@ -1419,13 +1457,25 @@ def stop_background_tasks(owner: str | None = None, *, keep: frozenset[str] = fr
     return len(running)
 
 
-def _run_background(
-    task_id: str, command: str, timeout: float, cwd: Path, stop: threading.Event
-) -> None:
+def _run_background(task: dict[str, Any], cwd: Path) -> None:
     update: dict[str, Any]
-    seen = _OutputSoFar(spill=True)
+    timeout = task["timeout"]
+    tail = _BoundedHeadTail(_STDOUT_LIMIT) if enabled("wait") else None
+
+    def observe(text: str) -> None:
+        assert tail is not None
+        tail.append(text)
+        with _background_lock:
+            task["output_chars"] += len(text)
+
+    def partial() -> str:
+        return cap_middle_output(tail.text(), _STDOUT_LIMIT) if tail else seen.text()
+
+    seen = _OutputSoFar(observe if tail else None, spill=True)
     try:
-        stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
+        stdout, stderr, returncode = _run_streaming(
+            task["command"], timeout, seen, cwd, task["stop"]
+        )
         update = {
             "status": "finished",
             "output": cap_middle_output(stdout, _STDOUT_LIMIT),
@@ -1435,13 +1485,13 @@ def _run_background(
     except CommandStopped:
         update = {
             "status": "stopped",
-            "output": seen.text(),
+            "output": partial(),
             "error": "Error: the user stopped the command",
         }
     except subprocess.TimeoutExpired:
         update = {
             "status": "timed out",
-            "output": seen.text(),
+            "output": partial(),
             "error": f"Error: command timed out after {timeout:g} seconds",
         }
     except Exception as e:
@@ -1452,8 +1502,8 @@ def _run_background(
         update["output"] = update.get("output", "") + note
     update["finished_at"] = time.monotonic()
     with _background_lock:
-        if task_id in _background_tasks:
-            _background_tasks[task_id].update(update)
+        task.update(update)
+        task["done"].set()
 
 
 def _prune_background() -> None:
@@ -1960,18 +2010,49 @@ def _searchable_text(path: Path) -> str | None:
         return None
 
 
-def _check_background_task(args: dict[str, Any], owner: str | None) -> str:
+def _check_background_task(args: dict[str, Any], context: ToolContext) -> str:
     task_id = args.get("task_id", "")
+    if not isinstance(task_id, str):
+        return ToolFailure("Error: task_id must be a string")
+    wait = args.get("wait_seconds", 0) if enabled("wait") else 0
+    if type(wait) not in (int, float) or not 0 <= wait <= _SHELL_MAX_TIMEOUT:
+        return ToolFailure(f"Error: wait_seconds must be a number from 0 to {_SHELL_MAX_TIMEOUT}")
     with _background_lock:
         _prune_background()
-        task = dict(_background_tasks[task_id]) if task_id in _background_tasks else None
-    if task is None or task.get("owner") != owner:
-        return ToolFailure(f"Error: task ID '{task_id}' not found")
+        job = _background_tasks.get(task_id)
+        if job is None or job.get("owner") != context.background_owner:
+            return ToolFailure(f"Error: task ID '{task_id}' not found")
 
+    # The worker needs the lock to publish its result. Cancelling this wait
+    # leaves the command's own stop event and execution deadline untouched.
+    if wait:
+        deadline = time.monotonic() + wait
+        done = job["done"]
+        while not done.is_set():
+            if context.stop is not None and context.stop.is_set():
+                return ToolStopped(f"Stopped waiting for task {task_id}.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done.wait(min(remaining, _STOP_POLL_SECONDS) if context.stop else remaining)
+    with _background_lock:
+        task = dict(job)
+    return format_background_status(task_id, task, _background_seconds(task))
+
+
+def format_background_status(task_id: str, task: dict[str, Any], seconds: float) -> str:
+    """The status lookup itself succeeds even when the underlying command failed."""
     status = task["status"]
     word = "for" if status == "running" else "after"
-    clock = f"{word} {_background_seconds(task):.1f}s"
-    res = f"Task {task_id} status: {status} {clock}\nCommand: {task['command']}\n"
+    res = f"Task {task_id} status: {status} {word} {seconds:.1f}s\n"
+    if enabled("wait"):
+        if status == "running":
+            res += f"Command timeout: {task['timeout']:g}s. Output: {task['output_chars']} chars."
+            return res
+        succeeded = status == "finished" and task.get("returncode") == 0
+        res += "Command succeeded.\n" if succeeded else "Command failed.\n"
+    else:
+        res += f"Command: {task['command']}\n"
     if status != "running":
         res += f"Output:\n{task['output']}\n"
         if task["error"]:

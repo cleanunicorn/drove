@@ -348,7 +348,9 @@ async def test_escape_stops_a_running_shell_command(tmp_path, monkeypatch):
 
 def start_background(cwd):
     result = tools_module._start_background("sleep 30", 60, cwd, None)
-    return result.rsplit(" ", 1)[1]
+    task_id = tools_module.launched_task(result)
+    assert task_id
+    return task_id
 
 
 @pytest.fixture

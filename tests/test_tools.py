@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -235,7 +236,8 @@ def test_background_task_output_is_capped(no_background_tasks) -> None:
     reply = execute_tool(
         "shell_execute", json.dumps({"command": "yes | head -c 500000", "background": True})
     )
-    task_id = reply.rsplit(" ", 1)[-1]
+    task_id = tools.launched_task(reply)
+    assert task_id
     deadline = time.monotonic() + 10
     while "status: running" in (status := execute_tool("check_background_task", _task(task_id))):
         assert time.monotonic() < deadline
@@ -248,6 +250,127 @@ def test_background_task_output_is_capped(no_background_tasks) -> None:
 
 def _task(task_id: str) -> str:
     return json.dumps({"task_id": task_id})
+
+
+def test_background_wait_is_opt_in(monkeypatch, no_background_tasks):
+    monkeypatch.delenv("DROVE_HARNESS_EXPERIMENTS", raising=False)
+    assert tools.background_definitions() is tools.TOOL_DEFINITIONS
+    no_background_tasks["job"] = {"status": "running", "started": time.monotonic(), "command": "x"}
+    check = '{"task_id":"job","wait_seconds":60}'
+    assert "Command: x" in execute_tool("check_background_task", check)
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "wait")
+    functions = {
+        item["function"]["name"]: item["function"] for item in tools.background_definitions()
+    }
+    props = functions["check_background_task"]["parameters"]["properties"]
+    assert props["wait_seconds"]["maximum"] == 600
+    assert "timeout" in functions["shell_execute"]["description"]
+    assert "wait_seconds" not in json.dumps(tools.TOOL_DEFINITIONS)
+
+
+def test_background_wait_wakes_on_completion_with_one_report(monkeypatch, no_background_tasks):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "wait")
+    now = 0.0
+    monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=lambda: now))
+    ready, finish = threading.Event(), threading.Event()
+
+    def build(command, timeout, emit, cwd, stop):
+        emit("building")
+        ready.set()
+        assert finish.wait(3)
+        emit("done")
+        return "building done", "", 0
+
+    monkeypatch.setattr(tools, "_run_streaming", build)
+    reply = execute_tool("shell_execute", '{"command":"build","background":true}')
+    task_id = tools.launched_task(reply)
+    assert ready.wait(2)
+    try:
+        assert "Command timeout: 30s" in reply
+        assert "8 chars" in execute_tool("check_background_task", _task(task_id))
+        done = no_background_tasks[task_id]["done"]
+        wait = done.wait
+
+        def finish_build(timeout):
+            nonlocal now
+            assert timeout == 60
+            now += 2
+            finish.set()
+            assert wait(2)
+            return True
+
+        monkeypatch.setattr(done, "wait", finish_build)
+        result = execute_tool(
+            "check_background_task", json.dumps({"task_id": task_id, "wait_seconds": 60})
+        )
+        assert "status: finished after 2.0s" in result
+        assert "Command succeeded." in result and "building done" in result
+        assert "Return code: 0" in result
+    finally:
+        finish.set()
+
+
+def test_background_wait_expiration_cancellation_and_owner(monkeypatch, no_background_tasks):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "wait")
+    job = no_background_tasks["job"] = dict(
+        status="running",
+        owner="a",
+        started=time.monotonic(),
+        timeout=30,
+        stop=threading.Event(),
+        done=threading.Event(),
+        output_chars=0,
+    )
+    args = '{"task_id":"job","wait_seconds":0.001}'
+    ctx = ToolContext(background_owner="a", stop=threading.Event())
+    assert "not found" in execute_tool("check_background_task", args)
+    assert "status: running" in execute_tool("check_background_task", args, context=ctx)
+
+    def cancel_wait(timeout):
+        assert timeout <= tools._STOP_POLL_SECONDS
+        ctx.stop.set()
+
+    monkeypatch.setattr(job["done"], "wait", cancel_wait)
+    result = execute_tool(
+        "check_background_task", '{"task_id":"job","wait_seconds":60}', context=ctx
+    )
+    assert isinstance(result, tools.ToolStopped)
+    assert job["status"] == "running" and not job["stop"].is_set()
+    job.update(status="finished", finished_at=time.monotonic() - 601)
+    assert "not found" in execute_tool("check_background_task", args, context=ctx)
+
+
+@pytest.mark.parametrize("seconds", [True, -1, 601, "5", float("nan")])
+def test_invalid_background_wait(monkeypatch, seconds):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "wait")
+    args = json.dumps({"task_id": "job", "wait_seconds": seconds})
+    result = execute_tool("check_background_task", args)
+    assert isinstance(result, ToolFailure) and "wait_seconds" in result
+
+
+@pytest.mark.parametrize("timed_out", [True, False])
+def test_background_wait_preserves_command_failure_and_tail(
+    monkeypatch, no_background_tasks, timed_out, tmp_path
+):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "wait")
+    monkeypatch.setattr(tools.tempfile, "tempdir", str(tmp_path))
+
+    def build(command, timeout, emit, cwd, stop):
+        if timed_out:
+            emit("x" * TOOL_OUTPUT_LIMIT)
+            emit("last diagnostic")
+            raise tools.subprocess.TimeoutExpired(command, timeout)
+        return "", "last diagnostic", 3
+
+    monkeypatch.setattr(tools, "_run_streaming", build)
+    launch = execute_tool("shell_execute", '{"command":"build","timeout":650,"background":true}')
+    assert "Command timeout: 600s" in launch
+    args = json.dumps({"task_id": tools.launched_task(launch), "wait_seconds": 2})
+    result = execute_tool("check_background_task", args)
+    assert not isinstance(result, ToolFailure)
+    assert "Command failed." in result and "last diagnostic" in result
+    assert ("status: timed out" if timed_out else "Return code: 3") in result
+    assert _within_cap(result)
 
 
 # ── Shell timeouts and process groups (AC1) ─────────────────────────────────────
@@ -353,7 +476,8 @@ def test_background_tasks_time_out_with_their_group(no_background_tasks) -> None
     reply = execute_tool(
         "shell_execute", json.dumps({"command": "sleep 30", "background": True, "timeout": 1})
     )
-    task_id = reply.rsplit(" ", 1)[-1]
+    task_id = tools.launched_task(reply)
+    assert task_id
     deadline = time.monotonic() + 5
     while "status: running" in (status := execute_tool("check_background_task", _task(task_id))):
         assert time.monotonic() < deadline
@@ -368,13 +492,14 @@ def test_stopping_background_tasks_kills_them_and_keeps_their_output(
     no_background_tasks, tmp_path: Path
 ) -> None:
     pid_file = tmp_path / "pid"
-    running = execute_tool(
+    launch = execute_tool(
         "shell_execute",
         json.dumps({"command": f"echo $$ > {pid_file}; echo before; sleep 30", "background": True}),
-    ).rsplit(" ", 1)[-1]
-    finished = execute_tool(
-        "shell_execute", json.dumps({"command": "echo done", "background": True})
-    ).rsplit(" ", 1)[-1]
+    )
+    running = tools.launched_task(launch)
+    launch = execute_tool("shell_execute", json.dumps({"command": "echo done", "background": True}))
+    finished = tools.launched_task(launch)
+    assert running and finished
     deadline = time.monotonic() + 5
     while not pid_file.exists() or "status: running" in execute_tool(
         "check_background_task", _task(finished)
@@ -909,7 +1034,7 @@ def test_shell_runs_in_the_approved_cwd(tmp_path, background):
         "shell_execute", json.dumps({"command": "pwd", "background": background}), context=context
     )
     if background:
-        task_id = result.rsplit(": ", 1)[1]
+        task_id = tools.launched_task(result)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             result = execute_tool("check_background_task", json.dumps({"task_id": task_id}))
@@ -1300,7 +1425,7 @@ def test_shell_execute_workdir_runs_in_resolved_subdirectory(
         context=ctx,
     )
     if background:
-        task_id = res.rsplit(": ", 1)[1]
+        task_id = tools.launched_task(res)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             res = execute_tool("check_background_task", json.dumps({"task_id": task_id}))

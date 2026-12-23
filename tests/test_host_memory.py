@@ -94,6 +94,29 @@ def test_held_weights_are_a_lower_bound(
     assert host_memory.held_weight_bytes(profile, settings, vram * GIB) == expected * GIB
 
 
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({"cpu_moe": True}, 32),
+        ({"n_cpu_moe": 40}, 32),
+        ({"cpu_moe": True, "spec_type": "draft-mtp"}, 40),
+        ({"n_gpu_layers": 0}, 40),
+        ({"n_gpu_layers": 0, "spec_type": "draft-mtp"}, 50),
+    ],
+)
+def test_mtp_layers_count_only_when_they_are_used(settings: dict[str, Any], expected: int) -> None:
+    """The last block is an MTP layer, which llama-server skips unless it drafts with it."""
+    model = GGUFModelProfile(
+        metadata=ModelMetadata(
+            architecture="x", expert_count=64, block_count=5, nextn_predict_layers=1
+        ),
+        total_bytes=50 * GIB,
+        expert_bytes=40 * GIB,
+        expert_block_bytes=tuple((i, 8 * GIB) for i in range(5)),
+    )
+    assert host_memory.held_weight_bytes(model, settings, 10 * GIB) == expected * GIB
+
+
 def test_unscanned_experts_are_not_guessed() -> None:
     moe = GGUFModelProfile(
         metadata=ModelMetadata(architecture="x", expert_count=64), total_bytes=36 * GIB

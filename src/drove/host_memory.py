@@ -59,6 +59,13 @@ def held_weight_bytes(profile: GGUFModelProfile, settings: Mapping[str, Any], vr
     weights = (
         profile.total_bytes if settings.get("lazy_mode") == "off" else profile.active_weight_bytes
     )
+    experts = profile.expert_block_bytes
+    mtp = profile.metadata.nextn_predict_layers
+    if mtp and "draft-mtp" not in str(settings.get("spec_type")):
+        # llama-server skips the MTP layers, the last blocks, when it does not use them.
+        blocks = profile.metadata.block_count or mtp
+        weights = weights * (blocks - mtp) // blocks
+        experts = tuple(item for item in experts if item[0] < blocks - mtp)
     if settings.get("n_gpu_layers") == 0 or settings.get("device") == "none":
         vram = 0
     held = weights - vram
@@ -67,9 +74,9 @@ def held_weight_bytes(profile: GGUFModelProfile, settings: Mapping[str, Any], vr
     if profile.expert_bytes and all(item == _PLE_OVERRIDE for item in overrides):
         cutoff = settings.get("n_cpu_moe")
         if settings.get("cpu_moe"):
-            held = max(held, profile.routed_expert_bytes)
+            held = max(held, sum(size for _, size in experts))
         elif isinstance(cutoff, int):
-            held = max(held, sum(size for i, size in profile.expert_block_bytes if i < cutoff))
+            held = max(held, sum(size for i, size in experts if i < cutoff))
     return max(0, held)
 
 

@@ -1092,10 +1092,10 @@ starting over:
   tools and reasoning settings, because the server then only has to process the request
   for the summary and not the whole conversation again. It cannot run a tool there. The
   reply is limited to about 7,000 tokens, up to 4,000 of them reasoning. If less than
-  about 5,000 tokens are free, the context length is unknown, or the reply is cut off or
-  contains a tool call, chat sends a separate request instead. That one, which other
-  endpoints always get, has no tool definitions and clips long tool output and
-  arguments, so it fits even when the context is nearly full.
+  about 5,000 tokens are free, the context length is unknown, or that request fails, is
+  cut off or answers with a tool call, chat sends a separate request instead. That one,
+  which other endpoints always get, has no tool definitions and clips long tool output
+  and arguments, so it fits even when the context is nearly full.
 - **`/compact tools`** keeps every message but replaces the output of all except the
   two most recent tool results with a short placeholder. The reasoning before the last
   replaced result is no longer sent either. It makes no model request,

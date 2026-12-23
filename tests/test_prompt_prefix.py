@@ -55,7 +55,7 @@ def read(path: str, *, used: int = 1000) -> Reply:
 class Server:
     """An OpenAI-compatible endpoint that records requests and plays back replies."""
 
-    def __init__(self, *replies: Reply | httpx.Response) -> None:
+    def __init__(self, *replies: Reply | httpx.Response | httpx.HTTPError) -> None:
         self.replies = list(replies)
         self.requests: list[dict[str, Any]] = []
 
@@ -67,6 +67,8 @@ class Server:
         reply = self.replies.pop(0)
         if isinstance(reply, httpx.Response):
             return reply
+        if isinstance(reply, httpx.HTTPError):
+            raise reply
         number = len(self.requests)
         deltas: list[dict[str, Any]] = [{"reasoning_content": f"thought {number}"}]
         if "text" in reply:
@@ -310,8 +312,10 @@ async def test_plan_mode_keeps_its_note_in_the_summary_request(connect: Connect)
             400, json={"error": {"type": "exceed_context_size_error", "message": "too long"}}
         ),
         httpx.Response(500, json={"error": {"message": "template error"}}),
+        httpx.ReadTimeout("no reply yet"),
+        httpx.RemoteProtocolError("the server was killed"),
     ],
-    ids=["cut-off", "call-as-text", "call", "empty", "too-long", "error"],
+    ids=["cut-off", "call-as-text", "call", "empty", "too-long", "error", "timeout", "lost"],
 )
 async def test_an_unusable_summary_is_asked_for_separately(connect: Connect, rejected):
     server = Server(answer("Hello."), rejected, answer("gist"))

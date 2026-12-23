@@ -11,6 +11,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+import httpx
+
 from drove.chat_images import payload_messages, referenced_assets
 from drove.chat_models import fetch_context_length
 from drove.compaction import (
@@ -734,8 +736,10 @@ class AgentLoop:
             try:
                 async with aclosing(stream(request, cached_options=cached_options)) as events:
                     summary = await AgentLoop.collect_summary(events, set_context)
-            except RuntimeError, ValueError:
-                pass  # Rejected, for example as too long, or cut off, or a tool call.
+            except httpx.HTTPError, RuntimeError, ValueError:
+                # Rejected, for example as too long, or cut off, or a tool call. A lost
+                # connection or a timeout too: the shorter request may still get through.
+                pass
             else:
                 if summary and not is_tool_call_text(summary):
                     return summary

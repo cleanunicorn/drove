@@ -249,7 +249,8 @@ and which programs use the most, by name.
 - The need is a lower bound: experts kept in RAM by `cpu_moe` or `n_cpu_moe`, or
   whatever exceeds the GPU memory. The KV cache and `cache_ram` are not counted.
 - Free swap counts as available. The check runs after other models were evicted
-  to make room, and is skipped when either number is unknown.
+  to make room, and is skipped when either number is unknown, or when `--rpc` in
+  `extra_args` puts part of the model on other machines.
 
 To start such a model anyway, run `drove config memory_check false`.
 

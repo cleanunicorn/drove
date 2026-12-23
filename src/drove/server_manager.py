@@ -1064,6 +1064,8 @@ class ServerManager:
         settings = raw_llama_tuning_overrides(cmd[1:])
         if not host_memory.holds_weights(settings):
             return
+        if any(arg.partition("=")[0] == "--rpc" for arg in cmd):
+            return  # other machines take part of the weights, and drove cannot tell how much
         most = _estimate_model_memory(model_path, model_cfg, self._config.models_dir)
         refusal = await asyncio.to_thread(self._host_shortage, model_path, settings, cmd[0], most)
         if refusal is not None:

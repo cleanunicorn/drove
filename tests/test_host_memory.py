@@ -238,6 +238,7 @@ async def test_a_start_that_cannot_fit_is_refused_before_it_runs(host: _Host) ->
         "turned off",
         "mapped",
         "raw mmap flag",
+        "other machines",
         "not linux",
         "gpu",
         "no devices",
@@ -257,6 +258,11 @@ async def test_a_start_that_may_fit_is_not_refused(host: _Host, case: str) -> No
             host.sidecar.write_text(
                 'load_mode = "dio"\ncpu_moe = true\nextra_args = ["--load-mode", "mmap"]\n'
             )
+        case "other machines":
+            host.sidecar.write_text(
+                'load_mode = "dio"\nextra_args = ["--rpc", "192.0.2.1:50052"]\n'
+            )
+            host.available = 20
         case "not linux":
             host.manager._hardware = HardwareProfile("Darwin", "arm64", 60 * GIB)
         case "gpu":  # one that only the runtime knows about

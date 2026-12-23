@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A `write_file` call without `content` is refused instead of emptying the file.
+
 ## v0.55.2 (2026-12-23)
 
 ### Changed

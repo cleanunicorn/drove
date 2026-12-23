@@ -873,7 +873,12 @@ def resolve_edited_path(name: str, arguments: str, cwd: Path) -> Path | None:
 
 def _write_file(args: dict[str, Any], context: ToolContext) -> str:
     path = _path_arg(args, context, "")
-    content = args.get("content", "")
+    if "content" not in args:
+        # Never guess: an empty string here would wipe an existing file.
+        return ToolFailure(
+            'Error: content is missing. Nothing was written. Pass "" to write an empty file.'
+        )
+    content = args["content"]
     if not isinstance(content, str):
         return ToolFailure("Error: content must be a string")
 

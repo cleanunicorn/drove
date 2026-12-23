@@ -67,17 +67,22 @@ from drove.model_store import (
 )
 from drove.runtimes import clef_head, diagnostic_binary, lease, resolve_binary
 from drove.startup_errors import (
+    LOG_HINT,
     MODEL,
+    OUT_OF_MEMORY,
     BackendStartupError,
     BackendStartupTimeout,
     StartupDiagnosis,
     diagnose_startup_failure,
+    lost_backend_message,
 )
 
 logger = logging.getLogger(__name__)
 
 HEALTH_CHECK_INTERVAL = 0.5  # seconds between health poll attempts
 STOP_TIMEOUT_SECONDS = 10.0
+# How long to wait for a backend that dropped a request to turn out to be dead.
+_EXIT_WAIT_SECONDS = 2.0
 # An MLX worker writes its whole KV cache (tens of GB for a large model with a
 # long context) while it shuts down, so it gets far longer before SIGKILL.
 MLX_STOP_TIMEOUT_SECONDS = 120.0
@@ -219,6 +224,29 @@ class LoadedContext:
             return False
 
 
+def _oom_kill_count() -> int:
+    """Processes the Linux kernel has OOM-killed since boot (0 when unknown)."""
+    try:
+        for line in Path("/proc/vmstat").read_text().splitlines():
+            if line.startswith("oom_kill "):
+                return int(line.split()[1])
+    except OSError, ValueError:
+        pass
+    return 0
+
+
+def _is_exiting(pid: int) -> bool:
+    """Whether the kernel has torn down *pid*'s memory but not finished its exit.
+
+    A killed backend can take many seconds to release its GPU, so its exit
+    status arrives long after its connections have dropped.
+    """
+    try:
+        return Path(f"/proc/{pid}/statm").read_text().split()[0] == "0"
+    except OSError, IndexError:
+        return False
+
+
 class _ModelInstance:
     """State for a single running llama-server process."""
 
@@ -242,6 +270,8 @@ class _ModelInstance:
         self.config_mtimes = config_mtimes  # (per-model mtime, global mtime) at startup
         self.context_length: int | None = None  # per request, reported by llama-server
         self.needs_restart: bool = False
+        self.stopping: bool = False  # drove itself is ending the process
+        self._oom_kills_at_start = _oom_kill_count()
         self.est_memory_bytes: int = 0
         self.loaded_at: float = time.time()
         self.last_request_time: float = time.monotonic()
@@ -275,6 +305,16 @@ class _ModelInstance:
     @property
     def is_running(self) -> bool:
         return self.process.returncode is None
+
+    @property
+    def out_of_memory(self) -> bool:
+        """Whether the kernel's OOM killer appears to have ended this backend."""
+        code = self.process.returncode
+        # uv reports its worker's SIGKILL as 128 + 9.
+        killed = code in (-signal.SIGKILL, 128 + signal.SIGKILL) or (
+            code is None and _is_exiting(self.process.pid)
+        )
+        return killed and not self.stopping and _oom_kill_count() > self._oom_kills_at_start
 
     @property
     def idle_seconds(self) -> float:
@@ -502,6 +542,32 @@ class ServerManager:
         if inst:
             inst.active_requests = max(0, inst.active_requests - 1)
             inst.last_request_time = time.monotonic()
+
+    async def lost_backend_message(self, model_name: str, slot: object | None) -> str:
+        """Explain why the backend holding *slot* dropped a request (client-safe)."""
+        diagnosis = None
+        if isinstance(slot, _ModelInstance):
+            # The connection drops slightly before the process can be reaped.
+            deadline = time.monotonic() + _EXIT_WAIT_SECONDS
+            while (
+                slot.is_running
+                and not _is_exiting(slot.process.pid)
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.05)
+            if slot.out_of_memory:
+                diagnosis = OUT_OF_MEMORY
+            elif slot.stopping:
+                diagnosis = StartupDiagnosis("drove unloaded it", "Send the request again.")
+            elif not slot.is_running or _is_exiting(slot.process.pid):
+                diagnosis = StartupDiagnosis("the backend exited unexpectedly", LOG_HINT)
+            logger.error(
+                "Backend for model=%s dropped a request (exit code %s): %s",
+                model_name,
+                slot.process.returncode,
+                diagnosis.reason if diagnosis else "connection lost",
+            )
+        return lost_backend_message(model_name, diagnosis)
 
     async def ensure_running(self, model_name: str, *, claim: bool = False) -> object | None:
         """Ensure llama-server is running for the requested model.
@@ -1001,6 +1067,8 @@ class ServerManager:
             raise
 
     async def _terminate(self, inst: _ModelInstance, *, save_cache: bool = True) -> None:
+        if inst.is_running and not _is_exiting(inst.process.pid):
+            inst.stopping = True
         stop_timeout = _stop_timeout(inst)
         if inst.process_group:
             # uv supervises the Python worker. Signal its isolated process group,
@@ -1056,7 +1124,11 @@ class ServerManager:
                     stderr = inst.stderr_text
                     exited = BackendStartupError(
                         "Model server exited unexpectedly during startup",
-                        diagnosis=diagnose_startup_failure(stderr),
+                        diagnosis=(
+                            OUT_OF_MEMORY
+                            if inst.out_of_memory
+                            else diagnose_startup_failure(stderr)
+                        ),
                     )
                     if stderr:
                         exited.add_note(f"stderr: {stderr}")

@@ -156,13 +156,14 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 	claimID := newClaimID()
 
 	var releaseOnce sync.Once
-	release := func(req ReleaseRequest) {
+	release := func(req ReleaseRequest) (message string) {
 		releaseOnce.Do(func() {
 			req.ClaimID = claimID
 			req.Endpoint = path
 			req.Method = r.Method
-			_ = h.control.Release(req)
+			message, _ = h.control.Release(req)
 		})
+		return message
 	}
 
 	claim, err := h.control.Claim(r.Context(), ClaimRequest{
@@ -257,8 +258,13 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		settled = true
-		release(ReleaseRequest{Error: true})
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("Upstream error: %v", err))
+		reason := release(ReleaseRequest{Error: true})
+		detail := fmt.Sprintf("Upstream error: %v", err)
+		var netErr net.Error
+		if reason != "" && !(errors.As(err, &netErr) && netErr.Timeout()) {
+			detail = fmt.Sprintf("%s (%s)", reason, detail)
+		}
+		writeJSONError(w, http.StatusBadGateway, detail)
 		return
 	}
 	defer resp.Body.Close()
@@ -343,10 +349,25 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 
 	if streamErr {
 		settled = true
-		release(ReleaseRequest{
+		reason := release(ReleaseRequest{
 			Error:          true,
 			ResponseStatus: resp.StatusCode,
 		})
+		// Returning normally would end the response as if it were complete.
+		if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+			panic(http.ErrAbortHandler)
+		}
+		if reason == "" {
+			reason = "Lost the connection to the model before it finished replying."
+		}
+		event, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"message": reason, "type": "server_error", "code": http.StatusBadGateway},
+		})
+		// The blank line ends any event the backend left half-written.
+		_, _ = fmt.Fprintf(w, "\n\ndata: %s\n\n", event)
+		if canFlush {
+			flusher.Flush()
+		}
 		return
 	}
 

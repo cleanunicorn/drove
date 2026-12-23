@@ -28,6 +28,7 @@ type fakeControl struct {
 	claimStatus  int
 	claimErrBody string
 	claimDelay   time.Duration
+	releaseMsg   string
 
 	claims   []ClaimRequest
 	releases []ReleaseRequest
@@ -117,7 +118,7 @@ func (f *fakeControl) server(t *testing.T, expectedToken string) *httptest.Serve
 			f.mu.Unlock()
 
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"released":true}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"released": true, "message": f.releaseMsg})
 		default:
 			http.NotFound(w, r)
 		}
@@ -624,6 +625,65 @@ func TestMidStreamDisconnectMarksAbandoned(t *testing.T) {
 	releases := waitForReleases(t, ctrl, 1)
 	if !releases[0].Abandoned || releases[0].Error {
 		t.Fatalf("mid-stream disconnect release = %+v, want Abandoned=true Error=false", releases[0])
+	}
+}
+
+// dyingBackend sends headers and a partial body, then drops the connection.
+func dyingBackend(contentType, partial string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if partial != "" {
+			w.Header().Set("Content-Type", contentType)
+			_, _ = io.WriteString(w, partial)
+			w.(http.Flusher).Flush()
+		}
+		panic(http.ErrAbortHandler)
+	}))
+}
+
+func TestBackendDeathIsReportedToClient(t *testing.T) {
+	const reason = "the system ran out of memory"
+	for _, tc := range []struct{ name, contentType, partial string }{
+		{"event stream", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"con"},
+		{"plain body", "application/json", "{\"choices\":"},
+		{"before headers", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := dyingBackend(tc.contentType, tc.partial)
+			defer backend.Close()
+			ctrl := newFakeControl(backend.URL)
+			ctrl.releaseMsg = reason
+			ctrlSrv := ctrl.server(t, "")
+			defer ctrlSrv.Close()
+			proxySrv := httptest.NewServer(NewHandler(Options{Control: NewHTTPControlClient(ctrlSrv.URL, "")}))
+			defer proxySrv.Close()
+
+			resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m"}`))
+			if err != nil {
+				t.Fatalf("POST failed: %v", err)
+			}
+			defer resp.Body.Close()
+			body, readErr := io.ReadAll(resp.Body)
+
+			switch tc.name {
+			case "event stream":
+				want := tc.partial + "\n\ndata: {\"error\":{\"code\":502,\"message\":\"" + reason + "\",\"type\":\"server_error\"}}\n\n"
+				if readErr != nil || string(body) != want {
+					t.Fatalf("body = %q (err %v), want %q", body, readErr, want)
+				}
+			case "plain body":
+				if readErr == nil {
+					t.Fatalf("cut-off body %q read as complete", body)
+				}
+			case "before headers":
+				if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), reason) {
+					t.Fatalf("got HTTP %d %q", resp.StatusCode, body)
+				}
+			}
+			if releases := waitForReleases(t, ctrl, 1); !releases[0].Error {
+				t.Fatalf("release = %+v, want Error", releases[0])
+			}
+		})
 	}
 }
 

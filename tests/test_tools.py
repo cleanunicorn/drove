@@ -876,6 +876,34 @@ def test_stopping_reaches_a_command_before_and_just_after_its_hand_over(
     assert "status: stopped" in _wait_for(task_id)
 
 
+@pytest.mark.parametrize(
+    ("command", "end", "blocked"),
+    [
+        ("sleep 41", {"stop": True}, True),
+        ("sleep 0.3; exit 1", {"wait": 5}, True),
+        ("sleep 0.3", {"wait": 5}, False),
+    ],
+)
+def test_the_same_failure_is_not_handed_over_forever(
+    tmp_path, monkeypatch, quick_hand_over, command: str, end: dict, blocked: bool
+) -> None:
+    monkeypatch.setattr(tools, "_HAND_OVER_SECONDS", 0.1)
+    guard = tools.ToolLoopGuard()
+
+    def call(name: str, arguments: str) -> str:
+        assert guard.check(name, arguments) is None
+        result = execute_tool(name, arguments, context=ToolContext(cwd=tmp_path))
+        guard.record(name, arguments, failed=isinstance(result, ToolFailure), result=result)
+        return result
+
+    command = json.dumps({"command": command, "timeout": 30})
+    for _ in range(guard.MAX_IDENTICAL_FAILURES):
+        task_id = tools.launched_task(call("shell_execute", command))
+        call("check_background_task", _task(task_id))  # it still runs, which decides nothing
+        call("check_background_task", json.dumps({"task_id": task_id, **end}))
+    assert (guard.check("shell_execute", command) is not None) == blocked
+
+
 def test_the_description_states_the_hand_over_time() -> None:
     shell = next(
         d["function"] for d in tools.TOOL_DEFINITIONS if d["function"]["name"] == "shell_execute"

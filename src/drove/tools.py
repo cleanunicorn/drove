@@ -581,6 +581,8 @@ class ToolLoopGuard:
         self._last_output: str | None = None
         self._streak = 0
         self._busy = 0
+        # Commands that outlasted their call, by task ID.
+        self._handed_over: dict[str, tuple[str, str]] = {}
 
     @staticmethod
     def _normalize(arguments: str) -> str:
@@ -657,6 +659,19 @@ class ToolLoopGuard:
             self._streak = 1
         self._last_sig = sig
         self._last_output = result
+        if name == "shell_execute" and "\n" in result and (task_id := launched_task(result)):
+            # Handed over: a launch that the model asked for returns the ID alone. It may change
+            # anything, so other calls can be tried again. Whether it failed itself shows once
+            # its end is read. Without that, the same hang could be started forever.
+            self._handed_over[task_id] = sig
+            self._failures = {sig: fails} if (fails := self._failures.get(sig)) else {}
+            self._read_counts.clear()
+            return
+        checked = checked_task(name, arguments) or ""
+        ended = not result.startswith(f"Task {checked} status: running")
+        if checked in self._handed_over and ended:
+            name, sig = "shell_execute", self._handed_over.pop(checked)
+            failed = not result.endswith("\nReturn code: 0\n")
         if failed:
             self._failures[sig] = self._failures.get(sig, 0) + 1
         else:

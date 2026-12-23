@@ -103,8 +103,12 @@ MIN_SUMMARY_REASONING_TOKENS = 1024
 # For the prompt itself, the template around it, and an estimate that is a little too low.
 SUMMARY_MARGIN_TOKENS = 768
 # A tool call written as text, which is what llama-server returns with tool_choice "none".
+# Taking one for the summary would replace the conversation with it, while rejecting a real
+# summary only costs a second request, so an example of a call in a summary counts too.
 _CALL_TEXT = re.compile(
-    r"^\s*(?:<tool_call|<function=|<invoke\b|<\|tool_call|<｜tool|\[TOOL_CALLS\])"
+    r"<tool_call>\s*[{<]"
+    r"|^[ \t]*(?:<tool_call|<function=|<invoke\b|<\|tool_call|<｜tool|\[TOOL_CALLS\])"
+    r"|^[ \t]*\{\s*\"name\"\s*:\s*\"[^\"]*\"\s*,\s*\"(?:arguments|parameters)\"\s*:"
     r"|\A\s*\{\s*\"name\"\s*:",
     re.MULTILINE,
 )

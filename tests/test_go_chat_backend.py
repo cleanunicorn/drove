@@ -412,7 +412,7 @@ async def test_stall_pauses_queued_prompts(running, tmp_path, monkeypatch):
         if requests == 1:
             started.set()
             await release.wait()
-        if requests <= 3:
+        if requests <= 2:
             for i in range(13):
                 yield dict(
                     kind="tool_call", index=i, id=str(i), name="read_file", arguments='{"path":"a"}'
@@ -428,12 +428,12 @@ async def test_stall_pauses_queued_prompts(running, tmp_path, monkeypatch):
         await chat.handle({"Kind": "submit", "Value": "follow-up"})
         release.set()
         await idle(chat)
-        assert requests == 3 and chat._queue_paused
+        assert requests == 2 and chat._queue_paused
         assert notifications == ["paused"]
         assert chat._last_reply_outcome == "Paused"
         await chat.handle({"Kind": "resume"})
         await idle(chat)
-        assert requests == 4 and not chat._queue
+        assert requests == 3 and not chat._queue
 
 
 async def test_permission_dialog_stale_answers_and_new_conversation_reset(running):

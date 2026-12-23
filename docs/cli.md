@@ -31,6 +31,7 @@ the command; subcommand options follow it.
 | `drove models delete NAME` | Remove local model files and config | `-y, --yes` |
 | `drove integrate AGENT [MODEL…]` | Configure pi, opencode, or Kilo Code | `-d, --default`, `-n, --dry-run`, `--remove` |
 | `drove sessions export ID` | Export a saved chat to Markdown or HTML | `-o, --output`, `-f, --format md\|html`, `-m, --model`, `--force` |
+| `drove sessions audit` | Summarize token, KV-cache, compaction and loop efficiency across recent sessions | `-n, --last N`, `-m, --model`, `--json` |
 | `drove observe` | Browse request logs in a TUI | `-m, --model` |
 | `drove upgrade` | Update the installed drove tool to the latest `main` ([details](./operations.md#upgrade-drove)) | `--ref`, `--repo`, `--extras`, `-f, --force`, `-n, --dry-run` |
 | `drove observe web` | Serve the request log web UI | `--host`, `--port` (default `127.0.0.1:8877`) |
@@ -682,8 +683,9 @@ tool output limit below. Commands run line-buffered (Python through
 `PYTHONUNBUFFERED`, C programs through coreutils `stdbuf` where it is installed, so
 not on macOS), which streams most output without a terminal; programs with their own
 buffering may still print only when they exit. Several calls in one reply run in the
-order the model wrote them, except neighbouring read-only calls (`read_file`,
-`list_files`, `search_files` and `explore_codebase`) that need no approval: those run
+order the model wrote them, except neighbouring read/status calls (`read_file`,
+`list_files`, `search_files`, `explore_codebase`, `fetch_url` and non-stopping
+`check_background_task`) that need no approval: those run
 at the same time under one **N in parallel** row, which counts the finished and running
 calls. A small bar on each call compares its run time with the longest in the group;
 terminals below about 50 columns leave the bars out. Press Enter on the group row, or
@@ -886,11 +888,12 @@ supports regex matches with surrounding lines and respects Git ignore rules.
 For batches of files, Drove can use ripgrep (`rg`) to find candidates. Python
 handles unsupported patterns and formats the matches.
 
-Shell timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
+Foreground shell timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
 anything still running in it when the command ends or times out is killed: use
-`"background": true` for long-running jobs. At most four background tasks run at once
-under the same timeout; their results stay available to `check_background_task` for ten
-minutes. Esc kills those the current turn started. Pressing Esc twice quickly, quitting
+`"background": true` for long-running jobs (timeout 1–3600 seconds, default 600). At most four background tasks run at once;
+their results stay available to `check_background_task` for one hour (up to 64 finished tasks).
+`check_background_task` can wait up to 120 seconds (`wait_seconds`) with live tail output while running,
+or terminate a running task (`stop=true`). Esc kills those the current turn started. Pressing Esc twice quickly, quitting
 the chat, and Ctrl+C in `drove chat -p` kill every running background task;
 `check_background_task` then reports it as `stopped`, with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.

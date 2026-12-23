@@ -896,6 +896,57 @@ def test_explore_codebase_error_returns_tool_failure_without_crashing_parent(env
     assert result.stdout == "Recovered after explore failure.\n"
 
 
+def test_explore_codebase_sets_low_effort_and_disables_prompt_cache_locally(env) -> None:
+    seen_opts: list[dict] = []
+    calls = 0
+
+    async def capture_stream(**kw):
+        nonlocal calls
+        calls += 1
+        seen_opts.append(dict(kw.get("request_options") or {}))
+        if calls == 1:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "p1",
+                "name": "explore_codebase",
+                "arguments": json.dumps({"question": "Where is main?"}),
+            }
+            return
+        yield {"kind": "content", "chunk": "Done."}
+
+    result = _invoke(env, capture_stream, "m", "-p", "find main")
+    assert result.exit_code == 0, result.stderr
+    assert len(seen_opts) >= 2
+    child_opts = seen_opts[1]
+    assert child_opts.get("cache_prompt") is False
+    assert child_opts.get("reasoning_effort") == "low"
+    assert result.stdout == "Done.\n"
+
+
+def test_kv_cache_timings_are_persisted_on_assistant_progress(env) -> None:
+    async def timed_stream(**kw):
+        yield {"kind": "content", "chunk": "Cached reply."}
+        yield {"kind": "usage", "usage": {"prompt_tokens": 2000, "completion_tokens": 20}}
+        yield {
+            "kind": "timings",
+            "timings": {
+                "prompt_per_second": 300.0,
+                "predicted_per_second": 50.0,
+                "cache_n": 1800,
+                "prompt_n": 200,
+            },
+        }
+
+    result = _invoke(env, timed_stream, "m", "-p", "hi")
+    assert result.exit_code == 0, result.stderr
+    saved = latest_session(env["sessions"], "m")
+    assert saved is not None
+    asst = next(m for m in saved.messages if m["role"] == "assistant")
+    assert asst["progress"]["cache_n"] == 1800
+    assert asst["progress"]["prompt_n"] == 200
+
+
 def test_empty_reply_after_tool_retries_once_and_recovers(env) -> None:
     stream = FakeStream(
         _call("list_files", {"path": "."}),
@@ -1130,7 +1181,7 @@ def test_stalled_reads_pause_with_progress(env, json_mode):
     from scripts.replay_progress import replay
 
     (env["work"] / "a").write_text("x" * 300)
-    stream = FakeStream(*[_call("read_file", {"path": "a"}, str(i)) for i in range(37)])
+    stream = FakeStream(*[_call("read_file", {"path": "a"}, str(i)) for i in range(11)])
     flags = ["--json"] if json_mode else []
     result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "read", *flags)
     assert result.exit_code == 1, result.stderr
@@ -1142,10 +1193,10 @@ def test_stalled_reads_pause_with_progress(env, json_mode):
         assert event["session_id"] == saved.id
         assert "Paused" in event["reply"] == event["error"]
     assert "Unchanged" in outgoing_messages(stream.requests[2])[-1]["content"]
-    assert "Recovery checkpoint" in outgoing_messages(stream.requests[13])[-1]["content"]
-    assert saved.messages[-1]["progress"]["duplicate_reads"] == 36
+    assert "Recovery checkpoint" in outgoing_messages(stream.requests[6])[-1]["content"]
+    assert saved.messages[-1]["progress"]["duplicate_reads"] == 10
     assert replay(saved.to_dict()) == dict(
-        session=saved.id, calls=37, missing=0, duplicates=36, first_checkpoint=13
+        session=saved.id, calls=11, missing=0, duplicates=10, first_checkpoint=6
     )
 
 

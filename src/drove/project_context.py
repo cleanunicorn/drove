@@ -40,9 +40,15 @@ CODING_GUIDELINES = "\n".join(
         "",
         (
             "- Locate before reading: prefer `search_files` (regex/text with line numbers),"
-            " `list_files`, and `read_file` (with `start_line`/`end_line`) over `shell_execute`"
-            " (`rg`/`grep`/`find`/`cat`), and batch independent read-only calls in one turn to"
-            " avoid redundant round-trips."
+            " `list_files`, `read_file` (with `start_line`/`end_line`), and `fetch_url` over"
+            " `shell_execute` (`rg`/`grep`/`find`/`cat`/`sed -n`), and batch independent"
+            " read-only calls (reads, searches, fetches) in one turn to avoid redundant"
+            " round-trips."
+        ),
+        (
+            "- Wait cleanly on background jobs: use `check_background_task` with `wait_seconds`"
+            " instead of running `sleep` loops in `shell_execute`, and never re-poll a task ID"
+            " whose status is already finished, stopped, or timed out."
         ),
         (
             "- Read before editing: always inspect the relevant lines of an existing file with"

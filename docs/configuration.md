@@ -92,6 +92,8 @@ not the example budget in the next section.
 | `chat_coding_prompt` | `true` | Include coding guidelines in chat and ACP. Override with `--coding-prompt` or `--no-coding-prompt` in interactive or headless chat. |
 | `chat_command_groups` | `{}` | Opt into [exact command groups](cli.md#chat-controls) for a trusted directory on local endpoints. Available groups are `git`, `ruff` and `pytest`. |
 | `chat_ruff_check` | `false` | After Python edits in chat or ACP, run Ruff from PATH with isolated settings. Return diagnostics to the model without applying fixes. |
+| `chat_adaptive_reasoning` | `false` | Automatically vary `reasoning_effort` per tool-loop step (`low` after read-only batches, `high` after failures or recovery checkpoints) unless an explicit reasoning preference is set. |
+| `chat_reasoning_budget` | `0` | Optional local llama-server `reasoning_budget` cap (`0` disables; ignored on remote endpoints or when explicit reasoning overrides are set). |
 | `chat_permissions` | `ask` | What each interactive `drove chat` conversation starts with: `ask` before tool calls that need approval, or `allow-all` to run every tool call without asking — see [Chat controls](cli.md#chat-controls) |
 | `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |
 | `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` (and its chat commands and skills) in `drove chat`, keyed by git root: `"always"` or `"never"` |

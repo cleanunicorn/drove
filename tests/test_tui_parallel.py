@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+import time
 
 from drove.sessions import load_session
 from drove.tui.widgets import ToolCallEntry, batch_state, batch_title
@@ -219,3 +220,61 @@ async def test_cd_command_shows_its_directory_when_asking_live_and_resumed(tmp_p
         assert live.startswith("$ make (in ")
         await app._load_session(load_session(next(tmp_path.rglob("*.json"))))
         assert chat_tools(app)[0]._target() == live
+
+
+async def test_approved_fetch_and_background_checks_run_in_parallel(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    both = threading.Barrier(2, timeout=5)
+    stream = replying(
+        ("fetch_url", {"url": "https://example.com/a"}),
+        ("check_background_task", {"task_id": "t1", "wait_seconds": 1}),
+    )
+
+    def execute(name, arguments, **kwargs):
+        both.wait()
+        return f"ok {name}"
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr(app, "_skip_permissions", True)
+    monkeypatch.setattr("drove.tui.execute_tool", execute)
+    async with running(app):
+        app._start_turn("go")
+        await idle(app)
+        outputs = [m["content"] for m in stream.requests[1] if m["role"] == "tool"]
+        assert outputs == ["ok fetch_url", "ok check_background_task"]
+        saved = load_session(next(tmp_path.rglob("*.json")))
+        runs = next(m for m in saved.messages if "tool_calls" in m)["tool_runs"]
+        assert [run.get("batch") for run in runs] == [1, 1]
+
+
+async def test_check_background_task_stop_does_not_parallelize(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    order: list[str] = []
+    active = 0
+    overlap = False
+    stream = replying(
+        ("check_background_task", {"task_id": "t1", "stop": True}),
+        ("read_file", {"path": "a.py"}),
+    )
+
+    def execute(name, arguments, **kwargs):
+        nonlocal active, overlap
+        active += 1
+        if active > 1:
+            overlap = True
+        order.append(name)
+        time.sleep(0.05)
+        active -= 1
+        return "ok"
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr(app, "_skip_permissions", True)
+    monkeypatch.setattr("drove.tui.execute_tool", execute)
+    async with running(app):
+        app._start_turn("go")
+        await idle(app)
+        saved = load_session(next(tmp_path.rglob("*.json")))
+        runs = next(m for m in saved.messages if "tool_calls" in m)["tool_runs"]
+        assert [run.get("batch") for run in runs] == [None, None]
+    assert order == ["check_background_task", "read_file"]
+    assert not overlap

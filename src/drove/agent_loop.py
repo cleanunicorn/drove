@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import json
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -26,11 +27,11 @@ from drove.compaction import (
     turn_summary_span,
     worth_summarising,
 )
-from drove.progress import TurnProgress, adaptive_options
+from drove.progress import PROGRESS_MAX_STALLS, TurnProgress, adaptive_options
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.snapshots import SnapshotStore
 from drove.tool_policy import (
-    READ_TOOLS,
+    PARALLEL_TOOLS,
     WRITE_TOOLS,
     Decision,
     Grant,
@@ -97,6 +98,8 @@ class AgentRun:
     skip_permissions: bool = False
     accept_edits: bool = False
     ruff_check: bool = False
+    adaptive_reasoning: bool = False
+    reasoning_budget: int = 0
     command_groups: tuple[str, ...] = ()
     plan_mode: bool = False
     json_output: bool = False
@@ -276,6 +279,7 @@ class AgentLoop:
         """Accumulate one request, including usage for interrupted generations."""
         calls: dict[int, Call] = {}
         usage: dict[str, Any] = {}
+        timings: dict[str, int | float] = {}
         reason = "end_turn"
         received = False
         session.context_tokens = None
@@ -288,6 +292,8 @@ class AgentLoop:
                         received = True
                     if kind == "usage":
                         usage.update(event["usage"])
+                    elif kind == "timings":
+                        timings.update(event["timings"])
                     elif kind == "stop_reason":
                         reason = event["reason"]
                     await present(event, calls)
@@ -295,12 +301,23 @@ class AgentLoop:
             session.context_tokens = _context_used(usage)
         finally:
             if received:
-                if calls:
-                    record["progress"] = {
-                        key: usage[key]
-                        for key in ("prompt_tokens", "completion_tokens")
-                        if type(usage.get(key)) is int
+                cache_metrics = {
+                    key: timings[key]
+                    for key in ("cache_n", "prompt_n")
+                    if type(timings.get(key)) is int
+                }
+                if calls or cache_metrics:
+                    progress = {
+                        **record.get("progress", {}),
+                        **{
+                            key: usage[key]
+                            for key in ("prompt_tokens", "completion_tokens")
+                            if type(usage.get(key)) is int
+                        },
+                        **cache_metrics,
                     }
+                    if progress:
+                        record["progress"] = progress
                 cost = cost_fn(usage) if cost_fn is not None else usage.get("cost")
                 session.generation.record(
                     usage.get("completion_tokens"),
@@ -329,7 +346,14 @@ class AgentLoop:
         messages = await self.prepare_messages(
             self.history, self.plan_mode, self.session, self.run.sessions_dir
         )
-        options = adaptive_options(self.run.model, self.history, dict(self.request_options))
+        options = adaptive_options(
+            self.run.model,
+            self.history,
+            dict(self.request_options),
+            enabled=self.run.adaptive_reasoning,
+            reasoning_budget=self.run.reasoning_budget,
+            local_endpoint=is_local_endpoint(self.run.base_url),
+        )
         if not allow_tools:
             options.pop("tools", None)
         elif not self.plan_mode and self.external and self.external.definitions:
@@ -607,7 +631,9 @@ class AgentLoop:
         if masked is None:
             return False
         count = self._archive(masked, None)
-        self.out.progress(f"masked {count} older tool outputs")
+        self.out.progress(
+            f"masked {count} older tool outputs" if count else "masked older tool args/reasoning"
+        )
         await self.out.event("compaction", messages=count)
         return True
 
@@ -701,7 +727,13 @@ class AgentLoop:
 
     def _archive(self, result: Compaction, summary: str | None) -> int:
         self.history = result.history
-        self.session.record_compaction("summary" if summary else "tools", result.archived, summary)
+        self.session.record_compaction(
+            "summary" if summary else "tools",
+            result.archived,
+            summary,
+            masked_arg_ids=result.masked_arg_ids,
+            masked_thinking_ids=result.masked_thinking_ids,
+        )
         self.last_usage = {}
         self.session.context_tokens = None
         return len(result.archived)
@@ -749,9 +781,19 @@ class AgentLoop:
             self.finish_tool_history(self)
             raise
 
+    @staticmethod
+    def _is_mutating_bg_check(call: Call) -> bool:
+        if call["name"] != "check_background_task":
+            return False
+        try:
+            parsed = json.loads(call["arguments"])
+        except ValueError:
+            return False
+        return isinstance(parsed, dict) and bool(parsed.get("stop"))
+
     def _can_parallelize_read(self, call: Call) -> bool:
-        """Only parallelize read-only calls that will not trigger an interactive approval prompt."""
-        if call["name"] not in READ_TOOLS:
+        """Only parallelize safe read/fetch/status calls that will not trigger approval."""
+        if call["name"] not in PARALLEL_TOOLS or self._is_mutating_bg_check(call):
             return False
         if self.approve is None or self.run.skip_permissions or self.policy.allow_all:
             return True
@@ -774,7 +816,7 @@ class AgentLoop:
                 self.run.base_url, self.run.api_key, self.run.model
             )
         self.verification = TurnVerification()
-        guard = ToolLoopGuard()
+        guard = ToolLoopGuard(cwd=self.run.cwd)
 
         async def execute(index: int, call: Call) -> tuple[str, str]:
             return await self._run_tool(call, guard)
@@ -810,6 +852,7 @@ class AgentLoop:
             can_run_shell=self._can_run_shell(),
             can_parallelize=self._can_parallelize_read,
             paused=paused,
+            cwd=self.run.cwd,
         )
         self.reply = self.record["content"]
 
@@ -827,6 +870,7 @@ class AgentLoop:
         can_parallelize: Callable[[Call], bool] | None = None,
         paused: Callable[[str], Awaitable[None]] | None = None,
         batched: Callable[[int, list[int]], None] | None = None,
+        cwd: Path | None = None,
     ) -> None:
         """Own call ordering, history and verification across all chat front ends.
 
@@ -836,10 +880,13 @@ class AgentLoop:
 
         def parallel_read(call: Call) -> bool:
             return (
-                can_parallelize is not None and call["name"] in READ_TOOLS and can_parallelize(call)
+                can_parallelize is not None
+                and call["name"] in PARALLEL_TOOLS
+                and not AgentLoop._is_mutating_bg_check(call)
+                and can_parallelize(call)
             )
 
-        progress = TurnProgress()
+        progress = TurnProgress(cwd=cwd)
         nudged = False
         empty_retried = False
         while True:
@@ -907,7 +954,14 @@ class AgentLoop:
                 commit()
                 progress.begin_batch()
                 metrics["batch_size"] = len(ordered)
-                if all(call["name"] in READ_TOOLS for _, call in ordered):
+                if all(
+                    call["name"] in PARALLEL_TOOLS | {"todo_write"}
+                    or (
+                        call["name"] == "shell_execute"
+                        and ToolLoopGuard.is_readonly_shell(call["arguments"])
+                    )
+                    for _, call in ordered
+                ):
                     metrics["next_effort"] = "low"
                 runs: list[dict[str, Any] | None] = []
                 batches = 0
@@ -984,7 +1038,7 @@ class AgentLoop:
                             raise first_error
                         if stopped():
                             raise asyncio.CancelledError
-                if progress.stalls >= 3:
+                if progress.stalls >= PROGRESS_MAX_STALLS:
                     await advance()
                     state.record["content"] = (
                         "Paused after repeated unchanged file reads. "
@@ -1004,11 +1058,12 @@ class AgentLoop:
             await advance()
 
 
-_EXPLORE_MAX_STEPS = 8
+_EXPLORE_MAX_STEPS = 5
 _EXPLORE_SYSTEM_PROMPT = (
     "You are a fast, read-only codebase exploration subagent. Answer the question using"
-    " search_files, list_files, and read_file. Be concise and cite exact file paths, line"
-    " numbers, and symbol names so the parent agent does not need to re-read whole files."
+    " search_files, list_files, and read_file — batch independent read/search calls together"
+    " in one turn to finish quickly. Be concise and cite exact file paths, line numbers, and"
+    " symbol names so the parent agent does not need to re-read whole files."
 )
 
 
@@ -1033,6 +1088,12 @@ async def run_explore_subagent(
         if target.resolve() != context.cwd.resolve()
         else f"Working directory: `{context.cwd}`."
     )
+    child_options: dict[str, Any] = {**(request_options or {}), "tools": EXPLORE_TOOL_DEFINITIONS}
+    if is_local_endpoint(base_url):
+        # Avoid evicting the parent session's warm KV prefix cache on single-slot servers.
+        child_options.setdefault("cache_prompt", False)
+    if "reasoning_effort" not in child_options and "chat_template_kwargs" not in child_options:
+        child_options["reasoning_effort"] = "low"
     run = AgentRun(
         base_url=base_url,
         model=model,
@@ -1042,7 +1103,7 @@ async def run_explore_subagent(
         api_key=api_key,
         system_prompt=_EXPLORE_SYSTEM_PROMPT,
         auto_compact=True,
-        request_options={**(request_options or {}), "tools": EXPLORE_TOOL_DEFINITIONS},
+        request_options=child_options,
     )
     child = _ExploreLoop(run, _SilentOutput(), stream=stream, execute=execute)
     child.context = ToolContext(

@@ -184,6 +184,11 @@ class Config(BaseSettings):
     # drove chat: include concise built-in coding agent guidelines in the system message.
     chat_coding_prompt: bool = True
     chat_ruff_check: bool = False
+    # drove chat: automatically adjust reasoning_effort across tool steps (low after
+    # clean read/status batches, high on failures or recovery checkpoints).
+    chat_adaptive_reasoning: bool = False
+    # drove chat: optional per-step reasoning token cap (0 = model default, local endpoints).
+    chat_reasoning_budget: int = Field(default=0, ge=0)
     # What each interactive drove chat conversation starts with: "ask" before tool calls
     # that need approval, or "allow-all" to run them all. /permissions overrides it for
     # one conversation. Headless and ACP runs ignore it and need their explicit flag.
@@ -519,6 +524,8 @@ def write_default_config(
         "chat_environment_context": defaults.chat_environment_context,
         "chat_coding_prompt": defaults.chat_coding_prompt,
         "chat_ruff_check": defaults.chat_ruff_check,
+        "chat_adaptive_reasoning": defaults.chat_adaptive_reasoning,
+        "chat_reasoning_budget": defaults.chat_reasoning_budget,
         "chat_permissions": defaults.chat_permissions,
         "chat_command_groups": defaults.chat_command_groups,
         "chat_project_context": defaults.chat_project_context,

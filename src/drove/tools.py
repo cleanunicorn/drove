@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import codecs
 import fnmatch
+import html
 import io
 import json
 import math
@@ -23,6 +24,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from itertools import batched
 from pathlib import Path
 from typing import IO, Any
@@ -78,7 +80,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Max lines to read (default: 200).",
+                        "description": "Max lines to read (default: 400).",
                     },
                     "start_line": {
                         "type": "integer",
@@ -208,11 +210,17 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "Run command in background (returns task ID).",
+                        "description": (
+                            "Run command in background (returns task ID; default timeout 600s,"
+                            " max 3600s)."
+                        ),
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "Execution timeout in seconds (1-600, default: 30).",
+                        "description": (
+                            "Execution timeout in seconds (foreground: 1-600, default 30;"
+                            " background: 1-3600, default 600)."
+                        ),
                     },
                     "workdir": {
                         "type": "string",
@@ -230,14 +238,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "Fetch the content of an http(s) URL (HTTP GET, follows redirects).",
+            "description": (
+                "Fetch the content of an http(s) URL (HTTP GET, follows redirects)."
+                " HTML pages are converted to readable text with links by default; pass"
+                " raw=true to keep raw HTML."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
                         "description": "The URL to fetch.",
-                    }
+                    },
+                    "raw": {
+                        "type": "boolean",
+                        "description": "Return raw HTML without stripping markup (default: false).",
+                    },
                 },
                 "required": ["url"],
             },
@@ -297,14 +313,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "check_background_task",
-            "description": "Check the status and output of a background task.",
+            "description": (
+                "Check the status and output of a background task. Pass wait_seconds (up to 120)"
+                " to wait for completion without calling sleep; while running, returns the recent"
+                " output tail. Pass stop=true to terminate a running task."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "task_id": {
                         "type": "string",
                         "description": "The ID of the task to check.",
-                    }
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "description": (
+                            "Seconds to wait for the task to finish (0-120, default: 0)."
+                            " Returns early as soon as the task exits."
+                        ),
+                    },
+                    "stop": {
+                        "type": "boolean",
+                        "description": "Terminate the background task if it is still running.",
+                    },
                 },
                 "required": ["task_id"],
             },
@@ -351,8 +382,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "description": (
                 "Run a bounded, read-only exploration subagent to search and inspect files"
                 " in an isolated context window, returning only a concise summary with file"
-                " paths and line numbers. Use for broad repository questions so large raw"
-                " file reads do not clutter the main conversation."
+                " paths and line numbers. Use only for broad questions across large repos;"
+                " for small repos or known files, call read_file/search_files directly."
             ),
             "parameters": {
                 "type": "object",
@@ -408,7 +439,7 @@ OutputCallback = Callable[[str], None]
 OriginApproval = Callable[[str, bool], bool]
 
 _READ_CHUNK = 4096
-_READ_DEFAULT_LINES = 200
+_READ_DEFAULT_LINES = 400
 _READ_MAX_TOTAL_COUNT = 100_000
 _SEARCH_MAX_FILE_BYTES = 1024 * 1024  # content queries skip larger files
 _SEARCH_BINARY_SAMPLE = 8192  # a NUL byte in this prefix marks a file as binary
@@ -434,18 +465,23 @@ _SKIP_DIRS = frozenset(
 )
 _SHELL_DEFAULT_TIMEOUT = 30
 _SHELL_MAX_TIMEOUT = 600
+_BACKGROUND_DEFAULT_TIMEOUT = 600
+_BACKGROUND_MAX_TIMEOUT = 3600
+_BACKGROUND_MAX_WAIT_SECONDS = 120
+_BACKGROUND_LIVE_TAIL_BYTES = 2 * 1024
 # How often a stoppable command checks whether it was asked to stop.
 _STOP_POLL_SECONDS = 0.05
 # What a shell result keeps of each stream; both shares and the frame fit the output cap.
 _STDOUT_LIMIT = 13 * 1024
 _STDERR_LIMIT = 6 * 1024
 _MAX_BACKGROUND_RUNNING = 4
-_MAX_BACKGROUND_FINISHED = 16
-_BACKGROUND_RETENTION_SECONDS = 600.0
+_MAX_BACKGROUND_FINISHED = 64
+_BACKGROUND_RETENTION_SECONDS = 3600.0
 _BACKGROUND_ID_CHARS = 8
 _BACKGROUND_STARTED = "Started background task with ID: "
 _FETCH_MAX_REDIRECTS = 5
 _FETCH_TIMEOUT = 30.0
+_FETCH_HTML_MAX_BYTES = 512 * 1024
 
 #: Replaced by tests with a fake network; None means real connections.
 _fetch_transport: httpx.BaseTransport | None = None
@@ -495,34 +531,97 @@ class ToolLoopGuard:
     MAX_IDENTICAL_FAILURES = 2
     MAX_CONSECUTIVE_IDENTICAL = 3
     MAX_REPEAT_READS = 3
+    MAX_CYCLE_IDENTICAL = 4
     #: Tools whose consecutive byte-identical repeats are a loop worth breaking, even
     #: when every call succeeds: reads, repeated shell probes and repeated searches.
     CONSECUTIVE_LOOP_TOOLS = READ_TOOLS | {"shell_execute"}
+    _READONLY_SHELL_RE = re.compile(
+        r"^(?:ls|cat|head|tail|grep|egrep|fgrep|rg|find|wc|pwd|id|uname|which|stat|file"
+        r"|df|free|lsblk|ps|pgrep|swapon\s+--show|findmnt|env|printenv"
+        r"|sed\s+-n|git\s+(?:status|diff|log|show|rev-parse|ls-files))\b"
+        r"|^git\s+branch(?:\s+(?:-a|--all|-l|--list|-r|--remotes|-v|-vv|--show-current))*$"
+    )
+    _SHELL_CHAIN_RE = re.compile(r"(?:&&|\|\||[;\n`]|[$]\()")
+    _HARMLESS_STDERR_RE = re.compile(r"\b2>(?:&1|/dev/null)\b")
+    _SHELL_MUTATE_RE = re.compile(
+        r"(?:>>?|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b|\bchmod\b|\bmkdir\b|\btouch\b"
+        r"|(?:\s|^)-(?:delete|exec|execdir|ok|okdir)\b)"
+    )
 
-    def __init__(self) -> None:
+    def __init__(self, *, cwd: Path | None = None) -> None:
+        self._cwd = cwd
         self._failures: dict[tuple[str, str], int] = {}
         self._read_counts: dict[tuple[str, str], int] = {}
+        self._cycle_counts: dict[tuple[str, str], tuple[str, int]] = {}
+        self._terminal_bg_tasks: dict[str, str] = {}
         self._last_sig: tuple[str, str] | None = None
         self._last_output: str | None = None
         self._streak = 0
 
-    @staticmethod
-    def _normalize(arguments: str) -> str:
+    def _normalize(self, arguments: str, *, name: str = "") -> str:
         try:
             parsed = json.loads(arguments)
-            return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
         except ValueError:
             return arguments.strip()
+        if isinstance(parsed, dict) and name in READ_TOOLS and isinstance(parsed.get("path"), str):
+            raw_path = parsed["path"]
+            if raw_path:
+                if self._cwd is not None:
+                    try:
+                        canon = str(join_tool_path(raw_path, self._cwd).resolve())
+                    except OSError, RuntimeError:
+                        canon = os.path.normpath(os.path.expanduser(raw_path))
+                else:
+                    canon = os.path.normpath(os.path.expanduser(raw_path))
+                parsed = {**parsed, "path": canon}
+        return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
 
     @classmethod
     def signature(cls, name: str, arguments: str) -> tuple[str, str]:
         """What makes two calls identical: the tool and its arguments, however spelled."""
-        return name, cls._normalize(arguments)
+        try:
+            parsed = json.loads(arguments)
+            normalized = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        except ValueError:
+            normalized = arguments.strip()
+        return name, normalized
+
+    def _sig(self, name: str, arguments: str) -> tuple[str, str]:
+        return name, self._normalize(arguments, name=name)
+
+    @classmethod
+    def is_readonly_shell(cls, arguments: str) -> bool:
+        """Whether a foreground shell_execute call is clearly a read-only probe."""
+        try:
+            parsed = json.loads(arguments)
+        except ValueError:
+            return False
+        if not isinstance(parsed, dict) or parsed.get("background"):
+            return False
+        command = parsed.get("command")
+        if not isinstance(command, str):
+            return False
+        stripped = normalize_command(command)
+        if not stripped or cls._SHELL_CHAIN_RE.search(stripped):
+            return False
+        sanitized = cls._HARMLESS_STDERR_RE.sub("", stripped)
+        if cls._SHELL_MUTATE_RE.search(sanitized):
+            return False
+        segments = [seg.strip() for seg in sanitized.split("|")]
+        return all(seg and cls._READONLY_SHELL_RE.match(seg) is not None for seg in segments)
 
     def check(
         self, name: str, arguments: str, *, compare_content: bool = False
     ) -> ToolFailure | None:
-        sig = self.signature(name, arguments)
+        sig = self._sig(name, arguments)
+        if name == "check_background_task":
+            task_id = self._background_task_id(arguments)
+            if task_id and (terminal := self._terminal_bg_tasks.get(task_id)) is not None:
+                return ToolFailure(
+                    f"Error: Loop detected — background task '{task_id}' already ended"
+                    f" ({terminal}) and its final output is already in context."
+                    " Stop polling this task ID; inspect the earlier result or start a new command."
+                )
         fails = self._failures.get(sig, 0)
         if fails >= self.MAX_IDENTICAL_FAILURES:
             return ToolFailure(
@@ -542,6 +641,14 @@ class ToolLoopGuard:
                 " identical arguments and the same result. Use the result already in context or"
                 " change your approach."
             )
+        if name in self.CONSECUTIVE_LOOP_TOOLS:
+            cycle = self._cycle_counts.get(sig)
+            if cycle is not None and cycle[1] >= self.MAX_CYCLE_IDENTICAL:
+                return ToolFailure(
+                    f"Error: Loop detected — {name} already returned the exact same output"
+                    f" {cycle[1]} times this turn with no intervening file edits."
+                    " Use the existing output or try a different approach."
+                )
         if name in READ_TOOLS:
             reads = self._read_counts.get(sig, 0)
             if reads >= self.MAX_REPEAT_READS:
@@ -552,8 +659,31 @@ class ToolLoopGuard:
                 )
         return None
 
+    @staticmethod
+    def _background_task_id(arguments: str) -> str | None:
+        try:
+            parsed = json.loads(arguments)
+        except ValueError:
+            return None
+        if isinstance(parsed, dict):
+            task_id = parsed.get("task_id")
+            if isinstance(task_id, str):
+                return task_id
+        return None
+
+    @staticmethod
+    def _is_transient_capacity_error(name: str, result: str) -> bool:
+        return name == "shell_execute" and "background tasks are already running" in result
+
     def record(self, name: str, arguments: str, *, failed: bool, result: str = "") -> None:
-        sig = self.signature(name, arguments)
+        sig = self._sig(name, arguments)
+        if name == "check_background_task" and not failed:
+            task_id = self._background_task_id(arguments)
+            if task_id:
+                for terminal in ("finished", "timed out", "stopped", "failed"):
+                    if f"status: {terminal}" in result:
+                        self._terminal_bg_tasks[task_id] = terminal
+                        break
         # A shell command repeated with identical arguments is only a stuck loop when it
         # also returns identical output. A deliberate poll (a health-check curl, `ps`,
         # `git status` during a build) reuses the same command to watch changing output,
@@ -566,12 +696,23 @@ class ToolLoopGuard:
         self._last_sig = sig
         self._last_output = result
         if failed:
-            self._failures[sig] = self._failures.get(sig, 0) + 1
+            if not self._is_transient_capacity_error(name, result):
+                self._failures[sig] = self._failures.get(sig, 0) + 1
         else:
             self._failures.pop(sig, None)
+            if name in self.CONSECUTIVE_LOOP_TOOLS and result:
+                prev = self._cycle_counts.get(sig)
+                if prev is not None and prev[0] == result:
+                    self._cycle_counts[sig] = (result, prev[1] + 1)
+                else:
+                    self._cycle_counts[sig] = (result, 1)
             if name in READ_TOOLS:
                 self._read_counts[sig] = self._read_counts.get(sig, 0) + 1
-            elif name in {"write_file", "edit_file", "shell_execute"}:
+            elif name in {"write_file", "edit_file"}:
+                self._failures.clear()
+                self._read_counts.clear()
+                self._cycle_counts.clear()
+            elif name == "shell_execute" and not self.is_readonly_shell(arguments):
                 self._failures.clear()
                 self._read_counts.clear()
 
@@ -609,7 +750,13 @@ def _file_call(name: str, args: dict[str, Any], context: ToolContext) -> str:
     except OSError, RuntimeError:
         cache_key = path.absolute()
     before = _version(path)
-    if name != "read_file" and context.file_versions.get(cache_key, before) != before:
+    if before is None and name == "read_file":
+        context.file_versions.pop(cache_key, None)
+    if (
+        name != "read_file"
+        and (name == "edit_file" or before is not None)
+        and context.file_versions.get(cache_key, before) != before
+    ):
         return ToolFailure(
             f"Error: {path} changed since the last read or edit. "
             "Use read_file again before editing."
@@ -645,7 +792,7 @@ def _dispatch(
         elif name == "search_files":
             return _search_files(args, context)
         elif name == "check_background_task":
-            return _check_background_task(args, context.background_owner)
+            return _check_background_task(args, context.background_owner, stop=context.stop)
         elif name == "todo_write":
             return _todo_write(args, context)
         elif name == "explore_codebase":
@@ -761,7 +908,7 @@ def _read_file(args: dict[str, Any], context: ToolContext) -> str:
     if extra and not truncated:
         footer = (
             f"\n[more lines: showing {skipped + 1}-{skipped + read} of {total}; "
-            f"continue with offset={skipped + read}]"
+            f"continue with start_line={skipped + read + 1}]"
         )
     else:
         footer = f"[total lines: {total}]"
@@ -811,6 +958,32 @@ def _check_syntax(path: Path, content: str) -> str | None:
             tomllib.loads(content)
         except tomllib.TOMLDecodeError as exc:
             return f"Warning: syntax error in {path.name}: {exc}. Fix it before finishing."
+    elif suffix in {".sh", ".bash"}:
+        first_line = content.splitlines()[0].strip() if content else ""
+        prefer_posix = suffix == ".sh" and bool(
+            re.match(r"^#!\s*(?:/usr/bin/env\s+sh\b|(?:/usr)?/bin/sh\b)", first_line)
+        )
+        shell_bin = (
+            (shutil.which("sh") or shutil.which("bash"))
+            if prefer_posix
+            else (shutil.which("bash") or shutil.which("sh"))
+        )
+        if shell_bin:
+            try:
+                proc = subprocess.run(
+                    [shell_bin, "-n"],
+                    input=content,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=2,
+                )
+            except OSError, subprocess.TimeoutExpired:
+                return None
+            if proc.returncode:
+                detail = (proc.stderr or proc.stdout).strip().splitlines()
+                msg = detail[0] if detail else f"exit {proc.returncode}"
+                return f"Warning: syntax error in {path.name}: {msg}. Fix it before finishing."
     return None
 
 
@@ -1036,13 +1209,18 @@ def _walk_entries(path: Path, recursive: bool, *, include_ignored: bool = False)
             yield str((root_path / f).relative_to(path))
 
 
-def _clamp_timeout(value: object) -> float:
-    """A shell timeout within 1..600 seconds; anything not a finite number gives 30."""
+def _clamp_timeout(
+    value: object,
+    *,
+    default: float = _SHELL_DEFAULT_TIMEOUT,
+    maximum: float = _SHELL_MAX_TIMEOUT,
+) -> float:
+    """A shell timeout within 1..*maximum* seconds; anything not a finite number gives *default*."""
     if isinstance(value, bool) or not isinstance(value, int | float):
-        return _SHELL_DEFAULT_TIMEOUT
+        return default
     if isinstance(value, float) and not math.isfinite(value):
-        return _SHELL_DEFAULT_TIMEOUT
-    return min(max(value, 1), _SHELL_MAX_TIMEOUT)
+        return default
+    return min(max(value, 1), maximum)
 
 
 def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
@@ -1129,13 +1307,18 @@ def _shell_execute(
     command = args.get("command", "")
     if isinstance(command, str):
         command = normalize_command(command)
-    timeout = _clamp_timeout(args.get("timeout"))
+    is_background = bool(args.get("background", False))
+    timeout = _clamp_timeout(
+        args.get("timeout"),
+        default=_BACKGROUND_DEFAULT_TIMEOUT if is_background else _SHELL_DEFAULT_TIMEOUT,
+        maximum=_BACKGROUND_MAX_TIMEOUT if is_background else _SHELL_MAX_TIMEOUT,
+    )
 
     if not command or not isinstance(command, str):
         return ToolFailure("Error: no command provided")
     run_cwd = _resolve_workdir(args, context)
 
-    if args.get("background", False):
+    if is_background:
         return _start_background(command, timeout, run_cwd, context.background_owner)
 
     seen = _OutputSoFar(on_output, spill=True)
@@ -1330,18 +1513,23 @@ def _start_background(command: str, timeout: float, cwd: Path, owner: str | None
                 " wait for one to finish (check_background_task) before starting another"
             )
         task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
+        done = threading.Event()
+        stop = threading.Event()
         _background_tasks[task_id] = {
             "owner": owner,
             "command": command,
             "status": "running",
             "output": "",
+            "live_tail": deque(),
+            "live_tail_bytes": 0,
             "error": "",
-            "stop": threading.Event(),
+            "stop": stop,
+            "done": done,
             "started": time.monotonic(),
+            "timeout": timeout,
         }
-        stop = _background_tasks[task_id]["stop"]
     threading.Thread(
-        target=_run_background, args=(task_id, command, timeout, cwd, stop), daemon=True
+        target=_run_background, args=(task_id, command, timeout, cwd, stop, done), daemon=True
     ).start()
     return f"{_BACKGROUND_STARTED}{task_id}"
 
@@ -1419,41 +1607,88 @@ def stop_background_tasks(owner: str | None = None, *, keep: frozenset[str] = fr
     return len(running)
 
 
+def _append_live_tail(task_id: str, text: str) -> None:
+    size = len(text.encode("utf-8", errors="surrogatepass"))
+    with _background_lock:
+        task = _background_tasks.get(task_id)
+        if task is None or task.get("status") != "running":
+            return
+        tail: deque[tuple[str, int]] = task["live_tail"]
+        tail.append((text, size))
+        total = int(task["live_tail_bytes"]) + size
+        while len(tail) > 1 and total - tail[0][1] >= _BACKGROUND_LIVE_TAIL_BYTES:
+            _, dropped = tail.popleft()
+            total -= dropped
+        task["live_tail_bytes"] = total
+
+
+def _live_tail_text(task: dict[str, Any]) -> str:
+    tail = task.get("live_tail")
+    if not tail:
+        return ""
+    raw = "".join(chunk for chunk, _ in tail)
+    data = raw.encode("utf-8", errors="surrogatepass")
+    if len(data) <= _BACKGROUND_LIVE_TAIL_BYTES:
+        return raw
+    trimmed = data[-_BACKGROUND_LIVE_TAIL_BYTES:]
+    start = 0
+    while start < len(trimmed) and 0x80 <= trimmed[start] < 0xC0:
+        start += 1
+    return trimmed[start:].decode("utf-8", errors="ignore")
+
+
 def _run_background(
-    task_id: str, command: str, timeout: float, cwd: Path, stop: threading.Event
+    task_id: str,
+    command: str,
+    timeout: float,
+    cwd: Path,
+    stop: threading.Event,
+    done: threading.Event,
 ) -> None:
     update: dict[str, Any]
-    seen = _OutputSoFar(spill=True)
+    seen = _OutputSoFar(forward=lambda chunk: _append_live_tail(task_id, chunk), spill=True)
     try:
-        stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
-        update = {
-            "status": "finished",
-            "output": cap_middle_output(stdout, _STDOUT_LIMIT),
-            "error": cap_middle_output(stderr, _STDERR_LIMIT),
-            "returncode": returncode,
-        }
-    except CommandStopped:
-        update = {
-            "status": "stopped",
-            "output": seen.text(),
-            "error": "Error: the user stopped the command",
-        }
-    except subprocess.TimeoutExpired:
-        update = {
-            "status": "timed out",
-            "output": seen.text(),
-            "error": f"Error: command timed out after {timeout:g} seconds",
-        }
-    except Exception as e:
-        update = {"status": "failed", "error": str(e)}
-    truncated = any(TRUNCATION_NOTICE in update.get(k, "") for k in ("output", "error"))
-    note = seen.log_note(keep=truncated or update["status"] != "finished")
-    if note:
-        update["output"] = update.get("output", "") + note
-    update["finished_at"] = time.monotonic()
-    with _background_lock:
-        if task_id in _background_tasks:
-            _background_tasks[task_id].update(update)
+        try:
+            stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
+            update = {
+                "status": "finished",
+                "output": cap_middle_output(stdout, _STDOUT_LIMIT),
+                "error": cap_middle_output(stderr, _STDERR_LIMIT),
+                "returncode": returncode,
+            }
+        except CommandStopped:
+            update = {
+                "status": "stopped",
+                "output": seen.text(),
+                "error": "Error: the user stopped the command",
+            }
+        except subprocess.TimeoutExpired:
+            update = {
+                "status": "timed out",
+                "output": seen.text(),
+                "error": (
+                    f"Error: background command timed out after {timeout:g} seconds and was"
+                    " terminated (do not poll this task ID again; re-run with a larger timeout"
+                    " if needed)"
+                ),
+            }
+        except Exception as e:
+            update = {"status": "failed", "error": str(e)}
+        truncated = any(TRUNCATION_NOTICE in update.get(k, "") for k in ("output", "error"))
+        try:
+            note = seen.log_note(keep=truncated or update["status"] != "finished")
+        except OSError:
+            note = ""
+        if note:
+            update["output"] = update.get("output", "") + note
+        update["finished_at"] = time.monotonic()
+        update["live_tail"] = deque()
+        update["live_tail_bytes"] = 0
+        with _background_lock:
+            if task_id in _background_tasks:
+                _background_tasks[task_id].update(update)
+    finally:
+        done.set()
 
 
 def _prune_background() -> None:
@@ -1501,10 +1736,14 @@ def _run_streaming(
     Setting *stop* kills the command and raises :class:`CommandStopped`.
     """
     deadline = time.monotonic() + timeout
+    shell_bin = shutil.which("bash") or "/bin/sh"
     stdbuf = shutil.which("stdbuf")
+    argv = (
+        [stdbuf, "-oL", "-eL", shell_bin, "-c", command] if stdbuf else [shell_bin, "-c", command]
+    )
     proc = subprocess.Popen(
-        [stdbuf, "-oL", "-eL", "/bin/sh", "-c", command] if stdbuf else command,
-        shell=stdbuf is None,
+        argv,
+        shell=False,
         cwd=cwd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -1630,6 +1869,7 @@ def _fetch_url(args: dict[str, Any], context: ToolContext) -> str:
     url = args.get("url", "")
     if not url or not isinstance(url, str):
         return ToolFailure("Error: no URL provided")
+    raw = bool(args.get("raw", False))
     try:
         current = httpx.URL(url)
     except httpx.InvalidURL as e:
@@ -1653,7 +1893,7 @@ def _fetch_url(args: dict[str, Any], context: ToolContext) -> str:
                         return ToolFailure(
                             f"Error fetching URL: HTTP {response.status_code} from {current}"
                         )
-                    return _read_body(response)
+                    return _read_body(response, raw=raw)
                 finally:
                     response.close()
     except _Refused:
@@ -1728,19 +1968,153 @@ def _pinned_request(client: httpx.Client, url: httpx.URL, host: str, address: st
     )
 
 
-def _read_body(response: httpx.Response) -> str:
+_HTML_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+_HTML_BLOCK_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "section",
+        "article",
+        "main",
+        "header",
+        "footer",
+        "nav",
+        "aside",
+        "li",
+        "ul",
+        "ol",
+        "tr",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "pre",
+        "blockquote",
+        "hr",
+        "br",
+        "dt",
+        "dd",
+        "title",
+    }
+)
+
+
+class _ReadableHTMLParser(HTMLParser):
+    """Extract readable text and meaningful links from HTML without external dependencies."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+        self._link_href: str | None = None
+        self._link_text: list[str] = []
+
+    def _flush_link(self) -> None:
+        if self._link_href is None:
+            return
+        label = " ".join("".join(self._link_text).split())
+        href = self._link_href
+        self._link_href = None
+        self._link_text = []
+        if label and label != href:
+            self._parts.append(f"{label} ({href})")
+        elif label or href:
+            self._parts.append(label or href)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in _HTML_SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if tag in _HTML_BLOCK_TAGS:
+            if self._link_href is not None:
+                self._link_text.append(" ")
+            else:
+                self._parts.append("\n")
+        elif tag == "a":
+            self._flush_link()
+            href = dict(attrs).get("href")
+            if isinstance(href, str) and href.startswith(("http://", "https://", "mailto:")):
+                self._link_href = href
+                self._link_text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in _HTML_SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if tag == "a" and self._link_href is not None:
+            self._flush_link()
+        elif tag in _HTML_BLOCK_TAGS:
+            if self._link_href is not None:
+                self._link_text.append(" ")
+            else:
+                self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        if self._link_href is not None:
+            self._link_text.append(data)
+        else:
+            self._parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self.handle_data(html.unescape(f"&{name};"))
+
+    def handle_charref(self, name: str) -> None:
+        self.handle_data(html.unescape(f"&#{name};"))
+
+    def text(self) -> str:
+        self._flush_link()
+        raw = "".join(self._parts)
+        lines = [" ".join(line.split()) for line in raw.splitlines()]
+        collapsed: list[str] = []
+        for line in lines:
+            if line:
+                collapsed.append(line)
+            elif collapsed and collapsed[-1] != "":
+                collapsed.append("")
+        return "\n".join(collapsed).strip()
+
+
+def _extract_html_text(markup: str) -> str:
+    parser = _ReadableHTMLParser()
+    parser.feed(markup)
+    parser.close()
+    return parser.text()
+
+
+def _read_body(response: httpx.Response, *, raw: bool = False) -> str:
+    content_type = response.headers.get("content-type", "").lower()
+    is_html = not raw and ("text/html" in content_type or "application/xhtml+xml" in content_type)
+    byte_cap = _FETCH_HTML_MAX_BYTES if is_html else TOOL_OUTPUT_LIMIT
     data = bytearray()
     truncated = False
     for chunk in response.iter_bytes():
         data += chunk
-        if len(data) > TOOL_OUTPUT_LIMIT:
+        if len(data) > byte_cap:
             truncated = True
             break
     try:
         text = data.decode(response.charset_encoding or "utf-8", errors="replace")
     except LookupError:
         text = data.decode("utf-8", errors="replace")
-    return _mark_truncated(text) if truncated else text
+    if is_html:
+        extracted = _extract_html_text(text)
+        if extracted:
+            if len(extracted.encode("utf-8", errors="surrogatepass")) > TOOL_OUTPUT_LIMIT:
+                return _mark_truncated(extracted)
+            return _mark_truncated(extracted) if truncated else extracted
+    if truncated or len(text.encode("utf-8", errors="surrogatepass")) > TOOL_OUTPUT_LIMIT:
+        return _mark_truncated(text)
+    return text
 
 
 def _iter_search_candidates(
@@ -1960,19 +2334,58 @@ def _searchable_text(path: Path) -> str | None:
         return None
 
 
-def _check_background_task(args: dict[str, Any], owner: str | None) -> str:
+def _clamp_wait_seconds(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return 0.0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0.0
+    return float(min(max(value, 0.0), _BACKGROUND_MAX_WAIT_SECONDS))
+
+
+def _check_background_task(
+    args: dict[str, Any], owner: str | None, *, stop: threading.Event | None = None
+) -> str:
     task_id = args.get("task_id", "")
+    wait_seconds = _clamp_wait_seconds(args.get("wait_seconds"))
+    request_stop = bool(args.get("stop", False))
     with _background_lock:
         _prune_background()
-        task = dict(_background_tasks[task_id]) if task_id in _background_tasks else None
-    if task is None or task.get("owner") != owner:
-        return ToolFailure(f"Error: task ID '{task_id}' not found")
+        live = _background_tasks.get(task_id)
+        if live is None or live.get("owner") != owner:
+            return ToolFailure(f"Error: task ID '{task_id}' not found")
+        task_stop: threading.Event | None = live.get("stop")
+        done: threading.Event | None = live.get("done")
+        is_running = live["status"] == "running"
+
+    if request_stop and is_running and task_stop is not None:
+        task_stop.set()
+        wait_seconds = max(wait_seconds, 2.0)
+
+    if wait_seconds > 0 and is_running and done is not None:
+        deadline = time.monotonic() + wait_seconds
+        while not done.is_set():
+            if stop is not None and stop.is_set():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done.wait(min(remaining, _STOP_POLL_SECONDS))
+
+    with _background_lock:
+        live = _background_tasks.get(task_id)
+        if live is None or live.get("owner") != owner:
+            return ToolFailure(f"Error: task ID '{task_id}' not found")
+        task = dict(live)
+        live_tail = _live_tail_text(live) if live["status"] == "running" else ""
 
     status = task["status"]
     word = "for" if status == "running" else "after"
     clock = f"{word} {_background_seconds(task):.1f}s"
     res = f"Task {task_id} status: {status} {clock}\nCommand: {task['command']}\n"
-    if status != "running":
+    if status == "running":
+        if live_tail:
+            res += f"Live output (tail):\n{live_tail}\n"
+    else:
         res += f"Output:\n{task['output']}\n"
         if task["error"]:
             res += f"Error:\n{task['error']}\n"

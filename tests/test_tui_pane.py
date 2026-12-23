@@ -323,6 +323,47 @@ async def test_stream_chat_events_parses_timings():
     ]
 
 
+async def test_stream_chat_events_parses_kv_cache_timings():
+    import httpx
+
+    from drove.tui.stream import stream_chat_events
+
+    chunk = {
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "timings": {
+            "prompt_per_second": 250.0,
+            "predicted_per_second": 40.0,
+            "cache_n": 1800,
+            "prompt_n": 200,
+        },
+    }
+    body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+    real = httpx.AsyncClient
+    events = [
+        e
+        async for e in stream_chat_events(
+            base_url="http://127.0.0.1:8080",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            client_factory=lambda **kw: real(
+                transport=httpx.MockTransport(lambda req: httpx.Response(200, text=body)), **kw
+            ),
+        )
+    ]
+    timing_events = [e for e in events if e["kind"] == "timings"]
+    assert timing_events == [
+        {
+            "kind": "timings",
+            "timings": {
+                "predicted_per_second": 40.0,
+                "prompt_per_second": 250.0,
+                "cache_n": 1800,
+                "prompt_n": 200,
+            },
+        }
+    ]
+
+
 async def test_side_pane_shows_server_reported_prompt_and_generation_tok_per_second(
     tmp_path, monkeypatch
 ):

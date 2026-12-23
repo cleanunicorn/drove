@@ -226,9 +226,10 @@ To use the harness from an editor or another app, see
   are off in your home directory and when git is not installed.
 - **A command hangs or fails waiting for input.** Commands cannot read from the
   terminal. Use a non-interactive flag such as `--yes`.
-- **A long command is killed.** The model's commands stop after 30 seconds unless
-  it asks for longer, up to 600. Tell it to use a longer timeout. Background
-  commands have the same limit.
+- **A long command is killed.** Foreground commands stop after 30 seconds unless
+  the model asks for longer (up to 600s); background commands default to 600
+  seconds (up to 3600s). Tell the model to run long jobs in the background or use
+  a longer timeout.
 
 For server and model problems, see [Troubleshooting](./troubleshooting.md).
 

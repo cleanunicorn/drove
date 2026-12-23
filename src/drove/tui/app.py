@@ -476,6 +476,8 @@ class ChatApp:
         self._hint_save_failed = False
         self._file_versions: dict[Path, tuple[int, int, int, int]] = {}
         self._ruff_check = False
+        self._adaptive_reasoning = False
+        self._reasoning_budget = 0
         self._auto_compact = True
         self._auto_compact_threshold = 0.85
         self._summary_task: asyncio.Task[str] | None = None
@@ -498,6 +500,8 @@ class ChatApp:
             else:
                 self._completed_hints.update(config.tui_completed_hints)
                 self._ruff_check = config.chat_ruff_check
+                self._adaptive_reasoning = config.chat_adaptive_reasoning
+                self._reasoning_budget = config.chat_reasoning_budget
                 self._auto_compact = config.tui_auto_compact
                 self._auto_compact_threshold = config.tui_auto_compact_threshold
                 self._reasoning = dict(config.tui_reasoning)
@@ -2379,6 +2383,7 @@ class ChatApp:
             images=images,
             record=self._new_turn_record(self._model),
             earlier_tasks=running_background_tasks(),
+            guard=ToolLoopGuard(cwd=self._cwd),
         )
         # The bubble shows what was typed; the model also gets any shared `!` output.
         turn.session.assets.update((image.asset, image.data) for image in images)
@@ -3037,6 +3042,7 @@ class ChatApp:
                     paused=paused,
                     can_parallelize=can_parallelize,
                     batched=batched,
+                    cwd=self._cwd,
                 )
                 successful = True
             finally:
@@ -3221,7 +3227,12 @@ class ChatApp:
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
             request_options=adaptive_options(
-                active_model, messages, self._chat_request_options(active_model)
+                active_model,
+                messages,
+                self._chat_request_options(active_model),
+                enabled=self._adaptive_reasoning,
+                reasoning_budget=self._reasoning_budget,
+                local_endpoint=is_local_endpoint(self._base_url),
             ),
         ):
             yield event
@@ -3398,13 +3409,20 @@ class ChatApp:
         if masked is None:
             return False
         count = len(masked.archived)
+        label = (
+            f"Auto-masked {count} older tool output{'s' * (count != 1)}"
+            if count
+            else "Auto-masked older tool arguments and reasoning"
+        )
         await self._commit_compaction(
             "tools",
             masked.history,
             masked.archived,
             None,
-            f"Auto-masked {count} older tool output{'s' * (count != 1)}",
+            label,
             "the saved session keeps them",
+            masked_arg_ids=masked.masked_arg_ids,
+            masked_thinking_ids=masked.masked_thinking_ids,
         )
         return True
 
@@ -3523,6 +3541,9 @@ class ChatApp:
         summary: str | None,
         note: str,
         detail: str,
+        *,
+        masked_arg_ids: tuple[str, ...] = (),
+        masked_thinking_ids: tuple[str, ...] = (),
     ) -> None:
         import drove.tui as _tui
 
@@ -3535,7 +3556,13 @@ class ChatApp:
         # In place: a running turn appends to this same list.
         self._history[:] = history
         self._session.messages = self._history
-        self._session.record_compaction(kind, archived, summary)
+        self._session.record_compaction(
+            kind,
+            archived,
+            summary,
+            masked_arg_ids=masked_arg_ids,
+            masked_thinking_ids=masked_thinking_ids,
+        )
         # Usage described the old history: the meters show an estimate until the next reply.
         self._last_usage = {}
         self._set_context_estimate(estimate[1] if estimate is not None else None)

@@ -705,18 +705,15 @@ def test_verification_prompt_preserves_the_original_turn_when_compacting():
 def test_automatic_mask_avoids_single_observation_thrashing_below_summary_threshold():
     from drove.compaction import automatic_mask
 
-    # 1 old observation saving ~105 tokens (< 10% of 10,000 = 1,000) should not thrash
-    # the prefix KV cache below the 85% summary limit — even when hovering just above the
-    # 70% mask_limit where masking would drop current - saved back below 70%.
+    # 7 × 500-char observations save only ~500 tokens even when keeping just 2 recent
+    # outputs (< 8% ceiling floor of 800 tokens on a 10,000-token window): never bust
+    # the prefix KV cache for tiny savings; yield to summary compaction at the ceiling.
     history = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 500} for i in range(7)] + [
         {"role": "assistant", "content": "working"}
     ]
     assert automatic_mask(history, 7050, 10000, 0.85) is None
     assert automatic_mask(history, 7500, 10000, 0.85) is None
-    # Once at the summary threshold, even a small mask is taken to avoid LLM summarization
-    # as long as it brings the request below summary_limit.
-    assert automatic_mask(history, 8500, 10000, 0.85) is not None
-    # If the small mask cannot bring current below summary_limit, return None so summary runs.
+    assert automatic_mask(history, 8500, 10000, 0.85) is None
     assert automatic_mask(history, 8700, 10000, 0.85) is None
 
 
@@ -724,7 +721,7 @@ def test_automatic_mask_triggers_once_savings_reach_min_batch():
     from drove.compaction import automatic_mask, mask_old_observations
 
     # The min-batch floor is MIN_AUTO_MASK_SHARE (0.15) of the window = 1,500 tokens here.
-    # Two old 2,100-char observations save ~1,011 tokens total (below the floor): masking
+    # Two old 2,100-char observations save ~1,000 tokens total (below the floor): masking
     # them is not worth busting the prefix KV cache while we are still below summary_limit.
     small_history = [
         {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(8)
@@ -733,7 +730,7 @@ def test_automatic_mask_triggers_once_savings_reach_min_batch():
     assert small_saved < 1500
     assert automatic_mask(small_history, 7100, 10000, 0.85) is None
 
-    # Three old observations save ~1,516 tokens (>= the 1,500 floor): a batch big enough
+    # Three old observations save ~1,500+ tokens (>= the 1,500 floor): a batch big enough
     # that reclaiming it is worth the single cache invalidation, so masking fires.
     batch_history = [
         {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(9)
@@ -745,24 +742,113 @@ def test_automatic_mask_triggers_once_savings_reach_min_batch():
     assert masked.archived == batch_history[:3]
 
 
-def test_automatic_mask_floor_is_waived_at_the_summary_threshold():
+def test_automatic_mask_enforces_ceiling_floor_and_yields_when_insufficient():
     from drove.compaction import automatic_mask, mask_old_observations
 
-    # One old 2,100-char observation saves ~505 tokens, far below the 1,500-token floor.
-    history = [
-        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(7)
+    # 1 old 2,100-char observation saves ~500 tok (< 8% ceiling floor of 800 on 10k):
+    # yields to summary compaction at the ceiling instead of thrashing the KV cache.
+    tiny = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(7)] + [
+        {"role": "assistant", "content": "working"}
+    ]
+    _, saved_tiny = mask_old_observations(tiny)
+    assert saved_tiny < 800
+    assert automatic_mask(tiny, 7200, 10000, 0.85) is None
+    assert automatic_mask(tiny, 8500, 10000, 0.85) is None
+
+    # 2 old 2,100-char observations save ~1,000 tok (>= 8% ceiling floor, < 15% pre-ceiling):
+    # skipped below 85% to preserve KV cache, but taken at 85% to avoid an LLM summary.
+    moderate = [
+        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(8)
     ] + [{"role": "assistant", "content": "working"}]
-    _, saved = mask_old_observations(history)
-    assert saved < 1500
-    # Below the summary limit the floor blocks this sub-floor batch (cache stability wins).
-    assert automatic_mask(history, 7200, 10000, 0.85) is None
-    # At/above the summary limit the floor is waived: the modest mask fires because it
-    # brings the next request back under summary_limit, avoiding a costlier LLM summary.
-    masked = automatic_mask(history, 8500, 10000, 0.85)
+    _, saved_mod = mask_old_observations(moderate)
+    assert 800 <= saved_mod < 1500
+    assert automatic_mask(moderate, 7200, 10000, 0.85) is None
+    masked = automatic_mask(moderate, 8500, 10000, 0.85)
     assert masked is not None
-    assert masked.archived == history[:1]
-    # But if even that mask cannot get us back under the summary limit, we yield to summary.
-    assert automatic_mask(history, 9100, 10000, 0.85) is None
+    assert masked.archived == moderate[:2]
+    # If even that mask cannot get below summary_limit, yield to summary.
+    assert automatic_mask(moderate, 9600, 10000, 0.85) is None
+
+
+def test_mask_old_observations_stubs_bulky_args_superseded_todos_and_old_thinking():
+    from drove.compaction import mask_old_observations, outgoing_messages
+
+    big_file = "x" * 4000
+    history: list[dict] = [
+        {"role": "user", "content": "build project"},
+        {
+            "role": "assistant",
+            "content": "",
+            "thinking": "long reasoning trace " * 40,
+            "tool_calls": [
+                {
+                    "id": "w1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "app.py", "content": big_file}),
+                    },
+                },
+                {
+                    "id": "t1",
+                    "type": "function",
+                    "function": {
+                        "name": "todo_write",
+                        "arguments": json.dumps(
+                            {"todos": [{"content": "step 1", "status": "in_progress"}]}
+                        ),
+                    },
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "w1", "content": "Successfully wrote 4000 bytes"},
+        {"role": "tool", "tool_call_id": "t1", "content": "Todo list updated (0/1 completed):"},
+    ]
+    # Add 6 newer tool steps including a newer todo_write so t1 is superseded and w1/t1 are old.
+    for i in range(6):
+        cid = f"n{i}"
+        name = "todo_write" if i == 5 else "read_file"
+        args = (
+            json.dumps({"todos": [{"content": "step 1", "status": "completed"}]})
+            if i == 5
+            else json.dumps({"path": f"f{i}.py"})
+        )
+        history.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "thinking": "recent thought " * 30 if i == 5 else "",
+                "tool_calls": [
+                    {"id": cid, "type": "function", "function": {"name": name, "arguments": args}}
+                ],
+            }
+        )
+        history.append({"role": "tool", "tool_call_id": cid, "content": f"ok {i}"})
+
+    compaction, saved = mask_old_observations(history)
+    assert saved > 900
+    sent = outgoing_messages(compaction.history)
+    # Older write_file body and superseded todo_write are stubbed in outgoing payload,
+    # and older active-turn thinking is omitted, while originals stay intact on disk.
+    w1_sent = json.loads(sent[1]["tool_calls"][0]["function"]["arguments"])
+    t1_sent = json.loads(sent[1]["tool_calls"][1]["function"]["arguments"])
+    assert w1_sent["path"] == "app.py" and "omitted" in w1_sent["content"]
+    assert "superseded" in t1_sent["note"]
+    assert "reasoning_content" not in sent[1]
+    # Originals preserved untouched in saved message.
+    assert big_file in compaction.history[1]["tool_calls"][0]["function"]["arguments"]
+    assert compaction.history[1]["thinking"] == history[1]["thinking"]
+    # Latest todo_write and recent thinking stay verbatim.
+    assert "step 1" in sent[-2]["tool_calls"][0]["function"]["arguments"]
+    assert sent[-2]["reasoning_content"] == history[-2]["thinking"]
+
+    # Reverting restores the exact original history (including clearing assistant markers).
+    restored = revert_compaction(
+        compaction.history,
+        {"kind": "tools", "messages": compaction.archived},
+        previous_summary=None,
+    )
+    assert restored == history
 
 
 def test_worth_summarising_ignores_stripped_prior_turn_thinking():
@@ -775,3 +861,168 @@ def test_worth_summarising_ignores_stripped_prior_turn_thinking():
     ]
     # Span [1:3] has almost no outgoing text once prior-turn thinking is stripped.
     assert not worth_summarising(history, slice(1, 3))
+
+
+def test_mask_old_observations_keeps_denied_write_arguments():
+    from drove.compaction import mask_old_observations, outgoing_messages
+
+    big_file = "y = 1\n" * 200
+    history = [
+        {"role": "user", "content": "write file"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "w_denied",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "a.py", "content": big_file}),
+                    },
+                }
+            ],
+            "tool_runs": [{"state": "denied"}],
+        },
+        {"role": "tool", "tool_call_id": "w_denied", "content": "Permission denied by user."},
+    ]
+    for i in range(6):
+        history.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"r{i}",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": f'{{"path":"f{i}.py"}}'},
+                    }
+                ],
+            }
+        )
+        history.append({"role": "tool", "tool_call_id": f"r{i}", "content": f"ok {i}"})
+
+    compaction, _ = mask_old_observations(history)
+    sent = outgoing_messages(compaction.history)
+    assert json.loads(sent[1]["tool_calls"][0]["function"]["arguments"])["content"] == big_file
+
+
+def test_revert_compaction_undoes_only_latest_assistant_mask_pass():
+    from drove.compaction import mask_old_observations, outgoing_messages
+
+    big1 = "x = 1\n" * 150
+    big2 = "y = 2\n" * 150
+    history: list[dict] = [
+        {"role": "user", "content": "implement two files"},
+        {
+            "role": "assistant",
+            "content": "",
+            "thinking": "first thought " * 30,
+            "tool_calls": [
+                {
+                    "id": "w1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "one.py", "content": big1}),
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "w1", "content": "wrote one.py"},
+    ]
+    for i in range(6):
+        history.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"r{i}",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": f'{{"path":"a{i}.py"}}'},
+                    }
+                ],
+            }
+        )
+        history.append({"role": "tool", "tool_call_id": f"r{i}", "content": f"ok {i}"})
+
+    comp1, _ = mask_old_observations(history)
+    rec1 = {
+        "kind": "tools",
+        "messages": comp1.archived,
+        "masked_args": list(comp1.masked_arg_ids),
+        "masked_thinking": list(comp1.masked_thinking_ids),
+    }
+    assert comp1.masked_arg_ids == ("w1",)
+    assert comp1.masked_thinking_ids == ("w1",)
+
+    # Second pass adds another bulky write + 6 tiny reads so archived=[] on comp2.
+    extended = list(comp1.history)
+    extended.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "thinking": "second thought " * 30,
+            "tool_calls": [
+                {
+                    "id": "w2",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "two.py", "content": big2}),
+                    },
+                }
+            ],
+        }
+    )
+    extended.append({"role": "tool", "tool_call_id": "w2", "content": "wrote two.py"})
+    for i in range(6):
+        extended.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"s{i}",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": f'{{"path":"b{i}.py"}}'},
+                    }
+                ],
+            }
+        )
+        extended.append({"role": "tool", "tool_call_id": f"s{i}", "content": f"ok2 {i}"})
+
+    comp2, _ = mask_old_observations(extended)
+    assert comp2.archived == []
+    assert comp2.masked_arg_ids == ("w2",)
+    assert comp2.masked_thinking_ids == ("w2",)
+    rec2 = {
+        "kind": "tools",
+        "messages": comp2.archived,
+        "masked_args": list(comp2.masked_arg_ids),
+        "masked_thinking": list(comp2.masked_thinking_ids),
+    }
+
+    # Undoing only comp2 restores w2's args and thinking, while keeping w1 masked.
+    after_undo2 = revert_compaction(comp2.history, rec2, previous_summary=None)
+    sent_after_undo2 = outgoing_messages(after_undo2)
+    w1_args = json.loads(sent_after_undo2[1]["tool_calls"][0]["function"]["arguments"])
+    assert "omitted" in w1_args["content"]
+    assert "reasoning_content" not in sent_after_undo2[1]
+    w2_msg = next(
+        m
+        for m in sent_after_undo2
+        if m.get("role") == "assistant"
+        and any(c.get("id") == "w2" for c in m.get("tool_calls", []))
+    )
+    assert json.loads(w2_msg["tool_calls"][0]["function"]["arguments"])["content"] == big2
+    assert w2_msg["reasoning_content"] == "second thought " * 30
+
+    # Undoing comp1 next restores w1 as well.
+    after_undo1 = revert_compaction(after_undo2, rec1, previous_summary=None)
+    sent_after_undo1 = outgoing_messages(after_undo1)
+    assert (
+        json.loads(sent_after_undo1[1]["tool_calls"][0]["function"]["arguments"])["content"] == big1
+    )
+    assert sent_after_undo1[1]["reasoning_content"] == "first thought " * 30

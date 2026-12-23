@@ -71,11 +71,13 @@ def test_reused_id_in_separate_archives_out_of_order():
 def test_denied_calls_still_occupy_the_replay_window():
     tracker = TurnProgress()
     history = _read(tracker, {"path": "a"}, "same")
+    # Interleaving 2 denied calls per duplicate read keeps repeats in the 12-call window at 4 (< 5).
     for _ in range(12):
         history += _read(tracker, {"path": "b"}, "denied", status="denied")
+        history += _read(tracker, {"path": "c"}, "denied", status="denied")
         history += _read(tracker, {"path": "a"}, "same")
     report = replay({"id": "test", "messages": history})
-    assert report["missing"] == report["duplicates"] == 12
+    assert report["missing"] == 24 and report["duplicates"] == 12
     assert report["first_checkpoint"] is None
 
 
@@ -125,13 +127,28 @@ def test_repeated_observations_across_shell_and_compaction():
     tracker.observe(read, body, "done", metrics)
     assert tracker.observe(read, body + "!", "done", metrics)["content"] == body + "!"
     assert tracker.totals()["duplicate_reads"] == 2
-    for i in range(12):
+    for i in range(5):
         tracker.observe(read, body + "!", "done", metrics)
         if i % 3 == 0:
             tracker.observe({"name": "shell_execute"}, "", "done", metrics)
     assert tracker.totals()["recoveries"] == 1
     tracker.observe({"name": "edit_file"}, "done", "done", metrics)
     assert tracker.stalls == 0
+
+
+def test_turn_progress_canonicalizes_relative_and_absolute_paths(tmp_path):
+    tracker = TurnProgress(cwd=tmp_path)
+    body = "line 1\nline 2\n[total lines: 2]"
+    rel = {"name": "read_file", "arguments": json.dumps({"path": "sub/a.py"})}
+    abs_call = {"name": "read_file", "arguments": json.dumps({"path": str(tmp_path / "sub/a.py")})}
+    dotdot = {"name": "read_file", "arguments": json.dumps({"path": "sub/../sub/a.py"})}
+    m1 = tracker.observe(rel, body, "done", {})
+    m2 = tracker.observe(abs_call, body, "done", {})
+    m3 = tracker.observe(dotdot, body, "done", {})
+    assert not m1["progress"].get("repeat_read")
+    assert m2["progress"].get("repeat_read") is True
+    assert m3["progress"].get("repeat_read") is True
+    assert tracker.totals()["duplicate_reads"] == 2
 
 
 def test_local_metrics_and_reasoning_opt_in(monkeypatch):
@@ -141,11 +158,21 @@ def test_local_metrics_and_reasoning_opt_in(monkeypatch):
     monkeypatch.setenv("DROVE_ADAPTIVE_REASONING", "model")
     assert adaptive_options("model", history, {}) == {"reasoning_effort": "low"}
     assert adaptive_options("other", history, {}) == {}
+    assert adaptive_options("other", history, {}, enabled=True) == {"reasoning_effort": "low"}
+    assert adaptive_options(
+        "other", history, {}, enabled=True, reasoning_budget=2048, local_endpoint=True
+    ) == {"reasoning_effort": "low", "reasoning_budget": 2048}
+    assert (
+        adaptive_options(
+            "other", history, {}, enabled=False, reasoning_budget=2048, local_endpoint=False
+        )
+        == {}
+    )
     for opts in (
         {"reasoning_effort": "medium"},
         {"chat_template_kwargs": {"enable_thinking": False}},
     ):
-        assert adaptive_options("model", history, opts) == opts
+        assert adaptive_options("model", history, opts, enabled=True) == opts
 
 
 def test_replay_across_mask_and_summary_with_equivalent_ranges():
@@ -179,7 +206,7 @@ def test_replay_across_mask_and_summary_with_equivalent_ranges():
         ],
     }
     assert replay(session) == dict(
-        session="test", calls=14, missing=0, duplicates=12, first_checkpoint=13
+        session="test", calls=14, missing=0, duplicates=12, first_checkpoint=6
     )
 
 
@@ -215,7 +242,7 @@ def test_replay_reused_id_and_ambiguous_results():
 def test_summary_shortens_repeated_reads_and_keeps_checkpoint():
     tracker = TurnProgress()
     history = [{"role": "user", "content": "go"}]
-    for i in range(13):
+    for i in range(6):
         history += _read(tracker, {"path": "file"}, "file text" * 500, str(i))
     transcript = summary_request(history, slice(0, len(history)))[-1]["content"]
     assert transcript.count("Tool result:\nfile text") == 1
@@ -225,17 +252,17 @@ def test_summary_shortens_repeated_reads_and_keeps_checkpoint():
 def test_checkpoint_survives_masking_in_a_long_batch():
     tracker = TurnProgress()
     read = {"name": "read_file", "arguments": '{"path":"file"}'}
-    history = [tracker.observe({**read, "id": str(i)}, "a" * 500, "done", {}) for i in range(37)]
+    history = [tracker.observe({**read, "id": str(i)}, "a" * 500, "done", {}) for i in range(15)]
     masked, _ = mask_old_observations(history)
     payload = outgoing_messages(masked.history)
     assert sum("[Recovery checkpoint]" in msg["content"] for msg in payload) == 1
     assert sum(msg["content"] == "a" * 500 for msg in payload) == 1
     assert tracker.stalls == 1
     tracker.begin_batch()
-    for _ in range(12):
+    for _ in range(5):
         tracker.observe(read, "a" * 500, "done", {})
     assert tracker.stalls == 2
     # The same response can make progress after it reaches a checkpoint.
-    for i in range(20):
+    for i in range(12):
         tracker.observe(read, str(i), "done", {})
     assert tracker.stalls == 0

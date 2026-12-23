@@ -90,6 +90,56 @@ def test_export_rejects_unknown_format(tmp_path: Path) -> None:
     assert "md or html" in _output(result)
 
 
+def test_sessions_audit_json_and_table(tmp_path: Path) -> None:
+    import json
+
+    saved = _save(tmp_path, "m", "Audit me", None)
+    saved.generation.record(120, 4000)
+    saved.messages.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "progress": {"cache_n": 3600, "prompt_n": 400, "duplicate_reads": 2},
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "shell_execute", "arguments": '{"command":"sleep 30"}'},
+                }
+            ],
+            "tool_runs": [{"state": "done"}],
+        }
+    )
+    saved.messages.append(
+        {"role": "tool", "tool_call_id": "c1", "content": "STDOUT:\nReturn code: 0"}
+    )
+    # Cumulative duplicate_reads repeated on later assistant steps of the same turn
+    # must not be double-counted, while a second user turn's count adds to the total.
+    saved.messages.append(
+        {"role": "assistant", "content": "step 2", "progress": {"duplicate_reads": 2}}
+    )
+    saved.messages.append({"role": "user", "content": "next turn"})
+    saved.messages.append(
+        {"role": "assistant", "content": "turn 2", "progress": {"duplicate_reads": 1}}
+    )
+    save_session(tmp_path / "sessions", saved)
+
+    cfg = str(_config(tmp_path))
+    json_res = CliRunner().invoke(app, ["-c", cfg, "sessions", "audit", "--json"])
+    assert json_res.exit_code == 0, json_res.output
+    rows = json.loads(json_res.output)
+    assert len(rows) == 1
+    assert rows[0]["id"] == saved.id
+    assert rows[0]["cache_hit_pct"] == 90.0
+    assert rows[0]["sleep_seconds"] == 30.0
+    assert rows[0]["duplicate_reads"] == 3
+
+    table_res = CliRunner().invoke(app, ["-c", cfg, "sessions", "audit"])
+    assert table_res.exit_code == 0, table_res.output
+    assert "90%" in table_res.output
+    assert "30s" in table_res.output
+
+
 # ── chat --continue ─────────────────────────────────────────────────────────────
 
 

@@ -259,3 +259,51 @@ async def test_naming_a_check_does_not_run_it(tmp_path: Path, command: str) -> N
     await _run(verification, command, tmp_path)
     assert verification.outcome == "unverified"
     assert verification.needs_check
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -n deploy.sh",
+        "chmod +x deploy.sh && bash -n deploy.sh",
+        "shellcheck deploy.sh",
+        "node --check app.mjs",
+        "python3 -m py_compile app.py",
+        "docker build -t demo .",
+        "findmnt --verify --tab-file fstab.new",
+        "pnpm --filter @org/web test",
+        "pnpm --filter @org/core check",
+        "pnpm -F web run lint",
+        "npm -w apps/web run build",
+    ],
+)
+async def test_shell_container_and_syntax_checks_clear_verification(
+    tmp_path: Path, command: str
+) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    await _run(verification, command, tmp_path)
+    assert verification.outcome == "passed"
+    assert not verification.needs_check
+    assert await verification.reminder() is None
+
+
+async def test_running_a_touched_script_clears_verification(tmp_path: Path) -> None:
+    script = tmp_path / "setup.sh"
+    script.write_text("#!/usr/bin/env bash\necho ok\n")
+    verification = TurnVerification()
+    edit_call = {
+        "name": "write_file",
+        "arguments": json.dumps({"path": "setup.sh", "content": script.read_text()}),
+    }
+
+    async def ok_write() -> str:
+        return "Successfully wrote file"
+
+    await verification.execute(edit_call, ok_write, tmp_path, snapshots=None)
+    assert verification.needs_check
+    await _run(verification, "a/setup.sh", tmp_path)
+    assert verification.needs_check
+    await _run(verification, "./setup.sh", tmp_path)
+    assert verification.outcome == "passed"
+    assert not verification.needs_check
+    assert await verification.reminder() is None

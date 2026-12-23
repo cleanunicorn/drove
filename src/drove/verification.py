@@ -19,15 +19,22 @@ _NON_CODE_NAMES = frozenset(
         ".editorconfig",
     }
 )
-_NON_CODE_SUFFIXES = frozenset({".md", ".txt", ".rst"})
+_NON_CODE_SUFFIXES = frozenset({".md", ".txt", ".rst", ".csv", ".tsv", ".log"})
 
 
 _CHECK = re.compile(
     r"(?:uv run |poetry run |npx |bunx |python[0-9.]* -m )?"
     r"(?:pytest|unittest|ruff check|mypy|pyright|flake8|vitest|jest|tsc|eslint"
     r"|go test|cargo (?:test|check)|make (?:test|check|lint)"
-    r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check"
-    r"|python[0-9.]* [^\s]*test[^\s]*)(?=[\s<>&)]|$)"
+    r"|(?:npm|pnpm|yarn) (?:(?:--filter|-F|--workspace|-w)\s+[^\s]+\s+)?"
+    r"(?:run )?(?:test|lint|build|check)|git diff --check"
+    r"|python[0-9.]* [^\s]*test[^\s]*"
+    r"|(?:ba|z|da|k)?sh -n|shellcheck|hadolint|yamllint|nginx -t"
+    r"|findmnt --verify|node --check|py_compile|docker build)(?=[\s<>&)]|$)"
+)
+_TOUCHED_RUNNER = re.compile(
+    r"^(?:uv run |poetry run |timeout \d+\s+)?"
+    r"(?:bash|sh|node|tsx|python[0-9.]*|\./[^\s]+)(?=\s|$)"
 )
 _HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n).*?^\t*\3$", re.DOTALL | re.MULTILINE)
 _SHELL_TOKEN = re.compile(
@@ -76,7 +83,26 @@ def _shell_commands(script: str) -> tuple[list[str], set[str]] | None:
     return commands, operators
 
 
-def _verification_command(call: dict[str, str]) -> Literal["direct", "chain", "compound"] | None:
+def _runs_touched_file(command: str, touched: set[Path], cwd: Path) -> bool:
+    if not touched or _TOUCHED_RUNNER.match(command) is None:
+        return False
+    for path in touched:
+        candidates = {path.name, str(path)}
+        try:
+            candidates.add(str(path.relative_to(cwd)))
+        except ValueError:
+            pass
+        if any(
+            re.search(rf"(?:^|[\s/\"']){re.escape(candidate)}(?:$|[\s\"'])", command)
+            for candidate in candidates
+        ):
+            return True
+    return False
+
+
+def _verification_command(
+    call: dict[str, str], *, touched: set[Path] | None = None, cwd: Path | None = None
+) -> Literal["direct", "chain", "compound"] | None:
     """How far the exit status of a shell call that runs a check can be trusted.
 
     ``direct`` is the check's own status. A ``chain`` joined only by ``&&`` proves the
@@ -95,7 +121,12 @@ def _verification_command(call: dict[str, str]) -> Literal["direct", "chain", "c
     if parsed is None:
         return None
     commands, operators = parsed
-    if not any(_CHECK.match(command) for command in commands):
+    touched_set = touched or set()
+    base_cwd = cwd or Path.cwd()
+    if not any(
+        _CHECK.match(command) or _runs_touched_file(command, touched_set, base_cwd)
+        for command in commands
+    ):
         return None
     if not operators:
         return "direct"
@@ -127,7 +158,7 @@ class TurnVerification:
                     self.needs_check = True
                     self.outcome = "unverified"
             return result
-        if check := _verification_command(call):
+        if check := _verification_command(call, touched=self.touched, cwd=cwd):
             result = await run()
             # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
             failed = isinstance(result, ToolFailure)

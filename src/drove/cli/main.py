@@ -783,6 +783,8 @@ def _chat_headless(
         plan_mode=plan_mode,
         json_output=json_output,
         ruff_check=config.chat_ruff_check,
+        adaptive_reasoning=config.chat_adaptive_reasoning,
+        reasoning_budget=config.chat_reasoning_budget,
         command_groups=tuple(config.chat_command_groups.get(str(cwd), ())),
         snapshots_dir=config.snapshots_dir if config.snapshots else None,
         auto_compact=config.tui_auto_compact,

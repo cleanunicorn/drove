@@ -208,7 +208,7 @@ async def stream_chat_events(
                         }
                     timings = obj.get("timings")
                     if isinstance(timings, dict):
-                        parsed_timings = {
+                        parsed_timings: dict[str, int | float] = {
                             key: float(value)
                             for key in ("predicted_per_second", "prompt_per_second")
                             if isinstance((value := timings.get(key)), int | float)
@@ -216,6 +216,10 @@ async def stream_chat_events(
                             and math.isfinite(value)
                             and value > 0
                         }
+                        for key in ("cache_n", "prompt_n"):
+                            value = timings.get(key)
+                            if type(value) is int and value >= 0:
+                                parsed_timings[key] = value
                         if parsed_timings:
                             yield {"kind": "timings", "timings": parsed_timings}
                     if not obj.get("choices"):

@@ -26,6 +26,8 @@ TOOL_OUTPUT_LIMIT = 20 * 1024
 TRUNCATION_NOTICE = "\n… [output truncated]"
 
 READ_TOOLS = frozenset({"read_file", "list_files", "search_files", "explore_codebase"})
+#: Tools safe to execute concurrently within a single reply once authorized.
+PARALLEL_TOOLS = READ_TOOLS | {"fetch_url", "check_background_task"}
 WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 #: Tools that ask per call by default; only the conversation editor can grant them.
 PER_CALL_TOOLS = frozenset({"shell_execute", *WRITE_TOOLS})

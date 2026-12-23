@@ -435,20 +435,20 @@ def test_finished_background_tasks_expire_and_are_bounded(no_background_tasks) -
 # ── read_file limits ────────────────────────────────────────────────────────────
 
 
-def test_read_file_defaults_to_200_lines_and_says_where_to_continue(tmp_path: Path) -> None:
+def test_read_file_defaults_to_400_lines_and_says_where_to_continue(tmp_path: Path) -> None:
     path = tmp_path / "long.txt"
-    path.write_text("".join(f"line {i}\n" for i in range(500)))
+    path.write_text("".join(f"line {i}\n" for i in range(600)))
 
     first = execute_tool("read_file", json.dumps({"path": str(path)}))
-    second = execute_tool("read_file", json.dumps({"path": str(path), "offset": 200}))
+    second = execute_tool("read_file", json.dumps({"path": str(path), "start_line": 401}))
     tail = execute_tool("read_file", json.dumps({"path": str(path), "offset": 400, "limit": 500}))
 
     assert (
-        first.startswith("1| line 0\n") and "200| line 199\n" in first and "line 200" not in first
+        first.startswith("1| line 0\n") and "400| line 399\n" in first and "line 400" not in first
     )
-    assert first.endswith("[more lines: showing 1-200 of 500; continue with offset=200]")
-    assert second.startswith("201| line 200\n")
-    assert tail.endswith("500| line 499\n[total lines: 500]")
+    assert first.endswith("[more lines: showing 1-400 of 600; continue with start_line=401]")
+    assert second.startswith("401| line 400\n")
+    assert tail.endswith("600| line 599\n[total lines: 600]")
 
 
 def test_read_file_bounds_a_single_huge_line(tmp_path: Path) -> None:
@@ -1207,6 +1207,13 @@ def test_post_edit_syntax_sensor_warns_on_broken_python_json_and_toml(tmp_path: 
     assert toml_res.startswith("Successfully wrote")
     assert "Warning: syntax error" in toml_res
 
+    sh_res = execute_tool(
+        "write_file",
+        json.dumps({"path": str(tmp_path / "bad.sh"), "content": "if true; then\n  echo hi\n"}),
+    )
+    assert sh_res.startswith("Successfully wrote")
+    assert "Warning: syntax error" in sh_res
+
 
 def test_read_file_start_end_line_and_edit_file_strips_copied_line_numbers(
     tmp_path: Path,
@@ -1613,11 +1620,11 @@ def test_edit_file_stage3_preserves_tab_indentation(tmp_path: Path) -> None:
 
 def test_read_file_counts_final_line_without_trailing_newline(tmp_path: Path) -> None:
     target = tmp_path / "no_nl.txt"
-    target.write_text("".join(f"line {i}\n" for i in range(1, 201)) + "line 201", encoding="utf-8")
+    target.write_text("".join(f"line {i}\n" for i in range(1, 401)) + "line 401", encoding="utf-8")
     res = execute_tool(
         "read_file", json.dumps({"path": "no_nl.txt"}), context=ToolContext(cwd=tmp_path)
     )
-    assert "[more lines: showing 1-200 of 201; continue with offset=200]" in res
+    assert "[more lines: showing 1-400 of 401; continue with start_line=401]" in res
 
 
 def test_search_files_accepts_single_file_path(tmp_path: Path) -> None:
@@ -1781,3 +1788,261 @@ def test_shell_execute_sets_no_color_and_force_color_env(monkeypatch: pytest.Mon
 
     assert not isinstance(result, ToolFailure)
     assert result == "STDOUT:\n1 0\n\nReturn code: 0"
+
+
+def test_background_task_uses_longer_default_and_max_timeout(
+    no_background_tasks, monkeypatch
+) -> None:
+    seen: list[float] = []
+
+    def fake_start(command: str, timeout: float, cwd: Path, owner: str | None) -> str:
+        seen.append(timeout)
+        return "Started background task with ID: abcdef12"
+
+    monkeypatch.setattr(tools, "_start_background", fake_start)
+    execute_tool("shell_execute", json.dumps({"command": "true", "background": True}))
+    execute_tool(
+        "shell_execute", json.dumps({"command": "true", "background": True, "timeout": 1800})
+    )
+    execute_tool(
+        "shell_execute", json.dumps({"command": "true", "background": True, "timeout": 99_999})
+    )
+
+    assert seen == [600, 1800, 3600]
+
+
+def test_check_background_task_wait_returns_early_and_tails_running_output(
+    no_background_tasks,
+) -> None:
+    reply = execute_tool(
+        "shell_execute",
+        json.dumps({"command": "echo line-1; sleep 0.2; echo line-2", "background": True}),
+    )
+    task_id = reply.rsplit(" ", 1)[-1]
+    started = time.monotonic()
+    result = execute_tool(
+        "check_background_task",
+        json.dumps({"task_id": task_id, "wait_seconds": 10}),
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 5
+    assert "status: finished" in result
+    assert "line-1" in result and "line-2" in result
+
+    # While still running, check_background_task reports the live tail and can stop it.
+    slow = execute_tool(
+        "shell_execute",
+        json.dumps({"command": "echo streaming-progress; sleep 30", "background": True}),
+    )
+    slow_id = slow.rsplit(" ", 1)[-1]
+    running_out = execute_tool(
+        "check_background_task",
+        json.dumps({"task_id": slow_id, "wait_seconds": 0.4}),
+    )
+    assert "status: running" in running_out
+    assert "Live output (tail):" in running_out
+    assert "streaming-progress" in running_out
+
+    stopped_out = execute_tool(
+        "check_background_task",
+        json.dumps({"task_id": slow_id, "stop": True}),
+    )
+    assert "status: stopped" in stopped_out
+
+
+def test_tool_loop_guard_blocks_dead_bg_poll_and_exempts_capacity_limit() -> None:
+    from drove.tools import ToolLoopGuard
+
+    guard = ToolLoopGuard()
+    poll = json.dumps({"task_id": "dead1234"})
+    assert guard.check("check_background_task", poll) is None
+    guard.record(
+        "check_background_task",
+        poll,
+        failed=False,
+        result="Task dead1234 status: timed out after 30.0s\nError: timed out",
+    )
+    blocked = guard.check("check_background_task", poll)
+    assert isinstance(blocked, ToolFailure)
+    assert "already ended (timed out)" in blocked
+
+    launch = json.dumps({"command": "echo hi", "background": True})
+    capacity_err = (
+        "Error: 4 background tasks are already running; wait for one to finish"
+        " (check_background_task) before starting another"
+    )
+    # Retrying after checking background tasks is never permanently blocked by _failures.
+    for i in range(4):
+        assert guard.check("shell_execute", launch) is None
+        guard.record("shell_execute", launch, failed=True, result=capacity_err)
+        guard.record(
+            "check_background_task",
+            json.dumps({"task_id": f"run{i}"}),
+            failed=False,
+            result=f"Task run{i} status: running for 1.0s",
+        )
+    assert guard.check("shell_execute", launch) is None
+
+    # Hammering the exact same launch consecutively without checking still breaks the spin loop.
+    for _ in range(3):
+        assert guard.check("shell_execute", launch) is None
+        guard.record("shell_execute", launch, failed=True, result=capacity_err)
+    assert isinstance(guard.check("shell_execute", launch), ToolFailure)
+
+
+def test_tool_loop_guard_catches_ab_ab_shell_cycles_and_preserves_counts_on_readonly_shell(
+    tmp_path: Path,
+) -> None:
+    from drove.tools import ToolLoopGuard
+
+    guard = ToolLoopGuard(cwd=tmp_path)
+    cmd_a = json.dumps({"command": "python3 scrape_a.py"})
+    cmd_b = json.dumps({"command": "python3 scrape_b.py"})
+    for _ in range(4):
+        assert guard.check("shell_execute", cmd_a) is None
+        guard.record("shell_execute", cmd_a, failed=False, result="STDOUT:\nsame A\nReturn code: 0")
+        assert guard.check("shell_execute", cmd_b) is None
+        guard.record("shell_execute", cmd_b, failed=False, result="STDOUT:\nsame B\nReturn code: 0")
+    blocked = guard.check("shell_execute", cmd_a)
+    assert isinstance(blocked, ToolFailure)
+    assert "exact same output 4 times" in blocked
+
+    # A file edit resets the cycle breaker.
+    guard.record(
+        "edit_file", '{"path":"scrape_a.py","old_string":"1","new_string":"2"}', failed=False
+    )
+    assert guard.check("shell_execute", cmd_a) is None
+
+    # Read-only shell probes do not reset read counts, and canonical paths share counts.
+    guard2 = ToolLoopGuard(cwd=tmp_path)
+    for p in ("a.py", "./a.py", str(tmp_path / "a.py")):
+        assert guard2.check("read_file", json.dumps({"path": p})) is None
+        guard2.record("read_file", json.dumps({"path": p}), failed=False)
+        guard2.record("shell_execute", '{"command": "grep foo a.py"}', failed=False, result="hit")
+    blocked_read = guard2.check("read_file", json.dumps({"path": "a.py"}))
+    assert isinstance(blocked_read, ToolFailure)
+    assert "Loop detected" in blocked_read
+
+
+def test_write_file_recreates_deleted_previously_read_file(tmp_path: Path) -> None:
+    ctx = ToolContext(cwd=tmp_path)
+    target = tmp_path / "temp.py"
+    target.write_text("x = 1\n")
+    assert not isinstance(
+        execute_tool("read_file", json.dumps({"path": "temp.py"}), context=ctx), ToolFailure
+    )
+    target.unlink()
+
+    # Recreating a deleted file via write_file must not deadlock on stale file_versions.
+    recreated = execute_tool(
+        "write_file", json.dumps({"path": "temp.py", "content": "x = 2\n"}), context=ctx
+    )
+    assert not isinstance(recreated, ToolFailure), recreated
+    assert target.read_text() == "x = 2\n"
+
+
+def test_shell_execute_supports_bash_syntax_when_bash_is_available() -> None:
+    if not tools.shutil.which("bash"):
+        pytest.skip("bash not installed")
+    res = _shell("[[ -n 'ok' ]] && diff <(printf 'a\\n') <(printf 'a\\n') && echo PASS")
+    assert not isinstance(res, ToolFailure), res
+    assert "PASS" in res
+
+
+def test_fetch_url_extracts_readable_text_from_html_past_large_head(fake_net) -> None:
+    huge_head = "<script>" + ("var x = 1;\n" * 4000) + "</script><style>body{color:red}</style>"
+    html_doc = (
+        f"<!doctype html><html><head><title>Demo Profile</title>{huge_head}</head>"
+        "<body><h1>Jane Doe</h1><p>Engineer &amp; Founder</p>"
+        '<a href="https://example.org/blog">My Blog</a></body></html>'
+    )
+    fake_net.routes["example.com/profile"] = httpx.Response(
+        200,
+        content=html_doc.encode("utf-8"),
+        headers={"content-type": "text/html; charset=utf-8"},
+    )
+
+    readable = execute_tool("fetch_url", json.dumps({"url": "https://example.com/profile"}))
+    assert "Demo Profile" in readable
+    assert "Jane Doe" in readable
+    assert "Engineer & Founder" in readable
+    assert "My Blog (https://example.org/blog)" in readable
+    assert "var x = 1" not in readable
+    assert "body{color:red}" not in readable
+
+    raw = execute_tool("fetch_url", json.dumps({"url": "https://example.com/profile", "raw": True}))
+    assert "<script>" in raw
+    assert TRUNCATION_NOTICE in raw
+
+
+def test_fetch_url_html_unclosed_link_and_script_only_size_cap(fake_net) -> None:
+    # Block elements inside <a> keep spaces, and an unclosed <a> still flushes its text.
+    tricky = (
+        '<html><body><a href="https://example.org/card"><h2>Title</h2><p>Body</p></a>'
+        '<a href="https://example.org/trunc">Trailing link text without closing tag'
+    )
+    fake_net.routes["example.com/tricky"] = httpx.Response(
+        200,
+        content=tricky.encode("utf-8"),
+        headers={"content-type": "text/html"},
+    )
+    out = execute_tool("fetch_url", json.dumps({"url": "https://example.com/tricky"}))
+    assert "Title Body (https://example.org/card)" in out
+    assert "Trailing link text without closing tag (https://example.org/trunc)" in out
+
+    # Script-only HTML larger than TOOL_OUTPUT_LIMIT must still be capped on fallback.
+    script_only = "<html><head><script>" + ("a" * 60_000) + "</script></head><body></body></html>"
+    fake_net.routes["example.com/script-only"] = httpx.Response(
+        200,
+        content=script_only.encode("utf-8"),
+        headers={"content-type": "text/html"},
+    )
+    capped = execute_tool("fetch_url", json.dumps({"url": "https://example.com/script-only"}))
+    assert len(capped.encode("utf-8")) <= TOOL_OUTPUT_LIMIT + len(TRUNCATION_NOTICE) + 16
+    assert TRUNCATION_NOTICE in capped
+
+
+def test_tool_loop_guard_readonly_shell_classification() -> None:
+    for ro in (
+        "ls -la 2>&1 | head -20",
+        "find . -name '*.py' 2>/dev/null",
+        "git branch --show-current",
+        "grep foo a.py | wc -l",
+    ):
+        assert tools.ToolLoopGuard.is_readonly_shell(json.dumps({"command": ro})), ro
+
+    for mut in (
+        "ls && python3 edit.py",
+        "find . -delete",
+        "find . -exec rm {} +",
+        "git branch -D old-branch",
+        "ls > listing.txt",
+        "ls | tee listing.txt",
+        "cat a.txt; touch b.txt",
+    ):
+        assert not tools.ToolLoopGuard.is_readonly_shell(json.dumps({"command": mut})), mut
+
+
+def test_check_syntax_respects_posix_sh_shebang(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/bin/{name}"
+
+    def fake_run(cmd: list[str], **kwargs) -> tools.subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return tools.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(tools.shutil, "which", fake_which)
+    monkeypatch.setattr(tools.subprocess, "run", fake_run)
+
+    assert tools._check_syntax(tmp_path / "posix.sh", "#!/bin/sh\necho ok\n") is None
+    assert tools._check_syntax(tmp_path / "env_posix.sh", "#!/usr/bin/env sh\necho ok\n") is None
+    assert tools._check_syntax(tmp_path / "bash.sh", "#!/usr/bin/env bash\necho ok\n") is None
+    assert tools._check_syntax(tmp_path / "plain.sh", "echo ok\n") is None
+    assert calls == [
+        ["/usr/bin/sh", "-n"],
+        ["/usr/bin/sh", "-n"],
+        ["/usr/bin/bash", "-n"],
+        ["/usr/bin/bash", "-n"],
+    ]

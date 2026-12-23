@@ -408,7 +408,13 @@ class Session:
         self.updated_at = updated_at or now
 
     def record_compaction(
-        self, kind: CompactionKind, archived: list[dict[str, Any]], summary: str | None
+        self,
+        kind: CompactionKind,
+        archived: list[dict[str, Any]],
+        summary: str | None,
+        *,
+        masked_arg_ids: tuple[str, ...] = (),
+        masked_thinking_ids: tuple[str, ...] = (),
     ) -> None:
         self.compactions.append(
             {
@@ -416,6 +422,8 @@ class Session:
                 "at": datetime.now().isoformat(timespec="seconds"),
                 "messages": archived,
                 **({"summary": summary} if summary is not None else {}),
+                **({"masked_args": list(masked_arg_ids)} if masked_arg_ids else {}),
+                **({"masked_thinking": list(masked_thinking_ids)} if masked_thinking_ids else {}),
             }
         )
 
@@ -772,6 +780,12 @@ def _check_compaction(record: Any) -> None:
         raise ValueError("each compaction needs a 'messages' list")
     for message in messages:
         _check_message(message)
+    for key in ("masked_args", "masked_thinking"):
+        raw = record.get(key)
+        if raw is not None and (
+            not isinstance(raw, list) or not all(isinstance(x, str) for x in raw)
+        ):
+            raise ValueError(f"compaction '{key}' must be a list of strings")
 
 
 def _check_parts(parts: list[Any]) -> None:

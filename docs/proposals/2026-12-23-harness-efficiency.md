@@ -5,10 +5,16 @@
 ## Progress
 
 - [x] Replay recent sessions and separate recurring delays from historical outliers.
-- [ ] Measure time and tokens per verified success in the existing benchmark.
-- [ ] Let background jobs wake the agent and make terminal outcomes explicit.
-- [ ] Give the model short, recoverable shell results.
-- [ ] Detect stalled work across tools and end verified tasks promptly.
+- [x] Measure time and tokens per verified success in the existing benchmark.
+- [x] Let background jobs wake the agent and make terminal outcomes explicit.
+- [x] Give the model short, recoverable shell results.
+- [x] Detect stalled work across tools and prompt the model to finish verified tasks.
+- [ ] Complete paired trials and review failures before changing defaults.
+
+The [three experiments](../cli.md#harness-experiments) are independently
+opt-in. The [coding benchmark](../cli.md#coding-benchmark) can run each against
+the default settings with matching seeds. The log tests cover both a visible
+tail and a hidden middle line that requires a retrieval.
 
 Start with waiting. A model that guesses when a command will finish can spend
 minutes asleep, then spend more requests checking a job that has already ended.
@@ -133,6 +139,18 @@ long task continue. A verified short fix ends without another exploratory
 call. Exercise interactive, headless and ACP behavior.
 
 ## Rollout
+
+### Initial checks on December 23
+
+A later snapshot at 21:57 UTC included 12 sessions with 3,142 calls and no
+missing results. Offline recovery replay suggested three hints and no pauses.
+Across the six sessions started on December 22–23, previewing each tool result
+once reduced the combined text from 566,203 to 431,247 bytes. A middle section
+of each of the 54 shortened results matched its original. These figures
+exclude the tool schema, repeated prompt history and any retrieval requests.
+Only paired model runs can measure the effect on tokens per solve.
+
+### Criteria for changing defaults
 
 Compare each change independently against the same baseline. Pair at least
 five runs per fixture with the same model, context, sampling, cache state

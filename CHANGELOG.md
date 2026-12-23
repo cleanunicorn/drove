@@ -4,8 +4,11 @@
 
 ### Added
 
-- Added a [harness efficiency proposal](docs/proposals/2026-12-23-harness-efficiency.md)
-  covering background waits, shorter tool results and how to measure time to a verified result.
+- Added three opt-in [chat experiments](docs/cli.md#harness-experiments)
+  for waiting on background jobs, retrieving sections of shortened shell output
+  and recovering from repeated tool failures.
+- Added [paired coding benchmarks](docs/cli.md#coding-benchmark) with simulated
+  jobs and logs, plus timing and token costs per verified solve.
 
 ## v0.55.2 (2026-12-23)
 

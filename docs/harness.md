@@ -181,6 +181,10 @@ reports token usage and the context length. To do it yourself:
 The saved conversation keeps everything. See
 [Compacting the context](./cli.md#compacting-the-context).
 
+To try shorter shell results, wait for a background job or catch repeated
+failures across tools, see [Harness experiments](./cli.md#harness-experiments).
+You can enable each one independently.
+
 ## Run it without the interface
 
 `-p` runs one task and prints only the final reply on stdout:

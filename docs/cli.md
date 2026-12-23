@@ -1065,6 +1065,42 @@ call ID without an output fingerprint. Use full-output traces for comparisons
 because older sessions may contain abbreviated results. Replay cannot predict
 how a live model will respond.
 
+### Harness experiments
+
+The three experiments are off by default. Set `DROVE_HARNESS_EXPERIMENTS` to
+one name or a comma-separated list when starting chat. Unset it and restart
+to return to the default behavior.
+
+```bash
+DROVE_HARNESS_EXPERIMENTS=wait,preview,recovery drove chat
+```
+
+- **`wait`** shows the command timeout at launch. When the model needs a
+  background result it can pass `wait_seconds` to `check_background_task`
+  (0–600, default 0). The check returns when the job ends or the wait expires.
+  Stopping the wait leaves the command's own deadline in place. The default
+  command timeout is still 30 seconds. A successful lookup can report a failed
+  job. Later checks refer to the first terminal report while it remains visible.
+- **`preview`** sends the beginning and end of large successful shell results
+  in a 2 KiB preview, with a short excerpt of matching warnings and errors.
+  The model can ask `read_tool_output` for the preview's `output_id` and
+  inclusive `start_line` and `end_line` (counting from 1), or a character
+  `offset` (counting from 0) and `limit`. Each page is at most 2 KiB. Only
+  the current session's saved text is available, including archived outputs.
+  The existing 20 KiB result cap still applies. Retrieval never reruns a command
+  and normally needs approval for remote endpoints.
+- **`recovery`** looks for unchanged cycles across the last eight tool-using
+  replies. Drove gives a hint after two recurrences and can pause if the same
+  cycle continues. An active job, a successful edit or a changing result breaks
+  the cycle. A long turn alone never triggers a pause. Recognized checks give
+  immediate feedback. For example, a standalone `test -f` can confirm that a
+  file exists. It cannot verify a code change. A different passing check
+  cannot clear a failed one. Denied or unavailable checks leave a gap to report.
+
+Use `uv run python scripts/replay_progress.py --recovery path/to/session.json`
+to inspect possible hints and pauses offline. See the
+[experiment design and rollout criteria](./proposals/2026-12-23-harness-efficiency.md).
+
 ## Compacting the context
 
 The whole conversation is sent with every request, so a long chat, and tool output
@@ -1196,6 +1232,33 @@ From a source checkout with a running local server, run
 temporary directory. The two built-in checks compare Python syntax trees
 without executing generated code. Each JSON line reports the outcome, tool
 calls and endpoint-reported token usage. A failed check exits nonzero.
+
+To compare a [harness experiment](#harness-experiments) against the default
+behavior, run five pairs with consecutive seeds. The runner randomizes the
+order within each pair. The cache label records the server state you observed.
+It does not load a model or reset the cache.
+
+```bash
+uv run python scripts/bench_chat.py MODEL --paired wait --seed 41 --cache-state warm > wait.jsonl
+uv run python scripts/bench_chat.py --summarize wait.jsonl
+```
+
+| Experiment | Built-in scenarios |
+| --- | --- |
+| `wait` | `slow-build`, `timeout` |
+| `preview` | `large-log` (middle line), `log-tail` |
+| `recovery` | `short-fix`, `alternating-failures`, `long-progress` |
+
+Use `--case NAME` to select one scenario, with or without pairing. The seven
+scenarios simulate commands and background jobs. No generated shell command
+is executed. `wall_ms` measures actual elapsed time. `elapsed_ms` adds the
+simulated wait to it. An immediate poll of a running job advances its simulated
+clock by a second. Production timings may differ.
+Rows include time to first token, time to the first verified state, subsequent
+calls, repeat polls, waits and usage coverage. Summaries group by model, experiment,
+cache label and case. Median and slowest times cover solves. Costs per solve
+include failed attempts. Zero solves or incomplete token counts yield `null`
+for the affected costs.
 
 For SWE-bench Lite, supply `--instances cases.jsonl --snapshots DIR`.
 Each line needs `instance_id` and `problem_statement`. Put clean source trees

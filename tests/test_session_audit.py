@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 from drove.cli.main import app
 from drove.compaction import apply_summary, drop_tool_outputs
 from drove.session_audit import audit_session, literal_sleep_seconds
-from drove.sessions import Session, new_session, save_session
+from drove.sessions import Session, new_session, save_session, session_tool_stats
 
 SECRET = "the-secret-content"
 
@@ -206,6 +206,7 @@ def test_compacted_turns_and_masked_results_are_included():
         ("make && sleep 1.5; sleep 2m", 121.5),
         ("for i in 1 2; do sleep 10; done", 10),
         ("sleep 1 2s", 3),
+        ("sleep .5; sleep 30 2>/dev/null", 30.5),
         ("sleep $N; ./sleep 9; sleep 10x; echo sleepy 5", 0),
         ("python -c 'import time; time.sleep(5)'", 0),
     ],
@@ -220,6 +221,25 @@ def test_malformed_metadata_is_ignored(junk: Any):
     session.messages[1]["progress"] = junk
     session.messages[1]["tool_runs"] = junk
     assert audit_session(session).time_ms["generation"] is None
+
+
+@pytest.mark.parametrize("state", [None, 5, [], {}])
+def test_a_malformed_call_state_is_ignored(state: Any):
+    session = _session(_user(), _reply(("read_file", {}, {**_run(20), "state": state}, "a")))
+    assert audit_session(session).time_ms["tools"] == 20
+    assert session_tool_stats(session).total_ms == 20
+
+
+def test_a_call_that_was_stopped_while_it_ran_counts_its_time():
+    not_run = "Error: Tool not executed because the reply was stopped."
+    ran = ("explore_codebase", {}, _run(5_000, "interrupted"), not_run)
+    session = _session(_user(outcome="stopped", turn_ms=6_000), _reply(ran, **_model()))
+    # Older sessions without clocks only say so in the result.
+    old = _reply(("shell_execute", _shell("ls"), None, not_run))
+    del old[0]["tool_runs"]
+    session.messages += [_user(), *old]
+    audit = audit_session(session)
+    assert (audit.tool_calls, audit.time_ms["tools"]) == (1, 5_000)
 
 
 # ── The command ─────────────────────────────────────────────────────────────────
@@ -292,3 +312,14 @@ def test_unknown_and_missing_sessions(tmp_path: Path):
     result = _invoke(tmp_path)
     assert result.exit_code == 0 and "No saved sessions yet" in result.output
     assert json.loads(_invoke(tmp_path, "--json").output) == []
+
+
+def test_list_tells_sessions_from_the_same_second_apart(tmp_path: Path):
+    ids = ["20260101-000000-000001-aaaaaaaa", "20260101-000000-000002-bbbbbbbb"]
+    for session_id in [*ids, "20260102-000000-000001-cccccccc"]:
+        session = _session(_user(), _reply())
+        session.id = session_id
+        _save(tmp_path, session)
+    text = _invoke(tmp_path).output
+    assert all(session_id in text for session_id in ids)
+    assert "20260102-000000 " in text

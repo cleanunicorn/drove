@@ -1093,7 +1093,7 @@ The report splits the time you waited into parts that add up:
 | Waiting | From sending a request to the start of the reply, without prompt processing: a busy slot, loading the model, restoring its prompt cache |
 | Requests without a breakdown | Whole requests to an endpoint that does not report timings, or that were stopped before it did |
 | Approvals | From showing a permission question to your answer |
-| Tools | Tool calls. Calls that ran at the same time count once |
+| Tools | Tool calls, including the model requests that `explore_codebase` makes. Calls that ran at the same time count once |
 | Sleeps in shell commands | `sleep N` written out in a foreground command, up to the time that command took. A sleep inside a loop counts once |
 | Commands killed at their timeout | Foreground commands, without their sleeps |
 | Other | The rest of each turn: summaries during it, failed requests, file snapshots |

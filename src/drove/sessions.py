@@ -284,7 +284,7 @@ def session_tool_stats(session: Session) -> ToolStats:
         if isinstance(runs, list):
             for run in runs:
                 # A call that never ran is saved for the time its permission question took.
-                if not isinstance(run, dict) or run.get("state") in {"denied", "stopped"}:
+                if not isinstance(run, dict) or run.get("state") in ("denied", "stopped"):
                     continue
                 calls += 1
                 if run.get("state") == "failed":

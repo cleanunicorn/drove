@@ -30,7 +30,8 @@ TIME_PARTS = (
     "other",
 )
 
-_SLEEP_RE = re.compile(r"(?<![\w./-])sleep((?:[ \t]+\d+(?:\.\d+)?[smhd]?(?![\w.]))+)")
+# A number right before < or > is a file descriptor, as in "sleep 30 2>/dev/null".
+_SLEEP_RE = re.compile(r"(?<![\w./-])sleep((?:[ \t]+(?:\d+(?:\.\d+)?|\.\d+)[smhd]?(?![\w.<>]))+)")
 _SLEEP_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _ERROR_KIND_RE = re.compile(r"[a-z]+(?:_[a-z0-9]+)*")
 _TIMED_OUT = "Error: command timed out after "
@@ -173,8 +174,12 @@ class _Tally:
                 self.killed.add(killed[1])
             if (asked := _count(run, "approval_ms")) is not None:
                 self.add("approvals", asked)
-            skipped = not isinstance(run, dict) or run.get("state") in {"denied", "stopped"}
-            if (isinstance(runs, list) and skipped) or result.startswith(_NOT_RUN):
+            if isinstance(runs, list):
+                # A call stopped while it ran has no result of its own, but it has a clock.
+                ran = isinstance(run, dict) and run.get("state") not in ("denied", "stopped")
+            else:
+                ran = not result.startswith(_NOT_RUN)
+            if not ran:
                 continue
             self.audit.tool_calls += 1
             timed_out = result.startswith(_TIMED_OUT)

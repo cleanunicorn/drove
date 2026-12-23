@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
@@ -211,8 +212,15 @@ def _print_audits(audits: list[SessionAudit]) -> None:
     out = console()
     count = "latest session" if len(audits) == 1 else f"{len(audits)} latest sessions"
     heading(out, "session audit", f"The {count}, newest first.")
-    # Enough of each id to pass back to this command.
-    fields(out, [(audit.id[:15], _summary(audit)) for audit in audits])
+    # Enough of each id to pass back to this command: the time, unless two chats share it.
+    shared = Counter(audit.id[:15] for audit in audits)
+    fields(
+        out,
+        [
+            (audit.id[: 15 if shared[audit.id[:15]] == 1 else None], _summary(audit))
+            for audit in audits
+        ],
+    )
     hint(out, "Pass a session id for its full report, or --json for exact values.")
 
 

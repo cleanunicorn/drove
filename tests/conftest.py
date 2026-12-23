@@ -1,5 +1,8 @@
 """Shared test setup."""
 
+import socket
+from typing import Any
+
 import pytest
 
 from drove.agent_loop import AgentLoop
@@ -28,6 +31,19 @@ def _offline_context_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
 
     # Keep chat startup off GitHub; update-check tests override this fixture.
     monkeypatch.setattr("drove.tui.check_for_update", no_update)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse drove's default port, where a developer's own server may be running a chat."""
+    connect = socket.socket.connect
+
+    def guarded(self: socket.socket, address: Any) -> None:
+        if isinstance(address, tuple) and address[1] == 8080:
+            raise ConnectionRefusedError("tests must not reach the real server on port 8080")
+        connect(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded)
 
 
 @pytest.fixture(autouse=True)

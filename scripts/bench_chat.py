@@ -6,6 +6,7 @@ import asyncio
 import difflib
 import json
 import os
+import random
 import re
 import shutil
 import tempfile
@@ -106,6 +107,11 @@ SCENARIOS = [
 ]
 
 CASES = DEFAULT_CASES + SCENARIOS
+PAIRED_CASES = {
+    "wait": ("slow-build", "timeout"),
+    "preview": ("large-log", "log-tail"),
+    "recovery": ("short-fix", "alternating-failures", "long-progress"),
+}
 FILE_TOOLS = {"read_file", "list_files", "search_files", "write_file", "edit_file", "todo_write"}
 
 
@@ -523,6 +529,20 @@ def summarize(rows):
     return result
 
 
+def trials(cases, paired, seed):
+    """Keep the original single-run mode. Randomize baseline order within each pair."""
+    for case in cases:
+        if not paired:
+            yield case, seed, None
+            continue
+        start = 1 if seed is None else seed
+        for value in range(start, start + 5):
+            variants = ["", paired]
+            random.Random(case["instance_id"] + str(value)).shuffle(variants)
+            for variant in variants:
+                yield case, value, variant
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", nargs="?")
@@ -539,6 +559,11 @@ async def main():
         help="Label the observed cache state. Does not warm or reset the server.",
     )
     parser.add_argument("--seed", type=int)
+    parser.add_argument(
+        "--paired",
+        choices=PAIRED_CASES,
+        help="Run five matched pairs against baseline. --seed sets the first seed.",
+    )
     parser.add_argument("--summarize", type=Path, help="Aggregate built-in fixture JSONL offline")
     args = parser.parse_args()
     if args.summarize:
@@ -553,29 +578,45 @@ async def main():
         return
     if not args.model:
         parser.error("Provide a model or --summarize")
-    if bool(args.instances) != bool(args.snapshots) or args.instances and args.case:
-        parser.error("Supply both --instances and --snapshots without --case")
+    if (
+        bool(args.instances) != bool(args.snapshots)
+        or args.instances
+        and (args.case or args.paired)
+    ):
+        parser.error("Supply both --instances and --snapshots without --case or --paired")
     cases = DEFAULT_CASES
     if args.instances:
         cases = [
             json.loads(line) for line in args.instances.read_text().splitlines() if line.strip()
         ]
-    elif args.case:
-        cases = [c for c in CASES if c["instance_id"] in args.case]
+    elif args.case or args.paired:
+        selected = args.case or PAIRED_CASES[args.paired]
+        cases = [c for c in CASES if c["instance_id"] in selected]
     failed = False
-    for case in cases:
-        row = await evaluate(
-            case,
-            args.model,
-            args.endpoint,
-            args.snapshots,
-            args.timeout,
-            args.context_length,
-            seed=args.seed,
-            cache_state=args.cache_state,
-        )
-        print(json.dumps(row), flush=True)
-        failed |= row["outcome"] not in {"solved", "prediction"}
+    key = "DROVE_HARNESS_EXPERIMENTS"
+    original = os.environ.get(key)
+    try:
+        for case, seed, variant in trials(cases, args.paired, args.seed):
+            if variant is not None:
+                os.environ[key] = variant
+            row = await evaluate(
+                case,
+                args.model,
+                args.endpoint,
+                args.snapshots,
+                args.timeout,
+                args.context_length,
+                seed=seed,
+                cache_state=args.cache_state,
+            )
+            print(json.dumps(row), flush=True)
+            failed |= row["outcome"] not in {"solved", "prediction"}
+    finally:
+        if args.paired:
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
     raise SystemExit(int(failed))
 
 

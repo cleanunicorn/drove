@@ -326,3 +326,34 @@ async def test_summary_cli_keeps_cache_states_separate_and_charges_errors(
     warm, cold = map(json.loads, capsys.readouterr().out.splitlines())
     assert warm["attempts"] == 2 and warm["solves"] == 1 and warm["ms_per_solve"] == 60
     assert cold["solves"] == 0 and cold["ms_per_solve"] is None
+
+
+async def test_paired_cli_uses_same_seeds_and_restores_experiments(monkeypatch, capsys):
+    import os
+
+    import pytest
+
+    async def evaluate(case, *args, seed, **kwargs):
+        return dict(
+            case=case["instance_id"],
+            seed=seed,
+            outcome="solved",
+            variant=os.getenv("DROVE_HARNESS_EXPERIMENTS") or "baseline",
+        )
+
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    monkeypatch.setitem(bench["main"].__globals__, "evaluate", evaluate)
+    monkeypatch.setattr(
+        "sys.argv", ["bench_chat", "m", "--case", "slow-build", "--paired", "wait", "--seed", "41"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        await bench["main"]()
+    assert exc.value.code == 0
+    rows = [json.loads(s) for s in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 10
+    for i, seed in enumerate(range(41, 46)):
+        pair = rows[2 * i : 2 * i + 2]
+        assert {r["case"] for r in pair} == {"slow-build"}
+        assert {r["seed"] for r in pair} == {seed}
+        assert {r["variant"] for r in pair} == {"wait", "baseline"}
+    assert os.environ["DROVE_HARNESS_EXPERIMENTS"] == "recovery"

@@ -1255,14 +1255,64 @@ temporary directory. The two built-in checks compare Python syntax trees
 without executing generated code. Each JSON line reports the outcome, tool
 calls and endpoint-reported token usage. A failed check exits nonzero.
 
+`--case NAME` selects other cases and can be given more than once. `--repeat N`
+runs each case N times. With `--seed S`, the first round uses seed S and each
+later round one more. Save the lines to a file to compare harness versions:
+
+```bash
+uv run python scripts/bench_chat.py MODEL --case slow-build --case timeout \
+  --repeat 5 --seed 41 --cache-state warm > before.jsonl
+uv run python scripts/bench_chat.py --summarize before.jsonl
+```
+
+| Cases | Commands |
+| --- | --- |
+| `inclusive-limit`, `rename-helper` (default) | No shell |
+| `short-fix`, `slow-build`, `timeout`, `large-log`, `log-tail`, `alternating-failures`, `long-progress` | Simulated, nothing is executed |
+| `slow-failure`, `server-probe`, `two-jobs` | Really run, need `--allow-shell` |
+
+The last three show how the model handles slow commands:
+
+- `slow-failure`: a build that takes 75 seconds, then fails on a setting the
+  model has to fix.
+- `server-probe`: a server that never exits, which the model has to start and
+  request a page from.
+- `two-jobs`: two independent jobs of 40 seconds each, which can run at once.
+
+With `--allow-shell`, these cases run every command the model writes, as you and
+without asking. They start in a temporary directory, but nothing keeps a command
+inside it. Each run may take 15 minutes. Afterwards the runner stops the
+background jobs. On Linux it also kills processes that the model detached, and
+reports their number as `left_running`.
+
+Each line reports these costs:
+
+| Field | Meaning |
+| --- | --- |
+| `outcome`, `passed` | How the run ended, and whether the task was solved |
+| `wall_ms` | Real time |
+| `elapsed_ms` | Real time plus the waits of simulated commands (`simulated_wait_ms`) |
+| `requests`, `usage` | Model requests and their tokens. `processed_tokens` and `reused_tokens` split the prompts by what the server had cached |
+| `sleep_ms` | Time in `sleep N` commands in the foreground |
+| `detached_launches` | Commands using `nohup`, `setsid` or `&` |
+| `timeout_kills` | Commands killed at their time limit |
+| `job_end_to_request_ms` | For each background job that ended, the time until the next model request |
+| `verified_ms`, `calls_after_verification` | When the work was first correct, and tool calls made after that |
+
+`--summarize` groups lines by model, cache label and case. Its median and slowest
+times cover solved runs. Its costs per solve include the failed runs, and are
+`null` without a solve or when a request did not report its tokens. The cache
+label is only a note of the state you observed. The runner does not warm or reset
+the server.
+
 For SWE-bench Lite, supply `--instances cases.jsonl --snapshots DIR`.
 Each line needs `instance_id` and `problem_statement`. Put clean source trees
 at the corresponding base commits in `DIR/INSTANCE_ID`, without symlinks.
 The runner copies each tree, allows local file edits and produces UTF-8
 unified diffs in `model_patch`. Use the SWE-bench evaluator to score those
 predictions. Generating a patch alone does not establish a pass.
-The default per-task timeout is 300 seconds. Set `--timeout SECONDS` for
-slower models. Shell calls receive no approval.
+The default per-task timeout is 300 seconds, or 900 for the cases that run real
+commands. Set `--timeout SECONDS` for slower models. SWE-bench tasks have no shell.
 Set `--context-length TOKENS` to match a fixed server context window. Automatic
 compaction is enabled. Results list compaction events and include usage
 reported for summary requests.

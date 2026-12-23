@@ -11,6 +11,9 @@
   their timeout. It also shows how turns ended and how much of each prompt was reused.
 - `drove chat` now saves what every reply cost, how long permission questions waited
   for an answer and how each turn ended. The interface, `-p` and the ACP agent all do.
+- `scripts/bench_chat.py` has ten more cases, `--repeat` and `--summarize`, and reports
+  the time and tokens per solved task. Three of the cases run real slow commands, with
+  `--allow-shell`, and show time lost in sleeps, timeouts and unnoticed finished jobs.
 
 ### Changed
 

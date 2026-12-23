@@ -14,6 +14,7 @@ from drove.tools import (
     ToolStopped,
     background_run,
     check_file_syntax,
+    checked_task,
     launched_task,
     resolve_edited_path,
 )
@@ -123,18 +124,6 @@ def _runs_in_background(call: dict[str, str]) -> bool:
     return isinstance(args, dict) and bool(args.get("background"))
 
 
-def _checked_task(call: dict[str, str]) -> str | None:
-    """The background task that a ``check_background_task`` *call* asks about."""
-    if call["name"] != "check_background_task":
-        return None
-    try:
-        args = json.loads(call["arguments"])
-    except ValueError:
-        return None
-    task_id = args.get("task_id") if isinstance(args, dict) else None
-    return task_id if isinstance(task_id, str) else None
-
-
 async def _workspace(snapshots: SnapshotStore | None) -> _Version | None:
     """The state of the workspace files, or None when it cannot be compared."""
     if snapshots is None or snapshots.disabled:
@@ -239,7 +228,7 @@ class TurnVerification:
                 if path is not None and _needs_verification(path):
                     self.touched.add(path)
                     self._changed()
-            if task_id := _checked_task(call):
+            if task_id := checked_task(call["name"], call["arguments"]):
                 self._read_background(task_id, result)
                 await self._read_handed_over(task_id, result, snapshots)
             return result

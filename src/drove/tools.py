@@ -1628,6 +1628,18 @@ def launched_task(result: str) -> str | None:
     return result.removeprefix(_BACKGROUND_STARTED)[:_BACKGROUND_ID_CHARS]
 
 
+def checked_task(name: str, arguments: str) -> str | None:
+    """The ID of the background task that a ``check_background_task`` call asks about."""
+    if name != "check_background_task":
+        return None
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return None
+    task_id = args.get("task_id") if isinstance(args, dict) else None
+    return task_id if isinstance(task_id, str) else None
+
+
 def background_run(task_id: str) -> BackgroundRun | None:
     """How *task_id* is doing, or None when this process does not remember it."""
     with _background_lock:
@@ -2440,7 +2452,9 @@ def _check_background_task(
             if task["ended"].wait(min(left, _STOP_POLL_SECONDS)):
                 break
             if stop is not None and stop.is_set():
-                return ToolStopped(f"Error: the user stopped the wait for task {task_id}.")
+                return ToolStopped(
+                    f"Error: the user stopped the wait for task {task_id}, which was still running."
+                )
         task = snapshot() or task
 
     status = task["status"]

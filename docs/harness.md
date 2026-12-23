@@ -81,7 +81,7 @@ open it, or press **Ctrl+O** to unfold them all.
 - **Send another message** while the model works and it waits in a queue.
 - **Esc** stops the reply and any command it is running. Work already done stays.
 - **Esc twice quickly** also stops background commands from earlier turns, such as
-  a development server.
+  a development server, and one the model is waiting for.
 
 ### 5. Check the result
 

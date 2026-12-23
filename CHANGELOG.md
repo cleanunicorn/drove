@@ -26,6 +26,9 @@
   at 80% context use instead of 70%, only when that frees at least 15% of the context,
   and older reasoning and long tool-call arguments are left out of requests with it. The
   saved session and `/undo` keep everything.
+- Esc while the model waits for a background command now ends the reply and the wait but
+  leaves that command running, so you can talk to the model without losing a build. Press
+  Esc twice quickly to stop it too.
 - Results of finished background commands stay readable for an hour, up to the newest 64,
   instead of ten minutes and 16.
 - When a command of the model times out, the error now names the process that was still

@@ -636,9 +636,10 @@ The partial text and thinking stay visible, are saved to the session, and show a
 streams, that first Esc only closes them and the next one stops the reply. A shell
 command the model is running is killed along with everything it started, and the
 model is told it was stopped, with the output it printed so far. Esc also kills the
-background tasks the current turn started. Tasks from earlier turns, such as a
-development server, keep running: press **Esc twice quickly** (within a second),
-during a reply or while idle, to kill every background task.
+background tasks the current turn started, except one that the model is waiting for with
+`check_background_task`: that only ends the wait. That task and those from earlier turns,
+such as a development server, keep running, and a notice says so: press **Esc twice
+quickly** (within a second), during a reply or while idle, to kill every background task.
 
 A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
 when it finishes or fails, so you can switch windows while a local model works. A
@@ -911,9 +912,10 @@ the timeout. When all four slots are in use, the command stays in the foreground
 `check_background_task` shows a running task's latest output, and with `"wait": 300` it
 returns as soon as the task ends or after that many seconds (up to 600). With `"stop": true`
 it ends a task that the same chat started, without asking you. The newest 64 results stay
-available to it for an hour. Esc kills the tasks the current turn started. Pressing Esc
-twice quickly, quitting the chat, and Ctrl+C in `drove chat -p` kill every running background
-task; `check_background_task` then reports it as `stopped`, with the output it printed so far.
+available to it for an hour. Esc kills the tasks the current turn started, except one the
+model is waiting for. Pressing Esc twice quickly, quitting the chat, and Ctrl+C in
+`drove chat -p` kill every running background task; `check_background_task` then reports it
+as `stopped`, with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.
 Any other tool that has already started cannot be undone: stopping shows a waiting
 status, retains its actual result, and prevents any remaining calls or follow-up model

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept the `drove chat` spinner moving while waiting for the model after a
+  tool call, even when the `no data` timer appears.
+
 ## v0.55.2 (2026-12-23)
 
 ### Changed

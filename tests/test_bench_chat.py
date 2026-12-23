@@ -360,6 +360,7 @@ async def test_repeats_use_consecutive_seeds_and_live_cases_need_consent(monkeyp
         ("python3 server.py &", True),
         ("nohup python3 server.py > log 2>&1 &", True),
         ("cd app && setsid python3 server.py", True),
+        ("(PORT=80 nohup python3 server.py)", True),
         ("python3 server.py > log 2>&1", False),
         ("make && make test", False),
         ("make &> log", False),

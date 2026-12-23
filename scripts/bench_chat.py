@@ -222,13 +222,17 @@ def is_live(case):
     return "evidence" in case
 
 
+# After any opening parentheses and variable assignments, which stay part of a command.
+DETACH = re.compile(r"(?:[({]\s*|\w+=\S*\s+)*(?:nohup|setsid)\b")
+
+
 def detaches(command):
     """Whether *command* starts work that outlives it, which drove cannot see or wait for."""
     parsed = _shell_commands(command)
     if parsed is None:
         return False
     commands, operators = parsed
-    return "&" in operators or any(re.match(r"(?:nohup|setsid)\b", c) for c in commands)
+    return "&" in operators or any(map(DETACH.match, commands))
 
 
 class Fixture:

@@ -2637,6 +2637,7 @@ class ChatApp:
         return await AgentLoop.execute_local(
             name,
             arguments,
+            state=turn,
             policy=self._policy_context(),
             grant=grant,
             versions=self._file_versions,

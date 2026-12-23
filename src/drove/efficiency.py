@@ -45,6 +45,12 @@ def tool_definitions() -> list[dict[str, Any]]:
     return [*tools, _OUTPUT_TOOL] if enabled("preview") else tools
 
 
+def terminal_task(content: str) -> str | None:
+    """A completed job can be recognized in legacy tool results too."""
+    match = re.match(r"Task (\w+) status: (finished|timed out|failed|stopped)\b", content)
+    return match[1] if match else None
+
+
 def mark_output(message: dict[str, Any], call: dict[str, str], status: str) -> None:
     """Assign per-result handles. The model may reuse call IDs even within a session."""
     if status != "done":
@@ -54,8 +60,8 @@ def mark_output(message: dict[str, Any], call: dict[str, str], status: str) -> N
         if len(content.encode("utf-8", "surrogatepass")) > PREVIEW_BYTES:
             message["progress"] = {"output_id": uuid4().hex[:12]}
     elif call["name"] == "check_background_task" and enabled("wait"):
-        if match := re.match(r"Task (\w+) status: (finished|timed out|failed|stopped)\b", content):
-            message["progress"] = {"terminal_task": match[1]}
+        if task_id := terminal_task(content):
+            message["progress"] = {"terminal_task": task_id}
 
 
 def shell_preview(content: str, output_id: str) -> str:

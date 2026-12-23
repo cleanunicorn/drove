@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from drove.compaction import RESTATED, outgoing_messages
-from drove.tools import TOOL_DEFINITIONS
+from drove.efficiency import tool_definitions
 
 # UI-only metadata recorded on saved messages (assistant model/stopped/thinking, user
 # file snapshot id, the restated mark on a user message carried past a mid-turn
@@ -132,7 +132,7 @@ async def stream_chat_events(
         "stream_options": {"include_usage": True},
     }
     if tools:
-        payload["tools"] = TOOL_DEFINITIONS
+        payload["tools"] = tool_definitions()
     if request_options:
         payload.update(request_options)
     headers: dict[str, str] = {}
@@ -194,6 +194,13 @@ async def stream_chat_events(
                             and type(value) is int
                             and value >= 0
                         }
+                        details = usage.get("prompt_tokens_details")
+                        if isinstance(details, dict):
+                            cached = details.get("cached_tokens")
+                            if type(cached) is int and 0 <= cached <= parsed_usage.get(
+                                "prompt_tokens", cached
+                            ):
+                                parsed_usage["cached_tokens"] = cached
                         raw_cost = usage.get("cost")
                         if (
                             isinstance(raw_cost, int | float)

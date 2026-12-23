@@ -524,7 +524,7 @@ class ToolLoopGuard:
     MAX_REPEAT_READS = 3
     #: Tools whose consecutive byte-identical repeats are a loop worth breaking, even
     #: when every call succeeds: reads, repeated shell probes and repeated searches.
-    CONSECUTIVE_LOOP_TOOLS = READ_TOOLS | {"shell_execute"}
+    CONSECUTIVE_LOOP_TOOLS = READ_TOOLS | {"shell_execute", "read_tool_output"}
 
     def __init__(self) -> None:
         self._failures: dict[tuple[str, str], int] = {}

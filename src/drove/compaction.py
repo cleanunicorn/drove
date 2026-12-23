@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from drove.chat_images import content_text
+from drove.efficiency import enabled, shell_preview
+from drove.tool_policy import cap_middle_output
 
 CompactionKind = Literal["summary", "tools"]
 
@@ -178,14 +180,36 @@ def _prompt_result(
         return ""
     progress = message.get("progress", {})
     notice = str(progress.get("notice", ""))
+    if "recovery_notice" in progress and enabled("recovery"):
+        notice += str(progress["recovery_notice"])
+    output_id = progress.get("output_id")
+    if is_masked_tool_output(content):
+        if output_id and enabled("preview"):
+            return f"{TOOL_OUTPUT_MASKED_PREFIX} read_tool_output output_id={output_id}.]{notice}"
+        return content + notice
+    if (task := progress.get("terminal_task")) and enabled("wait"):
+        task_key = f"task:{task}"
+        if task_key in visible:
+            content = content.partition("\n")[0] + "\nFinal. See earlier result. Do not poll again."
+        visible.add(task_key)
+    if output_id and enabled("preview"):
+        return shell_preview(content, output_id) + notice
     key = progress.get("read_key")
-    if isinstance(key, str) and not is_masked_tool_output(content):
+    if isinstance(key, str):
         if len(content) > 100 and progress.get("repeat_read") and key in visible:
             content = "[Unchanged. See prior read_file result or request a narrower range.]"
         else:
             visible.add(key)
     if preview is not None:
-        content = _clip(content, preview)
+        if progress.get("terminal_task") or (
+            enabled("preview")
+            and content.startswith(
+                ("STDOUT:", "Error: command timed out", "Error: the user stopped")
+            )
+        ):
+            content = cap_middle_output(content, preview)
+        else:
+            content = _clip(content, preview)
     return content + notice
 
 
@@ -340,9 +364,15 @@ def pending_tokens(history: list[dict[str, Any]]) -> int:
     while start and history[start - 1].get("role") == "tool":
         start -= 1
     pending_messages = history[start:]
-    if any(m.get("progress", {}).get("repeat_read") for m in pending_messages):
+    if any(
+        p.get("repeat_read") or p.get("terminal_task")
+        for m in pending_messages
+        if (p := m.get("progress"))
+    ):
         # Count references and checkpoint notices as the endpoint sees them.
         pending_messages = outgoing_messages(history)[start:]
+    elif any(m.get("progress") for m in pending_messages):
+        pending_messages = outgoing_messages(pending_messages)
     pending = sum(len(content_text(m.get("content"))) for m in pending_messages)
     return pending // CHARS_PER_TOKEN
 
@@ -558,7 +588,11 @@ def mask_old_observations(
         archived.append(message)
         rewritten[index] = _masked(message, stub)
         chars_saved += len(content) - len(stub)
-    if archived and any(history[i].get("progress", {}).get("repeat_read") for i in tools):
+    if archived and any(
+        p.get("repeat_read") or p.get("terminal_task") or p.get("output_id")
+        for i in tools
+        if (p := history[i].get("progress"))
+    ):
         # Masking the first copy may expand a later reference back to full text.
         def tool_chars(messages: list[dict[str, Any]]) -> int:
             return sum(

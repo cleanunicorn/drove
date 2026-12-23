@@ -26,6 +26,7 @@ from drove.compaction import (
     turn_summary_span,
     worth_summarising,
 )
+from drove.efficiency import enabled, read_tool_output, tool_definitions
 from drove.progress import TurnProgress, adaptive_options
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.snapshots import SnapshotStore
@@ -49,7 +50,6 @@ from drove.tools import (
     EXPLORE_TOOL_DEFINITIONS,
     PLAN_MODE_BLOCKED_TOOLS,
     PLAN_MODE_DENIED,
-    TOOL_DEFINITIONS,
     OriginApproval,
     OutputCallback,
     ToolContext,
@@ -124,6 +124,7 @@ def accumulate_delta(record: dict[str, Any], calls: dict[int, Call], event: dict
 
 
 class TurnState(Protocol):
+    session: Session
     verification: TurnVerification
     committed: bool
     history: list[dict[str, Any]]
@@ -333,7 +334,7 @@ class AgentLoop:
         if not allow_tools:
             options.pop("tools", None)
         elif not self.plan_mode and self.external and self.external.definitions:
-            options["tools"] = [*TOOL_DEFINITIONS, *self.external.definitions]
+            options["tools"] = [*tool_definitions(), *self.external.definitions]
         stream = self.stream(
             base_url=self.run.base_url,
             model=self.run.model,
@@ -434,6 +435,7 @@ class AgentLoop:
         name: str,
         arguments: str,
         *,
+        state: TurnState,
         policy: PolicyContext,
         grant: Grant | None,
         versions: dict[Path, tuple[int, int, int, int]],
@@ -451,6 +453,8 @@ class AgentLoop:
         on_output: OutputCallback | None = None,
         track: Callable[[asyncio.Task[str] | None], None] | None = None,
     ) -> str:
+        if name == "read_tool_output" and enabled("preview"):
+            return read_tool_output(arguments, state.history, state.session.compactions)
         origins, internal = fetch_origins(policy, grant)
         context = ToolContext(
             cwd=policy.cwd,
@@ -546,6 +550,7 @@ class AgentLoop:
             return await self.execute_local(
                 name,
                 arguments,
+                state=self,
                 policy=self.policy,
                 grant=grant,
                 versions=self.file_versions,
@@ -921,9 +926,12 @@ class AgentLoop:
                         {"state": status} if group is None else {"state": status, "batch": group}
                     )
                     state.record.setdefault("tool_runs", runs)
-                    state.history.append(
-                        progress.observe(call, cap_output(result), status, metrics)
-                    )
+                    message = progress.observe(call, cap_output(result), status, metrics)
+                    if progress.recovery:
+                        hint = state.verification.hint(call, status, can_run_shell=can_run_shell)
+                        if hint:
+                            message.setdefault("progress", {})["recovery_notice"] = "\n" + hint
+                    state.history.append(message)
                     metrics.update(progress.totals())
                     metrics["verification"] = state.verification.outcome
 
@@ -984,10 +992,13 @@ class AgentLoop:
                             raise first_error
                         if stopped():
                             raise asyncio.CancelledError
-                if progress.stalls >= 3:
+                stalled = progress.finish_batch(state.history[-1], metrics)
+                metrics.update(progress.totals())
+                if stalled or progress.stalls >= 3:
                     await advance()
+                    reason = "repeated tool results" if stalled else "repeated unchanged file reads"
                     state.record["content"] = (
-                        "Paused after repeated unchanged file reads. "
+                        f"Paused after {reason}. "
                         "I couldn't make further progress. Last verification status: "
                         + state.verification.outcome
                         + "."
@@ -1052,6 +1063,8 @@ async def run_explore_subagent(
         await child.prompt(run.task)
     except Exception as exc:
         return ToolFailure(f"Error: explore_codebase failed: {_chat_error(exc, base_url)}")
+    if child.paused:
+        return ToolFailure(child.reply)
     return child.reply.strip() or "(Subagent finished without returning findings.)"
 
 

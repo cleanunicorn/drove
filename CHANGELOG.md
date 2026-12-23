@@ -29,6 +29,9 @@
 
 ### Fixed
 
+- A command that times out or is stopped in `drove chat` now gets two seconds to clean up
+  before it is killed, so `docker run --rm` can stop its container. Commands wrapped in
+  `timeout` or `setsid` no longer keep running afterwards.
 - Starting a background command while all four slots are in use no longer counts as a
   repeated failure, which blocked the same command after a slot became free. After five
   refused launches in a row, the model is told to stop launching and wait.

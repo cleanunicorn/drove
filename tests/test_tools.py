@@ -450,6 +450,119 @@ def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
         _kill_if_alive(pid)
 
 
+def _read_pid(path: Path, seconds: float = 5) -> int:
+    deadline = time.monotonic() + seconds
+    while not path.exists() or not path.read_text().strip():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    return int(path.read_text())
+
+
+def _stop_once(path: Path) -> threading.Event:
+    """An event that stops a command as soon as it wrote its process ID to *path*."""
+    stop = threading.Event()
+    threading.Thread(target=lambda: (_read_pid(path), stop.set()), daemon=True).start()
+    return stop
+
+
+def _stopped_shell(command: str, pid_file: Path) -> str:
+    context = ToolContext(cwd=pid_file.parent, stop=_stop_once(pid_file))
+    return execute_tool("shell_execute", json.dumps({"command": command}), context=context)
+
+
+def test_an_ended_command_can_clean_up_first(tmp_path: Path) -> None:
+    # Its last words exceed a pipe's buffer, so it can only exit while they are being read.
+    cleanup = "head -c 300000 /dev/zero | tr '\\0' x; echo; echo bye; touch cleaned; exit"
+    started = time.monotonic()
+    result = _stopped_shell(
+        f'trap "{cleanup}" TERM; echo $$ > pid; while :; do sleep 0.02; done', tmp_path / "pid"
+    )
+
+    assert isinstance(result, tools.ToolStopped)
+    assert (tmp_path / "cleaned").exists()
+    assert "xxxx" in result
+    assert time.monotonic() - started < tools._STOP_GRACE_SECONDS  # not longer than needed
+
+
+def test_what_ignores_the_request_to_end_is_killed_after_the_grace(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(tools, "_STOP_GRACE_SECONDS", 0.2)
+    result = _stopped_shell(
+        "trap '' TERM; echo $$ > pid; while :; do sleep 0.02; done", tmp_path / "pid"
+    )
+
+    assert isinstance(result, tools.ToolStopped)
+    assert not _alive(_read_pid(tmp_path / "pid"))
+
+
+@pytest.mark.skipif(
+    not (shutil.which("timeout") and shutil.which("setsid")), reason="needs timeout and setsid"
+)
+@pytest.mark.parametrize("trap", ["", "trap '' TERM; "])
+def test_ending_a_command_reaches_children_outside_its_process_group(
+    tmp_path: Path, monkeypatch, trap: str
+) -> None:
+    monkeypatch.setattr(tools, "_STOP_GRACE_SECONDS", 0.2)
+    (tmp_path / "child.sh").write_text(f"{trap}echo $$ > $1; while :; do sleep 0.02; done")
+    pids: list[int] = []
+    try:
+        result = _stopped_shell(
+            "setsid sh child.sh detached & while [ ! -s detached ]; do sleep 0.02; done;"
+            " timeout 60 sh child.sh pid",
+            tmp_path / "pid",
+        )
+        pids = [_read_pid(tmp_path / name) for name in ("detached", "pid")]
+        assert isinstance(result, tools.ToolStopped)
+        assert not any(map(_alive, pids))
+    finally:
+        for pid in pids:
+            _kill_if_alive(pid)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a script has its own process name on Linux")
+def test_killing_a_container_client_warns_about_its_container(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(tools, "_STOP_GRACE_SECONDS", 0.2)
+    client = tmp_path / "docker"
+    client.write_text("#!/bin/sh\ntrap '' TERM\necho $$ > pid\nwhile :; do sleep 0.02; done\n")
+    client.chmod(0o755)
+
+    result = _stopped_shell("./docker run --rm image; :", tmp_path / "pid")
+    assert "Its container may still be running: check `docker ps`." in result
+    result = _shell(f"cd {tmp_path}; ./docker run --rm image", timeout=1)
+    assert "was killed. Its container may still be running: check `docker ps`.\n" in result
+
+    # One that passes the signal on and exits has stopped its container.
+    client.write_text("#!/bin/sh\necho $$ > pid\nexec sleep 30\n")
+    (tmp_path / "pid").unlink()
+    assert "container" not in _stopped_shell("./docker run --rm image; :", tmp_path / "pid")
+
+
+def test_a_stopped_command_does_not_start(tmp_path: Path) -> None:
+    stop = threading.Event()
+    stop.set()
+    context = ToolContext(cwd=tmp_path, stop=stop)
+    result = execute_tool("shell_execute", '{"command": "touch started"}', context=context)
+    assert isinstance(result, tools.ToolStopped)
+    assert not (tmp_path / "started").exists()
+
+
+def test_waiting_for_stopped_background_tasks_sees_them_killed(
+    no_background_tasks, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(tools, "_STOP_GRACE_SECONDS", 0.3)
+    pid_file = tmp_path / "pid"
+    command = f"trap '' TERM; echo $$ > {pid_file}; while :; do sleep 0.02; done"
+    task_id = _start({"command": command, "background": True})
+    pid = _read_pid(pid_file)
+
+    assert tools.stop_background_tasks() == 1
+    assert _alive(pid)  # it gets its grace, and nobody waits for that
+    assert tools.stop_background_tasks(wait=True) == 0  # it was already stopping
+    assert not _alive(pid)
+    assert "status: stopped" in execute_tool("check_background_task", _task(task_id))
+
+
 def test_descendants_left_behind_by_a_finished_command_are_killed(tmp_path: Path) -> None:
     pid_file = tmp_path / "stray.pid"
     pid = None

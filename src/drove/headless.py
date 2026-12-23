@@ -100,7 +100,8 @@ async def run_headless(
             status, code, message = "error", EXIT_ERROR, agent.reply
     except asyncio.CancelledError, KeyboardInterrupt:
         status, code, message = "interrupted", EXIT_INTERRUPTED, "Interrupted."
-        stop_background_tasks()  # in their own process groups, they would outlive the run
+        # In their own process groups, they would outlive the run.
+        stop_background_tasks(wait=True)
     except Exception as exc:
         status, code, message = "error", EXIT_ERROR, _chat_error(exc, run.base_url)
     try:

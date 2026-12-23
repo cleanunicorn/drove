@@ -891,9 +891,10 @@ handles unsupported patterns and formats the matches.
 
 Shell commands run with `bash -c`, or `/bin/sh -c` where bash is not installed. In bash,
 `echo` prints escapes such as `\t` as written; `echo -e` and `printf` interpret them.
-Their timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
-anything still running in it when the command ends or times out is killed: use
-`"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
+Their timeouts are 1–600 seconds (default 30). A command runs in its own session, and
+anything still running in it when the command ends is killed. A command that times out or
+is stopped first gets SIGTERM and up to two seconds to clean up, so that a client such as
+`docker run --rm` can stop its container. Use `"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
 most four background tasks run at once. `check_background_task` shows a running task's
 latest output, and with `"wait": 300` it returns as soon as the task ends or after that
 many seconds (up to 600). A command that times out reports the process that was still

@@ -467,4 +467,4 @@ async def serve(
             await asyncio.gather(
                 *(chat.tools.close() for chat in server.sessions.values()), return_exceptions=True
             )
-            stop_background_tasks()
+            await asyncio.to_thread(stop_background_tasks, wait=True)

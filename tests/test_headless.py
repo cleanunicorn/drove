@@ -5,6 +5,10 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import signal
+import subprocess
+import sys
 import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -14,9 +18,10 @@ from unittest.mock import Mock, patch
 import pytest
 from typer.testing import CliRunner
 
+from drove import tools
 from drove.cli.main import app
 from drove.headless import HEADLESS_DENIED, SCHEMA_VERSION, HeadlessRun, run_headless
-from drove.sessions import latest_session, load_session
+from drove.sessions import latest_session, load_session, new_session
 from drove.tool_policy import Grant
 
 Script = list[dict[str, Any]]
@@ -364,6 +369,159 @@ def test_unreachable_server_is_actionable(env) -> None:
     result = _invoke(env, FakeStream(httpx.ConnectError("refused")), "m", "-p", "hi")
     assert result.exit_code == 1
     assert "Cannot reach drove server" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("outcome", "code"),
+    [("success", 0), ("error", 1), ("interrupt", 130), ("interrupt during cleanup", 130)],
+)
+async def test_every_way_out_stops_only_the_commands_of_this_run(
+    tmp_path, monkeypatch, outcome, code
+):
+    monkeypatch.setattr(tools, "_background_tasks", {})
+    monkeypatch.setattr(tools, "_STOP_GRACE_SECONDS", 0.3)
+    session = new_session("m", None, endpoint="http://127.0.0.1:8080", cwd=tmp_path)
+    # Another run can have resumed the same saved session.
+    stubborn = "trap '' TERM; echo $$ > {}; while :; do sleep 0.02; done"
+    tools._start_background(stubborn.format("other"), 30, tmp_path, session.id)
+    [other] = tools.running_background_tasks()
+    task: asyncio.Task[int]
+
+    async def pid(name: str) -> int:
+        async with asyncio.timeout(5):
+            while not (tmp_path / name).exists() or not (tmp_path / name).read_text().strip():
+                await asyncio.sleep(0.01)
+        return int((tmp_path / name).read_text())
+
+    async def stream(messages, **kwargs):
+        if messages[-1]["role"] == "user":
+            launch = {"command": stubborn.format("mine"), "background": True}
+            for event in _call("shell_execute", launch):
+                yield event
+            return
+        await pid("mine")
+        if outcome == "interrupt":
+            task.cancel()
+            await asyncio.sleep(5)
+        if outcome == "interrupt during cleanup":
+            asyncio.get_running_loop().call_later(0.1, task.cancel)
+        if outcome == "error":
+            raise RuntimeError("model disconnected")
+        yield {"kind": "content", "chunk": "done"}
+
+    monkeypatch.setattr("drove.headless.stream_chat_events", stream)
+    run = HeadlessRun(
+        "http://127.0.0.1:8080",
+        "m",
+        "go",
+        tmp_path / "sessions",
+        cwd=tmp_path,
+        resume_session=session,
+        skip_permissions=True,
+        json_output=True,
+    )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    try:
+        task = asyncio.create_task(run_headless(run, stdout=stdout, stderr=stderr))
+        assert await task == code
+        with pytest.raises(ProcessLookupError):
+            os.kill(await pid("mine"), 0)
+        assert _events(stdout.getvalue())[-1]["exit_code"] == code
+        assert "stopped 1 background command still running at the end" in stderr.getvalue()
+        assert tools.running_background_tasks() == {other}
+        os.kill(await pid("other"), 0)
+    finally:
+        tools.stop_background_tasks(wait=True)
+
+
+def test_answering_while_a_handed_over_command_runs_is_questioned_once(env, monkeypatch) -> None:
+    monkeypatch.setattr(tools, "_background_tasks", {})
+    monkeypatch.setattr(tools, "_HAND_OVER_SECONDS", 0.3)
+    stream = FakeStream(
+        _call("shell_execute", {"command": "echo $$ > pid; sleep 41", "timeout": 60}),
+        _text("The build is on its way."),
+        _text("The build did not finish."),
+    )
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+
+    assert result.exit_code == 0
+    assert "STILL RUNNING" in stream.requests[1][-1]["content"]
+    question = stream.requests[2][-1]["content"]
+    assert "[Unfinished command]" in question
+    assert "It is stopped once you give your final answer." in question
+    assert result.stdout == "The build did not finish.\n"
+    assert "stopped 1 background command still running at the end" in result.stderr
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((env["work"] / "pid").read_text()), 0)
+
+
+def test_waiting_for_a_handed_over_command_answers_normally(env, monkeypatch) -> None:
+    monkeypatch.setattr(tools, "_background_tasks", {})
+    monkeypatch.setattr(tools, "_HAND_OVER_SECONDS", 0.3)
+
+    class Stream(FakeStream):
+        def __call__(self, **kwargs: Any) -> AsyncGenerator[dict[str, Any]]:
+            if task_id := tools.launched_task(kwargs["messages"][-1]["content"]):
+                self.scripts.insert(
+                    0, _call("check_background_task", {"task_id": task_id, "wait": 10}, "c2")
+                )
+            return super().__call__(**kwargs)
+
+    stream = Stream(
+        _call("shell_execute", {"command": "sleep 0.6; echo built", "timeout": 60}),
+        _text("Built."),
+    )
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+    assert (result.exit_code, result.stdout) == (0, "Built.\n")
+    assert "status: finished" in stream.requests[2][-1]["content"]
+    assert len(stream.requests) == 3
+    assert "background command" not in result.stderr
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP])
+def test_a_termination_signal_stops_background_commands(tmp_path: Path, number: int) -> None:
+    if signal.getsignal(number) == signal.SIG_IGN:
+        pytest.skip("the child would inherit that the signal is ignored")
+    script = """
+import asyncio, json, sys
+from pathlib import Path
+import drove.headless as headless
+
+cwd = Path(sys.argv[1])
+
+async def stream(messages, **kwargs):
+    if messages[-1]["role"] == "user":
+        args = json.dumps({"command": "echo $$ > pid; sleep 41", "background": True})
+        call = {"index": 0, "id": "c", "name": "shell_execute", "arguments": args}
+        yield {"kind": "tool_call", **call}
+        return
+    while not (cwd / "pid").exists() or not (cwd / "pid").read_text().strip():
+        await asyncio.sleep(0.01)
+    print("ready", flush=True)
+    await asyncio.sleep(30)
+
+headless.stream_chat_events = stream
+run = headless.HeadlessRun(
+    "http://127.0.0.1:8080", "m", "go", cwd / "sessions", cwd=cwd, skip_permissions=True
+)
+sys.exit(asyncio.run(headless.run_headless(run)))
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None and process.stdout.readline() == "ready\n"
+        process.send_signal(number)
+        assert process.wait(10) == 128 + number
+    finally:
+        process.kill()
+        process.communicate()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+    assert load_session(next((tmp_path / "sessions").rglob("*.json"))).messages[-1]["stopped"]
 
 
 def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Path) -> None:

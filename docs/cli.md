@@ -879,7 +879,8 @@ A check started in the background counts when the model reads its result with
 the follow-up names the task to read.
 Checks in a turn without detected edits send no reminder.
 If the model tries to finish without having looked at a command that moved to the background,
-the follow-up names that task instead.
+the follow-up names that task instead. `drove chat -p` sends it whenever such a command has
+not ended, because the run stops it.
 This reminder does not grant permission to execute commands.
 
 With snapshots enabled, the TUI, ACP and headless chat also compare file
@@ -913,9 +914,9 @@ the timeout. When all four slots are in use, the command stays in the foreground
 returns as soon as the task ends or after that many seconds (up to 600). With `"stop": true`
 it ends a task that the same chat started, without asking you. The newest 64 results stay
 available to it for an hour. Esc kills the tasks the current turn started, except one the
-model is waiting for. Pressing Esc twice quickly, quitting the chat, and Ctrl+C in
-`drove chat -p` kill every running background task; `check_background_task` then reports it
-as `stopped`, with the output it printed so far.
+model is waiting for. Pressing Esc twice quickly and quitting the chat kill every running
+background task, and `drove chat -p` kills those of its own run when it ends.
+`check_background_task` then reports a task as `stopped`, with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.
 Any other tool that has already started cannot be undone: stopping shows a waiting
 status, retains its actual result, and prevents any remaining calls or follow-up model
@@ -1206,10 +1207,16 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   Denials and errors are also written to stderr.
 - **Logging:** httpx request lines are kept off stderr unless `drove -v` is set.
 
+Background commands belong to one run. Before it returns, `drove chat -p` stops those it
+started that are still running and waits until they are gone, however the run ends;
+stderr says how many there were. Commands of other runs are left alone, even when both
+continue the same session.
+
 Exit codes: `0` the task finished (even if some tool calls were denied), `1` the run
 failed (including a pause for repeated unchanged reads, reported as JSON status `error`), `2` it
 could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
-saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
+saved session, or invalid options), `130` interrupted with Ctrl+C, `143` or `129` ended by
+SIGTERM or SIGHUP, which work the same way. A tool that has already
 started cannot be undone: Ctrl+C kills a running shell command and any background tasks,
 waits for any other tool to finish (stderr says so), keeps its real result, and runs no
 further calls or model requests. An interrupted or failed

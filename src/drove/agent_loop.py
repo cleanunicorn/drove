@@ -9,6 +9,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from uuid import uuid4
 
 from drove.chat_images import payload_messages, referenced_assets
 from drove.chat_models import fetch_context_length
@@ -213,6 +214,9 @@ class AgentLoop:
             )
             self.history = list(session.messages)
         self.session = session
+        # ACP addresses background commands by session. Separate headless runs can resume the
+        # same session, and must not stop each other's.
+        self.background_owner = session.id if approve is not None else uuid4().hex
         remote = not is_local_endpoint(run.base_url)
         self.policy = PolicyContext(
             run.cwd,
@@ -570,7 +574,7 @@ class AgentLoop:
                 stream=self.stream,
                 execute=self.execute,
                 interrupted=interrupted,
-                owner=self.session.id if self.approve else None,
+                owner=self.background_owner,
             )
 
         try:
@@ -784,7 +788,8 @@ class AgentLoop:
             self.context_length = await self.context_size(
                 self.run.base_url, self.run.api_key, self.run.model
             )
-        self.verification = TurnVerification()
+        # A headless run stops its commands when it ends, which is when the model answers.
+        self.verification = TurnVerification(ends_commands=self.approve is None)
         guard = ToolLoopGuard()
 
         async def execute(index: int, call: Call) -> tuple[str, str]:

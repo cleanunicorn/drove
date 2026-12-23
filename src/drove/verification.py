@@ -162,6 +162,8 @@ class TurnVerification:
     checked_changes: bool = False
     background: dict[str, _BackgroundCheck] = field(default_factory=dict)
     handed_over: dict[str, _HandedOver] = field(default_factory=dict)
+    # The client ends commands that still run after the final answer.
+    ends_commands: bool = False
 
     def _changed(self) -> None:
         self.needs_check = True
@@ -269,11 +271,18 @@ class TurnVerification:
             )
             if errors:
                 return "[Automated syntax check] " + " ".join(errors)
-        if unread := [task_id for task_id, task in self.handed_over.items() if not task.read]:
+        unfinished = [
+            task_id
+            for task_id, command in self.handed_over.items()
+            if self.ends_commands or not command.read
+        ]
+        if unfinished:
+            ends = " It is stopped once you give your final answer." if self.ends_commands else ""
             return (
                 f"[Unfinished command] A command you ran moved to the background as task"
-                f" {unread[-1]}, and you have not read how it ended. Call check_background_task"
-                " with wait, end it with stop, or explain what remains unfinished."
+                f" {unfinished[-1]}, and you have not read how it ended.{ends} Call"
+                " check_background_task with wait, end it with stop, or explain what remains"
+                " unfinished."
             )
         unresolved = self.checked_changes and self.outcome in {"failed", "inconclusive"}
         if unresolved and can_run_shell:

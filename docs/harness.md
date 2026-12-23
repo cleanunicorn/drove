@@ -229,6 +229,9 @@ To use the harness from an editor or another app, see
 - **A long command is killed.** The model's commands stop after 30 seconds unless
   it asks for longer, up to 600. Tell it to use a longer timeout, or to run the
   command in the background, where the limit is 10 minutes and can be raised to an hour.
+- **A command moves to the background.** After 60 seconds the model gets control back
+  while the command goes on under its own timeout. It can wait for the result or do
+  something else.
 
 For server and model problems, see [Troubleshooting](./troubleshooting.md).
 

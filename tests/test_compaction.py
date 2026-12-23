@@ -606,6 +606,16 @@ async def test_stream_accepts_both_reasoning_content_and_reasoning_deltas():
     ]
 
 
+def test_masking_keeps_the_id_of_a_command_that_went_on_in_the_background():
+    from drove.compaction import _observation_breadcrumb
+
+    arguments = json.dumps({"command": "make build", "timeout": 300})
+    reply = "Started background task with ID: ab12cd34\nThe command is STILL RUNNING.\n" + "x" * 900
+    stub = _observation_breadcrumb(("shell_execute", arguments), reply)
+    assert "make build" in stub and "background task ab12cd34" in stub
+    assert "re-run" not in stub
+
+
 def test_mask_old_observations_leaves_breadcrumbs_keeps_recent_six_and_reverts():
     from drove.compaction import mask_old_observations
 

@@ -13,7 +13,13 @@ from typing import Any
 
 from drove.compaction import is_masked_tool_output
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_prefix, join_tool_path
-from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
+from drove.tools import (
+    _HAND_OVER_SECONDS,
+    _clamp_timeout,
+    _Refused,
+    apply_edits_to_text,
+    parse_edit_specs,
+)
 from drove.tui.pane import middle_truncate
 
 TOOL_DENIED = "Error: Tool execution denied by user."
@@ -55,7 +61,8 @@ def _preview_arguments(arguments: str) -> str:
     return _truncate(arguments, TOOL_ARGUMENTS_PREVIEW)
 
 
-def shell_details(arguments: str) -> str:
+def shell_details(arguments: str, *, before: bool = False) -> str:
+    """How a shell call runs and its time limit; *before* it runs, also what happens later."""
     try:
         args = json.loads(arguments)
     except ValueError:
@@ -64,7 +71,11 @@ def shell_details(arguments: str) -> str:
         return "Invalid arguments"
     background = bool(args.get("background"))
     mode = "background" if background else "foreground"
-    return f"{mode} · timeout {_clamp_timeout(args.get('timeout'), background=background):g}s"
+    timeout = _clamp_timeout(args.get("timeout"), background=background)
+    details = f"{mode} · timeout {timeout:g}s"
+    if before and not background and timeout > _HAND_OVER_SECONDS:
+        details += f" · moves to the background after {_HAND_OVER_SECONDS:g}s"
+    return details
 
 
 def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = None) -> str:

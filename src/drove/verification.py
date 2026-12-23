@@ -11,11 +11,14 @@ from typing import Literal
 from drove.snapshots import SnapshotError, SnapshotStore
 from drove.tools import (
     ToolFailure,
+    ToolStopped,
     background_run,
     check_file_syntax,
     launched_task,
     resolve_edited_path,
 )
+
+type _Version = dict[str, tuple[int, int, int, int]]
 
 _NON_CODE_NAMES = frozenset(
     {
@@ -111,6 +114,15 @@ def _verification_command(call: dict[str, str]) -> _CheckKind | None:
     return "chain" if operators == {"&&"} else "compound"
 
 
+def _runs_in_background(call: dict[str, str]) -> bool:
+    """Whether the model itself asked for a shell *call* to run in the background."""
+    try:
+        args = json.loads(call["arguments"])
+    except ValueError:
+        return False
+    return isinstance(args, dict) and bool(args.get("background"))
+
+
 def _checked_task(call: dict[str, str]) -> str | None:
     """The background task that a ``check_background_task`` *call* asks about."""
     if call["name"] != "check_background_task":
@@ -123,6 +135,16 @@ def _checked_task(call: dict[str, str]) -> str | None:
     return task_id if isinstance(task_id, str) else None
 
 
+async def _workspace(snapshots: SnapshotStore | None) -> _Version | None:
+    """The state of the workspace files, or None when it cannot be compared."""
+    if snapshots is None or snapshots.disabled:
+        return None
+    try:
+        return await asyncio.to_thread(snapshots.workspace_version)
+    except SnapshotError, OSError:
+        return None
+
+
 @dataclass
 class _BackgroundCheck:
     """A check still running in the background, or whose result the model has not read."""
@@ -133,6 +155,16 @@ class _BackgroundCheck:
 
 
 @dataclass
+class _HandedOver:
+    """A foreground command that outlasted its call and went on in the background."""
+
+    # The workspace when it was last compared; None when it needs no comparison.
+    version: _Version | None
+    # The model has looked at it since.
+    read: bool = False
+
+
+@dataclass
 class TurnVerification:
     touched: set[Path] = field(default_factory=set)
     needs_check: bool = False
@@ -140,6 +172,7 @@ class TurnVerification:
     # Whether the last check covered file changes. Checks alone need no reminder.
     checked_changes: bool = False
     background: dict[str, _BackgroundCheck] = field(default_factory=dict)
+    handed_over: dict[str, _HandedOver] = field(default_factory=dict)
 
     def _changed(self) -> None:
         self.needs_check = True
@@ -174,6 +207,23 @@ class TurnVerification:
             return
         self._checked(check.kind, run.returncode)
 
+    async def _read_handed_over(
+        self, task_id: str, result: str, snapshots: SnapshotStore | None
+    ) -> None:
+        """Count files that a handed-over command changed after its call returned."""
+        command = self.handed_over.get(task_id)
+        if command is None or isinstance(result, ToolStopped):
+            return
+        command.read = True
+        if command.version is not None and (version := await _workspace(snapshots)) is not None:
+            # An edit made meanwhile shows up here too. That can cost one more check, while
+            # guessing whose change it was could miss one.
+            if version != command.version:
+                self._changed()
+            command.version = version
+        if not result.startswith(f"Task {task_id} status: running"):
+            del self.handed_over[task_id]
+
     async def execute(
         self,
         call: dict[str, str],
@@ -191,11 +241,14 @@ class TurnVerification:
                     self._changed()
             if task_id := _checked_task(call):
                 self._read_background(task_id, result)
+                await self._read_handed_over(task_id, result, snapshots)
             return result
         if check := _verification_command(call):
             result = await run()
             if task_id := launched_task(result):
                 self.background[task_id] = _BackgroundCheck(check)
+                if not _runs_in_background(call):
+                    self.handed_over[task_id] = _HandedOver(None)
                 return result
             # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
             if not isinstance(result, ToolFailure):
@@ -207,18 +260,15 @@ class TurnVerification:
             return result
         # Another change matters only to a background check that it makes out of date.
         settled = self.needs_check and all(check.stale for check in self.background.values())
-        if settled or snapshots is None or snapshots.disabled:
-            return await run()
-        try:
-            before = await asyncio.to_thread(snapshots.workspace_version)
-        except SnapshotError, OSError:
-            return await run()
+        before = None if settled else await _workspace(snapshots)
         result = await run()
-        try:
-            if before != await asyncio.to_thread(snapshots.workspace_version):
+        task_id = None if _runs_in_background(call) else launched_task(result)
+        if before is not None or task_id:
+            after = await _workspace(snapshots)
+            if before is not None and after is not None and before != after:
                 self._changed()
-        except SnapshotError, OSError:
-            pass
+            if task_id:
+                self.handed_over[task_id] = _HandedOver(after)
         return result
 
     async def reminder(self, *, can_run_shell: bool = True) -> str | None:
@@ -230,6 +280,12 @@ class TurnVerification:
             )
             if errors:
                 return "[Automated syntax check] " + " ".join(errors)
+        if unread := [task_id for task_id, task in self.handed_over.items() if not task.read]:
+            return (
+                f"[Unfinished command] A command you ran moved to the background as task"
+                f" {unread[-1]}, and you have not read how it ended. Call check_background_task"
+                " with wait, or explain what remains unfinished."
+            )
         unresolved = self.checked_changes and self.outcome in {"failed", "inconclusive"}
         if unresolved and can_run_shell:
             return (

@@ -9,6 +9,10 @@
 
 ### Changed
 
+- A command of the model that is still running after 60 seconds now moves to the
+  background instead of blocking the reply until its timeout. The model gets its latest
+  output and a task ID, and decides whether to wait. The command keeps its timeout, and
+  the commands you type with `!` and `!!` still run to their end.
 - Background commands in `drove chat` now run for up to 10 minutes by default, and up to
   an hour on request. Before, they were killed after 30 seconds unless the model asked
   for more.

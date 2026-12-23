@@ -203,7 +203,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "description": (
                 "Run a bash command (sh where bash is missing) and return its output. Stdin is"
                 " closed. Anything still running when the command ends is killed, so use"
-                " background instead of nohup, setsid or &."
+                " background instead of nohup, setsid or &. A command that is still running after"
+                " 60 seconds moves to the background, and you get a task ID instead of its result."
             ),
             "parameters": {
                 "type": "object",
@@ -457,6 +458,9 @@ _SKIP_DIRS = frozenset(
 )
 _SHELL_DEFAULT_TIMEOUT = 30
 _SHELL_MAX_TIMEOUT = 600
+# A foreground command allowed to run longer than this continues in the background, so a
+# hung one costs a minute instead of its whole timeout. The tool description states it.
+_HAND_OVER_SECONDS = 60.0
 # Background commands are slow by nature: builds, scans and servers.
 _BACKGROUND_DEFAULT_TIMEOUT = 600
 _BACKGROUND_MAX_TIMEOUT = 3600
@@ -1238,32 +1242,28 @@ def _shell_execute(
     if background:
         return _start_background(command, timeout, run_cwd, context.background_owner)
 
-    seen = _OutputSoFar(on_output, spill=True)
-    try:
-        try:
-            stdout, stderr, returncode = _run_streaming(
-                command, timeout, seen, run_cwd, context.stop
-            )
-        except CommandStopped as error:
-            partial = (seen.text() or "(no output)") + seen.log_note()
-            return ToolStopped(f"{error.report()}\nOutput so far:\n{partial}")
-        except CommandTimedOut as error:
-            partial = seen.text()
-            note = seen.log_note()
-            msg = error.report()
-            if partial:
-                msg += f"\nOutput so far:\n{partial}"
-            return ToolFailure(msg + note)
-        except Exception as e:
-            return ToolFailure(f"Error executing command: {e}" + seen.log_note())
-        output = f"STDOUT:\n{cap_middle_output(stdout, _STDOUT_LIMIT)}"
-        if stderr:
-            output += f"\nSTDERR:\n{cap_middle_output(stderr, _STDERR_LIMIT)}"
-        output += seen.log_note(keep=TRUNCATION_NOTICE in output)
-        output += f"\nReturn code: {returncode}"
-        return output if returncode == 0 else ToolFailure(output)
-    finally:
-        seen.close_if_open()
+    task = _new_task(command, timeout, run_cwd, context.background_owner, context.stop, on_output)
+    if timeout <= _HAND_OVER_SECONDS:
+        _run_task(task)
+    elif (handed_over := _run_or_hand_over(task)) is not None:
+        return handed_over
+    return _foreground_result(task)
+
+
+def _foreground_result(task: dict[str, Any]) -> str:
+    """What a shell_execute call returns for a command that ended before it did."""
+    status, output, error, note = (task[key] for key in ("status", "output", "error", "note"))
+    if status == "stopped":
+        return ToolStopped(f"{error}\nOutput so far:\n{output or '(no output)'}{note}")
+    if status == "timed out":
+        return ToolFailure(error + (f"\nOutput so far:\n{output}" if output else "") + note)
+    if status == "failed":
+        return ToolFailure(f"Error executing command: {error}{note}")
+    text = f"STDOUT:\n{output}"
+    if error:
+        text += f"\nSTDERR:\n{error}"
+    text += f"{note}\nReturn code: {task['returncode']}"
+    return text if task["returncode"] == 0 else ToolFailure(text)
 
 
 class CommandStopped(Exception):
@@ -1300,7 +1300,7 @@ class CommandTimedOut(Exception):
 class _OutputSoFar:
     """An output callback that keeps the interleaved output, to report a stopped command.
 
-    Forwards each chunk to *forward*; stops keeping once past the stdout cap.
+    Forwards each chunk to *forward* until detached; stops keeping once past the stdout cap.
     """
 
     def __init__(self, forward: OutputCallback | None = None, *, spill: bool = False) -> None:
@@ -1310,12 +1310,20 @@ class _OutputSoFar:
         self._incomplete = False
         self._finalized = False
         self._forward = forward
+        self._forward_lock = threading.Lock()
         self._chunks: list[str] = []
         self._size = 0
         #: The latest output. Replaced whole, so another thread can read it at any time.
         self.tail = ""
+        self.last_at: float | None = None
+
+    def detach(self) -> None:
+        """Stop forwarding. Once this returns, the callback is not running either."""
+        with self._forward_lock:
+            self._forward = None
 
     def __call__(self, text: str) -> None:
+        self.last_at = time.monotonic()
         self.tail = (self.tail + text)[-_BACKGROUND_TAIL_CHARS:]
         if self._spill and not self._incomplete:
             self._log_size += len(text.encode("utf-8"))
@@ -1335,8 +1343,9 @@ class _OutputSoFar:
         if self._size <= _STDOUT_LIMIT:
             self._chunks.append(text)
             self._size += len(text)
-        if self._forward is not None:
-            self._forward(text)
+        with self._forward_lock:
+            if self._forward is not None:
+                self._forward(text)
 
     def log_note(self, *, keep: bool = True) -> str:
         self._finalized = True
@@ -1450,33 +1459,120 @@ def run_user_command(
     return result(returncode, "exited")
 
 
+def _new_task(
+    command: str,
+    timeout: float,
+    cwd: Path,
+    owner: str | None,
+    stop: threading.Event | None = None,
+    on_output: OutputCallback | None = None,
+) -> dict[str, Any]:
+    """The record of one shell command, which its runner thread completes when it ends."""
+    return {
+        "owner": owner,
+        "command": command,
+        "timeout": timeout,
+        "cwd": cwd,
+        "status": "running",
+        "output": "",
+        "error": "",
+        "note": "",
+        "pid": None,
+        "stop": stop or threading.Event(),
+        "ended": threading.Event(),
+        "seen": _OutputSoFar(on_output, spill=True),
+        "started": time.monotonic(),
+    }
+
+
+def _register(task: dict[str, Any]) -> str | None:
+    """Give *task* a background slot and an ID, or None when every slot is in use.
+
+    The caller holds _background_lock.
+    """
+    _prune_background()
+    # One that was asked to stop is on its way out, so a new command need not wait for it.
+    running = sum(
+        1
+        for other in _background_tasks.values()
+        if other["status"] == "running" and not other["stop"].is_set()
+    )
+    if running >= _MAX_BACKGROUND_RUNNING:
+        return None
+    task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
+    _background_tasks[task_id] = task
+    return task_id
+
+
 def _start_background(command: str, timeout: float, cwd: Path, owner: str | None) -> str:
+    task = _new_task(command, timeout, cwd, owner)
     with _background_lock:
-        _prune_background()
-        running = sum(1 for task in _background_tasks.values() if task["status"] == "running")
-        if running >= _MAX_BACKGROUND_RUNNING:
-            return ToolBusy(
-                f"Error: {running} background tasks are already running;"
-                " wait for one to finish (check_background_task with wait) before starting another"
-            )
-        task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
-        seen = _OutputSoFar(spill=True)
-        _background_tasks[task_id] = {
-            "owner": owner,
-            "command": command,
-            "status": "running",
-            "output": "",
-            "error": "",
-            "stop": threading.Event(),
-            "ended": threading.Event(),
-            "seen": seen,
-            "started": time.monotonic(),
-        }
-        stop = _background_tasks[task_id]["stop"]
-    threading.Thread(
-        target=_run_background, args=(task_id, command, timeout, cwd, stop, seen), daemon=True
-    ).start()
+        task_id = _register(task)
+    if task_id is None:
+        return ToolBusy(
+            f"Error: {_MAX_BACKGROUND_RUNNING} background tasks are already running;"
+            " wait for one to finish (check_background_task with wait) before starting another"
+        )
+    try:
+        threading.Thread(target=_run_task, args=(task,), daemon=True).start()
+    except RuntimeError as error:
+        with _background_lock:
+            del _background_tasks[task_id]
+        return ToolFailure(f"Error: could not start a background command: {error}")
     return f"{_BACKGROUND_STARTED}{task_id}"
+
+
+def _run_or_hand_over(task: dict[str, Any]) -> str | None:
+    """Run a foreground *task* until it ends, or return the reply once it is handed over.
+
+    It has its own thread from the start, so a hand-over changes nothing about how it runs,
+    how its output is kept or when it times out.
+    """
+    try:
+        threading.Thread(target=_run_task, args=(task,), daemon=True).start()
+    except RuntimeError:  # no thread to spare: this one can still wait for the whole command
+        _run_task(task)
+        return None
+    try:
+        if not task["ended"].wait(_HAND_OVER_SECONDS):
+            if (reply := _hand_over(task)) is not None:
+                return reply
+            task["ended"].wait()
+    except BaseException:  # Ctrl-C in a script that called this directly
+        task["stop"].set()
+        task["ended"].wait()
+        raise
+    return None
+
+
+def _hand_over(task: dict[str, Any]) -> str | None:
+    """Make a running foreground *task* a background one and say so.
+
+    None when it has to stay: it is ending already, or every background slot is in use. It
+    keeps the stop event of its call, so an Esc that arrives just now still ends it.
+    """
+    with _background_lock:
+        if task["status"] != "running" or task["stop"].is_set():
+            return None
+        task_id = _register(task)
+    if task_id is None:
+        return None
+    seen: _OutputSoFar = task["seen"]
+    seen.detach()
+    if task["pid"] is not None:
+        doing = _innermost_processes(task["pid"], task["command"])
+    else:
+        doing = "the shell itself"
+    reply = (
+        f"{_BACKGROUND_STARTED}{task_id}\n"
+        f"The command is STILL RUNNING. It has not finished, and this is not its result: after"
+        f" {_HAND_OVER_SECONDS:g} seconds it moved to the background, where its timeout of"
+        f" {task['timeout']:g} seconds still applies.\n"
+        f"Running now: {doing}. {_quiet_time(seen.last_at, 'ago')}\n"
+        "Call check_background_task with wait to get its result. Do not start it again, and do"
+        " not rely on what it should have done until it has finished.\n"
+    )
+    return reply + (f"Latest output:\n{seen.tail}" if seen.tail else "")
 
 
 @dataclass(frozen=True)
@@ -1559,38 +1655,40 @@ def stop_background_tasks(
     return len(stopped)
 
 
-def _run_background(
-    task_id: str,
-    command: str,
-    timeout: float,
-    cwd: Path,
-    stop: threading.Event,
-    seen: _OutputSoFar,
-) -> None:
-    update: dict[str, Any]
+def _run_task(task: dict[str, Any]) -> None:
+    """Run the command of *task* to its end and record how it went."""
+    seen: _OutputSoFar = task["seen"]
+    # Whatever happens, those who wait for the task must learn that it ended.
+    update: dict[str, Any] = {"status": "failed", "error": "its runner was interrupted"}
     try:
-        stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
-        update = {
-            "status": "finished",
-            "output": cap_middle_output(stdout, _STDOUT_LIMIT),
-            "error": cap_middle_output(stderr, _STDERR_LIMIT),
-            "returncode": returncode,
-        }
-    except CommandStopped as error:
-        update = {"status": "stopped", "output": seen.text(), "error": error.report()}
-    except CommandTimedOut as error:
-        update = {"status": "timed out", "output": seen.text(), "error": error.report()}
-    except Exception as e:
-        update = {"status": "failed", "error": str(e)}
-    truncated = any(TRUNCATION_NOTICE in update.get(k, "") for k in ("output", "error"))
-    note = seen.log_note(keep=truncated or update["status"] != "finished")
-    if note:
-        update["output"] = update.get("output", "") + note
-    update["finished_at"] = time.monotonic()
-    with _background_lock:
-        if task_id in _background_tasks:
-            _background_tasks[task_id].update(update)
-            _background_tasks[task_id]["ended"].set()
+        try:
+            stdout, stderr, returncode = _run_streaming(
+                task["command"],
+                task["timeout"],
+                seen,
+                task["cwd"],
+                task["stop"],
+                on_start=lambda pid: task.update(pid=pid),
+            )
+            update = {
+                "status": "finished",
+                "output": cap_middle_output(stdout, _STDOUT_LIMIT),
+                "error": cap_middle_output(stderr, _STDERR_LIMIT),
+                "returncode": returncode,
+            }
+        except CommandStopped as error:
+            update = {"status": "stopped", "output": seen.text(), "error": error.report()}
+        except CommandTimedOut as error:
+            update = {"status": "timed out", "output": seen.text(), "error": error.report()}
+        truncated = any(TRUNCATION_NOTICE in update[key] for key in ("output", "error"))
+        update["note"] = seen.log_note(keep=truncated or update["status"] != "finished")
+    except Exception as error:
+        update = {"status": "failed", "error": str(error), "note": seen.log_note()}
+    finally:
+        seen.close_if_open()
+        with _background_lock:
+            task.update(update, finished_at=time.monotonic())
+        task["ended"].set()
 
 
 def _prune_background() -> None:
@@ -1619,6 +1717,8 @@ def _run_streaming(
     on_output: OutputCallback | None,
     cwd: Path,
     stop: threading.Event | None = None,
+    *,
+    on_start: Callable[[int], None] | None = None,
 ) -> tuple[str, str, int]:
     """Run *command*, draining stdout and stderr together until it exits or *timeout* passes.
 
@@ -1637,7 +1737,7 @@ def _run_streaming(
     terminal.
 
     Setting *stop* kills the command and raises :class:`CommandStopped`. Running out of
-    time raises :class:`CommandTimedOut`.
+    time raises :class:`CommandTimedOut`. *on_start* receives the command's process ID.
     """
     if stop is not None and stop.is_set():
         raise CommandStopped(command)
@@ -1665,6 +1765,8 @@ def _run_streaming(
             "FORCE_COLOR": "0",
         },
     )
+    if on_start is not None:
+        on_start(proc.pid)
     assert proc.stdout is not None and proc.stderr is not None
     streams: dict[IO[bytes], _BoundedHeadTail] = {
         proc.stdout: _BoundedHeadTail(),
@@ -1715,7 +1817,7 @@ def _run_streaming(
             # Asked before the kill, while there is still something to see.
             error.activity = (
                 f"Still running then: {_innermost_processes(proc.pid, command)}."
-                f" {_quiet_time(last_output)}\n"
+                f" {_quiet_time(last_output, 'before')}\n"
             )
         if client := _end_command(proc, read):
             error.leftover = f" Its container may still be running: check `{client} ps`."
@@ -1853,10 +1955,10 @@ def _short_command_line(words: list[str]) -> str:
     return line if len(line) <= _PROCESS_LINE_CHARS else line[: _PROCESS_LINE_CHARS - 1] + "…"
 
 
-def _quiet_time(last_output: float | None) -> str:
+def _quiet_time(last_output: float | None, when: str) -> str:
     if last_output is None:
         return "It has printed nothing."
-    return f"Its last output was {time.monotonic() - last_output:.0f}s before."
+    return f"Its last output was {time.monotonic() - last_output:.0f}s {when}."
 
 
 def _end_command(proc: subprocess.Popen[bytes], read: Callable[[float], None]) -> str:
@@ -2304,7 +2406,7 @@ def _check_background_task(
             res += f"Latest output:\n{tail}\n"
         res += "Still running. Do other work, or check again with wait.\n"
     else:
-        res += f"Output:\n{task['output']}\n"
+        res += f"Output:\n{task['output']}{task['note']}\n"
         if task["error"]:
             res += f"Error:\n{task['error']}\n"
         if "returncode" in task:

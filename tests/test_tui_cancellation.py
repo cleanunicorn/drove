@@ -354,7 +354,7 @@ def start_background(cwd):
 @pytest.fixture
 def background():
     yield
-    tools_module.stop_background_tasks()
+    tools_module.stop_background_tasks(wait=True)
 
 
 async def test_idle_escape_twice_quickly_stops_background_commands(tmp_path, background):
@@ -394,6 +394,36 @@ async def test_escape_spares_earlier_background_commands(tmp_path, monkeypatch, 
         await idle(chat)
         await chat.handle({"Kind": "stop"})
         assert server not in tools_module.running_background_tasks()
+
+
+async def test_escape_stops_a_command_handed_over_in_this_turn(tmp_path, monkeypatch, background):
+    monkeypatch.setattr(tools_module, "_HAND_OVER_SECONDS", 0.2)
+    waiting = asyncio.Event()
+    requests = []
+
+    async def stream(history):
+        requests.append(history[-1]["content"])
+        if len(requests) > 1:
+            waiting.set()
+            await asyncio.Event().wait()
+        yield {
+            "kind": "tool_call",
+            "index": 0,
+            "id": "c1",
+            "name": "shell_execute",
+            "arguments": '{"command": "sleep 30", "timeout": 60}',
+        }
+
+    async with open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        chat._allow_all = True
+        await chat.handle({"Kind": "submit", "Value": "run it"})
+        await asyncio.wait_for(waiting.wait(), 5)
+        task_id = tools_module.launched_task(requests[1])
+        assert task_id in tools_module.running_background_tasks()
+        await chat.handle({"Kind": "stop"})
+        assert task_id not in tools_module.running_background_tasks()
+        await idle(chat)
 
 
 async def test_queue_is_visible_removable_and_resumes_fifo(tmp_path, monkeypatch):

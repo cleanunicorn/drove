@@ -314,9 +314,9 @@ def test_missing_timeout_defaults_to_30_seconds(monkeypatch) -> None:
     seen: list[float] = []
     real = tools._run_streaming
 
-    def spy(command, timeout, on_output, cwd, stop=None):
+    def spy(command, timeout, *args, **kwargs):
         seen.append(timeout)
-        return real(command, timeout, on_output, cwd, stop)
+        return real(command, timeout, *args, **kwargs)
 
     monkeypatch.setattr(tools, "_run_streaming", spy)
     execute_tool("shell_execute", json.dumps({"command": "true", "timeout": None}))
@@ -333,7 +333,7 @@ def test_background_commands_get_a_longer_timeout(
 ) -> None:
     seen: list[float] = []
 
-    def spy(command, timeout, on_output, cwd, stop=None):
+    def spy(command, timeout, *args, **kwargs):
         seen.append(timeout)
         return "", "", 0
 
@@ -637,6 +637,18 @@ def test_running_background_tasks_are_limited(no_background_tasks) -> None:
     assert "already running" in refused
 
 
+def test_a_task_that_is_stopping_does_not_hold_its_slot(monkeypatch, no_background_tasks) -> None:
+    monkeypatch.setattr(tools, "_STOP_GRACE_SECONDS", 0.5)
+    stubborn = {"command": "trap '' TERM; while :; do sleep 0.02; done", "background": True}
+    for _ in range(tools._MAX_BACKGROUND_RUNNING):
+        _start(stubborn)
+    try:
+        tools.stop_background_tasks()
+        assert _start({"command": "true", "background": True}) in no_background_tasks
+    finally:
+        tools.stop_background_tasks(wait=True)
+
+
 def test_finished_background_tasks_expire_and_are_bounded(no_background_tasks) -> None:
     now = time.monotonic()
     for i in range(tools._MAX_BACKGROUND_FINISHED + 5):
@@ -659,6 +671,135 @@ def test_finished_background_tasks_expire_and_are_bounded(no_background_tasks) -
 
     assert isinstance(expired, ToolFailure) and "not found" in expired
     assert set(no_background_tasks) == {f"t{i}" for i in range(tools._MAX_BACKGROUND_FINISHED)}
+
+
+# ── Hand-over of long foreground commands ───────────────────────────────────────
+
+_UNTIL_GO = "while [ ! -e go ]; do sleep 0.02; done"
+
+
+@pytest.fixture
+def quick_hand_over(monkeypatch, no_background_tasks):
+    monkeypatch.setattr(tools, "_HAND_OVER_SECONDS", 0.5)
+    yield no_background_tasks
+    tools.stop_background_tasks(wait=True)
+
+
+def _run_in(cwd: Path, command: str, timeout: float = 30, on_output=None, stop=None) -> str:
+    args = json.dumps({"command": command, "timeout": timeout})
+    return execute_tool("shell_execute", args, on_output, context=ToolContext(cwd=cwd, stop=stop))
+
+
+def _wait_for(task_id: str | None) -> str:
+    assert task_id is not None
+    return execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 10}))
+
+
+def test_a_long_foreground_command_moves_to_the_background(tmp_path, quick_hand_over) -> None:
+    live: list[str] = []
+    reply = _run_in(tmp_path, f"echo step 1; {_UNTIL_GO}; echo step 2; exit 3", 30, live.append)
+
+    task_id = tools.launched_task(reply)
+    assert task_id in quick_hand_over and not isinstance(reply, ToolFailure)
+    assert "STILL RUNNING" in reply and "timeout of 30 seconds still applies" in reply
+    assert re.search(r"Running now: .+ \(for \d+s\)\. Its last output was \ds ago\.\n", reply)
+    assert reply.endswith("Latest output:\nstep 1\n")
+    assert "Return code" not in reply
+    assert "status: running" in execute_tool("check_background_task", _task(task_id))
+
+    (tmp_path / "go").touch()
+    result = _wait_for(task_id)
+    assert "status: finished" in result
+    assert "Output:\nstep 1\nstep 2\n" in result and result.endswith("Return code: 3\n")
+    assert "".join(live) == "step 1\n"  # the call was over, and so was its live output
+
+
+def test_a_handed_over_command_keeps_its_whole_output(tmp_path, quick_hand_over) -> None:
+    lines = "seq -f 'line %g' {} {}"
+    reply = _run_in(
+        tmp_path, f"{lines.format(1, 3000)}; {_UNTIL_GO}; {lines.format(3001, 6000)}; exit 0"
+    )
+    assert _within_cap(reply) and "line 3000\n" in reply
+    (tmp_path / "go").touch()
+    result = _wait_for(tools.launched_task(reply))
+
+    assert TRUNCATION_NOTICE in result and "Return code: 0" in result
+    log = Path(re.search(r"\[Full log: (.+)\]", result)[1])
+    try:
+        assert log.read_text() == "".join(f"line {i}\n" for i in range(1, 6001))
+    finally:
+        log.unlink()
+
+
+def test_a_handed_over_command_keeps_its_deadline(tmp_path, quick_hand_over) -> None:
+    started = time.monotonic()
+    reply = _run_in(tmp_path, "echo early; sleep 41", timeout=1)
+    result = _wait_for(tools.launched_task(reply))
+
+    assert "status: timed out" in result
+    assert "Error: command timed out after 1 seconds and was killed" in result
+    assert "Still running then: sleep 41" in result and "Output:\nearly\n" in result
+    assert 1 <= time.monotonic() - started < 4
+
+
+def test_a_long_command_stays_when_every_slot_is_busy(tmp_path, quick_hand_over) -> None:
+    for _ in range(tools._MAX_BACKGROUND_RUNNING):
+        _start({"command": "sleep 41", "background": True})
+
+    assert _run_in(tmp_path, "sleep 0.6; echo done") == "STDOUT:\ndone\n\nReturn code: 0"
+    result = _run_in(tmp_path, "sleep 42", timeout=1)
+    assert isinstance(result, ToolFailure)
+    assert result.startswith("Error: command timed out after 1 seconds")
+
+
+def test_a_command_with_a_short_timeout_is_never_handed_over(
+    tmp_path, monkeypatch, quick_hand_over
+) -> None:
+    monkeypatch.setattr(tools, "_HAND_OVER_SECONDS", 1.0)
+    result = _run_in(tmp_path, "sleep 41", timeout=1)
+    assert result.startswith("Error: command timed out after 1 seconds")
+    assert not quick_hand_over
+
+
+def test_a_command_the_user_typed_is_never_handed_over(tmp_path, quick_hand_over) -> None:
+    result = tools.run_user_command("sleep 0.6; echo done", tmp_path)
+    assert (result.status, result.output) == ("exited", "done\n")
+    assert not quick_hand_over
+
+
+def test_a_long_timeout_does_not_change_the_result_of_a_quick_command(tmp_path) -> None:
+    result = _run_in(tmp_path, "echo out; echo err >&2; exit 3", timeout=300)
+    assert isinstance(result, ToolFailure)
+    assert result == "STDOUT:\nout\n\nSTDERR:\nerr\n\nReturn code: 3"
+
+
+def test_stopping_reaches_a_command_before_and_just_after_its_hand_over(
+    tmp_path, quick_hand_over
+) -> None:
+    early = _run_in(tmp_path, "echo $$ > pid; sleep 41", stop=_stop_once(tmp_path / "pid"))
+    assert isinstance(early, tools.ToolStopped)
+
+    # The client may only learn of the hand-over after it asked the call to stop.
+    stop = threading.Event()
+    task_id = tools.launched_task(_run_in(tmp_path, "sleep 41", stop=stop))
+    stop.set()
+    assert "status: stopped" in _wait_for(task_id)
+
+
+def test_the_description_states_the_hand_over_time() -> None:
+    shell = next(
+        d["function"] for d in tools.TOOL_DEFINITIONS if d["function"]["name"] == "shell_execute"
+    )
+    assert f"after {tools._HAND_OVER_SECONDS:g} seconds moves" in shell["description"]
+
+
+def test_the_approval_says_that_a_long_command_moves_to_the_background() -> None:
+    def details(**args: object) -> str:
+        return shell_details(json.dumps({"command": "make", **args}), before=True)
+
+    assert details(timeout=300) == ("foreground · timeout 300s · moves to the background after 60s")
+    assert details(timeout=60) == "foreground · timeout 60s"
+    assert details(timeout=300, background=True) == "background · timeout 300s"
 
 
 # ── read_file limits ────────────────────────────────────────────────────────────

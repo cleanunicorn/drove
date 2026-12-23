@@ -692,6 +692,7 @@ The execution clock starts after approval. A denied or skipped call has no time.
 A background launch keeps counting after the call returns, even once the reply is
 done: its row shows **running** with elapsed seconds, then the command's exit status
 and full duration. `check_background_task` reports the same time to the model. The
+same goes for a command that moved to the background after 60 seconds. The
 outcome and duration are saved with the conversation and count toward its tool time;
 quitting records commands still running as stopped. If drove was killed first, or an
 older version saved the launch, a resumed row shows only when the command started.
@@ -876,12 +877,15 @@ A check started in the background counts when the model reads its result with
 `check_background_task`, and only if no edits were detected after it started. Until then,
 the follow-up names the task to read.
 Checks in a turn without detected edits send no reminder.
+If the model tries to finish without having looked at a command that moved to the background,
+the follow-up names that task instead.
 This reminder does not grant permission to execute commands.
 
 With snapshots enabled, the TUI, ACP and headless chat also compare file
 metadata before and after foreground shell commands to detect edits. This uses
-the snapshot file selection rules and creates no extra undo commits. Changes
-made later by background jobs can go undetected. Test command recognition is
+the snapshot file selection rules and creates no extra undo commits. A command that moved
+to the background is compared again when the model reads its result. Changes made later by
+other background jobs can go undetected. Test command recognition is
 heuristic, so custom checks may still trigger a reminder.
 
 Set `chat_ruff_check = true` to include Ruff diagnostics for Python when Ruff is on PATH. `search_files`
@@ -894,16 +898,21 @@ Shell commands run with `bash -c`, or `/bin/sh -c` where bash is not installed. 
 Their timeouts are 1–600 seconds (default 30). A command runs in its own session, and
 anything still running in it when the command ends is killed. A command that times out or
 is stopped first gets SIGTERM and up to two seconds to clean up, so that a client such as
-`docker run --rm` can stop its container. Use `"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
-most four background tasks run at once. `check_background_task` shows a running task's
-latest output, and with `"wait": 300` it returns as soon as the task ends or after that
-many seconds (up to 600). A command that times out reports the process that was still
-running, how long ago it last printed something, and the output so far. Values of
+`docker run --rm` can stop its container. A command that times out reports the process that
+was still running, how long ago it last printed something, and the output so far. Values of
 environment variables that look like secrets are replaced by their names in that report.
-Results stay available to `check_background_task` for ten
-minutes. Esc kills those the current turn started. Pressing Esc twice quickly, quitting
-the chat, and Ctrl+C in `drove chat -p` kill every running background task;
-`check_background_task` then reports it as `stopped`, with the output it printed so far.
+
+Use `"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
+most four background tasks run at once. A foreground command with a timeout above 60 seconds
+moves to the background if it is still running after 60 seconds: the model gets a task ID
+and the latest output, and the timeout stays the same. The approval prompt says so next to
+the timeout. When all four slots are in use, the command stays in the foreground instead.
+
+`check_background_task` shows a running task's latest output, and with `"wait": 300` it
+returns as soon as the task ends or after that many seconds (up to 600). Results stay
+available to it for ten minutes. Esc kills the tasks the current turn started. Pressing Esc
+twice quickly, quitting the chat, and Ctrl+C in `drove chat -p` kill every running background
+task; `check_background_task` then reports it as `stopped`, with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.
 Any other tool that has already started cannot be undone: stopping shows a waiting
 status, retains its actual result, and prevents any remaining calls or follow-up model

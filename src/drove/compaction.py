@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from drove.chat_images import content_text
+from drove.tools import launched_task
 
 CompactionKind = Literal["summary", "tools"]
 
@@ -563,6 +564,12 @@ def _observation_breadcrumb(call_info: tuple[str, str] | None, content: str) -> 
                 flat = " ".join(raw_target.split())
                 target = f" {flat[:47]}…" if len(flat) > 48 else f" {flat}"
     exit_note = ""
+    if label == "shell_execute" and (task_id := launched_task(content)):
+        # Its result is read by this ID, so dropping it would mean running it again.
+        return (
+            f"{TOOL_OUTPUT_MASKED_PREFIX} {label}{target}. It went on as background task"
+            f" {task_id}.]"
+        )
     if label == "shell_execute":
         _, sep, code = content.rpartition("Return code:")
         if sep and code.strip().splitlines():

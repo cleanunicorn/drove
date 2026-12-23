@@ -239,3 +239,160 @@ def test_checkpoint_survives_masking_in_a_long_batch():
     for i in range(20):
         tracker.observe(read, str(i), "done", {})
     assert tracker.stalls == 0
+
+
+def _batch(tracker, *calls, verification="not_run"):
+    tracker.begin_batch()
+    metrics = {"verification": verification}
+    for name, args, result, status in calls:
+        message = tracker.observe(
+            {"name": name, "arguments": json.dumps(args)}, result, status, metrics
+        )
+    paused = tracker.finish_batch(message, metrics)
+    return paused, metrics, message
+
+
+def test_recovery_counts_replies_and_requires_a_full_recurrence_after_the_hint(monkeypatch):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    tracker = TurnProgress()
+    a = ("shell_execute", {"command": "build"}, "error", "failed")
+    b = ("search_files", {"content_query": "fix"}, "No matches found.", "done")
+    for call in [a, b, a, b]:
+        paused, metrics, _ = _batch(tracker, call)
+        assert not paused and "recovery_checkpoint" not in metrics
+    paused, metrics, message = _batch(tracker, a)
+    assert not paused and metrics["recovery_checkpoint"] == "failed"
+    assert "[Recovery checkpoint]" in outgoing_messages([message])[0]["content"]
+    monkeypatch.delenv("DROVE_HARNESS_EXPERIMENTS")
+    assert outgoing_messages([message])[0]["content"] == "error"
+    assert not _batch(tracker, b)[0]
+    assert _batch(tracker, a)[0]
+    assert tracker.totals()["recoveries"] == 1
+
+
+def test_recovery_is_per_reply_and_preserves_terminal_job_evidence(monkeypatch):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "wait,recovery")
+    tracker = TurnProgress()
+
+    def check(task, wait):
+        return (
+            "check_background_task",
+            {"task_id": task, "wait_seconds": wait},
+            f"Task {task} status: timed out after 30.0s\nCommand: build\n",
+            "done",
+        )
+
+    for index in range(3):
+        paused, metrics, message = _batch(tracker, *[check("x", index)] * 4)
+        assert not paused
+        assert ("recovery_checkpoint" in metrics) == (index == 2)
+    assert metrics["recovery_checkpoint"] == "terminal"
+    assert message["progress"]["terminal_task"] == "x"
+    assert "terminal" in message["progress"]["recovery_notice"]
+    assert not _batch(tracker, *[check("x", 4)] * 3, check("y", 1))[0]
+
+
+def test_recovery_does_not_limit_active_jobs_changed_results_or_productive_turns():
+    tracker = TurnProgress(recovery=True)
+    for i in range(64):
+        checking = ("check_background_task", {}, "Task x status: running for 2.0s", "done")
+        # A status may oscillate between two values while the job is live.
+        probe = ("shell_execute", {"command": "status"}, f"step {i if i < 32 else i % 2}", "done")
+        paused, metrics, _ = _batch(tracker, checking if i < 12 else probe, verification="failed")
+        assert not paused and "recovery_checkpoint" not in metrics
+        if i == 31:
+            assert metrics["recovery_review"] == "new_evidence"
+
+
+def test_recovery_forgets_failed_test_after_edit_and_uses_changed_evidence():
+    tracker = TurnProgress(recovery=True)
+    fail = ("shell_execute", {"command": "pytest"}, "error", "failed")
+    edit = ("edit_file", {"path": "app.py"}, "edited", "done")
+    for call in [fail, fail, edit, fail, fail, (*fail[:2], "different", "failed"), fail]:
+        paused, metrics, _ = _batch(tracker, call)
+        assert not paused and "recovery_checkpoint" not in metrics
+    assert tracker.recoveries == 0
+
+
+def test_recovery_warns_once_for_recurring_terminal_poll_with_other_work():
+    tracker = TurnProgress(recovery=True)
+    poll = ("check_background_task", {}, "Task t status: timed out after 30.0s", "done")
+    for i in range(5):
+        paused, metrics, _ = _batch(tracker, poll)
+        assert not paused
+        assert ("recovery_checkpoint" in metrics) == (i == 2)
+        for job in ("a", "b"):
+            assert not _batch(tracker, ("shell_execute", {}, f"{job} {i}", "done"))[0]
+
+
+def test_recovery_does_not_infer_a_stall_from_silent_success_or_a_new_scope():
+    tracker = TurnProgress(recovery=True)
+    for i in range(12):
+        args = {"command": "next", "workdir": "a" if i % 2 else "b"}
+        paused, metrics, _ = _batch(
+            tracker, ("shell_execute", args, "STDOUT:\n\nReturn code: 0", "done")
+        )
+        assert not paused and "recovery_checkpoint" not in metrics
+    for i in range(9):
+        args = {"command": "build", "workdir": str(i)}
+        paused, metrics, _ = _batch(tracker, ("shell_execute", args, "Denied", "denied"))
+        assert not paused and "recovery_checkpoint" not in metrics
+
+
+def test_recovery_cannot_stop_successful_shell_or_unknown_side_effects():
+    tracker = TurnProgress(recovery=True)
+    for i in range(24):
+        name = "shell_execute" if i % 2 else "extension"
+        paused, _, _ = _batch(tracker, (name, {"command": "advance"}, "ok", "done"))
+        assert not paused
+    assert tracker.recoveries == 1
+
+
+def test_recovery_can_stop_repeated_local_rejections_after_silent_success():
+    tracker = TurnProgress(recovery=True)
+    command = ("shell_execute", {"command": "next"})
+    for _ in range(3):
+        assert not _batch(tracker, (*command, "Return code: 0", "done"))[0]
+    for i in range(4):
+        paused, _, _ = _batch(tracker, (*command, "Error: Loop detected", "failed"))
+        assert paused == (i == 3)
+
+
+def test_recovery_review_does_not_stop_on_length():
+    tracker = TurnProgress(recovery=True)
+    for i in range(32):
+        call = ("shell_execute", {}, f"step {min(i, 30)}", "failed")
+        paused, metrics, _ = _batch(tracker, call, verification="failed")
+        assert not paused
+    assert metrics["recovery_review"] == "unmet"
+    assert metrics["recovery_checkpoint"] == "review"
+
+
+def test_replay_recovery_groups_denials_and_preserves_turn_boundaries():
+    fn = {"name": "shell_execute", "arguments": '{"command":"build"}'}
+    denied = [
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "a", "function": fn}],
+            "tool_runs": [{"state": "denied"}],
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "denied"},
+    ]
+    session = {
+        "id": "sample",
+        "compactions": [{"kind": "summary", "messages": denied * 2}],
+        "messages": [
+            {"role": "user", "restated": True},
+            *denied,
+            {"role": "user", "automated_check": True},
+            *denied,
+            {"role": "user"},
+            *denied,
+        ],
+    }
+    assert "recovery" not in replay(session)
+    report = replay(session, recovery=True)["recovery"]
+    assert report["checkpoints"] == {"denied": 1}
+    assert report["first_checkpoint"] == 3
+    assert report["pauses"] == 1
+    assert report["reviews"] == {}

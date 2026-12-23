@@ -166,6 +166,35 @@ async def test_tool_followup_waits_for_model_before_showing_replying(tmp_path, m
             await idle(app)
 
 
+async def test_recovery_pauses_interactive_repeats_and_resets_next_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    app = chat_app(tmp_path)
+    requests = []
+
+    async def stream(messages):
+        requests.append(outgoing_messages(messages))
+        if len(requests) <= 4:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "c1",
+                "name": "search_files",
+                "arguments": '{"content_query":"x"}',
+            }
+        else:
+            yield {"kind": "content", "chunk": "Recovered"}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "No matches found.")
+    async with running(app):
+        await submit(app, "locate x")
+        assert app._queue_paused
+        assert len(requests) == 4
+        assert "[Recovery checkpoint]" in requests[-1][-1]["content"]
+        await submit(app, "explain")
+        assert app._session.messages[-1]["content"] == "Recovered"
+
+
 @pytest.mark.parametrize(
     ("result", "state", "mark"),
     [("fine", "done", "✓"), (ToolFailure("Error: file not found: x"), "failed", "✗")],

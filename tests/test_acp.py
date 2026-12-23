@@ -67,6 +67,7 @@ def endpoint(tmp_path):
     with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         (tmp_path / "config.toml").write_text(
             f"listen_port = {server.server_port}\n"
+            f'snapshots_dir = "{tmp_path}/snapshots"\n'
             f'sessions_dir = "{tmp_path}/sessions"\ndefault_model = "beta"\n'
         )
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
@@ -533,6 +534,17 @@ async def test_acp_shell_edit_requests_verification(tmp_path, endpoint):
         assert (workspace / "note.txt").read_text() == "edited\n"
         assert len(requests) == 3
         assert requests[-1]["messages"][-1]["content"].startswith("[Verification]")
+
+
+async def test_acp_recovery_can_change_course_after_denials(tmp_path, endpoint, monkeypatch):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    replies, requests = endpoint
+    replies.extend([call("shell_execute", command="build")] * 3 + [{"content": "Blocked."}])
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        assert await c.prompt(sid, "deny") == {"stopReason": "end_turn"}
+        assert len(c.permissions) == 2
+        assert "[Recovery checkpoint]" in requests[-1]["messages"][-1]["content"]
 
 
 def test_acp_tool_emits_diffs_for_multi_edit(tmp_path: Path) -> None:

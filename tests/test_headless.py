@@ -1180,6 +1180,65 @@ def test_passing_check_without_edits_keeps_the_answer(env):
     assert len(stream.requests) == 2
 
 
+def test_recovery_hints_then_pauses_even_when_the_guard_blocks_retries(env, monkeypatch):
+    from drove.compaction import outgoing_messages
+
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    stream = FakeStream(*[_call("shell_execute", {"command": "build"})] * 4, _text("Wrong"))
+    with patch("drove.headless.execute_tool") as tool:
+        result = _invoke(env, stream, "m", "-p", "build", "--json")
+    tool.assert_not_called()
+    assert len(stream.requests) == 4
+    content = outgoing_messages(stream.requests[-1])[-1]["content"]
+    assert "[Recovery checkpoint]" in content and "denied" in content
+    assert result.exit_code == 1
+    assert "Paused" in _events(result.stdout)[-1]["reply"]
+
+
+@pytest.mark.parametrize(
+    ("command", "hint"),
+    [
+        ("test -f result", "passed"),
+        ("pytest", "passed"),
+        ("git diff --check", "inconclusive"),
+        ("pytest | tail", "inconclusive"),
+    ],
+)
+def test_recovery_exposes_check_scope_on_the_result(env, monkeypatch, command, hint):
+    from drove.compaction import outgoing_messages
+
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    stream = FakeStream(_call("shell_execute", {"command": command}), _text("Reported"))
+    with patch("drove.headless.execute_tool", return_value="STDOUT:\nok\nReturn code: 0"):
+        result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "check")
+    assert result.exit_code == 0
+    assert len(stream.requests) == 2
+    tool = stream.requests[-1][-1]
+    assert tool["content"] == "STDOUT:\nok\nReturn code: 0"
+    content = outgoing_messages([tool])[0]["content"]
+    assert "[Verification]" in content and hint in content
+    if hint == "passed":
+        assert "if" in content
+
+
+def test_recovery_unavailable_check_is_not_requested_again(env, monkeypatch):
+    from drove.compaction import outgoing_messages
+
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    stream = FakeStream(
+        _call("write_file", {"path": "app.py", "content": "x = 2"}),
+        _call("write_file", {"path": "tests.py", "content": "assert True"}),
+        _call("shell_execute", {"command": "pytest"}),
+        _text("Unable to run tests."),
+    )
+    result = _invoke(env, stream, "m", "--accept-edits", "-p", "edit")
+    assert result.exit_code == 0
+    assert len(stream.requests) == 4
+    messages = outgoing_messages(stream.requests[-1])
+    assert sum("[Verification]" in m["content"] for m in messages if m["role"] == "tool") == 1
+    assert any("Checks unavailable" in m["content"] for m in messages if m["role"] == "tool")
+
+
 def test_leading_cd_is_recorded_as_workdir(env) -> None:
     (env["work"] / "pkg").mkdir()
     stream = FakeStream(_call("shell_execute", {"command": "cd pkg && pwd"}), _text("done"))

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from drove.efficiency import enabled
 from drove.snapshots import SnapshotError, SnapshotStore
 from drove.tools import ToolFailure, check_file_syntax, resolve_edited_path
 
@@ -29,6 +30,7 @@ _CHECK = re.compile(
     r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check"
     r"|python[0-9.]* [^\s]*test[^\s]*)(?=[\s<>&)]|$)"
 )
+_STATE_CHECK = re.compile(r"(?:test|\[)\s+(?:!\s+)?-[defs]\s+\S")
 _HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n).*?^\t*\3$", re.DOTALL | re.MULTILINE)
 _SHELL_TOKEN = re.compile(
     r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"   # escapes and quoted text
@@ -76,7 +78,9 @@ def _shell_commands(script: str) -> tuple[list[str], set[str]] | None:
     return commands, operators
 
 
-def _verification_command(call: dict[str, str]) -> Literal["direct", "chain", "compound"] | None:
+def _verification_command(
+    call: dict[str, str], *, standalone: bool = False
+) -> Literal["direct", "chain", "compound"] | None:
     """How far the exit status of a shell call that runs a check can be trusted.
 
     ``direct`` is the check's own status. A ``chain`` joined only by ``&&`` proves the
@@ -95,8 +99,17 @@ def _verification_command(call: dict[str, str]) -> Literal["direct", "chain", "c
     if parsed is None:
         return None
     commands, operators = parsed
-    if not any(_CHECK.match(command) for command in commands):
+    recovery = enabled("recovery")
+    checks = [
+        command
+        for command in commands
+        if _CHECK.match(command)
+        or (recovery and standalone and not operators and _STATE_CHECK.match(command))
+    ]
+    if not checks:
         return None
+    if recovery and all(command.startswith("git diff --check") for command in checks):
+        return "compound"  # Whitespace alone cannot verify behavior.
     if not operators:
         return "direct"
     return "chain" if operators == {"&&"} else "compound"
@@ -109,6 +122,32 @@ class TurnVerification:
     outcome: str = "not_run"
     # Whether the last check covered file changes. Checks alone need no reminder.
     checked_changes: bool = False
+    _checked: tuple[dict[str, str], str] | None = None
+    _unavailable: bool = False
+    _failed_checks: set[tuple[str, str]] = field(default_factory=set)
+
+    def hint(self, call: dict[str, str], status: str, *, can_run_shell: bool) -> str | None:
+        """Report what this operation established without declaring the task solved."""
+        if (not can_run_shell and self.needs_check) or (
+            status == "denied" and _verification_command(call, standalone=True)
+        ):
+            if self.outcome in {"not_run", "unverified"}:
+                self.outcome = "unavailable"
+            if self._unavailable:
+                return None
+            self._unavailable = True
+            why = "Check denied" if status == "denied" else "Checks unavailable"
+            return f"[Verification] {why}. State what remains unverified."
+        # IDs can repeat, and a rejected retry didn't run a check.
+        if not self._checked or self._checked[0] is not call:
+            return None
+        outcome = self._checked[1]
+        self._checked = None
+        if outcome == "passed":
+            if self._failed_checks:
+                return "[Verification] This check passed. A different failed check remains."
+            return "[Verification] Check passed. Finish if all requested outcomes are covered."
+        return f"[Verification] Check {outcome}. Diagnose or report the remaining gap."
 
     async def execute(
         self,
@@ -127,7 +166,8 @@ class TurnVerification:
                     self.needs_check = True
                     self.outcome = "unverified"
             return result
-        if check := _verification_command(call):
+        standalone = not self.needs_check and not self.touched and not self.checked_changes
+        if check := _verification_command(call, standalone=standalone):
             result = await run()
             # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
             failed = isinstance(result, ToolFailure)
@@ -135,9 +175,23 @@ class TurnVerification:
             if failed and not timed_out and not re.search(r"\nReturn code: -?\d+\Z", result):
                 return result
             if timed_out or check == "compound" or (failed and check == "chain"):
-                self.outcome = "inconclusive"
+                outcome = "inconclusive"
             else:
-                self.outcome = "failed" if failed else "passed"
+                outcome = "failed" if failed else "passed"
+            if enabled("recovery"):
+                self._checked = (call, outcome)
+                self._unavailable = False
+                # Retrying with a longer timeout is fine. A different command or
+                # working directory cannot clear an earlier failure.
+                args = json.loads(call["arguments"])
+                key = (str(args.get("workdir") or "."), str(args["command"]).strip(" \t\n"))
+                if outcome == "failed":
+                    self._failed_checks.add(key)
+                elif outcome == "passed":
+                    self._failed_checks.discard(key)
+                if self._failed_checks:
+                    outcome = "failed"
+            self.outcome = outcome
             self.checked_changes |= self.needs_check
             self.needs_check = False
             return result
@@ -165,6 +219,8 @@ class TurnVerification:
             )
             if errors:
                 return "[Automated syntax check] " + " ".join(errors)
+        if self._unavailable:
+            return None
         unresolved = self.checked_changes and self.outcome in {"failed", "inconclusive"}
         if unresolved and can_run_shell:
             return (

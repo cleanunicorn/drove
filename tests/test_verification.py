@@ -259,3 +259,40 @@ async def test_naming_a_check_does_not_run_it(tmp_path: Path, command: str) -> N
     await _run(verification, command, tmp_path)
     assert verification.outcome == "unverified"
     assert verification.needs_check
+
+
+async def test_file_exists_does_not_verify_code_behavior(tmp_path, monkeypatch):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    verification = TurnVerification(
+        needs_check=True, touched={tmp_path / "main.py"}, outcome="unverified"
+    )
+    await _run(verification, "test -f main.py", tmp_path)
+    assert verification.outcome == "unverified"
+    assert verification.needs_check
+
+
+async def test_recovery_check_scope_is_opt_in(tmp_path, monkeypatch):
+    monkeypatch.delenv("DROVE_HARNESS_EXPERIMENTS", raising=False)
+    verification = TurnVerification()
+    await _run(verification, "test -d output", tmp_path)
+    assert verification.outcome == "not_run"
+    await _run(verification, "git diff --check", tmp_path)
+    assert verification.outcome == "passed"
+
+
+async def test_unrelated_state_check_or_denial_cannot_erase_a_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "recovery")
+    verification = TurnVerification()
+    await _run(verification, "pytest", tmp_path, 1)
+    await _run(verification, "test -f unrelated", tmp_path)
+    assert verification.outcome == "failed"
+    call = {"name": "shell_execute", "arguments": '{"command":"pytest"}'}
+    assert "denied" in verification.hint(call, "denied", can_run_shell=True)
+    assert verification.outcome == "failed"
+    assert verification.hint(call, "denied", can_run_shell=True) is None
+    await _run(verification, "git diff --check", tmp_path)
+    assert verification.outcome == "failed"
+    await _run(verification, "ruff check .", tmp_path)
+    assert verification.outcome == "failed"
+    await _run(verification, "pytest", tmp_path)
+    assert verification.outcome == "passed"

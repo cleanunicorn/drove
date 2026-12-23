@@ -29,6 +29,9 @@
   repeated failure, which blocked the same command after a slot became free. After five
   refused launches in a row, the model is told to stop launching and wait.
 - A `write_file` call without `content` is refused instead of emptying the file.
+- Tests and other checks that the model runs in the background now count as verification
+  once it has read the result. Before, drove asked for another check although one had
+  just passed, or ended the turn without a word after one had failed.
 
 ## v0.55.3 (2026-12-23)
 

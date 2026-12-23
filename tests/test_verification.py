@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from drove.tools import ToolFailure
+from drove.snapshots import SnapshotStore
+from drove.tools import (
+    ToolContext,
+    ToolFailure,
+    ToolStopped,
+    execute_tool,
+    launched_task,
+    stop_background_tasks,
+)
 from drove.verification import TurnVerification
 
 
@@ -259,3 +269,146 @@ async def test_naming_a_check_does_not_run_it(tmp_path: Path, command: str) -> N
     await _run(verification, command, tmp_path)
     assert verification.outcome == "unverified"
     assert verification.needs_check
+
+
+def _background(cwd: Path, script: str, *, prefix: str = "", **extra: object) -> dict[str, str]:
+    (cwd / "test_it.py").write_text(script)
+    command = f"{prefix}python3 {cwd / 'test_it.py'}"
+    return {
+        "name": "shell_execute",
+        "arguments": json.dumps({"command": command, "background": True, **extra}),
+    }
+
+
+async def _launch(verification: TurnVerification, call: dict[str, str], cwd: Path) -> str:
+    task_id = launched_task(await _call(verification, call, cwd))
+    assert task_id is not None
+    return task_id
+
+
+async def _call(
+    verification: TurnVerification,
+    call: dict[str, str],
+    cwd: Path,
+    snapshots: SnapshotStore | None = None,
+) -> str:
+    async def run() -> str:
+        return await asyncio.to_thread(
+            execute_tool, call["name"], call["arguments"], context=ToolContext(cwd=cwd)
+        )
+
+    return await verification.execute(call, run, cwd, snapshots)
+
+
+async def _read(verification: TurnVerification, task_id: str, cwd: Path, wait: int = 30) -> str:
+    arguments = json.dumps({"task_id": task_id, "wait": wait})
+    return await _call(verification, {"name": "check_background_task", "arguments": arguments}, cwd)
+
+
+@pytest.mark.parametrize(
+    ("script", "prefix", "extra", "outcome"),
+    [
+        ("", "", {}, "passed"),
+        ("raise SystemExit(3)", "", {}, "failed"),
+        ("", "cd . && ", {}, "passed"),
+        ("raise SystemExit(3)", "cd . && ", {}, "inconclusive"),
+        ("", "true; ", {}, "inconclusive"),
+        ("import time; time.sleep(60)", "", {"timeout": 1}, "inconclusive"),
+    ],
+)
+async def test_background_check_counts_once_its_result_is_read(
+    tmp_path: Path, script: str, prefix: str, extra: dict[str, object], outcome: str
+) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    task_id = await _launch(
+        verification, _background(tmp_path, script, prefix=prefix, **extra), tmp_path
+    )
+    # Starting a check proves nothing yet, and the reminder points at the task to read.
+    assert verification.outcome == "unverified"
+    assert task_id in (await verification.reminder() or "")
+
+    await _read(verification, task_id, tmp_path)
+    assert verification.outcome == outcome
+    assert not verification.needs_check
+    reminder = await verification.reminder()
+    assert reminder is None if outcome == "passed" else outcome in (reminder or "")
+
+
+async def test_background_check_still_running_does_not_count(tmp_path: Path) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    call = _background(tmp_path, "import time; time.sleep(60)")
+    task_id = await _launch(verification, call, tmp_path)
+    try:
+        assert "status: running" in await _read(verification, task_id, tmp_path, wait=0)
+        assert verification.needs_check
+        assert task_id in (await verification.reminder() or "")
+    finally:
+        stop_background_tasks()
+    # A stopped check proves nothing, so the general reminder is back.
+    assert "status: stopped" in await _read(verification, task_id, tmp_path)
+    assert verification.needs_check
+    assert "without a subsequent check" in (await verification.reminder() or "")
+
+
+async def test_stopping_the_wait_keeps_the_background_check(tmp_path: Path) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    call = _background(tmp_path, "import time; time.sleep(60)")
+    task_id = await _launch(verification, call, tmp_path)
+    try:
+        arguments = json.dumps({"task_id": task_id, "wait": 30})
+        stopped = {"name": "check_background_task", "arguments": arguments}
+
+        async def stop() -> str:
+            return ToolStopped("Error: the user stopped the wait")
+
+        await verification.execute(stopped, stop, tmp_path, None)
+        assert task_id in (await verification.reminder() or "")
+    finally:
+        stop_background_tasks()
+
+
+@pytest.mark.parametrize("code", [0, 3])
+async def test_edit_after_the_launch_makes_a_background_check_stale(
+    tmp_path: Path, code: int
+) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    call = _background(tmp_path, f"raise SystemExit({code})")
+    task_id = await _launch(verification, call, tmp_path)
+    edit = {
+        "name": "write_file",
+        "arguments": json.dumps({"path": "app.py", "content": "x = 1\n"}),
+    }
+    await _call(verification, edit, tmp_path)
+    assert "without a subsequent check" in (await verification.reminder() or "")
+
+    await _read(verification, task_id, tmp_path)
+    assert verification.needs_check
+    assert verification.outcome == "unverified"
+
+
+async def test_shell_change_after_the_launch_makes_a_background_check_stale(
+    tmp_path: Path,
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    snapshots = SnapshotStore(tmp_path.parent / f"{tmp_path.name}-store", tmp_path)
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    task_id = await _launch(verification, _background(tmp_path, ""), tmp_path)
+
+    def shell(command: str) -> dict[str, str]:
+        return {"name": "shell_execute", "arguments": json.dumps({"command": command})}
+
+    await _call(verification, shell("ls"), tmp_path, snapshots)
+    assert task_id in (await verification.reminder() or "")
+    await _call(verification, shell("echo 1 > data.py"), tmp_path, snapshots)
+    await _read(verification, task_id, tmp_path)
+    assert verification.needs_check
+
+
+async def test_forgotten_background_check_asks_for_a_new_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    task_id = await _launch(verification, _background(tmp_path, ""), tmp_path)
+    monkeypatch.setattr("drove.tools._background_tasks", {})
+    assert "not found" in await _read(verification, task_id, tmp_path)
+    assert "without a subsequent check" in (await verification.reminder() or "")

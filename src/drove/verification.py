@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Literal
 
 from drove.snapshots import SnapshotError, SnapshotStore
-from drove.tools import ToolFailure, check_file_syntax, resolve_edited_path
+from drove.tools import (
+    ToolFailure,
+    background_run,
+    check_file_syntax,
+    launched_task,
+    resolve_edited_path,
+)
 
 _NON_CODE_NAMES = frozenset(
     {
@@ -76,7 +82,10 @@ def _shell_commands(script: str) -> tuple[list[str], set[str]] | None:
     return commands, operators
 
 
-def _verification_command(call: dict[str, str]) -> Literal["direct", "chain", "compound"] | None:
+_CheckKind = Literal["direct", "chain", "compound"]
+
+
+def _verification_command(call: dict[str, str]) -> _CheckKind | None:
     """How far the exit status of a shell call that runs a check can be trusted.
 
     ``direct`` is the check's own status. A ``chain`` joined only by ``&&`` proves the
@@ -89,7 +98,7 @@ def _verification_command(call: dict[str, str]) -> Literal["direct", "chain", "c
         args = json.loads(call["arguments"])
     except ValueError:
         return None
-    if not isinstance(args, dict) or args.get("background"):
+    if not isinstance(args, dict):
         return None
     parsed = _shell_commands(str(args.get("command", "")))
     if parsed is None:
@@ -102,6 +111,27 @@ def _verification_command(call: dict[str, str]) -> Literal["direct", "chain", "c
     return "chain" if operators == {"&&"} else "compound"
 
 
+def _checked_task(call: dict[str, str]) -> str | None:
+    """The background task that a ``check_background_task`` *call* asks about."""
+    if call["name"] != "check_background_task":
+        return None
+    try:
+        args = json.loads(call["arguments"])
+    except ValueError:
+        return None
+    task_id = args.get("task_id") if isinstance(args, dict) else None
+    return task_id if isinstance(task_id, str) else None
+
+
+@dataclass
+class _BackgroundCheck:
+    """A check still running in the background, or whose result the model has not read."""
+
+    kind: _CheckKind
+    # Files changed after it started, so its result does not cover them.
+    stale: bool = False
+
+
 @dataclass
 class TurnVerification:
     touched: set[Path] = field(default_factory=set)
@@ -109,6 +139,40 @@ class TurnVerification:
     outcome: str = "not_run"
     # Whether the last check covered file changes. Checks alone need no reminder.
     checked_changes: bool = False
+    background: dict[str, _BackgroundCheck] = field(default_factory=dict)
+
+    def _changed(self) -> None:
+        self.needs_check = True
+        self.outcome = "unverified"
+        for check in self.background.values():
+            check.stale = True
+
+    def _checked(self, kind: _CheckKind, returncode: int | None) -> None:
+        """Record a check that ran. *returncode* is None when it ran out of time."""
+        if returncode is None or kind == "compound" or (returncode != 0 and kind == "chain"):
+            self.outcome = "inconclusive"
+        else:
+            self.outcome = "passed" if returncode == 0 else "failed"
+        self.checked_changes |= self.needs_check
+        self.needs_check = False
+
+    def _read_background(self, task_id: str, result: str) -> None:
+        """Count a background check once the model has been told how it ended."""
+        check = self.background.get(task_id)
+        if check is None:
+            return
+        run = background_run(task_id)
+        # The text decides: the task may have ended just after it was written. A wait that
+        # the user stopped says nothing either, but a task already forgotten never will.
+        if run is not None and (
+            isinstance(result, ToolFailure) or result.startswith(f"Task {task_id} status: running")
+        ):
+            return
+        del self.background[task_id]
+        # As in the foreground, a stopped check or one that could not start proves nothing.
+        if run is None or run.status not in {"finished", "timed out"} or check.stale:
+            return
+        self._checked(check.kind, run.returncode)
 
     async def execute(
         self,
@@ -124,24 +188,26 @@ class TurnVerification:
                 path = resolve_edited_path(call["name"], call["arguments"], cwd)
                 if path is not None and _needs_verification(path):
                     self.touched.add(path)
-                    self.needs_check = True
-                    self.outcome = "unverified"
+                    self._changed()
+            if task_id := _checked_task(call):
+                self._read_background(task_id, result)
             return result
         if check := _verification_command(call):
             result = await run()
-            # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
-            failed = isinstance(result, ToolFailure)
-            timed_out = failed and result.startswith("Error: command timed out after ")
-            if failed and not timed_out and not re.search(r"\nReturn code: -?\d+\Z", result):
+            if task_id := launched_task(result):
+                self.background[task_id] = _BackgroundCheck(check)
                 return result
-            if timed_out or check == "compound" or (failed and check == "chain"):
-                self.outcome = "inconclusive"
-            else:
-                self.outcome = "failed" if failed else "passed"
-            self.checked_changes |= self.needs_check
-            self.needs_check = False
+            # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
+            if not isinstance(result, ToolFailure):
+                self._checked(check, 0)
+            elif result.startswith("Error: command timed out after "):
+                self._checked(check, None)
+            elif ended := re.search(r"\nReturn code: (-?\d+)\Z", result):
+                self._checked(check, int(ended[1]))
             return result
-        if self.needs_check or snapshots is None or snapshots.disabled:
+        # Another change matters only to a background check that it makes out of date.
+        settled = self.needs_check and all(check.stale for check in self.background.values())
+        if settled or snapshots is None or snapshots.disabled:
             return await run()
         try:
             before = await asyncio.to_thread(snapshots.workspace_version)
@@ -149,11 +215,10 @@ class TurnVerification:
             return await run()
         result = await run()
         try:
-            self.needs_check = before != await asyncio.to_thread(snapshots.workspace_version)
+            if before != await asyncio.to_thread(snapshots.workspace_version):
+                self._changed()
         except SnapshotError, OSError:
             pass
-        if self.needs_check:
-            self.outcome = "unverified"
         return result
 
     async def reminder(self, *, can_run_shell: bool = True) -> str | None:
@@ -172,6 +237,13 @@ class TurnVerification:
                 "or report what remains unresolved."
             )
         if self.needs_check and can_run_shell:
+            unread = [task_id for task_id, check in self.background.items() if not check.stale]
+            if unread:
+                return (
+                    f"[Verification] The result of your background check {unread[-1]} was not"
+                    " read. Call check_background_task with wait, or explain what remains"
+                    " unverified."
+                )
             return (
                 "[Verification] Files changed without a subsequent check. "
                 "Run a focused check if permitted, or explain what remains unverified."

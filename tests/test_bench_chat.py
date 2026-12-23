@@ -3,11 +3,14 @@
 import json
 import runpy
 import sys
+import time
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
 import pytest
+
+from drove.tools import BackgroundRun
 
 bench = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "bench_chat.py"))
 
@@ -509,3 +512,20 @@ async def test_live_run_that_hits_the_limit_stops_its_command():
     row = await _live("two-jobs", _shell("sleep 30"), timeout=0.5)
     assert row["outcome"] == "timeout" and row["left_running"] == 0
     assert 0 < row["sleep_ms"] <= row["wall_ms"] < 10_000
+
+
+def test_job_gap_counts_from_its_end_even_if_the_launch_was_slow(tmp_path, monkeypatch):
+    fixture = bench["Live"](bench["LIVE"][0], tmp_path)
+    scope = bench["Live"].execute.__globals__
+
+    def launch(*args, **kwargs):
+        time.sleep(0.2)
+        return "Started background task with ID: abcd1234"
+
+    monkeypatch.setitem(scope, "execute_tool", launch)
+    monkeypatch.setitem(scope, "background_run", lambda _: BackgroundRun("finished", 0.2, 0))
+    fixture.execute("shell_execute", "{}", context=None)
+    time.sleep(0.1)
+    [gap] = fixture.ended_jobs()
+    fixture.close()
+    assert gap >= 0.09

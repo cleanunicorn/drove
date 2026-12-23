@@ -430,11 +430,13 @@ class Live(Fixture):
 
     def execute(self, name, arguments, *, context):
         os.environ[MARKER] = self.marker
+        began = time.monotonic()
         result = execute_tool(name, arguments, context=context)
         if name == "shell_execute":
             self.timeout_kills += result.startswith(TIMED_OUT)
             if (task_id := launched_task(result)) is not None:
-                self.jobs[task_id] = time.monotonic()
+                # Not the time of the reply: a job may already have run for a while by then.
+                self.jobs[task_id] = began
         return result
 
     def ended_jobs(self):

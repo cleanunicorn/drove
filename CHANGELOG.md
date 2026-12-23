@@ -6,6 +6,9 @@
 
 - `check_background_task` can wait for a background command to end, so the model no
   longer needs `sleep` loops. It also shows a running command's latest output.
+- `drove sessions audit` shows where the time of saved chats went: generation, prompt
+  processing, waiting for the model, approvals, tools, sleeps and commands killed at
+  their timeout. It also shows how turns ended and how much of each prompt was reused.
 - `drove chat` now saves what every reply cost, how long permission questions waited
   for an answer and how each turn ended. The interface, `-p` and the ACP agent all do.
 

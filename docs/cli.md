@@ -31,6 +31,7 @@ the command; subcommand options follow it.
 | `drove models delete NAME` | Remove local model files and config | `-y, --yes` |
 | `drove integrate AGENT [MODEL…]` | Configure pi, opencode, or Kilo Code | `-d, --default`, `-n, --dry-run`, `--remove` |
 | `drove sessions export ID` | Export a saved chat to Markdown or HTML | `-o, --output`, `-f, --format md\|html`, `-m, --model`, `--force` |
+| `drove sessions audit [ID]` | [Show where the time of saved chats went](#session-audit) | `-n, --last N` (default 10), `-m, --model`, `--json` |
 | `drove observe` | Browse request logs in a TUI | `-m, --model` |
 | `drove upgrade` | Update the installed drove tool to the latest `main` ([details](./operations.md#upgrade-drove)) | `--ref`, `--repo`, `--extras`, `-f, --force`, `-n, --dry-run` |
 | `drove observe web` | Serve the request log web UI | `--host`, `--port` (default `127.0.0.1:8877`) |
@@ -1051,10 +1052,11 @@ duplicate reads, resets the stall count even within that response.
 The third stalled response pauses the turn. Chat holds any queued messages
 until you select **▸ resume queued**. The next turn starts with a fresh window.
 
-Saved assistant messages in tool-using turns include local `progress` data.
-Call, duplicate and recovery counts are cumulative within the turn. Request
-time and batch size are per response. Tool-calling responses also store prompt
-and completion counts when available. The latest recognized check can be
+Saved messages include local `progress` data, which is never sent to a model.
+[Session audit](#session-audit) describes the times and costs in it. In
+tool-using turns, assistant messages also hold call, duplicate and recovery
+counts, which are cumulative within the turn, and the batch size of each
+response. The latest recognized check can be
 `not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
 timeouts, pipelines and compound shell commands as `inconclusive` because
 the final status may come from a different command. Commands joined only by
@@ -1071,6 +1073,51 @@ This includes older sessions where different compactions archived the same
 call ID without an output fingerprint. Use full-output traces for comparisons
 because older sessions may contain abbreviated results. Replay cannot predict
 how a live model will respond.
+
+## Session audit
+
+`drove sessions audit` shows where the time of your latest saved chats went. Pass a
+session id (or a unique prefix) for the full report of one chat:
+
+```bash
+drove sessions audit                      # the 10 latest sessions
+drove sessions audit 20261209-101500
+drove sessions audit --last 50 --json     # exact values, one object per session
+```
+
+The report splits the time you waited into parts that add up:
+
+| Part | What it is |
+| --- | --- |
+| Generation, prompt processing | As timed by llama-server |
+| Waiting | From sending a request to the start of the reply, without prompt processing: a busy slot, loading the model, restoring its prompt cache |
+| Requests without a breakdown | Whole requests to an endpoint that does not report timings, or that were stopped before it did |
+| Approvals | From showing a permission question to your answer |
+| Tools | Tool calls. Calls that ran at the same time count once |
+| Sleeps in shell commands | `sleep N` written out in a foreground command, up to the time that command took. A sleep inside a loop counts once |
+| Commands killed at their timeout | Foreground commands, without their sleeps |
+| Other | The rest of each turn: summaries during it, failed requests, file snapshots |
+
+Summaries made between turns, such as by `/compact`, are in none of the parts.
+
+It also counts prompt tokens processed and reused from the cache, and how each turn
+ended: `answered`, `stopped` (by you), `error` with its kind (such as `backend_died`,
+`overflow`, `connection`, `timeout`, `http_503` or `max_tokens`), `paused` after repeated
+unchanged reads, `empty`, or `unfinished` when drove was killed or is still working on it.
+
+The command only reads sessions and never prints their messages. Sessions saved by older
+versions lack some of these values: the report then says `not recorded` (`null` in JSON)
+instead of guessing, and `≥` marks a lower bound.
+
+The values are saved in the session file as `progress` and `tool_runs`:
+
+- **Assistant messages, `progress`:** `request_ms`; `prompt_tokens` and
+  `completion_tokens` when the endpoint reports usage; and from llama-server,
+  `prompt_n` (tokens processed), `cache_n` (tokens reused), `prompt_ms`,
+  `predicted_n`, `predicted_ms` and `wait_ms`.
+- **Assistant messages, `tool_runs`:** `start`, `end` and `duration_ms` of each call, and
+  `approval_ms` if it asked for permission, which `duration_ms` leaves out.
+- **User messages, `progress`:** `outcome`, `error` and `turn_ms` of the turn they started.
 
 ## Compacting the context
 

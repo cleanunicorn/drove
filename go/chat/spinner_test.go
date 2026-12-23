@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -11,68 +12,74 @@ import (
 	"github.com/muesli/termenv"
 )
 
-func TestActivitySpinnerWaitingAndStall(t *testing.T) {
+func TestActivitySpinnerWaiting(t *testing.T) {
 	var s activitySpinner
-	t0 := time.Unix(1000, 0)
 	f := Frame{Busy: true, Phase: "waiting", Activity: "Waiting for the first token…"}
 
-	if cmd := s.observeAt(f, false, t0); cmd == nil {
+	if cmd := s.Observe(f, false); cmd == nil {
 		t.Fatal("waiting phase did not schedule spinner tick")
 	}
 	if s.Glyph() != spinnerFrames[0] {
 		t.Fatalf("initial glyph %c, want %c", s.Glyph(), spinnerFrames[0])
 	}
 	// Stale tick IDs must never advance the frame.
-	if cmd := s.Tick(spinnerTick{id: s.id - 1, at: t0.Add(spinnerInterval)}, f, false); cmd != nil {
+	if cmd := s.Tick(s.id-1, f, false); cmd != nil {
 		t.Fatal("stale tick scheduled another tick")
 	}
 	if s.Glyph() != spinnerFrames[0] {
 		t.Fatalf("stale tick moved glyph to %c", s.Glyph())
 	}
 
-	// Each 100 ms waiting tick advances strictly by +1 frame.
+	// Each waiting tick advances by one frame.
 	for step := 1; step <= 3; step++ {
-		if cmd := s.Tick(spinnerTick{id: s.id, at: t0.Add(time.Duration(step) * spinnerInterval)}, f, false); cmd == nil {
+		if cmd := s.Tick(s.id, f, false); cmd == nil {
 			t.Fatalf("step %d stopped waiting spinner", step)
 		}
 		if s.Glyph() != spinnerFrames[step] {
 			t.Fatalf("step %d glyph %c, want %c", step, s.Glyph(), spinnerFrames[step])
 		}
 	}
+}
 
-	// Waiting after a tool keeps animating while Quiet < 5, then freezes at 5s.
-	f.Phase, f.Pulse, f.Quiet = "waiting_after_tool", 12, 2
-	if cmd := s.observeAt(f, false, t0.Add(350*time.Millisecond)); cmd != nil {
-		t.Fatal("already-running spinner scheduled a duplicate tick")
-	}
-	if cmd := s.Tick(spinnerTick{id: s.id, at: t0.Add(400 * time.Millisecond)}, f, false); cmd == nil {
-		t.Fatal("waiting_after_tool stopped before stall threshold")
-	}
-	frozen := s.Glyph()
-	if frozen != spinnerFrames[4] {
-		t.Fatalf("glyph %c, want %c", frozen, spinnerFrames[4])
-	}
+func TestActivitySpinnerKeepsTickingAfterTool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var s activitySpinner
+		f := Frame{Busy: true, Phase: "waiting_after_tool", Pulse: 12, Elapsed: 6}
+		start := time.Now()
+		next := s.Observe(f, false)
 
-	f.Quiet = quietAfterSeconds
-	if cmd := s.Tick(spinnerTick{id: s.id, at: t0.Add(500 * time.Millisecond)}, f, false); cmd != nil {
-		t.Fatal("stalled waiting phase kept ticking")
-	}
-	if s.running || s.Glyph() != frozen {
-		t.Fatalf("stalled waiting phase did not freeze: running=%v glyph=%c want=%c", s.running, s.Glyph(), frozen)
-	}
-	if cmd := s.observeAt(f, false, t0.Add(600*time.Millisecond)); cmd != nil || s.Glyph() != frozen {
-		t.Fatalf("repeated stalled frame moved spinner: cmd=%v glyph=%c", cmd != nil, s.Glyph())
-	}
+		// Run the actual timer through 58 quiet seconds, including the no-data warning.
+		for step := 1; step <= 580; step++ {
+			if next == nil {
+				t.Fatalf("spinner stopped after %v", time.Since(start))
+			}
+			tick := next().(spinnerTick)
+			elapsed := time.Since(start)
+			if want := time.Duration(step) * 100 * time.Millisecond; elapsed != want {
+				t.Fatalf("tick %d at %v, want %v", step, elapsed, want)
+			}
+			if elapsed%time.Second == 0 {
+				f.Quiet = int(elapsed / time.Second)
+				f.Elapsed = 6 + f.Quiet
+				if s.Observe(f, false) != nil {
+					t.Fatalf("quiet %ds scheduled a duplicate tick", f.Quiet)
+				}
+			}
+			next = s.Tick(tick, f, false)
+			if want := spinnerFrames[step%len(spinnerFrames)]; s.Glyph() != want {
+				t.Fatalf("tick %d glyph %c, want %c", step, s.Glyph(), want)
+			}
+		}
+	})
 }
 
 func TestActivitySpinnerStreamingThrottlesBurstsAndFreezesOnStall(t *testing.T) {
 	var s activitySpinner
-	t0 := time.Unix(2000, 0)
 
-	// Start in waiting, advance once, then receive a burst of 25 tokens within 50 ms.
+	// Start in waiting, advance once, then receive a burst of 25 tokens before the next tick.
 	f := Frame{Busy: true, Phase: "waiting", Activity: "Waiting for the first token…"}
-	s.observeAt(f, false, t0)
-	s.Tick(spinnerTick{id: s.id, at: t0.Add(100 * time.Millisecond)}, f, false)
+	s.Observe(f, false)
+	s.Tick(s.id, f, false)
 	if s.Glyph() != spinnerFrames[1] {
 		t.Fatalf("glyph %c, want %c", s.Glyph(), spinnerFrames[1])
 	}
@@ -80,7 +87,7 @@ func TestActivitySpinnerStreamingThrottlesBurstsAndFreezesOnStall(t *testing.T) 
 	f.Phase, f.Activity = "thinking", "Thinking…"
 	for i := 1; i <= 25; i++ {
 		f.Pulse = i
-		if cmd := s.observeAt(f, false, t0.Add(100*time.Millisecond+time.Duration(i*2)*time.Millisecond)); cmd != nil {
+		if cmd := s.Observe(f, false); cmd != nil {
 			t.Fatalf("burst token %d started extra tick", i)
 		}
 	}
@@ -89,7 +96,7 @@ func TestActivitySpinnerStreamingThrottlesBurstsAndFreezesOnStall(t *testing.T) 
 	}
 
 	// Next 100 ms tick consumes the burst and advances by exactly +1 (no skipped frames).
-	if cmd := s.Tick(spinnerTick{id: s.id, at: t0.Add(200 * time.Millisecond)}, f, false); cmd == nil {
+	if cmd := s.Tick(s.id, f, false); cmd == nil {
 		t.Fatal("active stream stopped ticking")
 	}
 	if s.Glyph() != spinnerFrames[2] {
@@ -97,7 +104,7 @@ func TestActivitySpinnerStreamingThrottlesBurstsAndFreezesOnStall(t *testing.T) 
 	}
 
 	// No new events arrive: next tick freezes immediately and stops scheduling ticks.
-	if cmd := s.Tick(spinnerTick{id: s.id, at: t0.Add(300 * time.Millisecond)}, f, false); cmd != nil {
+	if cmd := s.Tick(s.id, f, false); cmd != nil {
 		t.Fatal("stalled stream kept ticking")
 	}
 	if s.running || s.Glyph() != spinnerFrames[2] {
@@ -106,13 +113,13 @@ func TestActivitySpinnerStreamingThrottlesBurstsAndFreezesOnStall(t *testing.T) 
 
 	// Elapsed-only refresh frames (same Pulse) leave it frozen.
 	f.Elapsed = 9
-	if cmd := s.observeAt(f, false, t0.Add(900*time.Millisecond)); cmd != nil || s.Glyph() != spinnerFrames[2] {
+	if cmd := s.Observe(f, false); cmd != nil || s.Glyph() != spinnerFrames[2] {
 		t.Fatalf("elapsed refresh moved frozen spinner: cmd=%v glyph=%c", cmd != nil, s.Glyph())
 	}
 
 	// New data after >=100 ms advances immediately by +1 and resumes the tick chain.
 	f.Phase, f.Activity, f.Pulse = "replying", "Replying…", 26
-	if cmd := s.observeAt(f, false, t0.Add(1000*time.Millisecond)); cmd == nil {
+	if cmd := s.Observe(f, false); cmd == nil {
 		t.Fatal("resumed stream did not restart ticker")
 	}
 	if s.Glyph() != spinnerFrames[3] {
@@ -121,7 +128,7 @@ func TestActivitySpinnerStreamingThrottlesBurstsAndFreezesOnStall(t *testing.T) 
 
 	// Clearing the phase resets back to the first frame and stops ticking.
 	f.Phase, f.Activity, f.Pulse = "", "Running bash… 0s", 0
-	if cmd := s.observeAt(f, false, t0.Add(1050*time.Millisecond)); cmd != nil {
+	if cmd := s.Observe(f, false); cmd != nil {
 		t.Fatal("cleared phase scheduled tick")
 	}
 	if s.running || s.Glyph() != spinnerFrames[0] {
@@ -129,34 +136,33 @@ func TestActivitySpinnerStreamingThrottlesBurstsAndFreezesOnStall(t *testing.T) 
 	}
 }
 
-func TestActivitySpinnerShortGapResumeDoesNotDoubleStep(t *testing.T) {
-	var s activitySpinner
-	t0 := time.Unix(3000, 0)
-	f := Frame{Busy: true, Phase: "waiting_after_tool", Pulse: 10, Quiet: 0}
+func TestActivitySpinnerFirstTokenAfterLongWaitDoesNotDoubleStep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var s activitySpinner
+		f := Frame{Busy: true, Phase: "waiting_after_tool", Pulse: 10, Elapsed: 64, Quiet: 58}
+		first := s.Observe(f, false)
+		if first == nil {
+			t.Fatal("long wait did not start the spinner")
+		}
+		pending := s.Tick(first().(spinnerTick), f, false)
+		if pending == nil {
+			t.Fatal("long wait stopped the spinner")
+		}
 
-	s.observeAt(f, false, t0)
-	s.Tick(spinnerTick{id: s.id, at: t0.Add(100 * time.Millisecond)}, f, false)
-	// Stall stops the spinner at t0+120 ms (only 20 ms after last step).
-	f.Quiet = quietAfterSeconds
-	s.observeAt(f, false, t0.Add(120*time.Millisecond))
-	if s.running || s.Glyph() != spinnerFrames[1] {
-		t.Fatalf("expected freeze on frame 1, got running=%v glyph=%c", s.running, s.Glyph())
-	}
-
-	// A token arrives 30 ms later (50 ms after last step): schedule remaining 50 ms without jumping early.
-	f.Phase, f.Pulse, f.Quiet = "thinking", 11, 0
-	if cmd := s.observeAt(f, false, t0.Add(150*time.Millisecond)); cmd == nil {
-		t.Fatal("short-gap resume did not schedule remaining delay")
-	}
-	if s.Glyph() != spinnerFrames[1] {
-		t.Fatalf("short-gap resume jumped early to %c", s.Glyph())
-	}
-	if cmd := s.Tick(spinnerTick{id: s.id, at: t0.Add(200 * time.Millisecond)}, f, false); cmd == nil {
-		t.Fatal("tick after short-gap resume stopped")
-	}
-	if s.Glyph() != spinnerFrames[2] {
-		t.Fatalf("after remaining delay glyph %c, want %c", s.Glyph(), spinnerFrames[2])
-	}
+		// A token arrives halfway to the next tick. Keep the existing cadence.
+		start := time.Now()
+		time.Sleep(spinnerInterval / 2)
+		f.Phase, f.Pulse, f.Quiet = "thinking", 11, 0
+		if s.Observe(f, false) != nil || s.Glyph() != spinnerFrames[1] {
+			t.Fatal("first token restarted or advanced the spinner early")
+		}
+		if s.Tick(pending().(spinnerTick), f, false) == nil {
+			t.Fatal("first token stopped the spinner")
+		}
+		if time.Since(start) != spinnerInterval || s.Glyph() != spinnerFrames[2] {
+			t.Fatalf("after first token got %c at %v", s.Glyph(), time.Since(start))
+		}
+	})
 }
 
 func TestActivityRowUsesAccentGlyphAndMutedElapsed(t *testing.T) {

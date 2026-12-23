@@ -468,11 +468,11 @@ for the first token…** (or **Cold start: loading the model…** when the endpo
 model list reported the model as not loaded; chat asks only when that model has not
 answered in the last minute), **Thinking…** and **Replying…**, with
 the seconds since you sent it. After a tool returns, the row shows that it is
-waiting for the model again. The small marker before the phase animates smoothly at
-100 ms per frame while waiting or receiving streamed events, and freezes immediately
-if the stream stalls; after 5 seconds without data the row adds `· no data Ns`. The endpoint
-does not report a percentage for model loading or reply generation. The context meter
-shows the fraction of the context window used.
+waiting for the model again. The spinner advances every 100 ms throughout the
+wait, even when the row adds `· no data Ns` after 5 seconds without data.
+During **Thinking…** and **Replying…**, it advances only as data arrives.
+The endpoint does not report a percentage for model loading or reply generation.
+The context meter shows the fraction of the context window used.
 
 Scroll up in a chat and the view stays where you put it. The activity row shows
 **↓ Bottom**, which changes to **↓ new output** when more text arrives below.

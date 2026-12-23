@@ -30,6 +30,13 @@
   refused launches in a row, the model is told to stop launching and wait.
 - A `write_file` call without `content` is refused instead of emptying the file.
 
+## v0.55.3 (2026-12-23)
+
+### Fixed
+
+- Kept the `drove chat` spinner moving while waiting for the model after a
+  tool call, even when the `no data` timer appears.
+
 ## v0.55.2 (2026-12-23)
 
 ### Changed

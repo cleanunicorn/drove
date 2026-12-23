@@ -349,6 +349,24 @@ async def test_a_remote_or_nearly_full_context_uses_the_separate_request(
     assert client.history[0]["summary"] == "gist"
 
 
+async def test_dropped_tool_output_makes_the_next_summary_a_separate_request(
+    connect: Connect, tmp_path
+):
+    # The server has cached the prompt from before /compact tools, which no longer matches.
+    (tmp_path / "a.txt").write_text("alpha\n" * 100)
+    server = Server(*[read("a.txt") for _ in range(3)], answer("Read."), answer("gist"))
+    client = connect(server)
+    await client.send("Read a")
+    if isinstance(client, AgentClient):
+        await client.loop.compact(tools_only=True)
+    else:
+        await submit(client.chat, "/compact tools")
+    assert any(m.get("content") == TOOL_OUTPUT_DROPPED for m in client.history)
+    await client.compact()
+    assert "tools" not in server.requests[-1]
+    assert client.history[0]["summary"] == "gist"
+
+
 async def test_an_overflowing_request_goes_straight_to_the_separate_one(connect: Connect):
     too_long = {"error": {"type": "exceed_context_size_error", "message": "too long"}}
     server = Server(

@@ -3333,7 +3333,9 @@ class ChatApp:
         between turns pauses queued messages; inside a turn the reply carries on.
         """
         cached_options = None
-        if not overflowed and not self._remote_endpoint:
+        # Since a compaction without a reply after it, the server has another prompt cached.
+        compacted = self._context_is_estimate() and not self._resumed_estimate
+        if not (overflowed or compacted or self._remote_endpoint):
             cached_options = cached_summary_options(
                 history, self._context_shown(), self._context_length, model or self._model
             )

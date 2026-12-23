@@ -85,6 +85,10 @@ client overrides, and recovery after a disconnect.
   unreadable weights, slow start) and builds the message from fixed text; a value quoted from
   stderr must be a safe identifier or flag. The model config and backend are validated before
   any idle restart or eviction.
+- After eviction and before spawning `llama-server`, `host_memory.py` compares a lower bound of
+  the weights it will hold in host RAM with what Linux reports as available, swap included. A
+  start that cannot fit is a startup failure (503). Memory-mapped weights and unknown numbers
+  skip the check, because a wrong refusal costs more than a missed one.
 - Stopping sends SIGTERM, then SIGKILL after 10 s (120 s for an MLX worker, which writes its
   whole KV cache to disk while shutting down); the final wait is bounded too, so a process
   whose descendants keep a pipe open cannot hold the manager lock. A partial MLX cache file

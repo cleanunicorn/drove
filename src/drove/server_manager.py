@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
     from drove.model_config import ModelConfig
 
+from drove import host_memory
 from drove.backend import (
     BACKEND_ASR,
     BACKEND_CLEF,
@@ -46,6 +48,7 @@ from drove.hardware import (
     recommend_mlx_settings,
     recommend_model_settings,
     resolve_llama_tuning_layer,
+    runtime_free_memory,
 )
 from drove.llama_args import llama_server_args
 from drove.model_config import (
@@ -968,6 +971,7 @@ class ServerManager:
                     model_path, model_cfg, port, slot_save_path, uses_swa, tuning=tuning
                 ),
             ]
+            await self._check_host_memory(model_name, model_path, model_cfg, cmd)
 
         logger.info("Starting %s backend: %s", backend, " ".join(cmd))
         try:
@@ -1040,6 +1044,50 @@ class ServerManager:
             del self._starting[model_name]
             settled.set()
         logger.info("Backend ready (model=%s, backend=%s, port=%d)", model_name, backend, port)
+
+    async def _check_host_memory(
+        self, model_name: str, model_path: Path, model_cfg: ModelConfig, cmd: list[str]
+    ) -> None:
+        """Refuse to start *cmd* when its weights cannot fit in host RAM.
+
+        Runs after eviction, so the memory of the models it stopped is available again.
+        """
+        # Only Linux reports what a new process can get, page cache included.
+        if not self._config.memory_check or not self._hardware.is_linux:
+            return
+        # The command line has the last word, extra_args included.
+        settings = raw_llama_tuning_overrides(cmd[1:])
+        if not host_memory.holds_weights(settings):
+            return
+        most = _estimate_model_memory(model_path, model_cfg, self._config.models_dir)
+        refusal = await asyncio.to_thread(self._host_shortage, model_path, settings, cmd[0], most)
+        if refusal is not None:
+            raise BackendStartupError(
+                f"Not enough memory to start {model_name!r}: {refusal.reason}", diagnosis=refusal
+            )
+
+    def _host_shortage(
+        self, model_path: Path, settings: dict[str, Any], binary: str, most: int
+    ) -> StartupDiagnosis | None:
+        """Why the weights cannot fit in host RAM, or None when they may (blocking)."""
+        available = host_memory.available_bytes()
+        if available is None or most + host_memory.MARGIN_BYTES <= available:
+            return None
+        # Projector and PLE files are left out: they may well be on the GPU or on disk.
+        profile = inspect_gguf_model(model_path, models_dir=self._config.models_dir)
+        if profile is None:
+            return None
+        room = available - host_memory.MARGIN_BYTES
+        if host_memory.held_weight_bytes(profile, settings, self._hardware.gpu_vram_bytes) <= room:
+            return None
+        try:
+            # drove's own probe knows CUDA and ROCm; this build may offload elsewhere.
+            devices = sum(runtime_free_memory(binary))
+        except OSError, ValueError, subprocess.SubprocessError:
+            return None
+        vram = max(self._hardware.gpu_vram_bytes, devices)
+        held = host_memory.held_weight_bytes(profile, settings, vram)
+        return host_memory.shortage(held, available) if held > room else None
 
     async def _stop_instance(self, model_name: str) -> None:
         task = self._idle_tasks.pop(model_name, None)

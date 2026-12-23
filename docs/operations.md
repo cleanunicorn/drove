@@ -124,7 +124,9 @@ OOMPolicy=continue
 ```
 
 To confirm the cause, run `journalctl -k | grep -i "out of memory"`. To prevent
-it, lower `cache_ram` or `ctx_size`, or use a smaller quantization.
+it, lower `cache_ram` or `ctx_size`, or use a smaller quantization. When a model's
+weights clearly cannot fit, drove refuses to start it and names the programs that
+use the most memory; see [Host memory check](./configuration.md#host-memory-check).
 
 ## Upgrade drove
 

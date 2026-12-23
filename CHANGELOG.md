@@ -6,6 +6,11 @@
 
 - `check_background_task` can wait for a background command to end, so the model no
   longer needs `sleep` loops. It also shows a running command's latest output.
+- On Linux, drove now refuses at once to start a model whose weights cannot fit in the
+  available RAM, and names the programs that use the most. Before, the start ran for a
+  minute or more until the system killed it, often along with other programs. Models that
+  `llama-server` memory-maps, which is its default, are not checked. To turn the check
+  off, run `drove config memory_check false`.
 
 ### Changed
 

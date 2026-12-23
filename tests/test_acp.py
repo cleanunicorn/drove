@@ -420,8 +420,14 @@ async def test_compact_success_failure_and_auto(tmp_path, endpoint):
         start, end = c.updates[:2]
         assert start["status"] == "in_progress" and end["status"] == "completed"
         assert start["compactionId"] == end["compactionId"]
-        assert "tools" not in requests[-1]
-        assert "original" in requests[-1]["messages"][-1]["content"]
+        # The empty one was a separate request: 4096 tokens leave no room for more. The next
+        # one continues the conversation, whose prompt the server has cached.
+        asked, separate, continued = requests[-3:]
+        assert "tools" not in separate
+        assert "original" in separate["messages"][-1]["content"]
+        assert continued["tools"] == asked["tools"]
+        assert continued["messages"][:-2] == asked["messages"]
+        assert continued["messages"][-2] == {"role": "assistant", "content": "original"}
         assert "unknown of 8192" in await slash(c, sid, "/info")
         saved = find_session(tmp_path / "sessions", sid)
         assert saved.messages[0]["summary"] == "summary one"

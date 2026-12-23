@@ -13,6 +13,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
@@ -55,13 +56,13 @@ from drove.compaction import (
     CompactionKind,
     apply_summary,
     automatic_mask,
+    cached_summary_options,
     drop_tool_outputs,
     masking_threshold,
     outgoing_payload_messages,
     past_threshold,
     pending_tokens,
     revert_compaction,
-    summary_request,
     summary_span,
     threshold_tokens,
 )
@@ -1559,7 +1560,7 @@ class ChatApp:
         previous = self._session.name
         self.is_generating = True
         try:
-            result = await self._run_summary(title_request(self._history), self._model, title=True)
+            result = await self._run_summary(self._collect_title(), _TITLING)
             if result is None:
                 await self._show_note("Title generation stopped.")
             elif self._session.name != previous:
@@ -3230,22 +3231,30 @@ class ChatApp:
         self,
         messages: list[dict[str, Any]],
         model: str | None = None,
+        cached_options: dict[str, Any] | None = None,
     ) -> AsyncGenerator[dict[str, Any]]:
         """Stream a summary or title without tool definitions.
 
         *model* is the running turn's model inside a turn (asking another model could
-        evict the loaded one); the active model otherwise.
+        evict the loaded one); the active model otherwise. *cached_options* are for a
+        summary at the end of the conversation: tools and reasoning fields then match
+        an ordinary request, which keeps the prompt the server has cached.
         """
         import drove.tui as _tui
+        from drove.progress import adaptive_options
 
+        active_model = model or self._model
+        options = self._reasoning_options(active_model)
+        if cached_options is not None:
+            options = adaptive_options(active_model, messages[:-1], options) | cached_options
         async for event in stream_chat_events(
             base_url=self._base_url,
-            model=model or self._model,
+            model=active_model,
             messages=messages,
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
-            tools=False,
-            request_options=self._reasoning_options(model or self._model),
+            tools=cached_options is not None,
+            request_options=options,
             report_completion=True,
         ):
             yield event
@@ -3267,25 +3276,36 @@ class ChatApp:
             else self._auto_compact_threshold,
         )
 
+    async def _collect_title(self) -> str:
+        request = title_request(self._history)
+        async with aclosing(self._stream_summary(request, self._model)) as stream:
+            return await collect_title(stream)
+
     async def _collect_summary(
-        self, request: list[dict[str, Any]], model: str | None, *, title: bool
+        self,
+        history: list[dict[str, Any]],
+        span: slice,
+        model: str | None,
+        cached_options: dict[str, Any] | None,
     ) -> str:
         from drove.agent_loop import AgentLoop
 
-        async with aclosing(self._stream_summary(request, model)) as stream:
-            if title:
-                return await collect_title(stream)
-            return await AgentLoop.collect_summary(stream, self._set_context_length)
+        session = self._turn.session if self._turn is not None else self._session
+        return await AgentLoop.write_summary(
+            history,
+            span,
+            cached_options,
+            messages=lambda: AgentLoop.prepare_messages(
+                history, self._plan_mode, session, self._sessions_dir
+            ),
+            stream=partial(self._stream_summary, model=model),
+            set_context=self._set_context_length,
+        )
 
-    async def _run_summary(
-        self, request: list[dict[str, Any]], model: str | None, *, title: bool = False
-    ) -> str | None:
+    async def _run_summary(self, request: Coroutine[Any, Any, str], name: str) -> str | None:
         """Run a tool-free request that Esc can stop without cancelling the chat worker."""
         self._summary_stopped = False
-        task = asyncio.create_task(
-            self._collect_summary(request, model, title=title),
-            name=_TITLING if title else COMPACTING,
-        )
+        task = asyncio.create_task(request, name=name)
         self._summary_task = task
         self._update_status()
         try:
@@ -3304,14 +3324,22 @@ class ChatApp:
         model: str | None = None,
         *,
         in_turn: bool = False,
+        overflowed: bool = False,
     ) -> str | None:
         """The model's summary of ``history[span]``, or None when it failed or was stopped.
 
         Esc cancels the request (``_summary_stopped`` then tells why). A failure
         between turns pauses queued messages; inside a turn the reply carries on.
         """
+        cached_options = None
+        if not overflowed and not self._remote_endpoint:
+            cached_options = cached_summary_options(
+                history, self._context_shown(), self._context_length, model or self._model
+            )
         try:
-            summary = await self._run_summary(summary_request(history, span), model)
+            summary = await self._run_summary(
+                self._collect_summary(history, span, model, cached_options), COMPACTING
+            )
         except Exception as error:
             reason = f"Could not compact: {_chat_error(error, self._endpoint)}"
             if in_turn:
@@ -3430,7 +3458,7 @@ class ChatApp:
             # /undo restores files from the original once the compaction is undone.
             await self._await_snapshot(turn)
             summary = await self._request_summary(
-                turn.history, span, turn.model or self._model, in_turn=True
+                turn.history, span, turn.model or self._model, in_turn=True, overflowed=forced
             )
             self._update_status()
             if summary is None:

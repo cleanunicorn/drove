@@ -69,14 +69,42 @@ _ELIDED_ARGUMENT = re.compile(r"\[[\d,]+ characters left out of context\]")
 # Marks the copy of a turn's user message carried after a mid-turn summary; the
 # original is archived, so exports and replays of the full conversation skip it.
 RESTATED = "restated"
+_SUMMARY_RULES = (
+    "Keep the user's goals and constraints, decisions made, facts learned, file "
+    "paths, commands, code identifiers, errors, what has been done so far, and the "
+    "open tasks and next step. Keep every refusal that trying again cannot change, such "
+    "as something the user ruled out, a permission denied for good, or a block only "
+    "another person can lift: quote its message exactly and say what it rules out. "
+    "Omit pleasantries and anything superseded. Write "
+    "concise Markdown, under 800 words, and reply with the summary only. Use headings "
+    "Goal, Constraints, Changes, Verification, Blocked (if anything is), and Next steps."
+)
 SUMMARY_INSTRUCTIONS = (
     "You compress chat transcripts. The summary you write replaces the whole "
     "conversation: the assistant continues from it alone, possibly in the middle of a "
-    "task. Keep the user's goals and constraints, decisions made, facts learned, file "
-    "paths, commands, code identifiers, errors, what has been done so far, and the "
-    "open tasks and next step. Omit pleasantries and anything superseded. Write "
-    "concise Markdown, under 800 words, and reply with the summary only. "
-    "Use headings Goal, Constraints, Changes, Verification, and Next steps."
+    f"task. {_SUMMARY_RULES}"
+)
+# The same request as the last message of the conversation itself, see cached_summary_options().
+SUMMARY_PROMPT = (
+    "[Context limit] Stop working on the task here: do not continue it, and do not call "
+    "any tool. Write a summary of the whole conversation above, including any earlier "
+    "summary in the system message. It replaces the conversation: you will continue from "
+    "it alone, possibly in the middle of the task. The rest of the system message stays, "
+    f"so do not repeat it. {_SUMMARY_RULES}"
+)
+# Room for the reply to SUMMARY_PROMPT. The conversation nearly fills the window by then, so
+# the reply needs a cap. Summaries measured on real sessions had up to 2,400 tokens of text,
+# after anything from 600 to 9,600 tokens of reasoning.
+SUMMARY_TEXT_TOKENS = 3072
+SUMMARY_REASONING_TOKENS = 4096
+MIN_SUMMARY_REASONING_TOKENS = 1024
+# For the prompt itself, the template around it, and an estimate that is a little too low.
+SUMMARY_MARGIN_TOKENS = 768
+# A tool call written as text, which is what llama-server returns with tool_choice "none".
+_CALL_TEXT = re.compile(
+    r"^\s*(?:<tool_call|<function=|<invoke\b|<\|tool_call|<｜tool|\[TOOL_CALLS\])"
+    r"|\A\s*\{\s*\"name\"\s*:",
+    re.MULTILINE,
 )
 
 
@@ -501,6 +529,54 @@ def summary_request(history: list[dict[str, Any]], span: slice) -> list[dict[str
         {"role": "system", "content": SUMMARY_INSTRUCTIONS},
         {"role": "user", "content": f"Summarise this conversation:\n\n{transcript}"},
     ]
+
+
+def cached_summary_options(
+    history: list[dict[str, Any]], used: int | None, total: int | None, model: str
+) -> dict[str, Any] | None:
+    """Request fields for a summary that continues the prompt the server has cached, or None.
+
+    llama-server reuses only the unchanged start of a prompt. :func:`summary_request` has
+    another system message and no tools, so all of it is new. Sending the conversation as it
+    is, followed by :data:`SUMMARY_PROMPT`, leaves only that message to process. The tools
+    have to stay, because templates render them first; ``tool_choice`` changes how
+    llama-server reads the reply, not the prompt. The reasoning budget acts on sampling, so
+    it does not change the prompt either.
+
+    None when the reply may not fit after *used* tokens and the pending tool results, when
+    either size is unknown, or when *model* did not write the last reply and so has nothing
+    cached. Ask with :func:`summary_request` then.
+    """
+    if used is None or total is None:
+        return None
+    last = next((m for m in reversed(history) if m.get("role") == "assistant"), None)
+    if last is None or last.get("model", model) != model:
+        return None
+    pending = pending_tokens(history)
+    # Code and logs often take more tokens than the estimate.
+    room = total - used - pending - pending // 4 - SUMMARY_MARGIN_TOKENS
+    reasoning = min(SUMMARY_REASONING_TOKENS, room - SUMMARY_TEXT_TOKENS)
+    if reasoning < MIN_SUMMARY_REASONING_TOKENS:
+        return None
+    return {
+        "tool_choice": "none",
+        "max_tokens": SUMMARY_TEXT_TOKENS + reasoning,
+        "reasoning_budget_tokens": reasoning,
+    }
+
+
+def with_summary_prompt(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """*messages* followed by :data:`SUMMARY_PROMPT`.
+
+    It is marked as automated, so that it does not count as a new user turn: that would
+    drop the reasoning of the current one and change the prompt before it.
+    """
+    return [*messages, {"role": "user", "content": SUMMARY_PROMPT, "automated_check": True}]
+
+
+def is_tool_call_text(reply: str) -> bool:
+    """Whether *reply* contains a tool call written out as text."""
+    return _CALL_TEXT.search(reply) is not None
 
 
 def apply_summary(

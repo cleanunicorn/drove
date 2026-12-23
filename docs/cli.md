@@ -1085,8 +1085,17 @@ starting over:
   estimate of the tokens saved (that usage scaled by the share of the request text
   removed; until the next reply reports real counts, the meter shows the remaining
   use as a `~` estimate). Compacting again replaces the summary with a new one
-  that covers it. The summary request sends no tool definitions and clips long tool
-  output and arguments, so it fits even when the context is nearly full.
+  that covers it. The summary keeps refusals and blocks that trying again cannot
+  change, quoted under a **Blocked** heading.
+
+  A model on this computer is asked at the end of the conversation itself, with the same
+  tools and reasoning settings, because the server then only has to process the request
+  for the summary and not the whole conversation again. It cannot run a tool there. The
+  reply is limited to about 7,000 tokens, up to 4,000 of them reasoning. If less than
+  about 5,000 tokens are free, the context length is unknown, or the reply is cut off or
+  contains a tool call, chat sends a separate request instead. That one, which other
+  endpoints always get, has no tool definitions and clips long tool output and
+  arguments, so it fits even when the context is nearly full.
 - **`/compact tools`** keeps every message but replaces the output of all except the
   two most recent tool results with a short placeholder. It makes no model request,
   and it also helps inside a single long turn.

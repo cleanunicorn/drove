@@ -20,6 +20,12 @@
   at 80% context use instead of 70%, only when that frees at least 15% of the context,
   and older reasoning and long tool-call arguments are left out of requests with it. The
   saved session and `/undo` keep everything.
+- Summaries of long conversations start much sooner on local models. The request for one
+  now follows the conversation as the server already has it, instead of sending the
+  conversation again in another form. In long sessions that repeated about a minute and a
+  half of work for each summary. The length of the reply is limited too.
+- Summaries now quote refusals and blocks that trying again cannot change under their own
+  heading, so the model is less likely to try the same thing again.
 - When a file changed since the model read it, a refused `edit_file` call now shows the
   current text of files up to 200 lines, which saves a separate read.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -70,10 +71,10 @@ def fake_client(get: Any = None, post: Any = None) -> tuple[Any, MagicMock]:
     return patch("drove.server_manager.httpx.AsyncClient", return_value=ctx), client
 
 
-def write_cache_file(cache_dir: Path, name: str, age_seconds: float = 0.0) -> Path:
+def write_cache_file(cache_dir: Path, name: str, age_seconds: float = 0.0, size: int = 2) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / name
-    path.write_bytes(b"kv")
+    path.write_bytes(b"k" * size)
     if age_seconds:
         stamp = time.time() - age_seconds
         os.utime(path, (stamp, stamp))
@@ -207,6 +208,120 @@ async def test_terminate_gives_mlx_time_to_save_its_cache(
 
     assert timeouts == [timeout]
     assert f"Stopping {label} (model=org/mymodel" in caplog.text
+
+
+# ── Size limit ────────────────────────────────────────────────────────────────
+
+
+def test_the_oldest_caches_go_first_over_the_size_limit(tmp_path: Path) -> None:
+    manager = ServerManager(make_config(tmp_path, prompt_cache_max_size="250"))
+    oldest = write_cache_file(manager._prompt_cache_dir_for("a"), "slot-0.bin", 300, size=100)
+    older = write_cache_file(
+        manager._prompt_cache_dir_for("b"), "mlx-cache.safetensors", 200, size=100
+    )
+    newer = write_cache_file(manager._prompt_cache_dir_for("a"), "slot-1.bin", 100, size=100)
+    newest = write_cache_file(manager._prompt_cache_dir_for("c"), "slot-0.bin", size=50)
+
+    manager.prune_prompt_cache()
+
+    assert not oldest.exists()
+    assert older.exists() and newer.exists() and newest.exists()
+
+
+def test_the_size_limit_spares_caches_in_use(tmp_path: Path) -> None:
+    manager = ServerManager(make_config(tmp_path, prompt_cache_max_size="100"))
+    wanted = write_cache_file(manager._prompt_cache_dir_for("wanted"), "slot-0.bin", 300, size=400)
+    restoring = write_cache_file(manager._prompt_cache_dir_for("busy"), "slot-0.bin", 7200, size=90)
+    other = write_cache_file(manager._prompt_cache_dir_for("other"), "slot-0.bin", size=50)
+    manager._starting["busy"] = MagicMock()
+
+    # The model about to start keeps its cache, even one bigger than the limit. So does a
+    # model that is reading its own now, although that file is past the age limit too.
+    manager._prepare_prompt_cache_dir("wanted")
+
+    assert wanted.exists() and restoring.exists()
+    assert not other.exists()
+
+
+def test_a_size_limit_of_zero_keeps_everything(tmp_path: Path) -> None:
+    manager = ServerManager(make_config(tmp_path, prompt_cache_max_size="0"))
+    path = write_cache_file(manager._prompt_cache_dir_for("a"), "slot-0.bin", size=5000)
+    manager.prune_prompt_cache()
+    assert path.exists()
+
+
+async def test_a_save_enforces_the_limit_and_keeps_the_new_file(tmp_path: Path) -> None:
+    manager = ServerManager(make_config(tmp_path, prompt_cache_max_size="100"))
+    inst = make_instance(tmp_path)
+    old = write_cache_file(manager._prompt_cache_dir_for("other"), "slot-0.bin", 60, size=80)
+    saved = write_cache_file(manager._prompt_cache_dir_for(inst.model_name), "slot-0.bin", size=150)
+
+    slots = FakeResponse(payload=[{"id": 0, "is_processing": False}])  # type: ignore[arg-type]
+    patcher, _ = fake_client(get=slots, post=FakeResponse(payload={"n_saved": 9}))
+    with patcher:
+        await manager._save_prompt_cache(inst)
+
+    assert saved.exists()
+    assert not old.exists()
+
+
+# ── Permissions ───────────────────────────────────────────────────────────────
+
+
+def mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_new_cache_directories_are_private(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    cache_dir = ServerManager(config)._prepare_prompt_cache_dir("org/mymodel")
+    assert cache_dir is not None
+    assert mode(cache_dir) == mode(config.prompt_cache_dir) == 0o700
+
+
+def test_existing_caches_are_made_private_in_a_directory_the_user_shares(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    root = config.prompt_cache_dir
+    manager = ServerManager(config)
+    cache = write_cache_file(manager._prompt_cache_dir_for("a"), "slot-0.bin")
+    foreign = write_cache_file(root / "shared", "slot-0.bin", age_seconds=10_000_000)
+    moved = write_cache_file(tmp_path / "other-disk", "slot-0.bin")
+    manager._prompt_cache_dir_for("moved").symlink_to(moved.parent)
+    for path in (root, cache.parent, foreign.parent, moved.parent):
+        path.chmod(0o755)
+    for path in (cache, foreign, moved):
+        path.chmod(0o644)
+
+    manager.prune_prompt_cache()
+
+    assert mode(cache.parent) == 0o700 and mode(cache) == mode(moved) == 0o600
+    # The directory itself, and anything drove did not put there, stays as the user set it.
+    assert mode(root) == mode(moved.parent) == mode(foreign.parent) == 0o755
+    assert mode(foreign) == 0o644
+
+
+def test_the_default_cache_directory_is_made_private(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    config.prompt_cache_dir.mkdir(mode=0o755)
+    monkeypatch.setattr("drove.server_manager.DEFAULT_PROMPT_CACHE_DIR", config.prompt_cache_dir)
+    ServerManager(config).prune_prompt_cache()
+    assert mode(config.prompt_cache_dir) == 0o700
+
+
+async def test_a_file_the_server_wrote_is_made_private(tmp_path: Path) -> None:
+    manager = ServerManager(make_config(tmp_path))
+    inst = make_instance(tmp_path)
+    cache_dir = manager._prepare_prompt_cache_dir(inst.model_name)
+    assert cache_dir is not None
+    saved = write_cache_file(cache_dir, "slot-0.bin")
+    saved.chmod(0o664)
+
+    slots = FakeResponse(payload=[{"id": 0, "is_processing": False}])  # type: ignore[arg-type]
+    patcher, _ = fake_client(get=slots, post=FakeResponse(payload={"n_saved": 9}))
+    with patcher:
+        await manager._save_prompt_cache(inst)
+
+    assert mode(saved) == 0o600
 
 
 def test_prune_prompt_cache_noop_when_disabled(tmp_path: Path) -> None:
@@ -473,4 +588,14 @@ async def test_idle_shutdown_does_not_cancel_itself(tmp_path: Path) -> None:
 def test_prompt_cache_is_on_by_default(tmp_path: Path) -> None:
     config = Config(models_dir=tmp_path)
     assert config.prompt_cache is True
-    assert config.prompt_cache_ttl_seconds == 3600
+    assert config.prompt_cache_ttl_seconds == 24 * 3600
+    assert config.prompt_cache_max_bytes == 20 * 1000**3
+
+
+def test_a_cache_outlives_a_break_but_not_a_day(tmp_path: Path) -> None:
+    manager = ServerManager(Config(models_dir=tmp_path, prompt_cache_dir=tmp_path / "prompt-cache"))
+    after_lunch = write_cache_file(manager._prompt_cache_dir_for("a"), "slot-0.bin", 2 * 3600)
+    old = write_cache_file(manager._prompt_cache_dir_for("b"), "slot-0.bin", 25 * 3600)
+    manager.prune_prompt_cache()
+    assert after_lunch.exists()
+    assert not old.exists()

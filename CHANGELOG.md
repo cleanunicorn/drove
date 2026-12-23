@@ -29,6 +29,13 @@
   conversation is summarised. Before, sending a message removed the reasoning of the
   previous turn, and the server had to process that turn again. Conversations with much
   reasoning fill the context a little faster. Other endpoints work as before.
+- Saved prompt caches are now kept for 24 hours instead of one, so a conversation resumed
+  after a longer break does not have to be processed again. A `config.toml` that already
+  sets `prompt_cache_ttl_seconds` keeps its value, and `drove init` used to write `3600`
+  there: run `drove config prompt_cache_ttl_seconds 86400` for the new default. The new
+  `prompt_cache_max_size` (`"20GB"`) limits their total size, deleting the oldest first.
+- Saved prompt caches contain conversation text, so only the user that runs drove can read
+  them now. Existing files and drove's default cache directory are changed as well.
 - Summaries now quote refusals and blocks that trying again cannot change under their own
   heading, so the model is less likely to try the same thing again.
 - When a file changed since the model read it, a refused `edit_file` call now shows the

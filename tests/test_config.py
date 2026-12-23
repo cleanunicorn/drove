@@ -128,6 +128,16 @@ def test_max_memory_from_toml(tmp_path: Path) -> None:
     assert cfg.max_memory_bytes == 24 * 1000**3
 
 
+def test_prompt_cache_limits_from_toml_win_over_the_defaults(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('prompt_cache_ttl_seconds = 3600\nprompt_cache_max_size = "5GB"\n')
+    cfg = load_config(cfg_file)
+    assert cfg.prompt_cache_ttl_seconds == 3600
+    assert cfg.prompt_cache_max_bytes == 5 * 1000**3
+    with pytest.raises(ConfigError, match="prompt_cache_max_size"):
+        set_config_value("prompt_cache_max_size", "lots", cfg_file)
+
+
 def test_max_memory_invalid_rejected(tmp_path: Path) -> None:
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_bytes(tomli_w.dumps({"max_memory": "lots"}).encode())
@@ -315,6 +325,7 @@ def test_write_default_config_ignores_env(tmp_path: Path, monkeypatch: pytest.Mo
     assert "default_model" not in data
     monkeypatch.delenv("DROVE_LISTEN_PORT")
     monkeypatch.delenv("DROVE_LLAMA_N_GPU_LAYERS")
+    monkeypatch.delenv("DROVE_PROMPT_CACHE_DIR")  # set for every test in conftest.py
     assert load_config(cfg_file).model_dump() == cfg.model_dump()
 
 

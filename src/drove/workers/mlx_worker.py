@@ -360,6 +360,7 @@ class MlxLmRuntime:
                     CACHE_TOKENS_KEY: json.dumps(self._cached_tokens),
                 },
             )
+            os.chmod(tmp, 0o600)  # it holds conversation text
             os.replace(tmp, path)
             logger.info("Saved MLX prompt cache (%d tokens)", len(self._cached_tokens))
         except Exception as exc:

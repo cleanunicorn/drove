@@ -86,6 +86,8 @@ HEALTH_CHECK_INTERVAL = 0.5  # seconds between health poll attempts
 STOP_TIMEOUT_SECONDS = 10.0
 # How long to wait for a backend that dropped a request to turn out to be dead.
 _EXIT_WAIT_SECONDS = 2.0
+# How long a dead backend may take to give back its GPU and pinned memory.
+DEAD_EXIT_TIMEOUT_SECONDS = 60.0
 # An MLX worker writes its whole KV cache (tens of GB for a large model with a
 # long context) while it shuts down, so it gets far longer before SIGKILL.
 MLX_STOP_TIMEOUT_SECONDS = 120.0
@@ -274,6 +276,7 @@ class _ModelInstance:
         self.context_length: int | None = None  # per request, reported by llama-server
         self.needs_restart: bool = False
         self.stopping: bool = False  # drove itself is ending the process
+        self.dead: bool = False  # it dropped a request and is gone, perhaps not reaped yet
         self._oom_kills_at_start = _oom_kill_count()
         self.est_memory_bytes: int = 0
         self.loaded_at: float = time.time()
@@ -558,11 +561,12 @@ class ServerManager:
                 and time.monotonic() < deadline
             ):
                 await asyncio.sleep(0.05)
+            slot.dead = not slot.is_running or _is_exiting(slot.process.pid)
             if slot.out_of_memory:
                 diagnosis = OUT_OF_MEMORY
             elif slot.stopping:
                 diagnosis = StartupDiagnosis("drove unloaded it", "Send the request again.")
-            elif not slot.is_running or _is_exiting(slot.process.pid):
+            elif slot.dead:
                 diagnosis = StartupDiagnosis("the backend exited unexpectedly", LOG_HINT)
             logger.error(
                 "Backend for model=%s dropped a request (exit code %s): %s",
@@ -630,6 +634,7 @@ class ServerManager:
         return (
             inst is not None
             and inst.is_running
+            and not inst.dead
             and model_name not in self._starting
             and self._get_config_mtimes(inst.model_path) == inst.config_mtimes
         )
@@ -641,7 +646,7 @@ class ServerManager:
         while eviction had the lock released: the caller waits for that start.
         """
         inst = self._instances.get(model_name)
-        if inst is not None and inst.is_running:
+        if inst is not None and inst.is_running and not inst.dead:
             # Check whether the config changed since this instance was started.
             current_mtimes = self._get_config_mtimes(inst.model_path)
             if current_mtimes != inst.config_mtimes:
@@ -681,7 +686,7 @@ class ServerManager:
         if model_name in self._starting:
             return _RETRY
         inst = self._instances.get(model_name)
-        if inst is not None and inst.is_running:
+        if inst is not None and inst.is_running and not inst.dead:
             return self._claim_slot(model_name) if claim else None
         if inst is not None:
             await self._stop_instance(model_name)
@@ -1142,6 +1147,10 @@ class ServerManager:
             return
 
         if not inst.is_running:
+            return
+        if inst.dead:
+            # Until it is reaped it still holds the memory its replacement needs.
+            await _wait_reaped(inst, DEAD_EXIT_TIMEOUT_SECONDS)
             return
 
         if save_cache:
@@ -1936,14 +1945,14 @@ def _kill_now(inst: _ModelInstance) -> None:
         pass
 
 
-async def _wait_reaped(inst: _ModelInstance) -> None:
-    """Wait for a killed backend, giving up after STOP_TIMEOUT_SECONDS.
+async def _wait_reaped(inst: _ModelInstance, timeout: float | None = None) -> None:
+    """Wait for a killed backend, giving up after *timeout* or STOP_TIMEOUT_SECONDS.
 
     asyncio only reports the exit once every pipe closes, which a surviving
     descendant can prevent forever; the caller holds the manager lock.
     """
     try:
-        await asyncio.wait_for(inst.process.wait(), timeout=STOP_TIMEOUT_SECONDS)
+        await asyncio.wait_for(inst.process.wait(), timeout=timeout or STOP_TIMEOUT_SECONDS)
     except TimeoutError:
         logger.warning(
             "Backend did not exit after SIGKILL (model=%s, pid=%d); giving up waiting",

@@ -187,13 +187,16 @@ def _prompt_result(
         if output_id and enabled("preview"):
             return f"{TOOL_OUTPUT_MASKED_PREFIX} read_tool_output output_id={output_id}.]{notice}"
         return content + notice
-    if (task := progress.get("terminal_task")) and enabled("wait"):
-        task_key = f"task:{task}"
+    terminal = (
+        progress.get("terminal_task") if "terminal_task" in progress and enabled("wait") else None
+    )
+    if terminal:
+        task_key = f"task:{terminal}"
         if task_key in visible:
             content = content.partition("\n")[0] + "\nFinal. See earlier result. Do not poll again."
         visible.add(task_key)
     if output_id and enabled("preview"):
-        return shell_preview(content, output_id) + notice
+        return shell_preview(content, output_id, preview) + notice
     key = progress.get("read_key")
     if isinstance(key, str):
         if len(content) > 100 and progress.get("repeat_read") and key in visible:
@@ -201,7 +204,7 @@ def _prompt_result(
         else:
             visible.add(key)
     if preview is not None:
-        if progress.get("terminal_task") or (
+        if terminal or (
             enabled("preview")
             and content.startswith(
                 ("STDOUT:", "Error: command timed out", "Error: the user stopped")

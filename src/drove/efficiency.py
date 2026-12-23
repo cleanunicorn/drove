@@ -10,6 +10,7 @@ from uuid import uuid4
 from drove.tool_policy import cap_middle_output, cap_prefix
 
 PREVIEW_BYTES = 2048
+_DIAGNOSTIC = re.compile(r"\b(?:warn(?:ing)?|error|fatal)\b", re.I)
 
 _OUTPUT_TOOL = {
     "type": "function",
@@ -64,20 +65,23 @@ def mark_output(message: dict[str, Any], call: dict[str, str], status: str) -> N
             message["progress"] = {"terminal_task": task_id}
 
 
-def shell_preview(content: str, output_id: str) -> str:
+def shell_preview(content: str, output_id: str, limit: int | None = None) -> str:
     """Keep the saved result and exit status. Only the outgoing copy is shortened."""
-    diagnostics = [
-        f"Line {i}: {line}"
-        for i, line in enumerate(content.splitlines(), 1)
-        if re.search(r"\b(?:warn(?:ing)?|error|fatal)\b", line, re.I)
-    ]
+    lines = content.splitlines()
     marker = (
-        f"\n[… {len(content.splitlines())} lines, {len(content)} chars. "
+        f"\n[… {len(lines)} lines, {len(content)} chars. "
         f"Use read_tool_output output_id={output_id} to inspect omitted text.]\n"
     )
-    if diagnostics:
-        marker += cap_prefix("\n".join(diagnostics), 384) + "\n"
-    return cap_middle_output(content, PREVIEW_BYTES, marker=marker)
+    if _DIAGNOSTIC.search(content):
+        diagnostics = ""
+        for i, line in enumerate(lines, 1):
+            if _DIAGNOSTIC.search(line):
+                diagnostics += f"Line {i}: {line}\n"
+                if len(diagnostics) >= 384:
+                    break
+        marker += cap_prefix(diagnostics.rstrip("\n"), 384) + "\n"
+    budget = PREVIEW_BYTES if limit is None else min(limit, PREVIEW_BYTES)
+    return cap_middle_output(content, budget, marker=marker)
 
 
 def read_tool_output(

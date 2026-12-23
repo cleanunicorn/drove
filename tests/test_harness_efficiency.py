@@ -68,6 +68,20 @@ def test_repeat_status_only_shortens_when_terminal_result_is_visible(monkeypatch
     assert outgoing_messages([running, running])[-1]["content"] == running["content"]
 
 
+def test_summary_respects_its_smaller_budget_and_disabled_wait(monkeypatch):
+    from drove.compaction import TOOL_RESULT_PREVIEW, render_transcript
+
+    monkeypatch.setenv("DROVE_HARNESS_EXPERIMENTS", "preview,wait")
+    text = "STDOUT:\n" + "step\n" * 1000 + "Return code: 0"
+    shown = render_transcript([result(text)], None).removeprefix("Tool result:\n")
+    assert len(shown.encode()) <= TOOL_RESULT_PREVIEW
+    assert "read_tool_output" in shown and shown.endswith("Return code: 0")
+    task = result("Task abc status: finished\n" + text, name="check_background_task")
+    assert "Return code: 0" in render_transcript([task], None)
+    monkeypatch.delenv("DROVE_HARNESS_EXPERIMENTS")
+    assert render_transcript([task], None) == render_transcript([result(task["content"])], None)
+
+
 async def test_schema_wire_and_cache_coverage(monkeypatch):
     import json
 

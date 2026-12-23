@@ -77,15 +77,15 @@ async def test_a_dead_backend_is_replaced_once_it_is_reaped(
     model.parent.mkdir()
     model.write_bytes(b"")
     manager = ServerManager(Config(models_dir=tmp_path, prompt_cache=False))
-    reaped = asyncio.Event()
-    old = MagicMock(returncode=None, pid=1, wait=reaped.wait)
+    # A child of the backend holds its stderr, so process.wait() does not return.
+    old = MagicMock(returncode=None, pid=1, wait=asyncio.Event().wait)
     inst = manager._instances["demo"] = _ModelInstance("demo", old, 1, model, (0.0, 0.0))
     monkeypatch.setattr(sm, "_is_exiting", lambda pid: pid == old.pid)
     monkeypatch.setattr(manager, "_llama_binary", lambda _: "llama-server")
-    started: list[bool] = []
+    started: list[int | None] = []
 
     async def start(name: str) -> None:
-        started.append(reaped.is_set())
+        started.append(old.returncode)
         manager._instances[name] = _ModelInstance("demo", MagicMock(pid=2), 2, model, (0.0, 0.0))
 
     monkeypatch.setattr(manager, "_start", start)
@@ -97,9 +97,9 @@ async def test_a_dead_backend_is_replaced_once_it_is_reaped(
     again = asyncio.create_task(manager.ensure_running("demo", claim=True))
     await asyncio.sleep(0.02)
     assert not again.done()
-    reaped.set()
+    old.returncode = -9
     assert await again is manager._instances["demo"] is not inst
-    assert started == [True]
+    assert started == [-9]
     old.send_signal.assert_not_called()
 
 

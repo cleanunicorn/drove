@@ -1151,8 +1151,13 @@ class ServerManager:
         if not inst.is_running:
             return
         if inst.dead:
-            # Until it is reaped it still holds the memory its replacement needs.
-            await _wait_reaped(inst, DEAD_EXIT_TIMEOUT_SECONDS)
+            # Until it is reaped it still holds the memory its replacement needs. Polled,
+            # because process.wait() also waits for any child that keeps a pipe open.
+            deadline = time.monotonic() + DEAD_EXIT_TIMEOUT_SECONDS
+            while inst.is_running and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            if inst.is_running:
+                logger.warning("Dead backend was not reaped (model=%s)", inst.model_name)
             return
 
         if save_cache:
@@ -1947,14 +1952,14 @@ def _kill_now(inst: _ModelInstance) -> None:
         pass
 
 
-async def _wait_reaped(inst: _ModelInstance, timeout: float | None = None) -> None:
-    """Wait for a killed backend, giving up after *timeout* or STOP_TIMEOUT_SECONDS.
+async def _wait_reaped(inst: _ModelInstance) -> None:
+    """Wait for a killed backend, giving up after STOP_TIMEOUT_SECONDS.
 
     asyncio only reports the exit once every pipe closes, which a surviving
     descendant can prevent forever; the caller holds the manager lock.
     """
     try:
-        await asyncio.wait_for(inst.process.wait(), timeout=timeout or STOP_TIMEOUT_SECONDS)
+        await asyncio.wait_for(inst.process.wait(), timeout=STOP_TIMEOUT_SECONDS)
     except TimeoutError:
         logger.warning(
             "Backend did not exit after SIGKILL (model=%s, pid=%d); giving up waiting",

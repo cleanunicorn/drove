@@ -1069,10 +1069,10 @@ how a live model will respond.
 
 The three experiments are off by default. Set `DROVE_HARNESS_EXPERIMENTS` to
 one name or a comma-separated list when starting chat. Unset it and restart
-to return to the default behavior.
+to return to the default behavior. To try all three from a source checkout, run
 
 ```bash
-DROVE_HARNESS_EXPERIMENTS=wait,preview,recovery drove chat
+DROVE_HARNESS_EXPERIMENTS=wait,preview,recovery uv run drove chat
 ```
 
 - **`wait`** shows the command timeout at launch. When the model needs a

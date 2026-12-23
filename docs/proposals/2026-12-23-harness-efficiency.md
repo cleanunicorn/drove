@@ -150,6 +150,15 @@ of each of the 54 shortened results matched its original. These figures
 exclude the tool schema, repeated prompt history and any retrieval requests.
 Only paired model runs can measure the effect on tokens per solve.
 
+In a small `slow-build` pilot, two complete pairs ran without other requests
+on the local server (warm model, seeds 42 and 43). Both variants solved both
+tasks. Managed waiting used six model requests in total versus ten at baseline,
+with 6,159 versus 10,342 prompt tokens per solve. Median wall time fell from
+7.58 to 4.48 seconds. Including the fixture's simulated waits gave medians
+of 20.08 seconds at baseline and 6.48 with managed waiting. Excluding one
+pair with competing traffic and one incomplete pair left too little evidence
+to change the defaults. The other scenarios still need paired model trials.
+
 ### Criteria for changing defaults
 
 Compare each change independently against the same baseline. Pair at least

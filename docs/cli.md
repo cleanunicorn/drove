@@ -896,7 +896,10 @@ anything still running in it when the command ends or times out is killed: use
 `"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
 most four background tasks run at once. `check_background_task` shows a running task's
 latest output, and with `"wait": 300` it returns as soon as the task ends or after that
-many seconds (up to 600). Results stay available to `check_background_task` for ten
+many seconds (up to 600). A command that times out reports the process that was still
+running, how long ago it last printed something, and the output so far. Values of
+environment variables that look like secrets are replaced by their names in that report.
+Results stay available to `check_background_task` for ten
 minutes. Esc kills those the current turn started. Pressing Esc twice quickly, quitting
 the chat, and Ctrl+C in `drove chat -p` kill every running background task;
 `check_background_task` then reports it as `stopped`, with the output it printed so far.

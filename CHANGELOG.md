@@ -20,6 +20,10 @@
   at 80% context use instead of 70%, only when that frees at least 15% of the context,
   and older reasoning and long tool-call arguments are left out of requests with it. The
   saved session and `/undo` keep everything.
+- When a command of the model times out, the error now names the process that was still
+  running, says how long ago it last printed something, and warns that the output is
+  incomplete. Before, it gave only the time limit, so the model often repeated the same
+  hanging command.
 - When a file changed since the model read it, a refused `edit_file` call now shows the
   current text of files up to 200 lines, which saves a separate read.
 

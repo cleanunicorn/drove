@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import IO, Any
 
 import httpx
+import psutil
 
 from drove.tool_policy import (
     READ_TOOLS,
@@ -472,6 +473,11 @@ _MAX_BACKGROUND_FINISHED = 16
 _BACKGROUND_RETENTION_SECONDS = 600.0
 _BACKGROUND_ID_CHARS = 8
 _BACKGROUND_STARTED = "Started background task with ID: "
+# How many of a hung command's processes a timeout names, and how much of each command line.
+_MAX_NAMED_PROCESSES = 3
+_PROCESS_LINE_CHARS = 120
+# Environment variables whose values never belong in a reported command line.
+_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH", re.IGNORECASE)
 _FETCH_MAX_REDIRECTS = 5
 _FETCH_TIMEOUT = 30.0
 
@@ -1234,10 +1240,10 @@ def _shell_execute(
         except CommandStopped:
             partial = (seen.text() or "(no output)") + seen.log_note()
             return ToolStopped(f"Error: the user stopped the command.\nOutput so far:\n{partial}")
-        except subprocess.TimeoutExpired:
+        except CommandTimedOut as error:
             partial = seen.text()
             note = seen.log_note()
-            msg = f"Error: command timed out after {timeout:g} seconds"
+            msg = error.report()
             if partial:
                 msg += f"\nOutput so far:\n{partial}"
             return ToolFailure(msg + note)
@@ -1255,6 +1261,25 @@ def _shell_execute(
 
 class CommandStopped(Exception):
     """Raised by a stoppable command run once the user asked it to stop."""
+
+
+class CommandTimedOut(Exception):
+    """Raised when a command ran out of time; *activity* says what it was doing then."""
+
+    def __init__(self, command: str, timeout: float, activity: str = "") -> None:
+        super().__init__(command, timeout, activity)
+        self.timeout = timeout
+        self.activity = activity
+
+    def report(self) -> str:
+        """The error for the model. Callers match its first words; the output follows it."""
+        return (
+            f"Error: command timed out after {self.timeout:g} seconds and was killed.\n"
+            f"{self.activity}"
+            "Its output is incomplete, so missing lines prove nothing. If it was still making"
+            " progress, use a longer timeout; if it was stuck, find out why before running it"
+            " again."
+        )
 
 
 class _OutputSoFar:
@@ -1403,7 +1428,7 @@ def run_user_command(
         _, _, returncode = _run_streaming(command, timeout, collect, cwd, stop)
     except CommandStopped:
         return result(None, "stopped")
-    except subprocess.TimeoutExpired:
+    except CommandTimedOut:
         return result(None, "timed out")
     except Exception as error:
         return result(None, "failed", f"Error running command: {error}\n")
@@ -1535,15 +1560,8 @@ def _run_background(
             "output": seen.text(),
             "error": "Error: the user stopped the command",
         }
-    except subprocess.TimeoutExpired:
-        update = {
-            "status": "timed out",
-            "output": seen.text(),
-            "error": (
-                f"Error: command timed out after {timeout:g} seconds and was killed."
-                " To let it finish, start it again with a longer timeout."
-            ),
-        }
+    except CommandTimedOut as error:
+        update = {"status": "timed out", "output": seen.text(), "error": error.report()}
     except Exception as e:
         update = {"status": "failed", "error": str(e)}
     truncated = any(TRUNCATION_NOTICE in update.get(k, "") for k in ("output", "error"))
@@ -1599,9 +1617,11 @@ def _run_streaming(
     Stdin is closed, so a command that waits for input ends instead of reading the chat's
     terminal.
 
-    Setting *stop* kills the command and raises :class:`CommandStopped`.
+    Setting *stop* kills the command and raises :class:`CommandStopped`. Running out of
+    time raises :class:`CommandTimedOut`.
     """
     deadline = time.monotonic() + timeout
+    last_output: float | None = None
     stdbuf = shutil.which("stdbuf")
     proc = subprocess.Popen(
         # Models write bash even when told otherwise; a plain /bin/sh rejects much of it.
@@ -1638,8 +1658,10 @@ def _run_streaming(
     strippers = {stream: _AnsiStripper() for stream in streams}
 
     def emit(source: IO[bytes], text: str, *, final: bool) -> None:
+        nonlocal last_output
         text = strippers[source].feed(text, final=final)
         if text:
+            last_output = time.monotonic()
             # Keep draining past the limit so the command never blocks on a pipe.
             streams[source].append(text)
             if on_output is not None:
@@ -1666,9 +1688,15 @@ def _run_streaming(
             except subprocess.TimeoutExpired:
                 pass
     except BaseException as error:
+        if isinstance(error, CommandTimedOut):
+            # Asked before the kill, while there is still something to see.
+            error.activity = (
+                f"Still running then: {_innermost_processes(proc.pid, command)}."
+                f" {_quiet_time(last_output)}\n"
+            )
         _kill_group(proc)
         proc.wait()
-        if isinstance(error, (CommandStopped, subprocess.TimeoutExpired)):
+        if isinstance(error, (CommandStopped, CommandTimedOut)):
             for stream in streams:
                 emit(stream, "", final=True)  # text held back for an unfinished sequence
         raise
@@ -1716,8 +1744,94 @@ def _time_left(
         raise CommandStopped(command)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise subprocess.TimeoutExpired(command, timeout)
+        raise CommandTimedOut(command, timeout)
     return min(remaining, _STOP_POLL_SECONDS) if stop is not None else remaining
+
+
+def _is_live(process: psutil.Process) -> bool:
+    """Whether *process* still runs: a zombie has exited and only waits for its parent."""
+    try:
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
+
+
+def _command_processes(leader: int) -> dict[int, psutil.Process]:
+    """The live processes of the command that *leader* started, by ID, wherever they went.
+
+    The command leads its own session. ``timeout`` and job control move children to another
+    process group of it, and ``setsid`` leaves it, so this follows the process tree too.
+    """
+    found: dict[int, psutil.Process] = {}
+    children: dict[int, list[psutil.Process]] = {}
+    for process in psutil.process_iter():
+        try:
+            children.setdefault(process.ppid(), []).append(process)
+            if os.getsid(process.pid) == leader:
+                found[process.pid] = process
+        except psutil.Error, OSError:
+            continue
+    queue = list(found.values())
+    while queue:
+        for child in children.get(queue.pop().pid, ()):
+            if child.pid not in found:
+                found[child.pid] = child
+                queue.append(child)
+    return {pid: process for pid, process in found.items() if _is_live(process)}
+
+
+def _innermost_processes(leader: int, command: str) -> str:
+    """The processes doing the command's work, with their age; the deepest comes first.
+
+    Shells and wrappers such as ``timeout`` only wait for these, so one of them hangs.
+    """
+    processes = _command_processes(leader)
+    parents: dict[int, int] = {}
+    for pid, process in processes.items():
+        try:
+            parents[pid] = process.ppid()
+        except psutil.Error:
+            continue
+
+    def depth(pid: int) -> int:
+        steps = 0
+        while (pid := parents.get(pid, 0)) in parents:
+            steps += 1
+        return steps
+
+    named: list[str] = []
+    innermost = sorted(parents.keys() - set(parents.values()), key=lambda i: (-depth(i), i))
+    for pid in innermost:
+        try:
+            words = processes[pid].cmdline()
+            age = max(0.0, time.time() - processes[pid].create_time())
+        except psutil.Error:
+            continue
+        # The shell's own command line would only repeat the whole command.
+        line = "the shell itself" if words[-2:] == ["-c", command] else _short_command_line(words)
+        named.append(f"{line} (for {age:.0f}s)")
+    if not named:
+        return "nothing that could be identified"
+    more = len(named) - _MAX_NAMED_PROCESSES
+    shown = ", ".join(named[:_MAX_NAMED_PROCESSES])
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
+def _short_command_line(words: list[str]) -> str:
+    """One bounded line for *words*, naming secrets that the shell expanded from variables."""
+    line = " ".join(" ".join(words).split())
+    for name, value in os.environ.items():
+        if len(value) >= 8 and _SECRET_NAME.search(name):
+            line = line.replace(value, f"${name}")
+    # Arguments are bytes and may hold anything, but the result must encode as UTF-8.
+    line = _ANSI_RE.sub("", line).encode("utf-8", "replace").decode()
+    return line if len(line) <= _PROCESS_LINE_CHARS else line[: _PROCESS_LINE_CHARS - 1] + "…"
+
+
+def _quiet_time(last_output: float | None) -> str:
+    if last_output is None:
+        return "It has printed nothing."
+    return f"Its last output was {time.monotonic() - last_output:.0f}s before."
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:

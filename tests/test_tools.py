@@ -52,8 +52,42 @@ def test_timeout_reaps_the_command_and_fails() -> None:
     result = _shell("sleep 30", timeout=0.3)
 
     assert isinstance(result, ToolFailure)
-    assert result == "Error: command timed out after 1 seconds"
+    assert result.startswith("Error: command timed out after 1 seconds and was killed.\n")
+    assert "Output so far" not in result
     assert time.monotonic() - started < 5
+
+
+def test_timeout_says_what_hung_and_that_the_output_is_incomplete() -> None:
+    result = _shell("echo built; sh -c 'sleep 41; :'; echo tested", timeout=1)
+
+    # The process that hangs, not the shells waiting for it.
+    assert re.search(r"\nStill running then: sleep 41 \(for \d+s\)\. ", result)
+    assert re.search(r"Its last output was \ds before\.\n", result)
+    assert "output is incomplete" in result
+    assert result.endswith("\nOutput so far:\nbuilt\n")
+
+
+def test_timeout_names_every_end_of_a_pipeline_up_to_a_limit() -> None:
+    result = _shell("sleep 41 | cat", timeout=1)
+    assert re.search(r"Still running then: sleep 41 \(for \d+s\), cat \(", result)
+    assert "It has printed nothing." in result
+
+    result = _shell("for i in 1 2 3 4 5; do sleep 41 & done; wait", timeout=1)
+    assert result.count("sleep 41") == 3 and " and 2 more. " in result
+
+
+def test_timeout_names_the_shell_when_nothing_else_runs() -> None:
+    result = _shell("while :; do :; done", timeout=1)
+    assert "Still running then: the shell itself (for " in result
+
+
+def test_reported_command_lines_are_short_and_hide_expanded_secrets(monkeypatch) -> None:
+    monkeypatch.setenv("SERVICE_TOKEN", "hunter2-hunter2")
+    line = tools._short_command_line(
+        ["curl", "-H", "Authorization: hunter2-hunter2", "a\nb\x1b[31m", "\udcff", "x" * 500]
+    )
+    assert line.startswith("curl -H Authorization: $SERVICE_TOKEN a b ? xxx")
+    assert len(line) == tools._PROCESS_LINE_CHARS
 
 
 def test_output_streams_before_the_command_exits(tmp_path: Path) -> None:
@@ -410,7 +444,7 @@ def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
         result = _shell(command, timeout=1)
         pid = int(pid_file.read_text())
 
-        assert result == "Error: command timed out after 1 seconds"
+        assert result.startswith("Error: command timed out after 1 seconds")
         assert _wait_gone(pid)
     finally:
         _kill_if_alive(pid)
@@ -442,6 +476,8 @@ def test_background_tasks_time_out_with_their_group(no_background_tasks) -> None
     assert isinstance(status, str)
     assert "status: timed out" in status
     assert "timed out after 1 seconds and was killed" in status
+    assert "Still running then: sleep 30 (for " in status
+    assert "output is incomplete" in status
 
 
 def test_stopping_background_tasks_kills_them_and_keeps_their_output(
@@ -1109,7 +1145,7 @@ def test_a_command_that_closed_its_pipes_still_times_out(tmp_path: Path) -> None
     started = time.monotonic()
     tool_result = _shell("exec >/dev/null 2>&1; sleep 30", timeout=1)
     assert time.monotonic() - started < 5
-    assert tool_result == "Error: command timed out after 1 seconds"
+    assert tool_result.startswith("Error: command timed out after 1 seconds")
 
 
 # ── edit_file: exact, fuzzy, multi-edit, and post-edit syntax sensor ──────────
@@ -1784,7 +1820,7 @@ def test_timeout_includes_partial_output_and_strips_ansi() -> None:
 
     assert time.monotonic() - started < 5
     assert isinstance(result, ToolFailure)
-    assert result.startswith("Error: command timed out after 1 seconds\nOutput so far:\n")
+    assert result.startswith("Error: command timed out after 1 seconds")
     assert "step 1 ok" in result
     assert "waiting..." in result
     assert "\x1b" not in result

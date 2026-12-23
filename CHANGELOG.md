@@ -15,6 +15,13 @@
 - Fixed headless chat leaving background commands running after a recovery
   pause. Each run now stops its own jobs and waits for cleanup before exiting.
 
+## v0.55.3 (2026-12-23)
+
+### Fixed
+
+- Kept the `drove chat` spinner moving while waiting for the model after a
+  tool call, even when the `no data` timer appears.
+
 ## v0.55.2 (2026-12-23)
 
 ### Changed

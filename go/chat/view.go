@@ -9,7 +9,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const paneWidth = 34
+const (
+	paneWidth         = 34
+	quietAfterSeconds = 5
+)
 
 type region struct {
 	name       string

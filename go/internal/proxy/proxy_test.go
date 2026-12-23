@@ -667,7 +667,7 @@ func TestBackendDeathIsReportedToClient(t *testing.T) {
 
 			switch tc.name {
 			case "event stream":
-				want := tc.partial + "\n\ndata: {\"error\":{\"code\":502,\"message\":\"" + reason + "\",\"type\":\"server_error\"}}\n\n"
+				want := tc.partial + "\n\ndata: {\"error\":{\"code\":502,\"message\":\"" + reason + "\",\"model_lost\":true,\"type\":\"server_error\"}}\n\n"
 				if readErr != nil || string(body) != want {
 					t.Fatalf("body = %q (err %v), want %q", body, readErr, want)
 				}
@@ -679,11 +679,38 @@ func TestBackendDeathIsReportedToClient(t *testing.T) {
 				if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), reason) {
 					t.Fatalf("got HTTP %d %q", resp.StatusCode, body)
 				}
+				if resp.Header.Get(ModelLostHeader) != "true" {
+					t.Fatalf("a lost model is not marked: %v", resp.Header)
+				}
 			}
 			if releases := waitForReleases(t, ctrl, 1); !releases[0].Error {
 				t.Fatalf("release = %+v, want Error", releases[0])
 			}
 		})
+	}
+}
+
+func TestSlowBackendIsNotReportedLost(t *testing.T) {
+	done := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-done }))
+	defer backend.Close()
+	defer close(done)
+	ctrl := newFakeControl(backend.URL)
+	ctrlSrv := ctrl.server(t, "")
+	defer ctrlSrv.Close()
+	proxySrv := httptest.NewServer(NewHandler(Options{
+		Control:         NewHTTPControlClient(ctrlSrv.URL, ""),
+		UpstreamTimeout: 20 * time.Millisecond,
+	}))
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatalf("POST failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || resp.Header.Get(ModelLostHeader) != "" {
+		t.Fatalf("got HTTP %d, headers %v", resp.StatusCode, resp.Header)
 	}
 }
 

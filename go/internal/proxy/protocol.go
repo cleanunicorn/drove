@@ -22,6 +22,11 @@ const (
 	// ProxyTokenHeader authenticates requests on the private control socket.
 	ProxyTokenHeader = "X-Drove-Proxy-Token"
 
+	// ModelLostHeader and modelLostField tell clients that the model died or its
+	// connection dropped, as in startup_errors.py, so they may send the request again.
+	ModelLostHeader = "X-Drove-Model-Lost"
+	modelLostField  = "model_lost"
+
 	// MaxObserveBodyBytes matches drove.observe.MAX_BODY_BYTES (256 KiB).
 	MaxObserveBodyBytes = 256 * 1024
 

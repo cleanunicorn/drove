@@ -21,6 +21,12 @@ _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}|--?[A-Za-z0-9][A-Za-
 # Stands in for the model name in a hint; StartupDiagnosis.message() fills it in.
 MODEL = "<model>"
 
+# Sent with an error when the model died or its connection dropped before the reply was
+# complete, so that a client may send the request again. A 502 carries the header; the
+# error event that ends a stream carries the field. The Go proxy sends both too.
+MODEL_LOST_HEADER = "X-Drove-Model-Lost"
+MODEL_LOST_FIELD = "model_lost"
+
 # Next step when drove cannot say more than "it failed": doctor, then the log.
 LOG_HINT = "Run 'drove doctor', and check the server log for the backend's own output."
 

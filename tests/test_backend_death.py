@@ -25,7 +25,12 @@ from drove.hardware import (
 from drove.proxy import create_app
 from drove.proxy_control import PROTOCOL_VERSION, PROXY_TOKEN_HEADER
 from drove.server_manager import ServerManager, _ModelInstance
-from drove.startup_errors import OUT_OF_MEMORY, BackendStartupError
+from drove.startup_errors import (
+    MODEL_LOST_FIELD,
+    MODEL_LOST_HEADER,
+    OUT_OF_MEMORY,
+    BackendStartupError,
+)
 from drove.tui.stream import stream_chat_events
 from tests.hardware_helpers import GIB
 
@@ -142,25 +147,51 @@ async def test_failed_release_returns_the_reason(tmp_path: Path) -> None:
     manager.request_finished.assert_called_once_with("demo", "slot")
 
 
-async def test_python_proxy_ends_an_event_stream_with_the_reason() -> None:
+@pytest.mark.parametrize(
+    ("failure", "lost"), [(httpx.ReadError("gone"), True), (httpx.ReadTimeout("slow"), False)]
+)
+async def test_python_proxy_marks_a_lost_model_before_the_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception, lost: bool
+) -> None:
+    """Chat sends a marked request again; a slow model is alive, so that error has no mark."""
+    app = create_app(Config(models_dir=tmp_path))
+    manager = app.state.manager
+    monkeypatch.setattr(manager, "ensure_running", AsyncMock(return_value=None))
+    monkeypatch.setattr(manager, "base_url_for", lambda _: "http://127.0.0.1:1")
+    monkeypatch.setattr(manager, "lost_backend_message", AsyncMock(return_value="why"))
+    monkeypatch.setattr(app.state.client, "send", AsyncMock(side_effect=failure))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/chat/completions", json={"model": "demo"})
+    assert response.status_code == 502
+    assert (MODEL_LOST_HEADER in response.headers) is lost
+
+
+@pytest.mark.parametrize(
+    ("failure", "lost"), [(httpx.ReadError("gone"), True), (httpx.ReadTimeout("slow"), None)]
+)
+async def test_python_proxy_ends_an_event_stream_with_the_reason(
+    failure: Exception, lost: bool | None
+) -> None:
     from drove.proxy import _counting_stream
     from drove.stats import ProxyStats
 
     async def dying() -> AsyncIterator[bytes]:
         yield b'data: {"cho'
-        raise httpx.ReadError("gone")
+        raise failure
 
     manager = MagicMock()
     manager.lost_backend_message = AsyncMock(return_value="why")
     stats = ProxyStats()
     chunks = [c async for c in _counting_stream(dying(), stats, manager, "demo", event_stream=True)]
-    assert (
-        json.loads(chunks[-1].decode().strip().removeprefix("data: "))["error"]["message"] == "why"
-    )
+    error = json.loads(chunks[-1].decode().strip().removeprefix("data: "))["error"]
+    assert error["message"] == "why"
+    assert error.get(MODEL_LOST_FIELD) is lost
     assert chunks[-1].startswith(b"\n\n")
     manager.request_finished.assert_called_once()
 
-    with pytest.raises(httpx.ReadError):  # any other body must look cut off
+    with pytest.raises(type(failure)):  # any other body must look cut off
         async for _ in _counting_stream(dying(), stats, manager, "demo"):
             pass
 

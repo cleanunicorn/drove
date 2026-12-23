@@ -11,6 +11,9 @@
   minute or more until the system killed it, often along with other programs. Models that
   `llama-server` memory-maps, which is its default, are not checked. To turn the check
   off, run `drove config memory_check false`.
+- When a model dies before its answer is complete, the API error now says so in a form
+  clients can check: the header `X-Drove-Model-Lost: true` on a `502`, or
+  `"model_lost": true` in the error that ends a stream. The request can then be sent again.
 
 ### Changed
 

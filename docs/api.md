@@ -100,6 +100,11 @@ time for both a cold start and inference. See
 | `502` | Proxy could not complete the backend connection or request | Inspect server logs and timeouts |
 | `503` | Backend missing or not launchable, or it failed to start or become healthy (`Model '<name>' failed to start: <cause>. <next step>`) | Follow the next step in the message; unrecognized causes point to `drove doctor` and the server log |
 
+When the backend dies, or its connection drops, before a response is complete, the error
+says so, and the same request can be sent again: drove starts the model for it. Before the
+response starts, that is a `502` with the header `X-Drove-Model-Lost: true`. During an event
+stream, the last event is an `error` object with `"model_lost": true`. A timeout has neither.
+
 Startup errors carry a short message naming the cause, when drove recognizes it,
 and the next step. Backend output and exception details are written to the server
 log only.

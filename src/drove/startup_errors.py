@@ -40,6 +40,13 @@ class StartupDiagnosis:
         return f"Model {model_name!r} failed to start: {self.reason}. {hint}"
 
 
+OUT_OF_MEMORY = StartupDiagnosis(
+    "the system ran out of memory and killed it",
+    "Stop other models or programs, lower cache_ram or ctx_size "
+    f"('drove models config {MODEL}'), or use a smaller quantization.",
+)
+
+
 class BackendStartupError(RuntimeError):
     """A backend could not be launched or did not become healthy.
 
@@ -173,3 +180,13 @@ def diagnose_startup_failure(stderr: str, *, timeout: float | None = None) -> St
             f"'drove config startup_timeout_seconds {suggested}'. " + LOG_HINT,
         )
     return StartupDiagnosis("the backend exited during startup", LOG_HINT)
+
+
+def lost_backend_message(model_name: str, diagnosis: StartupDiagnosis | None) -> str:
+    """Explain to a client why a running model stopped answering its request."""
+    if diagnosis is None:
+        return (
+            f"Lost the connection to model {model_name!r} before it finished replying. {LOG_HINT}"
+        )
+    hint = diagnosis.hint.replace(MODEL, model_name)
+    return f"Model {model_name!r} stopped before it finished replying: {diagnosis.reason}. {hint}"

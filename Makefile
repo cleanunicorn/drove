@@ -237,7 +237,7 @@ service-install: install
 		echo "launchd user agent installed and started ($(LAUNCHD_PLIST))."; \
 	else \
 		mkdir -p "$(SERVICE_DIR)"; \
-		printf '[Unit]\nDescription=drove llama.cpp server manager and proxy\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=%s server\nEnvironment=PATH=%s\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n' \
+		printf '[Unit]\nDescription=drove llama.cpp server manager and proxy\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=%s server\nEnvironment=PATH=%s\nRestart=on-failure\nRestartSec=5\nOOMPolicy=continue\n\n[Install]\nWantedBy=default.target\n' \
 			"$(DROVE_BIN)" "$(PATH)" > "$(SERVICE_FILE)"; \
 		systemctl --user daemon-reload; \
 		systemctl --user enable drove.service; \

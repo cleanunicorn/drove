@@ -85,9 +85,23 @@ def _chat_error(error: Exception, base_url: str) -> str:
             f"Cannot reach drove server at {base_url}. "
             "Try drove server status; start it with drove serve if needed."
         )
+    if isinstance(error, httpx.RemoteProtocolError | httpx.ReadError):
+        detail = f" ({error})" if str(error) else ""
+        return (
+            f"Lost the connection to drove server at {base_url} mid-reply{detail}. "
+            "Check drove server status and the server logs, then retry."
+        )
     if isinstance(error, httpx.TimeoutException):
         return "The server request timed out. Check drove server status and retry."
     return str(error) or f"Chat request failed ({type(error).__name__}). Check drove server status."
+
+
+def _stream_error(error: object) -> str:
+    """The message of an error event sent after the reply started."""
+    message = error.get("message") if isinstance(error, dict) else error
+    if isinstance(message, str) and message:
+        return message
+    return "The model stopped with an error. Check drove server status and the server logs."
 
 
 async def stream_chat_events(
@@ -145,6 +159,7 @@ async def stream_chat_events(
                 raise RuntimeError(message)
             # Some providers send [DONE] even after reporting a failure.
             finished = failed = False
+            ended = tool_called = False
             async for line in resp.aiter_lines():
                 if report_completion and (
                     line.startswith("error:")
@@ -162,13 +177,13 @@ async def stream_chat_events(
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
-                    finished = True
+                    finished = ended = True
                     break
                 try:
                     obj = json.loads(data)
-                    if report_completion and (
-                        obj.get("error") is not None or obj.get("type") == "error"
-                    ):
+                    if obj.get("error") is not None:
+                        raise RuntimeError(_stream_error(obj["error"]))
+                    if report_completion and obj.get("type") == "error":
                         failed = True
                     usage = obj.get("usage")
                     if isinstance(usage, dict):
@@ -207,6 +222,7 @@ async def stream_chat_events(
                         continue
                     choice = obj["choices"][0]
                     reason = choice.get("finish_reason")
+                    ended = ended or reason is not None
                     if report_completion and reason is not None:
                         if reason == "stop":
                             finished = True
@@ -234,6 +250,7 @@ async def stream_chat_events(
                         yield {"kind": "content", "chunk": content}
 
                     for tc in delta.get("tool_calls", []):
+                        tool_called = True
                         yield {
                             "kind": "tool_call",
                             "index": tc.get("index", 0),
@@ -244,5 +261,11 @@ async def stream_chat_events(
                 except KeyError, json.JSONDecodeError:
                     failed = True
                     continue
+            if tool_called and not ended:
+                # The arguments may be cut off, so the call must not run.
+                raise RuntimeError(
+                    "The reply was cut off during a tool call, so the call was not run. "
+                    "Check drove server status and the server logs, then retry."
+                )
             if report_completion and finished and not failed:
                 yield {"kind": "done"}

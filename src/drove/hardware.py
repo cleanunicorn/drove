@@ -901,7 +901,21 @@ def recommend_model_settings(
                 "Enable embedded Multi-Token Prediction layers for faster generation"
             )
 
-    # 4. Explicit KV quantization request (e.g. `drove tune <model> --kv-quant`).
+    # 4. Weights held in host RAM leave less of it for the RAM prompt cache.
+    host_cache_mb = hw.recommended_cache_ram_mb
+    if host_cache_mb is not None:
+        host_weights = _host_weight_bytes(profile, settings, vram)
+        reserve = max(8 * _GIB, ram // 4)  # the OS, other programs, KV cache and buffers
+        spare_mb = max(0, ram - host_weights - reserve) // 2 // _MIB
+        cache_mb = max(1024, spare_mb // 1024 * 1024)
+        if cache_mb < host_cache_mb:
+            settings["cache_ram"] = cache_mb
+            reasons["cache_ram"] = (
+                f"Shrink the RAM prompt cache: about {host_weights / _GIB:.0f} GiB of "
+                "weights stay in host memory"
+            )
+
+    # 5. Explicit KV quantization request (e.g. `drove tune <model> --kv-quant`).
     if kv_quant:
         settings.setdefault("cache_type_k", "q8_0")
         reasons.setdefault(
@@ -918,6 +932,27 @@ def recommend_model_settings(
         clear_keys=tuple(clear_keys),
         notes=tuple(notes),
     )
+
+
+def _host_weight_bytes(profile: GGUFModelProfile, settings: dict[str, Any], vram: int) -> int:
+    """Estimate the weights *settings* keep in host RAM (*vram* is 0 without a discrete GPU)."""
+    lazy = settings.get("lazy_mode") == "on"
+    if not vram:
+        return profile.active_weight_bytes if lazy else profile.total_bytes
+    host = 0
+    if settings.get("cpu_moe"):
+        host = profile.routed_expert_bytes
+    elif cpu_blocks := settings.get("n_cpu_moe"):
+        if profile.expert_block_bytes:
+            host = sum(size for block, size in profile.expert_block_bytes if block < cpu_blocks)
+        else:
+            blocks = max(1, profile.metadata.block_count or 0)
+            host = profile.routed_expert_bytes * min(cpu_blocks, blocks) // blocks
+    elif settings.get("fit") == "on":
+        host = max(0, profile.active_weight_bytes - int(vram * 0.85))
+    if "override_tensor" in settings and not lazy:
+        host += profile.ple_bytes
+    return host
 
 
 def _plan_partial_cpu_moe(
@@ -1220,6 +1255,16 @@ def resolve_llama_tuning_layer(
     for key in sorted(clear_keys):
         if key not in llama_fields_set or effective_llama.get(key) == llama_field_defaults.get(key):
             effective_llama.pop(key, None)
+
+    # `drove tune --apply` writes the host-wide cache_ram default to config.toml.
+    # That copy is not a user's choice, so a smaller per-model value still applies.
+    if (
+        auto_tune
+        and tuning is not None
+        and "cache_ram" in tuning.settings
+        and effective_llama.get("cache_ram") == hardware.recommended_cache_ram_mb
+    ):
+        effective_llama.pop("cache_ram", None)
 
     user_explicit = {**effective_llama, **global_dict, **model_dict, **raw_overrides}
     auto_defaults: dict[str, Any] = {}

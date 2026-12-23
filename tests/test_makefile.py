@@ -141,6 +141,9 @@ finally:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"killed": 2, "chat_alive": True}
+    # Losing a model to the OOM killer must not stop the whole service.
+    unit = (tmp_path / "service" / "drove.service").read_text()
+    assert "\nOOMPolicy=continue\n" in unit.split("[Service]")[1].split("[Install]")[0]
 
 
 def _launchd_harness(

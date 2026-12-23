@@ -233,9 +233,11 @@ def register_control_routes(
         abandoned = bool(payload.get("abandoned", False))
         is_error = bool(payload.get("error", False))
 
+        released: dict[str, Any] = {"released": True}
         try:
             if is_error and not abandoned:
                 stats.request_error()
+                released["message"] = await manager.lost_backend_message(resolved_model, slot)
             elif not abandoned:
                 _record_completed_metrics(
                     payload, resolved_model, stats, current_config, observe_writer
@@ -244,7 +246,7 @@ def register_control_routes(
             manager.request_finished(resolved_model, slot)
             stats.request_finished()
 
-        return JSONResponse({"released": True})
+        return JSONResponse(released)
 
     return state
 

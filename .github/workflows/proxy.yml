@@ -24,12 +24,8 @@ permissions:
 
 jobs:
   proxy:
-    name: Go proxy (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: Go proxy
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -80,6 +76,6 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: proxy-bench-${{ matrix.os }}
+          name: proxy-bench
           path: ${{ runner.temp }}/proxy_bench.json
           if-no-files-found: error

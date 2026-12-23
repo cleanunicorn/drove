@@ -6,6 +6,19 @@
 
 - Corrected the contributing and release guides: PRs land as merge commits, and
   the branch's commits, not the PR title, decide the version bump.
+- Auto-tuning now lowers `cache_ram` for models that keep many weights in host RAM,
+  instead of sizing the prompt cache from total RAM alone. This also replaces a
+  `config.toml` value equal to the host default, which `drove tune --apply` writes.
+  Other values you set are kept.
+
+### Fixed
+
+- When a model backend dies mid-reply, the server now ends the stream with an error
+  that says why, such as running out of memory. Before, the reply ended as if it were
+  complete, and `drove chat` could try to run a cut-off tool call and report "invalid
+  JSON arguments". Startup failures name running out of memory too.
+- The Linux service now keeps running when the system kills a model for using too much
+  memory. Rerun `make service-install` to update an existing service.
 
 ## v0.55.1 (2026-12-22)
 

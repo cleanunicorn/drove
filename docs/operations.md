@@ -110,6 +110,22 @@ On Linux, enable boot-without-login lingering with
 `loginctl enable-linger "$USER"`. On macOS, the `launchd` user agent starts at
 login and logs to `~/Library/Logs/drove/server.log`.
 
+### When a model runs out of memory
+
+If Linux runs out of RAM, it usually kills `llama-server`, the largest process.
+The unit sets `OOMPolicy=continue`, so only that model stops: drove keeps running
+and loads the model again on the next request. Services installed before this
+setting was added restart drove as well. Rerun `make service-install`, or run
+`systemctl --user edit drove.service`, add these lines, and restart the service:
+
+```ini
+[Service]
+OOMPolicy=continue
+```
+
+To confirm the cause, run `journalctl -k | grep -i "out of memory"`. To prevent
+it, lower `cache_ram` or `ctx_size`, or use a smaller quantization.
+
 ## Upgrade drove
 
 Interactive chat runs on Go and requires Go 1.25+ locally. The

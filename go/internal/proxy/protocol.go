@@ -193,19 +193,20 @@ func (c *ControlClient) Claim(ctx context.Context, req ClaimRequest) (*ClaimResp
 }
 
 // Release calls POST /internal/v1/release with a short detached timeout so cancelled
-// client requests still settle their slot.
-func (c *ControlClient) Release(req ReleaseRequest) error {
+// client requests still settle their slot. For a failed request it returns Python's
+// client-safe explanation of why the backend stopped answering, if any.
+func (c *ControlClient) Release(req ReleaseRequest) (string, error) {
 	req.Version = ProtocolVersion
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return fmt.Errorf("marshal release request: %w", err)
+		return "", fmt.Errorf("marshal release request: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/internal/v1/release", bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if c.token != "" {
@@ -214,14 +215,18 @@ func (c *ControlClient) Release(req ReleaseRequest) error {
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("release returned HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("release returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	var out struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &out)
+	return out.Message, nil
 }
 
 // ForwardControl forwards a read-only control route (/health, /status, /v1/models) to Python.

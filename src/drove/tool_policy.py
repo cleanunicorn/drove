@@ -124,12 +124,17 @@ def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
     return cap_middle_output(text, limit)
 
 
-def cap_middle_output(text: str, limit: int = TOOL_OUTPUT_LIMIT, *, head_ratio: float = 0.6) -> str:
+def cap_middle_output(
+    text: str,
+    limit: int = TOOL_OUTPUT_LIMIT,
+    *,
+    head_ratio: float = 0.6,
+    marker: str = f"{TRUNCATION_NOTICE}\n",
+) -> str:
     """Cut *text* to at most *limit* UTF-8 bytes, keeping both head and tail around a notice."""
     data = text.encode("utf-8", errors="surrogatepass")
     if len(data) <= limit:
         return text
-    marker = f"{TRUNCATION_NOTICE}\n"
     marker_bytes = len(marker.encode("utf-8"))
     if limit <= marker_bytes:
         return cap_prefix(text, limit)
@@ -418,6 +423,8 @@ def decide(
         return Decision(True, grant, True, f"MCP server {mcp_server}")
     if name == "shell_execute":
         return _decide_shell(arguments, ctx)
+    if name == "read_tool_output" and ctx.remote_endpoint:
+        return Decision(True, reason="This sends saved command output to a remote server.")
     if name in PER_CALL_TOOLS:
         if ctx.accept_edits and not ctx.remote_endpoint and name in WRITE_TOOLS:
             try:

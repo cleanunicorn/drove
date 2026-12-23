@@ -1,0 +1,123 @@
+"""Reversible harness experiments. Never mutate the shared tool schemas."""
+
+import json
+import os
+import re
+from itertools import chain
+from typing import Any
+from uuid import uuid4
+
+from drove.tool_policy import cap_middle_output, cap_prefix
+
+PREVIEW_BYTES = 2048
+
+_OUTPUT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_tool_output",
+        "description": (
+            "Read a section of a saved shell result without rerunning the command. "
+            "Use 1-based inclusive lines or 0-based character offset and limit."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "output_id": {"type": "string"},
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1},
+            },
+            "required": ["output_id"],
+        },
+    },
+}
+
+
+def enabled(experiment: str) -> bool:
+    return experiment in map(str.strip, os.getenv("DROVE_HARNESS_EXPERIMENTS", "").split(","))
+
+
+def tool_definitions() -> list[dict[str, Any]]:
+    from drove.tools import background_definitions
+
+    tools = background_definitions()
+    return [*tools, _OUTPUT_TOOL] if enabled("preview") else tools
+
+
+def mark_output(message: dict[str, Any], call: dict[str, str], status: str) -> None:
+    """Assign per-result handles. The model may reuse call IDs even within a session."""
+    if status != "done":
+        return
+    content = message["content"]
+    if call["name"] == "shell_execute" and enabled("preview"):
+        if len(content.encode("utf-8", "surrogatepass")) > PREVIEW_BYTES:
+            message["progress"] = {"output_id": uuid4().hex[:12]}
+    elif call["name"] == "check_background_task" and enabled("wait"):
+        if match := re.match(r"Task (\w+) status: (finished|timed out|failed|stopped)\b", content):
+            message["progress"] = {"terminal_task": match[1]}
+
+
+def shell_preview(content: str, output_id: str) -> str:
+    """Keep the saved result and exit status. Only the outgoing copy is shortened."""
+    diagnostics = [
+        f"Line {i}: {line}"
+        for i, line in enumerate(content.splitlines(), 1)
+        if re.search(r"\b(?:warn(?:ing)?|error|fatal)\b", line, re.I)
+    ]
+    marker = (
+        f"\n[… {len(content.splitlines())} lines, {len(content)} chars. "
+        f"Use read_tool_output output_id={output_id} to inspect omitted text.]\n"
+    )
+    if diagnostics:
+        marker += cap_prefix("\n".join(diagnostics), 384) + "\n"
+    return cap_middle_output(content, PREVIEW_BYTES, marker=marker)
+
+
+def read_tool_output(
+    arguments: str,
+    history: list[dict[str, Any]],
+    archives: list[dict[str, Any]],
+) -> str:
+    """Resolve a saved result in this conversation only. No path or command is accepted."""
+    from drove.tools import ToolFailure
+
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        args = None
+    if not isinstance(args, dict) or not isinstance(output_id := args.pop("output_id", None), str):
+        return ToolFailure("Error: provide the output_id from a shell preview.")
+    lines = bool(args.keys() & {"start_line", "end_line"})
+    valid = {"start_line", "end_line"} if lines else {"offset", "limit"}
+    if not args.keys() <= valid or any(
+        type(v) is not int or v < (0 if k == "offset" else 1) for k, v in args.items()
+    ):
+        return ToolFailure("Error: specify inclusive lines or an offset and limit.")
+
+    archived = (m for record in archives for m in record["messages"])
+    matches = {
+        m["content"]
+        for m in chain(history, archived)
+        if m["role"] == "tool"
+        and (progress := m.get("progress", {})).get("output_id") == output_id
+        and "output_key" not in progress
+    }
+    if len(matches) != 1:
+        return ToolFailure("Error: no unique saved result for this output_id in this session.")
+    text = matches.pop()
+    if lines:
+        parts = text.splitlines(keepends=True)
+        start = args.get("start_line", 1) - 1
+        offset = sum(map(len, parts[:start]))
+        section = "".join(parts[start : args.get("end_line")])
+    else:
+        offset = args.get("offset", 0)
+        section = text[offset : offset + args.get("limit", len(text))]
+    if not section:
+        return ToolFailure("Error: requested range is empty or outside the saved result.")
+    data = section.encode("utf-8", "surrogatepass")
+    if len(data) <= PREVIEW_BYTES:
+        return section
+    page = data[: PREVIEW_BYTES - 64].decode("utf-8", errors="ignore")
+    return f"{page}\n[More available from offset={offset + len(page)}.]"

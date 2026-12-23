@@ -34,6 +34,13 @@ def _offline_context_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _resend_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not wait before sending a request again, nor for a server that is not there."""
+    monkeypatch.setattr("drove.resend.RESEND_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr("drove.resend.RECONNECT_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_server(monkeypatch: pytest.MonkeyPatch) -> None:
     """Refuse drove's default port, where a developer's own server may be running a chat."""
     connect = socket.socket.connect

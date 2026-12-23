@@ -10,6 +10,8 @@ from typing import Any
 import httpx
 
 from drove.compaction import RESTATED, outgoing_messages
+from drove.resend import ModelLostError
+from drove.startup_errors import MODEL_LOST_FIELD, MODEL_LOST_HEADER
 from drove.tools import TOOL_DEFINITIONS
 
 # UI-only metadata recorded on saved messages (assistant model/stopped/thinking, user
@@ -156,6 +158,8 @@ async def stream_chat_events(
                 message = _http_error(resp.status_code, body)
                 if _is_context_overflow(body):
                     raise ContextOverflowError(message)
+                if MODEL_LOST_HEADER in resp.headers:
+                    raise ModelLostError(message)
                 raise RuntimeError(message)
             # Some providers send [DONE] even after reporting a failure.
             finished = failed = False
@@ -181,8 +185,9 @@ async def stream_chat_events(
                     break
                 try:
                     obj = json.loads(data)
-                    if obj.get("error") is not None:
-                        raise RuntimeError(_stream_error(obj["error"]))
+                    if (error := obj.get("error")) is not None:
+                        lost = isinstance(error, dict) and error.get(MODEL_LOST_FIELD) is True
+                        raise (ModelLostError if lost else RuntimeError)(_stream_error(error))
                     if report_completion and obj.get("type") == "error":
                         failed = True
                     usage = obj.get("usage")
@@ -263,7 +268,7 @@ async def stream_chat_events(
                     continue
             if tool_called and not ended:
                 # The arguments may be cut off, so the call must not run.
-                raise RuntimeError(
+                raise ModelLostError(
                     "The reply was cut off during a tool call, so the call was not run. "
                     "Check drove server status and the server logs, then retry."
                 )

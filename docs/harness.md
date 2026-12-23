@@ -230,6 +230,11 @@ To use the harness from an editor or another app, see
   it asks for longer, up to 600. Tell it to use a longer timeout, or to run the
   command in the background, where the limit is 10 minutes and can be raised to an hour.
 
+- **The reply disappears and starts over.** The model stopped, usually because the
+  computer ran out of memory, so chat restarted it and asked again. If it happens again
+  within 10 minutes, chat shows the error instead. See
+  [When a model runs out of memory](./operations.md#when-a-model-runs-out-of-memory).
+
 For server and model problems, see [Troubleshooting](./troubleshooting.md).
 
 [← Getting started](./getting-started.md) · [CLI reference →](./cli.md)

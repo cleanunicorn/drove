@@ -89,6 +89,11 @@ client overrides, and recovery after a disconnect.
   the weights it will hold in host RAM with what Linux reports as available, swap included. A
   start that cannot fit is a startup failure (503). Memory-mapped weights and unknown numbers
   skip the check, because a wrong refusal costs more than a missed one.
+- Both proxies mark an error caused by a dead backend (`X-Drove-Model-Lost` header or
+  `model_lost` in the final SSE event), so that a client need not guess from the text. Every
+  chat front end passes its requests through `resend.py`, which drops the partial reply and
+  sends the request once more. Its limit belongs to the conversation and covers replies,
+  summaries and subagents, because all of them lose the same model.
 - Stopping sends SIGTERM, then SIGKILL after 10 s (120 s for an MLX worker, which writes its
   whole KV cache to disk while shutting down); the final wait is bounded too, so a process
   whose descendants keep a pipe open cannot hold the manager lock. A partial MLX cache file

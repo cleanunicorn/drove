@@ -11,6 +11,10 @@
   minute or more until the system killed it, often along with other programs. Models that
   `llama-server` memory-maps, which is its default, are not checked. To turn the check
   off, run `drove config memory_check false`.
+- When a model is killed during a reply, for example because the system ran out of memory,
+  or the server restarts, `drove chat` now removes the partial reply, shows a short note and
+  sends the request again. It does so once, and not again if the model dies a second time
+  within 10 minutes.
 - When a model dies before its answer is complete, the API error now says so in a form
   clients can check: the header `X-Drove-Model-Lost: true` on a `502`, or
   `"model_lost": true` in the error that ends a stream. The request can then be sent again.

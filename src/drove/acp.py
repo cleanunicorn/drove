@@ -145,6 +145,16 @@ class Conversation:
             await self.update(
                 "agent_thought_chunk", content=_text(f"Compacted {data['messages']} messages.")
             )
+        elif kind == "resend":
+            # A client cannot take back text it was sent, so say in the text that it is void.
+            await self.update(
+                "agent_message_chunk" if data["discard"] else "agent_thought_chunk",
+                content=_text(
+                    f"\n\n[{data['reason']} The reply starts over.]\n\n"
+                    if data["discard"]
+                    else data["reason"]
+                ),
+            )
         elif kind == "usage":
             used = _context_used(data)
             if used is not None and self.agent.context_length:

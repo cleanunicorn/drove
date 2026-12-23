@@ -1072,6 +1072,25 @@ call ID without an output fingerprint. Use full-output traces for comparisons
 because older sessions may contain abbreviated results. Replay cannot predict
 how a live model will respond.
 
+### When the model stops during a reply
+
+If the model's process dies before a reply is complete, usually because the system ran
+out of memory, or if the connection drops, chat removes the partial reply, says so in a
+note, and sends the same messages again. The server starts the model again for that
+request. No tool that the partial reply asked for has run. If the server itself is
+restarting, chat tries to reach it for up to a minute. Esc stops the wait.
+
+This happens once per request, and only if the conversation had no other such failure in
+the last 10 minutes. A model that keeps running out of memory therefore ends in an error; see
+[When a model runs out of memory](./operations.md#when-a-model-runs-out-of-memory).
+Summaries and `explore_codebase` subagents are sent again in the same way and count toward
+the same limit. Generated titles are not. An error from a server that is up, or a timeout,
+does not lead to a resend.
+
+[Headless chat](#headless-chat) and the [ACP agent](#acp-agent) do the same. An ACP client
+cannot remove text it has already received, so there the note says that the reply starts
+over.
+
 ## Compacting the context
 
 The whole conversation is sent with every request, so a long chat, and tool output
@@ -1182,7 +1201,10 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   come `text` and `thinking` events (`delta`), `tool_start` (`id`, `name`,
   `arguments`), `tool_end` (`id`, `name`, `status`: `done`, `failed` or `denied`),
   `compaction` (`messages`: how many messages a summary replaced; see
-  [auto-compaction](#compacting-the-context), which `-p` follows too), and `usage`
+  [auto-compaction](#compacting-the-context), which `-p` follows too), `resend`
+  (`reason`, and `discard`: whether the `text` and `thinking` events of the current
+  model request are void; see
+  [When the model stops during a reply](#when-the-model-stops-during-a-reply)), and `usage`
   (token counts per model request, when the endpoint reports them). The
   last event is always `result`: `status` (`success`, `error` or `interrupted`),
   `reply`, `session_id`, total `usage`, `error` and `exit_code`. `schema` changes only

@@ -313,7 +313,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "check_background_task",
             "description": (
                 "Get the status and output of a background task. Pass wait to block until it"
-                " ends instead of polling or sleeping."
+                " ends instead of polling or sleeping, or stop to end it."
             ),
             "parameters": {
                 "type": "object",
@@ -327,6 +327,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "description": (
                             "Seconds to wait for the task to end (0-600, default 0)."
                             " Returns as soon as it ends."
+                        ),
+                    },
+                    "stop": {
+                        "type": "boolean",
+                        "description": (
+                            "End the task, for example when it hangs or is no longer needed,"
+                            " and return its output."
                         ),
                     },
                 },
@@ -410,10 +417,25 @@ PLAN_MODE_NOTE = (
     " Do NOT call write_file, edit_file, or shell_execute until plan mode is turned off."
 )
 PLAN_MODE_DENIED = (
-    "Error: Plan mode is active (read-only). File edits and shell commands are disabled; use"
-    " read_file, search_files, list_files, explore_codebase, or todo_write to design the plan,"
-    " or ask the user to run /plan off to implement."
+    "Error: Plan mode is active (read-only). File edits, shell commands and stopping background"
+    " tasks are disabled; use read_file, search_files, list_files, explore_codebase, or"
+    " todo_write to design the plan, or ask the user to run /plan off to implement."
 )
+
+
+def blocked_in_plan_mode(name: str, arguments: str) -> bool:
+    """Whether a call would change something, which plan mode leaves to the user.
+
+    Ending a process does, just as starting one: the user may still rely on that server.
+    Reading its output does not.
+    """
+    if name != "check_background_task":
+        return name in PLAN_MODE_BLOCKED_TOOLS
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return False
+    return isinstance(args, dict) and _wants_stop(args)
 
 
 def with_plan_mode_note(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -480,8 +502,9 @@ _CONTAINER_CLIENTS = frozenset({"docker", "podman", "nerdctl"})
 _STDOUT_LIMIT = 13 * 1024
 _STDERR_LIMIT = 6 * 1024
 _MAX_BACKGROUND_RUNNING = 4
-_MAX_BACKGROUND_FINISHED = 16
-_BACKGROUND_RETENTION_SECONDS = 600.0
+# Long enough to come back to a build after other work; each result holds about 20 KiB.
+_MAX_BACKGROUND_FINISHED = 64
+_BACKGROUND_RETENTION_SECONDS = 3600.0
 _BACKGROUND_ID_CHARS = 8
 _BACKGROUND_STARTED = "Started background task with ID: "
 # How many of a hung command's processes a timeout names, and how much of each command line.
@@ -1272,8 +1295,8 @@ class CommandStopped(Exception):
     #: What may still be running although the command was killed.
     leftover = ""
 
-    def report(self) -> str:
-        return f"Error: the user stopped the command.{self.leftover}"
+    def report(self, by: str = "the user") -> str:
+        return f"Error: {by} stopped the command.{self.leftover}"
 
 
 class CommandTimedOut(Exception):
@@ -1511,7 +1534,8 @@ def _start_background(command: str, timeout: float, cwd: Path, owner: str | None
     if task_id is None:
         return ToolBusy(
             f"Error: {_MAX_BACKGROUND_RUNNING} background tasks are already running;"
-            " wait for one to finish (check_background_task with wait) before starting another"
+            " wait for one to finish (check_background_task with wait) or end one (with stop)"
+            " before starting another"
         )
     try:
         threading.Thread(target=_run_task, args=(task,), daemon=True).start()
@@ -1569,8 +1593,9 @@ def _hand_over(task: dict[str, Any]) -> str | None:
         f" {_HAND_OVER_SECONDS:g} seconds it moved to the background, where its timeout of"
         f" {task['timeout']:g} seconds still applies.\n"
         f"Running now: {doing}. {_quiet_time(seen.last_at, 'ago')}\n"
-        "Call check_background_task with wait to get its result. Do not start it again, and do"
-        " not rely on what it should have done until it has finished.\n"
+        "Call check_background_task with wait to get its result, or with stop if it is stuck. Do"
+        " not start it again, and do not rely on what it should have done until it has"
+        " finished.\n"
     )
     return reply + (f"Latest output:\n{seen.tail}" if seen.tail else "")
 
@@ -1628,6 +1653,13 @@ def running_background_tasks() -> frozenset[str]:
         )
 
 
+def _await_ends(tasks: list[dict[str, Any]]) -> None:
+    """Wait for tasks that were asked to stop, but not for one stuck in the kernel."""
+    deadline = time.monotonic() + _STOP_GRACE_SECONDS + 3 * _KILL_WAIT_SECONDS
+    for task in tasks:
+        task["ended"].wait(max(0.0, deadline - time.monotonic()))
+
+
 def stop_background_tasks(
     owner: str | None = None, *, keep: frozenset[str] = frozenset(), wait: bool = False
 ) -> int:
@@ -1649,9 +1681,7 @@ def stop_background_tasks(
         for task in stopped:
             task["stop"].set()
     if wait:
-        deadline = time.monotonic() + _STOP_GRACE_SECONDS + 3 * _KILL_WAIT_SECONDS
-        for task in running:  # including those that were already stopping
-            task["ended"].wait(max(0.0, deadline - time.monotonic()))
+        _await_ends(running)  # including those that were already stopping
     return len(stopped)
 
 
@@ -1677,7 +1707,8 @@ def _run_task(task: dict[str, Any]) -> None:
                 "returncode": returncode,
             }
         except CommandStopped as error:
-            update = {"status": "stopped", "output": seen.text(), "error": error.report()}
+            report = error.report(by=task.get("stopped_by", "the user"))
+            update = {"status": "stopped", "output": seen.text(), "error": report}
         except CommandTimedOut as error:
             update = {"status": "timed out", "output": seen.text(), "error": error.report()}
         truncated = any(TRUNCATION_NOTICE in update[key] for key in ("output", "error"))
@@ -2373,6 +2404,10 @@ def _searchable_text(path: Path) -> str | None:
         return None
 
 
+def _wants_stop(args: dict[str, Any]) -> bool:
+    return args.get("stop") in (True, "true", "True")
+
+
 def _check_background_task(
     args: dict[str, Any], owner: str | None, stop: threading.Event | None = None
 ) -> str:
@@ -2387,8 +2422,19 @@ def _check_background_task(
 
     task = snapshot()
     if task is None:
-        return ToolFailure(f"Error: task ID '{task_id}' not found")
-    if wait and task["status"] == "running":
+        return ToolFailure(
+            f"Error: task ID '{task_id}' not found. Results are kept for an hour, and only while"
+            " this chat stays open."
+        )
+    if _wants_stop(args) and task["status"] == "running":
+        with _background_lock:
+            registered = _background_tasks.get(task_id)
+            if registered is not None and not task["stop"].is_set():
+                registered["stopped_by"] = "you"
+                task["stop"].set()
+        _await_ends([task])
+        task = snapshot() or task
+    elif wait and task["status"] == "running":
         deadline = time.monotonic() + wait
         while (left := deadline - time.monotonic()) > 0:
             if task["ended"].wait(min(left, _STOP_POLL_SECONDS)):
@@ -2404,7 +2450,10 @@ def _check_background_task(
     if status == "running":
         if tail := task["seen"].tail:
             res += f"Latest output:\n{tail}\n"
-        res += "Still running. Do other work, or check again with wait.\n"
+        if task["stop"].is_set():
+            res += "It was asked to stop and is ending.\n"
+        else:
+            res += "Still running. Do other work, check again with wait, or end it with stop.\n"
     else:
         res += f"Output:\n{task['output']}{task['note']}\n"
         if task["error"]:

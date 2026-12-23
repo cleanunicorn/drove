@@ -48,7 +48,6 @@ from drove.tool_policy import (
 from drove.tools import (
     EXPLORE_READ_TOOL_NAMES,
     EXPLORE_TOOL_DEFINITIONS,
-    PLAN_MODE_BLOCKED_TOOLS,
     PLAN_MODE_DENIED,
     TOOL_DEFINITIONS,
     OriginApproval,
@@ -58,6 +57,7 @@ from drove.tools import (
     ToolFailure,
     ToolLoopGuard,
     ToolStopped,
+    blocked_in_plan_mode,
     execute_tool,
     normalize_cd_workdir,
     validate_explore_args,
@@ -423,7 +423,7 @@ class AgentLoop:
         # A read cannot save the placeholder anywhere, and may well be searching for it.
         if name not in READ_TOOLS and has_elided_argument(args):
             result, status = ELIDED_ARGUMENT_DENIED, "failed"
-        elif plan_mode and (name in PLAN_MODE_BLOCKED_TOOLS or external):
+        elif plan_mode and (external or blocked_in_plan_mode(name, args)):
             result, status = PLAN_MODE_DENIED, "failed"
         elif not await authorize():
             result, status = denied, "denied"

@@ -284,7 +284,7 @@ class TurnVerification:
             return (
                 f"[Unfinished command] A command you ran moved to the background as task"
                 f" {unread[-1]}, and you have not read how it ended. Call check_background_task"
-                " with wait, or explain what remains unfinished."
+                " with wait, end it with stop, or explain what remains unfinished."
             )
         unresolved = self.checked_changes and self.outcome in {"failed", "inconclusive"}
         if unresolved and can_run_shell:

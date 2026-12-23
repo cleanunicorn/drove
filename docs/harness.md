@@ -130,7 +130,7 @@ These are the built-in tools and what happens by default with a local server:
 | `edit_file` | Replaces text in a file | Every time |
 | `write_file` | Creates or replaces a file | Every time |
 | `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory |
-| `check_background_task` | Reads a background command's status and output, or waits for it to end | Never |
+| `check_background_task` | Reads a background command's status and output, waits for it to end, or stops it | Never |
 | `fetch_url` | Downloads a web page | Once per site until you allow it; private addresses get a separate warning |
 | `todo_write` | Updates the plan shown in the side pane | Never |
 

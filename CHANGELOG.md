@@ -6,6 +6,8 @@
 
 - `check_background_task` can wait for a background command to end, so the model no
   longer needs `sleep` loops. It also shows a running command's latest output.
+- `check_background_task` can stop a background command that the same chat started. In
+  plan mode it can only read.
 
 ### Changed
 
@@ -24,6 +26,8 @@
   at 80% context use instead of 70%, only when that frees at least 15% of the context,
   and older reasoning and long tool-call arguments are left out of requests with it. The
   saved session and `/undo` keep everything.
+- Results of finished background commands stay readable for an hour, up to the newest 64,
+  instead of ten minutes and 16.
 - When a command of the model times out, the error now names the process that was still
   running, says how long ago it last printed something, and warns that the output is
   incomplete. Before, it gave only the time limit, so the model often repeated the same

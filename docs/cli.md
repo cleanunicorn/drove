@@ -824,8 +824,8 @@ can use project configuration, including external commands or fixes.
 `write_file` and `edit_file` calls whose resolved target stays inside the working
 directory run without asking, while writes outside the working directory, shell
 commands, remote endpoints and URL fetches continue to prompt as usual. Use `/plan on`
-(or `--plan`) to enter read-only planning mode, where `write_file`, `edit_file` and
-`shell_execute` are blocked while `read_file`, `search_files`, `list_files`,
+(or `--plan`) to enter read-only planning mode, where `write_file`, `edit_file`,
+`shell_execute` and stopping background tasks are blocked while `read_file`, `search_files`, `list_files`,
 `explore_codebase` and `todo_write` remain available; `/plan` opens the full current
 plan and `/plan off` returns to normal tool permissions.
 
@@ -909,8 +909,9 @@ and the latest output, and the timeout stays the same. The approval prompt says 
 the timeout. When all four slots are in use, the command stays in the foreground instead.
 
 `check_background_task` shows a running task's latest output, and with `"wait": 300` it
-returns as soon as the task ends or after that many seconds (up to 600). Results stay
-available to it for ten minutes. Esc kills the tasks the current turn started. Pressing Esc
+returns as soon as the task ends or after that many seconds (up to 600). With `"stop": true`
+it ends a task that the same chat started, without asking you. The newest 64 results stay
+available to it for an hour. Esc kills the tasks the current turn started. Pressing Esc
 twice quickly, quitting the chat, and Ctrl+C in `drove chat -p` kill every running background
 task; `check_background_task` then reports it as `stopped`, with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.

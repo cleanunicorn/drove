@@ -800,6 +800,8 @@ def test_headless_plan_mode_blocks_mutations_and_allows_reads_and_todos(env) -> 
         ),
         _call("edit_file", {"path": "app.py", "old_string": "1", "new_string": "2"}, "c3"),
         _call("shell_execute", {"command": "echo mutate"}, "c4"),
+        _call("check_background_task", {"task_id": "x", "stop": True}, "c5"),
+        _call("check_background_task", {"task_id": "x"}, "c6"),
         _text("Here is the plan."),
     )
     result = _invoke(
@@ -813,6 +815,10 @@ def test_headless_plan_mode_blocks_mutations_and_allows_reads_and_todos(env) -> 
     c4_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c4")
     assert "Plan mode is active" in c3_msg["content"]
     assert "Plan mode is active" in c4_msg["content"]
+    c5_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c5")
+    c6_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c6")
+    assert "Plan mode is active" in c5_msg["content"]
+    assert "not found" in c6_msg["content"]  # reading is allowed
 
 
 def test_explore_codebase_runs_isolated_read_only_subagent(env) -> None:

@@ -637,6 +637,44 @@ def test_running_background_tasks_are_limited(no_background_tasks) -> None:
     assert "already running" in refused
 
 
+def test_the_model_can_stop_a_task_of_its_own_session(tmp_path, no_background_tasks) -> None:
+    mine, other = ToolContext(cwd=tmp_path, background_owner="a"), ToolContext(background_owner="b")
+    start = json.dumps({"command": "echo $$ > pid; echo early; sleep 41", "background": True})
+    task_id = tools.launched_task(execute_tool("shell_execute", start, context=mine))
+    stop = json.dumps({"task_id": task_id, "stop": True})
+    pid = _read_pid(tmp_path / "pid")
+    try:
+        denied = execute_tool("check_background_task", stop, context=other)
+        assert isinstance(denied, ToolFailure) and "not found" in denied
+        assert task_id in tools.running_background_tasks()
+
+        result = execute_tool("check_background_task", stop, context=mine)
+        assert not isinstance(result, ToolFailure)
+        assert "status: stopped" in result and "Output:\nearly\n" in result
+        assert "you stopped the command" in result  # not the user
+        assert not _alive(pid)
+        assert execute_tool("check_background_task", stop, context=mine) == result
+    finally:
+        tools.stop_background_tasks(wait=True)
+
+
+def test_stopping_an_ended_task_returns_its_result(no_background_tasks) -> None:
+    task_id = _start({"command": "echo built", "background": True})
+    assert "status: finished" in _wait_for(task_id)
+    result = execute_tool("check_background_task", json.dumps({"task_id": task_id, "stop": True}))
+    assert "status: finished" in result and "Return code: 0" in result
+
+
+def test_plan_mode_can_read_a_background_task_but_not_stop_it() -> None:
+    def blocked(**args: object) -> bool:
+        return tools.blocked_in_plan_mode("check_background_task", json.dumps(args))
+
+    assert not blocked(task_id="x", wait=30) and not blocked(task_id="x", stop=False)
+    assert blocked(task_id="x", stop=True)
+    assert tools.blocked_in_plan_mode("shell_execute", "{}")
+    assert not tools.blocked_in_plan_mode("read_file", "{}")
+
+
 def test_a_task_that_is_stopping_does_not_hold_its_slot(monkeypatch, no_background_tasks) -> None:
     monkeypatch.setattr(tools, "_STOP_GRACE_SECONDS", 0.5)
     stubborn = {"command": "trap '' TERM; while :; do sleep 0.02; done", "background": True}

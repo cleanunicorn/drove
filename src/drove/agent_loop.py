@@ -18,6 +18,7 @@ from drove.compaction import (
     apply_summary,
     automatic_mask,
     drop_tool_outputs,
+    has_elided_argument,
     masking_threshold,
     past_threshold,
     pending_tokens,
@@ -69,6 +70,10 @@ HEADLESS_DENIED = (
     "Error: Tool call denied. drove chat is running non-interactively (-p), so nobody "
     "can approve this call; it needs a saved allowed_tools grant or "
     "--dangerously-skip-permissions. Continue without it."
+)
+ELIDED_ARGUMENT_DENIED = (
+    "Error: Not run. The arguments contain a '[… characters left out of context]' placeholder"
+    " copied from an earlier call. Send the full text; read the file first if you need it."
 )
 _NOT_RUN = "Error: Tool not executed because the reply was stopped."
 _EMPTY_REPLY_NUDGE = (
@@ -414,7 +419,10 @@ class AgentLoop:
         name, args = call["name"], call["arguments"]
         if guard and (blocked := guard.check(name, args, compare_content=True)) is not None:
             return blocked, "failed"
-        if plan_mode and (name in PLAN_MODE_BLOCKED_TOOLS or external):
+        # A read cannot save the placeholder anywhere, and may well be searching for it.
+        if name not in READ_TOOLS and has_elided_argument(args):
+            result, status = ELIDED_ARGUMENT_DENIED, "failed"
+        elif plan_mode and (name in PLAN_MODE_BLOCKED_TOOLS or external):
             result, status = PLAN_MODE_DENIED, "failed"
         elif not await authorize():
             result, status = denied, "denied"

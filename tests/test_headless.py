@@ -685,6 +685,27 @@ def test_doom_loop_breaker_intercepts_third_identical_failing_call(env) -> None:
     assert "Loop detected" in third_tool_msg
 
 
+def test_a_copied_elision_placeholder_is_never_written(env) -> None:
+    content = "x = 1\n… [1,234 characters left out of context]"
+    stream = FakeStream(
+        _call("write_file", {"path": "new.py", "content": content}, "c1"), _text("Done")
+    )
+    result = _invoke(env, stream, "m", "-p", "write it", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    assert "Not run" in stream.requests[1][-1]["content"]
+    assert not (env["work"] / "new.py").exists()
+
+
+def test_searching_for_the_elision_placeholder_is_allowed(env) -> None:
+    text = "[12 characters left out of context]"
+    (env["work"] / "log.txt").write_text(f"{text}\n")
+    stream = FakeStream(_call("search_files", {"content_query": text}, "c1"), _text("Done"))
+    result = _invoke(env, stream, "m", "-p", "find it", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    assert "Not run" not in stream.requests[1][-1]["content"]
+    assert "log.txt:1:" in stream.requests[1][-1]["content"]
+
+
 def test_pre_stop_syntax_gate_nudges_once_when_edited_file_has_syntax_error(env) -> None:
     work = env["work"]
     target = work / "calc.py"

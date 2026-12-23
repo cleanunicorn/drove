@@ -15,7 +15,9 @@ before the assistant's. The cut always falls before an assistant or user message
 so a tool call is never separated from its results.
 
 A tool compaction keeps every message but replaces the content of older tool
-results with a short stub, which keeps each call paired with its result.
+results with a short stub, which keeps each call paired with its result. After an
+automatic one, :func:`outgoing_messages` also leaves out the reasoning and shortens the
+long arguments of the calls before the newest stub; the history itself keeps them.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -45,21 +48,24 @@ TOOL_ARGUMENTS_PREVIEW = 500
 CHARS_PER_TOKEN = 4
 # A mid-turn summary must replace at least this share of the history's characters.
 MIN_SUMMARY_SHARE = 0.25
-# Minimum share of the context window that automatic masking must reclaim before it
-# is worth firing, so KV-cache invalidation happens in substantial batches. Every mask
-# rewrites tool outputs near the start of the kept window, which busts llama-server's
-# prompt (KV prefix) cache for the whole suffix and forces a large re-ingestion; on a
-# single-user local server that re-ingestion latency dominates, so we prefer to mask
-# rarely and reclaim a lot each time. 0.15 (vs the earlier 0.10) means a mask must free
-# at least ~15% of the window — e.g. three bulky observations rather than two — trading
-# a little context frugality for a longer-lived prefix cache. This floor is waived only
-# when we are already at/above the summary limit, where masking must fire to avoid an
-# otherwise-forced (and far more expensive) LLM summary (see automatic_mask).
+# Automatic masking starts at this share of the context window.
+MASK_THRESHOLD = 0.80
+# Minimum share of the context window that an automatic mask must reclaim. A mask rewrites
+# the prompt near its start, so llama-server has to process everything after that again,
+# which takes over a minute on a large local context. Without the floor, a session near the
+# summary limit masks one result per step and pays that every time. Replaying saved
+# sessions, a summary at that point costs less than a run of small masks.
 MIN_AUTO_MASK_SHARE = 0.15
 
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
 TOOL_OUTPUT_MASKED_PREFIX = "[Tool output masked from context:"
+# Before the newest masked output, longer strings in tool-call arguments are sent as
+# this many leading characters: enough to recognise the call, not to repeat its payload.
+ELIDED_ARGUMENT_CHARS = 200
+# Shorter strings are not worth cutting.
+MIN_ELIDABLE_ARGUMENT_CHARS = 400
+_ELIDED_ARGUMENT = re.compile(r"\[[\d,]+ characters left out of context\]")
 # Marks the copy of a turn's user message carried after a mid-turn summary; the
 # original is archived, so exports and replays of the full conversation skip it.
 RESTATED = "restated"
@@ -117,6 +123,46 @@ def _outgoing_call(call: Any) -> Any:
     return {**call, "function": {**function, "arguments": "{}"}}
 
 
+def _elide(value: Any) -> Any:
+    if isinstance(value, str) and len(value) > MIN_ELIDABLE_ARGUMENT_CHARS:
+        left = len(value) - ELIDED_ARGUMENT_CHARS
+        return f"{value[:ELIDED_ARGUMENT_CHARS]}… [{left:,} characters left out of context]"
+    if isinstance(value, list):
+        return [_elide(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _elide(item) for key, item in value.items()}
+    return value
+
+
+def _elided_call(call: Any) -> Any:
+    """*call* with long argument strings cut short. Expects :func:`_outgoing_call` output.
+
+    Arguments that would not survive being written again are sent whole: a number too big
+    for a float would become ``Infinity``, and an escaped lone surrogate has no UTF-8 form.
+    """
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict):
+        return call
+    arguments = function.get("arguments")
+    if not isinstance(arguments, str) or len(arguments) <= MIN_ELIDABLE_ARGUMENT_CHARS:
+        return call
+    parsed = json.loads(arguments)
+    elided = _elide(parsed)
+    if elided == parsed:
+        return call
+    try:
+        shortened = json.dumps(elided, ensure_ascii=False, allow_nan=False)
+        shortened.encode("utf-8")
+    except ValueError:
+        return call
+    return {**call, "function": {**function, "arguments": shortened}}
+
+
+def has_elided_argument(arguments: str) -> bool:
+    """Whether a new call copied the placeholder of an elided one instead of real text."""
+    return _ELIDED_ARGUMENT.search(arguments) is not None
+
+
 def _without_tool_runs(message: dict[str, Any]) -> dict[str, Any]:
     """Local execution metadata belongs neither in the prompt nor its size estimate."""
     if "tool_runs" not in message and "progress" not in message:
@@ -150,15 +196,31 @@ def outgoing_message(message: dict[str, Any], *, keep_thinking: bool = False) ->
 
 
 def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Transform *messages* for an outgoing chat request, keeping active-turn reasoning."""
-    last_user = -1
+    """Transform *messages* for an outgoing chat request, keeping active-turn reasoning.
+
+    Steps before the newest automatically masked output lose their reasoning and the bulk
+    of their call arguments too. Nothing else moves that boundary, so the prompt prefix
+    changes only when a mask has already invalidated it, and undoing the mask undoes this.
+    """
+    last_user = masked_until = -1
     for index, msg in enumerate(messages):
         if msg.get("role") == "user" and not msg.get("automated_check"):
             last_user = index
+        elif (
+            msg.get("role") == "tool"
+            and _was_masked(msg)
+            and str(msg.get("content")).startswith(TOOL_OUTPUT_MASKED_PREFIX)
+        ):
+            masked_until = index
     outgoing = []
     visible: set[str] = set()
     for index, msg in enumerate(messages):
-        item = outgoing_message(msg, keep_thinking=last_user >= 0 and index > last_user)
+        elided = index < masked_until
+        item = outgoing_message(
+            msg, keep_thinking=last_user >= 0 and index > last_user and not elided
+        )
+        if elided and isinstance(calls := item.get("tool_calls"), list):
+            item["tool_calls"] = [_elided_call(call) for call in calls]
         if msg.get("role") == "user" and not msg.get("automated_check"):
             visible.clear()
         if msg.get("role") == "tool":
@@ -245,6 +307,11 @@ def _masked(message: dict[str, Any], stub: str) -> dict[str, Any]:
     """*message* with *stub* for its output, and a local key to find the original by."""
     progress = {**message.get("progress", {}), "output_key": _output_key(message["content"])}
     return {**message, "content": stub, "progress": progress}
+
+
+def _was_masked(message: dict[str, Any]) -> bool:
+    """Whether :func:`_masked` made *message*. A tool can print a stub, but not set the key."""
+    return "output_key" in message.get("progress", {})
 
 
 def _unmasked(message: dict[str, Any], content: str) -> dict[str, Any]:
@@ -353,8 +420,8 @@ def threshold_tokens(total: int, threshold: float) -> int:
 
 
 def masking_threshold(summary_threshold: float) -> float:
-    """Try local masking at 70%, or earlier if the user set a lower summary limit."""
-    return min(0.70, summary_threshold)
+    """Try local masking at 80%, or earlier if the user set a lower summary limit."""
+    return min(MASK_THRESHOLD, summary_threshold)
 
 
 def past_threshold(used: int | None, pending: int, total: int | None, threshold: float) -> bool:
@@ -523,7 +590,6 @@ def mask_old_observations(
     older = tools[: max(len(tools) - keep_results, 0)]
     rewritten = list(history)
     archived: list[dict[str, Any]] = []
-    chars_saved = 0
     calls_by_id: dict[str, tuple[str, str]] = {}
     for index, message in enumerate(history):
         if not older or index > older[-1]:
@@ -544,8 +610,8 @@ def mask_old_observations(
         content = message.get("content")
         if (
             not isinstance(content, str)
-            or is_masked_tool_output(content)
-            or len(content) < min_chars
+            or _was_masked(message)
+            or len(content) < min_chars  # also skips stubs from sessions without the key
         ):
             continue
         call_id = message.get("tool_call_id")
@@ -557,16 +623,23 @@ def mask_old_observations(
             continue
         archived.append(message)
         rewritten[index] = _masked(message, stub)
-        chars_saved += len(content) - len(stub)
-    if archived and any(history[i].get("progress", {}).get("repeat_read") for i in tools):
-        # Masking the first copy may expand a later reference back to full text.
-        def tool_chars(messages: list[dict[str, Any]]) -> int:
-            return sum(
-                len(m["content"]) for m in outgoing_messages(messages) if m["role"] == "tool"
-            )
+    if not archived:
+        return Compaction(rewritten, archived), 0
+    # Compare whole requests: masking also elides older arguments and reasoning, and may
+    # expand a later reference to a masked read back to full text.
+    saved = max(0, _payload_chars(history) - _payload_chars(rewritten))
+    return Compaction(rewritten, archived), saved // CHARS_PER_TOKEN
 
-        chars_saved = max(0, tool_chars(history) - tool_chars(rewritten))
-    return Compaction(rewritten, archived), chars_saved // CHARS_PER_TOKEN
+
+def _payload_chars(history: list[dict[str, Any]]) -> int:
+    """Characters of *history* that vary with masking, as the endpoint sees them."""
+    total = 0
+    for message in outgoing_messages(history):
+        total += len(content_text(message.get("content")))
+        total += len(message.get("reasoning_content") or "")
+        for call in message.get("tool_calls") or []:
+            total += len(call.get("function", {}).get("arguments") or "")
+    return total
 
 
 def automatic_mask(
@@ -575,7 +648,7 @@ def automatic_mask(
     total: int | None,
     summary_threshold: float,
 ) -> Compaction | None:
-    """Choose local masking only when it can keep the next request below summary size."""
+    """Mask older outputs when that frees enough and keeps the next request below summary size."""
     if used is None or total is None or total <= 0:
         return None
     current = used + pending_tokens(history)
@@ -584,18 +657,8 @@ def automatic_mask(
         return None
     summary_limit = threshold_tokens(total, summary_threshold)
     masked, saved = mask_old_observations(history)
-    if saved <= 0 or current - saved >= summary_limit:
-        # Nothing reclaimable, or masking cannot keep the next request below the summary
-        # limit: leave it to the summary path. This is the hard overflow-safety contract.
+    if saved < max(1, int(MIN_AUTO_MASK_SHARE * total)) or current - saved >= summary_limit:
+        # Too little to be worth processing the prompt again, or not enough to stay below
+        # the summary limit. Below that limit carry on as is; past it, summarise.
         return None
-    # A mask rewrites tool outputs near the start of the kept window, invalidating the
-    # prefix KV cache for the whole suffix, so require each mask to reclaim a meaningful
-    # batch before busting the cache. The one exception: once we are at/above the summary
-    # limit, masking MUST fire if it brings us under (the guard above already proved it
-    # does), because the alternative is a far costlier LLM summary -- so the floor is
-    # waived there and never blocks a mask that is actually needed to avoid overflow.
-    if current < summary_limit:
-        min_batch = max(1, int(MIN_AUTO_MASK_SHARE * total))
-        if saved < min_batch:
-            return None
     return masked

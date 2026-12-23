@@ -1093,10 +1093,14 @@ stops it and leaves the conversation unchanged. `/compact` requires the current
 reply to finish or stop. A failed or empty summary leaves the conversation unchanged
 and pauses queued messages.
 
-By default, at 70% context use, chat tries to replace older bulky tool results
+By default, at 80% context use, chat tries to replace older bulky tool results
 with short descriptions. It keeps the latest six results intact and archives
-the originals in the session. If the estimated context would still reach 85%,
-chat requests a summary instead. A lower custom summary threshold also moves
+the originals in the session. Tool calls before the newest replaced result are then
+sent without their reasoning and with long arguments cut short; the session and the
+transcript keep them whole. A local model has to process the prompt again after this,
+so chat only does it when it frees at least 15% of the context. If that is not
+possible, or the estimated context would still reach 85%, chat requests a summary
+at 85% instead. A lower custom summary threshold also moves
 the first masking attempt down to that threshold. `/autocompact off` disables it, `/autocompact on` turns it back on,
 `/autocompact 0.8` or `/autocompact 80%` turns it on at that threshold (as does
 `/autocompact on 75%`), and `/autocompact` with no arguments shows the current setting.

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Long conversations stall less often on local models. Older tool output is now replaced
+  at 80% context use instead of 70%, only when that frees at least 15% of the context,
+  and older reasoning and long tool-call arguments are left out of requests with it. The
+  saved session and `/undo` keep everything.
+
 ### Fixed
 
 - A `write_file` call without `content` is refused instead of emptying the file.

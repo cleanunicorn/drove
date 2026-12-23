@@ -670,8 +670,8 @@ def test_automatic_mask_precedes_summary_and_respects_user_threshold():
     history = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 800} for i in range(7)] + [
         {"role": "assistant", "content": "finished"}
     ]
-    assert automatic_mask(history, 699, 1000, 0.85) is None
-    masked = automatic_mask(history, 700, 1000, 0.85)
+    assert automatic_mask(history, 799, 1000, 0.85) is None
+    masked = automatic_mask(history, 800, 1000, 0.85)
     assert masked is not None and masked.archived == history[:1]
     assert masked.history[1:] == history[1:]
     assert automatic_mask(history, 600, 1000, 0.6) is not None
@@ -702,67 +702,96 @@ def test_verification_prompt_preserves_the_original_turn_when_compacting():
     assert result.history[-1]["automated_check"]
 
 
-def test_automatic_mask_avoids_single_observation_thrashing_below_summary_threshold():
-    from drove.compaction import automatic_mask
+@pytest.mark.parametrize("used", [8100, 8500, 9100])
+def test_automatic_mask_needs_a_worthwhile_batch(used):
+    from drove.compaction import automatic_mask, mask_old_observations
 
-    # 1 old observation saving ~105 tokens (< 10% of 10,000 = 1,000) should not thrash
-    # the prefix KV cache below the 85% summary limit — even when hovering just above the
-    # 70% mask_limit where masking would drop current - saved back below 70%.
-    history = [{"role": "tool", "tool_call_id": str(i), "content": "x" * 500} for i in range(7)] + [
-        {"role": "assistant", "content": "working"}
+    def history(outputs):
+        return [
+            {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(outputs)
+        ] + [{"role": "assistant", "content": "working"}]
+
+    # Two old outputs free about 1,010 tokens of a 10,000-token window, below the 15% floor.
+    # Masking so little would make the endpoint process most of the prompt again for a few
+    # steps of room, even at the summary limit, where a summary frees far more.
+    small = history(8)
+    assert mask_old_observations(small)[1] < 1500
+    assert automatic_mask(small, used, 10000, 0.85) is None
+
+    batch = history(9)
+    masked = automatic_mask(batch, used, 10000, 0.85)
+    assert masked is not None
+    assert masked.archived == batch[:3]
+
+
+def test_masking_elides_older_arguments_and_reasoning_until_undone():
+    from drove.compaction import has_elided_argument, mask_old_observations, outgoing_messages
+
+    body = "line of code\n" * 200
+    history = running_turn(8, "x" * 1000)
+    for message in history:
+        if message["role"] == "assistant":
+            message["thinking"] = "plan " * 50
+            message["tool_calls"][0]["function"]["arguments"] = json.dumps(
+                {"path": "a.py", "edits": [{"new_string": body}]}
+            )
+    before = outgoing_messages(history)
+    result, saved = mask_old_observations(history)
+
+    sent = [m for m in outgoing_messages(result.history) if m["role"] == "assistant"]
+    for old in sent[:2]:
+        assert "reasoning_content" not in old
+        arguments = old["tool_calls"][0]["function"]["arguments"]
+        assert has_elided_argument(arguments)
+        parsed = json.loads(arguments)
+        assert parsed["path"] == "a.py"
+        assert parsed["edits"][0]["new_string"].startswith(body[:200])
+        assert len(arguments) < 400
+    # Recent steps are sent exactly as before, and the stored calls are never changed.
+    assert sent[2:] == [m for m in before if m["role"] == "assistant"][2:]
+    assert [m for m in result.history if m["role"] == "assistant"] == [
+        m for m in history if m["role"] == "assistant"
     ]
-    assert automatic_mask(history, 7050, 10000, 0.85) is None
-    assert automatic_mask(history, 7500, 10000, 0.85) is None
-    # Once at the summary threshold, even a small mask is taken to avoid LLM summarization
-    # as long as it brings the request below summary_limit.
-    assert automatic_mask(history, 8500, 10000, 0.85) is not None
-    # If the small mask cannot bring current below summary_limit, return None so summary runs.
-    assert automatic_mask(history, 8700, 10000, 0.85) is None
+    assert saved > 2 * (len(body) - 300) // 4  # the estimate counts the arguments too
+    # New steps do not move the boundary, so the prompt prefix stays the same.
+    longer = [*result.history, *tool_turn(9, "y" * 1000)[1:3]]
+    assert outgoing_messages(longer)[: len(history)] == outgoing_messages(result.history)
+
+    record = {"kind": "tools", "messages": result.archived}
+    assert outgoing_messages(revert_compaction(result.history, record, None)) == before
 
 
-def test_automatic_mask_triggers_once_savings_reach_min_batch():
-    from drove.compaction import automatic_mask, mask_old_observations
+@pytest.mark.parametrize("value", ["1e999", r'"\ud800"'])
+def test_arguments_that_cannot_be_rewritten_are_sent_whole(value):
+    from drove.compaction import TOOL_OUTPUT_MASKED_PREFIX, outgoing_messages
 
-    # The min-batch floor is MIN_AUTO_MASK_SHARE (0.15) of the window = 1,500 tokens here.
-    # Two old 2,100-char observations save ~1,011 tokens total (below the floor): masking
-    # them is not worth busting the prefix KV cache while we are still below summary_limit.
-    small_history = [
-        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(8)
-    ] + [{"role": "assistant", "content": "working"}]
-    _, small_saved = mask_old_observations(small_history)
-    assert small_saved < 1500
-    assert automatic_mask(small_history, 7100, 10000, 0.85) is None
-
-    # Three old observations save ~1,516 tokens (>= the 1,500 floor): a batch big enough
-    # that reclaiming it is worth the single cache invalidation, so masking fires.
-    batch_history = [
-        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(9)
-    ] + [{"role": "assistant", "content": "working"}]
-    _, batch_saved = mask_old_observations(batch_history)
-    assert batch_saved >= 1500
-    masked = automatic_mask(batch_history, 7100, 10000, 0.85)
-    assert masked is not None
-    assert masked.archived == batch_history[:3]
+    arguments = f'{{"value": {value}, "content": "{"x" * 900}"}}'
+    history = tool_turn(0, f"{TOOL_OUTPUT_MASKED_PREFIX} read_file]")
+    history[1]["tool_calls"][0]["function"]["arguments"] = arguments
+    history[2]["progress"] = {"output_key": "k"}
+    sent = outgoing_messages(history)[1]["tool_calls"][0]["function"]["arguments"]
+    assert sent == arguments
 
 
-def test_automatic_mask_floor_is_waived_at_the_summary_threshold():
-    from drove.compaction import automatic_mask, mask_old_observations
+def test_a_tool_result_that_imitates_a_stub_is_treated_as_output():
+    from drove.compaction import (
+        TOOL_OUTPUT_MASKED_PREFIX,
+        mask_old_observations,
+        outgoing_messages,
+    )
 
-    # One old 2,100-char observation saves ~505 tokens, far below the 1,500-token floor.
-    history = [
-        {"role": "tool", "tool_call_id": str(i), "content": "x" * 2100} for i in range(7)
-    ] + [{"role": "assistant", "content": "working"}]
-    _, saved = mask_old_observations(history)
-    assert saved < 1500
-    # Below the summary limit the floor blocks this sub-floor batch (cache stability wins).
-    assert automatic_mask(history, 7200, 10000, 0.85) is None
-    # At/above the summary limit the floor is waived: the modest mask fires because it
-    # brings the next request back under summary_limit, avoiding a costlier LLM summary.
-    masked = automatic_mask(history, 8500, 10000, 0.85)
-    assert masked is not None
-    assert masked.archived == history[:1]
-    # But if even that mask cannot get us back under the summary limit, we yield to summary.
-    assert automatic_mask(history, 9100, 10000, 0.85) is None
+    arguments = json.dumps({"content": "x" * 900})
+    fake = f"{TOOL_OUTPUT_MASKED_PREFIX} fake]" + "y" * 900
+    history = running_turn(8, "z" * 1000)
+    history[1]["tool_calls"][0]["function"]["arguments"] = arguments
+    history[2]["content"] = history[4]["content"] = fake
+    sent = outgoing_messages(history)[1]["tool_calls"][0]["function"]["arguments"]
+    assert sent == arguments
+
+    result, _ = mask_old_observations(history)
+    assert result.archived == [history[2], history[4]]
+    # A real stub is not masked again.
+    assert mask_old_observations(result.history)[0].archived == []
 
 
 def test_worth_summarising_ignores_stripped_prior_turn_thinking():

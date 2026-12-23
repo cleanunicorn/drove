@@ -555,6 +555,9 @@ async def test_auto_compaction_runs_mid_turn_before_the_next_request(tmp_path, m
         "assistant",
     ]
     assert saved.messages[1]["restated"] is True
+    # The turn's outcome is on the archived original, which stands for it everywhere else.
+    original = list(saved.user_messages())[-1]
+    assert original["progress"]["outcome"] == "answered" and "progress" not in saved.messages[1]
 
 
 async def test_no_mid_turn_compaction_below_the_threshold(tmp_path, monkeypatch):
@@ -834,7 +837,9 @@ async def test_overflow_with_nothing_to_summarise_fails_cleanly(tmp_path, monkey
         assert summary.requests == []
         [error] = messages(app, "error")
         assert "too long" in error.source_text
-        assert app._history[-1] == {"role": "user", "content": "do the task"}
+        [user] = app._history[-1:]
+        assert (user["role"], user["content"]) == ("user", "do the task")
+        assert user["progress"]["error"] == "overflow"
         assert not app.is_generating
 
 

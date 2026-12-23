@@ -31,7 +31,8 @@ def check_saved(app, directory):
     [path] = directory.rglob("*.json")
     user, reply = load_session(path).messages
     assert user["content"] == "question" and user["snapshot"] == "a" * 40
-    assert reply == {"role": "assistant", "content": "completed reply"}
+    assert (reply["role"], reply["content"]) == ("assistant", "completed reply")
+    assert "stopped" not in reply and user["progress"]["outcome"] == "answered"
     assert app._last_reply_outcome == "Ended"
     assert app._queue_paused and len(app._queue) == 1
 

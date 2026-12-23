@@ -6,6 +6,8 @@
 
 - `check_background_task` can wait for a background command to end, so the model no
   longer needs `sleep` loops. It also shows a running command's latest output.
+- `drove chat` now saves what every reply cost, how long permission questions waited
+  for an answer and how each turn ended. The interface, `-p` and the ACP agent all do.
 
 ### Changed
 

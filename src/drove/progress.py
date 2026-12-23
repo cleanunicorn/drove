@@ -27,6 +27,39 @@ def adaptive_options(
     return options
 
 
+TURN_OUTCOMES = ("answered", "stopped", "error", "paused", "empty")
+
+
+def turn_outcome(
+    record: dict[str, Any],
+    seconds: float,
+    *,
+    stopped: bool = False,
+    error: str | None = None,
+    stop_reason: str = "end_turn",
+) -> dict[str, Any]:
+    """How a user turn that ended with *record* went, saved as its user message's ``progress``.
+
+    The user message is the one message every turn has: a failed one may have no reply.
+    ``progress`` never reaches a model, in older versions of drove too.
+    """
+    if stop_reason != "end_turn":
+        error = error or stop_reason  # the reply is incomplete: max_tokens or refusal
+    if stopped:
+        outcome = "stopped"
+    elif error is not None:
+        outcome = "error"
+    elif record.get("progress", {}).get("paused"):
+        outcome = "paused"
+    else:
+        outcome = "answered" if str(record.get("content") or "").strip() else "empty"
+    return {
+        "outcome": outcome,
+        **({"error": error} if outcome == "error" else {}),
+        "turn_ms": round(seconds * 1000),
+    }
+
+
 class TurnProgress:
     def __init__(self) -> None:
         self.seen: dict[tuple[str, int, int, bool], str] = {}

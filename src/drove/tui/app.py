@@ -82,6 +82,7 @@ from drove.config import (
 from drove.input_history import add_entry, append_history, load_history
 from drove.model_picker import ModelPicker
 from drove.permissions import PermissionsModal
+from drove.progress import turn_outcome
 from drove.project_context import ProjectContext, compose_system_prompt, estimate_tokens
 from drove.session_export import (
     ExportFormat,
@@ -174,7 +175,7 @@ from drove.tui.previews import (
     compute_edit_diff,
     compute_write_diff,
 )
-from drove.tui.stream import _chat_error, stream_chat_events
+from drove.tui.stream import _chat_error, error_kind, stream_chat_events
 from drove.tui.widgets import (
     Message,
     QueuedPrompt,
@@ -2742,10 +2743,14 @@ class ChatApp:
         self._update_status()
         if self._turn is not None and self._turn_ran_long(self._turn, float(_tui.time.monotonic())):
             self._notify("approval")
+        entry = self._turn.tool_entry if self._turn is not None else None
+        asked = time.monotonic()
         try:
             result = await self._wait(approval, self._approval_future)
             return result if isinstance(result, str) else None
         finally:
+            if entry is not None:
+                entry.answered(time.monotonic() - asked)
             self._dismiss_approval_sync(approval)
             self._update_status()
 
@@ -2858,6 +2863,10 @@ class ChatApp:
         t_first: float | None = None
         had_tool_calls = False
         successful = False
+        failure: str | None = None
+        stop_reason = "end_turn"
+        # A mid-turn summary puts a copy in its place. The original keeps the outcome.
+        message = turn.user_message
         # A request the endpoint rejects as too long is compacted and resent once.
         try:
             shown = content_text(user_content(turn.text, turn.images))
@@ -2867,7 +2876,6 @@ class ChatApp:
 
             entries: dict[int, ToolCallEntry] = {}
             positions: dict[int, int] = {}  # a call's place in the saved reply
-            stop_reason = "end_turn"
 
             async def recover() -> bool:
                 if not self._auto_compact:
@@ -3044,6 +3052,7 @@ class ChatApp:
         except asyncio.CancelledError:
             turn.stop_requested = True
         except Exception as error:
+            failure = error_kind(error)
             self._queue_paused = True
             await self._display_item(Message("error", _chat_error(error, self._endpoint)))
         finally:
@@ -3080,6 +3089,14 @@ class ChatApp:
                 if turn.snapshot_task is not None and not turn.snapshot_task.done():
                     self._update_status()
                 await self._await_snapshot(turn)
+                if message is not None:
+                    message["progress"] = turn_outcome(
+                        turn.record,
+                        time.monotonic() - turn.created_at,
+                        stopped=turn.stop_requested,
+                        error=failure,
+                        stop_reason=stop_reason,
+                    )
                 self._save_turn(turn)
             except Exception as error:
                 successful = False

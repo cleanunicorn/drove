@@ -7,6 +7,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -27,7 +28,7 @@ from drove.compaction import (
     turn_summary_span,
     worth_summarising,
 )
-from drove.progress import TurnProgress, adaptive_options
+from drove.progress import TurnProgress, adaptive_options, turn_outcome
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.snapshots import SnapshotStore
 from drove.tool_policy import (
@@ -59,12 +60,13 @@ from drove.tools import (
     ToolLoopGuard,
     ToolStopped,
     execute_tool,
+    launched_task,
     normalize_cd_workdir,
     validate_explore_args,
     with_plan_mode_note,
 )
 from drove.tui.previews import _context_used
-from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
+from drove.tui.stream import ContextOverflowError, _chat_error, error_kind, stream_chat_events
 from drove.verification import TurnVerification
 
 HEADLESS_DENIED = (
@@ -82,6 +84,9 @@ _EMPTY_REPLY_NUDGE = (
     "Continue the task or summarize what happened."
 )
 _PREVIEW_CHARS = 200
+# What each reply cost, as reported by the endpoint. llama-server alone sends the timings.
+_REPLY_USAGE = ("prompt_tokens", "completion_tokens")
+_REPLY_TIMINGS = ("prompt_n", "cache_n", "prompt_ms", "predicted_n", "predicted_ms", "wait_ms")
 
 
 @dataclass
@@ -238,6 +243,8 @@ class AgentLoop:
         self.interrupted = False
         self.snapshots = SnapshotStore(run.snapshots_dir, run.cwd) if run.snapshots_dir else None
         self.verification = TurnVerification()
+        # Clocks of the calls being run, by id() of the call: call IDs can repeat.
+        self.clocks: dict[int, dict[str, Any]] = {}
 
     def _new_record(self) -> None:
         self.record = {"role": "assistant", "content": ""}
@@ -282,6 +289,8 @@ class AgentLoop:
         """Accumulate one request, including usage for interrupted generations."""
         calls: dict[int, Call] = {}
         usage: dict[str, Any] = {}
+        timings: dict[str, Any] = {}
+        started = time.monotonic()
         reason = "end_turn"
         received = False
         session.context_tokens = None
@@ -294,19 +303,20 @@ class AgentLoop:
                         received = True
                     if kind == "usage":
                         usage.update(event["usage"])
+                    elif kind == "timings":
+                        timings.update(event["timings"])
                     elif kind == "stop_reason":
                         reason = event["reason"]
                     await present(event, calls)
             received = True
             session.context_tokens = _context_used(usage)
         finally:
+            record["progress"] = {
+                **{key: usage[key] for key in _REPLY_USAGE if type(usage.get(key)) is int},
+                **{key: timings[key] for key in _REPLY_TIMINGS if key in timings},
+                "request_ms": round((time.monotonic() - started) * 1000),
+            }
             if received:
-                if calls:
-                    record["progress"] = {
-                        key: usage[key]
-                        for key in ("prompt_tokens", "completion_tokens")
-                        if type(usage.get(key)) is int
-                    }
                 cost = cost_fn(usage) if cost_fn is not None else usage.get("cost")
                 session.generation.record(
                     usage.get("completion_tokens"),
@@ -371,7 +381,13 @@ class AgentLoop:
             return True
         if self.approve is None:
             return False
-        choice = await self.approve(call, decision)
+        asked = time.monotonic()
+        try:
+            choice = await self.approve(call, decision)
+        finally:
+            run = self.clocks.setdefault(id(call), {})
+            waited = round((time.monotonic() - asked) * 1000)
+            run["approval_ms"] = run.get("approval_ms", 0) + waited
         if choice in ("session", "always") and decision.grant:
             self.policy = replace(self.policy, grants=self.policy.grants | {decision.grant})
         return choice != "deny"
@@ -522,6 +538,23 @@ class AgentLoop:
             if track:
                 track(None)
 
+    async def _timed(self, call: Call, run: Callable[[], Awaitable[str]]) -> str:
+        """Run a call and save its clock, without the time any question took to answer."""
+        clock = self.clocks.setdefault(id(call), {})
+        answered = clock.get("approval_ms", 0)
+        start, began = datetime.now(), time.monotonic()
+        result = ""
+        try:
+            result = await run()
+            return result
+        finally:
+            clock["start"] = start.isoformat(timespec="seconds")
+            # A background launch returns at once: its milliseconds are not the command's.
+            if launched_task(result) is None:
+                asked = clock.get("approval_ms", 0) - answered  # fetch_url met a redirect
+                clock["end"] = datetime.now().isoformat(timespec="seconds")
+                clock["duration_ms"] = max(0, round((time.monotonic() - began) * 1000) - asked)
+
     async def _run_tool(
         self, call: Call, loop_guard: ToolLoopGuard | None = None
     ) -> tuple[str, str]:
@@ -579,7 +612,7 @@ class AgentLoop:
                 loop_guard,
                 self.plan_mode,
                 authorize,
-                run,
+                lambda: self._timed(call, run),
                 external=server is not None,
                 cwd=self.run.cwd,
                 snapshots=self.snapshots,
@@ -747,18 +780,32 @@ class AgentLoop:
         self.reply = ""
         self.paused = False
         self.usage = {}
-        self.history.append({"role": "user", "content": content})
+        message: dict[str, Any] = {"role": "user", "content": content}
+        self.history.append(message)
         self._new_record()
+        started = time.monotonic()
+        stopped, error = False, None
         try:
             await self._turn()
         except BaseException as exc:
-            if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+            stopped = isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt))
+            error = error_kind(exc)
+            if stopped:
                 self.record["stopped"] = True
                 self._commit()
             elif self.record.get("content") or self.record.get("thinking"):
                 self._commit()
             self.finish_tool_history(self)
             raise
+        finally:
+            # A summary can archive the message mid-turn. The archive holds this same dict.
+            message["progress"] = turn_outcome(
+                self.record,
+                time.monotonic() - started,
+                stopped=stopped,
+                error=error,
+                stop_reason=self.stop_reason,
+            )
 
     def _can_parallelize_read(self, call: Call) -> bool:
         """Only parallelize read-only calls that will not trigger an interactive approval prompt."""
@@ -788,7 +835,14 @@ class AgentLoop:
         guard = ToolLoopGuard()
 
         async def execute(index: int, call: Call) -> tuple[str, str]:
-            return await self._run_tool(call, guard)
+            try:
+                return await self._run_tool(call, guard)
+            except BaseException:
+                # The user may cancel instead of answering, hours after the question. Calls
+                # that ask run alone, so this is the next one in the saved order.
+                if "approval_ms" in (clock := self.clocks.pop(id(call), {})):
+                    self.record.setdefault("tool_runs", []).append({**clock, "state": "stopped"})
+                raise
 
         async def advance() -> None:
             self.save()
@@ -821,6 +875,7 @@ class AgentLoop:
             can_run_shell=self._can_run_shell(),
             can_parallelize=self._can_parallelize_read,
             paused=paused,
+            clock=lambda call: self.clocks.pop(id(call), {}),
         )
         self.reply = self.record["content"]
 
@@ -838,11 +893,13 @@ class AgentLoop:
         can_parallelize: Callable[[Call], bool] | None = None,
         paused: Callable[[str], Awaitable[None]] | None = None,
         batched: Callable[[int, list[int]], None] | None = None,
+        clock: Callable[[Call], dict[str, Any]] | None = None,
     ) -> None:
         """Own call ordering, history and verification across all chat front ends.
 
         ``batched`` receives a number, unique within the reply, and the call indexes
-        of each group just before its calls start together.
+        of each group just before its calls start together. ``clock`` returns the times
+        to save with a finished call, for clients that do not save ``tool_runs`` themselves.
         """
 
         def parallel_read(call: Call) -> bool:
@@ -854,15 +911,11 @@ class AgentLoop:
         nudged = False
         empty_retried = False
         while True:
-            started = time.monotonic()
             calls = await reply()
             metrics: dict[str, Any] = state.record.get("progress", {})
             if calls or progress.calls:
                 metrics.update(progress.totals())
-                metrics.update(
-                    request_ms=round((time.monotonic() - started) * 1000),
-                    verification=state.verification.outcome,
-                )
+                metrics["verification"] = state.verification.outcome
                 state.record["progress"] = metrics
             if finished():
                 commit()
@@ -928,9 +981,8 @@ class AgentLoop:
                 ) -> None:
                     # Preserve TUI clocks. Other clients save results in model
                     # order as they arrive, even if the batch is interrupted.
-                    runs.append(
-                        {"state": status} if group is None else {"state": status, "batch": group}
-                    )
+                    run = {**(clock(call) if clock else {}), "state": status}
+                    runs.append(run if group is None else {**run, "batch": group})
                     state.record.setdefault("tool_runs", runs)
                     state.history.append(
                         progress.observe(call, cap_output(result), status, metrics)

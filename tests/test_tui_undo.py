@@ -239,7 +239,7 @@ async def test_snapshots_off_without_a_store(tmp_path, work, monkeypatch):
     async with open_chat(tmp_path, snapshots_dir=None) as chat:
         monkeypatch.setattr(chat, "_stream_chat", writes([]))
         await submit(chat, "edit it")
-        assert chat._history[0] == {"role": "user", "content": "edit it"}
+        assert chat._history[0]["content"] == "edit it" and "snapshot" not in chat._history[0]
         await submit(chat, "/diff")
         assert "snapshots = false" in notes(chat)[-1]
 

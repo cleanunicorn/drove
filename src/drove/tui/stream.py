@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import time
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
@@ -96,12 +98,53 @@ def _chat_error(error: Exception, base_url: str) -> str:
     return str(error) or f"Chat request failed ({type(error).__name__}). Check drove server status."
 
 
+# drove's proxies end a reply this way when its model process dies (startup_errors.py).
+_BACKEND_DIED = "before it finished replying"
+_HTTP_STATUS_RE = re.compile(r"Request failed \(HTTP (\d{3})\)")
+
+
+def error_kind(error: BaseException) -> str:
+    """A short fixed label for what ended a chat request, saved with the turn it ended."""
+    if isinstance(error, ContextOverflowError):
+        return "overflow"
+    if isinstance(error, httpx.TimeoutException | TimeoutError):
+        return "timeout"
+    if isinstance(error, httpx.TransportError):
+        return "connection"
+    message = str(error)
+    if _BACKEND_DIED in message:
+        return "backend_died"
+    if status := _HTTP_STATUS_RE.match(message):
+        return f"http_{status[1]}"
+    # A reply that ends without a finish reason lost its connection without an error.
+    return "connection" if message.startswith("The reply was cut off") else "other"
+
+
 def _stream_error(error: object) -> str:
     """The message of an error event sent after the reply started."""
     message = error.get("message") if isinstance(error, dict) else error
     if isinstance(message, str) and message:
         return message
     return "The model stopped with an error. Check drove server status and the server logs."
+
+
+def _parse_timings(timings: dict[str, Any]) -> dict[str, int | float]:
+    """llama-server's speeds, token counts and rounded times, without any malformed value."""
+    parsed: dict[str, int | float] = {}
+    for key in ("predicted_per_second", "prompt_per_second", "prompt_ms", "predicted_ms"):
+        value = timings.get(key)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        if not math.isfinite(value) or value < 0:
+            continue
+        if key.endswith("_ms"):
+            parsed[key] = round(value)
+        elif value > 0:
+            parsed[key] = float(value)
+    for key in ("prompt_n", "cache_n", "predicted_n"):
+        if type(count := timings.get(key)) is int and count >= 0:
+            parsed[key] = count
+    return parsed
 
 
 async def stream_chat_events(
@@ -139,6 +182,8 @@ async def stream_chat_events(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     factory = client_factory or httpx.AsyncClient
+    sent = time.monotonic()
+    first_event: float | None = None
     async with factory(timeout=300.0) as client:
         async with client.stream(
             "POST",
@@ -161,6 +206,8 @@ async def stream_chat_events(
             finished = failed = False
             ended = tool_called = False
             async for line in resp.aiter_lines():
+                if first_event is None and line.startswith("data:"):
+                    first_event = time.monotonic()
                 if report_completion and (
                     line.startswith("error:")
                     or (line.startswith("event:") and line[6:].strip() == "error")
@@ -208,14 +255,12 @@ async def stream_chat_events(
                         }
                     timings = obj.get("timings")
                     if isinstance(timings, dict):
-                        parsed_timings = {
-                            key: float(value)
-                            for key in ("predicted_per_second", "prompt_per_second")
-                            if isinstance((value := timings.get(key)), int | float)
-                            and not isinstance(value, bool)
-                            and math.isfinite(value)
-                            and value > 0
-                        }
+                        parsed_timings = _parse_timings(timings)
+                        if first_event is not None and "prompt_ms" in parsed_timings:
+                            # The rest of the time before the reply starts: a queue for the
+                            # slot, loading the model, and restoring its prompt cache.
+                            before = round((first_event - sent) * 1000)
+                            parsed_timings["wait_ms"] = max(0, before - parsed_timings["prompt_ms"])
                         if parsed_timings:
                             yield {"kind": "timings", "timings": parsed_timings}
                     if not obj.get("choices"):

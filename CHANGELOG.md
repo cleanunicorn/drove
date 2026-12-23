@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.55.2 (2026-12-23)
+
 ### Changed
 
 - Corrected the contributing and release guides: PRs land as merge commits, and

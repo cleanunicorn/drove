@@ -465,6 +465,28 @@ async def test_files_changed_after_a_hand_over_count_once_its_result_is_read(
     assert "without a subsequent check" in (await verification.reminder() or "")
 
 
+@pytest.mark.parametrize("changes", [False, True])
+async def test_a_check_covers_what_was_changed_while_a_handed_over_command_ran(
+    tmp_path: Path, quick_hand_over: None, changes: bool
+) -> None:
+    snapshots = _snapshots(tmp_path)
+    (tmp_path / "test_it.py").write_text("pass")
+    verification = TurnVerification()
+    last = "echo 1 > data.py" if changes else "true"
+    command = f"until [ -e .git/go ]; do sleep 0.02; done; {last}"
+    task_id = await _hand_over(verification, command, tmp_path, snapshots)
+    edit = {"path": str(tmp_path / "app.py"), "content": "x = 1\n"}
+    write = {"name": "write_file", "arguments": json.dumps(edit)}
+    await _call(verification, write, tmp_path, snapshots)
+    check = {"name": "shell_execute", "arguments": '{"command": "python3 test_it.py"}'}
+    await _call(verification, check, tmp_path, snapshots)
+    assert verification.outcome == "passed"
+
+    (tmp_path / ".git" / "go").touch()
+    await _read_from(verification, task_id, tmp_path, snapshots, 10)
+    assert verification.needs_check == changes
+
+
 async def test_a_handed_over_command_without_changes_needs_no_check(
     tmp_path: Path, quick_hand_over: None
 ) -> None:

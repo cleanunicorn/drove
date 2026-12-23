@@ -209,8 +209,7 @@ class TurnVerification:
             return
         command.read = True
         if command.version is not None and (version := await _workspace(snapshots)) is not None:
-            # An edit made meanwhile shows up here too. That can cost one more check, while
-            # guessing whose change it was could miss one.
+            # An unchecked edit made meanwhile shows up here too, but that needs a check anyway.
             if version != command.version:
                 self._changed()
             command.version = version
@@ -237,6 +236,7 @@ class TurnVerification:
                 await self._read_handed_over(task_id, result, snapshots)
             return result
         if check := _verification_command(call):
+            covered = await _workspace(snapshots) if self.handed_over else None
             result = await run()
             if task_id := launched_task(result):
                 self.background[task_id] = _BackgroundCheck(check)
@@ -250,6 +250,12 @@ class TurnVerification:
                 self._checked(check, None)
             elif ended := re.search(r"\nReturn code: (-?\d+)\Z", result):
                 self._checked(check, int(ended[1]))
+            else:
+                return result
+            # It saw every change made before it started, so only later ones need another check.
+            for command in self.handed_over.values():
+                if command.version is not None and covered is not None:
+                    command.version = covered
             return result
         # Another change matters only to a background check that it makes out of date.
         settled = self.needs_check and all(check.stale for check in self.background.values())

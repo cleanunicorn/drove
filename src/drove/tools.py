@@ -496,6 +496,8 @@ _STOP_POLL_SECONDS = 0.05
 _STOP_GRACE_SECONDS = 2.0
 # Only a process stuck in the kernel survives SIGKILL for this long; nobody waits for it.
 _KILL_WAIT_SECONDS = 1.0
+# Reads that empty a full pipe, with room to spare.
+_PIPE_CHUNKS = 64
 # Killing one of these leaves the container it started running.
 _CONTAINER_CLIENTS = frozenset({"docker", "podman", "nerdctl"})
 # What a shell result keeps of each stream; both shares and the frame fit the output cap.
@@ -1835,15 +1837,17 @@ def _run_streaming(
 
     selector = selectors.DefaultSelector()
 
-    def read(limit: float) -> None:
-        """Take in what was printed, waiting up to *limit* seconds for more."""
-        for key, _ in selector.select(limit):
+    def read(limit: float) -> bool:
+        """Take in what was printed, waiting up to *limit* seconds. False if there was nothing."""
+        ready = selector.select(limit)
+        for key, _ in ready:
             source: IO[bytes] = key.data
             chunk = os.read(key.fd, _READ_CHUNK)
             if not chunk:
                 selector.unregister(source)
             text = decoders[source].decode(chunk, final=not chunk)
             emit(source, text, final=not chunk)
+        return bool(ready)
 
     try:
         for stream in streams:
@@ -1864,6 +1868,11 @@ def _run_streaming(
             )
         if client := _end_command(proc, read):
             error.leftover = f" Its container may still be running: check `{client} ps`."
+        # Its last words can still be in the pipes. A process that detached itself may go on
+        # printing, so this is limited to about what the pipes can hold.
+        for _ in range(_PIPE_CHUNKS):
+            if not read(0):
+                break
         for stream in streams:
             emit(stream, "", final=True)  # text held back for an unfinished sequence
         raise
@@ -1955,13 +1964,18 @@ def _innermost_processes(leader: int, command: str) -> str:
 
     Shells and wrappers such as ``timeout`` only wait for these, so one of them hangs.
     """
-    processes = _command_processes(leader)
     parents: dict[int, int] = {}
-    for pid, process in processes.items():
-        try:
-            parents[pid] = process.ppid()
-        except psutil.Error:
-            continue
+    lines: dict[int, str] = {}
+    for pid, process in _command_processes(leader).items():
+        # One that ends just now is left out, which leaves its parent as the innermost.
+        with contextlib.suppress(psutil.Error):
+            parent, words = process.ppid(), process.cmdline()
+            age = max(0.0, time.time() - process.create_time())
+            if words:
+                # The shell's own command line would only repeat the whole command.
+                shell = words[-2:] == ["-c", command]
+                line = "the shell itself" if shell else _short_command_line(words)
+                parents[pid], lines[pid] = parent, f"{line} (for {age:.0f}s)"
 
     def depth(pid: int) -> int:
         steps = 0
@@ -1969,21 +1983,14 @@ def _innermost_processes(leader: int, command: str) -> str:
             steps += 1
         return steps
 
-    named: list[str] = []
     innermost = sorted(parents.keys() - set(parents.values()), key=lambda i: (-depth(i), i))
-    for pid in innermost:
-        try:
-            words = processes[pid].cmdline()
-            age = max(0.0, time.time() - processes[pid].create_time())
-        except psutil.Error:
-            continue
-        # The shell's own command line would only repeat the whole command.
-        line = "the shell itself" if words[-2:] == ["-c", command] else _short_command_line(words)
-        named.append(f"{line} (for {age:.0f}s)")
-    if not named:
-        return "nothing that could be identified"
-    more = len(named) - _MAX_NAMED_PROCESSES
-    shown = ", ".join(named[:_MAX_NAMED_PROCESSES])
+    if not innermost:
+        return (
+            "no process of the command itself, so one that detached from it (setsid or a daemon)"
+            " may be holding its output open"
+        )
+    more = len(innermost) - _MAX_NAMED_PROCESSES
+    shown = ", ".join(lines[pid] for pid in innermost[:_MAX_NAMED_PROCESSES])
     return f"{shown} and {more} more" if more > 0 else shown
 
 
@@ -2004,7 +2011,7 @@ def _quiet_time(last_output: float | None, when: str) -> str:
     return f"Its last output was {time.monotonic() - last_output:.0f}s {when}."
 
 
-def _end_command(proc: subprocess.Popen[bytes], read: Callable[[float], None]) -> str:
+def _end_command(proc: subprocess.Popen[bytes], read: Callable[[float], object]) -> str:
     """End a running command: SIGTERM, then SIGKILL for what is left after a short grace.
 
     A client such as ``docker run --rm`` passes SIGTERM on to its container, but leaves it

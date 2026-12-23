@@ -13,8 +13,10 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
+import psutil
 import pytest
 
 from drove import tools
@@ -79,6 +81,27 @@ def test_timeout_names_every_end_of_a_pipeline_up_to_a_limit() -> None:
 def test_timeout_names_the_shell_when_nothing_else_runs() -> None:
     result = _shell("while :; do :; done", timeout=1)
     assert "Still running then: the shell itself (for " in result
+
+
+@pytest.mark.parametrize("ended", [{"return_value": []}, {"side_effect": psutil.NoSuchProcess(2)}])
+def test_a_process_that_ends_while_it_is_looked_at_leaves_its_parent(monkeypatch, ended) -> None:
+    now = time.time()
+    shell = Mock(**{"ppid.return_value": 0, "create_time.return_value": now})
+    shell.cmdline.return_value = ["bash", "-c", "loop"]
+    child = Mock(**{"ppid.return_value": 1, "create_time.return_value": now})
+    child.cmdline.configure_mock(**ended)
+    monkeypatch.setattr(tools, "_command_processes", lambda leader: {1: shell, 2: child})
+    assert tools._innermost_processes(1, "loop") == "the shell itself (for 0s)"
+
+
+@pytest.mark.skipif(not shutil.which("setsid"), reason="needs setsid")
+def test_timeout_says_when_only_a_detached_process_can_hold_the_output(tmp_path: Path) -> None:
+    detached = "setsid sh -c 'echo $$ > pid; exec sleep 5'"
+    try:
+        result = _run_in(tmp_path, f"{detached} & until [ -s pid ]; do sleep 0.01; done", timeout=1)
+        assert "no process of the command itself, so one that detached from it" in result
+    finally:
+        _kill_if_alive(_read_pid(tmp_path / "pid"))
 
 
 def test_reported_command_lines_are_short_and_hide_expanded_secrets(monkeypatch) -> None:
@@ -484,6 +507,28 @@ def test_an_ended_command_can_clean_up_first(tmp_path: Path) -> None:
     assert time.monotonic() - started < tools._STOP_GRACE_SECONDS  # not longer than needed
 
 
+def test_the_last_words_of_an_ended_command_are_kept(tmp_path: Path) -> None:
+    # It writes them in one go and exits, so most are still in the pipe once it is gone.
+    code = (
+        "import os, pathlib, signal, time\n"
+        "last = lambda *_: (os.write(1, b'x' * 60000 + b'\\nbye\\n'), os._exit(0))\n"
+        "signal.signal(signal.SIGTERM, last)\n"
+        "pathlib.Path('pid').write_text(str(os.getpid()))\n"
+        "while True: time.sleep(1)"
+    )
+    chunks: list[str] = []
+
+    def slow_reader(text: str) -> None:
+        chunks.append(text)
+        time.sleep(0.005)
+
+    with pytest.raises(tools.CommandStopped):
+        tools._run_streaming(
+            f"exec {_python(code)}", 5, slow_reader, tmp_path, _stop_once(tmp_path / "pid")
+        )
+    assert "".join(chunks) == "x" * 60000 + "\nbye\n"
+
+
 def test_what_ignores_the_request_to_end_is_killed_after_the_grace(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -709,6 +754,13 @@ def test_finished_background_tasks_expire_and_are_bounded(no_background_tasks) -
 
     assert isinstance(expired, ToolFailure) and "not found" in expired
     assert set(no_background_tasks) == {f"t{i}" for i in range(tools._MAX_BACKGROUND_FINISHED)}
+
+
+def test_a_result_can_be_read_for_an_hour(no_background_tasks) -> None:
+    ended = time.monotonic() - 3590
+    task = {"command": "true", "status": "finished", "output": "", "note": "", "error": ""}
+    no_background_tasks["old"] = {**task, "started": ended, "finished_at": ended}
+    assert "status: finished" in execute_tool("check_background_task", _task("old"))
 
 
 # ── Hand-over of long foreground commands ───────────────────────────────────────

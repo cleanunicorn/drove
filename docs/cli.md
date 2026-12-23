@@ -900,7 +900,8 @@ Shell commands run with `bash -c`, or `/bin/sh -c` where bash is not installed. 
 Their timeouts are 1–600 seconds (default 30). A command runs in its own session, and
 anything still running in it when the command ends is killed. A command that times out or
 is stopped first gets SIGTERM and up to two seconds to clean up, so that a client such as
-`docker run --rm` can stop its container. A command that times out reports the process that
+`docker run --rm` can stop its container. A daemon that left the session, and whose parent
+has exited, is not reached. A command that times out reports the process that
 was still running, how long ago it last printed something, and the output so far. Values of
 environment variables that look like secrets are replaced by their names in that report.
 

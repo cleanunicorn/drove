@@ -404,6 +404,8 @@ class ServerManager:
         # Models spawned but not yet ready (healthy and cache restored). Each
         # event fires when that start settles: ready, failed, or stopped.
         self._starting: dict[str, asyncio.Event] = {}
+        # Models waiting for others to be evicted, whose saved prompt cache is needed next.
+        self._incoming: set[str] = set()
         # (path, mtime) → whether that GGUF uses sliding-window attention.
         self._swa_cache: dict[tuple[str, float], bool | None] = {}
         self._tuning_cache: dict[_TuningKey, ModelTuningRecommendation | None] = {}
@@ -684,7 +686,11 @@ class ServerManager:
         if backend == BACKEND_LLAMA:
             self._llama_binary(model_cfg)
         incoming_bytes = _estimate_model_memory(model_path, model_cfg, self._config.models_dir)
-        await self._evict_if_needed(incoming_bytes, model_name=model_name)
+        self._incoming.add(model_name)
+        try:
+            await self._evict_if_needed(incoming_bytes, model_name=model_name)
+        finally:
+            self._incoming.discard(model_name)
         # Eviction may have released the lock to drain a busy model, and a
         # concurrent request for this model may have started it meanwhile.
         if model_name in self._starting:
@@ -1677,8 +1683,8 @@ class ServerManager:
         """Drop caches of every model that are past the age or the total size limit.
 
         The size limit spares *keep*, the directory of a model whose files were just
-        written or are about to be restored. Models being started are left alone, so this
-        is safe to call at any time.
+        written or are about to be restored, and models about to start. Models being
+        started are left alone, so this is safe to call at any time.
         """
         if not self._config.prompt_cache:
             return
@@ -1687,6 +1693,7 @@ class ServerManager:
             # Any other directory is the user's, and may be shared on purpose.
             _make_private(root, 0o700)
         restoring = {self._prompt_cache_dir_for(name) for name in self._starting}
+        spared = {keep, *restoring, *map(self._prompt_cache_dir_for, self._incoming)}
         try:
             # Only names made by _prompt_cache_slug: the directory may hold other data.
             cache_dirs = [
@@ -1714,7 +1721,7 @@ class ServerManager:
         for _, size, path in sorted(files):
             if limit <= 0 or total <= limit:
                 return
-            if path.parent == keep or path.parent in restoring:
+            if path.parent in spared:
                 continue
             try:
                 path.unlink()

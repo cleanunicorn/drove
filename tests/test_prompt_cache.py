@@ -265,6 +265,35 @@ async def test_a_save_enforces_the_limit_and_keeps_the_new_file(tmp_path: Path) 
     assert not old.exists()
 
 
+async def test_making_room_for_a_model_keeps_its_saved_cache(tmp_path: Path) -> None:
+    # Stopping "a" saves its cache, which takes the directory over the limit just before
+    # "b" would restore the oldest file in it.
+    manager = ServerManager(make_config(tmp_path, prompt_cache_max_size="250", max_loaded_models=1))
+    running = make_instance(tmp_path, model_name="a")
+    running.process.wait = AsyncMock(return_value=0)
+    manager._instances["a"] = running
+    wanted = write_cache_file(manager._prompt_cache_dir_for("b"), "slot-0.bin", 300, size=100)
+    other = write_cache_file(manager._prompt_cache_dir_for("c"), "slot-0.bin", 200, size=100)
+    saved = write_cache_file(manager._prompt_cache_dir_for("a"), "slot-0.bin", size=100)
+
+    slots = FakeResponse(payload=[{"id": 0, "is_processing": False}])  # type: ignore[arg-type]
+    patcher, _ = fake_client(get=slots, post=FakeResponse(payload={"n_saved": 9}))
+    prepared = (tmp_path / "models" / "b.gguf", ModelConfig(), BACKEND_MLX)
+    with (
+        patcher,
+        patch.object(manager, "_prepare_start", return_value=prepared),
+        patch("drove.server_manager._estimate_model_memory", return_value=0),
+        patch.object(manager, "_start", new_callable=AsyncMock) as start,
+    ):
+        async with manager._lock:
+            await manager._ensure_running_locked("b", claim=False)
+
+    start.assert_awaited_once_with("b")
+    assert wanted.exists() and saved.exists()
+    assert not other.exists()
+    assert not manager._incoming
+
+
 # ── Permissions ───────────────────────────────────────────────────────────────
 
 

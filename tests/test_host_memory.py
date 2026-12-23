@@ -296,5 +296,6 @@ async def test_the_refusal_reaches_api_clients(
     assert response.status_code == 503
     detail = response.json()["detail"]
     assert detail.startswith("Model 'm' failed to start: it needs about 34.0 GiB of memory")
+    assert "Stop other models or programs" in detail
     assert "drove config memory_check false" in detail
     assert "drove models config m load_mode mmap" in detail

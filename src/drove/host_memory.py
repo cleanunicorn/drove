@@ -139,7 +139,7 @@ def shortage(held: int, available: int) -> StartupDiagnosis:
         f"({held / _GIB:.1f} GiB of weights plus a margin), but only "
         f"{available / _GIB:.1f} GiB is available, including free swap"
         + (f". Largest memory users: {users}" if users else ""),
-        "Close some programs, use a smaller quantization, or set load_mode to mmap "
+        "Stop other models or programs, use a smaller quantization, or set load_mode to mmap "
         f"('drove models config {MODEL} load_mode mmap'). To start it anyway, run "
         "'drove config memory_check false'.",
     )

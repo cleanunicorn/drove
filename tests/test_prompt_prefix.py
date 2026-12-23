@@ -455,6 +455,21 @@ def test_estimates_count_the_reasoning_that_is_sent():
 
 
 @pytest.mark.parametrize("base_url", [LOCAL, REMOTE])
+async def test_both_clients_count_that_reasoning_when_they_mask(connect: Connect, base_url):
+    client = connect(Server(), base_url)
+    client.history[:] = turns(4, 3, thinking="t" * 4000)
+    usage = {"prompt_tokens": int(20_000 * MASK_THRESHOLD), "completion_tokens": 0}
+    if isinstance(client, AgentClient):
+        client.loop.last_usage, client.loop.context_length = usage, 20_000
+        masked = await client.loop.try_mask()
+    else:
+        client.chat._last_usage, client.chat._context_length = usage, 20_000
+        masked = await client.chat._try_mask()
+    # A remote endpoint did not get most of it, so masking would free too little there.
+    assert masked is (base_url == LOCAL)
+
+
+@pytest.mark.parametrize("base_url", [LOCAL, REMOTE])
 async def test_the_context_meter_scales_with_the_reasoning_that_is_sent(tmp_path, base_url):
     client = TuiClient(Server(), tmp_path, base_url)
     try:

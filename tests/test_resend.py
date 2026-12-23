@@ -216,7 +216,11 @@ async def test_a_resend_waits_for_a_restarting_server(
     assert script.replies == [DONE]
 
 
-async def test_explore_subagents_share_the_limit_of_the_chat(tmp_path: Path) -> None:
+@pytest.mark.parametrize("steps", [12, 0])  # with 0, the only request is the final summary
+async def test_explore_subagents_share_the_limit_of_the_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, steps: int
+) -> None:
+    monkeypatch.setattr("drove.agent_loop._EXPLORE_MAX_STEPS", steps)
     explore = call("explore_codebase", '{"question": "where?"}')
     script = Script([explore], [text("half"), OOM], [text("found it")], [text("half"), OOM])
     loop = agent(tmp_path, script)
@@ -294,6 +298,24 @@ async def test_a_resend_is_allowed_again_after_the_window(monkeypatch: pytest.Mo
     assert notify.await_count == 2
 
 
+async def test_a_death_during_the_resend_extends_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(resend_module.time, "monotonic", lambda: now[0])
+
+    async def dies_after_a_long_load() -> str:
+        now[0] += resend_module.DEATH_WINDOW_SECONDS * 0.6
+        raise OOM
+
+    resend = Resend(AsyncMock())
+    with pytest.raises(ModelLostError):
+        await resend.run(dies_after_a_long_load)
+    now[0] += resend_module.DEATH_WINDOW_SECONDS * 0.6  # the first death is too old to count
+    with pytest.raises(ModelLostError):
+        await resend.run(failing(OOM, "ok"))
+
+
 async def test_requests_lost_in_the_same_death_count_once() -> None:
     notify = AsyncMock()
     resend = Resend(notify)
@@ -324,6 +346,13 @@ async def test_requests_lost_in_the_same_death_count_once() -> None:
 # ── What the client makes of each failure ──────────────────────────────────────
 
 
+# A tool call without a finish reason or [DONE]: its arguments may be incomplete.
+CUT_OFF_CALL = (
+    'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c0", '
+    '"function": {"name": "list_files", "arguments": "{}"}}]}}]}\n\n'
+)
+
+
 def _event(error: dict[str, Any]) -> str:
     chunk = {"choices": [{"delta": {"content": "half"}}]}
     return f"data: {json.dumps(chunk)}\n\ndata: {json.dumps({'error': error})}\n\n"
@@ -334,6 +363,7 @@ def _event(error: dict[str, Any]) -> str:
     [
         (httpx.Response(200, text=_event({"message": "why", MODEL_LOST_FIELD: True})), True),
         (httpx.Response(200, text=_event({"message": "why"})), False),
+        (httpx.Response(200, text=CUT_OFF_CALL), True),
         (httpx.Response(502, json={"detail": "why"}, headers={MODEL_LOST_HEADER: "true"}), True),
         (httpx.Response(502, json={"detail": "why"}), False),
         (httpx.Response(503, json={"detail": "why"}), False),
@@ -346,7 +376,7 @@ async def test_only_a_marked_error_means_the_model_is_gone(
     def factory(**kwargs: Any) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response), **kwargs)
 
-    with pytest.raises(RuntimeError, match="why") as caught:
+    with pytest.raises(RuntimeError, match="why|cut off during a tool call") as caught:
         async for _ in stream_chat_events(
             base_url="http://test", model="m", messages=[], client_factory=factory
         ):
@@ -401,6 +431,24 @@ async def test_tui_reports_the_second_death(tmp_path: Path) -> None:
         assert notes(chat) == [OOM_NOTICE]
 
 
+async def test_tui_subagents_share_the_limit_of_the_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = Script(
+        [call("explore_codebase", '{"question": "where?"}')],
+        [text("half"), OOM],
+        [text("found it")],
+        [OOM],
+    )
+    monkeypatch.setattr("drove.tui.app.stream_chat_events", script)  # what a subagent uses
+    async with open_chat(tmp_path, script) as chat:
+        await submit(chat, "hi")
+        assert notes(chat) == [OOM_NOTICE]
+        assert [m["content"] for m in chat._history if m["role"] == "tool"] == ["found it"]
+        assert not script.replies  # the second death was not followed by a resend
+        assert [m.source_text for m in messages(chat, "error")] == [str(OOM)]
+
+
 async def test_tui_stop_during_the_wait_prevents_the_resend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -409,6 +457,7 @@ async def test_tui_stop_during_the_wait_prevents_the_resend(
     async with open_chat(tmp_path, script) as chat:
         await chat.handle({"Kind": "submit", "Value": "hi"})
         await until(lambda: notes(chat))
+        assert "Cold start: loading the model" in json.dumps(chat.frame(), ensure_ascii=False)
         await chat.handle({"Kind": "stop"})
         await idle(chat)
         assert len(script.requests) == 1

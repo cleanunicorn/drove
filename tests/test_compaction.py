@@ -171,12 +171,15 @@ def test_second_compaction_replaces_the_summary_and_feeds_the_old_one_in():
 
 
 def test_summary_request_clips_long_tool_output_and_has_no_tools():
-    history = conversation(1) + tool_turn(2, output="y" * 50_000)
+    refusal = "HTTP 403: this device was removed by an administrator"
+    history = conversation(1) + tool_turn(2, output="y" * 50_000 + refusal)
     request = summary_request(history, summary_span(history))
     assert [m["role"] for m in request] == ["system", "user"]
     assert "question 1" in request[1]["content"] and "question 2" in request[1]["content"]
     assert len(request[1]["content"]) < TOOL_RESULT_PREVIEW + 2000
     assert "more characters" in request[1]["content"]
+    # The outcome of a command is at the end of its output.
+    assert refusal in request[1]["content"]
 
 
 def test_drop_tool_outputs_keeps_latest_results_and_pairs():

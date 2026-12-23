@@ -43,6 +43,8 @@ MIN_MASKABLE_OBSERVATION_CHARS = 300
 # Per-item character budget in the summary request, so a context that is already
 # nearly full does not overflow again while being summarised.
 TOOL_RESULT_PREVIEW = 2000
+# The part of it taken from the end of the output, where the outcome of a command is.
+TOOL_RESULT_TAIL = 500
 TOOL_ARGUMENTS_PREVIEW = 500
 # Characters per token used to estimate tool output the endpoint has not counted yet.
 CHARS_PER_TOKEN = 4
@@ -275,7 +277,7 @@ def _prompt_result(
         else:
             visible.add(key)
     if preview is not None:
-        content = _clip(content, preview)
+        content = _clip(content, preview, tail=TOOL_RESULT_TAIL)
     return content + notice
 
 
@@ -486,10 +488,11 @@ def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
     return total > 0 and chars(outgoing[span]) >= MIN_SUMMARY_SHARE * total
 
 
-def _clip(text: str, limit: int) -> str:
+def _clip(text: str, limit: int, *, tail: int = 0) -> str:
     if len(text) <= limit:
         return text
-    return f"{text[:limit]}… [{len(text) - limit:,} more characters]"
+    clipped = f"{text[: limit - tail]}… [{len(text) - limit:,} more characters]"
+    return f"{clipped}\n{text[-tail:]}" if tail else clipped
 
 
 def render_transcript(messages: list[dict[str, Any]], previous_summary: str | None) -> str:

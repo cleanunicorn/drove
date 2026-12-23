@@ -7,93 +7,56 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-const (
-	spinnerInterval   = 100 * time.Millisecond
-	quietAfterSeconds = 5
-)
+const spinnerInterval = 100 * time.Millisecond
 
 var spinnerFrames = []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 
-type spinnerTick struct {
-	id int
-	at time.Time
-}
+type spinnerTick int
 
 // activitySpinner paces the activity row's braille marker at a fixed 100 ms
-// cadence without skipping frames. It runs during waiting phases until a stall
-// and during streaming phases only while new events keep arriving.
+// cadence without skipping frames. It runs throughout a wait, then advances
+// only while new stream events keep arriving.
 type activitySpinner struct {
-	id      int
+	id      spinnerTick
 	frame   int
 	pulse   int
-	at      time.Time
-	running bool
+	started bool // stays true during a stream pause
+	running bool // a tick is pending
 }
 
 func (s *activitySpinner) Glyph() rune {
-	return spinnerFrames[s.frame%len(spinnerFrames)]
-}
-
-func (s *activitySpinner) schedule(delay time.Duration) tea.Cmd {
-	s.id++
-	s.running = true
-	id := s.id
-	return tea.Tick(delay, func(t time.Time) tea.Msg {
-		return spinnerTick{id: id, at: t}
-	})
-}
-
-func (s *activitySpinner) stop() {
-	s.id++
-	s.running = false
+	return spinnerFrames[s.frame]
 }
 
 func (s *activitySpinner) reset() {
-	s.stop()
-	s.frame = 0
-	s.pulse = 0
-	s.at = time.Time{}
+	// Invalidate any pending tick, including across consecutive turns.
+	*s = activitySpinner{id: s.id + 1}
 }
 
-func (s *activitySpinner) advance(at time.Time, pulse int) {
-	s.frame = (s.frame + 1) % len(spinnerFrames)
-	s.at = at
+func (s *activitySpinner) startOrAdvance(pulse int) tea.Cmd {
+	// A paused stream has already waited a full tick, so it can advance now.
+	if s.started {
+		s.frame = (s.frame + 1) % len(spinnerFrames)
+	}
+	s.started = true
 	s.pulse = pulse
-}
-
-func (s *activitySpinner) startOrAdvance(now time.Time, pulse int) tea.Cmd {
-	if s.at.IsZero() {
-		s.at = now
-		s.pulse = pulse
-		return s.schedule(spinnerInterval)
-	}
-	elapsed := max(0, now.Sub(s.at))
-	if elapsed >= spinnerInterval {
-		s.advance(now, pulse)
-		return s.schedule(spinnerInterval)
-	}
-	return s.schedule(spinnerInterval - elapsed)
+	s.id++
+	s.running = true
+	id := s.id
+	return tea.Tick(spinnerInterval, func(time.Time) tea.Msg { return id })
 }
 
 func (s *activitySpinner) Observe(f Frame, quitting bool) tea.Cmd {
-	return s.observeAt(f, quitting, time.Now())
-}
-
-func (s *activitySpinner) observeAt(f Frame, quitting bool, now time.Time) tea.Cmd {
 	if f.Phase == "" || quitting {
 		s.reset()
 		return nil
 	}
 	if strings.HasPrefix(f.Phase, "waiting") {
 		s.pulse = f.Pulse
-		if f.Quiet >= quietAfterSeconds {
-			s.stop()
-			return nil
-		}
 		if s.running {
 			return nil
 		}
-		return s.startOrAdvance(now, f.Pulse)
+		return s.startOrAdvance(f.Pulse)
 	}
 	if f.Pulse < s.pulse {
 		s.pulse = 0
@@ -101,31 +64,21 @@ func (s *activitySpinner) observeAt(f Frame, quitting bool, now time.Time) tea.C
 	if s.running || f.Pulse <= s.pulse {
 		return nil
 	}
-	return s.startOrAdvance(now, f.Pulse)
+	return s.startOrAdvance(f.Pulse)
 }
 
 func (s *activitySpinner) Tick(msg spinnerTick, f Frame, quitting bool) tea.Cmd {
-	if !s.running || msg.id != s.id {
+	if !s.running || msg != s.id {
 		return nil
 	}
 	if f.Phase == "" || quitting {
 		s.reset()
 		return nil
 	}
-	if strings.HasPrefix(f.Phase, "waiting") {
-		s.pulse = f.Pulse
-		if f.Quiet >= quietAfterSeconds {
-			s.stop()
-			return nil
-		}
-		s.advance(msg.at, f.Pulse)
-		return s.schedule(spinnerInterval)
-	}
-	if f.Pulse > s.pulse {
-		s.advance(msg.at, f.Pulse)
-		return s.schedule(spinnerInterval)
+	if strings.HasPrefix(f.Phase, "waiting") || f.Pulse > s.pulse {
+		return s.startOrAdvance(f.Pulse)
 	}
 	// Stream stopped producing events: freeze until new data arrives.
-	s.stop()
+	s.running = false
 	return nil
 }

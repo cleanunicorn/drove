@@ -878,10 +878,11 @@ A check started in the background counts when the model reads its result with
 `check_background_task`, and only if no edits were detected after it started. Until then,
 the follow-up names the task to read.
 Checks in a turn without detected edits send no reminder.
-If the model tries to finish without having looked at a command that moved to the background,
-the follow-up names that task instead. `drove chat -p` sends it whenever such a command has
-not ended, because the run stops it.
 This reminder does not grant permission to execute commands.
+If the model tries to finish without having looked at a command that moved to the background,
+it is first asked, once per turn, to wait for that command, stop it or say what is unfinished.
+`drove chat -p` also asks when the model only saw it still running, because the run stops it.
+The follow-up above can still come after that.
 
 With snapshots enabled, the TUI, ACP and headless chat also compare file
 metadata before and after foreground shell commands to detect edits. This uses

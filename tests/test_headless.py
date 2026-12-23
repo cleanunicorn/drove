@@ -438,7 +438,7 @@ def test_answering_while_a_handed_over_command_runs_is_questioned_once(env, monk
     monkeypatch.setattr(tools, "_background_tasks", {})
     monkeypatch.setattr(tools, "_HAND_OVER_SECONDS", 0.3)
     stream = FakeStream(
-        _call("shell_execute", {"command": "echo $$ > pid; sleep 41", "timeout": 60}),
+        _call("shell_execute", {"command": "echo $$ > ../pid; sleep 41", "timeout": 60}),
         _text("The build is on its way."),
         _text("The build did not finish."),
     )
@@ -452,7 +452,7 @@ def test_answering_while_a_handed_over_command_runs_is_questioned_once(env, monk
     assert result.stdout == "The build did not finish.\n"
     assert "stopped 1 background command still running at the end" in result.stderr
     with pytest.raises(ProcessLookupError):
-        os.kill(int((env["work"] / "pid").read_text()), 0)
+        os.kill(int((env["work"].parent / "pid").read_text()), 0)
 
 
 def test_waiting_for_a_handed_over_command_answers_normally(env, monkeypatch) -> None:
@@ -476,6 +476,33 @@ def test_waiting_for_a_handed_over_command_answers_normally(env, monkeypatch) ->
     assert "status: finished" in stream.requests[2][-1]["content"]
     assert len(stream.requests) == 3
     assert "background command" not in result.stderr
+
+
+def test_asking_about_a_command_does_not_use_up_the_verification_reminder(env, monkeypatch) -> None:
+    monkeypatch.setattr(tools, "_background_tasks", {})
+    monkeypatch.setattr(tools, "_HAND_OVER_SECONDS", 0.3)
+
+    class Stream(FakeStream):
+        def __call__(self, **kwargs: Any) -> AsyncGenerator[dict[str, Any]]:
+            messages = kwargs["messages"]
+            if "[Unfinished command]" in messages[-1]["content"]:
+                task_id = tools.launched_task(messages[-3]["content"])
+                self.scripts.insert(
+                    0, _call("check_background_task", {"task_id": task_id, "wait": 10}, "c3")
+                )
+            return super().__call__(**kwargs)
+
+    stream = Stream(
+        _call("write_file", {"path": "app.py", "content": "x = 1\n"}, "c1"),
+        _call("shell_execute", {"command": "sleep 0.6; echo built", "timeout": 60}, "c2"),
+        _text("The build is on its way."),
+        _text("Built."),
+        _text("Built, but nothing tested app.py."),
+    )
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+    assert result.stdout == "Built, but nothing tested app.py.\n"
+    assert "status: finished" in stream.requests[-2][-1]["content"]
+    assert "Files changed without a subsequent check" in stream.requests[-1][-1]["content"]
 
 
 @pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP])

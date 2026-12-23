@@ -450,13 +450,15 @@ async def test_files_changed_after_a_hand_over_count_once_its_result_is_read(
     task_id = await _hand_over(verification, command, tmp_path, snapshots)
     assert verification.needs_check == needs_check
     # Nothing can be concluded before the model knows how it ended.
-    assert task_id in (await verification.reminder() or "")
+    assert task_id in (verification.unfinished_command() or "")
+    verification.asked.clear()
 
     # A check in between does not cover what the command changes later.
     verification.needs_check = False
     result = await _read_from(verification, task_id, tmp_path, snapshots, 0)
     assert "status: running" in result and not verification.needs_check
-    assert await verification.reminder() is None  # the model knows that it still runs
+    assert verification.unfinished_command() is None  # the model knows that it still runs
+    assert await verification.reminder() is None
     (tmp_path / ".git" / "go").touch()
     assert "status: finished" in await _read_from(verification, task_id, tmp_path, snapshots, 10)
     assert verification.needs_check
@@ -471,6 +473,7 @@ async def test_a_handed_over_command_without_changes_needs_no_check(
     task_id = await _hand_over(verification, "sleep 0.4", tmp_path, snapshots)
     await _read_from(verification, task_id, tmp_path, snapshots, 10)
     assert not verification.needs_check
+    assert verification.unfinished_command() is None
     assert await verification.reminder() is None
 
 
@@ -482,9 +485,23 @@ async def test_a_handed_over_check_counts_once_its_result_is_read(
     verification = TurnVerification()
     task_id = await _hand_over(verification, "python3 test_it.py", tmp_path, None)
     # Even without edits: the model asked for this result and does not have it.
-    assert task_id in (await verification.reminder() or "")
+    assert task_id in (verification.unfinished_command() or "")
     await _read(verification, task_id, tmp_path)
     assert verification.outcome == outcome
+
+
+async def test_an_unread_handed_over_check_is_asked_about_once(
+    tmp_path: Path, quick_hand_over: None
+) -> None:
+    (tmp_path / "test_it.py").write_text("import time; time.sleep(30)")
+    verification = TurnVerification(needs_check=True, ends_commands=True)
+    first = await _hand_over(verification, "python3 test_it.py", tmp_path, None)
+    second = await _hand_over(verification, "sleep 30", tmp_path, None)
+    question = verification.unfinished_command() or ""
+    assert first in question and second in question
+    # The model leaves them alone: neither question is repeated.
+    assert verification.unfinished_command() is None
+    assert await verification.reminder() is None
 
 
 async def test_forgotten_background_check_asks_for_a_new_one(

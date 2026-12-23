@@ -891,12 +891,14 @@ class AgentLoop:
                     await advance()
                     continue
                 commit()
-                if nudged:
-                    return
-                reminder = await state.verification.reminder(can_run_shell=can_run_shell)
-                if not reminder:
-                    return
-                nudged = True
+                reminder = state.verification.unfinished_command()
+                if reminder is None:
+                    if nudged:
+                        return
+                    reminder = await state.verification.reminder(can_run_shell=can_run_shell)
+                    if not reminder:
+                        return
+                    nudged = True
                 state.history.append(
                     {
                         "role": "user",

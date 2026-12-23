@@ -164,6 +164,8 @@ class TurnVerification:
     handed_over: dict[str, _HandedOver] = field(default_factory=dict)
     # The client ends commands that still run after the final answer.
     ends_commands: bool = False
+    # The handed-over commands that the model was already asked about.
+    asked: set[str] = field(default_factory=set)
 
     def _changed(self) -> None:
         self.needs_check = True
@@ -262,6 +264,26 @@ class TurnVerification:
                 self.handed_over[task_id] = _HandedOver(after)
         return result
 
+    def unfinished_command(self) -> str | None:
+        """Ask, once a turn, about commands that outlasted their call and were not read.
+
+        Separate from the reminder, because what such a command did can still need a check.
+        """
+        unfinished = [
+            task_id
+            for task_id, command in self.handed_over.items()
+            if self.ends_commands or not command.read
+        ]
+        if self.asked or not unfinished:
+            return None
+        self.asked.update(unfinished)
+        ends = " It is stopped once you give your final answer." if self.ends_commands else ""
+        return (
+            "[Unfinished command] A command you ran moved to the background, and you have not read"
+            f" how it ended: task {', task '.join(unfinished)}.{ends} Call check_background_task"
+            " with wait, end it with stop, or explain what remains unfinished."
+        )
+
     async def reminder(self, *, can_run_shell: bool = True) -> str | None:
         if self.touched:
             errors = await asyncio.to_thread(
@@ -271,19 +293,6 @@ class TurnVerification:
             )
             if errors:
                 return "[Automated syntax check] " + " ".join(errors)
-        unfinished = [
-            task_id
-            for task_id, command in self.handed_over.items()
-            if self.ends_commands or not command.read
-        ]
-        if unfinished:
-            ends = " It is stopped once you give your final answer." if self.ends_commands else ""
-            return (
-                f"[Unfinished command] A command you ran moved to the background as task"
-                f" {unfinished[-1]}, and you have not read how it ended.{ends} Call"
-                " check_background_task with wait, end it with stop, or explain what remains"
-                " unfinished."
-            )
         unresolved = self.checked_changes and self.outcome in {"failed", "inconclusive"}
         if unresolved and can_run_shell:
             return (
@@ -292,6 +301,8 @@ class TurnVerification:
             )
         if self.needs_check and can_run_shell:
             unread = [task_id for task_id, check in self.background.items() if not check.stale]
+            if unread and unread[-1] in self.asked:
+                return None  # it was told, and chose to leave the result unread
             if unread:
                 return (
                     f"[Verification] The result of your background check {unread[-1]} was not"

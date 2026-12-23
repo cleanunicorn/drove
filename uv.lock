@@ -293,7 +293,7 @@ wheels = [
 
 [[package]]
 name = "drove"
-version = "0.55.2"
+version = "0.55.3"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },

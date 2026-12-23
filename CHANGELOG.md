@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.55.3 (2026-12-23)
+
 ### Fixed
 
 - Kept the `drove chat` spinner moving while waiting for the model after a

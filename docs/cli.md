@@ -1058,10 +1058,15 @@ duplicate reads, resets the stall count even within that response.
 The third stalled response pauses the turn. Chat holds any queued messages
 until you select **▸ resume queued**. The next turn starts with a fresh window.
 
-Saved assistant messages in tool-using turns include local `progress` data.
-Call, duplicate and recovery counts are cumulative within the turn. Request
-time and batch size are per response. Tool-calling responses also store prompt
-and completion counts when available. The latest recognized check can be
+Saved assistant messages keep local `progress` data out of model requests.
+When the endpoint reports usage, final answers and tool calls both retain
+prompt and completion token counts. For llama-server, chat also saves reported
+prompt and generation times in milliseconds, generated tokens and the split
+between processed and cached prompt tokens when available. `request_ms` measures
+elapsed time for the reply, including any context overflow recovery.
+
+In tool-using turns, call, duplicate and recovery counts are cumulative within
+the turn. Batch size is per response. The latest recognized check can be
 `not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
 timeouts, pipelines and compound shell commands as `inconclusive` because
 the final status may come from a different command. Commands joined only by

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Saved reported token counts and backend timings for final answers and
+  tool calls in local chat sessions.
+
+### Fixed
+
+- Stopped routing new requests to a backend detected exiting after a dropped
+  connection. Requests for that model wait up to a minute for it to exit.
+
 ## v0.56.2 (2026-12-24)
 
 ### Fixed

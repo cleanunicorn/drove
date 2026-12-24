@@ -83,6 +83,7 @@ HEALTH_CHECK_INTERVAL = 0.5  # seconds between health poll attempts
 STOP_TIMEOUT_SECONDS = 10.0
 # How long to wait for a backend that dropped a request to turn out to be dead.
 _EXIT_WAIT_SECONDS = 2.0
+_DEAD_EXIT_TIMEOUT_SECONDS = 60.0
 # An MLX worker writes its whole KV cache (tens of GB for a large model with a
 # long context) while it shuts down, so it gets far longer before SIGKILL.
 MLX_STOP_TIMEOUT_SECONDS = 120.0
@@ -270,6 +271,7 @@ class _ModelInstance:
         self.config_mtimes = config_mtimes  # (per-model mtime, global mtime) at startup
         self.context_length: int | None = None  # per request, reported by llama-server
         self.needs_restart: bool = False
+        self.exiting = False  # kernel teardown observed after a dropped request
         self.stopping: bool = False  # drove itself is ending the process
         self._oom_kills_at_start = _oom_kill_count()
         self.est_memory_bytes: int = 0
@@ -555,11 +557,13 @@ class ServerManager:
                 and time.monotonic() < deadline
             ):
                 await asyncio.sleep(0.05)
+            if slot.is_running and _is_exiting(slot.process.pid):
+                slot.exiting = True
             if slot.out_of_memory:
                 diagnosis = OUT_OF_MEMORY
             elif slot.stopping:
                 diagnosis = StartupDiagnosis("drove unloaded it", "Send the request again.")
-            elif not slot.is_running or _is_exiting(slot.process.pid):
+            elif not slot.is_running or slot.exiting:
                 diagnosis = StartupDiagnosis("the backend exited unexpectedly", LOG_HINT)
             logger.error(
                 "Backend for model=%s dropped a request (exit code %s): %s",
@@ -600,6 +604,20 @@ class ServerManager:
         validate_model_name(model_name)
         while True:
             inst = self._instances.get(model_name)
+            if inst is not None and inst.exiting and inst.is_running:
+                # Wait outside the manager lock. A descendant can hold stderr
+                # open after exit, so poll returncode instead of process.wait().
+                deadline = time.monotonic() + _DEAD_EXIT_TIMEOUT_SECONDS
+                while self._instances.get(model_name) is inst and inst.is_running:
+                    if time.monotonic() >= deadline:
+                        raise BackendStartupError(
+                            f"Previous backend for {model_name!r} is still exiting",
+                            diagnosis=StartupDiagnosis(
+                                "the previous backend is still exiting", "Try again later."
+                            ),
+                        )
+                    await asyncio.sleep(0.05)
+                continue
             if self._is_ready(model_name, inst):
                 # Fast path, no lock: the check and the claim run without an
                 # await between them, and every stop removes the instance from
@@ -627,6 +645,7 @@ class ServerManager:
         return (
             inst is not None
             and inst.is_running
+            and not inst.exiting
             and model_name not in self._starting
             and self._get_config_mtimes(inst.model_path) == inst.config_mtimes
         )
@@ -635,10 +654,12 @@ class ServerManager:
         """The slow path of ``ensure_running``: restart, evict, start (lock held).
 
         Returns ``_RETRY`` when a concurrent request began starting this model
-        while eviction had the lock released: the caller waits for that start.
+        while eviction had the lock released, or a backend is still exiting.
         """
         inst = self._instances.get(model_name)
         if inst is not None and inst.is_running:
+            if inst.exiting:
+                return _RETRY
             # Check whether the config changed since this instance was started.
             current_mtimes = self._get_config_mtimes(inst.model_path)
             if current_mtimes != inst.config_mtimes:
@@ -679,6 +700,8 @@ class ServerManager:
             return _RETRY
         inst = self._instances.get(model_name)
         if inst is not None and inst.is_running:
+            if inst.exiting:
+                return _RETRY
             return self._claim_slot(model_name) if claim else None
         if inst is not None:
             await self._stop_instance(model_name)

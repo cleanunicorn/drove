@@ -64,6 +64,49 @@ async def test_lost_backend_message_names_the_cause(
     await inst.process.wait()
 
 
+async def test_a_dead_backend_is_replaced_once_it_is_reaped(
+    tmp_path: Path, oom_kills: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A killed backend keeps its memory for seconds before its exit status arrives."""
+    model = tmp_path / "demo" / "demo.gguf"
+    model.parent.mkdir()
+    model.write_bytes(b"")
+    manager = ServerManager(Config(models_dir=tmp_path, prompt_cache=False))
+    # A child of the backend holds its stderr, so process.wait() does not return.
+    old = MagicMock(returncode=None, pid=1, wait=asyncio.Event().wait)
+    inst = manager._instances["demo"] = _ModelInstance("demo", old, 1, model, (0.0, 0.0))
+    monkeypatch.setattr(sm, "_is_exiting", lambda pid: pid == old.pid)
+    monkeypatch.setattr(manager, "_llama_binary", lambda _: "llama-server")
+    started: list[int | None] = []
+
+    async def start(name: str) -> None:
+        started.append(old.returncode)
+        manager._instances[name] = _ModelInstance("demo", MagicMock(pid=2), 2, model, (0.0, 0.0))
+
+    monkeypatch.setattr(manager, "_start", start)
+    slot = await manager.ensure_running("demo", claim=True)
+    assert slot is inst and not started
+    oom_kills[0] += 1
+    assert "ran out of memory" in await manager.lost_backend_message("demo", slot)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sm, "_DEAD_EXIT_TIMEOUT_SECONDS", 0)
+        with pytest.raises(BackendStartupError, match="still exiting"):
+            await manager.ensure_running("demo", claim=True)
+        assert not started and manager._instances["demo"] is inst
+
+    again = asyncio.create_task(manager.ensure_running("demo", claim=True))
+    await asyncio.sleep(0.02)
+    assert not again.done()
+    assert not manager._lock.locked()
+    old.returncode = -9
+    assert await again is manager._instances["demo"] is not inst
+    assert started == [-9]
+    old.send_signal.assert_not_called()
+    manager.request_finished("demo", slot)
+    assert manager._instances["demo"].active_requests == 1
+
+
 async def test_live_backend_is_not_reported_dead(
     tmp_path: Path, oom_kills: list[int], monkeypatch: pytest.MonkeyPatch
 ) -> None:

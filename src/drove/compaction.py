@@ -109,7 +109,8 @@ SUMMARY_MARGIN_TOKENS = 768
 _CALL_TEXT = re.compile(
     r"<tool_call>\s*[{<]"
     r"|^[ \t]*(?:<tool_call|<function=|<invoke\b|<\|tool_call|<｜tool|\[TOOL_CALLS\])"
-    r"|^[ \t]*\{\s*\"name\"\s*:\s*\"[^\"]*\"\s*,\s*\"(?:arguments|parameters)\"\s*:"
+    r"|^[ \t]*\[?\s*\{\s*\"name\"\s*:\s*\"[^\"]*\"\s*,\s*\"(?:arguments|parameters)\"\s*:"
+    r"|^[ \t]*\[?\s*\{\s*\"type\"\s*:\s*\"function\"\s*,\s*\"(?:name|function)\"\s*:"
     r"|\A\s*\{\s*\"name\"\s*:",
     re.MULTILINE,
 )
@@ -247,11 +248,12 @@ def outgoing_messages(
 ) -> list[dict[str, Any]]:
     """Transform *messages* for an outgoing chat request.
 
-    With *keep_reasoning*, for local endpoints, the reasoning of every turn is sent. Without
-    it, only that of the active turn is: some remote APIs charge for the rest or reject it, and
-    some reject a turn that lacks part of its own.
+    With *keep_reasoning*, for local endpoints, the reasoning of every turn with tool calls is
+    sent. Without it, only that of the active turn is: some remote APIs charge for the rest or
+    reject it, and some reject a turn that lacks part of its own.
     Dropping it when a turn ends would change the prompt from the start of that turn, and
-    llama-server would have to process all of it again before the next reply.
+    llama-server would have to process all of it again before the next reply. In a turn without
+    tool calls that is one answer, which is not worth the context its reasoning takes.
 
     Steps before the newest automatically masked output lose the bulk of their call arguments
     and, with *keep_reasoning*, their reasoning too; before one that /compact tools dropped,
@@ -259,23 +261,31 @@ def outgoing_messages(
     mask has already invalidated it, and undoing the mask undoes this.
     """
     last_user = masked_until = dropped_until = -1
+    turns: list[int] = []  # for each message, the user message that began its turn
+    with_calls: set[int] = set()
     for index, msg in enumerate(messages):
         if msg.get("role") == "user" and not msg.get("automated_check"):
             last_user = index
+        elif msg.get("tool_calls"):
+            with_calls.add(last_user)
         elif msg.get("role") == "tool" and _was_masked(msg):
             if msg.get("content") == TOOL_OUTPUT_DROPPED:
                 dropped_until = index
             elif is_masked_tool_output(msg.get("content")):
                 masked_until = index
+        turns.append(last_user)
     if keep_reasoning:
         reasoning_after = max(masked_until, dropped_until)
     else:
         reasoning_after = last_user if last_user >= 0 else len(messages)
+    with_calls.add(last_user)  # the active turn may still get some
     outgoing = []
     visible: set[str] = set()
     for index, msg in enumerate(messages):
         elided = index < masked_until
-        item = outgoing_message(msg, keep_thinking=index > reasoning_after)
+        item = outgoing_message(
+            msg, keep_thinking=index > reasoning_after and turns[index] in with_calls
+        )
         if elided and isinstance(calls := item.get("tool_calls"), list):
             item["tool_calls"] = [_elided_call(call) for call in calls]
         if msg.get("role") == "user" and not msg.get("automated_check"):

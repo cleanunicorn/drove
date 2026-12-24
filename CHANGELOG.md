@@ -35,9 +35,9 @@
   `/bin/sh` is dash, as on Debian and Ubuntu, `echo 'a\tb'` used to print a tab and now
   prints the backslash; use `echo -e` or `printf` for escapes.
 - Long conversations stall less often on local models. Older tool output is now replaced
-  at 80% context use instead of 70%, only when that frees at least 15% of the context,
-  and older reasoning and long tool-call arguments are left out of requests with it. The
-  saved session and `/undo` keep everything.
+  at 80% context use instead of 70%, and only when that frees at least 15% of the context.
+  Long arguments of older tool calls are then left out of requests too, and so is older
+  reasoning for models on this computer. The saved session and `/undo` keep everything.
 - Esc while the model waits for a background command now ends the reply and the wait but
   leaves that command running, so you can talk to the model without losing a build. Press
   Esc twice quickly to stop it too.
@@ -51,11 +51,11 @@
   now follows the conversation as the server already has it, instead of sending the
   conversation again in another form. In long sessions that repeated about a minute and a
   half of work for each summary. The length of the reply is limited too.
-- Local models answer a new message sooner after a turn with tool calls or reasoning. Their
-  reasoning now stays in the context until older tool output is replaced or the
+- Local models answer a new message sooner after a turn with tool calls. The reasoning of
+  such turns now stays in the context until older tool output is replaced or the
   conversation is summarised. Before, sending a message removed the reasoning of the
-  previous turn, and the server had to process that turn again. Conversations with much
-  reasoning fill the context a little faster. Other endpoints work as before.
+  previous turn, and the server had to process that turn again. With much reasoning, the
+  context fills sooner. Turns without tool calls and other endpoints work as before.
 - Saved prompt caches are now kept for 24 hours instead of one, so a conversation resumed
   after a longer break does not have to be processed again. A `config.toml` that already
   sets `prompt_cache_ttl_seconds` keeps its value, and `drove init` used to write `3600`

@@ -424,6 +424,24 @@ def test_a_mask_drops_older_reasoning_and_later_messages_do_not():
     assert with_reasoning(revert_compaction(masked.history, record, None)) == replies
 
 
+def test_a_turn_without_tool_calls_keeps_its_reasoning_only_until_it_ends():
+    # It has no output to mask, so only a summary would ever free the context it takes.
+    chat = turns(3, 0)
+    assert with_reasoning(chat) == [6]
+    # The next question changes nothing before the last answer, and later ones not even that.
+    longer = [*chat, {"role": "user", "content": "next"}]
+    assert with_reasoning(longer) == []
+    before, after = (outgoing_messages(h, keep_reasoning=True) for h in (chat, longer))
+    assert after[:6] == before[:6]
+
+    # The reasoning of turns with calls stays, whatever comes between them.
+    mixed = [*turns(1, 1), *turns(1, 0)[1:], *turns(1, 1)[1:], *turns(1, 0)[1:]]
+    roles = [message["role"][0] for message in mixed]
+    assert "".join(roles) == "suatauauataua"
+    assert with_reasoning(mixed) == [2, 4, 8, 10, 12]
+    assert with_reasoning([*mixed, {"role": "user", "content": "next"}]) == [2, 4, 8, 10]
+
+
 def test_dropping_tool_output_by_hand_drops_the_reasoning_before_it():
     history = turns(2, 2)
     dropped = drop_tool_outputs(history)
@@ -442,11 +460,11 @@ def test_estimates_count_the_reasoning_that_is_sent():
     masked = automatic_mask(history, used, 20_000, 0.9, keep_reasoning=True)
     assert masked is not None
 
-    span = slice(1, 3)
+    span = slice(1, 4)
     chat = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "old question"},
-        {"role": "assistant", "content": "short", "thinking": "t" * 5000},
+        *tool_step(0, "short", "t" * 5000),
         {"role": "user", "content": "new question"},
         {"role": "assistant", "content": "c" * 2000},
     ]
@@ -522,6 +540,12 @@ def test_the_reply_cap_shrinks_with_the_room_until_there_is_too_little():
         ('Let me check. <tool_call>{"name": "read_file", "arguments": {}}</tool_call>', True),
         ('Let me check.\n{"name": "read_file", "parameters": {}}', True),
         ('Let me check.\n```json\n{\n  "name": "read_file",\n  "arguments": {}\n}\n```', True),
+        ('{"type": "function", "name": "read_file", "parameters": {}}', True),
+        ('{"type": "function", "function": {"name": "read_file", "arguments": "{}"}}', True),
+        ('[{"name": "read_file", "arguments": {}}]', True),
+        ('Calls:\n[\n  {\n    "name": "read_file",\n    "arguments": {}\n  }\n]', True),
+        ('## Goal\nThe schema is\n{"type": "object", "properties": {}}', False),
+        ('## Goal\nKeep these users:\n[{"name": "x", "id": 1}]', False),
         ("## Goal\nFix the parser of `<tool_call>` blocks.", False),
         ('## Goal\nReturn\n{"name": "x"}', False),
     ],

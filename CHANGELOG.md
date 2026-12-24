@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.56.2 (2026-12-24)
+
 ### Fixed
 
 - Fixed a race where chat could overwrite another writer's replacement file

@@ -309,6 +309,11 @@ class _ModelInstance:
         return self.process.returncode is None
 
     @property
+    def is_loaded(self) -> bool:
+        """An exiting backend still consumes resources but cannot serve requests."""
+        return self.is_running and not self.exiting
+
+    @property
     def out_of_memory(self) -> bool:
         """Whether the kernel's OOM killer appears to have ended this backend."""
         code = self.process.returncode
@@ -408,18 +413,18 @@ class ServerManager:
 
     @property
     def is_running(self) -> bool:
-        return any(inst.is_running for inst in self._instances.values())
+        return any(inst.is_loaded for inst in self._instances.values())
 
     @property
     def loaded_models(self) -> list[str]:
-        return [name for name, inst in self._instances.items() if inst.is_running]
+        return [name for name, inst in self._instances.items() if inst.is_loaded]
 
     def context_snapshot(self) -> dict[str, LoadedContext]:
         """Copy live context data on the event loop without touching the filesystem."""
         return {
             name: LoadedContext(inst.model_path, inst.config_mtimes, inst.context_length)
             for name, inst in self._instances.items()
-            if inst.context_length is not None and inst.is_running and name not in self._starting
+            if inst.context_length is not None and inst.is_loaded and name not in self._starting
         }
 
     @staticmethod
@@ -465,7 +470,7 @@ class ServerManager:
     @property
     def idle_seconds(self) -> float:
         """For backwards compatibility — returns minimum idle across all models."""
-        running = [inst for inst in self._instances.values() if inst.is_running]
+        running = [inst for inst in self._instances.values() if inst.is_loaded]
         if not running:
             return 0.0
         return min(inst.idle_seconds for inst in running)
@@ -488,7 +493,7 @@ class ServerManager:
 
     def get_process_stats(self) -> dict[str, object] | None:
         """Return aggregated stats, or per-model stats if multiple models loaded."""
-        running = {name: inst for name, inst in self._instances.items() if inst.is_running}
+        running = {name: inst for name, inst in self._instances.items() if inst.is_loaded}
         if not running:
             return None
         if len(running) == 1:
@@ -500,7 +505,7 @@ class ServerManager:
         now = time.time()
         result = []
         for name, inst in self._instances.items():
-            if not inst.is_running:
+            if not inst.is_loaded:
                 continue
             result.append(
                 {
@@ -644,8 +649,7 @@ class ServerManager:
         """Whether *inst* is running, fully started, and on its current config."""
         return (
             inst is not None
-            and inst.is_running
-            and not inst.exiting
+            and inst.is_loaded
             and model_name not in self._starting
             and self._get_config_mtimes(inst.model_path) == inst.config_mtimes
         )

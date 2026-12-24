@@ -89,6 +89,17 @@ async def test_a_dead_backend_is_replaced_once_it_is_reaped(
     oom_kills[0] += 1
     assert "ran out of memory" in await manager.lost_backend_message("demo", slot)
 
+    inst.context_length = 4096
+    assert await manager.fallback_model() is None
+    assert not manager.context_snapshot()
+    assert not manager.is_running
+    assert inst.is_running  # still counts toward the memory budget
+    manager._instances["other"] = _ModelInstance(
+        "other", MagicMock(returncode=None), 3, model, (0.0, 0.0)
+    )
+    assert await manager.fallback_model() == "other"
+    del manager._instances["other"]
+
     with monkeypatch.context() as patch:
         patch.setattr(sm, "_DEAD_EXIT_TIMEOUT_SECONDS", 0)
         with pytest.raises(BackendStartupError, match="still exiting"):

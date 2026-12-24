@@ -51,6 +51,7 @@ from drove.chat_models import CatalogError
 from drove.chat_titles import collect_title, title_request
 from drove.compaction import (
     CHARS_PER_TOKEN,
+    MIN_AUTO_MASK_SHARE,
     RESTATED,
     CompactionKind,
     apply_summary,
@@ -3388,12 +3389,13 @@ class ChatApp:
         )
         return True
 
-    async def _try_mask(self) -> bool:
+    async def _try_mask(self, min_share: float = MIN_AUTO_MASK_SHARE) -> bool:
         masked = automatic_mask(
             self._history,
             _context_used(self._last_usage),
             self._context_length,
             self._auto_compact_threshold,
+            min_share=min_share,
         )
         if masked is None:
             return False
@@ -3419,8 +3421,8 @@ class ChatApp:
         """
         from drove.agent_loop import AgentLoop
 
-        async def mask() -> bool:
-            if not await self._try_mask():
+        async def mask(min_share: float) -> bool:
+            if not await self._try_mask(min_share):
                 return False
             turn.history = self._history
             return True

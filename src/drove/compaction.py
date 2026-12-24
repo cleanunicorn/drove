@@ -158,9 +158,21 @@ def _elided_call(call: Any) -> Any:
     return {**call, "function": {**function, "arguments": shortened}}
 
 
-def has_elided_argument(arguments: str) -> bool:
+def has_elided_argument(name: str, arguments: str) -> bool:
     """Whether a new call copied the placeholder of an elided one instead of real text."""
-    return _ELIDED_ARGUMENT.search(arguments) is not None
+    if _ELIDED_ARGUMENT.search(arguments) is None:
+        return False
+    if name != "edit_file":
+        return True
+    # The text to replace is matched against the file, never written to it, and a file may
+    # really contain the placeholder.
+    try:
+        kept = json.loads(
+            arguments, object_hook=lambda o: {k: v for k, v in o.items() if k != "old_string"}
+        )
+    except ValueError:
+        return True
+    return _ELIDED_ARGUMENT.search(json.dumps(kept)) is not None
 
 
 def _without_tool_runs(message: dict[str, Any]) -> dict[str, Any]:
@@ -647,8 +659,10 @@ def automatic_mask(
     used: int | None,
     total: int | None,
     summary_threshold: float,
+    *,
+    min_share: float = MIN_AUTO_MASK_SHARE,
 ) -> Compaction | None:
-    """Mask older outputs when that frees enough and keeps the next request below summary size."""
+    """Mask older outputs when that frees *min_share* of the context and avoids a summary."""
     if used is None or total is None or total <= 0:
         return None
     current = used + pending_tokens(history)
@@ -657,7 +671,7 @@ def automatic_mask(
         return None
     summary_limit = threshold_tokens(total, summary_threshold)
     masked, saved = mask_old_observations(history)
-    if saved < max(1, int(MIN_AUTO_MASK_SHARE * total)) or current - saved >= summary_limit:
+    if saved < max(1, int(min_share * total)) or current - saved >= summary_limit:
         # Too little to be worth processing the prompt again, or not enough to stay below
         # the summary limit. Below that limit carry on as is; past it, summarise.
         return None

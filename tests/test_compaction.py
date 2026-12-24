@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from drove.compaction import (
+    MIN_AUTO_MASK_SHARE,
     RESTATED,
     SUMMARY_HEADER,
     TOOL_OUTPUT_DROPPED,
@@ -724,6 +725,59 @@ def test_automatic_mask_needs_a_worthwhile_batch(used):
     assert masked.archived == batch[:3]
 
 
+@pytest.mark.parametrize("above", [True, False])
+async def test_a_small_mask_replaces_a_summary_that_would_not_pay(above):
+    """One large batch fills the context: free what little there is before it overflows."""
+    from drove.agent_loop import AgentLoop
+
+    history = running_turn(3, "x" * 100)
+    history[-1] = {**history[-1], "content": "r" * 50_000}
+    shares: list[float] = []
+
+    async def try_mask(min_share: float) -> bool:
+        shares.append(min_share)
+        return min_share == 0
+
+    async def summarise(span: slice, carried: int | None) -> bool:
+        raise AssertionError("a summary of the small older part does not pay")
+
+    compacted = await AgentLoop.compact_turn(
+        history,
+        forced=False,
+        try_mask=try_mask,
+        above_threshold=lambda: above,
+        summarise=summarise,
+    )
+    assert compacted is above
+    assert shares == ([MIN_AUTO_MASK_SHARE, 0] if above else [MIN_AUTO_MASK_SHARE])
+
+
+def test_the_floor_of_an_automatic_mask_can_be_waived():
+    from drove.compaction import automatic_mask
+
+    history = running_turn(8, "x" * 1000)
+    assert automatic_mask(history, 82_000, 100_000, 0.85) is None
+    masked = automatic_mask(history, 82_000, 100_000, 0.85, min_share=0)
+    assert masked is not None and masked.archived
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "copied"),
+    [
+        ("edit_file", {"old_string": "{}", "new_string": "x = 1"}, False),
+        ("edit_file", {"old_string": "x = 1", "new_string": "{}"}, True),
+        ("edit_file", {"edits": [{"old_string": "{}", "new_string": "x"}]}, False),
+        ("edit_file", {"edits": [{"old_string": "x", "new_string": "{}"}]}, True),
+        ("write_file", {"content": "{}"}, True),
+    ],
+)
+def test_only_text_that_would_be_written_counts_as_a_copied_placeholder(name, arguments, copied):
+    from drove.compaction import has_elided_argument
+
+    text = json.dumps(arguments).replace("{}", "[1,234 characters left out of context]")
+    assert has_elided_argument(name, text) is copied
+
+
 def test_masking_elides_older_arguments_and_reasoning_until_undone():
     from drove.compaction import has_elided_argument, mask_old_observations, outgoing_messages
 
@@ -742,7 +796,7 @@ def test_masking_elides_older_arguments_and_reasoning_until_undone():
     for old in sent[:2]:
         assert "reasoning_content" not in old
         arguments = old["tool_calls"][0]["function"]["arguments"]
-        assert has_elided_argument(arguments)
+        assert has_elided_argument("edit_file", arguments)
         parsed = json.loads(arguments)
         assert parsed["path"] == "a.py"
         assert parsed["edits"][0]["new_string"].startswith(body[:200])

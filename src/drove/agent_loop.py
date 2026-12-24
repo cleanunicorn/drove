@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol
 from drove.chat_images import payload_messages, referenced_assets
 from drove.chat_models import fetch_context_length
 from drove.compaction import (
+    MIN_AUTO_MASK_SHARE,
     RESTATED,
     Compaction,
     apply_summary,
@@ -421,7 +422,7 @@ class AgentLoop:
         if guard and (blocked := guard.check(name, args, compare_content=True)) is not None:
             return blocked, "failed"
         # A read cannot save the placeholder anywhere, and may well be searching for it.
-        if name not in READ_TOOLS and has_elided_argument(args):
+        if name not in READ_TOOLS and has_elided_argument(name, args):
             result, status = ELIDED_ARGUMENT_DENIED, "failed"
         elif plan_mode and (name in PLAN_MODE_BLOCKED_TOOLS or external):
             result, status = PLAN_MODE_DENIED, "failed"
@@ -608,12 +609,13 @@ class AgentLoop:
         )
         return str(result), status
 
-    async def try_mask(self) -> bool:
+    async def try_mask(self, min_share: float = MIN_AUTO_MASK_SHARE) -> bool:
         masked = automatic_mask(
             self.history,
             _context_used(self.last_usage),
             self.context_length,
             self.run.auto_compact_threshold,
+            min_share=min_share,
         )
         if masked is None:
             return False
@@ -627,19 +629,21 @@ class AgentLoop:
         history: list[dict[str, Any]],
         *,
         forced: bool,
-        try_mask: Callable[[], Awaitable[bool]],
+        try_mask: Callable[[float], Awaitable[bool]],
         above_threshold: Callable[[], bool],
         summarise: Callable[[slice, int | None], Awaitable[bool]],
     ) -> bool:
         """Prefer local masking. On overflow include the last tool batch in the summary."""
         if not forced:
-            if await try_mask():
+            if await try_mask(MIN_AUTO_MASK_SHARE):
                 return True
             if not above_threshold():
                 return False
         cut = turn_summary_span(history, keep_latest=not forced)
         if cut is None or not (forced or worth_summarising(history, cut.span)):
-            return False
+            # The latest calls fill the context. Free what little there is rather than let
+            # the next request overflow, which would summarise those calls away too.
+            return not forced and await try_mask(0)
         return await summarise(cut.span, cut.carried)
 
     async def _compact(self, *, forced: bool = False) -> bool:

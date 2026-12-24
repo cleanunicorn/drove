@@ -131,6 +131,7 @@ from drove.tool_policy import (
 )
 from drove.tools import (
     BackgroundRun,
+    FileVersions,
     OriginApproval,
     ToolLoopGuard,
     UserCommandResult,
@@ -484,7 +485,7 @@ class ChatApp:
         self._warnings: deque[str] = deque(maxlen=WARNINGS_KEPT)
         self._completed_hints: set[ChatHint] = set()
         self._hint_save_failed = False
-        self._file_versions: dict[Path, tuple[int, int, int, int]] = {}
+        self._file_versions: FileVersions = {}
         self._ruff_check = False
         self._auto_compact = True
         self._auto_compact_threshold = 0.85

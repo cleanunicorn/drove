@@ -1919,3 +1919,77 @@ def test_shell_execute_sets_no_color_and_force_color_env(monkeypatch: pytest.Mon
 
     assert not isinstance(result, ToolFailure)
     assert result == "STDOUT:\n1 0\n\nReturn code: 0"
+
+
+def test_recreate_only_after_observing_deletion(tmp_path):
+    ctx = ToolContext(cwd=tmp_path)
+    target = tmp_path / "module.py"
+    target.write_text("original")
+    read = '{"path":"module.py"}'
+    write = '{"path":"module.py","content":"new"}'
+    execute_tool("read_file", read, context=ctx)
+    target.unlink()
+    assert "changed since" in execute_tool("write_file", write, context=ctx)
+    assert "not found" in execute_tool("read_file", read, context=ctx)
+    assert "Successfully" in execute_tool("write_file", write, context=ctx)
+    assert target.read_text() == "new"
+    target.unlink()
+    assert "not found" in execute_tool("read_file", read, context=ctx)
+    target.write_text("restored")
+    assert "changed since" in execute_tool("write_file", write, context=ctx)
+    assert target.read_text() == "restored"
+
+
+def test_write_does_not_replace_a_file_created_during_open(tmp_path, monkeypatch):
+    target = tmp_path / "module.py"
+    original_open = Path.open
+
+    def restore_before_open(path, *args, **kwargs):
+        if path == target:
+            with original_open(path, "w") as f:
+                f.write("restored")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", restore_before_open)
+        result = execute_tool(
+            "write_file", '{"path":"module.py","content":"new"}', context=ToolContext(cwd=tmp_path)
+        )
+    assert isinstance(result, ToolFailure)
+    assert target.read_text() == "restored"
+
+
+def test_missing_path_restored_as_link_needs_reread(tmp_path):
+    ctx = ToolContext(cwd=tmp_path)
+    read = '{"path":"module.py"}'
+    write = '{"path":"module.py","content":"new"}'
+    target = tmp_path / "other.py"
+    target.write_text("original")
+    assert "not found" in execute_tool("read_file", read, context=ctx)
+    (tmp_path / "module.py").symlink_to(target)
+    assert "changed since" in execute_tool("write_file", write, context=ctx)
+    assert target.read_text() == "original"
+    assert "original" in execute_tool("read_file", read, context=ctx)
+    assert "Successfully" in execute_tool("write_file", write, context=ctx)
+
+
+def test_read_rechecks_scope_after_stat(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    target = root / "file"
+    target.write_text("original")
+    outside = tmp_path / "outside"
+    outside.write_text("private")
+    version = tools._version
+
+    def swap(path):
+        before = version(path)
+        path.unlink()
+        path.symlink_to(outside)
+        return before
+
+    monkeypatch.setattr(tools, "_version", swap)
+    ctx = ToolContext(cwd=root, read_roots=(root,))
+    result = execute_tool("read_file", '{"path":"file"}', context=ctx)
+    assert isinstance(result, ToolFailure)
+    assert "private" not in result

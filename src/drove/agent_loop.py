@@ -51,6 +51,7 @@ from drove.tools import (
     PLAN_MODE_BLOCKED_TOOLS,
     PLAN_MODE_DENIED,
     TOOL_DEFINITIONS,
+    FileVersions,
     OriginApproval,
     OutputCallback,
     ToolBusy,
@@ -183,7 +184,7 @@ class AgentLoop:
         context_size: Callable[..., Awaitable[int | None]] = fetch_context_length,
     ) -> None:
         self.run = run
-        self.file_versions: dict[Path, tuple[int, int, int, int]] = {}
+        self.file_versions: FileVersions = {}
         self.approve = approve
         self.external = external
         self.stream = stream
@@ -443,7 +444,7 @@ class AgentLoop:
         *,
         policy: PolicyContext,
         grant: Grant | None,
-        versions: dict[Path, tuple[int, int, int, int]],
+        versions: FileVersions,
         ruff_check: bool,
         approve_origin: OriginApproval,
         stop: threading.Event,

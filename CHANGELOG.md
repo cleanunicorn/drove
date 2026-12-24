@@ -6,8 +6,8 @@
 
 - `check_background_task` can wait for a background command to end, so the model no
   longer needs `sleep` loops. It also shows a running command's latest output.
-- `check_background_task` can stop a background command that the same chat started. In
-  plan mode it can only read.
+- `check_background_task` can stop a background command that the same chat started,
+  without asking you. In plan mode it can only read.
 - On Linux, drove now refuses at once to start a model whose weights cannot fit in the
   available RAM, and names the programs that use the most. Before, the start ran for a
   minute or more until the system killed it, often along with other programs. Models that
@@ -25,8 +25,9 @@
 
 - A command of the model that is still running after 60 seconds now moves to the
   background instead of blocking the reply until its timeout. The model gets its latest
-  output and a task ID, and decides whether to wait. The command keeps its timeout, and
-  the commands you type with `!` and `!!` still run to their end.
+  output and a task ID, and decides whether to wait. If it answers without looking at such
+  a command, drove asks about it once per turn. The command keeps its timeout. Commands you
+  type with `!` and `!!` never move to the background.
 - Background commands in `drove chat` now run for up to 10 minutes by default, and up to
   an hour on request. Before, they were killed after 30 seconds unless the model asked
   for more.
@@ -45,8 +46,8 @@
   instead of ten minutes and 16.
 - When a command of the model times out, the error now names the process that was still
   running, says how long ago it last printed something, and warns that the output is
-  incomplete. Before, it gave only the time limit, so the model often repeated the same
-  hanging command.
+  incomplete. Before, it gave only the time limit and that output, so the model often
+  repeated the same hanging command.
 - In ACP clients, `session/cancel` now also stops background commands when no reply is
   running. Before, only closing the session did.
 - When a file changed since the model read it, a refused `edit_file` call now shows the
@@ -60,8 +61,8 @@
 - `drove chat -p` no longer leaves background commands running when it finishes, fails or
   pauses, or when it gets SIGTERM or SIGHUP, which now end it with exit code 143 or 129
   and save the session. It stops only the commands of its own run and waits until they are
-  gone. If the model answers while a long command still runs, it is asked once to wait for
-  it, and stderr says when a command was stopped.
+  gone. If the model answers while a command that moved to the background still runs, it is
+  asked once to wait for it, and stderr says when a command was stopped.
 - Starting a background command while all four slots are in use no longer counts as a
   repeated failure, which blocked the same command after a slot became free. After five
   refused launches in a row, the model is told to stop launching and wait.

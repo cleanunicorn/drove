@@ -1544,6 +1544,17 @@ def test_stale_read_refuses_edit_until_reread(tmp_path):
     assert target.read_text() == "x = 2\ny = 3\n"
 
 
+def test_write_without_content_leaves_the_file_alone(tmp_path):
+    ctx = ToolContext(cwd=tmp_path)
+    target = tmp_path / "module.py"
+    target.write_text("x = 1\n")
+    refused = execute_tool("write_file", '{"path":"module.py"}', context=ctx)
+    assert isinstance(refused, ToolFailure) and "content is missing" in refused
+    assert target.read_text() == "x = 1\n"
+    execute_tool("write_file", '{"path":"module.py","content":""}', context=ctx)
+    assert target.read_text() == ""
+
+
 def test_shell_spills_complete_private_log(tmp_path):
     cmd = _python("print('first' + 'x'*90000 + 'last')")
     result = execute_tool(

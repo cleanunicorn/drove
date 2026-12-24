@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Refused `write_file` calls missing `content`, which previously emptied the file.
+  An explicit empty string still writes an empty file.
+
 ## v0.55.3 (2026-12-23)
 
 ### Fixed

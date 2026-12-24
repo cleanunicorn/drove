@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.57.0 (2026-12-24)
+
 ### Added
 
 - Saved reported token counts and backend timings for final answers and

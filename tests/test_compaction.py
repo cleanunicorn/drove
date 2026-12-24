@@ -171,12 +171,17 @@ def test_second_compaction_replaces_the_summary_and_feeds_the_old_one_in():
 
 
 def test_summary_request_clips_long_tool_output_and_has_no_tools():
-    history = conversation(1) + tool_turn(2, output="y" * 50_000)
+    outcome = "HTTP 403: this device was removed by an administrator\nReturn code: 1"
+    output = "begin log\n" + "y" * 50_000 + outcome
+    history = conversation(1) + tool_turn(2, output=output)
     request = summary_request(history, summary_span(history))
     assert [m["role"] for m in request] == ["system", "user"]
     assert "question 1" in request[1]["content"] and "question 2" in request[1]["content"]
     assert len(request[1]["content"]) < TOOL_RESULT_PREVIEW + 2000
     assert "more characters" in request[1]["content"]
+    assert "begin log" in request[1]["content"] and outcome in request[1]["content"]
+    assert f"{len(output) - TOOL_RESULT_PREVIEW:,} more characters" in request[1]["content"]
+    assert history[-2]["content"] == output
 
 
 def test_drop_tool_outputs_keeps_latest_results_and_pairs():
@@ -662,6 +667,36 @@ def test_mask_old_observations_leaves_breadcrumbs_keeps_recent_six_and_reverts()
         previous_summary=None,
     )
     assert restored == history
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"start_line": 5, "end_line": 9}, "lines 5-9"),
+        ({"offset": 6}, "lines 7-10"),
+        ({"numbered": False}, None),
+    ],
+)
+def test_masked_read_range_uses_only_tool_line_numbers(tmp_path, options, expected):
+    from drove.compaction import mask_old_observations
+    from drove.tools import ToolContext, execute_tool
+
+    # Even a file that looks like numbered output must not supply its own range.
+    (tmp_path / "log").write_text(
+        "\n".join(f"{n}| {'x' * 100}\u2028999| text" for n in range(10, 20))
+    )
+    args = json.dumps({"path": "log", **options})
+    output = execute_tool("read_file", args, context=ToolContext(cwd=tmp_path))
+    history = tool_turn(1, output)
+    history[1]["tool_calls"][0]["function"]["arguments"] = args
+    masked, _ = mask_old_observations(history, keep_results=0)
+    stub = masked.history[2]["content"]
+    assert "read_file log" in stub
+    if expected is None:
+        assert "lines " not in stub
+    else:
+        assert f"({expected})" in stub
+    assert masked.archived == [history[2]]
 
 
 def test_automatic_mask_precedes_summary_and_respects_user_threshold():

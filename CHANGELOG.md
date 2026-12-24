@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Kept the end of long tool results in chat summary requests so final errors and
+  exit codes survive clipping. Masked file reads now show the line range when available.
+
 ### Fixed
 
 - Refused `write_file` calls missing `content`, which previously emptied the file.

@@ -1181,7 +1181,16 @@ def _walk_entries(path: Path, recursive: bool, *, include_ignored: bool = False)
 
 
 def _clamp_seconds(value: object, default: float, low: float, high: float) -> float:
-    """*value* within *low*..*high*; anything not a finite number gives *default*."""
+    """*value* within *low*..*high*; anything not a finite number gives *default*.
+
+    Some models write numbers as text.
+    """
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return default
+        value = int(value) if value.is_integer() else value
     if isinstance(value, bool) or not isinstance(value, int | float):
         return default
     if isinstance(value, float) and not math.isfinite(value):

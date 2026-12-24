@@ -910,8 +910,9 @@ environment variables that look like secrets are replaced by their names in that
 Use `"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
 most four background tasks run at once. A foreground command with a timeout above 60 seconds
 moves to the background if it is still running after 60 seconds: the model gets a task ID
-and the latest output, and the timeout stays the same. The approval prompt says so next to
-the timeout. When all four slots are in use, the command stays in the foreground instead.
+and the latest output, and the timeout stays the same. In the terminal chat, the approval
+prompt says so next to the timeout. When all four slots are in use, the command stays in
+the foreground instead.
 
 `check_background_task` shows a running task's latest output, and with `"wait": 300` it
 returns as soon as the task ends or after that many seconds (up to 600). With `"stop": true`
@@ -1507,7 +1508,10 @@ available, otherwise the first chat model by name. Switch models in the client.
 Prompts accept text, images and embedded text resources. The client receives
 streamed text, thinking, tool activity and context usage when the model
 reports token counts and a context limit. Stop interrupts a running shell
-command and keeps its partial output. Sessions are stored in `sessions_dir`.
+command and keeps its partial output. Commands in the background go on after the
+reply, including those that moved there after 60 seconds. If the client sends
+`session/cancel` while no reply is running, drove stops them. Closing the session
+does too. Sessions are stored in `sessions_dir`.
 Resume continues silently and load replays history. Both use the saved session
 ID and working directory.
 

@@ -232,7 +232,6 @@ To use the harness from an editor or another app, see
 - **A command moves to the background.** After 60 seconds the model gets control back
   while the command goes on under its own timeout. It can wait for the result or do
   something else.
-
 - **The reply disappears and starts over.** The model stopped, usually because the
   computer ran out of memory, so chat restarted it and asked again. If it happens again
   within 10 minutes, chat shows the error instead. See

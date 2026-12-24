@@ -264,6 +264,14 @@ class TurnVerification:
             # the checks and commands already running.
             older = [entry for entry in self.background.values() if not entry.stale]
             before = await _workspace(snapshots) if older or self.handed_over else None
+            if before is not None:
+                # The check sees all that handed-over commands changed so far, however long
+                # it takes itself. Only what they change from here on needs another one.
+                for command in self.handed_over.values():
+                    if command.version is not None and command.version != before:
+                        self._changed(code=_code_changed(command.version, before))
+                        command.version = before
+                older = [entry for entry in older if not entry.stale]
             result = await run()
             if older and before is not None and (after := await _workspace(snapshots)) is not None:
                 if _code_changed(before, after):
@@ -283,12 +291,6 @@ class TurnVerification:
                 self._checked(check, None)
             elif ended := re.search(r"\nReturn code: (-?\d+)\Z", result):
                 self._checked(check, int(ended[1]))
-            else:
-                return result
-            # It saw every change made before it started, so only later ones need another check.
-            for command in self.handed_over.values():
-                if command.version is not None and before is not None:
-                    command.version = before
             return result
         # Another change matters only to a background check that it makes out of date.
         settled = self.needs_check and all(check.stale for check in self.background.values())
@@ -307,11 +309,13 @@ class TurnVerification:
         """Ask, once a turn, about commands that outlasted their call and were not read.
 
         Separate from the reminder, because what such a command did can still need a check.
+        A check that no longer covers the files is left out: its result would not count.
         """
         unfinished = [
             task_id
             for task_id, command in self.handed_over.items()
-            if self.ends_commands or not command.read
+            if (self.ends_commands or not command.read)
+            and not ((check := self.background.get(task_id)) and check.stale)
         ]
         if self.asked or not unfinished:
             return None

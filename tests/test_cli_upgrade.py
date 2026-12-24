@@ -43,20 +43,33 @@ def _write_receipt(tmp_path: Path, body: str) -> Path:
 
 
 class FakeRun:
-    """Records subprocess calls; answers uv installs and `drove --version` probes."""
+    """Records subprocess calls and simulates uv, git, drove and the service manager."""
 
     def __init__(self, *, returncode: int = 0, stderr: str = UV_SUCCESS_STDERR) -> None:
         self.calls: list[list[str]] = []
         self.returncode = returncode
         self.stderr = stderr
         self.remote = f"{COMMIT}\tHEAD\n"
+        self.broken_binary: str | None = None
+        self.service_status = (0, "")
+        self.restart_code = 0
 
     def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(cmd))
         if cmd[:2] == ["git", "ls-remote"]:
             return subprocess.CompletedProcess(cmd, self.returncode, self.remote, "")
         if cmd[1:] == ["--version"]:
+            if cmd[0] == self.broken_binary:
+                return subprocess.CompletedProcess(cmd, 1, "", "ImportError")
             return subprocess.CompletedProcess(cmd, 0, "drove 0.28.0\n", "")
+        if "is-active" in cmd or "print" in cmd:
+            code, output = self.service_status
+            return subprocess.CompletedProcess(cmd, code, output, "")
+        if "try-restart" in cmd or "kickstart" in cmd:
+            result = subprocess.CompletedProcess(cmd, self.restart_code, "", "restart failed")
+            if kwargs.get("check"):
+                result.check_returncode()
+            return result
         return subprocess.CompletedProcess(cmd, self.returncode, "", self.stderr)
 
     def stream(self, cmd: list[str]) -> tuple[int, str]:
@@ -73,10 +86,16 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Hermetic upgrade environment: fake uv, git, receipt lookup, and subprocesses."""
     state: dict[str, Any] = {"receipt": None, "run": FakeRun(), "home": tmp_path / "home"}
     state["home"].mkdir()
+    binary = tmp_path / "drove"
+    binary.touch()
     monkeypatch.setattr(upgrade_mod, "_find_uv", lambda: UV)
     monkeypatch.setattr(upgrade_mod, "_find_receipt_path", lambda _uv: state["receipt"])
     monkeypatch.setattr(upgrade_mod, "_current_version", lambda: "0.27.0")
-    monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        upgrade_mod.shutil,
+        "which",
+        lambda name: str(binary) if name == "drove" else f"/usr/bin/{name}",
+    )
     monkeypatch.setattr(upgrade_mod.subprocess, "run", lambda *a, **k: state["run"](*a, **k))
     monkeypatch.setattr(upgrade_mod, "_run_streaming", lambda cmd: state["run"].stream(cmd))
     monkeypatch.setattr(upgrade_mod.Path, "home", classmethod(lambda cls: state["home"]))
@@ -489,21 +508,120 @@ def test_upgrade_runs_even_when_the_config_file_is_broken(
     assert result.exit_code == 0, result.output
 
 
+@pytest.fixture
+def systemd_service(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> FakeRun:
+    monkeypatch.setattr(sys, "platform", "linux")
+    unit = env["home"] / ".config/systemd/user/drove.service"
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    return env["run"]
+
+
+def test_upgrade_restarts_running_systemd_service_after_install(systemd_service: FakeRun) -> None:
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert systemd_service.calls[-2:] == [
+        ["systemctl", "--user", "is-active", "--quiet", "drove.service"],
+        ["systemctl", "--user", "try-restart", "drove.service"],
+    ]
+    assert systemd_service.calls[0] == systemd_service.installs[0]
+    assert "Requested a restart" in result.output
+    assert "Restart any running" not in result.output
+
+
+def test_working_path_copy_cannot_mask_a_broken_service_binary(
+    git_install: Path, systemd_service: FakeRun, env: dict[str, Any]
+) -> None:
+    binary = env["receipt"].parent / "bin" / "drove"
+    binary.parent.mkdir()
+    binary.touch()
+    systemd_service.broken_binary = str(binary)
+    result = CliRunner().invoke(app, ["upgrade", "--force"])
+    assert result.exit_code == 0, result.output
+    assert systemd_service.calls == [systemd_service.installs[0], [str(binary), "--version"]]
+    assert "Skipped automatic restart" in _output(result)
+    assert '"$(uv tool dir)/drove/bin/drove" --version' in _output(result)
+
+
+def test_upgrade_leaves_stopped_systemd_service_alone(systemd_service: FakeRun) -> None:
+    systemd_service.service_status = (3, "")
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert [cmd for cmd in systemd_service.calls if cmd[0] == "systemctl"] == [
+        ["systemctl", "--user", "is-active", "--quiet", "drove.service"]
+    ]
+    assert "restart" not in result.output.lower()
+
+
 @pytest.mark.parametrize(
-    ("unit", "hint"),
+    ("status", "running", "warn"),
     [
-        (".config/systemd/user/drove.service", "systemctl --user restart drove.service"),
-        ("Library/LaunchAgents/dev.drove.server.plist", "launchctl kickstart -k"),
-        (None, "Restart any running drove server"),
+        ((0, "dev.drove.server = {\n\tstate = running\n}"), True, False),
+        ((0, "\tstate = not running\n"), False, False),
+        ((113, ""), False, False),  # booted out by make service-stop
+        ((1, ""), False, True),
     ],
 )
-def test_restart_hint_matches_the_installed_service(
-    tmp_path: Path, unit: str | None, hint: str
+def test_upgrade_only_restarts_running_launchd_agent(
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    status: tuple[int, str],
+    running: bool,
+    warn: bool,
 ) -> None:
-    if unit is not None:
-        (tmp_path / unit).parent.mkdir(parents=True)
-        (tmp_path / unit).touch()
-    assert hint in upgrade_mod._restart_hint(tmp_path)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(upgrade_mod.os, "getuid", lambda: 501)
+    plist = env["home"] / "Library/LaunchAgents/dev.drove.server.plist"
+    plist.parent.mkdir(parents=True)
+    plist.touch()
+    env["run"].service_status = status
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    target = "gui/501/dev.drove.server"
+    expected = [["launchctl", "print", target]]
+    if running:
+        expected.append(["launchctl", "kickstart", "-k", target])
+    assert [cmd for cmd in env["run"].calls if cmd[0] == "launchctl"] == expected
+    assert ("Requested a restart" in result.output) == running
+    assert ("Could not check" in _output(result)) == warn
+
+
+def test_upgrade_warns_if_service_restart_fails(systemd_service: FakeRun) -> None:
+    systemd_service.restart_code = 1
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert "Upgraded drove from 0.27.0 to 0.28.0" in _output(result)
+    assert "Could not restart" in _output(result)
+    assert "restart failed" in _output(result)
+    assert "systemctl --user restart drove.service" in _output(result)
+    assert "Requested a restart" not in result.output
+
+
+@pytest.mark.parametrize(
+    "failure", [FileNotFoundError(), subprocess.TimeoutExpired("systemctl", 10)]
+)
+def test_upgrade_survives_unavailable_service_manager(
+    systemd_service: FakeRun, failure: Exception
+) -> None:
+    with (
+        patch.object(upgrade_mod, "_probe_installed_version", return_value="0.28.0"),
+        patch.object(upgrade_mod.subprocess, "run", side_effect=failure),
+    ):
+        result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert "Could not check" in _output(result)
+    assert "systemctl --user restart drove.service" in _output(result)
+    assert "Requested a restart" not in result.output
+
+
+@pytest.mark.parametrize(("args", "uv_code"), [([], 0), (["--dry-run"], 0), (["--force"], 1)])
+def test_upgrade_does_not_touch_service_on_noop_dry_run_or_failure(
+    git_install: Path, systemd_service: FakeRun, args: list[str], uv_code: int
+) -> None:
+    systemd_service.returncode = uv_code
+    result = CliRunner().invoke(app, ["upgrade", *args])
+    assert result.exit_code == uv_code, result.output
+    assert not any(cmd[0] == "systemctl" for cmd in systemd_service.calls)
 
 
 def test_upgrade_warns_when_no_uv_tool_install_exists(env: dict[str, Any]) -> None:

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Made `drove upgrade` restart the background service on Linux and macOS after
+  a successful install if the service was already running.
+
 ## v0.57.0 (2026-12-24)
 
 ### Added

@@ -72,6 +72,7 @@ async def test_upgrade_choice_exits_chat_with_upgrade_requested(
         dialog = await _wait_for_update_dialog(chat)
         assert dialog["Inline"] is True
         assert "0.33.1 → 0.34.0" in dialog["Title"]
+        assert "restart" in dialog["Body"]
         await answer(chat, dialog, "upgrade")
         assert chat.closed.is_set()
     assert chat.upgrade_requested is True

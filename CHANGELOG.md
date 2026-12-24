@@ -6,8 +6,8 @@
 
 - `check_background_task` can wait for a background command to end, so the model no
   longer needs `sleep` loops. It also shows a running command's latest output.
-- `check_background_task` can stop a background command that the same chat started. In
-  plan mode it can only read.
+- `check_background_task` can stop a background command that the same chat started,
+  without asking you. In plan mode it can only read.
 - On Linux, drove now refuses at once to start a model whose weights cannot fit in the
   available RAM, and names the programs that use the most. Before, the start ran for a
   minute or more until the system killed it, often along with other programs. Models that
@@ -16,7 +16,10 @@
 - When a model is killed during a reply, for example because the system ran out of memory,
   or the server restarts, `drove chat` now removes the partial reply, shows a short note and
   sends the request again. It does so once, and not again if the model dies a second time
-  within 10 minutes.
+  within 10 minutes. If the server itself is gone, chat tries to reconnect for up to a
+  minute. ACP clients keep the partial reply, followed by a note that the reply starts over.
+  `drove chat -p --json` has a new `resend` event, which says whether the text sent so far
+  is void.
 - When a model dies before its answer is complete, the API error now says so in a form
   clients can check: the header `X-Drove-Model-Lost: true` on a `502`, or
   `"model_lost": true` in the error that ends a stream. The request can then be sent again.
@@ -25,8 +28,9 @@
 
 - A command of the model that is still running after 60 seconds now moves to the
   background instead of blocking the reply until its timeout. The model gets its latest
-  output and a task ID, and decides whether to wait. The command keeps its timeout, and
-  the commands you type with `!` and `!!` still run to their end.
+  output and a task ID, and decides whether to wait. If it answers without looking at such
+  a command, drove asks about it once per turn. The command keeps its timeout. Commands you
+  type with `!` and `!!` never move to the background.
 - Background commands in `drove chat` now run for up to 10 minutes by default, and up to
   an hour on request. Before, they were killed after 30 seconds unless the model asked
   for more.
@@ -45,8 +49,8 @@
   instead of ten minutes and 16.
 - When a command of the model times out, the error now names the process that was still
   running, says how long ago it last printed something, and warns that the output is
-  incomplete. Before, it gave only the time limit, so the model often repeated the same
-  hanging command.
+  incomplete. Before, it gave only the time limit and that output, so the model often
+  repeated the same hanging command.
 - Summaries of long conversations start much sooner on local models. The request for one
   now follows the conversation as the server already has it, instead of sending the
   conversation again in another form. In long sessions that repeated about a minute and a
@@ -78,14 +82,15 @@
 - `drove chat -p` no longer leaves background commands running when it finishes, fails or
   pauses, or when it gets SIGTERM or SIGHUP, which now end it with exit code 143 or 129
   and save the session. It stops only the commands of its own run and waits until they are
-  gone. If the model answers while a long command still runs, it is asked once to wait for
-  it, and stderr says when a command was stopped.
+  gone. If the model answers while a command that moved to the background still runs, it is
+  asked once to wait for it, and stderr says when a command was stopped.
 - Starting a background command while all four slots are in use no longer counts as a
   repeated failure, which blocked the same command after a slot became free. After five
   refused launches in a row, the model is told to stop launching and wait.
 - A `write_file` call without `content` is refused instead of emptying the file.
-- A request sent just after the system killed a model no longer goes to the dead process.
-  The server now waits until the model has given back its memory, then starts it again.
+- After a request failed because the system killed its model, the next one no longer goes
+  to the dead process. The server now waits until the model has given back its memory, then
+  starts it again.
 - When long tool output is shortened for a summary request, its end is kept too. Before,
   a final error or refusal was cut away and the summary could not mention it.
 - `drove chat -p` no longer loses a finished answer when the model fails after it, while

@@ -280,6 +280,10 @@ def _background(cwd: Path, script: str, *, prefix: str = "", **extra: object) ->
     }
 
 
+def _shell(command: str) -> dict[str, str]:
+    return {"name": "shell_execute", "arguments": json.dumps({"command": command})}
+
+
 async def _launch(verification: TurnVerification, call: dict[str, str], cwd: Path) -> str:
     task_id = launched_task(await _call(verification, call, cwd))
     assert task_id is not None
@@ -342,6 +346,8 @@ async def test_background_check_still_running_does_not_count(tmp_path: Path) -> 
         assert "status: running" in await _read(verification, task_id, tmp_path, wait=0)
         assert verification.needs_check
         assert task_id in (await verification.reminder() or "")
+        # Clients that cannot run commands cannot act on it.
+        assert await verification.reminder(can_run_shell=False) is None
     finally:
         stop_background_tasks()
     # A stopped check proves nothing, so the general reminder is back.
@@ -394,12 +400,10 @@ async def test_shell_change_after_the_launch_makes_a_background_check_stale(
     verification = TurnVerification(needs_check=True, outcome="unverified")
     task_id = await _launch(verification, _background(tmp_path, ""), tmp_path)
 
-    def shell(command: str) -> dict[str, str]:
-        return {"name": "shell_execute", "arguments": json.dumps({"command": command})}
-
-    await _call(verification, shell("ls"), tmp_path, snapshots)
+    # Neither a read nor the log that a running check writes changes what it covers.
+    await _call(verification, _shell("echo ok > test.log; tail test.log"), tmp_path, snapshots)
     assert task_id in (await verification.reminder() or "")
-    await _call(verification, shell("echo 1 > data.py"), tmp_path, snapshots)
+    await _call(verification, _shell("echo 1 > data.py"), tmp_path, snapshots)
     await _read(verification, task_id, tmp_path)
     assert verification.needs_check
 
@@ -410,5 +414,78 @@ async def test_forgotten_background_check_asks_for_a_new_one(
     verification = TurnVerification(needs_check=True, outcome="unverified")
     task_id = await _launch(verification, _background(tmp_path, ""), tmp_path)
     monkeypatch.setattr("drove.tools._background_tasks", {})
+    # Before the model asks for it in vain, too.
+    assert "without a subsequent check" in (await verification.reminder() or "")
     assert "not found" in await _read(verification, task_id, tmp_path)
     assert "without a subsequent check" in (await verification.reminder() or "")
+
+
+async def test_check_that_changes_files_makes_a_background_check_stale(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    snapshots = SnapshotStore(tmp_path.parent / f"{tmp_path.name}-store", tmp_path)
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    task_id = await _launch(verification, _background(tmp_path, ""), tmp_path)
+    command = "echo 'x = 2' > app.py && git diff --check"
+    await _call(verification, _shell(command), tmp_path, snapshots)
+    assert verification.background[task_id].stale
+    # The foreground check itself ran after the change, so nothing else is needed.
+    assert verification.outcome == "passed" and await verification.reminder() is None
+
+
+@pytest.mark.parametrize("failed_in_background", [True, False])
+async def test_a_pass_does_not_hide_a_failure_that_came_after_its_start(
+    tmp_path: Path, failed_in_background: bool
+) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    passing = await _launch(verification, _background(tmp_path, ""), tmp_path)
+    if failed_in_background:
+        (tmp_path / "other").mkdir()
+        call = _background(tmp_path / "other", "raise SystemExit(3)")
+        await _read(verification, await _launch(verification, call, tmp_path), tmp_path)
+    else:
+        await _run(verification, "ruff check .", tmp_path, 1)
+    assert verification.outcome == "failed"
+    await _read(verification, passing, tmp_path)
+    assert "failed" in (await verification.reminder() or "")
+
+    # One started after the failure does settle it.
+    rerun = await _launch(verification, _background(tmp_path, ""), tmp_path)
+    assert rerun in (await verification.reminder() or "")
+    await _read(verification, rerun, tmp_path)
+    assert await verification.reminder() is None
+
+
+async def test_unread_background_check_is_named_after_another_check_passed(tmp_path: Path) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    await _run(verification, "git diff --check", tmp_path)
+    task_id = await _launch(verification, _background(tmp_path, "raise SystemExit(3)"), tmp_path)
+    assert task_id in (await verification.reminder() or "")
+    await _read(verification, task_id, tmp_path)
+    assert "failed" in (await verification.reminder() or "")
+
+
+async def test_unread_background_check_without_changes_sends_no_reminder(tmp_path: Path) -> None:
+    verification = TurnVerification()
+    await _launch(verification, _background(tmp_path, ""), tmp_path)
+    assert await verification.reminder() is None
+
+
+@pytest.mark.parametrize(
+    ("command", "tracked"),
+    [
+        ("tsc --noEmit --watch", False),
+        ("tsc -w", False),
+        ("npm run build -- --watch", False),
+        ("jest --watchAll", False),
+        ("jest --watchAll=false", True),
+        ("npm test -w packages/app", True),
+    ],
+)
+async def test_a_watcher_is_not_waited_for(tmp_path: Path, command: str, tracked: bool) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+
+    async def started() -> str:
+        return "Started background task with ID: abc12345"
+
+    await verification.execute(_shell(command), started, tmp_path, None)
+    assert bool(verification.background) is tracked

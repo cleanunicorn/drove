@@ -17,6 +17,8 @@ from drove.tools import (
     resolve_edited_path,
 )
 
+type _Version = dict[str, tuple[int, int, int, int]]
+
 _NON_CODE_NAMES = frozenset(
     {
         ".gitignore",
@@ -25,7 +27,7 @@ _NON_CODE_NAMES = frozenset(
         ".editorconfig",
     }
 )
-_NON_CODE_SUFFIXES = frozenset({".md", ".txt", ".rst"})
+_NON_CODE_SUFFIXES = frozenset({".md", ".txt", ".rst", ".log"})
 
 
 _CHECK = re.compile(
@@ -35,6 +37,8 @@ _CHECK = re.compile(
     r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check"
     r"|python[0-9.]* [^\s]*test[^\s]*)(?=[\s<>&)]|$)"
 )
+# Never ends, so waiting for its result would only block the turn.
+_WATCH = re.compile(r"\s--watch(?:All)?(?![-=\w])|\btsc\s(?:.*\s)?-w\b")
 _HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n).*?^\t*\3$", re.DOTALL | re.MULTILINE)
 _SHELL_TOKEN = re.compile(
     r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"   # escapes and quoted text
@@ -123,13 +127,39 @@ def _checked_task(call: dict[str, str]) -> str | None:
     return task_id if isinstance(task_id, str) else None
 
 
+def _watches(call: dict[str, str]) -> bool:
+    return _WATCH.search(str(json.loads(call["arguments"]).get("command", ""))) is not None
+
+
+def _code_changed(before: _Version, after: _Version) -> bool:
+    """Whether files that need a check differ. A log that a running check writes does not."""
+    return any(
+        before.get(path) != after.get(path) and _needs_verification(Path(path))
+        for path in before.keys() | after.keys()
+    )
+
+
+async def _workspace(snapshots: SnapshotStore | None) -> _Version | None:
+    """The state of the workspace files, or None when it cannot be compared."""
+    if snapshots is None or snapshots.disabled:
+        return None
+    try:
+        return await asyncio.to_thread(snapshots.workspace_version)
+    except SnapshotError, OSError:
+        return None
+
+
 @dataclass
 class _BackgroundCheck:
     """A check still running in the background, or whose result the model has not read."""
 
     kind: _CheckKind
+    # Whether files had changed by the time it started. If not, nobody has to read it.
+    covers_changes: bool
     # Files changed after it started, so its result does not cover them.
     stale: bool = False
+    # Another check failed after it started. Its own pass does not make up for that.
+    overtaken: bool = False
 
 
 @dataclass
@@ -141,11 +171,12 @@ class TurnVerification:
     checked_changes: bool = False
     background: dict[str, _BackgroundCheck] = field(default_factory=dict)
 
-    def _changed(self) -> None:
+    def _changed(self, *, code: bool = True) -> None:
+        """Files changed. Without *code*, running checks still cover everything that matters."""
         self.needs_check = True
         self.outcome = "unverified"
         for check in self.background.values():
-            check.stale = True
+            check.stale |= code
 
     def _checked(self, kind: _CheckKind, returncode: int | None) -> None:
         """Record a check that ran. *returncode* is None when it ran out of time."""
@@ -153,6 +184,9 @@ class TurnVerification:
             self.outcome = "inconclusive"
         else:
             self.outcome = "passed" if returncode == 0 else "failed"
+        if self.outcome != "passed":
+            for check in self.background.values():
+                check.overtaken = True
         self.checked_changes |= self.needs_check
         self.needs_check = False
 
@@ -171,6 +205,8 @@ class TurnVerification:
         del self.background[task_id]
         # As in the foreground, a stopped check or one that could not start proves nothing.
         if run is None or run.status not in {"finished", "timed out"} or check.stale:
+            return
+        if check.overtaken and not (check.kind == "direct" and run.returncode):
             return
         self._checked(check.kind, run.returncode)
 
@@ -193,9 +229,19 @@ class TurnVerification:
                 self._read_background(task_id, result)
             return result
         if check := _verification_command(call):
+            # A check can change files too (--fix, or sed before it), which matters only to
+            # the checks already running.
+            older = [entry for entry in self.background.values() if not entry.stale]
+            before = await _workspace(snapshots) if older else None
             result = await run()
+            if before is not None and (after := await _workspace(snapshots)) is not None:
+                if _code_changed(before, after):
+                    for entry in older:
+                        entry.stale = True
             if task_id := launched_task(result):
-                self.background[task_id] = _BackgroundCheck(check)
+                if not _watches(call):
+                    covers = self.needs_check or self.checked_changes
+                    self.background[task_id] = _BackgroundCheck(check, covers)
                 return result
             # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
             if not isinstance(result, ToolFailure):
@@ -207,19 +253,19 @@ class TurnVerification:
             return result
         # Another change matters only to a background check that it makes out of date.
         settled = self.needs_check and all(check.stale for check in self.background.values())
-        if settled or snapshots is None or snapshots.disabled:
-            return await run()
-        try:
-            before = await asyncio.to_thread(snapshots.workspace_version)
-        except SnapshotError, OSError:
-            return await run()
+        before = None if settled else await _workspace(snapshots)
         result = await run()
-        try:
-            if before != await asyncio.to_thread(snapshots.workspace_version):
-                self._changed()
-        except SnapshotError, OSError:
-            pass
+        if before is not None and (after := await _workspace(snapshots)) is not None:
+            if before != after:
+                self._changed(code=_code_changed(before, after))
         return result
+
+    def _unread(self) -> str | None:
+        """The newest background check of the changes whose result can still be read."""
+        for task_id, check in reversed(self.background.items()):
+            if check.covers_changes and not check.stale and background_run(task_id) is not None:
+                return task_id
+        return None
 
     async def reminder(self, *, can_run_shell: bool = True) -> str | None:
         if self.touched:
@@ -230,20 +276,22 @@ class TurnVerification:
             )
             if errors:
                 return "[Automated syntax check] " + " ".join(errors)
-        unresolved = self.checked_changes and self.outcome in {"failed", "inconclusive"}
-        if unresolved and can_run_shell:
+        if not can_run_shell:
+            return None
+        unread = self._unread()
+        if self.checked_changes and self.outcome in {"failed", "inconclusive"}:
+            also = f" Read the result of background check {unread} too." if unread else ""
             return (
                 f"[Verification] Last check was {self.outcome}. Diagnose and rerun if appropriate "
-                "or report what remains unresolved."
+                f"or report what remains unresolved.{also}"
             )
-        if self.needs_check and can_run_shell:
-            unread = [task_id for task_id, check in self.background.items() if not check.stale]
-            if unread:
-                return (
-                    f"[Verification] The result of your background check {unread[-1]} was not"
-                    " read. Call check_background_task with wait, or explain what remains"
-                    " unverified."
-                )
+        if unread:
+            return (
+                f"[Verification] Your background check {unread} has not finished, or you have not"
+                " read its result. Call check_background_task with wait, or explain what remains"
+                " unverified."
+            )
+        if self.needs_check:
             return (
                 "[Verification] Files changed without a subsequent check. "
                 "Run a focused check if permitted, or explain what remains unverified."

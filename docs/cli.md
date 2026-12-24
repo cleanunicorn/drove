@@ -873,8 +873,9 @@ have no subsequent recognized check, it asks the model to run a focused check
 or explain what remains unverified. If the last check covering those edits failed or
 was inconclusive, it asks the model to diagnose it or report what is unresolved.
 A check started in the background counts when the model reads its result with
-`check_background_task`, and only if no edits were detected after it started. Until then,
-the follow-up names the task to read.
+`check_background_task`, and only if no edits were detected after it started. A pass does
+not make up for another check that failed in the meantime. Until its result is read, the
+follow-up names the task. Checks started with `--watch` never end, so they do not count.
 Checks in a turn without detected edits send no reminder.
 This reminder does not grant permission to execute commands.
 

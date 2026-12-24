@@ -316,7 +316,12 @@ def _task(task_id: str) -> str:
     [
         (None, 30),
         (True, 30),
-        ("10", 30),
+        ("10", 10),
+        ("2.5", 2.5),
+        ("1e9", 600),
+        ("10s", 30),
+        ("nan", 30),
+        ("inf", 30),
         (float("nan"), 30),
         (float("inf"), 30),
         (-5, 1),
@@ -349,7 +354,7 @@ def test_missing_timeout_defaults_to_30_seconds(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"), [(None, 600), ("10", 600), (0, 1), (45, 45), (9999, 3600)]
+    ("value", "expected"), [(None, 600), ("10", 10), ("soon", 600), (0, 1), (45, 45), (9999, 3600)]
 )
 def test_background_commands_get_a_longer_timeout(
     monkeypatch, no_background_tasks, value: object, expected: float

@@ -172,8 +172,8 @@ async def run_headless(
             status, code, message = "error", EXIT_ERROR, f"Could not save the session: {exc}"
     if message is not None:
         out.note(message)
-    if code == EXIT_OK:
-        out.reply(agent.reply)
+    if not agent.paused:
+        out.reply(agent.reply)  # an answer is complete even if a request after it failed
     await out.event(
         "result",
         status=status,

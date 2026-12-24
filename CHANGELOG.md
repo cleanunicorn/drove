@@ -16,7 +16,10 @@
 - When a model is killed during a reply, for example because the system ran out of memory,
   or the server restarts, `drove chat` now removes the partial reply, shows a short note and
   sends the request again. It does so once, and not again if the model dies a second time
-  within 10 minutes.
+  within 10 minutes. If the server itself is gone, chat tries to reconnect for up to a
+  minute. ACP clients keep the partial reply, followed by a note that the reply starts over.
+  `drove chat -p --json` has a new `resend` event, which says whether the text sent so far
+  is void.
 - When a model dies before its answer is complete, the API error now says so in a form
   clients can check: the header `X-Drove-Model-Lost: true` on a `502`, or
   `"model_lost": true` in the error that ends a stream. The request can then be sent again.
@@ -67,8 +70,9 @@
   repeated failure, which blocked the same command after a slot became free. After five
   refused launches in a row, the model is told to stop launching and wait.
 - A `write_file` call without `content` is refused instead of emptying the file.
-- A request sent just after the system killed a model no longer goes to the dead process.
-  The server now waits until the model has given back its memory, then starts it again.
+- After a request failed because the system killed its model, the next one no longer goes
+  to the dead process. The server now waits until the model has given back its memory, then
+  starts it again.
 - `drove chat -p` no longer loses a finished answer when the model fails after it, while
   replying to a follow-up question from drove. The answer is printed, and the exit code is
   still 1.

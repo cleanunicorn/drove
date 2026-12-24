@@ -54,12 +54,15 @@
 - Summaries of long conversations start much sooner on local models. The request for one
   now follows the conversation as the server already has it, instead of sending the
   conversation again in another form. In long sessions that repeated about a minute and a
-  half of work for each summary. The length of the reply is limited too.
+  half of work for each summary. The length of the reply is limited too. This needs about
+  5,000 free tokens. With less, the summary is requested as before.
 - Local models answer a new message sooner after a turn with tool calls. The reasoning of
   such turns now stays in the context until older tool output is replaced or the
   conversation is summarised. Before, sending a message removed the reasoning of the
   previous turn, and the server had to process that turn again. With much reasoning, the
-  context fills sooner. Turns without tool calls and other endpoints work as before.
+  context fills sooner. This helps with models whose chat template keeps earlier reasoning,
+  such as Qwen4. Templates such as those of Qwen3 and Qwen3.5 leave it out at every new
+  message. Turns without tool calls and other endpoints work as before.
 - Saved prompt caches are now kept for 24 hours instead of one, so a conversation resumed
   after a longer break does not have to be processed again. A `config.toml` that already
   sets `prompt_cache_ttl_seconds` keeps its value, and `drove init` used to write `3600`

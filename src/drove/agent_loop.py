@@ -93,7 +93,7 @@ _EMPTY_REPLY_NUDGE = (
     "Continue the task or summarize what happened."
 )
 _PREVIEW_CHARS = 200
-# What each reply cost, as reported by the endpoint. llama-server alone sends the timings.
+# What each reply cost, as reported by the endpoint. Only llama-server sends all the timings.
 _REPLY_USAGE = ("prompt_tokens", "completion_tokens")
 _REPLY_TIMINGS = ("prompt_n", "cache_n", "prompt_ms", "predicted_n", "predicted_ms", "wait_ms")
 

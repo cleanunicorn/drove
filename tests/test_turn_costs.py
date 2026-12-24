@@ -119,6 +119,10 @@ async def test_stream_reads_counts_and_times_and_separates_the_wait():
     assert timings.pop("wait_ms") >= 60  # loading and queueing, without the 10 ms prompt
     assert timings == {**raw, "prompt_ms": 10, "predicted_ms": 661}
     # A clock that disagrees with the server's never makes the wait negative.
+    # The MLX worker does not say how much of the prompt it had cached.
+    [timings] = await _events({"prompt_n": 900, "predicted_n": 5, "predicted_per_second": 9.0})
+    assert timings == {"predicted_n": 5, "predicted_per_second": 9.0}
+
     [timings] = await _events({"prompt_ms": 60_000})
     assert timings == {"prompt_ms": 60_000, "wait_ms": 0}
 

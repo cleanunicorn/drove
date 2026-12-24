@@ -1132,7 +1132,7 @@ The report splits the time you waited into parts that add up:
 | --- | --- |
 | Generation, prompt processing | As timed by llama-server |
 | Waiting | From sending a request to the start of the reply, without prompt processing: a busy slot, loading the model, restoring its prompt cache |
-| Requests without a breakdown | Whole requests to an endpoint that does not report timings, or that were stopped before it did |
+| Requests without a breakdown | Whole requests to anything but `llama-server`, such as MLX models and remote endpoints, or that were stopped before it reported its times |
 | Approvals | From showing a permission question to your answer |
 | Tools | Tool calls, including the model requests that `explore_codebase` makes. Calls that ran at the same time count once |
 | Sleeps in shell commands | `sleep N` written out in a foreground command, up to the time that command took. A sleep inside a loop counts once |
@@ -1331,7 +1331,9 @@ calls and endpoint-reported token usage. A failed check exits nonzero.
 runs each case N times. With `--seed S`, the first round uses seed S and each
 later round one more. To compare two versions of drove, check the older one out next
 to this one and run the script of the newer checkout with both. The lines do not say
-which version they are from, so save them to separate files:
+which version they are from, so save them to separate files. The older version must be
+v0.55.0 or later. Versions without `drove sessions audit` do not report processed and
+reused tokens, so those costs are `null` for them:
 
 ```bash
 git worktree add ../drove-before v0.55.3

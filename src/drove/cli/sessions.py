@@ -248,8 +248,8 @@ def audit(
     """Show where the time of saved chat sessions went.
 
     Splits active time into generation, prompt processing, waiting, approvals, tools,
-    sleeps and commands killed at their timeout. Also counts how turns ended and how much of
-    each prompt the server reused. Reads the saved sessions only, and prints none of
+    sleeps and commands killed at their timeout. Also counts how turns ended and what share
+    of the prompt tokens the server reused. Reads the saved sessions only, and prints none of
     their messages. Older sessions did not save every value: those show as not recorded.
 
     Examples:

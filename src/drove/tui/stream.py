@@ -150,6 +150,9 @@ def _parse_timings(timings: dict[str, Any]) -> dict[str, int | float]:
     for key in ("prompt_n", "cache_n", "predicted_n"):
         if type(count := timings.get(key)) is int and count >= 0:
             parsed[key] = count
+    if "cache_n" not in parsed:
+        # drove's MLX worker counts the whole prompt here, with the part it had cached.
+        parsed.pop("prompt_n", None)
     return parsed
 
 

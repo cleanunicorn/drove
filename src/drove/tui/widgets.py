@@ -141,7 +141,7 @@ class ToolCallEntry:
         """Old sessions have only a result. Ignore incomplete or malformed clocks."""
         if not isinstance(data, dict):
             return
-        # Headless runs save the batch without clocks.
+        # Headless runs of older versions saved the batch without clocks.
         if type(batch := data.get("batch")) is int:
             self.batch = batch
         task = data.get("background")

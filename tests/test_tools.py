@@ -1959,13 +1959,21 @@ def test_write_does_not_replace_a_file_created_during_open(tmp_path, monkeypatch
     assert target.read_text() == "restored"
 
 
-def test_missing_path_restored_as_link_needs_reread(tmp_path):
+@pytest.mark.parametrize("write_path", ["module.py", "sub/../module.py"])
+@pytest.mark.parametrize("missing", [True, False])
+def test_path_replaced_by_link_needs_reread(tmp_path, write_path, missing):
     ctx = ToolContext(cwd=tmp_path)
+    (tmp_path / "sub").mkdir()
     read = '{"path":"module.py"}'
-    write = '{"path":"module.py","content":"new"}'
+    write = json.dumps({"path": write_path, "content": "new"})
     target = tmp_path / "other.py"
     target.write_text("original")
-    assert "not found" in execute_tool("read_file", read, context=ctx)
+    if missing:
+        assert "not found" in execute_tool("read_file", read, context=ctx)
+    else:
+        (tmp_path / "module.py").write_text("first")
+        assert "first" in execute_tool("read_file", read, context=ctx)
+        (tmp_path / "module.py").unlink()
     (tmp_path / "module.py").symlink_to(target)
     assert "changed since" in execute_tool("write_file", write, context=ctx)
     assert target.read_text() == "original"
@@ -1993,3 +2001,43 @@ def test_read_rechecks_scope_after_stat(tmp_path, monkeypatch):
     result = execute_tool("read_file", '{"path":"file"}', context=ctx)
     assert isinstance(result, ToolFailure)
     assert "private" not in result
+
+
+@pytest.mark.parametrize("operation", ["write_file", "edit_file"])
+@pytest.mark.parametrize("when", ["after_stat", "during_diagnostics"])
+def test_concurrent_replacement_never_becomes_a_trusted_version(
+    tmp_path, monkeypatch, operation, when
+):
+    ctx = ToolContext(cwd=tmp_path)
+    target = tmp_path / "module.py"
+    target.write_text("original")
+    replacement = tmp_path / "replacement"
+    replacement.write_text("original-external")
+    read = '{"path":"module.py"}'
+    write = '{"path":"module.py","content":"new"}'
+    edit = '{"path":"module.py","old_string":"original","new_string":"new"}'
+    assert "original" in execute_tool("read_file", read, context=ctx)
+    version = tools._version
+
+    def swap_after_stat(path):
+        before = version(path)
+        if replacement.exists():
+            replacement.replace(path)
+        return before
+
+    def swap_during_diagnostics(path, content, context):
+        replacement.replace(path)
+
+    with monkeypatch.context() as patch:
+        if when == "after_stat":
+            patch.setattr(tools, "_version", swap_after_stat)
+        else:
+            patch.setattr(tools, "_edit_diagnostics", swap_during_diagnostics)
+        result = execute_tool(operation, edit if operation == "edit_file" else write, context=ctx)
+    if when == "after_stat":
+        assert isinstance(result, ToolFailure)
+    assert target.read_text() == "original-external"
+    assert "changed since" in execute_tool("write_file", write, context=ctx)
+    assert target.read_text() == "original-external"
+    assert "original-external" in execute_tool("read_file", read, context=ctx)
+    assert "Successfully" in execute_tool("write_file", write, context=ctx)

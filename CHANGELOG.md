@@ -6,6 +6,8 @@
 
 - Allowed chat to recreate a deleted file after confirming its absence and
   protected files restored before creation.
+- Fixed a race where chat could overwrite another writer's replacement file
+  or treat it as already read while running edit diagnostics.
 - Stopped the coding benchmark from counting unfinished runs as passes or
   exporting their partial edits as SWE-bench predictions.
 

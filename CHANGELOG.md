@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.56.0 (2026-12-24)
+
 ### Added
 
 - Added an optional wait to `check_background_task` and showed the latest output

@@ -68,6 +68,8 @@ from drove.tui.previews import _context_used
 from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
 from drove.verification import TurnVerification
 
+_REPLY_TIMINGS = ("prompt_n", "cache_n", "prompt_ms", "predicted_n", "predicted_ms")
+
 HEADLESS_DENIED = (
     "Error: Tool call denied. drove chat is running non-interactively (-p), so nobody "
     "can approve this call; it needs a saved allowed_tools grant or "
@@ -282,6 +284,7 @@ class AgentLoop:
         """Accumulate one request, including usage for interrupted generations."""
         calls: dict[int, Call] = {}
         usage: dict[str, Any] = {}
+        timings: dict[str, int] = {}
         reason = "end_turn"
         received = False
         session.context_tokens = None
@@ -294,6 +297,10 @@ class AgentLoop:
                         received = True
                     if kind == "usage":
                         usage.update(event["usage"])
+                    elif kind == "timings":
+                        for key in _REPLY_TIMINGS:
+                            if type(value := event["timings"].get(key)) is int and value >= 0:
+                                timings[key] = value
                     elif kind == "stop_reason":
                         reason = event["reason"]
                     await present(event, calls)
@@ -301,12 +308,11 @@ class AgentLoop:
             session.context_tokens = _context_used(usage)
         finally:
             if received:
-                if calls:
-                    record["progress"] = {
-                        key: usage[key]
-                        for key in ("prompt_tokens", "completion_tokens")
-                        if type(usage.get(key)) is int
-                    }
+                for key in ("prompt_tokens", "completion_tokens"):
+                    if type(value := usage.get(key)) is int and value >= 0:
+                        timings[key] = value
+                if timings:
+                    record["progress"] = timings
                 cost = cost_fn(usage) if cost_fn is not None else usage.get("cost")
                 session.generation.record(
                     usage.get("completion_tokens"),
@@ -856,10 +862,9 @@ class AgentLoop:
             metrics: dict[str, Any] = state.record.get("progress", {})
             if calls or progress.calls:
                 metrics.update(progress.totals())
-                metrics.update(
-                    request_ms=round((time.monotonic() - started) * 1000),
-                    verification=state.verification.outcome,
-                )
+                metrics["verification"] = state.verification.outcome
+            if metrics:
+                metrics["request_ms"] = round((time.monotonic() - started) * 1000)
                 state.record["progress"] = metrics
             if finished():
                 commit()

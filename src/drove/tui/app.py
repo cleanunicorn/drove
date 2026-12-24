@@ -2920,7 +2920,7 @@ class ChatApp:
                 async def present(
                     event: dict[str, Any], tool_calls: dict[int, dict[str, str]]
                 ) -> None:
-                    nonlocal req_first, req_chunks, timings, t_first
+                    nonlocal req_first, req_chunks, t_first
                     assert turn.bubble is not None
                     if event["kind"] in {"thinking", "content", "tool_call"} and req_first is None:
                         # One clock read marks both first tokens.
@@ -2933,7 +2933,7 @@ class ChatApp:
                         self._update_status()
                         return
                     if event["kind"] == "timings":
-                        timings = event["timings"]
+                        timings.update(event["timings"])
                     elif event["kind"] == "thinking":
                         req_chunks += 1
                         await turn.bubble.append_thinking(event["chunk"])

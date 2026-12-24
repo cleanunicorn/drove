@@ -104,6 +104,28 @@ def _stream_error(error: object) -> str:
     return "The model stopped with an error. Check drove server status and the server logs."
 
 
+def _parse_timings(timings: dict[str, Any]) -> dict[str, int | float]:
+    """llama-server's speeds, token counts and rounded times, without any malformed value."""
+    parsed: dict[str, int | float] = {}
+    for key in ("predicted_per_second", "prompt_per_second", "prompt_ms", "predicted_ms"):
+        value = timings.get(key)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        if not 0 <= value <= 2**53 - 1:
+            continue
+        if key.endswith("_ms"):
+            parsed[key] = round(value)
+        elif value > 0:
+            parsed[key] = float(value)
+    for key in ("prompt_n", "cache_n", "predicted_n"):
+        if type(count := timings.get(key)) is int and 0 <= count <= 2**53 - 1:
+            parsed[key] = count
+    if "cache_n" not in parsed:
+        # drove's MLX worker counts the whole prompt here, with the part it had cached.
+        parsed.pop("prompt_n", None)
+    return parsed
+
+
 async def stream_chat_events(
     *,
     base_url: str,
@@ -208,14 +230,7 @@ async def stream_chat_events(
                         }
                     timings = obj.get("timings")
                     if isinstance(timings, dict):
-                        parsed_timings = {
-                            key: float(value)
-                            for key in ("predicted_per_second", "prompt_per_second")
-                            if isinstance((value := timings.get(key)), int | float)
-                            and not isinstance(value, bool)
-                            and math.isfinite(value)
-                            and value > 0
-                        }
+                        parsed_timings = _parse_timings(timings)
                         if parsed_timings:
                             yield {"kind": "timings", "timings": parsed_timings}
                     if not obj.get("choices"):

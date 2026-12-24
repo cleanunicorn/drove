@@ -815,6 +815,12 @@ class AgentLoop:
                 if await self._compact():
                     self.save()
 
+        def commit() -> None:
+            self._commit()
+            if not self.record.get("tool_calls"):
+                # Complete, even if an automated question follows and its request fails.
+                self.reply = self.record["content"]
+
         async def paused(text: str) -> None:
             self.paused = True
             await self.out.event("text", delta=text)
@@ -822,7 +828,7 @@ class AgentLoop:
         await self.drive_turn(
             self,
             reply=self._reply,
-            commit=self._commit,
+            commit=commit,
             execute=execute,
             advance=advance,
             stopped=lambda: self.interrupted,

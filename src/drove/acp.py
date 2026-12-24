@@ -424,6 +424,8 @@ class Server:
             if method == "session/cancel":
                 if chat.active:
                     chat.active.cancel()
+                else:
+                    stop_background_tasks(sid)  # all that can still run after a reply
                 return None
             if chat.active:
                 raise ValueError("Session is busy")

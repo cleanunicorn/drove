@@ -35,6 +35,8 @@
   running, says how long ago it last printed something, and warns that the output is
   incomplete. Before, it gave only the time limit, so the model often repeated the same
   hanging command.
+- In ACP clients, `session/cancel` now also stops background commands when no reply is
+  running. Before, only closing the session did.
 - When a file changed since the model read it, a refused `edit_file` call now shows the
   current text of files up to 200 lines, which saves a separate read.
 
@@ -52,6 +54,10 @@
   repeated failure, which blocked the same command after a slot became free. After five
   refused launches in a row, the model is told to stop launching and wait.
 - A `write_file` call without `content` is refused instead of emptying the file.
+- `drove chat -p` no longer loses a finished answer when the model fails after it, while
+  replying to a follow-up question from drove. The answer is printed, and the exit code is
+  still 1.
+- A `timeout` that the model writes as text, such as `"300"`, is no longer ignored.
 - Tests and other checks that the model runs in the background now count as verification
   once it has read the result. Before, drove asked for another check although one had
   just passed, or ended the turn without a word after one had failed.

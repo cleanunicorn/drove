@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.56.1 (2026-12-24)
+
 ### Fixed
 
 - Allowed chat to recreate a deleted file after confirming its absence and

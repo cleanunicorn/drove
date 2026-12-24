@@ -491,6 +491,60 @@ async def test_a_check_covers_what_was_changed_while_a_handed_over_command_ran(
     assert verification.needs_check == changes
 
 
+@pytest.mark.parametrize("handed_over", [False, True])
+@pytest.mark.parametrize("check_first", [False, True])
+@pytest.mark.parametrize("changes", ["", "before", "after"])
+async def test_a_slow_check_covers_what_changed_before_it_started(
+    tmp_path: Path, quick_hand_over: None, handed_over: bool, check_first: bool, changes: str
+) -> None:
+    snapshots = _snapshots(tmp_path)
+    marks = tmp_path / ".git"
+    (tmp_path / "test_it.py").write_text(
+        "import pathlib, time\nwhile not pathlib.Path('.git/end').exists(): time.sleep(0.02)"
+    )
+    verification = TurnVerification()
+    early, late = ("echo 1 > data.py" if changes == at else "true" for at in ("before", "after"))
+    command = (
+        f"until [ -e .git/a ]; do sleep 0.02; done; {early}; touch .git/b;"
+        f" until [ -e .git/c ]; do sleep 0.02; done; {late}"
+    )
+    build = await _hand_over(verification, command, tmp_path, snapshots)
+    edit = {"path": str(tmp_path / "app.py"), "content": "x = 1\n"}
+    write = {"name": "write_file", "arguments": json.dumps(edit)}
+    await _call(verification, write, tmp_path, snapshots)
+    (marks / "a").touch()
+    while not (marks / "b").exists():
+        await asyncio.sleep(0.02)
+
+    if handed_over:
+        check = await _hand_over(verification, "python3 test_it.py", tmp_path, snapshots)
+    else:
+        arguments = json.dumps({"command": "python3 test_it.py", "background": True})
+        call = {"name": "shell_execute", "arguments": arguments}
+        check = launched_task(await _call(verification, call, tmp_path, snapshots)) or ""
+    (marks / "c").touch()
+    (marks / "end").touch()
+    for task_id in (check, build) if check_first else (build, check):
+        await _read_from(verification, task_id, tmp_path, snapshots, 10)
+    # Only what the build changed after the check had started needs another one.
+    assert verification.needs_check == (changes == "after")
+    if changes != "after":
+        assert verification.outcome == "passed"
+        assert await verification.reminder() is None
+
+
+async def test_a_check_that_an_edit_made_void_is_not_asked_about(
+    tmp_path: Path, quick_hand_over: None
+) -> None:
+    (tmp_path / "test_it.py").write_text("import time; time.sleep(30)")
+    verification = TurnVerification(needs_check=True, ends_commands=True)
+    await _hand_over(verification, "python3 test_it.py", tmp_path, None)
+    write = {"name": "write_file", "arguments": json.dumps({"path": "app.py", "content": "x = 1"})}
+    await _call(verification, write, tmp_path)
+    assert verification.unfinished_command() is None
+    assert "without a subsequent check" in (await verification.reminder() or "")
+
+
 async def test_a_handed_over_command_without_changes_needs_no_check(
     tmp_path: Path, quick_hand_over: None
 ) -> None:

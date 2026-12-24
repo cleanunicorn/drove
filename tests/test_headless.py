@@ -61,6 +61,8 @@ class FakeStream:
         if isinstance(script, Exception):
             raise script
         for event in script:
+            if isinstance(event, Exception):
+                raise event
             yield event
 
 
@@ -453,6 +455,25 @@ def test_answering_while_a_handed_over_command_runs_is_questioned_once(env, monk
     assert "stopped 1 background command still running at the end" in result.stderr
     with pytest.raises(ProcessLookupError):
         os.kill(int((env["work"].parent / "pid").read_text()), 0)
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_an_answer_survives_a_failing_follow_up(env, json_output: bool) -> None:
+    stream = FakeStream(
+        _call("write_file", {"path": "app.py", "content": "x = 1\n"}),
+        _text("Wrote app.py."),
+        [*_text("Now I "), RuntimeError("Request failed (HTTP 500).")],
+    )
+    args = ["m", "-p", "go", *(["--json"] if json_output else [])]
+    result = _invoke(env, stream, *args, "--dangerously-skip-permissions")
+    assert "without a subsequent check" in stream.requests[2][-1]["content"]
+    assert result.exit_code == 1
+    assert "HTTP 500" in result.stderr
+    if json_output:
+        last = _events(result.stdout)[-1]
+        assert (last["status"], last["reply"]) == ("error", "Wrote app.py.")
+    else:
+        assert result.stdout == "Wrote app.py.\n"
 
 
 def test_waiting_for_a_handed_over_command_answers_normally(env, monkeypatch) -> None:

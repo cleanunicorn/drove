@@ -232,6 +232,23 @@ async def test_cancel_shell(tmp_path, endpoint):
         assert "started" in messages[-1]["content"] and "stopped" in messages[-1]["content"]
 
 
+async def test_cancel_after_the_reply_stops_background_commands(tmp_path, endpoint):
+    replies, _ = endpoint
+    command = "trap 'touch stopped; exit' TERM; touch marker; while :; do sleep 0.02; done"
+    replies += [call("shell_execute", command=command, background=True), {"content": "started"}]
+    async with agent(tmp_path, "--dangerously-skip-permissions") as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        await c.prompt(sid)
+        async with asyncio.timeout(10):
+            while not (tmp_path / "marker").exists():
+                await asyncio.sleep(0.02)
+            await c.send(method="session/cancel", params={"sessionId": sid})
+            while not (tmp_path / "stopped").exists():
+                await asyncio.sleep(0.02)
+        replies.append({"content": "still here"})
+        assert await c.prompt(sid) == {"stopReason": "end_turn"}
+
+
 async def test_exit_waits_until_background_commands_ended(tmp_path, endpoint):
     replies, _ = endpoint
     command = (

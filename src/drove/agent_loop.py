@@ -783,9 +783,10 @@ class AgentLoop:
         not produce a complete summary, the separate request does: it is shorter, because
         long items are clipped, and has no tools to call.
         """
+        separate = False  # whether that one was sent
 
         async def request() -> str:
-            nonlocal cached_options
+            nonlocal cached_options, separate
             if cached_options is not None:
                 # Once only: a model that died takes its cache with it.
                 options, cached_options = cached_options, None
@@ -802,10 +803,18 @@ class AgentLoop:
                 else:
                     if summary and not is_tool_call_text(summary):
                         return summary
+            separate = True
             async with aclosing(stream(summary_request(history, span))) as events:
                 return await AgentLoop.collect_summary(events, set_context)
 
-        return await resend.run(request)
+        try:
+            return await resend.run(request)
+        except MODEL_LOST_ERRORS:
+            if separate:
+                raise
+            # Too soon after an earlier death to be resent, but this is another request,
+            # and a much smaller one.
+            return await request()
 
     def _stream_summary(
         self, messages: list[dict[str, Any]], cached_options: dict[str, Any] | None = None
@@ -908,6 +917,8 @@ class AgentLoop:
         except BaseException as exc:
             stopped = isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt))
             error = error_kind(exc)
+            if isinstance(exc, MODEL_LOST_ERRORS):
+                self.last_usage = {}  # its prompt cache is gone, so /compact must not rely on it
             if stopped:
                 self.record["stopped"] = True
                 self._commit()
@@ -972,6 +983,12 @@ class AgentLoop:
                 if await self._compact():
                     self.save()
 
+        def commit() -> None:
+            self._commit()
+            if not self.record.get("tool_calls"):
+                # Complete, even if an automated question follows and its request fails.
+                self.reply = self.record["content"]
+
         async def paused(text: str) -> None:
             self.paused = True
             await self.out.event("text", delta=text)
@@ -979,7 +996,7 @@ class AgentLoop:
         await self.drive_turn(
             self,
             reply=self._reply,
-            commit=self._commit,
+            commit=commit,
             execute=execute,
             advance=advance,
             stopped=lambda: self.interrupted,

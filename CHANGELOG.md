@@ -59,11 +59,11 @@
   now follows the conversation as the server already has it, instead of sending the
   conversation again in another form. In long sessions that repeated about a minute and a
   half of work for each summary. The length of the reply is limited too.
-- Local models answer a new message sooner after a turn with tool calls or reasoning. Their
-  reasoning now stays in the context until older tool output is replaced or the
+- Local models answer a new message sooner after a turn with tool calls. The reasoning of
+  such turns now stays in the context until older tool output is replaced or the
   conversation is summarised. Before, sending a message removed the reasoning of the
-  previous turn, and the server had to process that turn again. Conversations with much
-  reasoning fill the context a little faster. Other endpoints work as before.
+  previous turn, and the server had to process that turn again. With much reasoning, the
+  context fills sooner. Turns without tool calls and other endpoints work as before.
 - Saved prompt caches are now kept for 24 hours instead of one, so a conversation resumed
   after a longer break does not have to be processed again. A `config.toml` that already
   sets `prompt_cache_ttl_seconds` keeps its value, and `drove init` used to write `3600`
@@ -73,6 +73,8 @@
   them now. Existing files and drove's default cache directory are changed as well.
 - Summaries now quote refusals and blocks that trying again cannot change under their own
   heading, so the model is less likely to try the same thing again.
+- In ACP clients, `session/cancel` now also stops background commands when no reply is
+  running. Before, only closing the session did.
 - When a file changed since the model read it, a refused `edit_file` call now shows the
   current text of files up to 200 lines, which saves a separate read.
 
@@ -94,6 +96,10 @@
   The server now waits until the model has given back its memory, then starts it again.
 - When long tool output is shortened for a summary request, its end is kept too. Before,
   a final error or refusal was cut away and the summary could not mention it.
+- `drove chat -p` no longer loses a finished answer when the model fails after it, while
+  replying to a follow-up question from drove. The answer is printed, and the exit code is
+  still 1.
+- A `timeout` that the model writes as text, such as `"300"`, is no longer ignored.
 - Tests and other checks that the model runs in the background now count as verification
   once it has read the result. Before, drove asked for another check although one had
   just passed, or ended the turn without a word after one had failed.

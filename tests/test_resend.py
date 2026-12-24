@@ -257,6 +257,39 @@ async def test_a_model_that_dies_in_a_cached_summary_is_asked_in_the_short_form(
     assert len(short) == 2
 
 
+@pytest.mark.parametrize("separate", [[text("the gist")], [OOM]])
+async def test_an_earlier_death_does_not_prevent_the_short_form(
+    tmp_path: Path, separate: Reply
+) -> None:
+    script = Script([OOM], DONE, [CUT], separate)
+    run = AgentRun("http://127.0.0.1:1", "m", "", tmp_path, cwd=tmp_path)  # a local server
+    loop = AgentLoop(run, Recorder(), stream=script)
+    loop.context_length = 100_000
+    await loop.prompt("x" * 9000)  # resent once, so the limit is reached
+    assert len(script.requests) == 2
+    if separate == [OOM]:
+        with pytest.raises(ModelLostError):
+            await loop.compact()
+    else:
+        assert await loop.compact()
+        assert "the gist" in json.dumps(loop.history)
+    cached, short = script.requests[2:]
+    assert cached[-1]["content"] == SUMMARY_PROMPT
+    assert "Summarise this conversation" in short[-1]["content"]
+
+
+async def test_compacting_after_the_model_died_twice_uses_the_short_form(tmp_path: Path) -> None:
+    script = Script(DONE, [OOM], [OOM], [text("the gist")])
+    run = AgentRun("http://127.0.0.1:1", "m", "", tmp_path, cwd=tmp_path)  # a local server
+    loop = AgentLoop(run, Recorder(), stream=script)
+    loop.context_length = 100_000
+    await loop.prompt("x" * 9000)
+    with pytest.raises(ModelLostError):
+        await loop.prompt("more")
+    assert await loop.compact()
+    assert "Summarise this conversation" in script.requests[3][-1]["content"]
+
+
 async def test_a_summary_is_resent(tmp_path: Path) -> None:
     script = Script([text("half a summary"), OOM], [text("the gist")])
     loop = agent(tmp_path, script)

@@ -157,6 +157,9 @@ class Config(BaseSettings):
     idle_timeout_seconds: int = Field(default=1800, ge=0)  # 30 minutes; 0 = never unload on idle
     max_loaded_models: int = 1
     max_memory: str = "0"  # combined memory budget for loaded models, e.g. "24GB"; "0" = unlimited
+    # Refuse to start a model whose weights cannot fit in the host RAM that is available
+    # (Linux, and only when llama-server does not memory-map them).
+    memory_check: bool = True
     # Opt-in hardware auto-tuning on Apple Silicon and Linux: layer detected
     # llama-server defaults (Flash Attention, KV reuse, host prompt cache,
     # physical/P-core threads, GPU batch sizes) beneath [llama_server], and lift
@@ -506,6 +509,7 @@ def write_default_config(
         "idle_timeout_seconds": defaults.idle_timeout_seconds,
         "max_loaded_models": defaults.max_loaded_models,
         "max_memory": defaults.max_memory,
+        "memory_check": defaults.memory_check,
         "auto_tune": defaults.auto_tune,
         "prompt_cache": defaults.prompt_cache,
         "prompt_cache_dir": str(defaults.prompt_cache_dir),

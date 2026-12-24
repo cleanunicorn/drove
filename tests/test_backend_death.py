@@ -25,7 +25,12 @@ from drove.hardware import (
 from drove.proxy import create_app
 from drove.proxy_control import PROTOCOL_VERSION, PROXY_TOKEN_HEADER
 from drove.server_manager import ServerManager, _ModelInstance
-from drove.startup_errors import OUT_OF_MEMORY, BackendStartupError
+from drove.startup_errors import (
+    MODEL_LOST_FIELD,
+    MODEL_LOST_HEADER,
+    OUT_OF_MEMORY,
+    BackendStartupError,
+)
 from drove.tui.stream import stream_chat_events
 from tests.hardware_helpers import GIB
 
@@ -62,6 +67,40 @@ async def test_lost_backend_message_names_the_cause(
     assert expected in message
     assert "<model>" not in message
     await inst.process.wait()
+
+
+async def test_a_dead_backend_is_replaced_once_it_is_reaped(
+    tmp_path: Path, oom_kills: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A killed backend keeps its memory for seconds before its exit status arrives."""
+    model = tmp_path / "demo" / "demo.gguf"
+    model.parent.mkdir()
+    model.write_bytes(b"")
+    manager = ServerManager(Config(models_dir=tmp_path, prompt_cache=False))
+    # A child of the backend holds its stderr, so process.wait() does not return.
+    old = MagicMock(returncode=None, pid=1, wait=asyncio.Event().wait)
+    inst = manager._instances["demo"] = _ModelInstance("demo", old, 1, model, (0.0, 0.0))
+    monkeypatch.setattr(sm, "_is_exiting", lambda pid: pid == old.pid)
+    monkeypatch.setattr(manager, "_llama_binary", lambda _: "llama-server")
+    started: list[int | None] = []
+
+    async def start(name: str) -> None:
+        started.append(old.returncode)
+        manager._instances[name] = _ModelInstance("demo", MagicMock(pid=2), 2, model, (0.0, 0.0))
+
+    monkeypatch.setattr(manager, "_start", start)
+    slot = await manager.ensure_running("demo", claim=True)
+    assert slot is inst and not started
+    oom_kills[0] += 1
+    assert "ran out of memory" in await manager.lost_backend_message("demo", slot)
+
+    again = asyncio.create_task(manager.ensure_running("demo", claim=True))
+    await asyncio.sleep(0.02)
+    assert not again.done()
+    old.returncode = -9
+    assert await again is manager._instances["demo"] is not inst
+    assert started == [-9]
+    old.send_signal.assert_not_called()
 
 
 async def test_live_backend_is_not_reported_dead(
@@ -108,25 +147,51 @@ async def test_failed_release_returns_the_reason(tmp_path: Path) -> None:
     manager.request_finished.assert_called_once_with("demo", "slot")
 
 
-async def test_python_proxy_ends_an_event_stream_with_the_reason() -> None:
+@pytest.mark.parametrize(
+    ("failure", "lost"), [(httpx.ReadError("gone"), True), (httpx.ReadTimeout("slow"), False)]
+)
+async def test_python_proxy_marks_a_lost_model_before_the_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception, lost: bool
+) -> None:
+    """Chat sends a marked request again; a slow model is alive, so that error has no mark."""
+    app = create_app(Config(models_dir=tmp_path))
+    manager = app.state.manager
+    monkeypatch.setattr(manager, "ensure_running", AsyncMock(return_value=None))
+    monkeypatch.setattr(manager, "base_url_for", lambda _: "http://127.0.0.1:1")
+    monkeypatch.setattr(manager, "lost_backend_message", AsyncMock(return_value="why"))
+    monkeypatch.setattr(app.state.client, "send", AsyncMock(side_effect=failure))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/chat/completions", json={"model": "demo"})
+    assert response.status_code == 502
+    assert (MODEL_LOST_HEADER in response.headers) is lost
+
+
+@pytest.mark.parametrize(
+    ("failure", "lost"), [(httpx.ReadError("gone"), True), (httpx.ReadTimeout("slow"), None)]
+)
+async def test_python_proxy_ends_an_event_stream_with_the_reason(
+    failure: Exception, lost: bool | None
+) -> None:
     from drove.proxy import _counting_stream
     from drove.stats import ProxyStats
 
     async def dying() -> AsyncIterator[bytes]:
         yield b'data: {"cho'
-        raise httpx.ReadError("gone")
+        raise failure
 
     manager = MagicMock()
     manager.lost_backend_message = AsyncMock(return_value="why")
     stats = ProxyStats()
     chunks = [c async for c in _counting_stream(dying(), stats, manager, "demo", event_stream=True)]
-    assert (
-        json.loads(chunks[-1].decode().strip().removeprefix("data: "))["error"]["message"] == "why"
-    )
+    error = json.loads(chunks[-1].decode().strip().removeprefix("data: "))["error"]
+    assert error["message"] == "why"
+    assert error.get(MODEL_LOST_FIELD) is lost
     assert chunks[-1].startswith(b"\n\n")
     manager.request_finished.assert_called_once()
 
-    with pytest.raises(httpx.ReadError):  # any other body must look cut off
+    with pytest.raises(type(failure)):  # any other body must look cut off
         async for _ in _counting_stream(dying(), stats, manager, "demo"):
             pass
 

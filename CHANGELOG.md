@@ -8,6 +8,18 @@
   longer needs `sleep` loops. It also shows a running command's latest output.
 - `check_background_task` can stop a background command that the same chat started. In
   plan mode it can only read.
+- On Linux, drove now refuses at once to start a model whose weights cannot fit in the
+  available RAM, and names the programs that use the most. Before, the start ran for a
+  minute or more until the system killed it, often along with other programs. Models that
+  `llama-server` memory-maps, which is its default, are not checked. To turn the check
+  off, run `drove config memory_check false`.
+- When a model is killed during a reply, for example because the system ran out of memory,
+  or the server restarts, `drove chat` now removes the partial reply, shows a short note and
+  sends the request again. It does so once, and not again if the model dies a second time
+  within 10 minutes.
+- When a model dies before its answer is complete, the API error now says so in a form
+  clients can check: the header `X-Drove-Model-Lost: true` on a `502`, or
+  `"model_lost": true` in the error that ends a stream. The request can then be sent again.
 
 ### Changed
 
@@ -52,6 +64,8 @@
   repeated failure, which blocked the same command after a slot became free. After five
   refused launches in a row, the model is told to stop launching and wait.
 - A `write_file` call without `content` is refused instead of emptying the file.
+- A request sent just after the system killed a model no longer goes to the dead process.
+  The server now waits until the model has given back its memory, then starts it again.
 - Tests and other checks that the model runs in the background now count as verification
   once it has read the result. Before, drove asked for another check although one had
   just passed, or ended the turn without a word after one had failed.

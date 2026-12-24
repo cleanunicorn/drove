@@ -84,6 +84,7 @@ from drove.input_history import add_entry, append_history, load_history
 from drove.model_picker import ModelPicker
 from drove.permissions import PermissionsModal
 from drove.project_context import ProjectContext, compose_system_prompt, estimate_tokens
+from drove.resend import Resend
 from drove.session_export import (
     ExportFormat,
     default_export_path,
@@ -481,6 +482,7 @@ class ChatApp:
         self._activity_phase: ChatTurn | None = None
         # Per model: when it last produced a token. A recent one cannot be a cold start.
         self._model_warm_at: dict[str, float] = {}
+        self._resends: dict[str, Resend] = {}
         # Warnings shown as toasts, kept so Info can show them after the toast fades.
         self._warnings: deque[str] = deque(maxlen=WARNINGS_KEPT)
         self._completed_hints: set[ChatHint] = set()
@@ -2666,6 +2668,7 @@ class ChatApp:
             stream=lambda **kw: stream_chat_events(client_factory=_tui.httpx.AsyncClient, **kw),
             execute=_tui.execute_tool,
             interrupted=interrupted,
+            resend=self._resend_for(turn.session),
             track=track,
             on_output=output.append if output is not None else None,
         )
@@ -2896,8 +2899,23 @@ class ChatApp:
                 await self._discard(turn.bubble)
                 return True
 
+            async def discard() -> bool:
+                """Remove a reply whose model died, as if it had never been asked for."""
+                nonlocal t_first
+                assert turn.bubble is not None
+                await self._discard(turn.bubble)
+                turn.record = self._new_turn_record(turn.model or self._model)
+                if not had_tool_calls:
+                    t_first = None
+                turn.phase, turn.cold, turn.last_event_at = "waiting", True, None
+                self._update_status()
+                return True
+
             async def reply() -> dict[int, dict[str, str]]:
-                return await AgentLoop.with_overflow_retry(request, recover)
+                resend = self._resend_for(turn.session)
+                return await AgentLoop.with_overflow_retry(
+                    lambda: resend.run(request, discard), recover
+                )
 
             async def request() -> dict[int, dict[str, str]]:
                 nonlocal t_first, had_tool_calls, stop_reason
@@ -3288,10 +3306,26 @@ class ChatApp:
     ) -> str:
         from drove.agent_loop import AgentLoop
 
-        async with aclosing(self._stream_summary(request, model)) as stream:
-            if title:
+        if title:
+            async with aclosing(self._stream_summary(request, model)) as stream:
                 return await collect_title(stream)
-            return await AgentLoop.collect_summary(stream, self._set_context_length)
+
+        async def summarise() -> str:
+            async with aclosing(self._stream_summary(request, model)) as stream:
+                return await AgentLoop.collect_summary(stream, self._set_context_length)
+
+        session = self._turn.session if self._turn is not None else self._session
+        return await self._resend_for(session).run(summarise)
+
+    def _resend_for(self, session: Session) -> Resend:
+        """The resends of one conversation, kept while others are open in this chat."""
+        if session.id not in self._resends:
+
+            async def notify(notice: str, discarded: bool) -> None:
+                await self._show_note(notice)
+
+            self._resends[session.id] = Resend(notify)
+        return self._resends[session.id]
 
     async def _run_summary(
         self, request: list[dict[str, Any]], model: str | None, *, title: bool = False

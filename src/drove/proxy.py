@@ -30,7 +30,12 @@ from drove.observe import (
     save_record,
 )
 from drove.server_manager import ServerManager
-from drove.startup_errors import LOG_HINT, BackendStartupError
+from drove.startup_errors import (
+    LOG_HINT,
+    MODEL_LOST_FIELD,
+    MODEL_LOST_HEADER,
+    BackendStartupError,
+)
 from drove.stats import ProxyStats
 
 logger = logging.getLogger(__name__)
@@ -382,10 +387,12 @@ def create_app(
                 # str(e) is empty for some httpx errors (e.g. ReadError);
                 # include the exception class name for diagnostics.
                 detail = f"Upstream error: {type(e).__name__}: {e}".rstrip(": ")
+                lost = None
                 if not isinstance(e, httpx.TimeoutException):
                     reason = await manager.lost_backend_message(resolved_model, slot)
                     detail = f"{reason} ({detail})"
-                raise HTTPException(status_code=502, detail=detail) from e
+                    lost = {MODEL_LOST_HEADER: "true"}
+                raise HTTPException(status_code=502, detail=detail, headers=lost) from e
             if resp is None:
                 return abandon()
 
@@ -745,14 +752,16 @@ async def _counting_stream(
             speed = tokens.get("speed")
             obs_ctx.tokens_per_second = float(speed) if speed is not None else None
             observe_writer.submit(obs_ctx, observe_dir)
-    except httpx.TransportError:
+    except httpx.TransportError as e:
         stats.request_error()
         message = await manager.lost_backend_message(model_name, slot)
         if not event_stream:
             raise
         # The blank line ends any event the backend left half-written.
-        error = {"error": {"message": message, "type": "server_error", "code": 502}}
-        yield f"\n\ndata: {json.dumps(error)}\n\n".encode()
+        error = {"message": message, "type": "server_error", "code": 502}
+        if not isinstance(e, httpx.TimeoutException):  # a slow model is still alive
+            error[MODEL_LOST_FIELD] = True
+        yield f"\n\ndata: {json.dumps({'error': error})}\n\n".encode()
     except Exception:
         stats.request_error()
         raise

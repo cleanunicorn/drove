@@ -30,6 +30,7 @@ from drove.compaction import (
     worth_summarising,
 )
 from drove.progress import TurnProgress, adaptive_options
+from drove.resend import Resend
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.snapshots import SnapshotStore
 from drove.tool_policy import (
@@ -243,6 +244,7 @@ class AgentLoop:
         self.interrupted = False
         self.snapshots = SnapshotStore(run.snapshots_dir, run.cwd) if run.snapshots_dir else None
         self.verification = TurnVerification()
+        self.resend = Resend(self._resending)
 
     def _new_record(self) -> None:
         self.record = {"role": "assistant", "content": ""}
@@ -463,6 +465,7 @@ class AgentLoop:
         stream: Callable[..., Any],
         execute: Callable[..., str],
         interrupted: Callable[[], None],
+        resend: Resend | None = None,
         owner: str | None = None,
         on_output: OutputCallback | None = None,
         track: Callable[[asyncio.Task[str] | None], None] | None = None,
@@ -493,6 +496,7 @@ class AgentLoop:
                     request_options=options,
                     stream=stream,
                     execute=execute,
+                    resend=resend,
                 )
             )
             if track:
@@ -575,6 +579,7 @@ class AgentLoop:
                 stream=self.stream,
                 execute=self.execute,
                 interrupted=interrupted,
+                resend=self.resend,
                 owner=self.background_owner,
             )
 
@@ -702,18 +707,22 @@ class AgentLoop:
     async def _summarise(self, span: slice, carried: int | None = None) -> tuple[Compaction, str]:
         self.out.progress("compacting the conversation")
         options = {k: v for k, v in self.request_options.items() if k != "tools"}
-        stream = self.stream(
-            base_url=self.run.base_url,
-            model=self.run.model,
-            messages=summary_request(self.history, span),
-            api_key=self.run.api_key,
-            tools=False,
-            **({"request_options": options} if options else {}),
-        )
-        async with aclosing(stream) as events:
-            summary = await self.collect_summary(
-                events, lambda size: setattr(self, "context_length", size)
+
+        async def request() -> str:
+            stream = self.stream(
+                base_url=self.run.base_url,
+                model=self.run.model,
+                messages=summary_request(self.history, span),
+                api_key=self.run.api_key,
+                tools=False,
+                **({"request_options": options} if options else {}),
             )
+            async with aclosing(stream) as events:
+                return await self.collect_summary(
+                    events, lambda size: setattr(self, "context_length", size)
+                )
+
+        summary = await self.resend.run(request)
         if not summary:
             raise ValueError("The model returned an empty summary.")
         return apply_summary(self.history, span, summary, carried), summary
@@ -746,7 +755,19 @@ class AgentLoop:
         async def recover() -> bool:
             return self.run.auto_compact and await self._compact(forced=True)
 
-        return await self.with_overflow_retry(self._stream, recover)
+        return await self.with_overflow_retry(
+            lambda: self.resend.run(self._stream, self._discard_reply), recover
+        )
+
+    async def _discard_reply(self) -> bool:
+        """Forget a reply whose model died, and say whether any of it was shown."""
+        shown = bool(self.record.get("content") or self.record.get("thinking"))
+        self._new_record()
+        return shown
+
+    async def _resending(self, notice: str, discard: bool) -> None:
+        self.out.note(notice)
+        await self.out.event("resend", reason=notice, discard=discard)
 
     async def prompt(self, content: str | list[dict[str, str]]) -> None:
         self.stop_reason = "end_turn"
@@ -1044,8 +1065,13 @@ async def run_explore_subagent(
     request_options: dict[str, Any] | None = None,
     stream: Callable[..., Any] = stream_chat_events,
     execute: Callable[..., str] = execute_tool,
+    resend: Resend | None = None,
 ) -> str:
-    """Run an isolated read-only subagent turn and return only its final findings."""
+    """Run an isolated read-only subagent turn and return only its final findings.
+
+    *resend* is the chat's own, so a model that dies here counts toward the chat's limit
+    and the notice appears in the chat.
+    """
     validated = validate_explore_args(arguments, context)
     if isinstance(validated, ToolFailure):
         return validated
@@ -1067,6 +1093,8 @@ async def run_explore_subagent(
         request_options={**(request_options or {}), "tools": EXPLORE_TOOL_DEFINITIONS},
     )
     child = _ExploreLoop(run, _SilentOutput(), stream=stream, execute=execute)
+    if resend is not None:
+        child.resend = resend
     child.context = ToolContext(
         cwd=context.cwd, read_roots=context.read_roots, stop=context.stop, write_roots=()
     )
@@ -1108,8 +1136,12 @@ class _ExploreLoop(AgentLoop):
                 "automated_check": True,
             }
         )
-        await self._stream(allow_tools=False)
+        await self.resend.run(lambda: self._stream(allow_tools=False), self._discard_reply)
         return {}
+
+    async def _discard_reply(self) -> bool:
+        await super()._discard_reply()
+        return False  # a subagent's replies are never shown
 
     async def _run_tool(
         self, call: Call, loop_guard: ToolLoopGuard | None = None

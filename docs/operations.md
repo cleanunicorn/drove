@@ -114,7 +114,8 @@ login and logs to `~/Library/Logs/drove/server.log`.
 
 If Linux runs out of RAM, it usually kills `llama-server`, the largest process.
 The unit sets `OOMPolicy=continue`, so only that model stops: drove keeps running
-and loads the model again on the next request. Services installed before this
+and loads the model again on the next request. `drove chat` sends the interrupted request
+again by itself, [once](./cli.md#when-the-model-stops-during-a-reply). Services installed before this
 setting was added restart drove as well. Rerun `make service-install`, or run
 `systemctl --user edit drove.service`, add these lines, and restart the service:
 
@@ -124,7 +125,9 @@ OOMPolicy=continue
 ```
 
 To confirm the cause, run `journalctl -k | grep -i "out of memory"`. To prevent
-it, lower `cache_ram` or `ctx_size`, or use a smaller quantization.
+it, lower `cache_ram` or `ctx_size`, or use a smaller quantization. When a model's
+weights clearly cannot fit, drove refuses to start it and names the programs that
+use the most memory; see [Host memory check](./configuration.md#host-memory-check).
 
 ## Upgrade drove
 

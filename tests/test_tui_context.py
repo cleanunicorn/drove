@@ -381,7 +381,7 @@ async def test_failed_reply_clears_the_meter(
         nonlocal calls
         calls += 1
         yield {"kind": "usage", "usage": usage(300 * calls, 0)}
-        if calls == 2:
+        if calls >= 2:  # the resend fails too
             raise httpx.ReadError("connection lost")
 
     async with running_chat(tmp_path, stream=stream) as chat:

@@ -57,10 +57,11 @@ support model type 'qwen4_moe'. Rerun 'make install' to pick up the newest mlx-l
 
 Recognized causes include an mlx-lm or llama-server build too old for the
 model's architecture, a llama-server flag it rejects, missing mlx-lm,
-speech-to-text or sox dependencies, out of memory, unreadable model files, and a
-start slower than `startup_timeout_seconds`. Otherwise the message points to
-`drove doctor` and the server log. The backend's own output is kept out of
-responses. Run `drove -v serve --host 127.0.0.1` in the foreground after
+speech-to-text or sox dependencies, out of memory, too little memory to start
+([host memory check](./configuration.md#host-memory-check)), unreadable model
+files, and a start slower than `startup_timeout_seconds`. Otherwise the message
+points to `drove doctor` and the server log. The backend's own output is kept out
+of responses. Run `drove -v serve --host 127.0.0.1` in the foreground after
 stopping any existing proxy on that port, or inspect your service logs, where the
 backend stderr appears. Check the relevant backend:
 

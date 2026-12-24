@@ -261,8 +261,11 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 		reason := release(ReleaseRequest{Error: true})
 		detail := fmt.Sprintf("Upstream error: %v", err)
 		var netErr net.Error
-		if reason != "" && !(errors.As(err, &netErr) && netErr.Timeout()) {
-			detail = fmt.Sprintf("%s (%s)", reason, detail)
+		if !(errors.As(err, &netErr) && netErr.Timeout()) {
+			w.Header().Set(ModelLostHeader, "true")
+			if reason != "" {
+				detail = fmt.Sprintf("%s (%s)", reason, detail)
+			}
 		}
 		writeJSONError(w, http.StatusBadGateway, detail)
 		return
@@ -361,7 +364,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 			reason = "Lost the connection to the model before it finished replying."
 		}
 		event, _ := json.Marshal(map[string]any{
-			"error": map[string]any{"message": reason, "type": "server_error", "code": http.StatusBadGateway},
+			"error": map[string]any{"message": reason, "type": "server_error", "code": http.StatusBadGateway, modelLostField: true},
 		})
 		// The blank line ends any event the backend left half-written.
 		_, _ = fmt.Fprintf(w, "\n\ndata: %s\n\n", event)

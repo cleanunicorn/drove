@@ -233,6 +233,11 @@ To use the harness from an editor or another app, see
   while the command goes on under its own timeout. It can wait for the result or do
   something else.
 
+- **The reply disappears and starts over.** The model stopped, usually because the
+  computer ran out of memory, so chat restarted it and asked again. If it happens again
+  within 10 minutes, chat shows the error instead. See
+  [When a model runs out of memory](./operations.md#when-a-model-runs-out-of-memory).
+
 For server and model problems, see [Troubleshooting](./troubleshooting.md).
 
 [← Getting started](./getting-started.md) · [CLI reference →](./cli.md)

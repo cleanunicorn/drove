@@ -71,6 +71,7 @@ not the example budget in the next section.
 | `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown (`0` = never unload on idle) |
 | `max_loaded_models` | `1` | Concurrent model count (`0` = unlimited) |
 | `max_memory` | `"0"` | Estimated combined model memory budget (`"0"` = unlimited) |
+| `memory_check` | `true` | Refuse to start a model whose weights cannot fit in the available host RAM — see [Host memory check](#host-memory-check) |
 | `auto_tune` | `false` | Opt-in Apple Silicon & Linux host and per-model runtime tuning (MoE cache/offload, lazy PLE/Engram, `--fit`, KV quantization, embedded `draft-mtp`, MLX KV bits, ASR device); set by `drove init --auto-tune` or `drove tune --apply` |
 | `observe` | `false` | Save request/response logs |
 | `observe_dir` | `~/.local/share/drove/observe` | Request log storage |
@@ -232,6 +233,26 @@ Kokoro, 4 GiB for Qwen3-TTS and Chatterbox, 8 GiB for Fish, 6 GiB for KittenTTS 
 (KV cache) and runtime overhead are not counted, so leave some headroom below
 your real RAM/VRAM limit. A model whose estimate alone exceeds `max_memory` is
 still started (after evicting everything else) rather than refused.
+
+### Host memory check
+
+On Linux, drove refuses to start a GGUF model when the weights it must keep in
+host RAM, plus 2 GiB, exceed the memory that is available. Otherwise the start
+runs for a minute or more until the system kills the model, often along with
+other programs. The error says how much memory is needed, how much is available,
+and which programs use the most, by name.
+
+- Only weights that `llama-server` reads into its own memory count: `load_mode`
+  set to `none`, `dio` or `mlock`, or locked with `mmap+mlock` or `mlock = true`
+  when the memory lock limit is unlimited. The default mode maps the file, so
+  Linux can drop those pages, and drove skips the check.
+- The need is a lower bound: experts kept in RAM by `cpu_moe` or `n_cpu_moe`, or
+  whatever exceeds the GPU memory. The KV cache and `cache_ram` are not counted.
+- Free swap counts as available. The check runs after other models were evicted
+  to make room, and is skipped when either number is unknown, or when `--rpc` in
+  `extra_args` puts part of the model on other machines.
+
+To start such a model anyway, run `drove config memory_check false`.
 
 ## Request log retention
 

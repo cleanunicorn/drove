@@ -1124,10 +1124,20 @@ starting over:
   estimate of the tokens saved (that usage scaled by the share of the request text
   removed; until the next reply reports real counts, the meter shows the remaining
   use as a `~` estimate). Compacting again replaces the summary with a new one
-  that covers it. The summary request sends no tool definitions and clips long tool
-  output and arguments, so it fits even when the context is nearly full.
+  that covers it. The summary keeps refusals and blocks that trying again cannot
+  change, quoted under a **Blocked** heading.
+
+  A model on this computer is asked at the end of the conversation itself, with the same
+  tools and reasoning settings, because the server then only has to process the request
+  for the summary and not the whole conversation again. It cannot run a tool there. The
+  reply is limited to about 7,000 tokens, up to 4,000 of them reasoning. If less than
+  about 5,000 tokens are free, the context length is unknown, or that request fails, is
+  cut off or answers with a tool call, chat sends a separate request instead. That one,
+  which other endpoints always get, has no tool definitions and clips long tool output
+  and arguments, so it fits even when the context is nearly full.
 - **`/compact tools`** keeps every message but replaces the output of all except the
-  two most recent tool results with a short placeholder. It makes no model request,
+  two most recent tool results with a short placeholder. The reasoning before the last
+  replaced result is no longer sent either. It makes no model request,
   and it also helps inside a single long turn.
 
 Nothing is lost on disk: the saved session keeps every compacted message, in order,
@@ -1142,8 +1152,8 @@ and pauses queued messages.
 By default, at 80% context use, chat tries to replace older bulky tool results
 with short descriptions. It keeps the latest six results intact and archives
 the originals in the session. Tool calls before the newest replaced result are then
-sent without their reasoning and with long arguments cut short; the session and the
-transcript keep them whole. A local model has to process the prompt again after this,
+sent with long arguments cut short and, to a model on this computer, without their
+reasoning; the session and the transcript keep them whole. A local model has to process the prompt again after this,
 so chat only does it when it frees at least 15% of the context. If that is not
 possible, or the estimated context would still reach 85%, chat requests a summary
 at 85% instead. A lower custom summary threshold also moves
@@ -1176,6 +1186,12 @@ checked during and after replies.
 The threshold checks need an endpoint that reports both token usage and the context
 length; otherwise they do nothing. The same setting applies to
 [headless chat](#headless-chat), which compacts during its run in the same way.
+
+A model on this computer keeps getting its reasoning from earlier turns until older tool
+output is replaced or the conversation is summarised. Removing it as soon as you send a
+new message would save some context, but the server would have to process the previous
+turn again before it could answer. Other endpoints get the reasoning of the current turn
+only.
 
 `/undo` reaches messages a summary replaced: undoing one undoes the compactions made
 since it, newest first, so the conversation and its saved session return to how they

@@ -27,6 +27,9 @@ class ModelLostError(RuntimeError):
     """The model died, or its connection dropped, before the reply was complete."""
 
 
+# What a request ends with when its model, or the server in front of it, went away.
+MODEL_LOST_ERRORS = (ModelLostError, httpx.NetworkError, httpx.RemoteProtocolError)
+
 type Notify = Callable[[str, bool], Awaitable[None]]
 
 
@@ -98,7 +101,7 @@ class Resend:
 
         Errors from a live server never count: rejected requests, failed starts, timeouts.
         """
-        if not isinstance(error, ModelLostError | httpx.NetworkError | httpx.RemoteProtocolError):
+        if not isinstance(error, MODEL_LOST_ERRORS):
             return False
         if isinstance(error, httpx.ConnectError) and not self._reached:
             return False  # never connected: more likely a wrong address than a restart

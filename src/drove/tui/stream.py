@@ -12,11 +12,12 @@ import httpx
 from drove.compaction import RESTATED, outgoing_messages
 from drove.resend import ModelLostError
 from drove.startup_errors import MODEL_LOST_FIELD, MODEL_LOST_HEADER
+from drove.tool_policy import is_local_endpoint
 from drove.tools import TOOL_DEFINITIONS
 
 # UI-only metadata recorded on saved messages (assistant model/stopped/thinking, user
 # file snapshot id, the restated mark on a user message carried past a mid-turn
-# summary); never forwarded to the endpoint. Active-turn thinking is mapped to
+# summary); never forwarded to the endpoint. Thinking is mapped to
 # reasoning_content and a compaction summary is joined into content by outgoing_messages().
 _LOCAL_MESSAGE_KEYS = frozenset(
     {"stopped", "model", "summary", "snapshot", "typed", "thinking", "automated_check", RESTATED}
@@ -128,7 +129,7 @@ async def stream_chat_events(
         "model": model,
         "messages": [
             {k: v for k, v in msg.items() if k not in _LOCAL_MESSAGE_KEYS}
-            for msg in outgoing_messages(messages)
+            for msg in outgoing_messages(messages, keep_reasoning=is_local_endpoint(base_url))
         ],
         "stream": True,
         "stream_options": {"include_usage": True},

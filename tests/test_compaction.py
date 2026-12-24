@@ -172,12 +172,15 @@ def test_second_compaction_replaces_the_summary_and_feeds_the_old_one_in():
 
 
 def test_summary_request_clips_long_tool_output_and_has_no_tools():
-    history = conversation(1) + tool_turn(2, output="y" * 50_000)
+    refusal = "HTTP 403: this device was removed by an administrator"
+    history = conversation(1) + tool_turn(2, output="y" * 50_000 + refusal)
     request = summary_request(history, summary_span(history))
     assert [m["role"] for m in request] == ["system", "user"]
     assert "question 1" in request[1]["content"] and "question 2" in request[1]["content"]
     assert len(request[1]["content"]) < TOOL_RESULT_PREVIEW + 2000
     assert "more characters" in request[1]["content"]
+    # The outcome of a command is at the end of its output.
+    assert refusal in request[1]["content"]
 
 
 def test_drop_tool_outputs_keeps_latest_results_and_pairs():
@@ -757,6 +760,7 @@ async def test_a_small_mask_replaces_a_summary_that_would_not_pay(above):
         try_mask=try_mask,
         above_threshold=lambda: above,
         summarise=summarise,
+        keep_reasoning=True,
     )
     assert compacted is above
     assert shares == ([MIN_AUTO_MASK_SHARE, 0] if above else [MIN_AUTO_MASK_SHARE])
@@ -788,7 +792,8 @@ def test_only_text_that_would_be_written_counts_as_a_copied_placeholder(name, ar
     assert has_elided_argument(name, text) is copied
 
 
-def test_masking_elides_older_arguments_and_reasoning_until_undone():
+@pytest.mark.parametrize("local", [True, False])
+def test_masking_elides_older_arguments_and_reasoning_until_undone(local):
     from drove.compaction import has_elided_argument, mask_old_observations, outgoing_messages
 
     body = "line of code\n" * 200
@@ -799,12 +804,16 @@ def test_masking_elides_older_arguments_and_reasoning_until_undone():
             message["tool_calls"][0]["function"]["arguments"] = json.dumps(
                 {"path": "a.py", "edits": [{"new_string": body}]}
             )
-    before = outgoing_messages(history)
-    result, saved = mask_old_observations(history)
+    before = outgoing_messages(history, keep_reasoning=local)
+    result, saved = mask_old_observations(history, keep_reasoning=local)
 
-    sent = [m for m in outgoing_messages(result.history) if m["role"] == "assistant"]
+    def send(messages: list[dict]) -> list[dict]:
+        return outgoing_messages(messages, keep_reasoning=local)
+
+    sent = [m for m in send(result.history) if m["role"] == "assistant"]
     for old in sent[:2]:
-        assert "reasoning_content" not in old
+        # DeepSeek rejects a turn that is still running without all of its reasoning.
+        assert ("reasoning_content" in old) is not local
         arguments = old["tool_calls"][0]["function"]["arguments"]
         assert has_elided_argument("edit_file", arguments)
         parsed = json.loads(arguments)
@@ -819,7 +828,7 @@ def test_masking_elides_older_arguments_and_reasoning_until_undone():
     assert saved > 2 * (len(body) - 300) // 4  # the estimate counts the arguments too
     # New steps do not move the boundary, so the prompt prefix stays the same.
     longer = [*result.history, *tool_turn(9, "y" * 1000)[1:3]]
-    assert outgoing_messages(longer)[: len(history)] == outgoing_messages(result.history)
+    assert send(longer)[: len(history)] == send(result.history)
 
     record = {"kind": "tools", "messages": result.archived}
     assert outgoing_messages(revert_compaction(result.history, record, None)) == before

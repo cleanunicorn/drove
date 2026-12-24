@@ -44,6 +44,8 @@ MIN_MASKABLE_OBSERVATION_CHARS = 300
 # Per-item character budget in the summary request, so a context that is already
 # nearly full does not overflow again while being summarised.
 TOOL_RESULT_PREVIEW = 2000
+# The part of it taken from the end of the output, where the outcome of a command is.
+TOOL_RESULT_TAIL = 500
 TOOL_ARGUMENTS_PREVIEW = 500
 # Characters per token used to estimate tool output the endpoint has not counted yet.
 CHARS_PER_TOKEN = 4
@@ -70,14 +72,46 @@ _ELIDED_ARGUMENT = re.compile(r"\[[\d,]+ characters left out of context\]")
 # Marks the copy of a turn's user message carried after a mid-turn summary; the
 # original is archived, so exports and replays of the full conversation skip it.
 RESTATED = "restated"
+_SUMMARY_RULES = (
+    "Keep the user's goals and constraints, decisions made, facts learned, file "
+    "paths, commands, code identifiers, errors, what has been done so far, and the "
+    "open tasks and next step. Keep every refusal that trying again cannot change, such "
+    "as something the user ruled out, a permission denied for good, or a block only "
+    "another person can lift: quote its message exactly and say what it rules out. "
+    "Omit pleasantries and anything superseded. Write "
+    "concise Markdown, under 800 words, and reply with the summary only. Use headings "
+    "Goal, Constraints, Changes, Verification, Blocked (if anything is), and Next steps."
+)
 SUMMARY_INSTRUCTIONS = (
     "You compress chat transcripts. The summary you write replaces the whole "
     "conversation: the assistant continues from it alone, possibly in the middle of a "
-    "task. Keep the user's goals and constraints, decisions made, facts learned, file "
-    "paths, commands, code identifiers, errors, what has been done so far, and the "
-    "open tasks and next step. Omit pleasantries and anything superseded. Write "
-    "concise Markdown, under 800 words, and reply with the summary only. "
-    "Use headings Goal, Constraints, Changes, Verification, and Next steps."
+    f"task. {_SUMMARY_RULES}"
+)
+# The same request as the last message of the conversation itself, see cached_summary_options().
+SUMMARY_PROMPT = (
+    "[Context limit] Stop working on the task here: do not continue it, and do not call "
+    "any tool. Write a summary of the whole conversation above, including any earlier "
+    "summary in the system message. It replaces the conversation: you will continue from "
+    "it alone, possibly in the middle of the task. The rest of the system message stays, "
+    f"so do not repeat it. {_SUMMARY_RULES}"
+)
+# Room for the reply to SUMMARY_PROMPT. The conversation nearly fills the window by then, so
+# the reply needs a cap. Summaries measured on real sessions had up to 2,400 tokens of text,
+# after anything from 600 to 9,600 tokens of reasoning.
+SUMMARY_TEXT_TOKENS = 3072
+SUMMARY_REASONING_TOKENS = 4096
+MIN_SUMMARY_REASONING_TOKENS = 1024
+# For the prompt itself, the template around it, and an estimate that is a little too low.
+SUMMARY_MARGIN_TOKENS = 768
+# A tool call written as text, which is what llama-server returns with tool_choice "none".
+# Taking one for the summary would replace the conversation with it, while rejecting a real
+# summary only costs a second request, so an example of a call in a summary counts too.
+_CALL_TEXT = re.compile(
+    r"<tool_call>\s*[{<]"
+    r"|^[ \t]*(?:<tool_call|<function=|<invoke\b|<\|tool_call|<｜tool|\[TOOL_CALLS\])"
+    r"|^[ \t]*\{\s*\"name\"\s*:\s*\"[^\"]*\"\s*,\s*\"(?:arguments|parameters)\"\s*:"
+    r"|\A\s*\{\s*\"name\"\s*:",
+    re.MULTILINE,
 )
 
 
@@ -188,8 +222,8 @@ def outgoing_message(message: dict[str, Any], *, keep_thinking: bool = False) ->
 
     The summary is joined to the content, and tool calls whose arguments are not a
     JSON object carry ``{}`` instead (the saved message keeps the original). When
-    *keep_thinking* is True (assistant steps inside the active user turn), non-empty
-    saved ``thinking`` is exposed as ``reasoning_content`` so interleaved-thinking
+    *keep_thinking* is True (see :func:`outgoing_messages`), non-empty saved
+    ``thinking`` is exposed as ``reasoning_content`` so interleaved-thinking
     templates retain reasoning continuity and prefix KV-cache alignment.
     """
     message = _without_tool_runs(message)
@@ -208,30 +242,40 @@ def outgoing_message(message: dict[str, Any], *, keep_thinking: bool = False) ->
     return {**message, "content": f"{base}\n\n{block}" if base else block}
 
 
-def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Transform *messages* for an outgoing chat request, keeping active-turn reasoning.
+def outgoing_messages(
+    messages: list[dict[str, Any]], *, keep_reasoning: bool = False
+) -> list[dict[str, Any]]:
+    """Transform *messages* for an outgoing chat request.
 
-    Steps before the newest automatically masked output lose their reasoning and the bulk
-    of their call arguments too. Nothing else moves that boundary, so the prompt prefix
-    changes only when a mask has already invalidated it, and undoing the mask undoes this.
+    With *keep_reasoning*, for local endpoints, the reasoning of every turn is sent. Without
+    it, only that of the active turn is: some remote APIs charge for the rest or reject it, and
+    some reject a turn that lacks part of its own.
+    Dropping it when a turn ends would change the prompt from the start of that turn, and
+    llama-server would have to process all of it again before the next reply.
+
+    Steps before the newest automatically masked output lose the bulk of their call arguments
+    and, with *keep_reasoning*, their reasoning too; before one that /compact tools dropped,
+    only their reasoning. Nothing else moves that boundary, so the prompt prefix changes only when a
+    mask has already invalidated it, and undoing the mask undoes this.
     """
-    last_user = masked_until = -1
+    last_user = masked_until = dropped_until = -1
     for index, msg in enumerate(messages):
         if msg.get("role") == "user" and not msg.get("automated_check"):
             last_user = index
-        elif (
-            msg.get("role") == "tool"
-            and _was_masked(msg)
-            and str(msg.get("content")).startswith(TOOL_OUTPUT_MASKED_PREFIX)
-        ):
-            masked_until = index
+        elif msg.get("role") == "tool" and _was_masked(msg):
+            if msg.get("content") == TOOL_OUTPUT_DROPPED:
+                dropped_until = index
+            elif is_masked_tool_output(msg.get("content")):
+                masked_until = index
+    if keep_reasoning:
+        reasoning_after = max(masked_until, dropped_until)
+    else:
+        reasoning_after = last_user if last_user >= 0 else len(messages)
     outgoing = []
     visible: set[str] = set()
     for index, msg in enumerate(messages):
         elided = index < masked_until
-        item = outgoing_message(
-            msg, keep_thinking=last_user >= 0 and index > last_user and not elided
-        )
+        item = outgoing_message(msg, keep_thinking=index > reasoning_after)
         if elided and isinstance(calls := item.get("tool_calls"), list):
             item["tool_calls"] = [_elided_call(call) for call in calls]
         if msg.get("role") == "user" and not msg.get("automated_check"):
@@ -260,7 +304,7 @@ def _prompt_result(
         else:
             visible.add(key)
     if preview is not None:
-        content = _clip(content, preview)
+        content = _clip(content, preview, tail=TOOL_RESULT_TAIL)
     return content + notice
 
 
@@ -449,20 +493,24 @@ _LOCAL_ONLY_KEYS = frozenset(
 )
 
 
-def outgoing_payload_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def outgoing_payload_messages(
+    messages: list[dict[str, Any]], *, keep_reasoning: bool = False
+) -> list[dict[str, Any]]:
     """Outgoing message dicts stripped of local-only persistence metadata."""
     return [
         {k: v for k, v in msg.items() if k not in _LOCAL_ONLY_KEYS}
-        for msg in outgoing_messages(messages)
+        for msg in outgoing_messages(messages, keep_reasoning=keep_reasoning)
     ]
 
 
-def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
+def worth_summarising(
+    history: list[dict[str, Any]], span: slice, *, keep_reasoning: bool = False
+) -> bool:
     """Whether ``history[span]`` holds enough of the text for a mid-turn summary to pay.
 
     When the kept tool call dominates, summarising after every call gains little.
     """
-    outgoing = outgoing_payload_messages(history)
+    outgoing = outgoing_payload_messages(history, keep_reasoning=keep_reasoning)
 
     def chars(messages: list[dict[str, Any]]) -> int:
         return len(json.dumps(messages, ensure_ascii=False))
@@ -471,10 +519,11 @@ def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
     return total > 0 and chars(outgoing[span]) >= MIN_SUMMARY_SHARE * total
 
 
-def _clip(text: str, limit: int) -> str:
+def _clip(text: str, limit: int, *, tail: int = 0) -> str:
     if len(text) <= limit:
         return text
-    return f"{text[:limit]}… [{len(text) - limit:,} more characters]"
+    clipped = f"{text[: limit - tail]}… [{len(text) - limit:,} more characters]"
+    return f"{clipped}\n{text[-tail:]}" if tail else clipped
 
 
 def render_transcript(messages: list[dict[str, Any]], previous_summary: str | None) -> str:
@@ -514,6 +563,54 @@ def summary_request(history: list[dict[str, Any]], span: slice) -> list[dict[str
         {"role": "system", "content": SUMMARY_INSTRUCTIONS},
         {"role": "user", "content": f"Summarise this conversation:\n\n{transcript}"},
     ]
+
+
+def cached_summary_options(
+    history: list[dict[str, Any]], used: int | None, total: int | None, model: str
+) -> dict[str, Any] | None:
+    """Request fields for a summary that continues the prompt the server has cached, or None.
+
+    llama-server reuses only the unchanged start of a prompt. :func:`summary_request` has
+    another system message and no tools, so all of it is new. Sending the conversation as it
+    is, followed by :data:`SUMMARY_PROMPT`, leaves only that message to process. The tools
+    have to stay, because templates render them first; ``tool_choice`` changes how
+    llama-server reads the reply, not the prompt. The reasoning budget acts on sampling, so
+    it does not change the prompt either.
+
+    None when the reply may not fit after *used* tokens and the pending tool results, when
+    either size is unknown, or when *model* did not write the last reply and so has nothing
+    cached. Ask with :func:`summary_request` then.
+    """
+    if used is None or total is None:
+        return None
+    last = next((m for m in reversed(history) if m.get("role") == "assistant"), None)
+    if last is None or last.get("model", model) != model:
+        return None
+    pending = pending_tokens(history)
+    # Code and logs often take more tokens than the estimate.
+    room = total - used - pending - pending // 4 - SUMMARY_MARGIN_TOKENS
+    reasoning = min(SUMMARY_REASONING_TOKENS, room - SUMMARY_TEXT_TOKENS)
+    if reasoning < MIN_SUMMARY_REASONING_TOKENS:
+        return None
+    return {
+        "tool_choice": "none",
+        "max_tokens": SUMMARY_TEXT_TOKENS + reasoning,
+        "reasoning_budget_tokens": reasoning,
+    }
+
+
+def with_summary_prompt(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """*messages* followed by :data:`SUMMARY_PROMPT`.
+
+    It is marked as automated because it is not a new user turn, which could change how
+    the turn before it is sent.
+    """
+    return [*messages, {"role": "user", "content": SUMMARY_PROMPT, "automated_check": True}]
+
+
+def is_tool_call_text(reply: str) -> bool:
+    """Whether *reply* contains a tool call written out as text."""
+    return _CALL_TEXT.search(reply) is not None
 
 
 def apply_summary(
@@ -599,6 +696,8 @@ def mask_old_observations(
     history: list[dict[str, Any]],
     keep_results: int = KEEP_RECENT_OBSERVATIONS,
     min_chars: int = MIN_MASKABLE_OBSERVATION_CHARS,
+    *,
+    keep_reasoning: bool = False,
 ) -> tuple[Compaction, int]:
     """Replace bulky tool outputs older than *keep_results* with 1-line breadcrumbs.
 
@@ -646,14 +745,15 @@ def mask_old_observations(
         return Compaction(rewritten, archived), 0
     # Compare whole requests: masking also elides older arguments and reasoning, and may
     # expand a later reference to a masked read back to full text.
-    saved = max(0, _payload_chars(history) - _payload_chars(rewritten))
+    before = _payload_chars(history, keep_reasoning)
+    saved = max(0, before - _payload_chars(rewritten, keep_reasoning))
     return Compaction(rewritten, archived), saved // CHARS_PER_TOKEN
 
 
-def _payload_chars(history: list[dict[str, Any]]) -> int:
+def _payload_chars(history: list[dict[str, Any]], keep_reasoning: bool) -> int:
     """Characters of *history* that vary with masking, as the endpoint sees them."""
     total = 0
-    for message in outgoing_messages(history):
+    for message in outgoing_messages(history, keep_reasoning=keep_reasoning):
         total += len(content_text(message.get("content")))
         total += len(message.get("reasoning_content") or "")
         for call in message.get("tool_calls") or []:
@@ -668,6 +768,7 @@ def automatic_mask(
     summary_threshold: float,
     *,
     min_share: float = MIN_AUTO_MASK_SHARE,
+    keep_reasoning: bool = False,
 ) -> Compaction | None:
     """Mask older outputs when that frees *min_share* of the context and avoids a summary."""
     if used is None or total is None or total <= 0:
@@ -677,7 +778,7 @@ def automatic_mask(
     if current < mask_limit:
         return None
     summary_limit = threshold_tokens(total, summary_threshold)
-    masked, saved = mask_old_observations(history)
+    masked, saved = mask_old_observations(history, keep_reasoning=keep_reasoning)
     if saved < max(1, int(min_share * total)) or current - saved >= summary_limit:
         # Too little to be worth processing the prompt again, or not enough to stay below
         # the summary limit. Below that limit carry on as is; past it, summarise.

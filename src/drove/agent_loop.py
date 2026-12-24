@@ -7,9 +7,12 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from uuid import uuid4
+
+import httpx
 
 from drove.chat_images import payload_messages, referenced_assets
 from drove.chat_models import fetch_context_length
@@ -19,18 +22,21 @@ from drove.compaction import (
     Compaction,
     apply_summary,
     automatic_mask,
+    cached_summary_options,
     drop_tool_outputs,
     has_elided_argument,
+    is_tool_call_text,
     masking_threshold,
     past_threshold,
     pending_tokens,
     summary_request,
     summary_span,
     turn_summary_span,
+    with_summary_prompt,
     worth_summarising,
 )
 from drove.progress import TurnProgress, adaptive_options
-from drove.resend import Resend
+from drove.resend import MODEL_LOST_ERRORS, Resend
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.snapshots import SnapshotStore
 from drove.tool_policy import (
@@ -338,15 +344,23 @@ class AgentLoop:
             payload_messages, messages, lambda asset: read_asset(sessions_dir, session, asset)
         )
 
-    async def _stream(self, *, allow_tools: bool = True) -> dict[int, Call]:
-        messages = await self.prepare_messages(
+    async def _messages(self) -> list[dict[str, Any]]:
+        return await self.prepare_messages(
             self.history, self.plan_mode, self.session, self.run.sessions_dir
         )
+
+    def _options(self) -> dict[str, Any]:
+        """The reasoning and tool fields of the next ordinary request."""
         options = adaptive_options(self.run.model, self.history, dict(self.request_options))
+        if not self.plan_mode and self.external and self.external.definitions:
+            options["tools"] = [*TOOL_DEFINITIONS, *self.external.definitions]
+        return options
+
+    async def _stream(self, *, allow_tools: bool = True) -> dict[int, Call]:
+        messages = await self._messages()
+        options = self._options()
         if not allow_tools:
             options.pop("tools", None)
-        elif not self.plan_mode and self.external and self.external.definitions:
-            options["tools"] = [*TOOL_DEFINITIONS, *self.external.definitions]
         stream = self.stream(
             base_url=self.run.base_url,
             model=self.run.model,
@@ -625,6 +639,7 @@ class AgentLoop:
             self.context_length,
             self.run.auto_compact_threshold,
             min_share=min_share,
+            keep_reasoning=not self.policy.remote_endpoint,
         )
         if masked is None:
             return False
@@ -641,6 +656,7 @@ class AgentLoop:
         try_mask: Callable[[float], Awaitable[bool]],
         above_threshold: Callable[[], bool],
         summarise: Callable[[slice, int | None], Awaitable[bool]],
+        keep_reasoning: bool,
     ) -> bool:
         """Prefer local masking. On overflow include the last tool batch in the summary."""
         if not forced:
@@ -649,7 +665,9 @@ class AgentLoop:
             if not above_threshold():
                 return False
         cut = turn_summary_span(history, keep_latest=not forced)
-        if cut is None or not (forced or worth_summarising(history, cut.span)):
+        if cut is None or not (
+            forced or worth_summarising(history, cut.span, keep_reasoning=keep_reasoning)
+        ):
             # The latest calls fill the context. Free what little there is rather than let
             # the next request overflow, which would summarise those calls away too.
             return not forced and await try_mask(0)
@@ -666,12 +684,15 @@ class AgentLoop:
                 self.context_length,
                 self.run.auto_compact_threshold,
             ),
-            summarise=self._summarise_turn,
+            summarise=partial(self._summarise_turn, overflowed=forced),
+            keep_reasoning=not self.policy.remote_endpoint,
         )
 
-    async def _summarise_turn(self, span: slice, carried: int | None) -> bool:
+    async def _summarise_turn(
+        self, span: slice, carried: int | None, *, overflowed: bool = False
+    ) -> bool:
         try:
-            result, summary = await self._summarise(span, carried)
+            result, summary = await self._summarise(span, carried, overflowed=overflowed)
         except Exception as exc:
             return self._compact_failed(f"Could not compact: {_chat_error(exc, self.run.base_url)}")
         count = self._archive(result, summary)
@@ -700,29 +721,92 @@ class AgentLoop:
                 set_context(event["context_length"])
             elif event["kind"] == "stop_reason":
                 raise ValueError("The model could not finish the summary.")
+            elif event["kind"] == "tool_call":
+                raise ValueError("The model called a tool instead of writing the summary.")
             elif event["kind"] == "content":
                 chunks.append(event["chunk"])
         return "".join(chunks).strip()
 
-    async def _summarise(self, span: slice, carried: int | None = None) -> tuple[Compaction, str]:
-        self.out.progress("compacting the conversation")
-        options = {k: v for k, v in self.request_options.items() if k != "tools"}
+    @staticmethod
+    async def write_summary(
+        history: list[dict[str, Any]],
+        span: slice,
+        cached_options: dict[str, Any] | None,
+        *,
+        messages: Callable[[], Awaitable[list[dict[str, Any]]]],
+        stream: Callable[..., Any],
+        set_context: Callable[[int], None],
+        resend: Resend,
+    ) -> str:
+        """The model's summary of ``history[span]``; empty if it wrote nothing.
+
+        With *cached_options* (see :func:`cached_summary_options`) it is first asked for at
+        the end of the ordinary request *messages*, which the server has cached. If that does
+        not produce a complete summary, the separate request does: it is shorter, because
+        long items are clipped, and has no tools to call.
+        """
 
         async def request() -> str:
-            stream = self.stream(
-                base_url=self.run.base_url,
-                model=self.run.model,
-                messages=summary_request(self.history, span),
-                api_key=self.run.api_key,
-                tools=False,
-                **({"request_options": options} if options else {}),
-            )
-            async with aclosing(stream) as events:
-                return await self.collect_summary(
-                    events, lambda size: setattr(self, "context_length", size)
-                )
+            nonlocal cached_options
+            if cached_options is not None:
+                # Once only: a model that died takes its cache with it.
+                options, cached_options = cached_options, None
+                try:
+                    ordinary = with_summary_prompt(await messages())
+                    async with aclosing(stream(ordinary, cached_options=options)) as events:
+                        summary = await AgentLoop.collect_summary(events, set_context)
+                except MODEL_LOST_ERRORS:
+                    raise  # resent below, in the shorter form
+                except httpx.HTTPError, RuntimeError, ValueError:
+                    # Rejected, for example as too long, or cut off, or a tool call. A
+                    # timeout too: the shorter request may still get through.
+                    pass
+                else:
+                    if summary and not is_tool_call_text(summary):
+                        return summary
+            async with aclosing(stream(summary_request(history, span))) as events:
+                return await AgentLoop.collect_summary(events, set_context)
 
-        summary = await self.resend.run(request)
+        return await resend.run(request)
+
+    def _stream_summary(
+        self, messages: list[dict[str, Any]], cached_options: dict[str, Any] | None = None
+    ) -> Any:
+        if cached_options is None:
+            options = {k: v for k, v in self.request_options.items() if k != "tools"}
+        else:
+            options = self._options() | cached_options
+        return self.stream(
+            base_url=self.run.base_url,
+            model=self.run.model,
+            messages=messages,
+            api_key=self.run.api_key,
+            **({"tools": False} if cached_options is None else {}),
+            **({"request_options": options} if options else {}),
+        )
+
+    async def _summarise(
+        self, span: slice, carried: int | None = None, *, overflowed: bool = False
+    ) -> tuple[Compaction, str]:
+        self.out.progress("compacting the conversation")
+        cached_options = None
+        if not overflowed and not self.policy.remote_endpoint:
+            used = _context_used(self.last_usage)
+            cached_options = cached_summary_options(
+                self.history,
+                used if used is not None else self.session.context_tokens,
+                self.context_length,
+                self.run.model,
+            )
+        summary = await self.write_summary(
+            self.history,
+            span,
+            cached_options,
+            messages=self._messages,
+            stream=self._stream_summary,
+            set_context=lambda size: setattr(self, "context_length", size),
+            resend=self.resend,
+        )
         if not summary:
             raise ValueError("The model returned an empty summary.")
         return apply_summary(self.history, span, summary, carried), summary

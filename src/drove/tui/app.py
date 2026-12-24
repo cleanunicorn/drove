@@ -13,6 +13,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
@@ -56,13 +57,13 @@ from drove.compaction import (
     CompactionKind,
     apply_summary,
     automatic_mask,
+    cached_summary_options,
     drop_tool_outputs,
     masking_threshold,
     outgoing_payload_messages,
     past_threshold,
     pending_tokens,
     revert_compaction,
-    summary_request,
     summary_span,
     threshold_tokens,
 )
@@ -368,9 +369,10 @@ def _output_tail(output: str) -> str:
     return shown
 
 
-def _request_chars(history: list[dict[str, Any]]) -> int:
+def _request_chars(history: list[dict[str, Any]], *, keep_reasoning: bool) -> int:
     """Characters *history* adds to a request, to scale and extend token estimates."""
-    return len(json.dumps(outgoing_payload_messages(history), ensure_ascii=False))
+    sent = outgoing_payload_messages(history, keep_reasoning=keep_reasoning)
+    return len(json.dumps(sent, ensure_ascii=False))
 
 
 class Draft(Protocol):
@@ -1572,7 +1574,7 @@ class ChatApp:
         previous = self._session.name
         self.is_generating = True
         try:
-            result = await self._run_summary(title_request(self._history), self._model, title=True)
+            result = await self._run_summary(self._collect_title(), _TITLING)
             if result is None:
                 await self._show_note("Title generation stopped.")
             elif self._session.name != previous:
@@ -3264,22 +3266,30 @@ class ChatApp:
         self,
         messages: list[dict[str, Any]],
         model: str | None = None,
+        cached_options: dict[str, Any] | None = None,
     ) -> AsyncGenerator[dict[str, Any]]:
         """Stream a summary or title without tool definitions.
 
         *model* is the running turn's model inside a turn (asking another model could
-        evict the loaded one); the active model otherwise.
+        evict the loaded one); the active model otherwise. *cached_options* are for a
+        summary at the end of the conversation: tools and reasoning fields then match
+        an ordinary request, which keeps the prompt the server has cached.
         """
         import drove.tui as _tui
+        from drove.progress import adaptive_options
 
+        active_model = model or self._model
+        options = self._reasoning_options(active_model)
+        if cached_options is not None:
+            options = adaptive_options(active_model, messages[:-1], options) | cached_options
         async for event in stream_chat_events(
             base_url=self._base_url,
-            model=model or self._model,
+            model=active_model,
             messages=messages,
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
-            tools=False,
-            request_options=self._reasoning_options(model or self._model),
+            tools=cached_options is not None,
+            request_options=options,
             report_completion=True,
         ):
             yield event
@@ -3301,21 +3311,32 @@ class ChatApp:
             else self._auto_compact_threshold,
         )
 
+    async def _collect_title(self) -> str:
+        request = title_request(self._history)
+        async with aclosing(self._stream_summary(request, self._model)) as stream:
+            return await collect_title(stream)
+
     async def _collect_summary(
-        self, request: list[dict[str, Any]], model: str | None, *, title: bool
+        self,
+        history: list[dict[str, Any]],
+        span: slice,
+        model: str | None,
+        cached_options: dict[str, Any] | None,
     ) -> str:
         from drove.agent_loop import AgentLoop
 
-        if title:
-            async with aclosing(self._stream_summary(request, model)) as stream:
-                return await collect_title(stream)
-
-        async def summarise() -> str:
-            async with aclosing(self._stream_summary(request, model)) as stream:
-                return await AgentLoop.collect_summary(stream, self._set_context_length)
-
         session = self._turn.session if self._turn is not None else self._session
-        return await self._resend_for(session).run(summarise)
+        return await AgentLoop.write_summary(
+            history,
+            span,
+            cached_options,
+            messages=lambda: AgentLoop.prepare_messages(
+                history, self._plan_mode, session, self._sessions_dir
+            ),
+            stream=partial(self._stream_summary, model=model),
+            set_context=self._set_context_length,
+            resend=self._resend_for(session),
+        )
 
     def _resend_for(self, session: Session) -> Resend:
         """The resends of one conversation, kept while others are open in this chat."""
@@ -3327,15 +3348,10 @@ class ChatApp:
             self._resends[session.id] = Resend(notify)
         return self._resends[session.id]
 
-    async def _run_summary(
-        self, request: list[dict[str, Any]], model: str | None, *, title: bool = False
-    ) -> str | None:
+    async def _run_summary(self, request: Coroutine[Any, Any, str], name: str) -> str | None:
         """Run a tool-free request that Esc can stop without cancelling the chat worker."""
         self._summary_stopped = False
-        task = asyncio.create_task(
-            self._collect_summary(request, model, title=title),
-            name=_TITLING if title else COMPACTING,
-        )
+        task = asyncio.create_task(request, name=name)
         self._summary_task = task
         self._update_status()
         try:
@@ -3354,14 +3370,24 @@ class ChatApp:
         model: str | None = None,
         *,
         in_turn: bool = False,
+        overflowed: bool = False,
     ) -> str | None:
         """The model's summary of ``history[span]``, or None when it failed or was stopped.
 
         Esc cancels the request (``_summary_stopped`` then tells why). A failure
         between turns pauses queued messages; inside a turn the reply carries on.
         """
+        cached_options = None
+        # Since a compaction without a reply after it, the server has another prompt cached.
+        compacted = self._context_is_estimate() and not self._resumed_estimate
+        if not (overflowed or compacted or self._remote_endpoint):
+            cached_options = cached_summary_options(
+                history, self._context_shown(), self._context_length, model or self._model
+            )
         try:
-            summary = await self._run_summary(summary_request(history, span), model)
+            summary = await self._run_summary(
+                self._collect_summary(history, span, model, cached_options), COMPACTING
+            )
         except Exception as error:
             reason = f"Could not compact: {_chat_error(error, self._endpoint)}"
             if in_turn:
@@ -3445,6 +3471,7 @@ class ChatApp:
             self._context_length,
             self._auto_compact_threshold,
             min_share=min_share,
+            keep_reasoning=not self._remote_endpoint,
         )
         if masked is None:
             return False
@@ -3481,7 +3508,7 @@ class ChatApp:
             # /undo restores files from the original once the compaction is undone.
             await self._await_snapshot(turn)
             summary = await self._request_summary(
-                turn.history, span, turn.model or self._model, in_turn=True
+                turn.history, span, turn.model or self._model, in_turn=True, overflowed=forced
             )
             self._update_status()
             if summary is None:
@@ -3510,6 +3537,7 @@ class ChatApp:
             try_mask=mask,
             above_threshold=lambda: self._should_auto_compact(pending=pending_tokens(turn.history)),
             summarise=summarise,
+            keep_reasoning=not self._remote_endpoint,
         )
 
     def _estimate_compaction(self, new_history: list[dict[str, Any]]) -> tuple[int, int] | None:
@@ -3519,7 +3547,8 @@ class ChatApp:
         *new_history* keeps; real token counts arrive with the next reply. Without a
         report since an earlier compaction or a resume, that estimate is the base.
         """
-        before = _request_chars(self._history)
+        size = partial(_request_chars, keep_reasoning=not self._remote_endpoint)
+        before = size(self._history)
         used = _context_used(self._last_usage)
         if used is not None:
             # Tool results appended since that report are in the history too.
@@ -3530,7 +3559,7 @@ class ChatApp:
             used = self._context_estimate + grown // CHARS_PER_TOKEN
         if used is None:
             return None
-        after = round(used * _request_chars(new_history) / before) if before else used
+        after = round(used * size(new_history) / before) if before else used
         return used, min(used, after)
 
     def _usage_cost(self, usage: dict[str, Any], model: str | None = None) -> float | None:
@@ -3549,7 +3578,11 @@ class ChatApp:
     def _set_context_estimate(self, tokens: int | None) -> None:
         self._resumed_estimate = False
         self._context_estimate = tokens
-        self._context_estimate_chars = _request_chars(self._history) if tokens is not None else 0
+        self._context_estimate_chars = (
+            _request_chars(self._history, keep_reasoning=not self._remote_endpoint)
+            if tokens is not None
+            else 0
+        )
 
     def _restore_context_estimate(self) -> None:
         """Show a resumed session's saved context use, plus tool output it ends with."""

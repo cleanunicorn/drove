@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -37,7 +38,7 @@ from drove.backend import (
     detect_backend,
     infer_asr_model_type,
 )
-from drove.config import Config
+from drove.config import DEFAULT_PROMPT_CACHE_DIR, Config
 from drove.gguf import gguf_shard_paths, inspect_gguf_model, uses_sliding_window_attention
 from drove.hardware import (
     HardwareProfile,
@@ -103,6 +104,7 @@ _MLX_CACHE_GLOB = "mlx-cache.*"
 _MLX_CACHE_TMP_GLOB = ".mlx-cache.*.tmp.safetensors"
 _PROMPT_CACHE_FILE_RE = re.compile(r"^slot-(\d+)\.bin$")
 _PROMPT_CACHE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_PROMPT_CACHE_SLUG_RE = re.compile(r"-[0-9a-f]{8}$")
 
 
 def _prompt_cache_slug(model_name: str) -> str:
@@ -115,6 +117,16 @@ def _prompt_cache_slug(model_name: str) -> str:
     safe = _PROMPT_CACHE_UNSAFE_RE.sub("_", model_name).strip("_") or "model"
     digest = hashlib.sha256(model_name.encode()).hexdigest()[:8]
     return f"{safe}-{digest}"
+
+
+def _make_private(path: Path, mode: int) -> None:
+    """Give *path* the owner-only *mode* if this user owns it and others have access."""
+    try:
+        info = path.lstat()
+        if not stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077:
+            path.chmod(mode)
+    except OSError as e:
+        logger.debug("Could not make %s private: %s", path, e)
 
 
 def _check_draft_backend(backend: str, draft_path: Path, draft_ref: str) -> None:
@@ -398,6 +410,8 @@ class ServerManager:
         # Models spawned but not yet ready (healthy and cache restored). Each
         # event fires when that start settles: ready, failed, or stopped.
         self._starting: dict[str, asyncio.Event] = {}
+        # Models waiting for others to be evicted, whose saved prompt cache is needed next.
+        self._incoming: set[str] = set()
         # (path, mtime) → whether that GGUF uses sliding-window attention.
         self._swa_cache: dict[tuple[str, float], bool | None] = {}
         self._tuning_cache: dict[_TuningKey, ModelTuningRecommendation | None] = {}
@@ -680,7 +694,11 @@ class ServerManager:
         if backend == BACKEND_LLAMA:
             self._llama_binary(model_cfg)
         incoming_bytes = _estimate_model_memory(model_path, model_cfg, self._config.models_dir)
-        await self._evict_if_needed(incoming_bytes, model_name=model_name)
+        self._incoming.add(model_name)
+        try:
+            await self._evict_if_needed(incoming_bytes, model_name=model_name)
+        finally:
+            self._incoming.discard(model_name)
         # Eviction may have released the lock to drain a busy model, and a
         # concurrent request for this model may have started it meanwhile.
         if model_name in self._starting:
@@ -1666,7 +1684,9 @@ class ServerManager:
     # ``prompt_cache`` enabled, each slot's KV cache is written to disk before
     # the process is stopped and restored right after the next one is healthy,
     # so a woken model does not re-process a prompt it already saw. Cache files
-    # older than ``prompt_cache_ttl_seconds`` are discarded before startup.
+    # older than ``prompt_cache_ttl_seconds`` are discarded, and then the oldest ones
+    # until the rest fit ``prompt_cache_max_size``. They hold conversation text, so
+    # only their owner can read them.
     #
     # None of this is load-bearing: every failure path degrades to "no cache".
 
@@ -1675,7 +1695,7 @@ class ServerManager:
         return self._config.prompt_cache_dir / _prompt_cache_slug(model_name)
 
     def _prepare_prompt_cache_dir(self, model_name: str) -> Path | None:
-        """Create the model's slot-cache directory and drop expired files.
+        """Create the model's slot-cache directory and discard what is past the limits.
 
         Returns None when the prompt cache is disabled or the directory cannot
         be created, in which case ``--slot-save-path`` is not passed at all.
@@ -1684,11 +1704,14 @@ class ServerManager:
             return None
         cache_dir = self._prompt_cache_dir_for(model_name)
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            # The modes apply only to directories created here.
+            cache_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            cache_dir.mkdir(mode=0o700, exist_ok=True)
         except OSError as e:
             logger.warning("Prompt cache disabled for model=%s: %s", model_name, e)
             return None
-        self._prune_expired(cache_dir)
+        _make_private(cache_dir, 0o700)  # one made by an earlier version is not
+        self.prune_prompt_cache(keep=cache_dir)
         return cache_dir
 
     def _prune_expired(self, cache_dir: Path) -> None:
@@ -1705,8 +1728,11 @@ class ServerManager:
         ttl = self._config.prompt_cache_ttl_seconds
         if ttl <= 0:
             return
-        candidates = [*cache_dir.glob(_PROMPT_CACHE_GLOB), *cache_dir.glob(_MLX_CACHE_GLOB)]
-        self._unlink_older_than(candidates, now - ttl, "expired")
+        self._unlink_older_than(self._cache_files(cache_dir), now - ttl, "expired")
+
+    @staticmethod
+    def _cache_files(cache_dir: Path) -> list[Path]:
+        return [*cache_dir.glob(_PROMPT_CACHE_GLOB), *cache_dir.glob(_MLX_CACHE_GLOB)]
 
     @staticmethod
     def _unlink_older_than(paths: Iterable[Path], cutoff: float, reason: str) -> None:
@@ -1718,16 +1744,59 @@ class ServerManager:
             except OSError:
                 continue
 
-    def prune_prompt_cache(self) -> None:
-        """Drop expired slot caches for every model. Safe to call at any time."""
+    def prune_prompt_cache(self, *, keep: Path | None = None) -> None:
+        """Drop caches of every model that are past the age or the total size limit.
+
+        The size limit spares *keep*, the directory of a model whose files were just
+        written or are about to be restored, and models about to start. Models being
+        started are left alone, so this is safe to call at any time.
+        """
         if not self._config.prompt_cache:
             return
         root = self._config.prompt_cache_dir
-        if not root.is_dir():
+        if root == DEFAULT_PROMPT_CACHE_DIR:
+            # Any other directory is the user's, and may be shared on purpose.
+            _make_private(root, 0o700)
+        restoring = {self._prompt_cache_dir_for(name) for name in self._starting}
+        spared = {keep, *restoring, *map(self._prompt_cache_dir_for, self._incoming)}
+        try:
+            # Only names made by _prompt_cache_slug: the directory may hold other data.
+            cache_dirs = [
+                path
+                for path in root.iterdir()
+                if _PROMPT_CACHE_SLUG_RE.search(path.name) and path.is_dir()
+            ]
+        except OSError:
             return
-        for cache_dir in root.iterdir():
-            if cache_dir.is_dir():
+        files: list[tuple[float, int, Path]] = []
+        for cache_dir in cache_dirs:
+            if cache_dir not in restoring:
                 self._prune_expired(cache_dir)
+            cache_files = self._cache_files(cache_dir)
+            if cache_files:
+                # Without any, it may be a folder of the user's, such as "photos-20240101".
+                _make_private(cache_dir, 0o700)
+            for path in cache_files:
+                _make_private(path, 0o600)
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                files.append((info.st_mtime, info.st_size, path))
+
+        limit = self._config.prompt_cache_max_bytes
+        total = sum(size for _, size, _ in files)
+        for _, size, path in sorted(files):
+            if limit <= 0 or total <= limit:
+                return
+            if path.parent in spared:
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            total -= size
+            logger.info("Discarded prompt cache %s to stay below prompt_cache_max_size", path)
 
     async def _detect_sliding_window(self, model_path: Path) -> bool | None:
         """Whether this GGUF uses sliding-window attention (None = could not tell).
@@ -1772,6 +1841,8 @@ class ServerManager:
                         await self._save_slot(client, base, inst.model_name, slot)
         except (httpx.HTTPError, OSError, ValueError) as e:
             logger.warning("Could not save prompt cache for model=%s: %s", inst.model_name, e)
+        # llama-server creates the files with its own mode, and they add to the total.
+        self.prune_prompt_cache(keep=self._prompt_cache_dir_for(inst.model_name))
 
     async def _save_slot(
         self,

@@ -17,6 +17,7 @@ import pytest
 from drove import resend as resend_module
 from drove.acp import Conversation
 from drove.agent_loop import AgentLoop, AgentRun
+from drove.compaction import SUMMARY_PROMPT, summary_span
 from drove.config import Config
 from drove.headless import HeadlessRun, run_headless
 from drove.resend import ModelLostError, Resend
@@ -232,6 +233,28 @@ async def test_explore_subagents_share_the_limit_of_the_chat(
     # The subagent's reply was never shown, so there is nothing to void.
     resends = [e for e in loop.out.events if e["type"] == "resend"]  # type: ignore[attr-defined]
     assert [e["discard"] for e in resends] == [False]
+
+
+async def test_a_model_that_dies_in_a_cached_summary_is_asked_in_the_short_form(
+    tmp_path: Path,
+) -> None:
+    """Its cache died with it, so repeating the whole conversation would only take longer."""
+    script = Script([text("half a summary"), OOM], [text("the gist")])
+    run = AgentRun("http://127.0.0.1:1", "m", "", tmp_path, cwd=tmp_path)  # a local server
+    loop = AgentLoop(run, Recorder(), stream=script)
+    loop.history += [
+        {"role": "user" if n % 2 == 0 else "assistant", "content": f"{n} " + "x" * 4000}
+        for n in range(8)
+    ]
+    loop.context_length = 100_000
+    loop.last_usage = {"prompt_tokens": 9000, "completion_tokens": 10, "total_tokens": 9010}
+    span = summary_span(loop.history)
+    assert span is not None
+    _, summary = await loop._summarise(span)
+    assert summary == "the gist"
+    cached, short = script.requests
+    assert cached[-1]["content"] == SUMMARY_PROMPT and len(cached) == len(loop.history) + 1
+    assert len(short) == 2
 
 
 async def test_a_summary_is_resent(tmp_path: Path) -> None:
@@ -483,5 +506,5 @@ async def test_tui_resends_a_summary_but_not_a_title(
         chat._resends.clear()
         summary.replies = [[OOM], [text("A title")]]
         with pytest.raises(ModelLostError):
-            await chat._collect_summary([], "m", title=True)
+            await chat._collect_title()
         assert len(summary.requests) == 3

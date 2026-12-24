@@ -78,7 +78,8 @@ not the example budget in the next section.
 | `observe_max_age_days` | `30` | Delete observe records older than this many days (`0` = keep forever) |
 | `prompt_cache` | `true` | Persist llama-server KV caches across shutdowns |
 | `prompt_cache_dir` | `~/.local/share/drove/prompt-cache` | KV cache storage |
-| `prompt_cache_ttl_seconds` | `3600` | Cache expiry (`0` = never) |
+| `prompt_cache_ttl_seconds` | `86400` | Cache expiry (`0` = never) |
+| `prompt_cache_max_size` | `"20GB"` | Total size of saved caches; the oldest are deleted first (`"0"` = unlimited) |
 | `prompt_cache_timeout_seconds` | `60` | Timeout per cache save/restore |
 | `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Chat controls](cli.md#chat-controls) |
 | `tui_theme` | `drove` | Theme for chat, pickers and the observer |
@@ -152,7 +153,8 @@ idle_timeout_seconds = 1800
 max_loaded_models = 1
 max_memory = "24GB"
 prompt_cache = true
-prompt_cache_ttl_seconds = 3600
+prompt_cache_ttl_seconds = 86400
+prompt_cache_max_size = "20GB"
 
 [llama_server]
 n_gpu_layers = -1
@@ -302,7 +304,8 @@ This is on by default — set `prompt_cache = false` to turn it off.
 ```toml
 prompt_cache = true                  # default: true
 prompt_cache_dir = "~/.local/share/drove/prompt-cache"
-prompt_cache_ttl_seconds = 3600      # discard cache files older than this; 0 = never expire
+prompt_cache_ttl_seconds = 86400     # discard cache files older than this; 0 = never expire
+prompt_cache_max_size = "20GB"       # discard the oldest files above this total; "0" = no limit
 prompt_cache_timeout_seconds = 60    # max wait for a single save or restore
 ```
 
@@ -326,9 +329,22 @@ model at 2048 context with a 20-token prompt:
 Notes:
 
 - Cache files are large — roughly the KV size of the cached prompt (tens of MB
-  for a short conversation, hundreds for a long one), one file per busy slot per
-  model. The TTL is what keeps the directory bounded; expired files are deleted
-  when drove starts and before each model start.
+  for a short conversation, hundreds for a long one, and 1–3 GB for a long one with
+  a large hybrid model), one file per busy slot per model. Expired files are deleted
+  when drove starts, before each model start and after each save. Then the oldest
+  ones go until the rest fit `prompt_cache_max_size`. The files of the model being
+  started or saved are kept, even if they are larger than the limit on their own.
+- **Privacy:** a cache file contains the text of the last prompt, from `drove chat` or
+  any other client of the API, and the default keeps it on disk for a day so that a
+  conversation resumed after a break starts quickly. Deleting a conversation in the
+  chat does not delete it here. The files and their directories can be read only by
+  the user that runs drove; if you set `prompt_cache_dir` to a directory that already
+  exists, its own permissions are left alone. Set a shorter expiry to keep them for
+  less time, or `prompt_cache = false` to stop saving them. That does not delete files
+  saved before; remove the directory to do so.
+- A `config.toml` written by `drove init` before the default changed still says
+  `prompt_cache_ttl_seconds = 3600`, and that value is used. To get the new one, run
+  `drove config prompt_cache_ttl_seconds 86400`.
 - Restoring only helps when the next prompt shares a prefix with the cached one.
 - A cache file the server refuses — because `ctx_size`, `cache_type_k/v` or the
   slot count changed since it was written — is deleted rather than retried.

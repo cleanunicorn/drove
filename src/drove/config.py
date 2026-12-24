@@ -169,10 +169,13 @@ class Config(BaseSettings):
     auto_tune: bool = False
     # Persist each model's prompt (KV) cache to disk across idle shutdowns, so a
     # woken model does not have to re-process a prompt it already saw. On by
-    # default; the TTL is what keeps the cache directory from growing forever.
+    # default. The files hold conversation text, so the TTL limits how long that stays
+    # on disk; the size limit bounds the directory (0.9-3 GB per long conversation).
     prompt_cache: bool = True
     prompt_cache_dir: Path = DEFAULT_PROMPT_CACHE_DIR
-    prompt_cache_ttl_seconds: int = 3600  # discard cache files older than this; 0 = never expire
+    prompt_cache_ttl_seconds: int = 86400  # discard cache files older than this; 0 = never expire
+    # Total size of all cache files, e.g. "20GB"; the oldest go first; "0" = no limit.
+    prompt_cache_max_size: str = "20GB"
     prompt_cache_timeout_seconds: int = 60  # max wait for a single save/restore call
     llama_server_host: str = "127.0.0.1"
     tui_theme: str = DEFAULT_TUI_THEME
@@ -259,9 +262,9 @@ class Config(BaseSettings):
     def normalize_default_model(cls, value: str | None) -> str | None:
         return value if value is not None and value.strip() else None
 
-    @field_validator("max_memory", mode="before")
+    @field_validator("max_memory", "prompt_cache_max_size", mode="before")
     @classmethod
-    def validate_max_memory(cls, v: Any) -> str:
+    def validate_size(cls, v: Any) -> str:
         text = str(v)
         parse_size(text)  # raises ValueError on invalid input
         return text
@@ -288,6 +291,10 @@ class Config(BaseSettings):
     @property
     def max_memory_bytes(self) -> int:
         return parse_size(self.max_memory)
+
+    @property
+    def prompt_cache_max_bytes(self) -> int:
+        return parse_size(self.prompt_cache_max_size)
 
 
 class _InitOnlySources(BaseSettings):
@@ -514,6 +521,7 @@ def write_default_config(
         "prompt_cache": defaults.prompt_cache,
         "prompt_cache_dir": str(defaults.prompt_cache_dir),
         "prompt_cache_ttl_seconds": defaults.prompt_cache_ttl_seconds,
+        "prompt_cache_max_size": defaults.prompt_cache_max_size,
         "prompt_cache_timeout_seconds": defaults.prompt_cache_timeout_seconds,
         "llama_server_host": defaults.llama_server_host,
         "tui_theme": defaults.tui_theme,

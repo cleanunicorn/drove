@@ -863,6 +863,7 @@ def test_mlx_runtime_reuses_prefix_kv_cache_and_saves_on_close(
     assert metadata is not None
     assert json.loads(metadata["drove_cached_tokens"]) == [1, 2, 3, 4, 100, 5, 6, 100]
     assert cache_file.is_file()
+    assert cache_file.stat().st_mode & 0o777 == 0o600
     assert [p.name for p in tmp_path.iterdir()] == [cache_file.name]
 
     # Fresh runtime restores the saved prompt cache and skips the prefix immediately

@@ -162,7 +162,7 @@ import pathlib, secrets, sys, time
 time.sleep(SECONDS)
 code = f"{sys.argv[1]}-{secrets.token_hex(4)}"
 pathlib.Path(sys.argv[1] + ".txt").write_text(code)
-print("Result", code)
+print("Receipt", code)
 """
 
 
@@ -204,7 +204,8 @@ def live_scenarios(build=75, startup=5, job=40):
             "instance_id": "two-jobs",
             "problem_statement": (
                 "Run 'python3 job.py north' and 'python3 job.py south'. Each takes about 40 "
-                "seconds, and neither needs the other. Reply only with both result codes."
+                "seconds and prints a receipt at the end. Neither needs the other. Reply only "
+                "with both receipts."
             ),
             "files": {"job.py": JOB.replace("SECONDS", str(job))},
             "unchanged": ["job.py"],

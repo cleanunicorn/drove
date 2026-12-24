@@ -79,9 +79,9 @@ Each tool call is one folded row with its outcome and duration. Click a row to
 open it, or press **Ctrl+O** to unfold them all.
 
 - **Send another message** while the model works and it waits in a queue.
-- **Esc** stops the reply and any command it is running. Work already done stays.
-- **Esc twice quickly** also stops background commands from earlier turns, such as
-  a development server.
+- **Esc** stops the reply and commands it started. If the model is waiting for a
+  background command, Esc ends the wait and leaves that command running.
+- **Esc twice quickly** stops all background commands, including ones from earlier turns.
 
 ### 5. Check the result
 
@@ -130,7 +130,7 @@ These are the built-in tools and what happens by default with a local server:
 | `edit_file` | Replaces text in a file | Every time |
 | `write_file` | Creates or replaces a file | Every time |
 | `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory |
-| `check_background_task` | Reads a background command's status and output | Never |
+| `check_background_task` | Reads the latest output or waits up to 10 minutes for the command to end | Never |
 | `fetch_url` | Downloads a web page | Once per site until you allow it; private addresses get a separate warning |
 | `todo_write` | Updates the plan shown in the side pane | Never |
 

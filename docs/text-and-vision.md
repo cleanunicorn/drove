@@ -108,8 +108,9 @@ while idle no longer quits. Use **Ctrl+C** or **Ctrl+Q** to quit. Prompts entere
 while a reply runs appear as removable queued messages; stopping pauses the
 queue until you choose **Resume queued**. Tool dialogs support **y**, **n/Esc**,
 **s**, and **a** for their four choices. Stopping kills a running shell command and
-the background tasks this turn started; press **Esc** twice quickly to kill all of them (the model sees their output so far); other already-started tools finish before a
-stop settles. Running tools show live progress, including streamed shell output;
+the background tasks this turn started, except for a command the model is waiting
+for. Press **Esc** twice quickly to stop all background tasks. Other tools already
+running finish before a stop settles. Running tools show live progress, including streamed shell output;
 **Ctrl+O** shows or folds every tool's full output. A header meter shows how full
 the context is after each reply. See [Chat controls](./cli.md#chat-controls) for details.
 

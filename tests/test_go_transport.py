@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import os
 import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
 
+from drove import tools
 from drove.chat_binary import BuildUnavailable
 from drove.cli.main import app
 from drove.tui.go_client import GoChat
@@ -193,3 +195,18 @@ async def test_client_disconnect_cancels_stream_and_saves_once(tmp_path, monkeyp
     assert chat._session.messages[-1]["content"] == "partial"
     assert chat._session.messages[-1]["stopped"]
     assert len(list(tmp_path.rglob("*.json"))) == 1
+
+
+async def test_quitting_waits_until_background_commands_are_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools, "_background_tasks", {})
+    tools._start_background(
+        "trap '' TERM; echo $$ > pid; while :; do sleep 0.02; done", 60, tmp_path, None
+    )
+    async with asyncio.timeout(5):
+        while not (tmp_path / "pid").exists() or not (tmp_path / "pid").read_text().strip():
+            await asyncio.sleep(0.02)
+    chat = GoChat("http://localhost:9000", "test", tmp_path, None)
+    await _shutdown(chat)
+    assert chat.closed.is_set()
+    with pytest.raises(ProcessLookupError):  # its worker reaped it
+        os.kill(int((tmp_path / "pid").read_text()), 0)

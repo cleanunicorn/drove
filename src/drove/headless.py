@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, TextIO
 
 from drove.agent_loop import HEADLESS_DENIED as HEADLESS_DENIED
@@ -67,6 +70,47 @@ class _Output:
             self._stdout.flush()
 
 
+@contextmanager
+def _termination_signals() -> Iterator[list[int]]:
+    """Cancel the run on termination so it can reap commands in their own process groups."""
+    loop, task = asyncio.get_running_loop(), asyncio.current_task()
+    assert task is not None
+    received: list[int] = []
+    handled: list[int] = []
+
+    def cancel(number: int) -> None:
+        received.append(number)
+        task.cancel()
+
+    try:
+        for number in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            # Respect handlers installed by the caller and signals ignored under nohup.
+            if number is None or signal.getsignal(number) != signal.SIG_DFL:
+                continue
+            try:
+                loop.add_signal_handler(number, cancel, number)
+            except ValueError, RuntimeError, NotImplementedError:
+                continue  # Off the main thread or on an unsupported event loop.
+            handled.append(number)
+        yield received
+    finally:
+        for number in handled:
+            loop.remove_signal_handler(number)
+
+
+async def _stop_commands(owner: str) -> tuple[int, bool]:
+    """Wait for this run's workers even if interrupted during cleanup."""
+    cleanup = asyncio.create_task(asyncio.to_thread(stop_background_tasks, owner, wait=True))
+    interrupted = False
+    while True:
+        try:
+            return await asyncio.shield(cleanup), interrupted
+        except asyncio.CancelledError:
+            if cleanup.cancelled():
+                raise
+            interrupted = True
+
+
 async def run_headless(
     run: HeadlessRun, *, stdout: TextIO | None = None, stderr: TextIO | None = None
 ) -> int:
@@ -94,15 +138,23 @@ async def run_headless(
         skip_permissions=run.skip_permissions,
     )
     status, code, message = "success", EXIT_OK, None
-    try:
-        await agent.prompt(run.task)
-        if agent.paused:
-            status, code, message = "error", EXIT_ERROR, agent.reply
-    except asyncio.CancelledError, KeyboardInterrupt:
-        status, code, message = "interrupted", EXIT_INTERRUPTED, "Interrupted."
-        stop_background_tasks()  # in their own process groups, they would outlive the run
-    except Exception as exc:
-        status, code, message = "error", EXIT_ERROR, _chat_error(exc, run.base_url)
+    with _termination_signals() as signals:
+        try:
+            await agent.prompt(run.task)
+            if agent.paused:
+                status, code, message = "error", EXIT_ERROR, agent.reply
+        except asyncio.CancelledError, KeyboardInterrupt:
+            status, code, message = "interrupted", EXIT_INTERRUPTED, "Interrupted."
+        except Exception as exc:
+            status, code, message = "error", EXIT_ERROR, _chat_error(exc, run.base_url)
+        finally:
+            stopped, interrupted = await _stop_commands(agent.background_owner)
+    if signals or interrupted:
+        code = 128 + signals[0] if signals else EXIT_INTERRUPTED
+        status, message = "interrupted", "Interrupted."
+    if stopped:
+        plural = "" if stopped == 1 else "s"
+        out.progress(f"stopped {stopped} background command{plural} still running at the end")
     try:
         agent.save()
     except Exception as exc:

@@ -424,6 +424,8 @@ class Server:
             if method == "session/cancel":
                 if chat.active:
                     chat.active.cancel()
+                else:
+                    stop_background_tasks(sid)  # all that can still run after a reply
                 return None
             if chat.active:
                 raise ValueError("Session is busy")
@@ -467,4 +469,4 @@ async def serve(
             await asyncio.gather(
                 *(chat.tools.close() for chat in server.sessions.values()), return_exceptions=True
             )
-            stop_background_tasks()
+            await asyncio.to_thread(stop_background_tasks, wait=True)

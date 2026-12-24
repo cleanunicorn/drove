@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -40,6 +41,8 @@ MIN_MASKABLE_OBSERVATION_CHARS = 300
 # Per-item character budget in the summary request, so a context that is already
 # nearly full does not overflow again while being summarised.
 TOOL_RESULT_PREVIEW = 2000
+# Reserve part of the preview for final diagnostics and the command's exit status.
+TOOL_RESULT_TAIL = 500
 TOOL_ARGUMENTS_PREVIEW = 500
 # Characters per token used to estimate tool output the endpoint has not counted yet.
 CHARS_PER_TOKEN = 4
@@ -185,7 +188,7 @@ def _prompt_result(
         else:
             visible.add(key)
     if preview is not None:
-        content = _clip(content, preview)
+        content = _clip(content, preview, tail=TOOL_RESULT_TAIL)
     return content + notice
 
 
@@ -391,10 +394,12 @@ def worth_summarising(history: list[dict[str, Any]], span: slice) -> bool:
     return total > 0 and chars(outgoing[span]) >= MIN_SUMMARY_SHARE * total
 
 
-def _clip(text: str, limit: int) -> str:
+def _clip(text: str, limit: int, *, tail: int = 0) -> str:
     if len(text) <= limit:
         return text
-    return f"{text[:limit]}… [{len(text) - limit:,} more characters]"
+    tail = min(tail, limit)
+    clipped = f"{text[: limit - tail]}… [{len(text) - limit:,} more characters]"
+    return f"{clipped}\n{text[-tail:]}" if tail else clipped
 
 
 def render_transcript(messages: list[dict[str, Any]], previous_summary: str | None) -> str:
@@ -474,8 +479,26 @@ def drop_tool_outputs(
     return Compaction(rewritten, archived)
 
 
+def _numbered_read_span(content: str) -> str | None:
+    """Recognize only consecutive read_file prefixes followed by the tool's footer."""
+    body, _, footer = content.rpartition("\n")
+    if not footer.startswith(("[total lines: ", "[more lines: showing ")):
+        return None
+    match = re.match(r"([1-9][0-9]{0,18})\| ", body)
+    if not match:
+        return None
+    first = int(match[1])
+    # A paginated read adds a blank line before the footer. Only LF separates
+    # numbered lines, even when the file contains other Unicode line separators.
+    lines = body.removesuffix("\n").split("\n")
+    if not all(line.startswith(f"{n}| ") for n, line in enumerate(lines, first)):
+        return None
+    return f"line {first}" if len(lines) == 1 else f"lines {first}-{first + len(lines) - 1}"
+
+
 def _observation_breadcrumb(call_info: tuple[str, str] | None, content: str) -> str:
     line_count = len(content.splitlines()) or 1
+    lines_label = f"{line_count} line{'s' if line_count != 1 else ''}"
     label = "tool"
     target = ""
     if call_info is not None:
@@ -486,6 +509,8 @@ def _observation_breadcrumb(call_info: tuple[str, str] | None, content: str) -> 
         except ValueError:
             args = None
         if isinstance(args, dict):
+            if label == "read_file" and args.get("numbered", True) is True:
+                lines_label = _numbered_read_span(content) or lines_label
             raw_target = (
                 args.get("path")
                 or args.get("command")
@@ -502,7 +527,6 @@ def _observation_breadcrumb(call_info: tuple[str, str] | None, content: str) -> 
             exit_code = code.strip().splitlines()[0].strip()
             if exit_code.removeprefix("-").isdigit():
                 exit_note = f"exit {exit_code}, "
-    lines_label = f"{line_count} line{'s' if line_count != 1 else ''}"
     return (
         f"{TOOL_OUTPUT_MASKED_PREFIX} {label}{target} ({exit_note}{lines_label})."
         " Re-read or re-run if needed.]"

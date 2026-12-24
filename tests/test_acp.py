@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -223,6 +224,36 @@ async def test_cancel_shell(tmp_path, endpoint):
         messages = find_session(tmp_path / "sessions", sid).messages
         assert messages[-2]["stopped"]
         assert "started" in messages[-1]["content"] and "stopped" in messages[-1]["content"]
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_background_commands_end_on_idle_cancel_or_exit(tmp_path, endpoint, cancel):
+    replies, _ = endpoint
+    replies += [
+        call("shell_execute", command="echo $$ > pid; exec sleep 30", background=True),
+        {"content": "started"},
+    ]
+    async with agent(tmp_path, "--dangerously-skip-permissions") as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        await c.prompt(sid)
+        async with asyncio.timeout(10):
+            path = tmp_path / "pid"
+            while not path.exists() or not path.read_text().strip():
+                await asyncio.sleep(0.02)
+            pid = int(path.read_text())
+            os.kill(pid, 0)
+            if cancel:
+                await c.send(method="session/cancel", params={"sessionId": sid})
+                while True:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    await asyncio.sleep(0.02)
+                replies.append({"content": "still here"})
+                assert await c.prompt(sid) == {"stopReason": "end_turn"}
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
 
 
 async def test_mcp(tmp_path, endpoint):

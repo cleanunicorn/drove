@@ -9,6 +9,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from uuid import uuid4
 
 from drove.chat_images import payload_messages, referenced_assets
 from drove.chat_models import fetch_context_length
@@ -52,6 +53,7 @@ from drove.tools import (
     TOOL_DEFINITIONS,
     OriginApproval,
     OutputCallback,
+    ToolBusy,
     ToolContext,
     ToolFailure,
     ToolLoopGuard,
@@ -207,6 +209,9 @@ class AgentLoop:
             )
             self.history = list(session.messages)
         self.session = session
+        # ACP addresses jobs by session. Separate headless invocations can
+        # resume the same saved session and must never stop each other's jobs.
+        self.background_owner = session.id if approve is not None else uuid4().hex
         remote = not is_local_endpoint(run.base_url)
         self.policy = PolicyContext(
             run.cwd,
@@ -425,7 +430,9 @@ class AgentLoop:
                 if isinstance(result, ToolStopped)
                 else ("failed" if isinstance(result, ToolFailure) else "done")
             )
-        if guard:
+        if guard and isinstance(result, ToolBusy):
+            result = guard.busy(result)
+        elif guard:
             guard.record(name, args, failed=status != "done", result=str(result))
         return str(result), status
 
@@ -559,7 +566,7 @@ class AgentLoop:
                 stream=self.stream,
                 execute=self.execute,
                 interrupted=interrupted,
-                owner=self.session.id if self.approve else None,
+                owner=self.background_owner,
             )
 
         try:

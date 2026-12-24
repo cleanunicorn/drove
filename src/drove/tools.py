@@ -198,7 +198,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "shell_execute",
-            "description": "Run a shell command and return its output.",
+            "description": "Run a command with /bin/sh and return its output. Stdin is closed.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -208,11 +208,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "Run command in background (returns task ID).",
+                        "description": (
+                            "Run in the background and return a task ID at once. For builds,"
+                            " servers, scans and anything slow. Wait for it with"
+                            " check_background_task, not sleep."
+                        ),
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "Execution timeout in seconds (1-600, default: 30).",
+                        "description": (
+                            "Seconds before the command is killed (default 30, max 600;"
+                            " in background default 600, max 3600)."
+                        ),
                     },
                     "workdir": {
                         "type": "string",
@@ -297,14 +304,27 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "check_background_task",
-            "description": "Check the status and output of a background task.",
+            "description": (
+                "Get the status and output of a background task. Pass wait to block until it"
+                " ends instead of polling or sleeping."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "task_id": {
                         "type": "string",
                         "description": "The ID of the task to check.",
-                    }
+                    },
+                    "wait": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 600,
+                        "default": 0,
+                        "description": (
+                            "Seconds to wait for the task to end (0-600, default 0)."
+                            " Returns as soon as it ends."
+                        ),
+                    },
                 },
                 "required": ["task_id"],
             },
@@ -434,6 +454,13 @@ _SKIP_DIRS = frozenset(
 )
 _SHELL_DEFAULT_TIMEOUT = 30
 _SHELL_MAX_TIMEOUT = 600
+# Background commands are slow by nature: builds, scans and servers.
+_BACKGROUND_DEFAULT_TIMEOUT = 600
+_BACKGROUND_MAX_TIMEOUT = 3600
+# The longest one check_background_task call waits for a task to end.
+_BACKGROUND_MAX_WAIT = 600
+# How much of a running task's latest output a check returns.
+_BACKGROUND_TAIL_CHARS = 2000
 # How often a stoppable command checks whether it was asked to stop.
 _STOP_POLL_SECONDS = 0.05
 # What a shell result keeps of each stream; both shares and the frame fit the output cap.
@@ -455,6 +482,10 @@ class ToolFailure(str):
     """A tool result that reports a failure; its text is sent to the model unchanged."""
 
 
+class ToolBusy(ToolFailure):
+    """A refusal that the same call may get past later, so it is not a repeated failure."""
+
+
 class ToolStopped(ToolFailure):
     """A tool result for a command the user stopped while it ran."""
 
@@ -468,7 +499,8 @@ class ToolContext:
     *approved_origins* are the scheme://host:port origins fetch_url may reach (None:
     any public one), and *internal_origins* those that may also resolve to internal
     addresses. *approve_origin* asks the user about any other origin met on the way.
-    Setting *stop* kills a running shell command, which then returns what it printed.
+    Setting *stop* cancels this call. For a shell launch it also stops the command.
+    A status check gets a separate stop event, so cancelling a wait leaves the job alone.
     """
 
     cwd: Path = field(default_factory=Path.cwd)
@@ -495,6 +527,7 @@ class ToolLoopGuard:
     MAX_IDENTICAL_FAILURES = 2
     MAX_CONSECUTIVE_IDENTICAL = 3
     MAX_REPEAT_READS = 3
+    MAX_CONSECUTIVE_BUSY = 5
     #: Tools whose consecutive byte-identical repeats are a loop worth breaking, even
     #: when every call succeeds: reads, repeated shell probes and repeated searches.
     CONSECUTIVE_LOOP_TOOLS = READ_TOOLS | {"shell_execute"}
@@ -505,6 +538,7 @@ class ToolLoopGuard:
         self._last_sig: tuple[str, str] | None = None
         self._last_output: str | None = None
         self._streak = 0
+        self._busy = 0
 
     @staticmethod
     def _normalize(arguments: str) -> str:
@@ -552,7 +586,25 @@ class ToolLoopGuard:
                 )
         return None
 
+    def busy(self, refusal: ToolBusy) -> ToolFailure:
+        """What to answer a call refused for now, whatever its arguments.
+
+        It is not a failure of the call, so it never blocks a later try. Launching over and
+        over without waiting is still a loop, and after a few in a row the reply says so.
+        """
+        self._busy += 1
+        if self._busy < self.MAX_CONSECUTIVE_BUSY:
+            return refusal
+        return ToolFailure(
+            f"Error: Loop detected — {self._busy} launches in a row were refused because all"
+            " background slots are in use. Stop launching: call check_background_task with wait"
+            " on a running task, or continue without this command."
+        )
+
     def record(self, name: str, arguments: str, *, failed: bool, result: str = "") -> None:
+        # Seeing that a task still runs frees no slot, so launching again is still a loop.
+        if name != "check_background_task" or " status: running " not in result.split("\n", 1)[0]:
+            self._busy = 0
         sig = self.signature(name, arguments)
         # A shell command repeated with identical arguments is only a stuck loop when it
         # also returns identical output. A deliberate poll (a health-check curl, `ps`,
@@ -645,7 +697,7 @@ def _dispatch(
         elif name == "search_files":
             return _search_files(args, context)
         elif name == "check_background_task":
-            return _check_background_task(args, context.background_owner)
+            return _check_background_task(args, context)
         elif name == "todo_write":
             return _todo_write(args, context)
         elif name == "explore_codebase":
@@ -1041,13 +1093,15 @@ def _walk_entries(path: Path, recursive: bool, *, include_ignored: bool = False)
             yield str((root_path / f).relative_to(path))
 
 
-def _clamp_timeout(value: object) -> float:
-    """A shell timeout within 1..600 seconds; anything not a finite number gives 30."""
+def _clamp_timeout(value: object, *, background: bool = False) -> float:
+    """Use the default for this execution mode unless given a finite timeout."""
+    default = _BACKGROUND_DEFAULT_TIMEOUT if background else _SHELL_DEFAULT_TIMEOUT
+    maximum = _BACKGROUND_MAX_TIMEOUT if background else _SHELL_MAX_TIMEOUT
     if isinstance(value, bool) or not isinstance(value, int | float):
-        return _SHELL_DEFAULT_TIMEOUT
+        return default
     if isinstance(value, float) and not math.isfinite(value):
-        return _SHELL_DEFAULT_TIMEOUT
-    return min(max(value, 1), _SHELL_MAX_TIMEOUT)
+        return default
+    return min(max(value, 1), maximum)
 
 
 def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
@@ -1134,14 +1188,17 @@ def _shell_execute(
     command = args.get("command", "")
     if isinstance(command, str):
         command = normalize_command(command)
-    timeout = _clamp_timeout(args.get("timeout"))
+    background = args.get("background", False)
+    if not isinstance(background, bool):
+        return ToolFailure("Error: background must be a boolean")
+    timeout = _clamp_timeout(args.get("timeout"), background=background)
 
     if not command or not isinstance(command, str):
         return ToolFailure("Error: no command provided")
     run_cwd = _resolve_workdir(args, context)
 
-    if args.get("background", False):
-        return _start_background(command, timeout, run_cwd, context.background_owner)
+    if background:
+        return _start_background(command, timeout, run_cwd, context.background_owner, context.stop)
 
     seen = _OutputSoFar(on_output, spill=True)
     try:
@@ -1325,29 +1382,40 @@ def run_user_command(
     return result(returncode, "exited")
 
 
-def _start_background(command: str, timeout: float, cwd: Path, owner: str | None) -> str:
+def _start_background(
+    command: str, timeout: float, cwd: Path, owner: str | None, stop: threading.Event | None = None
+) -> str:
     with _background_lock:
+        # Esc may have stopped the launching call before the job reached the registry.
+        if stop is not None and stop.is_set():
+            return ToolStopped("Error: the user stopped the command before it started.")
         _prune_background()
         running = sum(1 for task in _background_tasks.values() if task["status"] == "running")
         if running >= _MAX_BACKGROUND_RUNNING:
-            return ToolFailure(
+            return ToolBusy(
                 f"Error: {running} background tasks are already running;"
-                " wait for one to finish (check_background_task) before starting another"
+                " wait for one to finish (check_background_task with wait) before starting another"
             )
         task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
-        _background_tasks[task_id] = {
+        while task_id in _background_tasks:
+            task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
+        task = _background_tasks[task_id] = {
             "owner": owner,
             "command": command,
             "status": "running",
             "output": "",
             "error": "",
-            "stop": threading.Event(),
+            "stop": stop if stop is not None else threading.Event(),
+            "done": threading.Event(),
+            "timeout": timeout,
+            "tail": "",
             "started": time.monotonic(),
         }
-        stop = _background_tasks[task_id]["stop"]
-    threading.Thread(
-        target=_run_background, args=(task_id, command, timeout, cwd, stop), daemon=True
-    ).start()
+        try:
+            threading.Thread(target=_run_background, args=(task, cwd), daemon=True).start()
+        except (RuntimeError, OSError) as exc:
+            del _background_tasks[task_id]
+            return ToolFailure(f"Error: could not start background command: {exc}")
     return f"{_BACKGROUND_STARTED}{task_id}"
 
 
@@ -1379,6 +1447,28 @@ def launched_task(result: str) -> str | None:
     return result.removeprefix(_BACKGROUND_STARTED)[:_BACKGROUND_ID_CHARS]
 
 
+def _valid_wait(value: object) -> bool:
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and 0 <= value <= _BACKGROUND_MAX_WAIT
+    )
+
+
+def awaited_task(name: str, arguments: str) -> str | None:
+    """Return a task ID for a blocking wait, excluding polls and invalid calls."""
+    if name != "check_background_task":
+        return None
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return None
+    if not isinstance(args, dict) or not _valid_wait(args.get("wait")) or not args["wait"]:
+        return None
+    task_id = args.get("task_id")
+    return task_id if isinstance(task_id, str) else None
+
+
 def background_run(task_id: str) -> BackgroundRun | None:
     """How *task_id* is doing, or None when this process does not remember it."""
     with _background_lock:
@@ -1404,33 +1494,64 @@ def running_background_tasks() -> frozenset[str]:
         )
 
 
-def stop_background_tasks(owner: str | None = None, *, keep: frozenset[str] = frozenset()) -> int:
-    """Stop background commands for one session or all sessions and return the count.
+def stop_background_tasks(
+    owner: str | None = None, *, keep: frozenset[str] = frozenset(), wait: bool = False
+) -> int:
+    """Signal background commands and return the number newly asked to stop.
 
-    Task IDs in *keep* are left running. Each stopped one ends with status "stopped" and
-    keeps the output it printed so far.
+    With wait=True, also drain jobs already stopping. Workers need the registry
+    lock to publish completion after killing and reaping their process groups.
     """
     with _background_lock:
         running = [
             t
             for task_id, t in _background_tasks.items()
             if t["status"] == "running"
-            and not t["stop"].is_set()
             and task_id not in keep
             and (owner is None or t.get("owner") == owner)
         ]
+        stopped = 0
         for task in running:
-            task["stop"].set()
-    return len(running)
+            if not task["stop"].is_set():
+                task["stop"].set()
+                stopped += 1
+    if wait:
+        # A worker stuck in the kernel must not block client shutdown indefinitely.
+        deadline = time.monotonic() + 5
+        for task in running:
+            task["done"].wait(max(0.0, deadline - time.monotonic()))
+    return stopped
 
 
-def _run_background(
-    task_id: str, command: str, timeout: float, cwd: Path, stop: threading.Event
-) -> None:
-    update: dict[str, Any]
-    seen = _OutputSoFar(spill=True)
+def _run_background(task: dict[str, Any], cwd: Path) -> None:
+    # Shutdown must also wake up if setup or log finalization fails.
+    update: dict[str, Any] = {"status": "failed", "error": "Background worker interrupted"}
     try:
-        stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
+        update = _background_result(task, cwd)
+    except Exception as exc:
+        update["error"] = str(exc)
+    finally:
+        with _background_lock:
+            task.pop("tail", None)
+            task.update(update, finished_at=time.monotonic())
+            task["done"].set()
+
+
+def _background_result(task: dict[str, Any], cwd: Path) -> dict[str, Any]:
+    update: dict[str, Any]
+    timeout = task["timeout"]
+
+    def observe(text: str) -> None:
+        with _background_lock:
+            task["tail"] = (task["tail"] + text)[-_BACKGROUND_TAIL_CHARS:]
+
+    seen = _OutputSoFar(observe, spill=True)
+    try:
+        if task["stop"].is_set():
+            raise CommandStopped(task["command"])
+        stdout, stderr, returncode = _run_streaming(
+            task["command"], timeout, seen, cwd, task["stop"]
+        )
         update = {
             "status": "finished",
             "output": cap_middle_output(stdout, _STDOUT_LIMIT),
@@ -1455,10 +1576,7 @@ def _run_background(
     note = seen.log_note(keep=truncated or update["status"] != "finished")
     if note:
         update["output"] = update.get("output", "") + note
-    update["finished_at"] = time.monotonic()
-    with _background_lock:
-        if task_id in _background_tasks:
-            _background_tasks[task_id].update(update)
+    return update
 
 
 def _prune_background() -> None:
@@ -1965,19 +2083,49 @@ def _searchable_text(path: Path) -> str | None:
         return None
 
 
-def _check_background_task(args: dict[str, Any], owner: str | None) -> str:
+def _check_background_task(args: dict[str, Any], context: ToolContext) -> str:
     task_id = args.get("task_id", "")
+    if not isinstance(task_id, str):
+        return ToolFailure("Error: task_id must be a string")
+    wait = args.get("wait", 0)
+    if not _valid_wait(wait):
+        return ToolFailure(f"Error: wait must be a number from 0 to {_BACKGROUND_MAX_WAIT}")
     with _background_lock:
         _prune_background()
-        task = dict(_background_tasks[task_id]) if task_id in _background_tasks else None
-    if task is None or task.get("owner") != owner:
-        return ToolFailure(f"Error: task ID '{task_id}' not found")
+        job = _background_tasks.get(task_id)
+        if job is None or job.get("owner") != context.background_owner:
+            return ToolFailure(f"Error: task ID '{task_id}' not found")
+
+    # The worker needs the lock to publish its result. Cancelling this wait
+    # leaves the command's own stop event and execution deadline untouched.
+    if wait:
+        deadline = time.monotonic() + wait
+        done = job["done"]
+        while not done.is_set():
+            if context.stop is not None and context.stop.is_set():
+                return ToolStopped(
+                    f"Error: the user stopped the wait for task {task_id}, which was still running."
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done.wait(min(remaining, _STOP_POLL_SECONDS) if context.stop else remaining)
+    with _background_lock:
+        task = dict(job)
 
     status = task["status"]
     word = "for" if status == "running" else "after"
     clock = f"{word} {_background_seconds(task):.1f}s"
-    res = f"Task {task_id} status: {status} {clock}\nCommand: {task['command']}\n"
-    if status != "running":
+    res = f"Task {task_id} status: {status} {clock}\n"
+    if status == "finished":
+        # A successful lookup can still report a failed command.
+        res += "Command succeeded.\n" if task["returncode"] == 0 else "Command failed.\n"
+    res += f"Command: {task['command']}\n"
+    if status == "running":
+        if tail := task["tail"]:
+            res += f"Latest output:\n{tail}\n"
+        res += "Still running. Do other work, or check again with wait.\n"
+    else:
         res += f"Output:\n{task['output']}\n"
         if task["error"]:
             res += f"Error:\n{task['error']}\n"

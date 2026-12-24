@@ -636,8 +636,9 @@ The partial text and thinking stay visible, are saved to the session, and show a
 streams, that first Esc only closes them and the next one stops the reply. A shell
 command the model is running is killed along with everything it started, and the
 model is told it was stopped, with the output it printed so far. Esc also kills the
-background tasks the current turn started. Tasks from earlier turns, such as a
-development server, keep running: press **Esc twice quickly** (within a second),
+background tasks the current turn started, except for a command the model is
+waiting for. Esc ends the wait and leaves that command and tasks from earlier
+turns running. Press **Esc twice quickly** (within a second),
 during a reply or while idle, to kill every background task.
 
 A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
@@ -886,13 +887,22 @@ supports regex matches with surrounding lines and respects Git ignore rules.
 For batches of files, Drove can use ripgrep (`rg`) to find candidates. Python
 handles unsupported patterns and formats the matches.
 
-Shell timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
-anything still running in it when the command ends or times out is killed: use
-`"background": true` for long-running jobs. At most four background tasks run at once
-under the same timeout; their results stay available to `check_background_task` for ten
-minutes. Esc kills those the current turn started. Pressing Esc twice quickly, quitting
-the chat, and Ctrl+C in `drove chat -p` kill every running background task;
-`check_background_task` then reports it as `stopped`, with the output it printed so far.
+Foreground shell commands time out after 30 seconds by default (range 1–600 seconds).
+With `"background": true`, the default is 600 seconds (range 1–3600 seconds).
+Each command runs in its own process group. Drove kills remaining processes in
+that group when the command ends, times out or is stopped. Up to four background
+commands run at once. If all slots are busy, a launch can be retried once one frees up.
+
+`check_background_task` takes the task ID and returns immediately by default.
+Only the conversation that launched the job can request its output. A fork
+retains the launch record and its final status, while the original conversation
+keeps access to the live output.
+With `"wait": 300`, it returns when the command ends or after 300 seconds, whichever
+comes first. A wait accepts 0–600 seconds and never extends the command timeout.
+A running task shows up to 2,000 characters of recent output. A completed task shows
+whether the command succeeded and its return code. Drove retains up to 16 results for ten minutes.
+Press **Esc** twice quickly or quit the terminal chat to stop all background jobs.
+A stopped task reports `stopped` with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.
 Any other tool that has already started cannot be undone: stopping shows a waiting
 status, retains its actual result, and prevents any remaining calls or follow-up model
@@ -1079,7 +1089,8 @@ starting over:
   removed; until the next reply reports real counts, the meter shows the remaining
   use as a `~` estimate). Compacting again replaces the summary with a new one
   that covers it. The summary request sends no tool definitions and clips long tool
-  output and arguments, so it fits even when the context is nearly full.
+  output and arguments, so it fits even when the context is nearly full. The
+  preview includes the end of long tool output to retain final diagnostics.
 - **`/compact tools`** keeps every message but replaces the output of all except the
   two most recent tool results with a short placeholder. It makes no model request,
   and it also helps inside a single long turn.
@@ -1094,7 +1105,8 @@ reply to finish or stop. A failed or empty summary leaves the conversation uncha
 and pauses queued messages.
 
 By default, at 70% context use, chat tries to replace older bulky tool results
-with short descriptions. It keeps the latest six results intact and archives
+with short descriptions, including the line range for numbered file reads when
+available. It keeps the latest six results intact and archives
 the originals in the session. If the estimated context would still reach 85%,
 chat requests a summary instead. A lower custom summary threshold also moves
 the first masking attempt down to that threshold. `/autocompact off` disables it, `/autocompact on` turns it back on,
@@ -1179,11 +1191,16 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   Denials and errors are also written to stderr.
 - **Logging:** httpx request lines are kept off stderr unless `drove -v` is set.
 
+When a headless run ends, including on an error, it stops its own remaining
+background jobs and waits up to five seconds for cleanup. Another run's jobs
+stay active even if both runs resumed the same session.
+
 Exit codes: `0` the task finished (even if some tool calls were denied), `1` the run
 failed (including a pause for repeated unchanged reads, reported as JSON status `error`), `2` it
 could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
-saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
-started cannot be undone: Ctrl+C kills a running shell command and any background tasks,
+saved session, or invalid options), `130` interrupted with Ctrl+C, `143` on SIGTERM
+and `129` on SIGHUP. A tool that has already
+started cannot be undone: Ctrl+C kills a running shell command and this run's background tasks,
 waits for any other tool to finish (stderr says so), keeps its real result, and runs no
 further calls or model requests. An interrupted or failed
 run still saves what it has, with every tool call given a result, so `-r` can
@@ -1432,7 +1449,9 @@ available, otherwise the first chat model by name. Switch models in the client.
 Prompts accept text, images and embedded text resources. The client receives
 streamed text, thinking, tool activity and context usage when the model
 reports token counts and a context limit. Stop interrupts a running shell
-command and keeps its partial output. Sessions are stored in `sessions_dir`.
+command and keeps its partial output. Background jobs may run between replies.
+`session/cancel` stops the session's jobs even while idle, as does closing the session.
+Sessions are stored in `sessions_dir`.
 Resume continues silently and load replays history. Both use the saved session
 ID and working directory.
 

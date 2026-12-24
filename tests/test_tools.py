@@ -20,6 +20,7 @@ import pytest
 from drove import tools
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE
 from drove.tools import ToolContext, ToolFailure, execute_tool
+from drove.tui.previews import shell_details
 
 
 def _python(code: str) -> str:
@@ -185,7 +186,7 @@ def test_file_content_that_starts_with_error_is_not_a_failure(tmp_path: Path) ->
     assert not isinstance(result, ToolFailure)
 
 
-def test_background_shell_still_returns_a_task_id_immediately() -> None:
+def test_background_shell_still_returns_a_task_id_immediately(no_background_tasks) -> None:
     started = time.monotonic()
     reply = execute_tool("shell_execute", json.dumps({"command": "sleep 2", "background": True}))
 
@@ -200,6 +201,7 @@ def test_background_shell_still_returns_a_task_id_immediately() -> None:
 def no_background_tasks():
     tools._background_tasks.clear()
     yield tools._background_tasks
+    tools.stop_background_tasks(wait=True)
     tools._background_tasks.clear()
 
 
@@ -288,6 +290,109 @@ def test_missing_timeout_defaults_to_30_seconds(monkeypatch) -> None:
     execute_tool("shell_execute", json.dumps({"command": "true"}))
 
     assert seen == [30, 30]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, 600), ("10", 600), (0, 1), (45, 45), (9999, 3600)]
+)
+def test_background_commands_get_a_longer_timeout(
+    monkeypatch, no_background_tasks, value: object, expected: float
+) -> None:
+    seen: list[float] = []
+
+    def spy(command, timeout, on_output, cwd, stop=None):
+        seen.append(timeout)
+        return "", "", 0
+
+    monkeypatch.setattr(tools, "_run_streaming", spy)
+    args = {"command": "true", "background": True, "timeout": value}
+    task_id = _start(args)
+    execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 5}))
+
+    assert seen == [expected]
+    assert shell_details(json.dumps(args)) == f"background · timeout {expected}s"
+
+
+def _start(args: dict) -> str:
+    result = execute_tool("shell_execute", json.dumps(args))
+    task_id = tools.launched_task(result)
+    assert task_id is not None, result
+    return task_id
+
+
+@pytest.mark.parametrize("wait", [True, "60", -1, 601, float("nan"), float("inf")])
+def test_invalid_wait_cannot_block_or_spare_a_task(wait):
+    args = json.dumps({"task_id": "id", "wait": wait})
+    result = execute_tool("check_background_task", args)
+    assert isinstance(result, ToolFailure) and "wait must" in result
+    assert tools.awaited_task("check_background_task", args) is None
+
+
+def test_a_poll_is_not_a_wait():
+    assert tools.awaited_task("check_background_task", '{"task_id":"a"}') is None
+    assert tools.awaited_task("check_background_task", '{"task_id":"a","wait":0}') is None
+    assert tools.awaited_task("check_background_task", '{"task_id":"a","wait":0.1}') == "a"
+
+
+def test_invalid_background_flag_cannot_start_a_command(no_background_tasks):
+    args = '{"command":"true","background":"false"}'
+    assert shell_details(args) == "Invalid arguments"
+    assert isinstance(execute_tool("shell_execute", args), ToolFailure)
+    assert not no_background_tasks
+
+
+def test_wait_does_not_extend_a_timeout_or_treat_command_output_as_status(no_background_tasks):
+    task_id = _start(
+        {"command": "echo 'status: finished'; sleep 30", "background": True, "timeout": 1}
+    )
+    result = execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 5}))
+    assert result.startswith(f"Task {task_id} status: timed out")
+    assert "status: finished" in result
+    assert not isinstance(result, ToolFailure)
+
+
+def test_failed_job_returns_its_exit_code_on_successful_lookup(no_background_tasks):
+    task_id = _start({"command": "echo failed >&2; exit 17", "background": True})
+    result = execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 5}))
+    assert "status: finished" in result and "Command failed." in result
+    assert "Return code: 17" in result
+    assert not isinstance(result, ToolFailure)
+
+
+def test_waiting_for_a_background_task_returns_when_it_ends(no_background_tasks) -> None:
+    task_id = _start({"command": "sleep 0.3; echo built", "background": True})
+    started = time.monotonic()
+    result = execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 30}))
+
+    assert "status: finished" in result and "built" in result
+    assert "Command succeeded." in result
+    assert time.monotonic() - started < 10
+
+
+def test_waiting_ends_at_its_limit_with_the_latest_output(no_background_tasks) -> None:
+    task_id = _start({"command": "echo step 1; sleep 30", "background": True})
+    try:
+        result = execute_tool("check_background_task", json.dumps({"task_id": task_id, "wait": 1}))
+        assert "status: running" in result
+        assert "Latest output:\nstep 1" in result
+        assert not isinstance(result, ToolFailure)
+    finally:
+        tools.stop_background_tasks()
+
+
+def test_stopping_the_reply_ends_the_wait(no_background_tasks) -> None:
+    task_id = _start({"command": "sleep 30", "background": True})
+    stop = threading.Event()
+    stop.set()
+    try:
+        result = execute_tool(
+            "check_background_task",
+            json.dumps({"task_id": task_id, "wait": 30}),
+            context=ToolContext(stop=stop),
+        )
+        assert isinstance(result, tools.ToolStopped)
+    finally:
+        tools.stop_background_tasks()
 
 
 def _alive(pid: int) -> bool:
@@ -406,6 +511,28 @@ def test_running_background_tasks_are_limited(no_background_tasks) -> None:
     assert all(r.startswith("Started background task with ID: ") for r in replies)
     assert isinstance(refused, ToolFailure)
     assert "already running" in refused
+
+
+def test_background_start_failure_leaves_no_job_to_drain(monkeypatch, no_background_tasks):
+    def fail_start(self):
+        raise RuntimeError("no worker available")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    result = execute_tool("shell_execute", '{"command":"build","background":true}')
+    assert isinstance(result, ToolFailure) and "no worker available" in result
+    assert not no_background_tasks
+
+
+def test_background_finalization_failure_wakes_waiters(monkeypatch, no_background_tasks):
+    def fail_log(self, **kwargs):
+        raise OSError("log failed")
+
+    monkeypatch.setattr(tools._OutputSoFar, "log_note", fail_log)
+    reply = execute_tool("shell_execute", '{"command":"true","background":true}')
+    job = no_background_tasks[tools.launched_task(reply)]
+    assert job["done"].wait(3)
+    assert job["status"] == "failed" and "log failed" in job["error"]
+    assert not tools.background_tasks_running()
 
 
 def test_finished_background_tasks_expire_and_are_bounded(no_background_tasks) -> None:

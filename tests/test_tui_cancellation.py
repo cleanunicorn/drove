@@ -346,15 +346,16 @@ async def test_escape_stops_a_running_shell_command(tmp_path, monkeypatch):
         assert "shell_execute stopped" in entry._title_text()
 
 
-def start_background(cwd):
-    result = tools_module._start_background("sleep 30", 60, cwd, None)
+def start_background(cwd, owner=None):
+    result = tools_module._start_background("sleep 30", 60, cwd, owner)
     return result.rsplit(" ", 1)[1]
 
 
 @pytest.fixture
-def background():
+def background(monkeypatch):
+    monkeypatch.setattr(tools_module, "_background_tasks", {})
     yield
-    tools_module.stop_background_tasks()
+    tools_module.stop_background_tasks(wait=True)
 
 
 async def test_idle_escape_twice_quickly_stops_background_commands(tmp_path, background):
@@ -394,6 +395,140 @@ async def test_escape_spares_earlier_background_commands(tmp_path, monkeypatch, 
         await idle(chat)
         await chat.handle({"Kind": "stop"})
         assert server not in tools_module.running_background_tasks()
+
+
+async def test_escape_during_a_wait_keeps_the_awaited_command(tmp_path, monkeypatch, background):
+    requests = []
+
+    def call(name, **arguments):
+        arguments = json.dumps(arguments)
+        return {"kind": "tool_call", "index": 0, "id": "c1", "name": name, "arguments": arguments}
+
+    async def stream(history):
+        requests.append(history[-1]["content"])
+        if len(requests) <= 2:
+            yield call("shell_execute", command="sleep 30", background=True)
+        elif len(requests) == 3:
+            task_id = tools_module.launched_task(requests[2])
+            yield call("check_background_task", task_id=task_id, wait=60)
+        elif len(requests) == 4:
+            task_id = tools_module.launched_task(requests[2])
+            yield call("check_background_task", task_id=task_id)
+        else:
+            yield {"kind": "content", "chunk": "still building"}
+
+    async with open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        chat._allow_all = True
+        await chat.handle({"Kind": "submit", "Value": "build it"})
+        async with asyncio.timeout(5):
+            while not (chat._turn and chat._turn.awaited_tasks()):
+                await asyncio.sleep(0.01)
+        other, build = (tools_module.launched_task(r) for r in requests[1:3])
+        assert tools_module.running_background_tasks() == {other, build}
+        await chat.handle({"Kind": "stop"})
+        assert tools_module.running_background_tasks() == {build}
+        [toast] = toasts(chat.frame())
+        assert toast.startswith("Stopped waiting · 1 background command still running")
+        await idle(chat)  # the turn is over
+        assert chat._history[-1]["content"].endswith(f"task {build}, which was still running.")
+
+        chat._last_stop_at -= 60
+        await chat.handle({"Kind": "submit", "Value": "how is it going?"})
+        await idle(chat)
+        assert f"Task {build} status: running" in requests[-1]
+        # The next turn did not start it, so one press spares it and two do not.
+        await chat.handle({"Kind": "stop"})
+        assert build in tools_module.running_background_tasks()
+        await chat.handle({"Kind": "stop"})
+        assert not tools_module.running_background_tasks()
+
+
+async def test_escape_twice_during_a_wait_stops_the_awaited_command(
+    tmp_path, monkeypatch, background
+):
+    async def stream(history):
+        yield {
+            "kind": "tool_call",
+            "index": 0,
+            "id": "c1",
+            "name": "check_background_task",
+            "arguments": json.dumps({"task_id": task_id, "wait": 60}),
+        }
+
+    async with open_chat(tmp_path) as chat:
+        task_id = start_background(tmp_path, chat._session.id)
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        await chat.handle({"Kind": "submit", "Value": "wait for it"})
+        async with asyncio.timeout(5):
+            while not (chat._turn and chat._turn.awaited_tasks()):
+                await asyncio.sleep(0.01)
+        await chat.handle({"Kind": "stop"})
+        await chat.handle({"Kind": "stop"})
+        assert task_id not in tools_module.running_background_tasks()
+        await idle(chat)
+
+
+async def test_new_chat_cannot_read_another_chats_job(tmp_path, monkeypatch, background):
+    async def stream(history):
+        if history[-1]["role"] == "tool":
+            yield {"kind": "content", "chunk": "done"}
+            return
+        if history[-1]["content"] == "start":
+            name, args = "shell_execute", {"command": "echo private; sleep 30", "background": True}
+        else:
+            name, args = "check_background_task", {"task_id": task_id, "wait": 0.1}
+        yield dict(kind="tool_call", index=0, id="c1", name=name, arguments=json.dumps(args))
+
+    async with open_chat(tmp_path) as chat:
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        chat._allow_all = True
+        await submit(chat, "start")
+        task_id = tools_module.launched_task(chat._history[-2]["content"])
+        assert task_id in tools_module.running_background_tasks()
+        await until(lambda: tools_module._background_tasks[task_id].get("tail"))
+        await submit(chat, "check")
+        assert "Latest output:\nprivate" in chat._history[-2]["content"]
+        await submit(chat, "/new")
+        await submit(chat, "check")
+        result = chat._history[-2]["content"]
+        assert "not found" in result and "private" not in result
+
+
+async def test_escape_before_background_registration_cancels_launch(
+    tmp_path, monkeypatch, background
+):
+    resolving = threading.Event()
+    release = threading.Event()
+
+    def resolve(args, context):
+        resolving.set()
+        assert release.wait(5)
+        return tmp_path
+
+    async def stream(history):
+        yield {
+            "kind": "tool_call",
+            "index": 0,
+            "id": "c1",
+            "name": "shell_execute",
+            "arguments": json.dumps({"command": "sleep 30", "background": True}),
+        }
+
+    async with open_chat(tmp_path) as chat:
+        monkeypatch.setattr(tools_module, "_resolve_workdir", resolve)
+        monkeypatch.setattr(chat, "_stream_chat", stream)
+        chat._allow_all = True
+        await chat.handle({"Kind": "submit", "Value": "start"})
+        try:
+            await until(resolving.is_set)
+            await chat.handle({"Kind": "stop"})
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        await idle(chat)
+        assert not tools_module._background_tasks
+        assert "before it started" in chat._history[-1]["content"]
 
 
 async def test_queue_is_visible_removable_and_resumes_fifo(tmp_path, monkeypatch):

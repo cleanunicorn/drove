@@ -5,6 +5,11 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import signal
+import subprocess
+import sys
+import threading
 import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -14,9 +19,10 @@ from unittest.mock import Mock, patch
 import pytest
 from typer.testing import CliRunner
 
+from drove import tools
 from drove.cli.main import app
 from drove.headless import HEADLESS_DENIED, SCHEMA_VERSION, HeadlessRun, run_headless
-from drove.sessions import latest_session, load_session
+from drove.sessions import latest_session, load_session, new_session
 from drove.tool_policy import Grant
 
 Script = list[dict[str, Any]]
@@ -366,6 +372,127 @@ def test_unreachable_server_is_actionable(env) -> None:
     assert "Cannot reach drove server" in result.stderr
 
 
+@pytest.mark.parametrize("outcome,code", [("success", 0), ("error", 1), ("interrupt", 130)])
+async def test_headless_exit_stops_only_its_own_jobs(tmp_path, monkeypatch, outcome, code):
+    monkeypatch.setattr(tools, "_background_tasks", {})
+    session = new_session("m", cwd=tmp_path)
+    run = HeadlessRun(
+        "http://localhost",
+        "m",
+        "go",
+        tmp_path / "sessions",
+        cwd=tmp_path,
+        resume_session=session,
+        skip_permissions=True,
+    )
+    pid = tmp_path / "pid"
+
+    async def stream(messages, **kwargs):
+        if messages[-1]["role"] == "user":
+            args = {"command": "echo $$ > pid; exec sleep 30", "background": True}
+            for event in _call("shell_execute", args):
+                yield event
+            return
+        async with asyncio.timeout(5):
+            while not pid.exists() or not pid.read_text().strip():
+                await asyncio.sleep(0.01)
+        if outcome == "interrupt":
+            raise asyncio.CancelledError
+        if outcome == "error":
+            raise RuntimeError("model disconnected")
+        yield {"kind": "content", "chunk": "done"}
+
+    monkeypatch.setattr("drove.headless.stream_chat_events", stream)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    # Another client can own commands under the same saved session ID.
+    other = tools.launched_task(tools._start_background("sleep 30", 30, tmp_path, session.id))
+    try:
+        assert await run_headless(run, stdout=stdout, stderr=stderr) == code
+        assert stdout.getvalue() == ("done\n" if code == 0 else "")
+        assert "stopped 1 background command" in stderr.getvalue()
+        assert tools.running_background_tasks() == {other}
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
+    finally:
+        tools.stop_background_tasks(wait=True)
+
+
+async def test_interrupt_during_headless_cleanup_waits_for_workers(tmp_path, monkeypatch):
+    loop = asyncio.get_running_loop()
+    stopping = asyncio.Event()
+    release = threading.Event()
+
+    def cleanup(owner, *, wait):
+        assert owner and wait
+        loop.call_soon_threadsafe(stopping.set)
+        assert release.wait(5)
+        return 1
+
+    monkeypatch.setattr("drove.headless.stop_background_tasks", cleanup)
+    monkeypatch.setattr("drove.headless.stream_chat_events", FakeStream(_text("done")))
+    run = HeadlessRun("http://localhost", "m", "go", tmp_path, cwd=tmp_path, json_output=True)
+    stdout = io.StringIO()
+    task = asyncio.create_task(run_headless(run, stdout=stdout, stderr=io.StringIO()))
+    try:
+        await asyncio.wait_for(stopping.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    assert await task == 130
+    assert _events(stdout.getvalue())[-1]["status"] == "interrupted"
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP])
+def test_termination_signal_reaps_background_command(tmp_path: Path, number: int) -> None:
+    # Signal only the subprocess, once its command has actually started.
+    script = """
+import asyncio, json, os, signal, sys
+from pathlib import Path
+import drove.headless as headless
+
+cwd, number = Path(sys.argv[1]), int(sys.argv[2])
+signal.signal(number, signal.SIG_DFL)
+
+async def stream(messages, **kwargs):
+    if messages[-1]["role"] == "user":
+        args = json.dumps({"command": "echo $$ > pid; exec sleep 30", "background": True})
+        yield dict(kind="tool_call", index=0, id="c", name="shell_execute", arguments=args)
+        return
+    pid = cwd / "pid"
+    while not pid.exists() or not pid.read_text().strip():
+        await asyncio.sleep(0.01)
+    os.kill(os.getpid(), number)
+    await asyncio.sleep(10)
+
+headless.stream_chat_events = stream
+run = headless.HeadlessRun(
+    "http://localhost", "m", "go", cwd / "sessions",
+    cwd=cwd, skip_permissions=True, json_output=True
+)
+code = asyncio.run(headless.run_headless(run))
+assert signal.getsignal(number) == signal.SIG_DFL
+sys.exit(code)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(number)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 128 + number, result.stderr
+    final = _events(result.stdout)[-1]
+    assert (final["type"], final["status"], final["exit_code"]) == (
+        "result",
+        "interrupted",
+        result.returncode,
+    )
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+    assert load_session(next((tmp_path / "sessions").rglob("*.json"))).messages[-1]["stopped"]
+
+
 def test_interrupt_waits_for_the_running_tool_and_keeps_its_result(tmp_path: Path) -> None:
     two_calls = [
         {"kind": "tool_call", "index": 0, "id": "c1", "name": "shell_execute", "arguments": "{}"},
@@ -683,6 +810,53 @@ def test_doom_loop_breaker_intercepts_third_identical_failing_call(env) -> None:
     assert result.exit_code == 0
     third_tool_msg = stream.requests[3][-1]["content"]
     assert "Loop detected" in third_tool_msg
+
+
+def test_full_background_slots_do_not_count_as_a_failing_call(env, monkeypatch) -> None:
+    monkeypatch.setattr(tools, "_MAX_BACKGROUND_RUNNING", 0)
+    args = {"command": "true", "background": True}
+    stream = FakeStream(
+        *(_call("shell_execute", args, f"c{i}") for i in range(5)), _text("Gave up")
+    )
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    assert "already running" in stream.requests[4][-1]["content"]
+    assert "Loop detected" in stream.requests[5][-1]["content"]
+
+
+def test_a_launch_runs_once_a_slot_frees_however_often_it_was_refused(env, monkeypatch) -> None:
+    replies = [tools.ToolBusy("Error: busy")] * 7 + ["Started", tools.ToolBusy("Error: busy")]
+    monkeypatch.setattr(tools, "_start_background", lambda *_: replies.pop(0))
+    args = {"command": "true", "background": True}
+    stream = FakeStream(*(_call("shell_execute", args, f"c{i}") for i in range(9)), _text("Done"))
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    seen = [request[-1]["content"] for request in stream.requests[1:]]
+    assert all("Loop detected" in reply for reply in seen[4:7])
+    assert seen[7] == "Started"
+    assert seen[8] == "Error: busy"  # the count started again
+
+
+def test_checking_a_running_task_between_refused_launches_is_still_a_loop(env, monkeypatch) -> None:
+    busy = tools.ToolBusy("Error: busy")
+    monkeypatch.setattr(tools, "_start_background", lambda *_: busy)
+    status = "Task t1 status: running for 3.0s\nCommand: make\n"
+    monkeypatch.setattr(tools, "_check_background_task", lambda *_: status)
+    launch = {"command": "true", "background": True}
+    calls = [
+        call
+        for i in range(5)
+        for call in (
+            _call("shell_execute", launch, f"a{i}"),
+            _call("check_background_task", {"task_id": "t1"}, f"b{i}"),
+        )
+    ]
+    stream = FakeStream(*calls, _text("Gave up"))
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    replies = [request[-1]["content"] for request in stream.requests[1:]]
+    assert replies[0] == "Error: busy"
+    assert "Loop detected" in replies[8]  # the fifth launch
 
 
 def test_pre_stop_syntax_gate_nudges_once_when_edited_file_has_syntax_error(env) -> None:

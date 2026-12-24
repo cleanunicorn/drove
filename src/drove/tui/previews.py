@@ -62,8 +62,11 @@ def shell_details(arguments: str) -> str:
         return "Invalid arguments"
     if not isinstance(args, dict):
         return "Invalid arguments"
-    mode = "background" if args.get("background") else "foreground"
-    return f"{mode} · timeout {_clamp_timeout(args.get('timeout')):g}s"
+    background = args.get("background", False)
+    if not isinstance(background, bool):
+        return "Invalid arguments"
+    mode = "background" if background else "foreground"
+    return f"{mode} · timeout {_clamp_timeout(args.get('timeout'), background=background):g}s"
 
 
 def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = None) -> str:

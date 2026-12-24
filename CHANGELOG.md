@@ -2,8 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an optional wait to `check_background_task` and showed the latest output
+  while the command runs. Press Esc to end the wait and keep the command running.
+
 ### Changed
 
+- Increased the default timeout for explicit background commands from 30 seconds to
+  10 minutes and the maximum to one hour. Foreground limits stayed the same.
 - Kept the end of long tool results in chat summary requests so final errors and
   exit codes survive clipping. Masked file reads now show the line range when available.
 
@@ -11,6 +18,13 @@
 
 - Refused `write_file` calls missing `content`, which previously emptied the file.
   An explicit empty string still writes an empty file.
+- Allowed a background command to start once a slot freed up, even after repeated
+  refusals while all four slots were busy.
+- Restricted background output to the conversation that launched the job and
+  fixed a race that let a command start after Esc.
+- Stopped unfinished background commands on exit from `drove chat -p` without
+  interrupting other runs. Chat and ACP now wait for cleanup on shutdown, and ACP
+  cancellation also stops the session's background commands between replies.
 
 ## v0.55.3 (2026-12-23)
 

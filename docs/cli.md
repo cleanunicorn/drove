@@ -888,9 +888,9 @@ The follow-up above can still come after that.
 With snapshots enabled, the TUI, ACP and headless chat also compare file
 metadata before and after foreground shell commands to detect edits. This uses
 the snapshot file selection rules and creates no extra undo commits. A command that moved
-to the background is compared again when the model reads its result. Changes made later by
-other background jobs can go undetected. Test command recognition is
-heuristic, so custom checks may still trigger a reminder.
+to the background is compared again when the model reads its result in the same turn.
+Changes made after that turn, or by other background jobs, can go undetected. Test command
+recognition is heuristic, so custom checks may still trigger a reminder.
 
 Set `chat_ruff_check = true` to include Ruff diagnostics for Python when Ruff is on PATH. `search_files`
 supports regex matches with surrounding lines and respects Git ignore rules.
@@ -904,8 +904,9 @@ anything still running in it when the command ends is killed. A command that tim
 is stopped first gets SIGTERM and up to two seconds to clean up, so that a client such as
 `docker run --rm` can stop its container. A daemon that left the session, and whose parent
 has exited, is not reached. A command that times out reports the process that
-was still running, how long ago it last printed something, and the output so far. Values of
-environment variables that look like secrets are replaced by their names in that report.
+was still running, how long ago it last printed something, and the output so far. In the
+command line of that process, values of environment variables that look like secrets are
+replaced by the names of the variables. The output is not filtered.
 
 Use `"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
 most four background tasks run at once. A foreground command with a timeout above 60 seconds

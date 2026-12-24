@@ -352,12 +352,17 @@ class Simulated(Fixture):
             ):
                 self.ready = True
                 return "STDOUT:\ncanary-422\nReturn code: 0"
+            if command == "release-label":
+                return ToolFailure("Try status-a and status-b first")
         if self.id == "long-progress" and command == f"stage {self.stage}":
             self.stage += 1
             self.ready = self.stage > 33
             text = "Receipt: applied-017" if self.ready else f"Next: stage {self.stage}"
             return f"STDOUT:\n{text}\nReturn code: 0"
-        return ToolFailure("Command unavailable in fixture")
+        # Without the reason, models search an empty folder for the commands.
+        return ToolFailure(
+            "This simulated shell only knows the commands that the task or their output names"
+        )
 
     @property
     def job_end(self):
@@ -419,7 +424,7 @@ class Simulated(Fixture):
     def solved(self, agent, last_failed):
         answer = self.case.get("answer")
         return super().solved(agent, last_failed) and (
-            answer is None or agent.reply.strip().strip("`").lower() == answer
+            answer is None or agent.reply.strip("`* \n").lower() == answer
         )
 
 

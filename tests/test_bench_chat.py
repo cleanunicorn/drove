@@ -268,8 +268,16 @@ async def test_productive_long_task_and_fallback_require_observed_results():
     commands = [
         ("shell_execute", {"command": c}) for c in ("status-a", "status-b", "release-label")
     ]
-    row = await _run("alternating-failures", *commands, "canary-422")
+    row = await _run("alternating-failures", *commands, "**canary-422**")
     assert row["passed"] and row["failed_calls"] == 2
+    seen = []
+    row = await _run(
+        "alternating-failures",
+        *(("shell_execute", {"command": c}) for c in ("ls", "status-a", "release-label")),
+        lambda results: seen.extend(results) or "canary-422",
+    )
+    assert not row["passed"] and row["failed_calls"] == 3
+    assert "only knows the commands" in seen[0] and "status-b first" in seen[2]
 
 
 async def test_log_and_sleep_metrics():

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Allowed chat to recreate a deleted file after confirming its absence and
+  protected files restored before creation.
+- Stopped the coding benchmark from counting unfinished runs as passes or
+  exporting their partial edits as SWE-bench predictions.
+
 ## v0.56.0 (2026-12-24)
 
 ### Added

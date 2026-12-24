@@ -867,7 +867,9 @@ even for empty files and reads that reach the end. A trailing `+` marks a
 lower bound when the scan reaches 100,000 additional lines. Omit the line
 numbers and count footer from `edit_file` replacements.
 If a file changes after the last read or edit in the session, read it again
-before retrying a refused edit. Both edit tools check Python, JSON and TOML
+before retrying a refused edit. If the file was deleted, use `read_file` to
+confirm it is missing before recreating it with `write_file`. If it reappears,
+read its new contents first. Both edit tools check Python, JSON and TOML
 syntax. When the model tries to finish, Drove checks edited files again.
 It sends at most one follow-up per turn, prioritizing syntax errors. If edits
 have no subsequent recognized check, it asks the model to run a focused check
@@ -1213,6 +1215,9 @@ From a source checkout with a running local server, run
 temporary directory. The two built-in checks compare Python syntax trees
 without executing generated code. Each JSON line reports the outcome, tool
 calls and endpoint-reported token usage. A failed check exits nonzero.
+A paused run, a token limit, an endpoint refusal, a truncated text stream
+or an empty final reply produces an error and no SWE-bench patch, even if an earlier
+edit matched the expected result.
 
 For SWE-bench Lite, supply `--instances cases.jsonl --snapshots DIR`.
 Each line needs `instance_id` and `problem_statement`. Put clean source trees

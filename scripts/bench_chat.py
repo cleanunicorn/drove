@@ -104,6 +104,18 @@ def patch(before: Path, after: Path) -> str:
     return "".join(changes)
 
 
+async def benchmark_stream(**kwargs):
+    """Reject silent EOF on text replies. The tool stream parser checks cut-off calls."""
+    ended = False
+    async with aclosing(stream_chat_events(report_completion=True, **kwargs)) as events:
+        async for event in events:
+            if event["kind"] in {"done", "tool_call", "stop_reason"}:
+                ended = True
+            yield event
+    if not ended:
+        raise RuntimeError("Incomplete response stream")
+
+
 async def evaluate(
     case, model, endpoint, snapshots=None, timeout=300, context_length=None, **hooks
 ):
@@ -150,7 +162,7 @@ async def evaluate(
         )
         output = Output()
         usage: dict[str, int] = {}
-        stream = hooks.pop("stream", stream_chat_events)
+        stream = hooks.pop("stream", benchmark_stream)
 
         async def measured_stream(**kwargs):
             # Summaries and child requests also consume model tokens.
@@ -178,6 +190,12 @@ async def evaluate(
         try:
             async with asyncio.timeout(timeout):
                 await agent.prompt(run.task)
+            # A matching intermediate edit is insufficient for either benchmark.
+            if agent.paused or agent.stop_reason != "end_turn":
+                reason = "paused" if agent.paused else agent.stop_reason
+                raise RuntimeError(f"Incomplete run ({reason})")
+            if not agent.reply.strip():
+                raise RuntimeError("Empty final reply")
             if snapshots is None:
                 result["passed"] = matches(root, case["expected"])
             else:

@@ -4,6 +4,8 @@ import json
 import runpy
 from pathlib import Path
 
+import pytest
+
 bench = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "bench_chat.py"))
 
 
@@ -83,3 +85,80 @@ def test_bench_patch_handles_deleted_and_binary_files(tmp_path: Path):
     assert "--- a/gone.py" in diff and "+++ /dev/null" in diff
     assert "--- /dev/null" in diff and "+++ b/added.py" in diff
     assert "bin.dat" not in diff
+
+
+@pytest.mark.parametrize("reason", ["max_tokens", "refusal", "empty"])
+async def test_interrupted_run_cannot_pass_or_export_an_edit(tmp_path, reason):
+    case = bench["CASES"][0]
+    source = tmp_path / case["instance_id"]
+    source.mkdir()
+    (source / "limits.py").write_text(case["files"]["limits.py"])
+
+    async def stream(**kw):
+        if kw["messages"][-1]["role"] == "tool" or kw["messages"][-1].get("automated_check"):
+            if reason == "empty":
+                yield {"kind": "content", "chunk": " "}
+                return
+            yield {"kind": "content", "chunk": "Partially"}
+            yield {"kind": "stop_reason", "reason": reason}
+        else:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "name": "edit_file",
+                "id": "edit",
+                "arguments": json.dumps(
+                    {"path": "limits.py", "old_string": "<", "new_string": "<="}
+                ),
+            }
+
+    for snapshots in (None, tmp_path):
+        row = await bench["evaluate"](
+            case, "test", "http://localhost", snapshots, context_length=8192, stream=stream
+        )
+        if snapshots is None:
+            assert row["passed"] is False
+        else:
+            assert row["model_patch"] == ""
+        assert reason in row["error"].lower()
+        assert row["tool_calls"] == 1
+
+
+async def test_benchmark_rejects_silent_eof():
+    import httpx
+
+    def respond(request):
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"Half"}}]}\n\n')
+
+    def client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+
+    with pytest.raises(RuntimeError, match="Incomplete response stream"):
+        async for _ in bench["benchmark_stream"](
+            base_url="http://localhost", model="test", messages=[], client_factory=client
+        ):
+            pass
+
+
+async def test_loop_pause_after_correct_edit_is_not_a_pass():
+    calls = 0
+
+    async def stream(**kw):
+        nonlocal calls
+        calls += 1
+        args = {"path": "limits.py"}
+        if calls == 1:
+            args.update(old_string="<", new_string="<=")
+        yield {
+            "kind": "tool_call",
+            "index": 0,
+            "name": "edit_file" if calls == 1 else "read_file",
+            "id": str(calls),
+            "arguments": json.dumps(args),
+        }
+
+    row = await bench["evaluate"](
+        bench["CASES"][0], "test", "http://localhost", context_length=8192, stream=stream
+    )
+    assert not row["passed"]
+    assert "paused" in row["error"]

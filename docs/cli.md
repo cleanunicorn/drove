@@ -869,7 +869,9 @@ numbers and count footer from `edit_file` replacements.
 If a file changes after the last read or edit in the session, read it again
 before retrying a refused edit. If the file was deleted, use `read_file` to
 confirm it is missing before recreating it with `write_file`. If it reappears,
-read its new contents first. Both edit tools check Python, JSON and TOML
+read its new contents first. Creation refuses to follow a dangling symlink.
+Use the intended target path directly to create a missing target.
+Both edit tools check Python, JSON and TOML
 syntax. When the model tries to finish, Drove checks edited files again.
 It sends at most one follow-up per turn, prioritizing syntax errors. If edits
 have no subsequent recognized check, it asks the model to run a focused check

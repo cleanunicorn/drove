@@ -491,7 +491,8 @@ class ToolStopped(ToolFailure):
 
 
 # A missing key means unseen. None records a confirmed missing file.
-type FileVersions = dict[Path, tuple[int, int, int, int] | None]
+type FileVersion = tuple[int, int, int, int]
+type FileVersions = dict[Path, FileVersion | None]
 
 
 @dataclass
@@ -646,10 +647,13 @@ def execute_tool(
     return cap_output(_dispatch(name, arguments, on_output, context or ToolContext()))
 
 
-def _version(path: Path) -> tuple[int, int, int, int] | None:
+def _file_version(info: os.stat_result) -> FileVersion:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _version(path: Path) -> FileVersion | None:
     try:
-        info = path.stat()
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+        return _file_version(path.stat())
     except FileNotFoundError:
         return None
 
@@ -660,42 +664,40 @@ def _file_call(name: str, args: dict[str, Any], context: ToolContext) -> str:
         _check_roots(path, context)
     else:
         _check_write_scope(path, context)
+    # Keep the requested name and directory entry as well as the target.
+    # A replacement symlink changes the target, and "sub/../file" can name
+    # the same entry as "file" even when their absolute spellings differ.
+    keys = {path.absolute()}
     try:
-        cache_key = path.resolve()
+        keys.add(path.parent.resolve() / path.name)
+        keys.add(path.resolve())
     except OSError, RuntimeError:
-        cache_key = path.absolute()
+        pass  # Keep the absolute name if resolution failed.
     try:
         before = _version(path)
     except OSError as exc:
         return ToolFailure(f"Error checking file: {exc}")
-    # A symlink restored at a missing name can change its resolved key.
-    requested = path.absolute()
     if name == "read_file":
         _check_roots(path, context)
         offset, limit, numbered = read_range(args)
         if before is None:
-            context.file_versions[requested] = context.file_versions[cache_key] = None
+            for key in keys:
+                context.file_versions[key] = None
             return ToolFailure(f"Error: file not found: {path}")
         result = _read_file(path, offset, limit, numbered)
-    elif context.file_versions.get(cache_key, before) != before or (
-        before is not None and context.file_versions.get(requested, before) is None
-    ):
-        return ToolFailure(
-            f"Error: {path} changed since the last read or edit. "
-            "Use read_file again before editing."
-        )
+        if isinstance(result, ToolFailure):
+            return result
+        version = before
+    elif any(context.file_versions.get(key, before) != before for key in keys):
+        raise _stale_file(path)
     elif name == "write_file":
-        result = _write_file(args, context, create=before is None)
+        result, version = _write_file(args, context, before)
+    elif before is None:
+        return ToolFailure(f"Error: file not found: {path}")
     else:
-        result = _edit_file(args, context)
-    if not isinstance(result, ToolFailure):
-        try:
-            version = before if name == "read_file" else _version(path)
-        except OSError:
-            return result  # The write already succeeded. Keep the previous guard.
-        if requested != cache_key and context.file_versions.get(requested) is None:
-            context.file_versions.pop(requested, None)
-        context.file_versions[cache_key] = version
+        result, version = _edit_file(args, context, before)
+    for key in keys:
+        context.file_versions[key] = version
     return result
 
 
@@ -942,63 +944,89 @@ def resolve_edited_path(name: str, arguments: str, cwd: Path) -> Path | None:
         return None
 
 
-def _write_file(args: dict[str, Any], context: ToolContext, *, create: bool) -> str:
+def _stale_file(path: Path) -> _Refused:
+    return _Refused(
+        f"Error: {path} changed since the last read or edit. Use read_file again before editing."
+    )
+
+
+def _write_checked(path: Path, content: str, before: FileVersion | None) -> FileVersion:
+    """Check and record the open file, even if another writer replaces its name."""
+    data = content.encode("utf-8")
+    if before is None:
+        stream = path.open("xb")
+    else:
+        # Opening with O_TRUNC would destroy a replacement before we can check it.
+        stream = os.fdopen(os.open(path, os.O_WRONLY | os.O_NONBLOCK), "wb")
+    with stream:
+        if before is not None:
+            if _file_version(os.fstat(stream.fileno())) != before:
+                raise _stale_file(path)
+            stream.truncate(0)
+        stream.write(data)
+        stream.flush()
+        return _file_version(os.fstat(stream.fileno()))
+
+
+def _write_file(
+    args: dict[str, Any], context: ToolContext, before: FileVersion | None
+) -> tuple[str, FileVersion]:
     path = _path_arg(args, context, "")
     if "content" not in args:
         # Never guess: an empty string here would wipe an existing file.
-        return ToolFailure(
+        raise _Refused(
             'Error: content is missing. Nothing was written. Pass "" to write an empty file.'
         )
     content = args["content"]
     if not isinstance(content, str):
-        return ToolFailure("Error: content must be a string")
+        raise _Refused("Error: content must be a string")
 
     _check_write_scope(path, context)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         _check_write_scope(path, context)
-        # Do not truncate a file restored between the version check and open.
-        with path.open("x" if create else "w", encoding="utf-8") as f:
-            f.write(content)
+        version = _write_checked(path, content, before)
     except OSError as e:
-        return ToolFailure(f"Error writing file: {e}")
+        raise _Refused(f"Error writing file: {e}")
     msg = f"Successfully wrote {len(content)} bytes to {path}"
     if warning := _edit_diagnostics(path, content, context):
         msg += f"\n{warning}"
-    return msg
+    return msg, version
 
 
-def _edit_file(args: dict[str, Any], context: ToolContext) -> str:
+def _edit_file(
+    args: dict[str, Any], context: ToolContext, before: FileVersion
+) -> tuple[str, FileVersion]:
     path = _path_arg(args, context, "")
     specs = parse_edit_specs(args)
     _check_write_scope(path, context)
     if not path.exists():
-        return ToolFailure(f"Error: file not found: {path}")
+        raise _Refused(f"Error: file not found: {path}")
     if not path.is_file():
-        return ToolFailure(f"Error: not a file: {path}")
+        raise _Refused(f"Error: not a file: {path}")
 
     try:
         raw = path.read_bytes()
     except OSError as e:
-        return ToolFailure(f"Error reading file: {e}")
+        raise _Refused(f"Error reading file: {e}")
     try:
         original = raw.decode("utf-8")
     except UnicodeDecodeError:
-        return ToolFailure(f"Error: {path} is not valid UTF-8 text")
+        raise _Refused(f"Error: {path} is not valid UTF-8 text")
 
     display = args.get("path", str(path))
     updated = apply_edits_to_text(original, specs, str(display))
     try:
         _check_write_scope(path, context)
-        path.write_bytes(updated.encode("utf-8"))
+        version = _write_checked(path, updated, before)
     except OSError as e:
-        return ToolFailure(f"Error writing file: {e}")
+        raise _Refused(f"Error writing file: {e}")
 
     stat, patch = _format_edit_diff(original, updated, str(display))
     msg = f"Successfully edited {path} ({stat})\n{patch}"
     if warning := _edit_diagnostics(path, updated, context):
         msg += f"\n{warning}"
-    return msg
+    return msg, version
 
 
 def _git_unignored_files(path: Path) -> list[str] | None:

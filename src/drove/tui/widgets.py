@@ -58,6 +58,8 @@ class ToolCallEntry:
         self.ended_at: datetime | None = None
         self.duration_ms: int | None = None
         self.last_output_at: datetime | None = None
+        # Time the user took to answer this call's permission question, if it asked one.
+        self.approval_ms: int | None = None
         self.expanded = expanded
         self._live_output: str | None = None
         # Calls of one reply that ran at the same time share a number.
@@ -104,21 +106,32 @@ class ToolCallEntry:
             return None if self.background.status == "running" else self.background.seconds
         return self.duration_ms / 1000 if self.duration_ms is not None else None
 
+    def answered(self, seconds: float) -> None:
+        """Count time the user took to answer a permission question, apart from the run."""
+        self.approval_ms = (self.approval_ms or 0) + round(seconds * 1000)
+        if self.started is not None:
+            self.started += seconds  # fetch_url asked about a redirect while it ran
+
     def run_record(self) -> dict[str, Any] | None:
+        asked = {} if self.approval_ms is None else {"approval_ms": self.approval_ms}
         if self.started_at is None or self.ended_at is None:
-            return None
+            return {"state": self.state, **asked} if asked else None
         if (task_id := self.launched_task()) is not None:
             # The command is still going: settle_background_run() adds how it ends.
             return {
                 "start": self.started_at.isoformat(timespec="seconds"),
                 "state": "running",
                 "background": {"id": task_id},
+                # How long the chat waited before the command went on in the background.
+                "launch_ms": self.duration_ms or 0,
+                **asked,
             }
         record = {
             "start": self.started_at.isoformat(timespec="seconds"),
             "end": self.ended_at.isoformat(timespec="seconds"),
             "duration_ms": self.duration_ms,
             "state": self.state,
+            **asked,
         }
         if self.batch is not None:
             record["batch"] = self.batch

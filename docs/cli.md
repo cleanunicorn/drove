@@ -31,6 +31,7 @@ the command; subcommand options follow it.
 | `drove models delete NAME` | Remove local model files and config | `-y, --yes` |
 | `drove integrate AGENT [MODEL…]` | Configure pi, opencode, or Kilo Code | `-d, --default`, `-n, --dry-run`, `--remove` |
 | `drove sessions export ID` | Export a saved chat to Markdown or HTML | `-o, --output`, `-f, --format md\|html`, `-m, --model`, `--force` |
+| `drove sessions audit [ID]` | [Show where the time of saved chats went](#session-audit) | `-n, --last N` (default 10), `-m, --model`, `--json` |
 | `drove observe` | Browse request logs in a TUI | `-m, --model` |
 | `drove upgrade` | Update the installed drove tool to the latest `main` ([details](./operations.md#upgrade-drove)) | `--ref`, `--repo`, `--extras`, `-f, --force`, `-n, --dry-run` |
 | `drove observe web` | Serve the request log web UI | `--host`, `--port` (default `127.0.0.1:8877`) |
@@ -1071,10 +1072,11 @@ duplicate reads, resets the stall count even within that response.
 The third stalled response pauses the turn. Chat holds any queued messages
 until you select **▸ resume queued**. The next turn starts with a fresh window.
 
-Saved assistant messages in tool-using turns include local `progress` data.
-Call, duplicate and recovery counts are cumulative within the turn. Request
-time and batch size are per response. Tool-calling responses also store prompt
-and completion counts when available. The latest recognized check can be
+Saved messages include local `progress` data, which is never sent to a model.
+[Session audit](#session-audit) describes the times and costs in it. In
+tool-using turns, assistant messages also hold call, duplicate and recovery
+counts, which are cumulative within the turn, and the batch size of each
+response. The latest recognized check can be
 `not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
 timeouts, pipelines and compound shell commands as `inconclusive` because
 the final status may come from a different command. Commands joined only by
@@ -1111,6 +1113,51 @@ does not lead to a resend.
 cannot remove text it has already received, so there the note says that the reply starts
 over.
 
+## Session audit
+
+`drove sessions audit` shows where the time of your latest saved chats went. Pass a
+session id (or a unique prefix) for the full report of one chat:
+
+```bash
+drove sessions audit                      # the 10 latest sessions
+drove sessions audit 20261209-101500
+drove sessions audit --last 50 --json     # exact values, one object per session
+```
+
+The report splits the time you waited into parts that add up:
+
+| Part | What it is |
+| --- | --- |
+| Generation, prompt processing | As timed by llama-server |
+| Waiting | From sending a request to the start of the reply, without prompt processing: a busy slot, loading the model, restoring its prompt cache |
+| Requests without a breakdown | Whole requests to an endpoint that does not report timings, or that were stopped before it did |
+| Approvals | From showing a permission question to your answer |
+| Tools | Tool calls, including the model requests that `explore_codebase` makes. Calls that ran at the same time count once |
+| Sleeps in shell commands | `sleep N` written out in a foreground command, up to the time that command took. A sleep inside a loop counts once |
+| Commands killed at their timeout | Foreground commands, without their sleeps |
+| Other | The rest of each turn: summaries during it, failed requests, file snapshots |
+
+Summaries made between turns, such as by `/compact`, are in none of the parts.
+
+It also counts prompt tokens processed and reused from the cache, and how each turn
+ended: `answered`, `stopped` (by you), `error` with its kind (such as `backend_died`,
+`overflow`, `connection`, `timeout`, `http_503` or `max_tokens`), `paused` after repeated
+unchanged reads, `empty`, or `unfinished` when drove was killed or is still working on it.
+
+The command only reads sessions and never prints their messages. Sessions saved by older
+versions lack some of these values: the report then says `not recorded` (`null` in JSON)
+instead of guessing, and `≥` marks a lower bound.
+
+The values are saved in the session file as `progress` and `tool_runs`:
+
+- **Assistant messages, `progress`:** `request_ms`; `prompt_tokens` and
+  `completion_tokens` when the endpoint reports usage; and from llama-server,
+  `prompt_n` (tokens processed), `cache_n` (tokens reused), `prompt_ms`,
+  `predicted_n`, `predicted_ms` and `wait_ms`.
+- **Assistant messages, `tool_runs`:** `start`, `end` and `duration_ms` of each call, and
+  `approval_ms` if it asked for permission, which `duration_ms` leaves out. A command that
+  runs in the background has `launch_ms`, the time the chat waited for the call itself.
+- **User messages, `progress`:** `outcome`, `error` and `turn_ms` of the turn they started.
 ## Compacting the context
 
 The whole conversation is sent with every request, so a long chat, and tool output
@@ -1272,14 +1319,64 @@ temporary directory. The two built-in checks compare Python syntax trees
 without executing generated code. Each JSON line reports the outcome, tool
 calls and endpoint-reported token usage. A failed check exits nonzero.
 
+`--case NAME` selects other cases and can be given more than once. `--repeat N`
+runs each case N times. With `--seed S`, the first round uses seed S and each
+later round one more. Save the lines to a file to compare harness versions:
+
+```bash
+uv run python scripts/bench_chat.py MODEL --case slow-build --case timeout \
+  --repeat 5 --seed 41 --cache-state warm > before.jsonl
+uv run python scripts/bench_chat.py --summarize before.jsonl
+```
+
+| Cases | Commands |
+| --- | --- |
+| `inclusive-limit`, `rename-helper` (default) | No shell |
+| `short-fix`, `slow-build`, `timeout`, `large-log`, `log-tail`, `alternating-failures`, `long-progress` | Simulated, nothing is executed |
+| `slow-failure`, `server-probe`, `two-jobs` | Really run, need `--allow-shell` |
+
+The last three show how the model handles slow commands:
+
+- `slow-failure`: a build that takes 75 seconds, then fails on a setting the
+  model has to fix.
+- `server-probe`: a server that never exits, which the model has to start and
+  request a page from.
+- `two-jobs`: two independent jobs of 40 seconds each, which can run at once.
+
+With `--allow-shell`, these cases run every command the model writes, as you and
+without asking. They start in a temporary directory, but nothing keeps a command
+inside it. Each run may take 15 minutes. Afterwards the runner stops the
+background jobs. On Linux it also kills processes that the model detached, and
+reports their number as `left_running`.
+
+Each line reports these costs:
+
+| Field | Meaning |
+| --- | --- |
+| `outcome`, `passed` | How the run ended, and whether the task was solved |
+| `wall_ms` | Real time |
+| `elapsed_ms` | Real time plus the waits of simulated commands (`simulated_wait_ms`) |
+| `requests`, `usage` | Model requests and their tokens. `processed_tokens` and `reused_tokens` split the prompts by what the server had cached |
+| `sleep_ms` | Time in `sleep N` commands in the foreground |
+| `detached_launches` | Commands using `nohup`, `setsid` or `&` |
+| `timeout_kills` | Commands killed at their time limit |
+| `job_end_to_request_ms` | For each background job that ended, the time until the next model request |
+| `verified_ms`, `calls_after_verification` | When the work was first correct, and tool calls made after that |
+
+`--summarize` groups lines by model, cache label and case. Its median and slowest
+times cover solved runs. Its costs per solve include the failed runs, and are
+`null` without a solve or when a request did not report its tokens. The cache
+label is only a note of the state you observed. The runner does not warm or reset
+the server.
+
 For SWE-bench Lite, supply `--instances cases.jsonl --snapshots DIR`.
 Each line needs `instance_id` and `problem_statement`. Put clean source trees
 at the corresponding base commits in `DIR/INSTANCE_ID`, without symlinks.
 The runner copies each tree, allows local file edits and produces UTF-8
 unified diffs in `model_patch`. Use the SWE-bench evaluator to score those
 predictions. Generating a patch alone does not establish a pass.
-The default per-task timeout is 300 seconds. Set `--timeout SECONDS` for
-slower models. Shell calls receive no approval.
+The default per-task timeout is 300 seconds, or 900 for the cases that run real
+commands. Set `--timeout SECONDS` for slower models. SWE-bench tasks have no shell.
 Set `--context-length TOKENS` to match a fixed server context window. Automatic
 compaction is enabled. Results list compaction events and include usage
 reported for summary requests.

@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -71,6 +72,7 @@ async def test_escape_stops_stream_and_saves_partial(tmp_path, monkeypatch):
             "role": "assistant",
             "content": "partial reply",
             "stopped": True,
+            "progress": {"request_ms": ANY},
         }
         saved = json.loads(next(tmp_path.rglob("*.json")).read_text())
         assert saved["messages"] == chat._history

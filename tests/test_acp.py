@@ -199,6 +199,13 @@ async def test_permissions(tmp_path, endpoint, choice):
     async with agent(tmp_path) as c:
         sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
         response = await c.prompt(sid, choice)
+        saved = find_session(tmp_path / "sessions", sid).messages
+        [run] = next(m for m in saved if "tool_calls" in m)["tool_runs"]
+        assert run["approval_ms"] >= 0 and ("duration_ms" in run) == (
+            choice not in ("deny", "cancel")
+        )
+        outcome = next(m for m in saved if m["role"] == "user")["progress"]["outcome"]
+        assert outcome == ("stopped" if choice == "cancel" else "answered")
         if choice == "cancel":
             assert response == {"stopReason": "cancelled"}
             assert len(requests) == 1

@@ -181,6 +181,10 @@ reports token usage and the context length. To do it yourself:
 The saved conversation keeps everything. See
 [Compacting the context](./cli.md#compacting-the-context).
 
+If chats feel slow, `drove sessions audit` shows whether the time went into generation,
+prompt processing, loading the model, approvals or commands. See
+[Session audit](./cli.md#session-audit).
+
 ## Run it without the interface
 
 `-p` runs one task and prints only the final reply on stdout:

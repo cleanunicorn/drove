@@ -12,8 +12,9 @@ from typer.testing import CliRunner
 
 from drove.cli.main import app
 from drove.compaction import apply_summary, drop_tool_outputs
-from drove.session_audit import audit_session, literal_sleep_seconds
+from drove.session_audit import audit_session
 from drove.sessions import Session, new_session, save_session, session_tool_stats
+from drove.sleeps import literal_sleep_seconds
 
 SECRET = "the-secret-content"
 

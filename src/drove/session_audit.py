@@ -16,6 +16,7 @@ from typing import Any
 from drove.progress import TURN_OUTCOMES
 from drove.session_export import full_conversation
 from drove.sessions import Session, list_all_sessions
+from drove.sleeps import literal_sleep_seconds
 
 #: What a turn's time is split into. The parts do not overlap, so they add up.
 TIME_PARTS = (
@@ -30,9 +31,6 @@ TIME_PARTS = (
     "other",
 )
 
-# A number right before < or > is a file descriptor, as in "sleep 30 2>/dev/null".
-_SLEEP_RE = re.compile(r"(?<![\w./-])sleep((?:[ \t]+(?:\d+(?:\.\d+)?|\.\d+)[smhd]?(?![\w.<>]))+)")
-_SLEEP_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _ERROR_KIND_RE = re.compile(r"[a-z]+(?:_[a-z0-9]+)*")
 _TIMED_OUT = "Error: command timed out after "
 _NOT_RUN = "Error: Tool not executed"
@@ -92,15 +90,6 @@ class SessionAudit:
             "active_ms": self.active_ms,
             "time_ms": self.time_ms,
         }
-
-
-def literal_sleep_seconds(command: str) -> float:
-    """Seconds of ``sleep N`` written out in *command*. One inside a loop counts once."""
-    return sum(
-        float(value.rstrip("smhd")) * _SLEEP_UNITS.get(value[-1], 1)
-        for match in _SLEEP_RE.finditer(command)
-        for value in match[1].split()
-    )
 
 
 def _count(data: Any, key: str) -> int | None:

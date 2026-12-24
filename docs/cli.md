@@ -1159,6 +1159,7 @@ The values are saved in the session file as `progress` and `tool_runs`:
   `approval_ms` if it asked for permission, which `duration_ms` leaves out. A command that
   runs in the background has `launch_ms`, the time the chat waited for the call itself.
 - **User messages, `progress`:** `outcome`, `error` and `turn_ms` of the turn they started.
+
 ## Compacting the context
 
 The whole conversation is sent with every request, so a long chat, and tool output
@@ -1322,12 +1323,18 @@ calls and endpoint-reported token usage. A failed check exits nonzero.
 
 `--case NAME` selects other cases and can be given more than once. `--repeat N`
 runs each case N times. With `--seed S`, the first round uses seed S and each
-later round one more. Save the lines to a file to compare harness versions:
+later round one more. To compare two versions of drove, check the older one out next
+to this one and run the script of the newer checkout with both. The lines do not say
+which version they are from, so save them to separate files:
 
 ```bash
-uv run python scripts/bench_chat.py MODEL --case slow-build --case timeout \
-  --repeat 5 --seed 41 --cache-state warm > before.jsonl
+git worktree add ../drove-before v0.55.3
+uv run --project ../drove-before python scripts/bench_chat.py MODEL \
+  --case slow-build --case timeout --repeat 5 --seed 41 --cache-state warm > before.jsonl
+uv run python scripts/bench_chat.py MODEL \
+  --case slow-build --case timeout --repeat 5 --seed 41 --cache-state warm > after.jsonl
 uv run python scripts/bench_chat.py --summarize before.jsonl
+uv run python scripts/bench_chat.py --summarize after.jsonl
 ```
 
 | Cases | Commands |
@@ -1358,9 +1365,12 @@ Each line reports these costs:
 | `wall_ms` | Real time |
 | `elapsed_ms` | Real time plus the waits of simulated commands (`simulated_wait_ms`) |
 | `requests`, `usage` | Model requests and their tokens. `processed_tokens` and `reused_tokens` split the prompts by what the server had cached |
-| `sleep_ms` | Time in `sleep N` commands in the foreground |
+| `sleep_ms` | Time in `sleep N` commands in the foreground. A sleep inside a loop counts once, so compare `tool_ms` too |
 | `detached_launches` | Commands using `nohup`, `setsid` or `&` |
 | `timeout_kills` | Commands killed at their time limit |
+| `waited_checks` | Checks of a background job in which the model asked to wait |
+| `quick_polls` | Checks that returned within a second while the job still ran. Each costs a model request |
+| `repeat_polls` | Checks of a job already reported as ended |
 | `job_end_to_request_ms` | For each background job that ended, the time until the next model request |
 | `verified_ms`, `calls_after_verification` | When the work was first correct, and tool calls made after that |
 

@@ -1,5 +1,6 @@
 """Offline checks for the local coding benchmark."""
 
+import ast
 import json
 import runpy
 import sys
@@ -284,6 +285,21 @@ async def test_log_and_sleep_metrics():
     assert row["passed"] and row["simulated_wait_ms"] == 20000
     assert row["sleep_ms"] == 20000 and row["repeat_polls"] == 1
     assert row["job_end_to_request_ms"] == [18000]
+    assert row["waited_checks"] == row["quick_polls"] == 0
+
+    wait = ("check_background_task", {"task_id": "job00001", "wait": 1})
+    row = await _run("slow-build", launch, poll, wait, "release-4021")
+    assert row["passed"], row
+    assert row["quick_polls"] == 1 and row["waited_checks"] == 1 and row["repeat_polls"] == 0
+    total = bench["summarize"]([row, row])
+    assert (total["quick_polls"], total["waited_checks"], total["repeat_polls"]) == (2, 2, 0)
+
+
+def test_the_script_does_not_import_what_an_older_drove_lacks():
+    # A comparison runs this script against the older version too.
+    source = (Path(__file__).parents[1] / "scripts" / "bench_chat.py").read_text()
+    imports = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.ImportFrom)]
+    assert not {"drove.session_audit", "drove.sleeps"} & {node.module for node in imports}
 
 
 async def test_last_invalid_command_overrides_previously_correct_check():

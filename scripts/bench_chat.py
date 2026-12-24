@@ -7,6 +7,7 @@ import difflib
 import json
 import os
 import re
+import runpy
 import secrets
 import shutil
 import signal
@@ -20,7 +21,6 @@ from statistics import median
 from drove.agent_loop import AgentLoop, AgentRun
 from drove.compaction import outgoing_messages
 from drove.project_context import CODING_GUIDELINES
-from drove.session_audit import literal_sleep_seconds
 from drove.tools import (
     TOOL_DEFINITIONS,
     ToolFailure,
@@ -32,6 +32,11 @@ from drove.tools import (
 )
 from drove.tui.stream import stream_chat_events
 from drove.verification import _shell_commands
+
+# From this checkout, because the drove being measured may be an older version without it.
+literal_sleep_seconds = runpy.run_path(
+    str(Path(__file__).resolve().parents[1] / "src" / "drove" / "sleeps.py")
+)["literal_sleep_seconds"]
 
 DEFAULT_CASES = [
     {
@@ -514,6 +519,7 @@ class Output:
         self.detached = 0
         self.gaps = []
         self.job_reports = Counter()
+        self.waited_checks = self.quick_polls = 0
         self.usage = Counter()
         self.coverage = Counter()
 
@@ -524,19 +530,25 @@ class Output:
         """Run a tool, and count the habits that background jobs should replace."""
         began = self.elapsed()
         result = self.fixture.execute(name, arguments, context=context)
-        if name == "shell_execute" and self.fixture.shell:
-            try:
-                args = json.loads(arguments)
-            except ValueError:
-                args = None
-            if isinstance(args, dict) and isinstance(command := args.get("command"), str):
-                self.detached += detaches(command)
-                if not args.get("background"):
-                    self.sleep += min(literal_sleep_seconds(command), self.elapsed() - began)
+        try:
+            args = json.loads(arguments)
+        except ValueError:
+            return result
+        if not isinstance(args, dict) or not self.fixture.shell:
+            return result
+        if name == "shell_execute" and isinstance(command := args.get("command"), str):
+            self.detached += detaches(command)
+            if not args.get("background"):
+                self.sleep += min(literal_sleep_seconds(command), self.elapsed() - began)
         elif name == "check_background_task" and (
-            m := re.match(r"Task (\w+) status: (?!running)", result)
+            m := re.match(r"Task (\w+) status: (running)?", result)
         ):
-            self.job_reports[m[1]] += 1
+            self.waited_checks += args.get("wait") not in (None, 0, "0")
+            if m[2]:
+                # By the clock: an older drove ignores a wait.
+                self.quick_polls += self.elapsed() - began < 1
+            else:
+                self.job_reports[m[1]] += 1
         return result
 
     async def approve(self, call, decision):
@@ -620,6 +632,8 @@ class Output:
             "detached_launches": self.detached,
             "timeout_kills": self.fixture.timeout_kills,
             "job_end_to_request_ms": [round(gap * 1000) for gap in self.gaps],
+            "waited_checks": self.waited_checks,
+            "quick_polls": self.quick_polls,
             "repeat_polls": self.job_reports.total() - len(self.job_reports),
             "requests": self.requests,
             "usage": dict(self.usage),
@@ -797,7 +811,14 @@ def summarize(rows):
         "ms_per_solve": sum(r["elapsed_ms"] for r in rows) / len(times) if times else None,
         "requests_per_solve": sum(r["requests"] for r in rows) / len(times) if times else None,
     }
-    for key in ("sleep_ms", "detached_launches", "timeout_kills"):
+    for key in (
+        "sleep_ms",
+        "detached_launches",
+        "timeout_kills",
+        "waited_checks",
+        "quick_polls",
+        "repeat_polls",
+    ):
         result[key] = sum(r[key] for r in rows)
     gaps = [gap for r in rows for gap in r["job_end_to_request_ms"]]
     result["median_job_end_to_request_ms"] = median(gaps) if gaps else None

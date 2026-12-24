@@ -1656,6 +1656,21 @@ def test_stale_edit_shows_the_current_text_and_can_be_retried(tmp_path):
         assert "Use read_file again" in execute_tool("edit_file", edit, context=ctx)
 
 
+def test_stale_edit_never_blames_the_path_when_reading_it_was_not_approved(tmp_path):
+    """Remote endpoints approve an edit by itself, without any directory open for reading."""
+    ctx = ToolContext(cwd=tmp_path)
+    target = tmp_path / "module.py"
+    target.write_text("x = 1\n")
+    execute_tool("read_file", '{"path":"module.py"}', context=ctx)
+    target.write_text("x = 1\ny = 3\n")
+    ctx.read_roots = ()
+    edit = '{"path":"module.py","old_string":"x = 1","new_string":"x = 2"}'
+    refused = execute_tool("edit_file", edit, context=ctx)
+    assert isinstance(refused, ToolFailure)
+    assert "changed since the last read" in refused and "Use read_file again" in refused
+    assert "approved directories" not in refused and "y = 3" not in refused
+
+
 def test_shell_spills_complete_private_log(tmp_path):
     cmd = _python("print('first' + 'x'*90000 + 'last')")
     result = execute_tool(

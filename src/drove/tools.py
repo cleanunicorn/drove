@@ -602,7 +602,9 @@ class ToolLoopGuard:
         )
 
     def record(self, name: str, arguments: str, *, failed: bool, result: str = "") -> None:
-        self._busy = 0
+        # Seeing that a task still runs frees no slot, so launching again is still a loop.
+        if name != "check_background_task" or " status: running " not in result.split("\n", 1)[0]:
+            self._busy = 0
         sig = self.signature(name, arguments)
         # A shell command repeated with identical arguments is only a stuck loop when it
         # also returns identical output. A deliberate poll (a health-check curl, `ps`,
@@ -684,7 +686,13 @@ def _stale_file(
     them, so it still needs a read_file call, as do files too long to show whole.
     """
     message = f"Error: {path} changed since the last read or edit."
-    current = _read_file({"path": str(path)}, context) if name == "edit_file" else ""
+    current = ""
+    if name == "edit_file":
+        try:
+            current = _read_file({"path": str(path)}, context)
+        except _Refused:
+            # This edit was approved, but reading the path was not. Say only what is wrong.
+            return ToolFailure(f"{message} Use read_file again before editing.")
     if (
         name != "edit_file"
         or version is None

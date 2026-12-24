@@ -714,6 +714,30 @@ def test_a_launch_runs_once_a_slot_frees_however_often_it_was_refused(env, monke
     assert seen[8] == "Error: busy"  # the count started again
 
 
+def test_checking_a_running_task_between_refused_launches_is_still_a_loop(env, monkeypatch) -> None:
+    from drove import tools
+
+    busy = tools.ToolBusy("Error: busy")
+    monkeypatch.setattr(tools, "_start_background", lambda *_: busy)
+    status = "Task t1 status: running for 3.0s\nCommand: make\n"
+    monkeypatch.setattr(tools, "_check_background_task", lambda *_: status)
+    launch = {"command": "true", "background": True}
+    calls = [
+        call
+        for i in range(5)
+        for call in (
+            _call("shell_execute", launch, f"a{i}"),
+            _call("check_background_task", {"task_id": "t1"}, f"b{i}"),
+        )
+    ]
+    stream = FakeStream(*calls, _text("Gave up"))
+    result = _invoke(env, stream, "m", "-p", "build", "--dangerously-skip-permissions")
+    assert result.exit_code == 0
+    replies = [request[-1]["content"] for request in stream.requests[1:]]
+    assert replies[0] == "Error: busy"
+    assert "Loop detected" in replies[8]  # the fifth launch
+
+
 def test_a_copied_elision_placeholder_is_never_written(env) -> None:
     content = "x = 1\n… [1,234 characters left out of context]"
     stream = FakeStream(

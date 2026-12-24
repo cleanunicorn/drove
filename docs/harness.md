@@ -81,7 +81,7 @@ open it, or press **Ctrl+O** to unfold them all.
 - **Send another message** while the model works and it waits in a queue.
 - **Esc** stops the reply and any command it is running. Work already done stays.
 - **Esc twice quickly** also stops background commands from earlier turns, such as
-  a development server.
+  a development server, and one the model is waiting for.
 
 ### 5. Check the result
 
@@ -130,7 +130,7 @@ These are the built-in tools and what happens by default with a local server:
 | `edit_file` | Replaces text in a file | Every time |
 | `write_file` | Creates or replaces a file | Every time |
 | `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory |
-| `check_background_task` | Reads a background command's status and output, or waits for it to end | Never |
+| `check_background_task` | Reads a background command's status and output, waits for it to end, or stops it | Never |
 | `fetch_url` | Downloads a web page | Once per site until you allow it; private addresses get a separate warning |
 | `todo_write` | Updates the plan shown in the side pane | Never |
 
@@ -229,6 +229,9 @@ To use the harness from an editor or another app, see
 - **A long command is killed.** The model's commands stop after 30 seconds unless
   it asks for longer, up to 600. Tell it to use a longer timeout, or to run the
   command in the background, where the limit is 10 minutes and can be raised to an hour.
+- **A command moves to the background.** After 60 seconds the model gets control back
+  while the command goes on under its own timeout. It can wait for the result or do
+  something else.
 
 For server and model problems, see [Troubleshooting](./troubleshooting.md).
 

@@ -20,6 +20,7 @@ from drove.chat_binary import (
 )
 from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
+from drove.tools import stop_background_tasks
 from drove.tui.go_client import PROTOCOL_VERSION, GoChat
 
 
@@ -172,6 +173,9 @@ async def _shutdown(chat: GoChat) -> None:
     for task in jobs:
         task.cancel()
     await asyncio.gather(*jobs, return_exceptions=True)
+    # Quitting asked background commands to stop. Exiting now would end the threads that
+    # still have to kill those that ignore it.
+    await asyncio.to_thread(stop_background_tasks, wait=True)
 
 
 async def _run(chat: GoChat, binary: Path, picker: ModelPicker | None) -> str | None:

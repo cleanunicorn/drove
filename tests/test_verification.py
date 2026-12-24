@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -406,6 +407,127 @@ async def test_shell_change_after_the_launch_makes_a_background_check_stale(
     await _call(verification, _shell("echo 1 > data.py"), tmp_path, snapshots)
     await _read(verification, task_id, tmp_path)
     assert verification.needs_check
+
+
+def _snapshots(tmp_path: Path) -> SnapshotStore:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    return SnapshotStore(tmp_path.parent / f"{tmp_path.name}-store", tmp_path)
+
+
+async def _hand_over(
+    verification: TurnVerification, command: str, cwd: Path, snapshots: SnapshotStore | None
+) -> str:
+    """Run *command* in the foreground until it moves to the background."""
+    call = {
+        "name": "shell_execute",
+        "arguments": json.dumps({"command": command, "timeout": 30}),
+    }
+    task_id = launched_task(await _call(verification, call, cwd, snapshots))
+    assert task_id is not None
+    return task_id
+
+
+@pytest.fixture
+def quick_hand_over(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr("drove.tools._HAND_OVER_SECONDS", 0.2)
+    yield
+    stop_background_tasks(wait=True)
+
+
+async def _read_from(
+    verification: TurnVerification, task_id: str, cwd: Path, snapshots: SnapshotStore, wait: int
+) -> str:
+    call = {
+        "name": "check_background_task",
+        "arguments": json.dumps({"task_id": task_id, "wait": wait}),
+    }
+    return await _call(verification, call, cwd, snapshots)
+
+
+@pytest.mark.parametrize("needs_check", [False, True])
+async def test_files_changed_after_a_hand_over_count_once_its_result_is_read(
+    tmp_path: Path, quick_hand_over: None, needs_check: bool
+) -> None:
+    snapshots = _snapshots(tmp_path)
+    verification = TurnVerification(needs_check=needs_check)
+    command = "until [ -e .git/go ]; do sleep 0.02; done; echo 1 > data.py"
+    task_id = await _hand_over(verification, command, tmp_path, snapshots)
+    assert verification.needs_check == needs_check
+    # Nothing can be concluded before the model knows how it ended.
+    assert task_id in (verification.unfinished_command() or "")
+    verification.asked.clear()
+
+    # A check in between does not cover what the command changes later.
+    verification.needs_check = False
+    result = await _read_from(verification, task_id, tmp_path, snapshots, 0)
+    assert "status: running" in result and not verification.needs_check
+    assert verification.unfinished_command() is None  # the model knows that it still runs
+    assert await verification.reminder() is None
+    (tmp_path / ".git" / "go").touch()
+    assert "status: finished" in await _read_from(verification, task_id, tmp_path, snapshots, 10)
+    assert verification.needs_check
+    assert "without a subsequent check" in (await verification.reminder() or "")
+
+
+@pytest.mark.parametrize("changes", [False, True])
+async def test_a_check_covers_what_was_changed_while_a_handed_over_command_ran(
+    tmp_path: Path, quick_hand_over: None, changes: bool
+) -> None:
+    snapshots = _snapshots(tmp_path)
+    (tmp_path / "test_it.py").write_text("pass")
+    verification = TurnVerification()
+    last = "echo 1 > data.py" if changes else "true"
+    command = f"until [ -e .git/go ]; do sleep 0.02; done; {last}"
+    task_id = await _hand_over(verification, command, tmp_path, snapshots)
+    edit = {"path": str(tmp_path / "app.py"), "content": "x = 1\n"}
+    write = {"name": "write_file", "arguments": json.dumps(edit)}
+    await _call(verification, write, tmp_path, snapshots)
+    check = {"name": "shell_execute", "arguments": '{"command": "python3 test_it.py"}'}
+    await _call(verification, check, tmp_path, snapshots)
+    assert verification.outcome == "passed"
+
+    (tmp_path / ".git" / "go").touch()
+    await _read_from(verification, task_id, tmp_path, snapshots, 10)
+    assert verification.needs_check == changes
+
+
+async def test_a_handed_over_command_without_changes_needs_no_check(
+    tmp_path: Path, quick_hand_over: None
+) -> None:
+    snapshots = _snapshots(tmp_path)
+    verification = TurnVerification()
+    task_id = await _hand_over(verification, "sleep 0.4", tmp_path, snapshots)
+    await _read_from(verification, task_id, tmp_path, snapshots, 10)
+    assert not verification.needs_check
+    assert verification.unfinished_command() is None
+    assert await verification.reminder() is None
+
+
+@pytest.mark.parametrize(("code", "outcome"), [(0, "passed"), (3, "failed")])
+async def test_a_handed_over_check_counts_once_its_result_is_read(
+    tmp_path: Path, quick_hand_over: None, code: int, outcome: str
+) -> None:
+    (tmp_path / "test_it.py").write_text(f"import time; time.sleep(0.6); raise SystemExit({code})")
+    verification = TurnVerification()
+    task_id = await _hand_over(verification, "python3 test_it.py", tmp_path, None)
+    # Even without edits: the model asked for this result and does not have it.
+    assert task_id in (verification.unfinished_command() or "")
+    await _read(verification, task_id, tmp_path)
+    assert verification.outcome == outcome
+
+
+async def test_an_unread_handed_over_check_is_asked_about_once(
+    tmp_path: Path, quick_hand_over: None
+) -> None:
+    (tmp_path / "test_it.py").write_text("import time; time.sleep(30)")
+    verification = TurnVerification(needs_check=True, ends_commands=True)
+    first = await _hand_over(verification, "python3 test_it.py", tmp_path, None)
+    second = await _hand_over(verification, "sleep 30", tmp_path, None)
+    question = verification.unfinished_command() or ""
+    assert first in question and second in question
+    # The model leaves them alone: neither question is repeated.
+    assert verification.unfinished_command() is None
+    assert await verification.reminder() is None
 
 
 async def test_forgotten_background_check_asks_for_a_new_one(

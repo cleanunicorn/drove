@@ -46,6 +46,14 @@ async def test_only_live_approval_can_authorize_an_offered_choice():
     assert await adapter.handle(action("allow-once")) == (False, None)
 
 
+async def test_approving_a_long_command_says_that_it_can_outlast_the_call():
+    prompt = InlineToolApproval(
+        "shell_execute", '{"command":"make","timeout":300}', destination="here"
+    )
+    body = DialogAdapter(prompt, "active").data["Body"]
+    assert "timeout 300s · moves to the background after 60s" in body
+
+
 async def test_scoped_approval_includes_diff_and_scope():
     prompt = InlineToolApproval(
         "write_file", '{"path":"f"}', scope="directory", diff=("+1", "+[literal]")

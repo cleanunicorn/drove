@@ -225,6 +225,21 @@ async def test_cancel_shell(tmp_path, endpoint):
         assert "started" in messages[-1]["content"] and "stopped" in messages[-1]["content"]
 
 
+async def test_exit_waits_until_background_commands_ended(tmp_path, endpoint):
+    replies, _ = endpoint
+    command = (
+        "trap 'sleep 0.4; touch cleaned; exit' TERM; touch marker; while :; do sleep 0.02; done"
+    )
+    replies += [call("shell_execute", command=command, background=True), {"content": "started"}]
+    async with agent(tmp_path, "--dangerously-skip-permissions") as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        await c.prompt(sid)
+        async with asyncio.timeout(10):
+            while not (tmp_path / "marker").exists():
+                await asyncio.sleep(0.02)
+    assert (tmp_path / "cleaned").exists()
+
+
 async def test_mcp(tmp_path, endpoint):
     replies, requests = endpoint
     script = tmp_path / "server.py"

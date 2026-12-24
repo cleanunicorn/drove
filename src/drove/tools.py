@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import codecs
+import contextlib
 import fnmatch
 import io
 import json
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import IO, Any
 
 import httpx
+import psutil
 
 from drove.tool_policy import (
     READ_TOOLS,
@@ -201,7 +203,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "description": (
                 "Run a bash command (sh where bash is missing) and return its output. Stdin is"
                 " closed. Anything still running when the command ends is killed, so use"
-                " background instead of nohup, setsid or &."
+                " background instead of nohup, setsid or &. A command that is still running after"
+                " 60 seconds moves to the background, and you get a task ID instead of its result."
             ),
             "parameters": {
                 "type": "object",
@@ -310,7 +313,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "check_background_task",
             "description": (
                 "Get the status and output of a background task. Pass wait to block until it"
-                " ends instead of polling or sleeping."
+                " ends instead of polling or sleeping, or stop to end it."
             ),
             "parameters": {
                 "type": "object",
@@ -324,6 +327,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "description": (
                             "Seconds to wait for the task to end (0-600, default 0)."
                             " Returns as soon as it ends."
+                        ),
+                    },
+                    "stop": {
+                        "type": "boolean",
+                        "description": (
+                            "End the task, for example when it hangs or is no longer needed,"
+                            " and return its output."
                         ),
                     },
                 },
@@ -407,10 +417,25 @@ PLAN_MODE_NOTE = (
     " Do NOT call write_file, edit_file, or shell_execute until plan mode is turned off."
 )
 PLAN_MODE_DENIED = (
-    "Error: Plan mode is active (read-only). File edits and shell commands are disabled; use"
-    " read_file, search_files, list_files, explore_codebase, or todo_write to design the plan,"
-    " or ask the user to run /plan off to implement."
+    "Error: Plan mode is active (read-only). File edits, shell commands and stopping background"
+    " tasks are disabled; use read_file, search_files, list_files, explore_codebase, or"
+    " todo_write to design the plan, or ask the user to run /plan off to implement."
 )
+
+
+def blocked_in_plan_mode(name: str, arguments: str) -> bool:
+    """Whether a call would change something, which plan mode leaves to the user.
+
+    Ending a process does, just as starting one: the user may still rely on that server.
+    Reading its output does not.
+    """
+    if name != "check_background_task":
+        return name in PLAN_MODE_BLOCKED_TOOLS
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return False
+    return isinstance(args, dict) and _wants_stop(args)
 
 
 def with_plan_mode_note(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -455,6 +480,9 @@ _SKIP_DIRS = frozenset(
 )
 _SHELL_DEFAULT_TIMEOUT = 30
 _SHELL_MAX_TIMEOUT = 600
+# A foreground command allowed to run longer than this continues in the background, so a
+# hung one costs a minute instead of its whole timeout. The tool description states it.
+_HAND_OVER_SECONDS = 60.0
 # Background commands are slow by nature: builds, scans and servers.
 _BACKGROUND_DEFAULT_TIMEOUT = 600
 _BACKGROUND_MAX_TIMEOUT = 3600
@@ -464,14 +492,28 @@ _BACKGROUND_MAX_WAIT = 600
 _BACKGROUND_TAIL_CHARS = 2000
 # How often a stoppable command checks whether it was asked to stop.
 _STOP_POLL_SECONDS = 0.05
+# What an ended command gets to clean up after SIGTERM, before SIGKILL.
+_STOP_GRACE_SECONDS = 2.0
+# Only a process stuck in the kernel survives SIGKILL for this long; nobody waits for it.
+_KILL_WAIT_SECONDS = 1.0
+# Reads that empty a full pipe, with room to spare.
+_PIPE_CHUNKS = 64
+# Killing one of these leaves the container it started running.
+_CONTAINER_CLIENTS = frozenset({"docker", "podman", "nerdctl"})
 # What a shell result keeps of each stream; both shares and the frame fit the output cap.
 _STDOUT_LIMIT = 13 * 1024
 _STDERR_LIMIT = 6 * 1024
 _MAX_BACKGROUND_RUNNING = 4
-_MAX_BACKGROUND_FINISHED = 16
-_BACKGROUND_RETENTION_SECONDS = 600.0
+# Long enough to come back to a build after other work; each result holds about 20 KiB.
+_MAX_BACKGROUND_FINISHED = 64
+_BACKGROUND_RETENTION_SECONDS = 3600.0
 _BACKGROUND_ID_CHARS = 8
 _BACKGROUND_STARTED = "Started background task with ID: "
+# How many of a hung command's processes a timeout names, and how much of each command line.
+_MAX_NAMED_PROCESSES = 3
+_PROCESS_LINE_CHARS = 120
+# Environment variables whose values never belong in a reported command line.
+_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH", re.IGNORECASE)
 _FETCH_MAX_REDIRECTS = 5
 _FETCH_TIMEOUT = 30.0
 
@@ -539,6 +581,8 @@ class ToolLoopGuard:
         self._last_output: str | None = None
         self._streak = 0
         self._busy = 0
+        # Commands that outlasted their call, by task ID.
+        self._handed_over: dict[str, tuple[str, str]] = {}
 
     @staticmethod
     def _normalize(arguments: str) -> str:
@@ -617,6 +661,19 @@ class ToolLoopGuard:
             self._streak = 1
         self._last_sig = sig
         self._last_output = result
+        if name == "shell_execute" and "\n" in result and (task_id := launched_task(result)):
+            # Handed over: a launch that the model asked for returns the ID alone. It may change
+            # anything, so other calls can be tried again. Whether it failed itself shows once
+            # its end is read. Without that, the same hang could be started forever.
+            self._handed_over[task_id] = sig
+            self._failures = {sig: fails} if (fails := self._failures.get(sig)) else {}
+            self._read_counts.clear()
+            return
+        checked = checked_task(name, arguments) or ""
+        ended = not result.startswith(f"Task {checked} status: running")
+        if checked in self._handed_over and ended:
+            name, sig = "shell_execute", self._handed_over.pop(checked)
+            failed = not result.endswith("\nReturn code: 0\n")
         if failed:
             self._failures[sig] = self._failures.get(sig, 0) + 1
         else:
@@ -1233,42 +1290,65 @@ def _shell_execute(
     if background:
         return _start_background(command, timeout, run_cwd, context.background_owner)
 
-    seen = _OutputSoFar(on_output, spill=True)
-    try:
-        try:
-            stdout, stderr, returncode = _run_streaming(
-                command, timeout, seen, run_cwd, context.stop
-            )
-        except CommandStopped:
-            partial = (seen.text() or "(no output)") + seen.log_note()
-            return ToolStopped(f"Error: the user stopped the command.\nOutput so far:\n{partial}")
-        except subprocess.TimeoutExpired:
-            partial = seen.text()
-            note = seen.log_note()
-            msg = f"Error: command timed out after {timeout:g} seconds"
-            if partial:
-                msg += f"\nOutput so far:\n{partial}"
-            return ToolFailure(msg + note)
-        except Exception as e:
-            return ToolFailure(f"Error executing command: {e}" + seen.log_note())
-        output = f"STDOUT:\n{cap_middle_output(stdout, _STDOUT_LIMIT)}"
-        if stderr:
-            output += f"\nSTDERR:\n{cap_middle_output(stderr, _STDERR_LIMIT)}"
-        output += seen.log_note(keep=TRUNCATION_NOTICE in output)
-        output += f"\nReturn code: {returncode}"
-        return output if returncode == 0 else ToolFailure(output)
-    finally:
-        seen.close_if_open()
+    task = _new_task(command, timeout, run_cwd, context.background_owner, context.stop, on_output)
+    if timeout <= _HAND_OVER_SECONDS:
+        _run_task(task)
+    elif (handed_over := _run_or_hand_over(task)) is not None:
+        return handed_over
+    return _foreground_result(task)
+
+
+def _foreground_result(task: dict[str, Any]) -> str:
+    """What a shell_execute call returns for a command that ended before it did."""
+    status, output, error, note = (task[key] for key in ("status", "output", "error", "note"))
+    if status == "stopped":
+        return ToolStopped(f"{error}\nOutput so far:\n{output or '(no output)'}{note}")
+    if status == "timed out":
+        return ToolFailure(error + (f"\nOutput so far:\n{output}" if output else "") + note)
+    if status == "failed":
+        return ToolFailure(f"Error executing command: {error}{note}")
+    text = f"STDOUT:\n{output}"
+    if error:
+        text += f"\nSTDERR:\n{error}"
+    text += f"{note}\nReturn code: {task['returncode']}"
+    return text if task["returncode"] == 0 else ToolFailure(text)
 
 
 class CommandStopped(Exception):
     """Raised by a stoppable command run once the user asked it to stop."""
 
+    #: What may still be running although the command was killed.
+    leftover = ""
+
+    def report(self, by: str = "the user") -> str:
+        return f"Error: {by} stopped the command.{self.leftover}"
+
+
+class CommandTimedOut(Exception):
+    """Raised when a command ran out of time; *activity* says what it was doing then."""
+
+    leftover = ""
+
+    def __init__(self, command: str, timeout: float, activity: str = "") -> None:
+        super().__init__(command, timeout, activity)
+        self.timeout = timeout
+        self.activity = activity
+
+    def report(self) -> str:
+        """The error for the model. Callers match its first words; the output follows it."""
+        return (
+            f"Error: command timed out after {self.timeout:g} seconds and was killed."
+            f"{self.leftover}\n{self.activity}"
+            "Its output is incomplete, so missing lines prove nothing. If it was still making"
+            " progress, use a longer timeout; if it was stuck, find out why before running it"
+            " again."
+        )
+
 
 class _OutputSoFar:
     """An output callback that keeps the interleaved output, to report a stopped command.
 
-    Forwards each chunk to *forward*; stops keeping once past the stdout cap.
+    Forwards each chunk to *forward* until detached; stops keeping once past the stdout cap.
     """
 
     def __init__(self, forward: OutputCallback | None = None, *, spill: bool = False) -> None:
@@ -1278,12 +1358,20 @@ class _OutputSoFar:
         self._incomplete = False
         self._finalized = False
         self._forward = forward
+        self._forward_lock = threading.Lock()
         self._chunks: list[str] = []
         self._size = 0
         #: The latest output. Replaced whole, so another thread can read it at any time.
         self.tail = ""
+        self.last_at: float | None = None
+
+    def detach(self) -> None:
+        """Stop forwarding. Once this returns, the callback is not running either."""
+        with self._forward_lock:
+            self._forward = None
 
     def __call__(self, text: str) -> None:
+        self.last_at = time.monotonic()
         self.tail = (self.tail + text)[-_BACKGROUND_TAIL_CHARS:]
         if self._spill and not self._incomplete:
             self._log_size += len(text.encode("utf-8"))
@@ -1303,8 +1391,9 @@ class _OutputSoFar:
         if self._size <= _STDOUT_LIMIT:
             self._chunks.append(text)
             self._size += len(text)
-        if self._forward is not None:
-            self._forward(text)
+        with self._forward_lock:
+            if self._forward is not None:
+                self._forward(text)
 
     def log_note(self, *, keep: bool = True) -> str:
         self._finalized = True
@@ -1411,40 +1500,129 @@ def run_user_command(
         _, _, returncode = _run_streaming(command, timeout, collect, cwd, stop)
     except CommandStopped:
         return result(None, "stopped")
-    except subprocess.TimeoutExpired:
+    except CommandTimedOut:
         return result(None, "timed out")
     except Exception as error:
         return result(None, "failed", f"Error running command: {error}\n")
     return result(returncode, "exited")
 
 
+def _new_task(
+    command: str,
+    timeout: float,
+    cwd: Path,
+    owner: str | None,
+    stop: threading.Event | None = None,
+    on_output: OutputCallback | None = None,
+) -> dict[str, Any]:
+    """The record of one shell command, which its runner thread completes when it ends."""
+    return {
+        "owner": owner,
+        "command": command,
+        "timeout": timeout,
+        "cwd": cwd,
+        "status": "running",
+        "output": "",
+        "error": "",
+        "note": "",
+        "pid": None,
+        "stop": stop or threading.Event(),
+        "ended": threading.Event(),
+        "seen": _OutputSoFar(on_output, spill=True),
+        "started": time.monotonic(),
+    }
+
+
+def _register(task: dict[str, Any]) -> str | None:
+    """Give *task* a background slot and an ID, or None when every slot is in use.
+
+    The caller holds _background_lock.
+    """
+    _prune_background()
+    # One that was asked to stop is on its way out, so a new command need not wait for it.
+    running = sum(
+        1
+        for other in _background_tasks.values()
+        if other["status"] == "running" and not other["stop"].is_set()
+    )
+    if running >= _MAX_BACKGROUND_RUNNING:
+        return None
+    task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
+    _background_tasks[task_id] = task
+    return task_id
+
+
 def _start_background(command: str, timeout: float, cwd: Path, owner: str | None) -> str:
+    task = _new_task(command, timeout, cwd, owner)
     with _background_lock:
-        _prune_background()
-        running = sum(1 for task in _background_tasks.values() if task["status"] == "running")
-        if running >= _MAX_BACKGROUND_RUNNING:
-            return ToolBusy(
-                f"Error: {running} background tasks are already running;"
-                " wait for one to finish (check_background_task with wait) before starting another"
-            )
-        task_id = uuid.uuid4().hex[:_BACKGROUND_ID_CHARS]
-        seen = _OutputSoFar(spill=True)
-        _background_tasks[task_id] = {
-            "owner": owner,
-            "command": command,
-            "status": "running",
-            "output": "",
-            "error": "",
-            "stop": threading.Event(),
-            "ended": threading.Event(),
-            "seen": seen,
-            "started": time.monotonic(),
-        }
-        stop = _background_tasks[task_id]["stop"]
-    threading.Thread(
-        target=_run_background, args=(task_id, command, timeout, cwd, stop, seen), daemon=True
-    ).start()
+        task_id = _register(task)
+    if task_id is None:
+        return ToolBusy(
+            f"Error: {_MAX_BACKGROUND_RUNNING} background tasks are already running;"
+            " wait for one to finish (check_background_task with wait) or end one (with stop)"
+            " before starting another"
+        )
+    try:
+        threading.Thread(target=_run_task, args=(task,), daemon=True).start()
+    except RuntimeError as error:
+        with _background_lock:
+            del _background_tasks[task_id]
+        return ToolFailure(f"Error: could not start a background command: {error}")
     return f"{_BACKGROUND_STARTED}{task_id}"
+
+
+def _run_or_hand_over(task: dict[str, Any]) -> str | None:
+    """Run a foreground *task* until it ends, or return the reply once it is handed over.
+
+    It has its own thread from the start, so a hand-over changes nothing about how it runs,
+    how its output is kept or when it times out.
+    """
+    try:
+        threading.Thread(target=_run_task, args=(task,), daemon=True).start()
+    except RuntimeError:  # no thread to spare: this one can still wait for the whole command
+        _run_task(task)
+        return None
+    try:
+        if not task["ended"].wait(_HAND_OVER_SECONDS):
+            if (reply := _hand_over(task)) is not None:
+                return reply
+            task["ended"].wait()
+    except BaseException:  # Ctrl-C in a script that called this directly
+        task["stop"].set()
+        task["ended"].wait()
+        raise
+    return None
+
+
+def _hand_over(task: dict[str, Any]) -> str | None:
+    """Make a running foreground *task* a background one and say so.
+
+    None when it has to stay: it is ending already, or every background slot is in use. It
+    keeps the stop event of its call, so an Esc that arrives just now still ends it.
+    """
+    with _background_lock:
+        if task["status"] != "running" or task["stop"].is_set():
+            return None
+        task_id = _register(task)
+    if task_id is None:
+        return None
+    seen: _OutputSoFar = task["seen"]
+    seen.detach()
+    if task["pid"] is not None:
+        doing = _innermost_processes(task["pid"], task["command"])
+    else:
+        doing = "the shell itself"
+    reply = (
+        f"{_BACKGROUND_STARTED}{task_id}\n"
+        f"The command is STILL RUNNING. It has not finished, and this is not its result: after"
+        f" {_HAND_OVER_SECONDS:g} seconds it moved to the background, where its timeout of"
+        f" {task['timeout']:g} seconds still applies.\n"
+        f"Running now: {doing}. {_quiet_time(seen.last_at, 'ago')}\n"
+        "Call check_background_task with wait to get its result, or with stop if it is stuck. Do"
+        " not start it again, and do not rely on what it should have done until it has"
+        " finished.\n"
+    )
+    return reply + (f"Latest output:\n{seen.tail}" if seen.tail else "")
 
 
 @dataclass(frozen=True)
@@ -1475,6 +1653,18 @@ def launched_task(result: str) -> str | None:
     return result.removeprefix(_BACKGROUND_STARTED)[:_BACKGROUND_ID_CHARS]
 
 
+def checked_task(name: str, arguments: str) -> str | None:
+    """The ID of the background task that a ``check_background_task`` call asks about."""
+    if name != "check_background_task":
+        return None
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return None
+    task_id = args.get("task_id") if isinstance(args, dict) else None
+    return task_id if isinstance(task_id, str) else None
+
+
 def background_run(task_id: str) -> BackgroundRun | None:
     """How *task_id* is doing, or None when this process does not remember it."""
     with _background_lock:
@@ -1500,69 +1690,73 @@ def running_background_tasks() -> frozenset[str]:
         )
 
 
-def stop_background_tasks(owner: str | None = None, *, keep: frozenset[str] = frozenset()) -> int:
+def _await_ends(tasks: list[dict[str, Any]]) -> None:
+    """Wait for tasks that were asked to stop, but not for one stuck in the kernel."""
+    deadline = time.monotonic() + _STOP_GRACE_SECONDS + 3 * _KILL_WAIT_SECONDS
+    for task in tasks:
+        task["ended"].wait(max(0.0, deadline - time.monotonic()))
+
+
+def stop_background_tasks(
+    owner: str | None = None, *, keep: frozenset[str] = frozenset(), wait: bool = False
+) -> int:
     """Stop background commands for one session or all sessions and return the count.
 
     Task IDs in *keep* are left running. Each stopped one ends with status "stopped" and
-    keeps the output it printed so far.
+    keeps the output it printed so far. They end within a short grace; *wait* returns only
+    then, for a caller about to exit: their threads would die before they kill anything.
     """
     with _background_lock:
         running = [
             t
             for task_id, t in _background_tasks.items()
             if t["status"] == "running"
-            and not t["stop"].is_set()
             and task_id not in keep
             and (owner is None or t.get("owner") == owner)
         ]
-        for task in running:
+        stopped = [t for t in running if not t["stop"].is_set()]
+        for task in stopped:
             task["stop"].set()
-    return len(running)
+    if wait:
+        _await_ends(running)  # including those that were already stopping
+    return len(stopped)
 
 
-def _run_background(
-    task_id: str,
-    command: str,
-    timeout: float,
-    cwd: Path,
-    stop: threading.Event,
-    seen: _OutputSoFar,
-) -> None:
-    update: dict[str, Any]
+def _run_task(task: dict[str, Any]) -> None:
+    """Run the command of *task* to its end and record how it went."""
+    seen: _OutputSoFar = task["seen"]
+    # Whatever happens, those who wait for the task must learn that it ended.
+    update: dict[str, Any] = {"status": "failed", "error": "its runner was interrupted"}
     try:
-        stdout, stderr, returncode = _run_streaming(command, timeout, seen, cwd, stop)
-        update = {
-            "status": "finished",
-            "output": cap_middle_output(stdout, _STDOUT_LIMIT),
-            "error": cap_middle_output(stderr, _STDERR_LIMIT),
-            "returncode": returncode,
-        }
-    except CommandStopped:
-        update = {
-            "status": "stopped",
-            "output": seen.text(),
-            "error": "Error: the user stopped the command",
-        }
-    except subprocess.TimeoutExpired:
-        update = {
-            "status": "timed out",
-            "output": seen.text(),
-            "error": (
-                f"Error: command timed out after {timeout:g} seconds and was killed."
-                " To let it finish, start it again with a longer timeout."
-            ),
-        }
-    except Exception as e:
-        update = {"status": "failed", "error": str(e)}
-    truncated = any(TRUNCATION_NOTICE in update.get(k, "") for k in ("output", "error"))
-    note = seen.log_note(keep=truncated or update["status"] != "finished")
-    if note:
-        update["output"] = update.get("output", "") + note
-    update["finished_at"] = time.monotonic()
-    with _background_lock:
-        if task_id in _background_tasks:
-            _background_tasks[task_id].update(update)
-            _background_tasks[task_id]["ended"].set()
+        try:
+            stdout, stderr, returncode = _run_streaming(
+                task["command"],
+                task["timeout"],
+                seen,
+                task["cwd"],
+                task["stop"],
+                on_start=lambda pid: task.update(pid=pid),
+            )
+            update = {
+                "status": "finished",
+                "output": cap_middle_output(stdout, _STDOUT_LIMIT),
+                "error": cap_middle_output(stderr, _STDERR_LIMIT),
+                "returncode": returncode,
+            }
+        except CommandStopped as error:
+            report = error.report(by=task.get("stopped_by", "the user"))
+            update = {"status": "stopped", "output": seen.text(), "error": report}
+        except CommandTimedOut as error:
+            update = {"status": "timed out", "output": seen.text(), "error": error.report()}
+        truncated = any(TRUNCATION_NOTICE in update[key] for key in ("output", "error"))
+        update["note"] = seen.log_note(keep=truncated or update["status"] != "finished")
+    except Exception as error:
+        update = {"status": "failed", "error": str(error), "note": seen.log_note()}
+    finally:
+        seen.close_if_open()
+        with _background_lock:
+            task.update(update, finished_at=time.monotonic())
+        task["ended"].set()
 
 
 def _prune_background() -> None:
@@ -1591,12 +1785,15 @@ def _run_streaming(
     on_output: OutputCallback | None,
     cwd: Path,
     stop: threading.Event | None = None,
+    *,
+    on_start: Callable[[int], None] | None = None,
 ) -> tuple[str, str, int]:
     """Run *command*, draining stdout and stderr together until it exits or *timeout* passes.
 
     Reads raw chunks rather than lines, so output without a newline still streams. The
-    command runs in its own process group, which is killed when it ends or times out, so
-    no descendant outlives it. Only the first part of each stream is kept.
+    command runs in its own session. What is left of it is killed when it ends, so no
+    descendant outlives it; when it times out or is stopped, everything first gets a short
+    grace to clean up (:func:`_end_command`). Only the first part of each stream is kept.
 
     Programs block-buffer output to a pipe, which would hold it back until they exit, so
     the command runs line-buffered: Python through PYTHONUNBUFFERED, and C stdio programs
@@ -1607,9 +1804,13 @@ def _run_streaming(
     Stdin is closed, so a command that waits for input ends instead of reading the chat's
     terminal.
 
-    Setting *stop* kills the command and raises :class:`CommandStopped`.
+    Setting *stop* kills the command and raises :class:`CommandStopped`. Running out of
+    time raises :class:`CommandTimedOut`. *on_start* receives the command's process ID.
     """
+    if stop is not None and stop.is_set():
+        raise CommandStopped(command)
     deadline = time.monotonic() + timeout
+    last_output: float | None = None
     stdbuf = shutil.which("stdbuf")
     proc = subprocess.Popen(
         # Models write bash even when told otherwise; a plain /bin/sh rejects much of it.
@@ -1632,6 +1833,8 @@ def _run_streaming(
             "FORCE_COLOR": "0",
         },
     )
+    if on_start is not None:
+        on_start(proc.pid)
     assert proc.stdout is not None and proc.stderr is not None
     streams: dict[IO[bytes], _BoundedHeadTail] = {
         proc.stdout: _BoundedHeadTail(),
@@ -1646,42 +1849,61 @@ def _run_streaming(
     strippers = {stream: _AnsiStripper() for stream in streams}
 
     def emit(source: IO[bytes], text: str, *, final: bool) -> None:
+        nonlocal last_output
         text = strippers[source].feed(text, final=final)
         if text:
+            last_output = time.monotonic()
             # Keep draining past the limit so the command never blocks on a pipe.
             streams[source].append(text)
             if on_output is not None:
                 on_output(text)
 
+    selector = selectors.DefaultSelector()
+
+    def read(limit: float) -> bool:
+        """Take in what was printed, waiting up to *limit* seconds. False if there was nothing."""
+        ready = selector.select(limit)
+        for key, _ in ready:
+            source: IO[bytes] = key.data
+            chunk = os.read(key.fd, _READ_CHUNK)
+            if not chunk:
+                selector.unregister(source)
+            text = decoders[source].decode(chunk, final=not chunk)
+            emit(source, text, final=not chunk)
+        return bool(ready)
+
     try:
-        with selectors.DefaultSelector() as selector:
-            for stream in streams:
-                selector.register(stream, selectors.EVENT_READ, stream)
-            while selector.get_map():
-                remaining = _time_left(command, timeout, deadline, stop)
-                for key, _ in selector.select(remaining):
-                    source: IO[bytes] = key.data
-                    chunk = os.read(key.fd, _READ_CHUNK)
-                    if not chunk:
-                        selector.unregister(source)
-                    text = decoders[source].decode(chunk, final=not chunk)
-                    emit(source, text, final=not chunk)
+        for stream in streams:
+            selector.register(stream, selectors.EVENT_READ, stream)
+        while selector.get_map():
+            read(_time_left(command, timeout, deadline, stop))
         while (returncode := proc.poll()) is None:
             # The command let go of its pipes but has not exited yet.
             wait = _time_left(command, timeout, deadline, stop)  # raises at the deadline
-            try:
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=wait)
-            except subprocess.TimeoutExpired:
-                pass
-    except BaseException as error:
-        _kill_group(proc)
-        proc.wait()
-        if isinstance(error, (CommandStopped, subprocess.TimeoutExpired)):
-            for stream in streams:
-                emit(stream, "", final=True)  # text held back for an unfinished sequence
+    except (CommandStopped, CommandTimedOut) as error:
+        if isinstance(error, CommandTimedOut):
+            # Asked before the kill, while there is still something to see.
+            error.activity = (
+                f"Still running then: {_innermost_processes(proc.pid, command)}."
+                f" {_quiet_time(last_output, 'before')}\n"
+            )
+        if client := _end_command(proc, read):
+            error.leftover = f" Its container may still be running: check `{client} ps`."
+        # Its last words can still be in the pipes. A process that detached itself may go on
+        # printing, so this is limited to about what the pipes can hold.
+        for _ in range(_PIPE_CHUNKS):
+            if not read(0):
+                break
+        for stream in streams:
+            emit(stream, "", final=True)  # text held back for an unfinished sequence
         raise
     finally:
-        _kill_group(proc)  # descendants that let go of the pipes but are still running
+        _kill_session(proc.pid)  # descendants that let go of the pipes but are still running
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=_KILL_WAIT_SECONDS)
+        selector.close()
         proc.stdout.close()
         proc.stderr.close()
     return streams[proc.stdout].text(), streams[proc.stderr].text(), returncode
@@ -1724,15 +1946,164 @@ def _time_left(
         raise CommandStopped(command)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise subprocess.TimeoutExpired(command, timeout)
+        raise CommandTimedOut(command, timeout)
     return min(remaining, _STOP_POLL_SECONDS) if stop is not None else remaining
 
 
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+def _is_live(process: psutil.Process) -> bool:
+    """Whether *process* still runs: a zombie has exited and only waits for its parent."""
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError, PermissionError:
-        pass
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
+
+
+def _command_processes(leader: int) -> dict[int, psutil.Process]:
+    """The live processes of the command that *leader* started, by ID, wherever they went.
+
+    The command leads its own session. ``timeout`` and job control move children to another
+    process group of it, and ``setsid`` leaves it, so this follows the process tree too.
+    """
+    found: dict[int, psutil.Process] = {}
+    children: dict[int, list[psutil.Process]] = {}
+    for process in psutil.process_iter():
+        try:
+            children.setdefault(process.ppid(), []).append(process)
+            if os.getsid(process.pid) == leader:
+                found[process.pid] = process
+        except psutil.Error, OSError:
+            continue
+    queue = list(found.values())
+    while queue:
+        for child in children.get(queue.pop().pid, ()):
+            if child.pid not in found:
+                found[child.pid] = child
+                queue.append(child)
+    return {pid: process for pid, process in found.items() if _is_live(process)}
+
+
+def _innermost_processes(leader: int, command: str) -> str:
+    """The processes doing the command's work, with their age; the deepest comes first.
+
+    Shells and wrappers such as ``timeout`` only wait for these, so one of them hangs.
+    """
+    parents: dict[int, int] = {}
+    lines: dict[int, str] = {}
+    for pid, process in _command_processes(leader).items():
+        # One that ends just now is left out, which leaves its parent as the innermost.
+        with contextlib.suppress(psutil.Error):
+            parent, words = process.ppid(), process.cmdline()
+            age = max(0.0, time.time() - process.create_time())
+            if words:
+                # The shell's own command line would only repeat the whole command.
+                shell = words[-2:] == ["-c", command]
+                line = "the shell itself" if shell else _short_command_line(words)
+                parents[pid], lines[pid] = parent, f"{line} (for {age:.0f}s)"
+
+    def depth(pid: int) -> int:
+        steps = 0
+        while (pid := parents.get(pid, 0)) in parents:
+            steps += 1
+        return steps
+
+    innermost = sorted(parents.keys() - set(parents.values()), key=lambda i: (-depth(i), i))
+    if not innermost:
+        return (
+            "no process of the command itself, so one that detached from it (setsid or a daemon)"
+            " may be holding its output open"
+        )
+    more = len(innermost) - _MAX_NAMED_PROCESSES
+    shown = ", ".join(lines[pid] for pid in innermost[:_MAX_NAMED_PROCESSES])
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
+def _short_command_line(words: list[str]) -> str:
+    """One bounded line for *words*, naming secrets that the shell expanded from variables."""
+    line = " ".join(" ".join(words).split())
+    for name, value in os.environ.items():
+        if len(value) >= 8 and _SECRET_NAME.search(name):
+            line = line.replace(value, f"${name}")
+    # Arguments are bytes and may hold anything, but the result must encode as UTF-8.
+    line = _ANSI_RE.sub("", line).encode("utf-8", "replace").decode()
+    return line if len(line) <= _PROCESS_LINE_CHARS else line[: _PROCESS_LINE_CHARS - 1] + "…"
+
+
+def _quiet_time(last_output: float | None, when: str) -> str:
+    if last_output is None:
+        return "It has printed nothing."
+    return f"Its last output was {time.monotonic() - last_output:.0f}s {when}."
+
+
+def _end_command(proc: subprocess.Popen[bytes], read: Callable[[float], object]) -> str:
+    """End a running command: SIGTERM, then SIGKILL for what is left after a short grace.
+
+    A client such as ``docker run --rm`` passes SIGTERM on to its container, but leaves it
+    running when killed. Returns the name of such a client that had to be killed, or "", as
+    soon as nothing is left. *read* keeps draining the pipes, since a program blocked on a
+    full one could not exit.
+    """
+    processes = _command_processes(proc.pid)
+    _signal_command(proc, processes, signal.SIGTERM)
+    deadline = time.monotonic() + _STOP_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        read(_STOP_POLL_SECONDS)
+        proc.poll()
+        if any(_is_live(process) for process in processes.values()):
+            continue
+        processes = _command_processes(proc.pid)  # started since, by a clean-up handler say
+        if not processes:
+            return ""
+    client = ""
+    deadline = time.monotonic() + _KILL_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        # Orphans that left the session are no longer found, only remembered.
+        processes = {pid: p for pid, p in processes.items() if _is_live(p)}
+        processes |= _command_processes(proc.pid)
+        if not processes:
+            break
+        client = client or next(filter(None, map(_container_client, processes.values())), "")
+        _signal_command(proc, processes, signal.SIGKILL)
+        proc.poll()
+        time.sleep(_STOP_POLL_SECONDS / 5)
+    return client
+
+
+def _container_client(process: psutil.Process) -> str:
+    """The container client that *process* is, or ""."""
+    try:
+        name = process.name()
+    except psutil.Error:
+        return ""
+    return name if name in _CONTAINER_CLIENTS else ""
+
+
+def _signal_command(
+    proc: subprocess.Popen[bytes], processes: dict[int, psutil.Process], number: signal.Signals
+) -> None:
+    """Send a signal to the command's process group, and to each process outside it."""
+    in_group = proc.returncode is None
+    for process in processes.values():
+        try:
+            if os.getpgid(process.pid) == proc.pid:
+                in_group = True
+            else:
+                process.send_signal(number)
+        except psutil.Error, OSError:
+            continue
+    # The group's ID is only ours while it has members, or while its leader is not reaped.
+    if in_group:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, number)
+
+
+def _kill_session(leader: int) -> None:
+    """Kill at once what an ended command left running, in any process group of its session."""
+    with contextlib.suppress(OSError):
+        os.killpg(leader, signal.SIGKILL)
+    for pid in psutil.pids():
+        with contextlib.suppress(OSError):
+            if os.getsid(pid) == leader:
+                os.kill(pid, signal.SIGKILL)
 
 
 def _resolve(host: str, port: int) -> list[str]:
@@ -2075,6 +2446,10 @@ def _searchable_text(path: Path) -> str | None:
         return None
 
 
+def _wants_stop(args: dict[str, Any]) -> bool:
+    return args.get("stop") in (True, "true", "True")
+
+
 def _check_background_task(
     args: dict[str, Any], owner: str | None, stop: threading.Event | None = None
 ) -> str:
@@ -2089,14 +2464,27 @@ def _check_background_task(
 
     task = snapshot()
     if task is None:
-        return ToolFailure(f"Error: task ID '{task_id}' not found")
-    if wait and task["status"] == "running":
+        return ToolFailure(
+            f"Error: task ID '{task_id}' not found. Results are kept for an hour, and only while"
+            " this chat stays open."
+        )
+    if _wants_stop(args) and task["status"] == "running":
+        with _background_lock:
+            registered = _background_tasks.get(task_id)
+            if registered is not None and not task["stop"].is_set():
+                registered["stopped_by"] = "you"
+                task["stop"].set()
+        _await_ends([task])
+        task = snapshot() or task
+    elif wait and task["status"] == "running":
         deadline = time.monotonic() + wait
         while (left := deadline - time.monotonic()) > 0:
             if task["ended"].wait(min(left, _STOP_POLL_SECONDS)):
                 break
             if stop is not None and stop.is_set():
-                return ToolStopped(f"Error: the user stopped the wait for task {task_id}.")
+                return ToolStopped(
+                    f"Error: the user stopped the wait for task {task_id}, which was still running."
+                )
         task = snapshot() or task
 
     status = task["status"]
@@ -2106,9 +2494,12 @@ def _check_background_task(
     if status == "running":
         if tail := task["seen"].tail:
             res += f"Latest output:\n{tail}\n"
-        res += "Still running. Do other work, or check again with wait.\n"
+        if task["stop"].is_set():
+            res += "It was asked to stop and is ending.\n"
+        else:
+            res += "Still running. Do other work, check again with wait, or end it with stop.\n"
     else:
-        res += f"Output:\n{task['output']}\n"
+        res += f"Output:\n{task['output']}{task['note']}\n"
         if task["error"]:
             res += f"Error:\n{task['error']}\n"
         if "returncode" in task:

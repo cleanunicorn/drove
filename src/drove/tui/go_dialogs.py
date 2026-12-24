@@ -50,7 +50,7 @@ def _tool_request(prompt: InlineToolApproval) -> dict[str, Any]:
     if prompt._destination:
         detail = prompt._destination
         if prompt._tool_name == "shell_execute":
-            detail += " · " + shell_details(prompt._arguments)
+            detail += " · " + shell_details(prompt._arguments, before=True)
         lines.append(detail)
     if diff:
         lines.append(diff[1])

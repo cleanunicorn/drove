@@ -9,6 +9,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from uuid import uuid4
 
 from drove.chat_images import payload_messages, referenced_assets
 from drove.chat_models import fetch_context_length
@@ -49,7 +50,6 @@ from drove.tool_policy import (
 from drove.tools import (
     EXPLORE_READ_TOOL_NAMES,
     EXPLORE_TOOL_DEFINITIONS,
-    PLAN_MODE_BLOCKED_TOOLS,
     PLAN_MODE_DENIED,
     TOOL_DEFINITIONS,
     OriginApproval,
@@ -59,6 +59,7 @@ from drove.tools import (
     ToolFailure,
     ToolLoopGuard,
     ToolStopped,
+    blocked_in_plan_mode,
     execute_tool,
     normalize_cd_workdir,
     validate_explore_args,
@@ -214,6 +215,9 @@ class AgentLoop:
             )
             self.history = list(session.messages)
         self.session = session
+        # ACP addresses background commands by session. Separate headless runs can resume the
+        # same session, and must not stop each other's.
+        self.background_owner = session.id if approve is not None else uuid4().hex
         remote = not is_local_endpoint(run.base_url)
         self.policy = PolicyContext(
             run.cwd,
@@ -424,7 +428,7 @@ class AgentLoop:
         # A read cannot save the placeholder anywhere, and may well be searching for it.
         if name not in READ_TOOLS and has_elided_argument(name, args):
             result, status = ELIDED_ARGUMENT_DENIED, "failed"
-        elif plan_mode and (name in PLAN_MODE_BLOCKED_TOOLS or external):
+        elif plan_mode and (external or blocked_in_plan_mode(name, args)):
             result, status = PLAN_MODE_DENIED, "failed"
         elif not await authorize():
             result, status = denied, "denied"
@@ -571,7 +575,7 @@ class AgentLoop:
                 stream=self.stream,
                 execute=self.execute,
                 interrupted=interrupted,
-                owner=self.session.id if self.approve else None,
+                owner=self.background_owner,
             )
 
         try:
@@ -788,7 +792,8 @@ class AgentLoop:
             self.context_length = await self.context_size(
                 self.run.base_url, self.run.api_key, self.run.model
             )
-        self.verification = TurnVerification()
+        # A headless run stops its commands when it ends, which is when the model answers.
+        self.verification = TurnVerification(ends_commands=self.approve is None)
         guard = ToolLoopGuard()
 
         async def execute(index: int, call: Call) -> tuple[str, str]:
@@ -890,12 +895,14 @@ class AgentLoop:
                     await advance()
                     continue
                 commit()
-                if nudged:
-                    return
-                reminder = await state.verification.reminder(can_run_shell=can_run_shell)
-                if not reminder:
-                    return
-                nudged = True
+                reminder = state.verification.unfinished_command()
+                if reminder is None:
+                    if nudged:
+                        return
+                    reminder = await state.verification.reminder(can_run_shell=can_run_shell)
+                    if not reminder:
+                        return
+                    nudged = True
                 state.history.append(
                     {
                         "role": "user",

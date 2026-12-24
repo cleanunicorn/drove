@@ -11,8 +11,10 @@ from typing import Literal
 from drove.snapshots import SnapshotError, SnapshotStore
 from drove.tools import (
     ToolFailure,
+    ToolStopped,
     background_run,
     check_file_syntax,
+    checked_task,
     launched_task,
     resolve_edited_path,
 )
@@ -115,16 +117,23 @@ def _verification_command(call: dict[str, str]) -> _CheckKind | None:
     return "chain" if operators == {"&&"} else "compound"
 
 
-def _checked_task(call: dict[str, str]) -> str | None:
-    """The background task that a ``check_background_task`` *call* asks about."""
-    if call["name"] != "check_background_task":
-        return None
+def _runs_in_background(call: dict[str, str]) -> bool:
+    """Whether the model itself asked for a shell *call* to run in the background."""
     try:
         args = json.loads(call["arguments"])
     except ValueError:
+        return False
+    return isinstance(args, dict) and bool(args.get("background"))
+
+
+async def _workspace(snapshots: SnapshotStore | None) -> _Version | None:
+    """The state of the workspace files, or None when it cannot be compared."""
+    if snapshots is None or snapshots.disabled:
         return None
-    task_id = args.get("task_id") if isinstance(args, dict) else None
-    return task_id if isinstance(task_id, str) else None
+    try:
+        return await asyncio.to_thread(snapshots.workspace_version)
+    except SnapshotError, OSError:
+        return None
 
 
 def _watches(call: dict[str, str]) -> bool:
@@ -137,16 +146,6 @@ def _code_changed(before: _Version, after: _Version) -> bool:
         before.get(path) != after.get(path) and _needs_verification(Path(path))
         for path in before.keys() | after.keys()
     )
-
-
-async def _workspace(snapshots: SnapshotStore | None) -> _Version | None:
-    """The state of the workspace files, or None when it cannot be compared."""
-    if snapshots is None or snapshots.disabled:
-        return None
-    try:
-        return await asyncio.to_thread(snapshots.workspace_version)
-    except SnapshotError, OSError:
-        return None
 
 
 @dataclass
@@ -163,6 +162,16 @@ class _BackgroundCheck:
 
 
 @dataclass
+class _HandedOver:
+    """A foreground command that outlasted its call and went on in the background."""
+
+    # The workspace when it was last compared; None when it needs no comparison.
+    version: _Version | None
+    # The model has looked at it since.
+    read: bool = False
+
+
+@dataclass
 class TurnVerification:
     touched: set[Path] = field(default_factory=set)
     needs_check: bool = False
@@ -170,6 +179,11 @@ class TurnVerification:
     # Whether the last check covered file changes. Checks alone need no reminder.
     checked_changes: bool = False
     background: dict[str, _BackgroundCheck] = field(default_factory=dict)
+    handed_over: dict[str, _HandedOver] = field(default_factory=dict)
+    # The client ends commands that still run after the final answer.
+    ends_commands: bool = False
+    # The handed-over commands that the model was already asked about.
+    asked: set[str] = field(default_factory=set)
 
     def _changed(self, *, code: bool = True) -> None:
         """Files changed. Without *code*, running checks still cover everything that matters."""
@@ -210,6 +224,22 @@ class TurnVerification:
             return
         self._checked(check.kind, run.returncode)
 
+    async def _read_handed_over(
+        self, task_id: str, result: str, snapshots: SnapshotStore | None
+    ) -> None:
+        """Count files that a handed-over command changed after its call returned."""
+        command = self.handed_over.get(task_id)
+        if command is None or isinstance(result, ToolStopped):
+            return
+        command.read = True
+        if command.version is not None and (version := await _workspace(snapshots)) is not None:
+            # An unchecked edit made meanwhile shows up here too, but that needs a check anyway.
+            if version != command.version:
+                self._changed(code=_code_changed(command.version, version))
+            command.version = version
+        if not result.startswith(f"Task {task_id} status: running"):
+            del self.handed_over[task_id]
+
     async def execute(
         self,
         call: dict[str, str],
@@ -225,20 +255,23 @@ class TurnVerification:
                 if path is not None and _needs_verification(path):
                     self.touched.add(path)
                     self._changed()
-            if task_id := _checked_task(call):
+            if task_id := checked_task(call["name"], call["arguments"]):
                 self._read_background(task_id, result)
+                await self._read_handed_over(task_id, result, snapshots)
             return result
         if check := _verification_command(call):
             # A check can change files too (--fix, or sed before it), which matters only to
-            # the checks already running.
+            # the checks and commands already running.
             older = [entry for entry in self.background.values() if not entry.stale]
-            before = await _workspace(snapshots) if older else None
+            before = await _workspace(snapshots) if older or self.handed_over else None
             result = await run()
-            if before is not None and (after := await _workspace(snapshots)) is not None:
+            if older and before is not None and (after := await _workspace(snapshots)) is not None:
                 if _code_changed(before, after):
                     for entry in older:
                         entry.stale = True
             if task_id := launched_task(result):
+                if not _runs_in_background(call):
+                    self.handed_over[task_id] = _HandedOver(None)
                 if not _watches(call):
                     covers = self.needs_check or self.checked_changes
                     self.background[task_id] = _BackgroundCheck(check, covers)
@@ -250,15 +283,45 @@ class TurnVerification:
                 self._checked(check, None)
             elif ended := re.search(r"\nReturn code: (-?\d+)\Z", result):
                 self._checked(check, int(ended[1]))
+            else:
+                return result
+            # It saw every change made before it started, so only later ones need another check.
+            for command in self.handed_over.values():
+                if command.version is not None and before is not None:
+                    command.version = before
             return result
         # Another change matters only to a background check that it makes out of date.
         settled = self.needs_check and all(check.stale for check in self.background.values())
         before = None if settled else await _workspace(snapshots)
         result = await run()
-        if before is not None and (after := await _workspace(snapshots)) is not None:
-            if before != after:
+        task_id = None if _runs_in_background(call) else launched_task(result)
+        if before is not None or task_id:
+            after = await _workspace(snapshots)
+            if before is not None and after is not None and before != after:
                 self._changed(code=_code_changed(before, after))
+            if task_id:
+                self.handed_over[task_id] = _HandedOver(after)
         return result
+
+    def unfinished_command(self) -> str | None:
+        """Ask, once a turn, about commands that outlasted their call and were not read.
+
+        Separate from the reminder, because what such a command did can still need a check.
+        """
+        unfinished = [
+            task_id
+            for task_id, command in self.handed_over.items()
+            if self.ends_commands or not command.read
+        ]
+        if self.asked or not unfinished:
+            return None
+        self.asked.update(unfinished)
+        ends = " It is stopped once you give your final answer." if self.ends_commands else ""
+        return (
+            "[Unfinished command] A command you ran moved to the background, and you have not read"
+            f" how it ended: task {', task '.join(unfinished)}.{ends} Call check_background_task"
+            " with wait, end it with stop, or explain what remains unfinished."
+        )
 
     def _unread(self) -> str | None:
         """The newest background check of the changes whose result can still be read."""
@@ -280,12 +343,18 @@ class TurnVerification:
             return None
         unread = self._unread()
         if self.checked_changes and self.outcome in {"failed", "inconclusive"}:
-            also = f" Read the result of background check {unread} too." if unread else ""
+            also = (
+                f" Read the result of background check {unread} too."
+                if unread and unread not in self.asked
+                else ""
+            )
             return (
                 f"[Verification] Last check was {self.outcome}. Diagnose and rerun if appropriate "
                 f"or report what remains unresolved.{also}"
             )
         if unread:
+            if unread in self.asked:
+                return None  # it was told, and chose to leave the result unread
             return (
                 f"[Verification] Your background check {unread} has not finished, or you have not"
                 " read its result. Call check_background_task with wait, or explain what remains"

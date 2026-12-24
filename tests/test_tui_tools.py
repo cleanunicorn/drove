@@ -1411,6 +1411,34 @@ async def test_background_launch_row_times_the_command_after_the_reply(
         assert app._tool_data(entry) is row  # an ended command's row is final
 
 
+async def test_handed_over_command_row_follows_the_command_to_its_end(tmp_path, monkeypatch):
+    monkeypatch.setattr("drove.tools._HAND_OVER_SECONDS", 0.5)
+    app = chat_app(tmp_path)
+    requests: list = []
+    command = f"echo early; while [ ! -e {tmp_path}/go ]; do sleep 0.02; done; echo late; exit 3"
+    arguments = json.dumps({"command": command, "timeout": 30})
+    monkeypatch.setattr(app, "_stream_chat", tool_then_reply(requests, "shell_execute", arguments))
+    monkeypatch.setattr(app, "_skip_permissions", True)
+    async with running(app, size=(105, 32), with_tick=True):
+        await submit(app, "go")
+        [entry] = chat_tools(app)
+        assert app._tool_data(entry)["State"] == "running" and "→ running " in title(app, entry)
+        [path] = (p for p in tmp_path.rglob("*.json"))
+        assert saved_run(path)["state"] == "running"
+        # The model answered without reading the result, so it was told once.
+        assert len(requests) == 3
+        assert entry.launched_task() in requests[-1][-1]["content"]
+        assert "have not read how it ended" in requests[-1][-1]["content"]
+
+        (tmp_path / "go").touch()
+        await until(lambda: app._tool_data(entry)["State"] == "failed")
+        assert "→ exit 3 · " in title(app, entry)
+        assert body(app, entry).endswith("Latest output:\nearly\n")  # not live any more
+        await until(lambda: not app._launches)
+        assert saved_run(path)["background"]["returncode"] == 3
+        assert saved_run(path)["duration_ms"] >= 500  # from its start, not the hand-over
+
+
 async def test_stopped_background_launch_row_shows_when_it_stopped(tmp_path, monkeypatch):
     app = chat_app(tmp_path)
     arguments = json.dumps({"command": "sleep 30", "background": True})

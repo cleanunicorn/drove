@@ -137,6 +137,7 @@ from drove.tools import (
     UserCommandResult,
     background_run,
     background_tasks_running,
+    checked_task,
     normalize_cd_workdir,
     running_background_tasks,
     stop_background_tasks,
@@ -318,6 +319,15 @@ class ChatTurn:
     @property
     def tool_entry(self) -> ToolCallEntry | None:
         return self.tool_entries[-1] if self.tool_entries else None
+
+    def awaited_tasks(self) -> frozenset[str]:
+        """Background tasks that a running check_background_task call is waiting for."""
+        return frozenset(
+            task_id
+            for entry in self.tool_entries
+            if entry.state == "running"
+            and (task_id := checked_task(entry.tool_name, entry.arguments)) is not None
+        )
 
 
 @dataclass
@@ -2249,7 +2259,8 @@ class ChatApp:
         """Stop what is running now; pressed again at once, stop background commands too.
 
         One press reaches only the commands the current turn started, so a server left
-        running by an earlier turn survives it.
+        running by an earlier turn survives it. So does a command that the model is waiting
+        for: Esc is the only way to talk to the model meanwhile, and ends just the wait.
         """
         now, last = time.monotonic(), self._last_stop_at
         self._last_stop_at = now
@@ -2259,14 +2270,18 @@ class ChatApp:
             if stopped := stop_background_tasks():
                 self.notify(f"Stopped {_background_commands(stopped)}")
         else:
+            waited = ""
             if turn is not None and not turn.stop_requested:
-                stop_background_tasks(keep=turn.earlier_tasks)
-                left = running_background_tasks() & turn.earlier_tasks
+                awaited = turn.awaited_tasks()
+                keep = turn.earlier_tasks | awaited
+                stop_background_tasks(keep=keep)
+                left = running_background_tasks() & keep
+                waited = "Stopped waiting · " if left & awaited else ""
             else:
                 left = running_background_tasks()
             if left:
                 self.notify(
-                    f"{_background_commands(len(left))} still running · "
+                    f"{waited}{_background_commands(len(left))} still running · "
                     "press Esc twice quickly to stop"
                 )
         task = self._summary_task

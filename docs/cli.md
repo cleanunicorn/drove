@@ -636,9 +636,10 @@ The partial text and thinking stay visible, are saved to the session, and show a
 streams, that first Esc only closes them and the next one stops the reply. A shell
 command the model is running is killed along with everything it started, and the
 model is told it was stopped, with the output it printed so far. Esc also kills the
-background tasks the current turn started. Tasks from earlier turns, such as a
-development server, keep running: press **Esc twice quickly** (within a second),
-during a reply or while idle, to kill every background task.
+background tasks the current turn started, except one that the model is waiting for with
+`check_background_task`: that only ends the wait. That task and those from earlier turns,
+such as a development server, keep running, and a notice says so: press **Esc twice
+quickly** (within a second), during a reply or while idle, to kill every background task.
 
 A reply that runs longer than `chat_notify_after_seconds` (default 30) signals
 when it finishes or fails, so you can switch windows while a local model works. A
@@ -692,6 +693,7 @@ The execution clock starts after approval. A denied or skipped call has no time.
 A background launch keeps counting after the call returns, even once the reply is
 done: its row shows **running** with elapsed seconds, then the command's exit status
 and full duration. `check_background_task` reports the same time to the model. The
+same goes for a command that moved to the background after 60 seconds. The
 outcome and duration are saved with the conversation and count toward its tool time;
 quitting records commands still running as stopped. If drove was killed first, or an
 older version saved the launch, a resumed row shows only when the command started.
@@ -823,8 +825,8 @@ can use project configuration, including external commands or fixes.
 `write_file` and `edit_file` calls whose resolved target stays inside the working
 directory run without asking, while writes outside the working directory, shell
 commands, remote endpoints and URL fetches continue to prompt as usual. Use `/plan on`
-(or `--plan`) to enter read-only planning mode, where `write_file`, `edit_file` and
-`shell_execute` are blocked while `read_file`, `search_files`, `list_files`,
+(or `--plan`) to enter read-only planning mode, where `write_file`, `edit_file`,
+`shell_execute` and stopping background tasks are blocked while `read_file`, `search_files`, `list_files`,
 `explore_codebase` and `todo_write` remain available; `/plan` opens the full current
 plan and `/plan off` returns to normal tool permissions.
 
@@ -878,11 +880,16 @@ not make up for another check that failed in the meantime. Until its result is r
 follow-up names the task. Checks started with `--watch` never end, so they do not count.
 Checks in a turn without detected edits send no reminder.
 This reminder does not grant permission to execute commands.
+If the model tries to finish without having looked at a command that moved to the background,
+it is first asked, once per turn, to wait for that command, stop it or say what is unfinished.
+`drove chat -p` also asks when the model only saw it still running, because the run stops it.
+The follow-up above can still come after that.
 
 With snapshots enabled, the TUI, ACP and headless chat also compare file
 metadata before and after foreground shell commands to detect edits. This uses
-the snapshot file selection rules and creates no extra undo commits. Changes
-made later by background jobs can go undetected. Test command recognition is
+the snapshot file selection rules and creates no extra undo commits. A command that moved
+to the background is compared again when the model reads its result. Changes made later by
+other background jobs can go undetected. Test command recognition is
 heuristic, so custom checks may still trigger a reminder.
 
 Set `chat_ruff_check = true` to include Ruff diagnostics for Python when Ruff is on PATH. `search_files`
@@ -892,15 +899,27 @@ handles unsupported patterns and formats the matches.
 
 Shell commands run with `bash -c`, or `/bin/sh -c` where bash is not installed. In bash,
 `echo` prints escapes such as `\t` as written; `echo -e` and `printf` interpret them.
-Their timeouts are 1–600 seconds (default 30). A command runs in its own process group, and
-anything still running in it when the command ends or times out is killed: use
-`"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
-most four background tasks run at once. `check_background_task` shows a running task's
-latest output, and with `"wait": 300` it returns as soon as the task ends or after that
-many seconds (up to 600). Results stay available to `check_background_task` for ten
-minutes. Esc kills those the current turn started. Pressing Esc twice quickly, quitting
-the chat, and Ctrl+C in `drove chat -p` kill every running background task;
-`check_background_task` then reports it as `stopped`, with the output it printed so far.
+Their timeouts are 1–600 seconds (default 30). A command runs in its own session, and
+anything still running in it when the command ends is killed. A command that times out or
+is stopped first gets SIGTERM and up to two seconds to clean up, so that a client such as
+`docker run --rm` can stop its container. A daemon that left the session, and whose parent
+has exited, is not reached. A command that times out reports the process that
+was still running, how long ago it last printed something, and the output so far. Values of
+environment variables that look like secrets are replaced by their names in that report.
+
+Use `"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
+most four background tasks run at once. A foreground command with a timeout above 60 seconds
+moves to the background if it is still running after 60 seconds: the model gets a task ID
+and the latest output, and the timeout stays the same. The approval prompt says so next to
+the timeout. When all four slots are in use, the command stays in the foreground instead.
+
+`check_background_task` shows a running task's latest output, and with `"wait": 300` it
+returns as soon as the task ends or after that many seconds (up to 600). With `"stop": true`
+it ends a task that the same chat started, without asking you. The newest 64 results stay
+available to it for an hour. Esc kills the tasks the current turn started, except one the
+model is waiting for. Pressing Esc twice quickly and quitting the chat kill every running
+background task, and `drove chat -p` kills those of its own run when it ends.
+`check_background_task` then reports a task as `stopped`, with the output it printed so far.
 Stopping kills a running foreground shell command too, and its entry shows **stopped**.
 Any other tool that has already started cannot be undone: stopping shows a waiting
 status, retains its actual result, and prevents any remaining calls or follow-up model
@@ -1191,10 +1210,16 @@ drove chat MODEL -p "List the TODOs" --json | jq -c 'select(.type == "result")'
   Denials and errors are also written to stderr.
 - **Logging:** httpx request lines are kept off stderr unless `drove -v` is set.
 
+Background commands belong to one run. Before it returns, `drove chat -p` stops those it
+started that are still running and waits until they are gone, however the run ends;
+stderr says how many there were. Commands of other runs are left alone, even when both
+continue the same session.
+
 Exit codes: `0` the task finished (even if some tool calls were denied), `1` the run
 failed (including a pause for repeated unchanged reads, reported as JSON status `error`), `2` it
 could not start (no model, an empty task, `--json` without `-p`, `-r` or `-c` with no
-saved session, or invalid options), `130` interrupted with Ctrl+C. A tool that has already
+saved session, or invalid options), `130` interrupted with Ctrl+C, `143` or `129` ended by
+SIGTERM or SIGHUP, which work the same way. A tool that has already
 started cannot be undone: Ctrl+C kills a running shell command and any background tasks,
 waits for any other tool to finish (stderr says so), keeps its real result, and runs no
 further calls or model requests. An interrupted or failed

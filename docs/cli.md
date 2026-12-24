@@ -889,9 +889,9 @@ The follow-up above can still come after that.
 With snapshots enabled, the TUI, ACP and headless chat also compare file
 metadata before and after foreground shell commands to detect edits. This uses
 the snapshot file selection rules and creates no extra undo commits. A command that moved
-to the background is compared again when the model reads its result. Changes made later by
-other background jobs can go undetected. Test command recognition is
-heuristic, so custom checks may still trigger a reminder.
+to the background is compared again when the model reads its result in the same turn.
+Changes made after that turn, or by other background jobs, can go undetected. Test command
+recognition is heuristic, so custom checks may still trigger a reminder.
 
 Set `chat_ruff_check = true` to include Ruff diagnostics for Python when Ruff is on PATH. `search_files`
 supports regex matches with surrounding lines and respects Git ignore rules.
@@ -905,8 +905,9 @@ anything still running in it when the command ends is killed. A command that tim
 is stopped first gets SIGTERM and up to two seconds to clean up, so that a client such as
 `docker run --rm` can stop its container. A daemon that left the session, and whose parent
 has exited, is not reached. A command that times out reports the process that
-was still running, how long ago it last printed something, and the output so far. Values of
-environment variables that look like secrets are replaced by their names in that report.
+was still running, how long ago it last printed something, and the output so far. In the
+command line of that process, values of environment variables that look like secrets are
+replaced by the names of the variables. The output is not filtered.
 
 Use `"background": true` for long-running jobs, which get 1–3600 seconds (default 600). At
 most four background tasks run at once. A foreground command with a timeout above 60 seconds
@@ -1179,7 +1180,8 @@ starting over:
   A model on this computer is asked at the end of the conversation itself, with the same
   tools and reasoning settings, because the server then only has to process the request
   for the summary and not the whole conversation again. It cannot run a tool there. The
-  reply is limited to about 7,000 tokens, up to 4,000 of them reasoning. If less than
+  reply is limited to about 7,000 tokens. With `llama-server`, up to 4,000 of them can be
+  reasoning. If less than
   about 5,000 tokens are free, the context length is unknown, or that request fails, is
   cut off or answers with a tool call, chat sends a separate request instead. That one,
   which other endpoints always get, has no tool definitions and clips long tool output
@@ -1241,6 +1243,10 @@ output is replaced or the conversation is summarised. Removing it as soon as you
 new message would save some context, but the server would have to process the previous
 turn again before it could answer. Other endpoints get the reasoning of the current turn
 only.
+
+This depends on the model's chat template. Some, such as those of Qwen3 and Qwen3.5, leave
+out all reasoning before your newest message. With these models the server processes the
+last turn again, for a new message and for a summary.
 
 `/undo` reaches messages a summary replaced: undoing one undoes the compactions made
 since it, newest first, so the conversation and its saved session return to how they

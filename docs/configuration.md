@@ -331,7 +331,7 @@ Notes:
 - Cache files are large — roughly the KV size of the cached prompt (tens of MB
   for a short conversation, hundreds for a long one, and 1–3 GB for a long one with
   a large hybrid model), one file per busy slot per model. Expired files are deleted
-  when drove starts, before each model start and after each save. Then the oldest
+  when drove starts, before each model start and after `llama-server` saves one. Then the oldest
   ones go until the rest fit `prompt_cache_max_size`. The files of the model being
   started or saved are kept, even if they are larger than the limit on their own.
 - **Privacy:** a cache file contains the text of the last prompt, from `drove chat` or

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.59.0 (2026-12-25)
+
 ### Added
 
 - Added an [interactive Bash shell](docs/cli.md#interactive-shell) to `drove chat`.

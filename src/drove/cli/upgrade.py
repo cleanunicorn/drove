@@ -380,38 +380,36 @@ def _up_to_date_version(receipt: ToolReceipt, source: str) -> str | None:
 def _probe_installed_version(uv_bin: str, previous_receipt: ToolReceipt | None) -> str | None:
     """Run ``drove --version`` on the newly installed tool binary."""
     receipt_path = _find_receipt_path(uv_bin)
-    new_receipt = _parse_receipt(receipt_path) if receipt_path else None
-
     candidates: list[Path] = []
-    if new_receipt and new_receipt.install_path:
-        candidates.append(new_receipt.install_path)
     if receipt_path:
         candidates.append(receipt_path.parent / "bin" / "drove")
-    if previous_receipt and previous_receipt.install_path:
-        candidates.append(previous_receipt.install_path)
-    which_drove = shutil.which("drove")
-    if which_drove:
-        candidates.append(Path(which_drove))
+        new_receipt = _parse_receipt(receipt_path)
+        if new_receipt and new_receipt.install_path:
+            candidates.append(new_receipt.install_path)
+    else:
+        if previous_receipt and previous_receipt.install_path:
+            candidates.append(previous_receipt.install_path)
+        if which_drove := shutil.which("drove"):
+            candidates.append(Path(which_drove))
 
-    for binary in candidates:
-        if not binary.is_file():
-            continue
-        try:
-            proc = subprocess.run(
-                [str(binary), "--version"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except OSError, subprocess.TimeoutExpired:
-            continue
-        if proc.returncode == 0:
-            line = proc.stdout.strip().splitlines()
-            if line:
-                first = line[0].strip()
-                return first.removeprefix("drove ").strip() or None
-    return None
+    # A working copy on PATH must not mask a broken service executable.
+    binary = next((path for path in candidates if path.is_file()), None)
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except OSError, subprocess.TimeoutExpired, UnicodeError:
+        return None
+    if proc.returncode or not proc.stdout.strip():
+        return None
+    first = proc.stdout.strip().splitlines()[0]
+    return first.removeprefix("drove ").strip() or None
 
 
 def _extract_installed_revision(stderr: str) -> str | None:
@@ -450,21 +448,50 @@ def _summarize_uv_failure(output: str) -> str:
     return " ".join(chosen)
 
 
-def _restart_hint(home: Path | None = None) -> str:
-    """Return an actionable server restart hint tailored to any installed user service."""
-    base = home if home is not None else Path.home()
-    systemd_unit = base / ".config" / "systemd" / "user" / "drove.service"
-    if systemd_unit.is_file():
-        return (
-            "Restart the background service to use the updated binary: "
-            "systemctl --user restart drove.service"
+def _restart_running_service() -> None:
+    """Restart a running user service installed by ``make service-install``."""
+    if sys.platform == "linux" and (Path.home() / ".config/systemd/user/drove.service").is_file():
+        probe = ["systemctl", "--user", "is-active", "--quiet", "drove.service"]
+        stopped_codes = {3, 4}  # inactive or unknown unit
+        # Respect a stop that happens between the status check and the restart.
+        restart = ["systemctl", "--user", "try-restart", "drove.service"]
+        manual = "systemctl --user restart drove.service"
+    elif sys.platform == "darwin" and default_plist_path().is_file():
+        target = f"gui/{os.getuid()}/{LAUNCHD_LABEL}"
+        probe = ["launchctl", "print", target]
+        stopped_codes = {113}  # agent unloaded by make service-stop
+        restart = ["launchctl", "kickstart", "-k", target]
+        manual = shlex.join(restart)
+    else:
+        info("Restart any running drove server to use the updated binary.")
+        return
+
+    action = "check"
+    try:
+        status = subprocess.run(probe, capture_output=True, text=True, timeout=10, check=False)
+        if status.returncode in stopped_codes:
+            return
+        status.check_returncode()
+        if sys.platform == "darwin":
+            # A loaded agent can be idle. Check its state before kickstarting it.
+            state = re.search(r"^\s*state = (.*)$", status.stdout, re.MULTILINE)
+            if not state or state[1].strip() != "running":
+                return
+
+        action = "restart"
+        subprocess.run(restart, capture_output=True, text=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        detail = (
+            exc.stderr.strip()
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr
+            else str(exc)
         )
-    if default_plist_path(base).is_file():
-        return (
-            "Restart the background service to use the updated binary: "
-            f"launchctl kickstart -k gui/$(id -u)/{LAUNCHD_LABEL}"
+        warning(
+            f"Could not {action} the drove background service: {detail}",
+            next_step=f"If the service was running, run {manual}",
         )
-    return "Restart any running drove server to use the updated binary."
+        return
+    success("Requested a restart of the drove background service.")
 
 
 def upgrade(
@@ -512,6 +539,7 @@ def upgrade(
     """Upgrade the installed drove tool to the latest main branch on GitHub.
 
     If drove is up to date, the command exits without reinstalling.
+    After installation, drove restarts its background service if it is running.
     Upgrades keep the extras, Python version, and extra --with packages
     recorded in uv's tool receipt. Use --repo to install from a checkout.
 
@@ -649,4 +677,11 @@ def upgrade(
     else:
         message = f"Updated drove from {display_source}{rev_suffix}."
 
-    success(message, next_step=_restart_hint())
+    success(message)
+    if not new_version:
+        warning(
+            "Could not verify the updated drove executable. Skipped automatic restart.",
+            next_step='Run "$(uv tool dir)/drove/bin/drove" --version before restarting.',
+        )
+        return
+    _restart_running_service()

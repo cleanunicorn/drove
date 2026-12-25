@@ -188,7 +188,8 @@ class DialogAdapter:
                 "Kind": "update",
                 "Inline": True,
                 "Title": f"Update available: drove {info.current_version} → {info.latest_version}",
-                "Body": "Exit chat and run drove upgrade now?",
+                "Body": "Exit chat and run drove upgrade now?\n"
+                "The local background service will restart if running.",
                 "Rows": [
                     _button("y", "upgrade", "upgrade"),
                     _button("n", "later", "later"),

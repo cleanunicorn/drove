@@ -9,6 +9,13 @@
   **Ctrl+]** at the shell prompt to return to chat. The model needs your approval
   each time it uses the same shell.
 
+## v0.58.0 (2026-12-25)
+
+### Changed
+
+- Made `drove upgrade` restart the background service on Linux and macOS after
+  a successful install if the service was already running.
+
 ## v0.57.0 (2026-12-24)
 
 ### Added

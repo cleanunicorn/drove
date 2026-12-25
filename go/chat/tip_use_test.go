@@ -100,21 +100,62 @@ func TestTipShownWriteErrorQuits(t *testing.T) {
 	}
 }
 
-func TestPaletteHidesTipWithoutResumingFollow(t *testing.T) {
-	m, _ := editorClient()
-	f := chatFrame()
-	f.Status, f.Hint = "Streaming", "Press Enter to send."
-	f.Entries = transcriptFixture(10)
-	m.Update(f)
-	m.View()
-	m.transcript.scroll(m.transcript.end() - 1)
-	top := m.transcript.top
-	for range 2 {
-		m.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
-		m.View()
-		if m.transcript.top != top || !m.transcript.ScrolledBack() {
-			t.Fatal("palette changed the transcript's scroll position")
-		}
+func TestHidingTipDoesNotResumeFollow(t *testing.T) {
+	for _, mode := range []string{"palette", "dialog", "code picker", "last tip"} {
+		t.Run(mode, func(t *testing.T) {
+			m, out := editorClient()
+			f := chatFrame()
+			f.Status, f.Hint = "Streaming", "Press Enter to send."
+			f.Entries = transcriptFixture(10)
+			f.Entries[0].Body = "~~~go\nanswer()\n~~~"
+			m.Update(f)
+			m.View()
+			if mode == "code picker" {
+				m.Update(tea.KeyMsg{Type: tea.KeyTab})
+			}
+			top := m.transcript.end() - 1
+			m.transcript.scroll(top)
+			switch mode {
+			case "palette":
+				m.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+			case "code picker":
+				m.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+			case "dialog":
+				hidden := f
+				hidden.Hint, hidden.Dialog = "", &Dialog{ID: "help", Kind: "help"}
+				m.Update(hidden)
+			case "last tip":
+				m.Update(codeButton(t, m, "Tip  ", "×"))
+				readAction(t, out, "dismiss")
+				f.Hint = ""
+				m.Update(f)
+			}
+			if strings.Contains(ansi.Strip(m.View()), "Tip  ") || !m.transcript.ScrolledBack() || m.transcript.top != top {
+				t.Fatal("expected a hidden tip with scroll position preserved")
+			}
+			if mode == "palette" || mode == "code picker" {
+				m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			}
+			f.Entries[len(f.Entries)-1].Body += "\nmore output"
+			f.TrackTips = true
+			m.Update(f)
+			m.View()
+			if !m.transcript.NewBelow() || m.transcript.top != top {
+				t.Fatal("new output dragged scrollback")
+			}
+			if mode == "last tip" {
+				m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelDown})
+			} else {
+				m.Update(tea.KeyMsg{Type: tea.KeyCtrlEnd})
+				expectTip(t, out, "follow")
+			}
+			f.Entries[len(f.Entries)-1].Body += "\nlatest output"
+			m.Update(f)
+			m.View()
+			if m.transcript.ScrolledBack() || m.transcript.NewBelow() || m.transcript.top != m.transcript.end() || out.Len() != 0 {
+				t.Fatal("returning to the bottom did not restore normal following")
+			}
+		})
 	}
 }
 
@@ -202,11 +243,17 @@ func TestTranscriptTipUsage(t *testing.T) {
 	m, out := editorClient()
 	f := chatFrame()
 	f.TrackTips = true
+	f.Hint, f.Status = "A tip", "Streaming"
 	f.Entries = transcriptFixture(15)
 	m.apply(f)
 	m.View()
 	alt := func(k tea.KeyType) { m.Update(tea.KeyMsg{Type: k, Alt: true}) }
 	alt(tea.KeyDown) // at the bottom
+	m.transcript.scroll(m.transcript.end() - 1)
+	f.Hint = ""
+	m.Update(f)
+	m.View()
+	alt(tea.KeyDown) // bottom already visible after the tip disappeared
 	alt(tea.KeyLeft) // no failures
 	if out.Len() != 0 {
 		t.Fatalf("counted unsuccessful navigation: %s", out)

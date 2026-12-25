@@ -626,6 +626,7 @@ func TestTipsOnWelcomeAndUnderDraft(t *testing.T) {
 	m := &client{width: 80, height: 24}
 	f := chatFrame()
 	f.Hint = "Ctrl+P opens the command palette."
+	f.TipID = "welcome"
 	entries := f.Entries
 	f.Entries = nil
 	m.apply(f)
@@ -639,7 +640,7 @@ func TestTipsOnWelcomeAndUnderDraft(t *testing.T) {
 		for _, r := range m.regions {
 			if r.name == "dismiss" {
 				a := m.mouse(tea.MouseMsg{X: r.x, Y: r.y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-				if a.Kind != "dismiss" {
+				if a.Kind != "dismiss" || a.ID != f.TipID {
 					t.Fatalf("skip tip: %+v", a)
 				}
 				return

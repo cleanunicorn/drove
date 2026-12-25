@@ -545,9 +545,11 @@ autocomplete take priority. Compact layout hides tips.
 
 After you use a feature **three times**, its tip leaves the rotation, even if a
 different tip was showing. Reading or skipping a tip leaves its count unchanged.
+For settings, only a change to the current value counts.
 Use `/tips off` to hide all tips and `/tips` to reset the counts and start over.
 Chat remembers progress across conversations and launches in `config.toml.tips.json`
 beside your configuration file. A custom config gets its own `.tips.json` suffix.
+Chats sharing a config check for updates when choosing their next tip.
 Without a config path, progress lasts for the current run. If you finished or
 disabled all the tips in an older version, use `/tips` to see the new ones.
 

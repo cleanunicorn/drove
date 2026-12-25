@@ -631,8 +631,6 @@ class ChatApp:
         self._update_status()
 
     def exit(self, *args: Any, **kwargs: Any) -> None:
-        if self._tips.seen and not self.closed.is_set():
-            self._save_hint_progress(used=())
         self.closed.set()
         self.changed.set()
 
@@ -1265,8 +1263,6 @@ class ChatApp:
             if not self._quit_requested:
                 await self._dispatch_queued()
         elif cmd == "/autocompact":
-            if arg:
-                self._learn_hint("autocompact")
             await self._set_auto_compact(arg)
         elif cmd == "/undo":
             await self._undo(int(arg) if arg else 1)
@@ -1340,13 +1336,9 @@ class ChatApp:
             await self._dispatch_queued()
 
         elif cmd == "/effort":
-            if arg:
-                self._learn_hint("effort")
             await self._set_effort(arg.lower())
 
         elif cmd == "/thinking":
-            if arg:
-                self._learn_hint("thinking")
             await self._set_thinking(arg.lower())
 
         elif cmd == "/image":
@@ -1522,6 +1514,8 @@ class ChatApp:
             return
         new_effort: ReasoningEffort | None = next((e for e in self._EFFORTS if e == arg), None)
         warning = self._store_reasoning(new_effort, thinking)
+        if new_effort != effort:
+            self._learn_hint("effort")
         label = f"set to {new_effort}" if new_effort else "off; no effort is sent"
         note = f"Reasoning effort {label} for {self._model}."
         if new_effort and not thinking:
@@ -1540,16 +1534,21 @@ class ChatApp:
             return
         display = next((d for d in self._DISPLAYS if d == arg), None)
         if display is not None:
+            if display != self._thinking_display:
+                self._learn_hint("thinking")
             self._thinking_display = display
             self._display_thinking(display)
             warning = self._save_config_value("tui_thinking_display", display)
             note = f"Thinking display set to {display}."
             await self._show_note(f"{note} {warning}" if warning else note)
             return
-        warning = self._store_reasoning(effort, arg == "on")
+        enabled = arg == "on"
+        warning = self._store_reasoning(effort, enabled)
+        if enabled != thinking:
+            self._learn_hint("thinking")
         note = (
             f"Thinking on for {self._model}; the model decides."
-            if arg == "on"
+            if enabled
             else f"Thinking off for {self._model}; models whose template reads "
             "enable_thinking reply without thinking."
         )
@@ -1590,12 +1589,15 @@ class ChatApp:
         if parsed is None:
             return
         enabled, threshold = parsed
+        previous = self._auto_compact, self._auto_compact_threshold
         warnings: list[str] = []
         if threshold is not None:
             self._auto_compact_threshold = threshold
             if warning := self._save_config_value("tui_auto_compact_threshold", threshold):
                 warnings.append(warning)
         self._auto_compact = enabled
+        if previous != (self._auto_compact, self._auto_compact_threshold):
+            self._learn_hint("autocompact")
         if warning := self._save_config_value("tui_auto_compact", enabled):
             warnings.append(warning)
         pct = _format_threshold(self._auto_compact_threshold)
@@ -2021,8 +2023,10 @@ class ChatApp:
         await self._replay_history()
 
     async def _apply_theme(self, theme: str) -> None:
+        previous = self.theme
         self.theme = theme
-        self._learn_hint("theme")
+        if theme != previous:
+            self._learn_hint("theme")
         save_warning = self._save_theme(theme)
         if save_warning:
             await self._show_note(f"Theme '{theme}' applied for this session. {save_warning}")
@@ -3683,13 +3687,25 @@ class ChatApp:
         # The open question owns Enter and Esc. Its own controls take precedence.
         if self.dialogs or self._active_approval or self._project_prompt or self._update_prompt:
             return None
-        return self._tips.choose(
+        hint = self._tips.choose(
             now,
             snapshots=self._snapshot_off_reason() is None,
             shell=self.shell.supported,
             client_tips=self.client_tips,
             skip=skip,
+            progress=None if self._hint_save_failed else self._tips_path,
         )
+        if hint and not self.client_tips:
+            # Older clients have no display acknowledgement.
+            self._hint_shown(self._tips.offer_id, now)
+        return hint
+
+    def _hint_shown(self, offer_id: str, now: float) -> None:
+        if shown := self._tips.shown(offer_id, now):
+            self._save_hint_progress(shown=shown)
+            if self._tips.current is None:
+                # Another chat retired the feature or turned tips off.
+                self._update_guidance()
 
     def _learn_hint(self, *features: str) -> None:
         if self._tips.record(*features):
@@ -3702,11 +3718,11 @@ class ChatApp:
         self.notify(text, severity="warning")
         self._update_pane()
 
-    def _save_hint_progress(self, *, used: tuple[str, ...] | None = None) -> None:
+    def _save_hint_progress(self, *, used: tuple[str, ...] = (), shown: str | None = None) -> None:
         if self._tips_path is None or self._hint_save_failed:
             return
         try:
-            self._tips.save(self._tips_path, used=used)
+            self._tips.save(self._tips_path, used=used, shown=shown)
         except OSError, ValueError:
             self._warn("Tip progress could not be saved. Remembered for this run only.")
             self._hint_save_failed = True

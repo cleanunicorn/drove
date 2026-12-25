@@ -280,7 +280,7 @@ class GoChat(ChatApp):
         if kind == "terminal-ready":
             self.shell.ready(action.get("ID"))
         elif kind == "tip-shown":
-            self._tips.shown(value, time.monotonic())
+            self._hint_shown(value, time.monotonic())
             return
         elif kind == "quit":
             await self.action_quit()
@@ -395,6 +395,8 @@ class GoChat(ChatApp):
                 self._learn_hint(value)
             return
         elif kind == "dismiss":
+            if action.get("ID") and action["ID"] != self._tips.offer_id:
+                return
             self._next_hint(time.monotonic(), skip=True)
         self._update_status()
 

@@ -525,7 +525,7 @@ func (m *client) tip(x, y, width int, p Palette) string {
 	label := tint(p.Accent, "Tip  ") + tint(p.Muted, m.frame.Hint)
 	room := max(0, width-2)
 	return fit(ansi.Truncate(label, room, "…"), room+1) +
-		m.button("dismiss", "×", x+room+1, y, Action{Kind: "dismiss"}, p)
+		m.button("dismiss", "×", x+room+1, y, Action{Kind: "dismiss", ID: m.frame.TipID}, p)
 }
 
 func (m *client) guidance(y int, p Palette) string {
@@ -570,11 +570,6 @@ func (m *client) guidance(y int, p Palette) string {
 		// The last column is outside Send and Stop if a second click
 		// arrives after skipping the final tip removes this row.
 		return fit(row, x) + m.tip(x, y, m.width-x, p)
-	}
-	if row == "" && m.menu.current() != nil && len(m.entries) > 0 && m.frame.Hint != "" {
-		// Keep the viewport height stable under the palette. Gaining a row
-		// can move a scrolled transcript to the end and re-enable follow.
-		return " "
 	}
 	return row
 }

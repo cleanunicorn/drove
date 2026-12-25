@@ -352,9 +352,9 @@ func (t *Transcript) layout() {
 	if t.Focused() && t.target(t.focus) == nil {
 		t.focus = transcriptPart{}
 	}
-	if t.back {
-		t.scroll(t.top)
-	} else {
+	// Hiding a tip can expose the last line without the reader scrolling.
+	// Keep their position until they scroll or it no longer fits.
+	if !t.back || t.top > t.end() {
 		t.Follow()
 	}
 }
@@ -447,8 +447,8 @@ func (t *Transcript) jump(older bool) Action {
 			prev = item.row
 		}
 		if !older && item.row > t.top {
-			if !t.ScrolledBack() {
-				return Action{}
+			if t.top == t.end() {
+				break
 			}
 			t.scroll(item.row)
 			return Action{tip: "jump"}

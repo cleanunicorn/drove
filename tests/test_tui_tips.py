@@ -158,6 +158,63 @@ async def test_two_chats_keep_each_others_counts_and_opt_out(tmp_path):
     assert make_chat(tmp_path).frame()["Hint"] == ""
 
 
+async def test_open_chats_share_visible_round_and_skip_retired_features(tmp_path, monkeypatch):
+    monkeypatch.setattr("drove.tui.tips.random.choice", lambda choices: choices[0])
+    path = tmp_path / "config.toml.tips.json"
+    only("send", "newline", "tools", "help").save(path)
+    a, b = make_chat(tmp_path), make_chat(tmp_path)
+    assert await show(a) == TIPS["send"]
+    assert await show(b) == TIPS["newline"]
+    for _ in range(3):
+        await b.handle({"Kind": "tools"})
+    await a.handle({"Kind": "dismiss"})
+    assert await show(a) == TIPS["help"]
+    await shutdown_chat(a)
+    await shutdown_chat(b)
+    saved = Tips.load(path)
+    assert saved.seen == ["send", "newline", "help"]
+    assert saved.uses["tools"] == 3
+
+
+async def test_tip_off_in_another_chat_stops_rotation_at_next_draw(tmp_path):
+    a, b = make_chat(tmp_path), make_chat(tmp_path)
+    assert await show(a)
+    await submit(b, "/tips off")
+    await a.handle({"Kind": "dismiss"})
+    assert not a.frame()["Hint"]
+    assert not a.frame()["TrackTips"]
+
+
+async def test_delayed_display_preserves_another_chats_progress(tmp_path, monkeypatch):
+    monkeypatch.setattr("drove.tui.tips.random.choice", lambda choices: choices[0])
+    path = tmp_path / "config.toml.tips.json"
+    only("send", "newline", "tools").save(path)
+    a, b = make_chat(tmp_path), make_chat(tmp_path)
+    pending = a.frame()
+    assert await show(b) == pending["Hint"] == TIPS["send"]
+    await b.handle({"Kind": "dismiss"})
+    assert await show(b) == TIPS["newline"]
+    await a.handle({"Kind": "tip-shown", "Value": pending["TipID"]})
+    assert Tips.load(path).seen == ["send", "newline"]
+    await a.handle({"Kind": "dismiss"})
+    assert await show(a) == TIPS["tools"]
+    await b.handle({"Kind": "dismiss"})
+    assert await show(b) == TIPS["send"]
+    assert Tips.load(path).seen == ["send"]
+
+
+async def test_late_skip_cannot_hide_a_new_tip(tmp_path):
+    chat = make_chat(tmp_path, persist=False)
+    chat._tips = only("send", "newline")
+    first = await show(chat)
+    skip = {"Kind": "dismiss", "ID": chat.frame()["TipID"]}
+    await chat.handle(skip)
+    second = await show(chat)
+    assert second != first
+    await chat.handle(skip)
+    assert chat.frame()["Hint"] == second
+
+
 def test_simultaneous_saves_keep_all_counts(tmp_path):
     path = tmp_path / "tips.json"
     gate = Barrier(6, timeout=5)
@@ -275,3 +332,50 @@ async def test_shell_tip_counts_completed_handoffs_only(tmp_path):
         await submit(chat, "/shell")
     await submit(chat, "/shell close")
     assert chat._tips.uses["shell"] == 1
+
+
+async def test_settings_tips_count_changes_only(tmp_path):
+    chat = make_chat(tmp_path, persist=False)
+    for command in [
+        "/theme drove",
+        "/effort off",
+        "/thinking on",
+        "/thinking fold",
+        "/autocompact on",
+        "/autocompact 85%",
+    ]:
+        await submit(chat, command)
+    assert chat._tips.uses == {"commands": 3}
+
+    for command in [
+        "/theme textual-light",
+        "/effort high",
+        "/thinking off",
+        "/thinking show",
+        "/autocompact off",
+        "/autocompact 80%",
+    ]:
+        await submit(chat, command)
+        await submit(chat, command)
+    assert chat._tips.uses == {
+        "commands": 3,
+        "theme": 1,
+        "effort": 1,
+        "thinking": 2,
+        "autocompact": 2,
+    }
+
+
+async def test_settings_tips_compare_against_loaded_preferences(tmp_path):
+    (tmp_path / "config.toml").write_text(
+        'tui_thinking_display = "hide"\ntui_auto_compact_threshold = 0.8\n'
+        '[tui_reasoning.m]\neffort = "high"\nthinking = false\n'
+    )
+    chat = make_chat(tmp_path)
+    for command in ["/effort high", "/thinking hide", "/thinking off", "/autocompact 80%"]:
+        await submit(chat, command)
+    assert chat._tips.uses == {"commands": 3}
+
+    for command in ["/effort off", "/thinking on", "/thinking fold", "/autocompact 85%"]:
+        await submit(chat, command)
+    assert chat._tips.uses == {"commands": 3, "effort": 1, "thinking": 2, "autocompact": 1}

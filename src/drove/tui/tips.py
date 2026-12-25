@@ -90,6 +90,8 @@ class Tips:
     current: str | None = None
     offer_id: str = ""
     deadline: float = 0
+    _exhausted: bool = False
+    _previous_round: list[str] | None = None
 
     @property
     def track_client_actions(self) -> bool:
@@ -115,25 +117,26 @@ class Tips:
             tips.seen = [k for k in seen if isinstance(k, str) and k in TIPS]
         return tips
 
-    def save(self, path: Path, *, used: tuple[str, ...] | None = None) -> None:
+    def save(self, path: Path, *, used: tuple[str, ...] = (), shown: str | None = None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Lock a stable sibling because the progress file is replaced on each write.
         lock = path.with_suffix(".lock")
         fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            self._save_locked(path, used)
+            self._save_locked(path, used, shown)
         finally:
             os.close(fd)
 
-    def _save_locked(self, path: Path, used: tuple[str, ...] | None) -> None:
-        # A second chat may have recorded other uses since we launched. Apply
-        # just this action to the latest counts, including on exit (no uses).
-        # Only an explicit /tips reset replaces progress outright.
-        if used is not None and path.exists():
+    def _save_locked(self, path: Path, used: tuple[str, ...], shown: str | None) -> None:
+        # Merge just this event. Closing an older chat must never overwrite
+        # another chat's round, counts or explicit /tips reset.
+        if (used or shown) and path.exists():
             saved = self.load(path)
             saved.record(*used)
-            self.enabled, self.uses = saved.enabled, saved.uses
+            if shown and saved.enabled:
+                saved.seen = self._with_display(saved.seen, shown)
+            self.enabled, self.uses, self.seen = saved.enabled, saved.uses, saved.seen
             if not self.enabled or self.uses.get(self.current or "", 0) >= USES_TO_RETIRE:
                 self.advance()
             if not self.enabled:
@@ -157,23 +160,50 @@ class Tips:
         self.current = None
         self.offer_id = ""
         self.deadline = 0
+        self._exhausted = False
+        self._previous_round = None
 
-    def shown(self, offer_id: str, now: float) -> None:
+    def _with_display(self, seen: list[str], key: str) -> list[str]:
+        # Clear only the round we drew from. A late acknowledgement must
+        # not restart a round that another terminal has already advanced.
+        if seen == self._previous_round:
+            return [key]
+        return seen if key in seen else [*seen, key]
+
+    def shown(self, offer_id: str, now: float) -> str | None:
         """Only a visible tip consumes its turn. Ignore stale or duplicate replies."""
         if not self.current or self.offer_id != offer_id or self.deadline:
-            return
-        if self.current in self.seen:
-            self.seen.clear()  # First visible tip of the next round.
-        self.seen.append(self.current)
+            return None
+        self.seen = self._with_display(self.seen, self.current)
         self.deadline = now + ROTATION_SECONDS
+        return self.current
 
     def choose(
-        self, now: float, *, snapshots: bool, shell: bool, client_tips: bool, skip: bool = False
+        self,
+        now: float,
+        *,
+        snapshots: bool,
+        shell: bool,
+        client_tips: bool,
+        skip: bool = False,
+        progress: Path | None = None,
     ) -> str | None:
-        if not self.enabled or (skip and not self.current):
+        if not self.enabled or self._exhausted or (skip and not self.current):
             return None
         if not skip and (now < self.deadline or (self.current and not self.deadline)):
             return self.current
+        # A chat can stay open across many uses in another terminal. Refresh
+        # only when drawing a new tip, never on streaming frame updates.
+        if progress is not None and progress.is_file():
+            try:
+                saved = self.load(progress)
+            except OSError:
+                pass  # Keep in-memory progress. A failed save warns the user.
+            else:
+                self.enabled, self.uses, self.seen = saved.enabled, saved.uses, saved.seen
+                if not self.enabled:
+                    self.advance()
+                    return None
         eligible = [
             key
             for key in TIPS
@@ -183,9 +213,12 @@ class Tips:
             and (key != "shell" or shell)
         ]
         if not eligible:
+            self.advance()
+            self._exhausted = True
             return None
         # Sampling without replacement gives each feature one turn per round.
         remaining = [key for key in eligible if key not in self.seen]
+        self._previous_round = None if remaining else self.seen
         if not remaining:
             last = self.seen[-1]
             remaining = [key for key in eligible if key != last] or eligible
@@ -197,7 +230,4 @@ class Tips:
             self.current = random.choice(remaining)
             self.offer_id = str(now)
             self.deadline = 0
-            if not client_tips:
-                # Older clients have no display acknowledgement.
-                self.shown(self.offer_id, now)
         return self.current

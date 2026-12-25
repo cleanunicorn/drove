@@ -85,7 +85,7 @@ not the example budget in the next section.
 | `snapshots_dir` | `~/.local/share/drove/snapshots` | Private snapshot repositories, one per working directory |
 | `check_updates` | `true` | Check GitHub for a newer drove release on `drove chat` startup (at most once every 24 hours) and prompt to run `drove upgrade` |
 | `update_check_file` | `~/.local/share/drove/update-check.json` | Cached timestamp and latest release metadata for the `drove chat` update check |
-| `tui_completed_hints` | `[]` | Learned/dismissed chat tips; `/tips` resets them |
+| `tui_completed_hints` | `[]` | Legacy chat tips. A full list keeps tips off until `/tips`. Chat now saves usage counts in `config.toml.tips.json` beside the active config. |
 | `tui_side_pane` | `false` | Show `drove chat`'s side pane (context gauge, token cost, input/output totals, active plan, tool timings, latest request, workspace) on terminals 120+ columns wide; toggle with **F2** or `/pane on\|off` |
 | `tui_auto_compact` | `true` | Summarise the chat automatically once the context passes the threshold (between replies, between tool calls within one, and when a request is rejected as too long), in the TUI and with `drove chat -p`; set with `/autocompact on\|off` — see [Compacting the context](cli.md#compacting-the-context) |
 | `tui_auto_compact_threshold` | `0.85` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction; set with `/autocompact 0.8` or `/autocompact 80%`, which also turns auto-compaction on |

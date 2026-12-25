@@ -492,10 +492,19 @@ class ChatShell:
             self._event("terminal-end", ID=self._id)
             self._id = ""
 
-    async def run(self, request: TerminalRequest, cwd: Path) -> str:
+    async def run(
+        self,
+        request: TerminalRequest,
+        cwd: Path,
+        *,
+        on_handoff: Callable[[], None] | None = None,
+    ) -> str:
         try:
             if request.private:
                 status = await self._handoff(request.command, cwd)
+                # Exiting Bash is a completed handoff even if it closed the shell.
+                if on_handoff is not None:
+                    on_handoff()
                 if self._session and self._session.proc.returncode is not None:
                     self.close()
                     if not request.command:

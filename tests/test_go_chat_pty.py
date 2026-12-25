@@ -22,6 +22,7 @@ import pytest
 from drove.input_history import load_history
 from drove.sessions import latest_session, new_session, save_session
 from drove.snapshots import SnapshotStore
+from drove.tui.tips import TIPS, Tips
 
 pytestmark = pytest.mark.skipif(not os.environ.get("DROVE_CHAT_BIN"), reason="no Go chat binary")
 CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -148,6 +149,8 @@ def chat(tmp_path, request):
     if getattr(request, "param", None) == "snapshots":
         env["DROVE_SNAPSHOTS"] = "true"
         env["DROVE_SNAPSHOTS_DIR"] = str(tmp_path / "snapshots")
+    if getattr(request, "param", None) == "tips":
+        Tips(uses={k: 3 for k in TIPS if k != "palette"}).save(tmp_path / "config.toml.tips.json")
     with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         server.requests = []
         server.shell_args = {}
@@ -202,6 +205,26 @@ def chat(tmp_path, request):
             os.close(slave)
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("chat", ["tips"], indirect=True)
+def test_go_tip_retires_after_three_palette_opens(chat, tmp_path):
+    hint = TIPS["palette"]
+    assert hint in CSI.sub("", chat.raw_history)
+    for use in range(1, 4):
+        chat.send("\x10")  # Ctrl+P
+        chat.expect("Command palette")
+        chat.send("\x10")
+        chat.expect("Ask a question, edit files")
+        if use < 3:
+            chat.expect(hint)
+    # A full redraw on the first turn must leave the bottom row free.
+    before_turn = len(chat.raw_history)
+    chat.send("hello\r")
+    chat.expect("Finished")
+    chat.quit()
+    assert Tips.load(tmp_path / "config.toml.tips.json").uses["palette"] == 3
+    assert hint not in CSI.sub("", chat.raw_history[before_turn:])
 
 
 @pytest.mark.parametrize("chat", ["picker"], indirect=True)

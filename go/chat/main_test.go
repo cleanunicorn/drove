@@ -621,3 +621,67 @@ func TestPaneTitlePreparesRename(t *testing.T) {
 		t.Fatalf("sent command before entering a name: %s", sent.String())
 	}
 }
+
+func TestTipsOnWelcomeAndUnderDraft(t *testing.T) {
+	m := &client{width: 80, height: 24}
+	f := chatFrame()
+	f.Hint = "Ctrl+P opens the command palette."
+	entries := f.Entries
+	f.Entries = nil
+	m.apply(f)
+	check := func(welcome bool) {
+		t.Helper()
+		view := ansi.Strip(m.View())
+		row := strings.Split(view, "\n")[m.height-1]
+		if strings.Count(view, "Tip  "+f.Hint) != 1 || strings.Contains(row, f.Hint) == welcome {
+			t.Fatalf("unexpected tip placement:\n%s", view)
+		}
+		for _, r := range m.regions {
+			if r.name == "dismiss" {
+				a := m.mouse(tea.MouseMsg{X: r.x, Y: r.y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+				if a.Kind != "dismiss" {
+					t.Fatalf("skip tip: %+v", a)
+				}
+				return
+			}
+		}
+		t.Fatal("no skip button")
+	}
+	check(true)
+	f.Entries = entries
+	m.apply(f)
+	m.composer.SetText("keep this draft")
+	check(false)
+	if m.composer.Text() != "keep this draft" {
+		t.Fatal("lost draft")
+	}
+	m.notice = "Copied"
+	if view := ansi.Strip(m.View()); strings.Contains(view, f.Hint) || !strings.Contains(view, m.notice) {
+		t.Fatal("tip obscures notice")
+	}
+	m.notice, m.compact = "", true
+	if strings.Contains(ansi.Strip(m.View()), f.Hint) {
+		t.Fatal("compact layout should hide tips")
+	}
+}
+
+func TestTipAndPaneActionsFitTogether(t *testing.T) {
+	m := &client{width: 120, height: 24}
+	f := chatFrame()
+	f.Hint = "Ctrl+P → Message actions lets you edit, copy or bookmark a message."
+	f.ShowPane, f.Pane.Snapshots = true, true
+	f.Pane.Messages, f.Pane.ToolStats.Failed = 2, 1
+	f.Pane.Plan = []struct{ Content, Status string }{{"Task", "pending"}}
+	m.apply(f)
+	row := strings.Split(ansi.Strip(m.View()), "\n")[m.height-1]
+	for _, label := range []string{"Ctrl+O", "/plan", "/diff", "/context", "Alt+←", f.Hint, "×"} {
+		if !strings.Contains(row, label) {
+			t.Fatalf("missing %q in %q", label, row)
+		}
+	}
+	m.width = 38
+	row = strings.Split(ansi.Strip(m.View()), "\n")[m.height-1]
+	if ansi.StringWidth(row) > m.width || !strings.Contains(row, "…") || !strings.Contains(row, "×") {
+		t.Fatalf("narrow tip %q", row)
+	}
+}

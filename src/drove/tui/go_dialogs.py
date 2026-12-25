@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import Any
 
 from drove.model_picker import ModelPicker, model_label
@@ -135,6 +136,7 @@ class DialogAdapter:
         self.token = token
         self.hint = ""
         self._closed = False
+        self.on_rename: Callable[[], None] | None = None
         # Keep identifiers stable as the session picker deletes rows.
         self._sessions = (
             {str(i): s for i, s in enumerate(screen._sessions)}
@@ -273,6 +275,8 @@ class DialogAdapter:
                 self.hint = "Could not rename the conversation."
                 return False
             screen.renamed[(target.model, target.id)] = target.name
+            if self.on_rename is not None and target.name != previous:
+                self.on_rename()
         elif kind == "session-delete":
             if target.id == screen._active_session_id and target.model == screen._current_model:
                 self.hint = "Cannot delete the currently open conversation."

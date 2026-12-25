@@ -538,16 +538,21 @@ the background. The count can include changes made by other processes. If a
 follow-up is ready to send or a new turn starts before the count is ready,
 Drove leaves the count off the earlier summary.
 
-One compact tip teaches a single action at a time. Sending, inserting a newline,
-using commands, opening Info, or stopping a reply retires the corresponding tip.
-The **×** button dismisses a tip without changing your draft. Progress is saved in
-the active configuration and remembered across conversations and launches; with
-no configuration path, it is remembered for the current run. Once the relevant tips
-are complete, the guidance row disappears and the conversation gains that space.
-Tips wait while a tool approval or project-instructions question is open: that
-question's buttons name its keys, and Esc answers it instead of stopping the reply.
-Use `/tips` to restart guidance, `/tips off` to hide all tips, and `/help` (or
-**F1**) for the full command and shortcut reference. Narrow terminals keep **`info`**
+Chat shows one tip on the welcome screen or below the message box. Each round
+shows the available tips once in random order. The tip changes when you send a
+message, run a command, click **×**, or wait 30 seconds. Dialogs, approvals and
+autocomplete take priority. Compact layout hides tips.
+
+After you use a feature **three times**, its tip leaves the rotation, even if a
+different tip was showing. Reading or skipping a tip leaves its count unchanged.
+Use `/tips off` to hide all tips and `/tips` to reset the counts and start over.
+Chat remembers progress across conversations and launches in `config.toml.tips.json`
+beside your configuration file. A custom config gets its own `.tips.json` suffix.
+Without a config path, progress lasts for the current run. If you finished or
+disabled all the tips in an older version, use `/tips` to see the new ones.
+
+Use `/help` or **F1** for the full command and shortcut reference.
+Narrow terminals keep **`info`**
 and **`+new`** visible alongside the header model label; `/model` and `/sessions`
 remain available when their **`model`** and **`sessions`** buttons are hidden. When
 the header cannot fit `drove · provider/model`, it drops the `drove ·` prefix and the

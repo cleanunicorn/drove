@@ -22,6 +22,7 @@ from drove.tui.app import ChatApp, TerminalSize, _output_tail
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
 from drove.tui.modals import HistorySearch
 from drove.tui.pane import format_duration
+from drove.tui.tips import CLIENT_TIPS, TIPS
 from drove.tui.widgets import (
     Message,
     ShellCommandEntry,
@@ -278,6 +279,9 @@ class GoChat(ChatApp):
         kind, value = action["Kind"], action.get("Value", "")
         if kind == "terminal-ready":
             self.shell.ready(action.get("ID"))
+        elif kind == "tip-shown":
+            self._tips.shown(value, time.monotonic())
+            return
         elif kind == "quit":
             await self.action_quit()
         elif kind == "resize":
@@ -290,6 +294,8 @@ class GoChat(ChatApp):
         elif kind == "sampling" and not self._quit_requested:
             self._set_sampling(action)
         elif kind == "copy":
+            if action.get("ID") == "message" and value:
+                self._learn_hint("copy")
             self._start_job(
                 self._copy_native(value),
                 group="clipboard",
@@ -344,11 +350,14 @@ class GoChat(ChatApp):
             self.stop_count += 1
             self.action_stop_generation()
         elif kind == "tools":
-            self._tool_output_expanded = value == "expand" or not self._tool_output_expanded
+            if value != "expand" or not self._tool_output_expanded:
+                self._tool_output_expanded = not self._tool_output_expanded
+                self._learn_hint("tools")
         elif kind == "pane":
             self.action_toggle_pane()
         elif kind == "history":
             if self._sent:
+                self._learn_hint("history")
                 self._open_dialog(HistorySearch(self._sent), self._history_choice)
             else:
                 self.notify("No sent messages yet.")
@@ -360,6 +369,7 @@ class GoChat(ChatApp):
             elif not (self.is_generating or self._queue or self._session_command):
                 self._list_checkpoints()
         elif kind == "takeback" and self._queue:
+            self._learn_hint("takeback")
             prompt = self._queue.pop()
             self._restore_draft(prompt.typed or prompt.text)
             self._reattach(prompt.images)
@@ -367,19 +377,25 @@ class GoChat(ChatApp):
             for prompt in self._queue:
                 if str(prompt.id) == action.get("ID"):
                     self._queue.remove(prompt)
+                    self._learn_hint("cancel-queue")
                     break
         elif kind == "resume":
+            was_paused = self._queue_paused
             self._queue_paused = False
-            await self._dispatch_queued()
+            if await self._dispatch_queued() and was_paused:
+                self._learn_hint("resume")
         elif kind == "remove-image":
             raw_id = action.get("ID")
             if isinstance(raw_id, str) and raw_id.isdecimal():
                 await self._remove_attachment(int(raw_id))
         elif kind == "newline":
             self._learn_hint("newline")
+        elif kind == "tip-use":
+            if self.client_tips and value in CLIENT_TIPS:
+                self._learn_hint(value)
+            return
         elif kind == "dismiss":
-            if hint := self._next_hint():
-                self._learn_hint(hint)
+            self._next_hint(time.monotonic(), skip=True)
         self._update_status()
 
     def _history_choice(self, text: str | None) -> None:
@@ -545,7 +561,7 @@ class GoChat(ChatApp):
         activity, status = self._status_parts()
         phase = self._activity_phase
         now = time.monotonic()
-        hint = self._next_hint()
+        hint = self._next_hint(now)
         frame: dict[str, Any] = {
             "Version": PROTOCOL_VERSION,
             "Model": self._model,
@@ -566,7 +582,9 @@ class GoChat(ChatApp):
             "Thinking": self._thinking_display,
             "Tools": self._tool_output_expanded,
             "Follow": self._want_follow,
-            "Hint": self._HINTS[hint] if hint else "",
+            "Hint": TIPS[hint] if hint else "",
+            "TipID": self._tips.offer_id if hint and self.client_tips else "",
+            "TrackTips": self.client_tips and self._tips.track_client_actions,
             "Dialog": self.dialogs[-1].dialog.data if self.dialogs else None,
             "Images": [{"ID": str(chip), "Label": a.name} for chip, a in self._attachments],
             "Events": self.events,

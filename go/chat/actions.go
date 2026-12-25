@@ -12,9 +12,9 @@ func option(label, hint, kind, value string) menuItem {
 	return menuItem{label: label, hint: hint, action: Action{Kind: kind, Value: value}}
 }
 
-func (m *client) openMenu() {
+func (m *client) openMenu() bool {
 	if m.frame.Dialog != nil || m.paste.active() || m.transcript.Capturing() {
-		return
+		return false
 	}
 	m.hovered, m.focus = "", ""
 	m.dragging, m.resizing = false, false
@@ -22,6 +22,7 @@ func (m *client) openMenu() {
 	m.transcript.selection.Clear()
 	m.menu = launcher{}
 	m.menu.push("root", "Command palette", m.rootItems())
+	return true
 }
 
 func (m *client) rootItems() []menuItem {
@@ -196,17 +197,20 @@ func (m *client) subMenu(kind string) Action {
 	switch kind {
 	case "outline", "messages":
 		m.outline(kind == "messages")
+		return Action{tip: kind}
 	case "files":
 		m.menu.push(kind, "Workspace explorer", nil).empty = "Loading workspace…"
-		return Action{Kind: "files"}
+		return Action{Kind: "files", tip: kind}
 	case "checkpoints":
 		m.menu.push(kind, "Checkpoints", nil)
 		m.menuCheckpoints(Action{})
 		if !m.frame.Busy && m.frame.Pane.Queued == 0 && m.submitting == "" {
-			return Action{Kind: "checkpoints", Value: "bound"}
+			return Action{Kind: "checkpoints", Value: "bound", tip: kind}
 		}
+		return Action{tip: kind}
 	case "dashboard":
 		m.menu.push(kind, "Live inference", nil)
+		return Action{tip: kind}
 	case "pane-sections":
 		var items []menuItem
 		for _, section := range paneSections {
@@ -263,6 +267,7 @@ func (m *client) subMenu(kind string) Action {
 			current += " · display " + m.frame.Thinking
 		}
 		m.menu.push(kind, "Model parameters · "+current, items)
+		return Action{tip: kind}
 	case "temperature", "top_p":
 		title, prompt := "Temperature", "Enter a number from 0 to 2"
 		values := []string{"0", "0.2", "0.5", "0.7", "1", "1.5"}
@@ -381,10 +386,14 @@ func (m *client) chooseItem(a Action) Action {
 		return result
 	case "layout":
 		m.compact = !m.compact
+		return Action{tip: "layout"}
 	case "toggle-section":
 		m.sidebar.Toggle(a.Value)
+		return Action{tip: "sections"}
 	case "pane-sections-all":
-		m.sidebar.SetAllCollapsed(a.Value == "collapse")
+		if m.sidebar.SetAllCollapsed(a.Value == "collapse") {
+			return Action{tip: "sections"}
+		}
 	default:
 		return a
 	}

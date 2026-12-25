@@ -14,7 +14,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, get_args
 
 import httpx
 from textual.theme import BUILTIN_THEMES, Theme
@@ -76,7 +76,6 @@ from drove.config import (
     load_config,
     save_chat_reasoning,
     save_project_context_choice,
-    save_tui_completed_hints,
     set_config_value,
 )
 from drove.input_history import add_entry, append_history, load_history
@@ -179,6 +178,7 @@ from drove.tui.previews import (
 )
 from drove.tui.stream import _chat_error, stream_chat_events
 from drove.tui.terminal import TERMINAL_TOOLS, ChatShell, TerminalRequest
+from drove.tui.tips import Tips
 from drove.tui.widgets import (
     Message,
     QueuedPrompt,
@@ -485,7 +485,9 @@ class ChatApp:
         self._model_warm_at: dict[str, float] = {}
         # Warnings shown as toasts, kept so Info can show them after the toast fades.
         self._warnings: deque[str] = deque(maxlen=WARNINGS_KEPT)
-        self._completed_hints: set[ChatHint] = set()
+        self._tips = Tips()
+        self.client_tips = False
+        self._tips_path = None
         self._hint_save_failed = False
         self._file_versions: FileVersions = {}
         self._ruff_check = False
@@ -509,7 +511,14 @@ class ChatApp:
             except OSError, ValueError:
                 pass
             else:
-                self._completed_hints.update(config.tui_completed_hints)
+                # The old list included dismissals, so it cannot establish usage.
+                # A full list was also how /tips off was saved. Honor that choice.
+                legacy_off = set(config.tui_completed_hints) == set(get_args(ChatHint))
+                self._tips_path = config_path.with_name(config_path.name + ".tips.json")
+                try:
+                    self._tips = Tips.load(self._tips_path, enabled=not legacy_off)
+                except OSError:
+                    self._tips = Tips(enabled=not legacy_off)
                 self._ruff_check = config.chat_ruff_check
                 self._auto_compact = config.tui_auto_compact
                 self._auto_compact_threshold = config.tui_auto_compact_threshold
@@ -622,6 +631,8 @@ class ChatApp:
         self._update_status()
 
     def exit(self, *args: Any, **kwargs: Any) -> None:
+        if self._tips.seen and not self.closed.is_set():
+            self._save_hint_progress(used=())
         self.closed.set()
         self.changed.set()
 
@@ -708,7 +719,10 @@ class ChatApp:
 
     def _present(self, screen: object, callback: Callable[[Any], Any] | None = None) -> Pending:
         self._dialog_number += 1
-        pending = Pending(DialogAdapter(screen, str(self._dialog_number)), callback)
+        dialog = DialogAdapter(screen, str(self._dialog_number))
+        if isinstance(screen, SessionPicker):
+            dialog.on_rename = lambda: self._learn_hint("rename")
+        pending = Pending(dialog, callback)
         self.dialogs.append(pending)
         self.changed.set()
         return pending
@@ -742,6 +756,7 @@ class ChatApp:
 
     def action_toggle_pane(self) -> None:
         if self.size.width < PANE_MIN_WIDTH:
+            self._learn_hint("pane")
             self._open_dialog(ChatDetails(self._stats_text, title="Session stats"))
         else:
             self._set_pane(not self._pane_wanted)
@@ -749,6 +764,8 @@ class ChatApp:
     def _set_pane(self, wanted: bool) -> None:
         """Want the side pane or not, remembered; it shows only on wide terminals."""
         changed = wanted != self._pane_wanted
+        if changed:
+            self._learn_hint("pane")
         self._pane_wanted = wanted
         self._update_status()
         # Only a change is written: /pane on with the pane already on leaves the file alone.
@@ -1203,6 +1220,7 @@ class ChatApp:
             )
             return
 
+        self._tips.advance()
         if cmd == "/shell":
             if self.is_generating or self._shell_run or self._queue or self.dialogs:
                 await self._show_note("Wait for the current work to finish before /shell.")
@@ -1214,11 +1232,16 @@ class ChatApp:
             elif not self.shell.supported:
                 await self._show_note("Update the Go chat client to use /shell.")
             else:
-                result = await self.shell.run(TerminalRequest("", private=True), self._cwd)
+                result = await self.shell.run(
+                    TerminalRequest("", private=True),
+                    self._cwd,
+                    on_handoff=lambda: self._learn_hint("shell"),
+                )
                 self.notify(
                     result if isinstance(result, ToolFailure) else "Shell paused · /shell to resume"
                 )
         elif cmd == "/permissions":
+            self._learn_hint("permissions")
             policy = self._policy_context()
             self._permissions_settled.clear()
             self._open_dialog(
@@ -1232,14 +1255,18 @@ class ChatApp:
                 self._apply_permissions,
             )
         elif cmd == "/context":
+            self._learn_hint("context")
             self._open_dialog(ChatDetails(self._context_details, title="Context"))
         elif cmd == "/info":
             self.action_show_details()
         elif cmd == "/compact":
-            await self._compact("tools" if arg == "tools" else "summary")
+            if await self._compact("tools" if arg == "tools" else "summary"):
+                self._learn_hint("compact-tools" if arg == "tools" else "compact")
             if not self._quit_requested:
                 await self._dispatch_queued()
         elif cmd == "/autocompact":
+            if arg:
+                self._learn_hint("autocompact")
             await self._set_auto_compact(arg)
         elif cmd == "/undo":
             await self._undo(int(arg) if arg else 1)
@@ -1250,8 +1277,11 @@ class ChatApp:
         elif cmd == "/plan":
             token = arg.lower()
             if not token:
+                self._learn_hint("plan")
                 self._open_plan_dialog()
                 return
+            if self._plan_mode != (token == "on"):
+                self._learn_hint("plan-mode")
             self._plan_mode = token == "on"
             self._update_status()
             if self._plan_mode:
@@ -1264,13 +1294,14 @@ class ChatApp:
                     "Plan mode is off. Edits and shell commands follow normal tool permissions."
                 )
         elif cmd == "/tips":
-            self._completed_hints = set(self._HINTS) if arg == "off" else set()
+            self._tips = Tips(enabled=arg != "off")
             self._save_hint_progress()
             self._update_guidance()
         elif cmd == "/skills":
+            self._learn_hint("skills")
             await self._show_note(self._skills_note())
         elif cmd == "/help":
-            self._learn_hint("commands")
+            self._learn_hint("help")
             custom = self._custom_entries()
             help_lines = []
             for k, v in self._COMMANDS.items():
@@ -1309,15 +1340,20 @@ class ChatApp:
             await self._dispatch_queued()
 
         elif cmd == "/effort":
+            if arg:
+                self._learn_hint("effort")
             await self._set_effort(arg.lower())
 
         elif cmd == "/thinking":
+            if arg:
+                self._learn_hint("thinking")
             await self._set_thinking(arg.lower())
 
         elif cmd == "/image":
             await self._image_command(arg)
 
         elif cmd in ("/clear", "/new"):
+            self._learn_hint("new")
             await self._reset_transcript()
             self._session = new_session(
                 self._model,
@@ -1348,6 +1384,7 @@ class ChatApp:
             if not sessions:
                 await self._show_note("No saved conversations for this endpoint.")
                 return
+            self._learn_hint("sessions")
             picker = SessionPicker(
                 sessions,
                 current_model=self._model,
@@ -1388,6 +1425,7 @@ class ChatApp:
             except Exception as error:
                 await self._show_note(f"Could not save the session: {error}")
             else:
+                self._learn_hint("save")
                 await self._show_note(f"Session saved  ({self._session.id})")
 
         elif cmd == "/title":
@@ -1602,7 +1640,7 @@ class ChatApp:
             elif self._session.name != previous:
                 await self._show_note("Kept the name you set while the title was generating.")
             else:
-                await self._rename(result)
+                await self._rename(result, generated=True)
         except Exception as error:
             await self._show_note(
                 f"Could not generate a title: {_chat_error(error, self._endpoint)}"
@@ -1625,13 +1663,16 @@ class ChatApp:
                 raise
         self._update_status()
 
-    async def _rename(self, name: str) -> None:
+    async def _rename(self, name: str, *, generated: bool = False) -> None:
         name = validate_session_name(name)
+        previous = self._session.name
         try:
             self._set_name(name)
         except Exception as error:
             await self._show_note(f"Could not save the new name: {error}")
             return
+        if generated or previous != name:
+            self._learn_hint("title" if generated else "rename")
         await self._show_note(f"Conversation renamed to “{self._session.name}”.")
 
     async def _fork(self) -> None:
@@ -1654,6 +1695,7 @@ class ChatApp:
                 sessions.append(fork)
         self.shell.close()
         self._session = fork
+        self._learn_hint("fork")
         self._history = fork.messages
         self._reset_last_reply_metrics()
         self._restore_context_estimate()
@@ -1698,6 +1740,7 @@ class ChatApp:
         except OSError as error:
             await self._show_note(f"Could not export the conversation: {error}")
             return
+        self._learn_hint("export")
         await self._show_note(f"Exported to {path}")
 
     async def _choose_model(self) -> None:
@@ -1775,6 +1818,7 @@ class ChatApp:
                 if has_turns:
                     await self._show_note(f"Switched model to {selected}")
 
+            self._learn_hint("model")
             self._model = selected
             self._capabilities_model = selected
             self._capabilities = selected_model.capabilities
@@ -1876,6 +1920,7 @@ class ChatApp:
                 files = _restore_summary(result)
         else:
             files += " Files were not changed."
+        self._learn_hint("undo")
         self._history = history[:index]
         self._session.messages = self._history
         self._session.compactions = compactions
@@ -1924,6 +1969,7 @@ class ChatApp:
         except (SnapshotError, OSError) as error:
             await self._show_note(f"Could not compute the diff: {error}")
             return
+        self._learn_hint("diff")
         if not diff:
             await self._show_note(f"No file changes since {since}.")
             return
@@ -1976,6 +2022,7 @@ class ChatApp:
 
     async def _apply_theme(self, theme: str) -> None:
         self.theme = theme
+        self._learn_hint("theme")
         save_warning = self._save_theme(theme)
         if save_warning:
             await self._show_note(f"Theme '{theme}' applied for this session. {save_warning}")
@@ -2003,8 +2050,8 @@ class ChatApp:
             self._start_job(self._show_note("Finish choosing a model before sending a message."))
             return None
 
-        self._learn_hint("send")
         typed = text
+        features = ["send"]
 
         if text.startswith("\\!"):
             text = text[1:]
@@ -2013,14 +2060,16 @@ class ChatApp:
             return None
         elif text.startswith("//"):
             text = text[1:]
+            features.append("literal")
         elif text.startswith("/"):
-            self._learn_hint("commands")
             if error := self._typed_command_error(text):
                 self._start_job(self._show_note(error))
                 return None
             text = self._resolve_alias(text)
             custom = self._custom_message(text)
             if custom is None:
+                if text.split(maxsplit=1)[0].lower() != "/tips":
+                    self._learn_hint("commands")
                 textarea.clear()
                 return text
             if not custom:
@@ -2030,6 +2079,7 @@ class ChatApp:
                 )
                 return None
             text = custom
+            features.append("commands")
 
         if self._project_prompt is not None:
             # The first message must carry the answer, so hold it in the composer.
@@ -2048,10 +2098,13 @@ class ChatApp:
         self._record_sent(typed)
         images = self._take_attachments()
         if self.is_generating or self._queue or self._awaiting_command():
+            features.append("queue")
             self._enqueue(text, typed, images)
             self._focus_default_target()
         else:
             self._start_turn(text, images)
+        self._learn_hint(*features)
+        self._tips.advance()
         return None
 
     # ── Image attachments ──────────────────────────────────────────────────────
@@ -2059,6 +2112,8 @@ class ChatApp:
     async def _image_command(self, arg: str) -> None:
         if arg.lower() == "clear":
             count = len(self._attachments)
+            if count:
+                self._learn_hint("remove-image")
             self._attachments.clear()
             self._refresh_attachments()
             await self._show_note(
@@ -2102,6 +2157,8 @@ class ChatApp:
             self._next_attachment_id += 1
             self._attachments.append((self._next_attachment_id, image))
             added += 1
+        if added:
+            self._learn_hint("image")
         self._refresh_attachments()
         return added
 
@@ -2121,6 +2178,8 @@ class ChatApp:
         return images
 
     async def _remove_attachment(self, chip: int) -> None:
+        if any(key == chip for key, _ in self._attachments):
+            self._learn_hint("remove-image")
         self._attachments = [entry for entry in self._attachments if entry[0] != chip]
         self._refresh_attachments()
         self._focus_default_target()
@@ -2171,6 +2230,8 @@ class ChatApp:
             return
         textarea.clear()
         self._record_sent(text)
+        self._learn_hint("run" if shared else "private")
+        self._tips.advance()
         run = ShellRun(ShellCommandEntry(command, shared=shared))
         self._cancel_file_count()
         self._shell_run = run
@@ -2313,7 +2374,8 @@ class ChatApp:
                 )
         task = self._summary_task
         if task is not None and not task.done():
-            self._learn_hint("stop")
+            if not self._quit_requested and not self._summary_stopped:
+                self._learn_hint("stop")
             self._summary_stopped = True
             # A cancelled title changes nothing queued messages depend on.
             if repeated or task.get_name() != _TITLING:
@@ -2328,7 +2390,6 @@ class ChatApp:
                 self._queue_paused = True
             self._update_status()
             return
-        self._learn_hint("stop")
         self._queue_paused = True
         if turn.finalizing:
             # The reply has ended. Pause follow-up work without cancelling
@@ -2336,6 +2397,8 @@ class ChatApp:
             self._update_status()
             return
         turn.stop_requested = True
+        if not self._quit_requested:
+            self._learn_hint("stop")
         if self._approval_future is not None and not self._approval_future.done():
             self._approval_future.set_result("deny-once")
         if turn.started and self._generation_worker is not None:
@@ -2371,7 +2434,8 @@ class ChatApp:
         self._reattach([image for p in prompts for image in p.images])
         self.notify("Your queued messages are back in the composer.")
 
-    async def _dispatch_queued(self) -> None:
+    async def _dispatch_queued(self) -> bool:
+        """Return whether a queued message started a turn."""
         if (
             self.is_generating
             or self._awaiting_command()
@@ -2379,7 +2443,7 @@ class ChatApp:
             or self._queue_paused
             or not self._queue
         ):
-            return
+            return False
         prompt = self._queue[0]
         if prompt.images and await self._lacks_vision(self._model):
             if self._queue and self._queue[0] is prompt and not self._queue_paused:
@@ -2388,17 +2452,19 @@ class ChatApp:
                     f"Queue paused: {self._model} does not list the vision capability, so the "
                     "queued message with images was not sent. Cancel it, then resume the queue."
                 )
-            return
+            return False
         if (
             self.is_generating
+            or self._awaiting_command()
             or self._model_picker_open
             or self._queue_paused
             or not self._queue
             or self._queue[0] is not prompt
         ):
-            return
+            return False
         self._queue.popleft()
         self._start_turn(prompt.text, prompt.images)
+        return True
 
     def _new_turn_record(self, model: str) -> dict[str, Any]:
         record: dict[str, Any] = {"role": "assistant", "content": ""}
@@ -2513,6 +2579,9 @@ class ChatApp:
             # Background commands outlive the reply. Twice a second keeps their clocks from
             # skipping one; the change to None shows how the last command ended.
             self._settle_background()
+            if self._tips.deadline and time.monotonic() >= self._tips.deadline:
+                self._tips.advance()
+                self._update_guidance()
             last = clock
             clock = int(time.monotonic() * 2) if background_tasks_running() else None
             if run is not None or self._ticking or self.is_generating or clock != last:
@@ -3610,35 +3679,22 @@ class ChatApp:
 
     # ── Helpers ─────────────────────────────────────────────────────────────────
 
-    _HINTS: dict[ChatHint, str] = {
-        "send": "Enter sends your message.",
-        "newline": "Shift+Enter adds a new line.",
-        "commands": "Type / to explore commands.",
-        "details": "Info keeps model, connection, and reply details out of your way.",
-        "stop": "Esc stops the current reply; your partial text is saved.",
-    }
-
-    def _next_hint(self) -> ChatHint | None:
-        if (
-            self._active_approval is not None
-            or self._project_prompt is not None
-            or self._update_prompt is not None
-        ):
-            # The open question owns Enter and Esc (Esc denies or skips), and its buttons
-            # name their keys: a tip about sending or stopping would mislead.
+    def _next_hint(self, now: float, *, skip: bool = False) -> str | None:
+        # The open question owns Enter and Esc. Its own controls take precedence.
+        if self.dialogs or self._active_approval or self._project_prompt or self._update_prompt:
             return None
-        if self.is_generating and "stop" not in self._completed_hints:
-            return "stop"
-        return next(
-            (key for key in self._HINTS if key != "stop" and key not in self._completed_hints), None
+        return self._tips.choose(
+            now,
+            snapshots=self._snapshot_off_reason() is None,
+            shell=self.shell.supported,
+            client_tips=self.client_tips,
+            skip=skip,
         )
 
-    def _learn_hint(self, hint: ChatHint) -> None:
-        if hint in self._completed_hints:
-            return
-        self._completed_hints.add(hint)
-        self._save_hint_progress()
-        self._update_guidance()
+    def _learn_hint(self, *features: str) -> None:
+        if self._tips.record(*features):
+            self._save_hint_progress(used=features)
+            self._update_guidance()
 
     def _warn(self, text: str) -> None:
         """Toast a warning and keep it for Info, so it outlives the toast."""
@@ -3646,15 +3702,14 @@ class ChatApp:
         self.notify(text, severity="warning")
         self._update_pane()
 
-    def _save_hint_progress(self) -> None:
-        if self._config_path is None:
+    def _save_hint_progress(self, *, used: tuple[str, ...] | None = None) -> None:
+        if self._tips_path is None or self._hint_save_failed:
             return
         try:
-            save_tui_completed_hints(list(self._completed_hints), self._config_path)
+            self._tips.save(self._tips_path, used=used)
         except OSError, ValueError:
-            if not self._hint_save_failed:
-                self._warn("Tip progress could not be saved; remembered for this run only.")
-                self._hint_save_failed = True
+            self._warn("Tip progress could not be saved. Remembered for this run only.")
+            self._hint_save_failed = True
 
     def _reset_last_reply_metrics(self) -> None:
         self._clear_request_rate()

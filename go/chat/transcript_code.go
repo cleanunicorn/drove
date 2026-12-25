@@ -69,10 +69,14 @@ func (t *Transcript) headerClick(r renderedEntry, index, x int) Action {
 		return Action{Kind: "toast", Value: "Could not locate this code block. Use Ctrl+B to choose one."}
 	}
 	if h.copyHit(x) {
-		return blocks[index].copy()
+		a := blocks[index].copy()
+		if a.Value != "" {
+			a.tip = "code"
+		}
+		return a
 	}
 	t.expandCode(blocks[index])
-	return Action{}
+	return Action{tip: "code"}
 }
 
 // OpenCode prefers the focused message, falling back to the latest code in
@@ -101,7 +105,7 @@ func (t *Transcript) OpenCode() Action {
 	default:
 		t.blocks, t.blockIndex = blocks, 0
 	}
-	return Action{}
+	return Action{tip: "code"}
 }
 
 // Keep a snapshot of the exact source while streaming continues underneath.

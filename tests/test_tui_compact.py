@@ -250,7 +250,7 @@ async def test_escape_stops_compaction_and_keeps_history(tmp_path, monkeypatch):
         assert "Compaction stopped" in last_note(app)
         assert app._history == before
         assert app._session.compactions == []
-        assert "stop" in app._completed_hints
+        assert app._tips.uses["stop"] == 1
 
 
 async def test_failed_summary_leaves_history(tmp_path, monkeypatch):

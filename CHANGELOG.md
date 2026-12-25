@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.58.0 (2026-12-25)
+
 ### Changed
 
 - Made `drove upgrade` restart the background service on Linux and macOS after

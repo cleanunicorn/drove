@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import select
 import shlex
 import sys
 from importlib.metadata import version as _package_version
@@ -438,9 +439,10 @@ def chat(
         typer.Option(
             "--dangerously-skip-permissions",
             help=(
-                "DANGEROUS: run every tool call without asking, including shell commands, "
-                "file writes and URL fetches. Applies to this run only and saves nothing "
-                "to config. Use only in a disposable sandbox."
+                "DANGEROUS: run ordinary tools without asking. "
+                "Interactive shell access still asks. "
+                "This permits shell commands, file writes and URL fetches for this run. "
+                "Use only in a disposable sandbox."
             ),
         ),
     ] = False,
@@ -664,6 +666,10 @@ def chat(
         try:
             run_client(tui, client)
         except ClientError as exc:
+            # A disconnected renderer can leave the terminal output queue full.
+            # Don't block shutdown trying to print the last diagnostic there.
+            if sys.stderr.isatty() and not select.select([], [sys.stderr], [], 0.1)[1]:
+                raise typer.Exit(1) from None
             error(
                 str(exc),
                 next_step=(

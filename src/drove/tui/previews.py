@@ -60,6 +60,11 @@ def shell_details(arguments: str) -> str:
         args = json.loads(arguments)
     except ValueError:
         return "Invalid arguments"
+    match args:
+        case {"terminal": "handoff"}:
+            return "private handoff"
+        case {"terminal": "reuse"}:
+            return f"reuse Bash · timeout {_clamp_timeout(args.get('timeout')):g}s"
     if not isinstance(args, dict):
         return "Invalid arguments"
     background = args.get("background", False)

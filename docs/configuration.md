@@ -92,7 +92,7 @@ not the example budget in the next section.
 | `chat_coding_prompt` | `true` | Include coding guidelines in chat and ACP. Override with `--coding-prompt` or `--no-coding-prompt` in interactive or headless chat. |
 | `chat_command_groups` | `{}` | Opt into [exact command groups](cli.md#chat-controls) for a trusted directory on local endpoints. Available groups are `git`, `ruff` and `pytest`. |
 | `chat_ruff_check` | `false` | After Python edits in chat or ACP, run Ruff from PATH with isolated settings. Return diagnostics to the model without applying fixes. |
-| `chat_permissions` | `ask` | What each interactive `drove chat` conversation starts with: `ask` before tool calls that need approval, or `allow-all` to run every tool call without asking — see [Chat controls](cli.md#chat-controls) |
+| `chat_permissions` | `ask` | Each interactive conversation starts with `ask` for standard [tool approvals](cli.md#chat-controls) or `allow-all` to skip them. [Interactive shell](cli.md#interactive-shell) requests always ask. |
 | `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |
 | `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` (and its chat commands and skills) in `drove chat`, keyed by git root: `"always"` or `"never"` |
 | `chat_notify` | `bell` | How `drove chat` signals a long turn: `bell` (terminal bell), `system` (desktop notification via `notify-send` or `osascript`; bell when unavailable), or `off` — see [Chat controls](cli.md#chat-controls) |

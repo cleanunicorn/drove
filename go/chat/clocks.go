@@ -30,6 +30,22 @@ func (c *clocks) StopwatchActive() bool  { return c.watch.ID() != 0 }
 func (c *clocks) TimerRunning() bool     { return c.timer.Running() }
 func (c *clocks) StopwatchRunning() bool { return !c.started.IsZero() }
 
+// A terminal handoff ends the Bubble Tea program but time keeps passing.
+func (c *clocks) restart() tea.Cmd {
+	var countdown, watch tea.Cmd
+	if c.TimerRunning() {
+		if left := time.Until(c.deadline); left > 0 {
+			countdown = c.runTimer(left)
+		} else {
+			countdown = c.finishTimer()
+		}
+	}
+	if c.StopwatchRunning() {
+		watch = c.watch.Init()
+	}
+	return tea.Batch(countdown, watch)
+}
+
 // Each run gets a fresh Bubbles ID so a tick already in flight before a
 // pause, reset or clear cannot start a second chain of ticks.
 func (c *clocks) runTimer(d time.Duration) tea.Cmd {

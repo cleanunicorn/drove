@@ -15,6 +15,7 @@ from drove.sessions import load_session, new_session
 from drove.tools import UserCommandResult
 from drove.tui import TOOL_DENIED
 from drove.tui.go_client import GoChat
+from drove.tui.terminal import TerminalSession
 
 ENDPOINT = "http://localhost:8000"
 
@@ -830,3 +831,89 @@ async def test_plan_command_opens_live_plan_dialog_and_preserves_on_off(running)
 
         await submit(chat, "/plan off")
         assert not chat._plan_mode
+
+
+async def test_terminal_approval_ignores_saved_rules_and_allow_all(running, tmp_path):
+    requests = []
+    args = json.dumps({"command": "cd .. && echo hello", "terminal": "handoff"})
+    stream = tool_then_reply(requests, "shell_execute", args)
+    async with running(stream=stream, allow_all=True) as chat:
+        assert "tools" not in chat._chat_request_options("demo")
+        chat.shell.supported = True
+        tools = chat._chat_request_options("demo")["tools"]
+        shell = next(t["function"] for t in tools if t["function"]["name"] == "shell_execute")
+        prop = shell["parameters"]["properties"]["terminal"]
+        assert prop["enum"] == ["handoff", "reuse"]
+        dialog = await open_dialog(chat, "please run", "approval")
+        assert "Private handoff" in dialog["Body"] and "cd .. && echo hello" in dialog["Body"]
+        assert [row["ID"] for row in dialog["Rows"]] == ["allow-once", "deny-once"]
+        await chat.handle({"Kind": "answer", "ID": dialog["ID"], "Value": "allow-all"})
+        assert chat.frame()["Dialog"]["ID"] == dialog["ID"]
+        await answer(chat, dialog, "deny-once")
+        assert requests[1][-1]["content"] == TOOL_DENIED
+
+
+async def test_terminal_approval_waits_for_permission_edits_even_when_skipping(running):
+    release = asyncio.Event()
+    requests = []
+    args = json.dumps({"command": "true", "terminal": "handoff"})
+    reply = tool_then_reply(requests, "shell_execute", args)
+
+    async def stream(messages):
+        await release.wait()
+        async for event in reply(messages):
+            yield event
+
+    async with running(stream=stream, skip_permissions=True) as chat:
+        chat.shell.supported = True
+        await chat.handle({"Kind": "submit", "Value": "please run"})
+        editor = await open_dialog(chat, "/permissions", "permissions")
+        release.set()
+        await until(lambda: chat.dialogs[-1].dialog.hint or len(chat.dialogs) > 1)
+        assert chat.frame()["Dialog"]["ID"] == editor["ID"]
+        await chat.handle(
+            {"Kind": "answer", "ID": editor["ID"], "Value": "apply", "Values": ["all"]}
+        )
+        await until(lambda: chat.dialogs)
+        approval = chat.frame()["Dialog"]
+        assert chat._allow_all and approval["Kind"] == "approval"
+        await answer(chat, approval, "deny-once")
+        assert requests[1][-1]["content"] == TOOL_DENIED
+
+
+@pytest.mark.parametrize("mode", ["handoff", "reuse"])
+async def test_existing_shell_approval_shows_only_user_the_live_directory(running, tmp_path, mode):
+    requests = []
+    args = json.dumps({"command": "pwd", "terminal": mode})
+    stream = tool_then_reply(requests, "shell_execute", args)
+    directory = tmp_path / "private-directory"
+    directory.mkdir()
+    async with running(stream=stream) as chat:
+        chat.shell.supported = True
+        chat.shell._session = TerminalSession(tmp_path)
+        try:
+            assert await chat.shell._session.reuse("cd private-directory", 5) == (0, "")
+            dialog = await open_dialog(chat, "please run", "approval")
+            assert json.dumps(str(directory.resolve())) in dialog["Body"]
+            await answer(chat, dialog, "deny-once")
+            assert "private-directory" not in json.dumps(requests)
+        finally:
+            chat.shell.close()
+
+
+@pytest.mark.parametrize("plan", [True, False])
+async def test_terminal_requires_capable_client_and_writable_mode(running, plan, tmp_path):
+    requests = []
+    args = json.dumps({"command": "touch unexpected", "terminal": "handoff"})
+    stream = tool_then_reply(requests, "shell_execute", args)
+    async with running(stream=stream, plan_mode=plan, skip_permissions=True) as chat:
+        chat.shell.supported = plan
+        assert "tools" not in chat._chat_request_options("demo")
+        for text in ("/shell", "please run"):
+            frame = await submit(chat, text)
+            assert all(e["Kind"] != "terminal-start" for e in frame["Events"])
+            assert frame["Dialog"] is None
+        assert not (tmp_path / "unexpected").exists()
+        assert ("plan mode" if plan else "update the go chat client") in requests[1][-1][
+            "content"
+        ].lower()

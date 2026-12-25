@@ -285,7 +285,8 @@ def test_help_lists_skip_permissions_with_its_risk(monkeypatch, force_terminal: 
     assert result.exit_code == 0
     output = unstyle(result.output)
     assert "--dangerously-skip-permissions" in output
-    assert "DANGEROUS: run every tool call without asking" in output
+    assert "DANGEROUS: run ordinary tools without asking" in output
+    assert "Interactive shell access still asks" in output
     assert "disposable sandbox" in output
 
 

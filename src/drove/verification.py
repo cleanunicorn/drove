@@ -89,7 +89,8 @@ def _verification_command(call: dict[str, str]) -> Literal["direct", "chain", "c
         args = json.loads(call["arguments"])
     except ValueError:
         return None
-    if not isinstance(args, dict) or args.get("background"):
+    # A handoff returns the initial command's status even if the user then edits files.
+    if not isinstance(args, dict) or args.get("background") or args.get("terminal") == "handoff":
         return None
     parsed = _shell_commands(str(args.get("command", "")))
     if parsed is None:

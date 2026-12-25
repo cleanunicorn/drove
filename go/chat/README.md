@@ -64,8 +64,9 @@ executable because it receives the conversation and handles tool approvals.
 In an approval prompt, scroll to review the full arguments or diff.
 **y** allows once and **n** or **Esc** denies. Where offered, **s** grants
 the displayed scope for this session and **a** saves it. **g** allows
-all tools for this chat, including file changes, commands and private
-URL fetches. Bracketed paste cannot grant approval.
+ordinary tools for this chat, including file changes, commands and private
+URL fetches. [Interactive shell](../../docs/cli.md#interactive-shell) requests
+always require separate approval. Bracketed paste cannot grant approval.
 If a request arrives while you're typing, a draft is restored during
 an approval prompt, or you press **Ctrl+P** during approval, keystrokes
 stay in the composer.

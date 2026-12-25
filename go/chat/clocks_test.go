@@ -77,6 +77,23 @@ func TestClocksStopwatch(t *testing.T) {
 	})
 }
 
+func TestClocksAfterTerminalHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c clocks
+		c.Action("timer-start", "10s")
+		c.Action("stopwatch-start", "")
+		time.Sleep(3 * time.Second)
+		if c.restart() == nil || c.timer.Timeout != 7*time.Second || !c.StopwatchRunning() {
+			t.Fatal("running clocks did not carry over")
+		}
+		c.Action("stopwatch-toggle", "")
+		time.Sleep(8 * time.Second)
+		if _, ok := c.restart()().(clockNotice); !ok || c.TimerActive() || c.StopwatchRunning() {
+			t.Fatal("timer expiration or stopwatch pause lost")
+		}
+	})
+}
+
 // Exercise the real asynchronous Bubbles start and tick commands together.
 type clockProgram struct{ c clocks }
 

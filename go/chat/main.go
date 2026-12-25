@@ -33,6 +33,8 @@ type client struct {
 	reader         *json.Decoder
 	writer         *json.Encoder
 	err            error
+	terminalID     string
+	resume         tea.Cmd
 
 	frame          Frame
 	entries        []Entry
@@ -71,7 +73,15 @@ func (m *client) receive() tea.Msg {
 	return frame
 }
 
-func (m *client) Init() tea.Cmd { return m.receive }
+func (m *client) Init() tea.Cmd {
+	if m.resume == nil {
+		return m.receive
+	}
+	// Restart the timers whose ticks belonged to the previous program.
+	resume := m.resume
+	m.resume = nil
+	return tea.Batch(resume, m.clocks.restart(), m.advanceLogo(m.pose))
+}
 
 func (m *client) toast(s string) tea.Cmd {
 	m.notice = panelLine(s)
@@ -86,6 +96,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 		return tea.Quit
 	}
 	if f.Bye {
+		m.quitting = true
 		return tea.Quit
 	}
 	if f.Palettes != nil {
@@ -141,6 +152,19 @@ func (m *client) apply(f Frame) tea.Cmd {
 	}
 	for _, e := range f.Events {
 		switch e.Kind {
+		case "terminal-start":
+			if e.ID == "" || m.terminalID != "" {
+				m.err = errors.New("invalid terminal handoff")
+				return tea.Quit
+			}
+			m.terminalID = e.ID
+			m.paste = pendingPaste{}
+			m.resizing, m.dragging = false, false
+			m.spinner.reset()
+		case "terminal-end":
+			if e.ID == m.terminalID {
+				m.terminalID = ""
+			}
 		case "submitted":
 			if e.ID == m.submitting {
 				m.submitting = ""
@@ -173,7 +197,9 @@ func (m *client) apply(f Frame) tea.Cmd {
 		case "toast":
 			cmds = append(cmds, m.toast(e.Value))
 		case "bell":
-			fmt.Fprint(os.Stdout, "\a")
+			if m.terminalID == "" {
+				fmt.Fprint(os.Stdout, "\a")
+			}
 		case "reset":
 			m.paste.interrupt()
 			m.composer.invalidateCheckpoint()
@@ -192,12 +218,17 @@ func (m *client) apply(f Frame) tea.Cmd {
 		m.reviewRequired = true
 	}
 	m.dashboard.Observe(f)
-	if cmd := m.spinner.Observe(f, m.quitting); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
 	m.transcript.Set(m.entries, f.Thinking, f.Tools)
 	if f.Follow {
 		m.transcript.Follow()
+	}
+	if m.terminalID != "" {
+		// Stop scheduling socket reads. The handoff loop takes over the decoder.
+		m.notice = "" // The toast's dismissal timer won't run while detached.
+		return tea.Quit
+	}
+	if cmd := m.spinner.Observe(f, m.quitting); cmd != nil {
+		cmds = append(cmds, cmd)
 	}
 	if f.Dialog != nil && f.Dialog.Kind == "update" && m.composer.Text() != "" {
 		cmds = append(cmds, m.dispatch(Action{Kind: "answer", ID: f.Dialog.ID}))
@@ -389,6 +420,10 @@ func (m *client) key(k tea.KeyMsg) Action {
 }
 
 func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.terminalID != "" {
+		// Discard any keys still queued while Bubble Tea processes the quit.
+		return m, nil
+	}
 	switch v := msg.(type) {
 	case Frame:
 		return m, m.apply(v)
@@ -504,9 +539,24 @@ func (o *mouseModeOutput) Write(p []byte) (int, error) {
 
 func run(conn io.ReadWriter) error {
 	m := &client{reader: json.NewDecoder(conn), writer: json.NewEncoder(conn)}
-	if err := m.writer.Encode(Action{Kind: "ready", Value: fmt.Sprint(protocolVersion)}); err != nil {
+	if err := m.writer.Encode(Action{Kind: "ready", Value: fmt.Sprint(protocolVersion), Values: []string{"terminal"}}); err != nil {
 		return err
 	}
+	for !m.quitting {
+		if err := m.runUI(); err != nil {
+			return err
+		}
+		if m.terminalID == "" || m.quitting {
+			return nil
+		}
+		if err := m.handoff(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *client) runUI() error {
 	in, err := openFramedInput()
 	if err != nil {
 		return err
@@ -519,6 +569,35 @@ func run(conn io.ReadWriter) error {
 		return err
 	}
 	return m.err
+}
+
+// Run has restored the terminal and runUI has closed and joined the separate
+// read-ahead goroutine. Only now can the controller safely start reading keys.
+// Keep applying transcript patches, without a renderer or a terminal reader.
+func (m *client) handoff() error {
+	var ready string
+	for m.terminalID != "" && !m.quitting {
+		// The controller can coalesce one end and the next start in a frame.
+		if m.terminalID != ready {
+			ready = m.terminalID
+			if err := m.writer.Encode(Action{Kind: "terminal-ready", ID: ready}); err != nil {
+				return err
+			}
+		}
+		var f Frame
+		if err := m.reader.Decode(&f); err != nil {
+			return err
+		}
+		cmd := m.apply(f)
+		if m.err != nil {
+			return m.err
+		}
+		if m.terminalID == "" {
+			// The matching end frame schedules the next receive exactly once.
+			m.resume = cmd
+		}
+	}
+	return nil
 }
 
 func main() {

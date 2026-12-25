@@ -17,6 +17,83 @@ func chatFrame() Frame {
 	}
 }
 
+func TestTerminalHandoff(t *testing.T) {
+	var in, out bytes.Buffer
+	m := &client{reader: json.NewDecoder(&in), writer: json.NewEncoder(&out)}
+	m.composer.SetText("draft")
+	m.submitting = "sent"
+	m.paste = pendingPaste{reading: true}
+	start := chatFrame()
+	start.Events = []Action{{Kind: "terminal-start", ID: "first"}}
+	_, cmd := m.Update(start)
+	if _, ok := cmd().(tea.QuitMsg); !ok || m.terminalID != "first" || out.Len() != 0 {
+		t.Fatal("terminal must be released before acknowledging the handoff")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	if m.paste.active() || m.composer.Text() != "draft" || out.Len() != 0 {
+		t.Fatal("an input event crossed the handoff")
+	}
+	for _, f := range []Frame{
+		{Version: protocolVersion, Events: []Action{{Kind: "terminal-end", ID: "stale"}}},
+		{Version: protocolVersion, Start: 1, Entries: []Entry{{ID: "b", Body: "updated"}},
+			Events: []Action{{Kind: "submitted", ID: "sent"}}},
+		{Version: protocolVersion, Start: 2, Events: []Action{{Kind: "terminal-end", ID: "first"}, {Kind: "terminal-start", ID: "second"}}},
+		{Version: protocolVersion, Events: []Action{{Kind: "terminal-end", ID: "second"}}},
+		{Version: protocolVersion, Model: "next"},
+	} {
+		if err := json.NewEncoder(&in).Encode(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.handoff(); err != nil {
+		t.Fatal(err)
+	}
+	actions := json.NewDecoder(&out)
+	for _, id := range []string{"first", "second"} {
+		var ready Action
+		if err := actions.Decode(&ready); err != nil || ready.Kind != "terminal-ready" || ready.ID != id {
+			t.Fatalf("wrong acknowledgment: %+v, %v", ready, err)
+		}
+	}
+	if m.quitting || m.terminalID != "" || m.submitting != "" || m.entries[1].Body != "updated" || m.composer.Text() != "draft" {
+		t.Fatal("client state lost during handoff")
+	}
+	if f, ok := m.Init()().(Frame); !ok || f.Model != "next" {
+		t.Fatal("did not resume at the next frame")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	if m.composer.Text() != "drafty" {
+		t.Fatal("editor did not resume")
+	}
+}
+
+func TestTerminalHandoffShutdown(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		frame *Frame
+	}{
+		{"bye", &Frame{Version: protocolVersion, Bye: true}},
+		{"disconnect", nil},
+		{"invalid", &Frame{Version: protocolVersion, Start: 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var in, out bytes.Buffer
+			m := &client{reader: json.NewDecoder(&in), writer: json.NewEncoder(&out), terminalID: "paused"}
+			if tt.frame != nil {
+				if err := json.NewEncoder(&in).Encode(tt.frame); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := m.handoff()
+			bye := tt.frame != nil && tt.frame.Bye
+			if (err == nil) != bye || m.quitting != bye || m.resume != nil {
+				t.Fatalf("unexpected shutdown: quit=%t, err=%v", m.quitting, err)
+			}
+		})
+	}
+}
+
 func TestFramePatchesAndFocus(t *testing.T) {
 	m := &client{width: 90, height: 25}
 	m.apply(chatFrame())

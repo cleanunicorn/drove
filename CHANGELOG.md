@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an [interactive Bash shell](docs/cli.md#interactive-shell) to `drove chat`.
+  Open it with `/shell` or approve a handoff to answer a prompt privately. Press
+  **Ctrl+]** at the shell prompt to return to chat. The model needs your approval
+  each time it uses the same shell.
+
 ## v0.57.0 (2026-12-24)
 
 ### Added

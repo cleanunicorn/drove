@@ -157,8 +157,15 @@ If an update is available or the check is inconclusive, drove runs
 `uv tool install --force --upgrade` and shows uv's progress. This replaces a
 checkout install with the GitHub version. An editable install is left alone
 unless you pass `--force` or `--repo`. The command works even when `config.toml`
-is broken. After an install, restart the server (`make service-restart` for
-the background service) so it runs the new binary.
+is broken.
+
+After a successful install, `drove upgrade` restarts the
+[background user service](#install-a-background-user-service) on Linux or macOS
+if it is running. This can interrupt active requests. Stopped services stay
+stopped. If the new executable fails its `--version` check, drove warns you
+and skips the restart. If the service manager reports an error, drove prints
+a command to retry. If you started the server manually, restart it yourself
+to use the new version.
 
 ## Watch server status
 

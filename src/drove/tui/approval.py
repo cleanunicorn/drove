@@ -21,6 +21,7 @@ class InlineToolApproval:
         destination: str = "",
         scope: str = "",
         per_call: bool = False,
+        terminal: bool = False,
         diff: tuple[str, str] | None = None,
     ) -> None:
         self._tool_name = tool_name
@@ -29,6 +30,7 @@ class InlineToolApproval:
         self._destination = destination
         self._scope = scope
         self._per_call = per_call
+        self._terminal = terminal
         self._diff = diff
 
 

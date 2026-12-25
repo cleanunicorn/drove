@@ -21,7 +21,7 @@ the command; subcommand options follow it.
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--accept-edits`, `--dangerously-skip-permissions` |
 | `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |
-| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume [ID]`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (runs every tool call unasked; sandboxes only, see below) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume [ID]`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (skips ordinary tool approvals, sandboxes only) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -677,7 +677,7 @@ edit or resend.
 Each tool call appears in the reply as soon as the model names it, with its name
 and shortened arguments, marked **preparing** with a character count while the model
 is still writing its arguments, **pending** until it is approved, and **running**
-with elapsed seconds while it executes. `shell_execute` streams the last few lines of
+with elapsed seconds while it executes. By default, `shell_execute` streams the last few lines of
 its output into the entry as it runs; the model receives the full output up to the
 tool output limit below. Commands run line-buffered (Python through
 `PYTHONUNBUFFERED`, C programs through coreutils `stdbuf` where it is installed, so
@@ -698,7 +698,8 @@ quitting records commands still running as stopped. If drove was killed first, o
 older version saved the launch, a resumed row shows only when the command started.
 
 On terminals below 80 columns, expand the entry to see its local start time. The same timing display applies to your
-`!` and `!!` commands. Private commands stay out of saved history.
+`!` and `!!` commands. Both command lines enter local input history. The `!!`
+command and its output stay out of the saved conversation.
 
 **Alt+←** and **Alt+→** move between failed commands. Press **Enter** to inspect
 the focused entry. Saved model tool calls retain their outcome and timing on
@@ -711,7 +712,7 @@ the choice lasts for the rest of the run, so new calls and sessions loaded with
 `/sessions` open the same way; it is not saved between launches. To open just one
 entry, Tab to its title and press Enter, or click the title (which moves focus to it). Expanded, a finished entry
 shows its arguments and the result, capped at 20 KiB. A truncation notice marks
-where content was omitted. A running `shell_execute` shows its
+where content was omitted. An ordinary `shell_execute` shows its
 raw output from the start as it arrives, under **Output so far**, up to the same
 limit; past it, the last few lines appear below so progress stays visible. The
 model's result, which adds the `STDOUT:`/`STDERR:` sections and return code,
@@ -723,7 +724,8 @@ transcript's own scrolling and mouse selection cover it.
 Tool confirmations dock inline directly above the composer so the conversation
 transcript stays visible and scrollable while you decide. Shortcuts are **y**
 (allow once), **n** or **Esc** (deny once), **s** (allow this scope for the
-session), **a** (save this scope), and **g** (allow all tools for this chat).
+session), **a** (save this scope), and **g** (turn on Allow all for this chat).
+[Interactive shell](#interactive-shell) requests only offer allow once or deny.
 `write_file` and `edit_file` approvals and completed entries include a unified diff preview
 against any existing regular UTF-8 file inside the working directory alongside
 the exact literal arguments; paths outside the working directory or traversing
@@ -748,8 +750,8 @@ Remote reads still ask on every call, even with a directory rule; the editor mar
 these rules inactive. Local reads inside the working directory and background-task
 status checks already need no approval.
 
-**Allow all** explicitly permits every chat tool without approval, including shell
-commands, writes, remote reads and private-address fetches and redirects. **Allow All
+**Allow all** permits ordinary shell commands, writes, remote reads and
+private-address fetches and redirects without approval. **Allow All
 Tools for This Chat (g)** in a confirmation also approves the pending call. Its
 active state stays visible in the chat status bar. To restore prompts, turn off
 **Allow all** in `/permissions` and select **Apply**. Argument validation, output
@@ -775,7 +777,7 @@ What asks for approval by default (before editor overrides or Allow all):
   listing never follows a symlink out of the approved directories. When the chat
   talks to a server that is not this machine (`--endpoint`, or `--host` other than
   `localhost`/a loopback address), every read asks, once per call.
-- `shell_execute` asks unless the exact command has a session or saved grant for the
+- Ordinary `shell_execute` calls ask unless the exact command has a session or saved grant for the
   resolved command directory (`workdir` defaults to the chat directory). The dialog shows the command and directory covered by
   **s**/**a**. Surrounding spaces, tabs and newlines are removed before approval
   and execution; all remaining characters must match, including shell operators.
@@ -784,7 +786,7 @@ What asks for approval by default (before editor overrides or Allow all):
   A simple `cd sub && make` is run, shown and granted as `make` in `sub`; a grant saved
   for the `cd` spelling still covers it.
 - `write_file` and `edit_file` ask on every call by default. The inline prompt offers allow once, deny once or
-  allow all tools for this chat.
+  turn on Allow all for this chat.
 - `fetch_url` asks once per origin: scheme, host and port, so `https://example.com`
   does not cover `http://example.com` or `https://example.com:8443`. It fetches only
   `http`/`https` URLs, follows up to five redirects (a redirect to another origin asks
@@ -831,7 +833,7 @@ plan and `/plan off` returns to normal tool permissions.
 
 **`chat_permissions = "allow-all"` makes Allow all the default.** Set it once to start
 every interactive conversation, including after `/new`, a model switch or loading a
-session, without approval prompts:
+session, with ordinary tool approvals disabled:
 
 ```bash
 drove config chat_permissions allow-all   # `ask` restores the prompts
@@ -842,7 +844,7 @@ in every directory you open and on remote endpoints too. Unlike the flag, `/perm
 can turn it off for the open conversation, and plan mode still blocks edits and shell
 commands. `drove chat -p` and `drove acp` ignore the setting and still need the flag.
 
-**`--dangerously-skip-permissions` skips every approval prompt above.** With it, the
+**`--dangerously-skip-permissions` skips ordinary tool approvals.** With it, the
 model can run shell commands, write or overwrite files, read outside the working
 directory and fetch HTTP(S) URLs, internal addresses included, without asking.
 Execution checks still apply: recursive reads stay within the approved scope,
@@ -891,7 +893,7 @@ supports regex matches with surrounding lines and respects Git ignore rules.
 For batches of files, Drove can use ripgrep (`rg`) to find candidates. Python
 handles unsupported patterns and formats the matches.
 
-Foreground shell commands time out after 30 seconds by default (range 1–600 seconds).
+Ordinary foreground shell commands time out after 30 seconds by default (range 1–600 seconds).
 With `"background": true`, the default is 600 seconds (range 1–3600 seconds).
 Each command runs in its own process group. Drove kills remaining processes in
 that group when the command ends, times out or is stopped. Up to four background
@@ -922,9 +924,9 @@ To send text beginning with `/`, add an extra leading slash: `//tmp/example`
 sends `/tmp/example`, and `//new implementation plan` sends `/new implementation
 plan` as a message. Unknown commands and invalid command arguments leave your
 draft in the composer and show how to correct it. Commands other than `/theme`,
-`/tips`, `/pane`, `/plan`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`, `/diff`, `/rename`, `/export` and
-`/image` take no arguments; `/new implementation plan` is rejected without changing
-the conversation.
+`/tips`, `/pane`, `/plan`, `/compact`, `/autocompact`, `/effort`, `/thinking`, `/undo`,
+`/diff`, `/rename`, `/export`, `/image` and `/shell` take no arguments. Drove rejects
+`/new implementation plan` without changing the conversation.
 
 ### Undo file changes: /undo and /diff
 
@@ -1008,7 +1010,49 @@ model switch and loading another conversation discard outputs not yet sent.
 Shared output becomes part of the conversation: it is saved in the session (a
 resumed conversation shows it in that message) and sent to the chat endpoint,
 which may be a remote server. Use `!!` for output you do not want to leave your
-machine.
+machine. Never put passwords in a command line, including `!!cmd`.
+
+### Interactive shell
+
+In interactive `drove chat` on Linux or macOS, type `/shell` to open Bash in
+the chat's working directory. It starts without profile or rc files and with
+Bash history disabled. At the `drove$` prompt, **Ctrl+]** returns to chat and
+leaves Bash running. Type `/shell` again to continue in the same directory with
+the same shell variables. To end the session, type `exit` and press **Ctrl+]**
+when prompted, or use `/shell close` in chat. Quitting, changing conversations,
+forking or undoing closes the shell. It cannot be restored from a saved conversation.
+
+The model can request two modes of `shell_execute` in this shell. Check the
+exact command every time. **y** allows one call and **n** or **Esc** denies it.
+Saved rules, Allow all and `--dangerously-skip-permissions` cannot skip this check.
+
+- **Handoff** (`"terminal": "handoff"`) pauses chat and runs the command with
+  you at the terminal. Finish interacting with the program, then press **Ctrl+]**
+  at the `drove$` prompt. The model receives the requested command's exit status.
+  If a command replaces Bash with `exec`, you can keep interacting with that
+  program until it exits. When the shell or its replacement exits, press
+  **Ctrl+]** at the return prompt. The next handoff starts a new shell.
+- **Reuse** (`"terminal": "reuse"`) runs a follow-up command in the same Bash
+  session without interactive input. **Its output goes to the model**, which
+  may be remote. Stopping a reuse command or hitting its timeout closes the shell.
+
+Both modes use the shell's current directory. For an existing shell, the approval
+shows that directory locally. Both modes reject `workdir` and `"background": true`.
+When Bash or its replacement exits, Drove stops jobs in that terminal session,
+including jobs started with `&`. A program that starts a separate session can
+outlive it.
+Ordinary tool calls, `!` and `!!` still start separate shells.
+Interactive shell access is unavailable in plan mode, headless chat, ACP and
+older Go clients.
+
+**Enter passwords only at a trusted program's password prompt.** Drove excludes
+private terminal input and output from chat, model requests and command logs.
+The model's original command remains in the conversation. Programs, terminal
+scrollback, files and workspace snapshots can retain sensitive data. Later
+approved commands can read shell variables or use cached privileges. To expire
+cached [sudo credentials](https://www.sudo.ws/docs/man/sudo.man/), run `sudo -k`
+at the shell prompt before returning to chat. Close the shell if you no longer
+want the model to request access to its state.
 
 ### Images
 

@@ -121,6 +121,32 @@ async def test_timed_out_verification_command_clears_needs_check(tmp_path: Path)
     assert "inconclusive" in (await verification.reminder() or "")
 
 
+async def test_handoff_status_cannot_verify_edits_after_the_check(tmp_path: Path) -> None:
+    verification = TurnVerification(needs_check=True, outcome="unverified")
+    call = {
+        "name": "shell_execute",
+        "arguments": json.dumps({"command": "pytest", "terminal": "handoff"}),
+    }
+
+    async def handoff() -> str:
+        # A user can edit at the prompt after pytest exits, before returning control.
+        (tmp_path / "app.py").write_text("x = 2\n")
+        return "Private terminal returned.\nReturn code: 0"
+
+    await verification.execute(call, handoff, tmp_path, snapshots=None)
+    assert verification.outcome == "unverified"
+    assert verification.needs_check
+    assert await verification.reminder() is not None
+
+    async def reuse() -> str:
+        return "ok\nReturn code: 0"
+
+    call["arguments"] = json.dumps({"command": "pytest", "terminal": "reuse"})
+    await verification.execute(call, reuse, tmp_path, snapshots=None)
+    assert verification.outcome == "passed"
+    assert await verification.reminder() is None
+
+
 async def test_failed_check_then_success(tmp_path):
     verification = TurnVerification(needs_check=True, outcome="unverified")
     call = {"name": "shell_execute", "arguments": json.dumps({"command": "pytest"})}

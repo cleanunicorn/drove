@@ -187,7 +187,7 @@ func (m *Panel) permissionBody(w int, p Palette) (panelContent, string) {
 	}
 	b.lines = strings.Split(ansi.Wrap(clean(m.dialog.Body), w, ""), "\n")
 	button("a", toggle(g.allowAll)+" Allow all · a")
-	b.lines = append(b.lines, strings.Split(ansi.Wrap("Allows every tool, including private fetches, without prompts.", w, ""), "\n")...)
+	b.lines = append(b.lines, strings.Split(ansi.Wrap("Skips prompts even for private fetches. Interactive shell requests still require approval.", w, ""), "\n")...)
 	for i, c := range g.rules {
 		b.row(strings.Split(ansi.Hardwrap(panelLine(c.Label), max(1, w-2), true), "\n"), i == g.index, "grant", i, w, p)
 	}

@@ -67,11 +67,22 @@ the exact command or a diff of the edit:
 | **n** or **Esc** | Deny this call; the model carries on without it |
 | **s** | Allow this scope until the conversation ends |
 | **a** | Allow this scope and save it for later conversations |
-| **g** | Allow every tool in this conversation |
+| **g** | Turn on Allow all for this conversation |
 
 The question names the scope. For a shell command it is that exact command in that
 exact directory, so saving `make test` does not allow `make deploy`. File edits
 offer only **y**, **n** and **g**.
+
+If a command needs your input, ask for a **terminal handoff**. Check the command
+before you approve it. Chat pauses while you use the terminal. Enter a password
+only at a trusted program's password prompt. When the `drove$` prompt appears,
+press **Ctrl+]** to return to chat. The model gets the command's exit status.
+Your keystrokes and terminal output stay out of the conversation.
+
+You can also open the [interactive shell](./cli.md#interactive-shell) yourself
+with `/shell`. It keeps its working directory and variables between visits.
+Every model request to use that shell needs your approval, even with Allow all
+or `--dangerously-skip-permissions`. Close it with `/shell close` when done.
 
 ### 4. Watch, steer or stop
 
@@ -129,7 +140,7 @@ These are the built-in tools and what happens by default with a local server:
 | `explore_codebase` | Answers a broad question using a separate read-only agent, returning a summary | Only outside the working directory |
 | `edit_file` | Replaces text in a file | Every time |
 | `write_file` | Creates or replaces a file | Every time |
-| `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory |
+| `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory. Always for the interactive shell. |
 | `check_background_task` | Reads the latest output or waits up to 10 minutes for the command to end | Never |
 | `fetch_url` | Downloads a web page | Once per site until you allow it; private addresses get a separate warning |
 | `todo_write` | Updates the plan shown in the side pane | Never |
@@ -139,7 +150,7 @@ endpoint, **every** read asks, because the content leaves your machine.
 
 ## Choose how much to allow
 
-| Setting | Edits in the project | Shell commands | Use it when |
+| Setting | Edits in the project | Ordinary shell commands | Use it when |
 | --- | --- | --- | --- |
 | `/plan on` or `--plan` | Blocked | Blocked | You want analysis or a plan |
 | Default | Ask | Ask | You are working in a project normally |
@@ -207,6 +218,8 @@ To use the harness from an editor or another app, see
 | **Ctrl+P** | Search commands, messages and files |
 | `@` | Insert a file path |
 | `!cmd` / `!!cmd` | Run a command, sharing its output or not |
+| `/shell` / **Ctrl+]** | Open the interactive shell / return to chat at the `drove$` prompt |
+| `/shell close` | End the interactive shell session |
 | `/model` | Switch models and keep the conversation |
 | `/plan on` / `/plan off` | Block or allow changes |
 | `/permissions` | Review what is allowed |
@@ -224,11 +237,11 @@ To use the harness from an editor or another app, see
   off and that the model supports tools.
 - **`/undo` did not restore files.** `/info` shows whether snapshots are on. They
   are off in your home directory and when git is not installed.
-- **A command hangs or fails waiting for input.** Commands cannot read from the
-  terminal. Use a non-interactive flag such as `--yes`.
-- **A long command is killed.** The model's commands stop after 30 seconds unless
-  it asks for longer, up to 600. Tell it to use a longer timeout. Background
-  commands have the same limit.
+- **A command hangs or fails waiting for input.** Ordinary commands have no
+  terminal input. Ask for a [handoff](./cli.md#interactive-shell) or use `/shell`.
+- **A long command is killed.** Ordinary foreground commands default to 30 seconds
+  and background commands to 10 minutes. Ask for a longer timeout, up to 10 minutes
+  in the foreground or an hour in the background.
 
 For server and model problems, see [Troubleshooting](./troubleshooting.md).
 

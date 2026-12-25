@@ -133,6 +133,7 @@ from drove.tools import (
     BackgroundRun,
     FileVersions,
     OriginApproval,
+    ToolFailure,
     ToolLoopGuard,
     UserCommandResult,
     awaited_task,
@@ -177,6 +178,7 @@ from drove.tui.previews import (
     compute_write_diff,
 )
 from drove.tui.stream import _chat_error, stream_chat_events
+from drove.tui.terminal import TERMINAL_TOOLS, ChatShell, TerminalRequest
 from drove.tui.widgets import (
     Message,
     QueuedPrompt,
@@ -526,7 +528,7 @@ class ChatApp:
         # /permissions can turn it off for the open conversation.
         self._default_allow_all = allow_all
         self._allow_all = allow_all
-        # --dangerously-skip-permissions: approve every call for the whole app run. Never
+        # --dangerously-skip-permissions: approve ordinary calls for the whole app run. Never
         # reset by /new, /model or loading a session, and never saved to allowed_tools.
         self._skip_permissions = skip_permissions
         self._accept_edits = accept_edits
@@ -555,6 +557,7 @@ class ChatApp:
         self.upgrade_requested = False
         # `!cmd`: the running command, and finished ones waiting for the next message
         self._shell_run: ShellRun | None = None
+        self.shell = ChatShell(self._event)
         self._shell_context: list[str] = []
         self._files: list[str] | None = None
         # Images waiting in the composer for the next message, by chip id.
@@ -1057,7 +1060,9 @@ class ChatApp:
 
     # ── Slash commands ──────────────────────────────────────────────────────────
 
-    _COMMANDS = COMMANDS
+    _COMMANDS = COMMANDS | {
+        "/shell": "/shell [close] — take over Bash · Ctrl+] returns to chat",
+    }
 
     # Built-ins that do nothing useful without an argument: Enter on a partly typed one
     # in autocomplete fills it in (with a trailing space) instead of running it.
@@ -1074,7 +1079,7 @@ class ChatApp:
         return isinstance(entry, CustomCommand) and takes_arguments(entry)
 
     def _custom_entries(self) -> dict[str, CustomCommand | Skill]:
-        return custom_entries(self._project, self._project_choice is True)
+        return custom_entries(self._project, self._project_choice is True, reserved=self._COMMANDS)
 
     def _shadowed_entries(self) -> list[CustomCommand | Skill]:
         """Custom commands and skills hidden by a built-in or an earlier entry's name."""
@@ -1119,6 +1124,7 @@ class ChatApp:
                 return None
             return f"Unknown command '{cmd}'. Try /help, or start with // to send literal text."
         if arg and cmd not in {
+            "/shell",
             "/theme",
             "/tips",
             "/compact",
@@ -1134,6 +1140,8 @@ class ChatApp:
             "/image",
         }:
             return f"{cmd} takes no arguments. Start with // to send literal slash-prefixed text."
+        if cmd == "/shell" and arg not in {"", "close"}:
+            return "Use /shell to open Bash or /shell close to end it."
         if cmd == "/compact" and arg not in {"", "tools"}:
             return (
                 "Use /compact to summarise the conversation or /compact tools to drop old output."
@@ -1195,7 +1203,22 @@ class ChatApp:
             )
             return
 
-        if cmd == "/permissions":
+        if cmd == "/shell":
+            if self.is_generating or self._shell_run or self._queue or self.dialogs:
+                await self._show_note("Wait for the current work to finish before /shell.")
+            elif arg == "close":
+                self.shell.close()
+                await self._show_note("Shell closed.")
+            elif self._plan_mode:
+                await self._show_note("Turn off plan mode before opening a shell.")
+            elif not self.shell.supported:
+                await self._show_note("Update the Go chat client to use /shell.")
+            else:
+                result = await self.shell.run(TerminalRequest("", private=True), self._cwd)
+                self.notify(
+                    result if isinstance(result, ToolFailure) else "Shell paused · /shell to resume"
+                )
+        elif cmd == "/permissions":
             policy = self._policy_context()
             self._permissions_settled.clear()
             self._open_dialog(
@@ -1438,7 +1461,10 @@ class ChatApp:
 
     def _chat_request_options(self, model: str) -> dict[str, Any]:
         """Options for chat replies, separate from summaries and tool requests."""
-        return self._reasoning_options(model)
+        options = self._reasoning_options(model)
+        if self.shell.supported and not self._plan_mode:
+            options["tools"] = TERMINAL_TOOLS
+        return options
 
     def _reasoning_summary(self) -> str:
         effort, thinking = self._reasoning_prefs(self._model)
@@ -1626,6 +1652,7 @@ class ChatApp:
         for sessions in self._launches.values():
             if any(session.id == self._session.id for session in sessions):
                 sessions.append(fork)
+        self.shell.close()
         self._session = fork
         self._history = fork.messages
         self._reset_last_reply_metrics()
@@ -2548,14 +2575,27 @@ class ChatApp:
         turn.tool_entries.append(entry)
         output: ToolOutputTail | None = None
         grant: Grant | None = None
+        terminal = self.shell.parse(call["arguments"]) if call["name"] == "shell_execute" else None
         self._scroll_to_bottom()
         from drove.agent_loop import AgentLoop
 
         async def authorize() -> bool:
             nonlocal grant
-            allowed = await self._tool_allowed(call["name"], call["arguments"])
-            # Take this call's grant before another parallel call can replace it.
-            grant, self._call_grant = self._call_grant, None
+            if isinstance(terminal, TerminalRequest):
+                # The working directory and credentials can change between calls.
+                # Never borrow a saved command grant or Allow all for this shell.
+                await self._permission_edit_finished(mandatory=True)
+                approval = terminal.approval(
+                    remote=self._remote_endpoint, existing_directory=self.shell.existing_directory
+                )
+                choice = await self._ask_approval(approval)
+                allowed = choice == "allow-once"
+            elif isinstance(terminal, ToolFailure):
+                allowed = True  # Return the validation error without prompting or executing.
+            else:
+                allowed = await self._tool_allowed(call["name"], call["arguments"])
+                # Take this call's grant before another parallel call can replace it.
+                grant, self._call_grant = self._call_grant, None
             # Verification may inspect the workspace before run(). Let the initial
             # snapshot finish creating its private Git repo before that inspection.
             if allowed and call["name"] == "shell_execute":
@@ -2576,6 +2616,10 @@ class ChatApp:
             turn.may_change_files |= call["name"] in {*WRITE_TOOLS, "shell_execute"}
             self._tool_clock(True)
             self._update_status()
+            if isinstance(terminal, ToolFailure):
+                return terminal
+            if terminal is not None:
+                return await self.shell.run(terminal, self._cwd)
             return await self._run_tool(
                 turn, call["name"], call["arguments"], grant=grant, output=output
             )
@@ -2728,13 +2772,13 @@ class ChatApp:
         self._call_grant = decision.grant if allowed and not self._allow_all else None
         return allowed
 
-    async def _permission_edit_finished(self) -> bool:
+    async def _permission_edit_finished(self, *, mandatory: bool = False) -> bool:
         """Wait out an open /permissions editor; True if there was one.
 
         Asking over it would discard the user's edits, and applying them afterwards would
         overwrite whatever the approval granted.
         """
-        if self._permissions_settled.is_set() or self._skip_permissions:
+        if self._permissions_settled.is_set() or (self._skip_permissions and not mandatory):
             return False
         for pending in self.dialogs:
             if isinstance(pending.dialog.screen, PermissionsModal):
@@ -3948,8 +3992,10 @@ class ChatApp:
         parts: list[str] = []
         if self._plan_mode:
             parts.append("Plan mode (read-only)")
+        if self.shell.active:
+            parts.append("Bash open · /shell close")
         if self._allow_all:
-            parts.append("Allow all tools · this conversation")
+            parts.append("Allow all tools except interactive Bash · this conversation")
         elif self._accept_edits and not self._skip_permissions:
             parts.append("Accept edits · workspace")
         if run is not None and beside:

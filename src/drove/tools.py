@@ -1187,7 +1187,7 @@ def normalize_cd_workdir(name: str, arguments: str) -> str:
         args = json.loads(arguments)
     except ValueError:
         return arguments
-    if not isinstance(args, dict) or args.get("workdir") is not None:
+    if not isinstance(args, dict) or args.get("workdir") is not None or "terminal" in args:
         return arguments
     command = args.get("command")
     if not isinstance(command, str):
@@ -1234,6 +1234,8 @@ class _AnsiStripper:
 def _shell_execute(
     args: dict[str, Any], context: ToolContext, on_output: OutputCallback | None = None
 ) -> str:
+    if "terminal" in args:
+        return ToolFailure("Error: terminal commands require interactive drove chat.")
     command = args.get("command", "")
     if isinstance(command, str):
         command = normalize_command(command)

@@ -10,8 +10,14 @@ from drove.tui.previews import (
     compute_write_diff,
     format_tool_body,
     format_tool_target,
+    shell_details,
     summarize_result,
 )
+
+
+def test_shell_details_only_shows_timeout_for_reuse() -> None:
+    assert shell_details('{"terminal":"handoff","timeout":1}') == "private handoff"
+    assert shell_details('{"terminal":"reuse","timeout":5}') == "reuse Bash · timeout 5s"
 
 
 def test_format_tool_target_summarizes_each_builtin_tool() -> None:

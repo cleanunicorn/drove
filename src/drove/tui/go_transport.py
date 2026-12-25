@@ -22,6 +22,7 @@ from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
 from drove.tools import stop_background_tasks
 from drove.tui.go_client import PROTOCOL_VERSION, GoChat
+from drove.tui.terminal import nonblocking
 
 
 class ClientError(Exception):
@@ -132,6 +133,8 @@ async def _drive(
         hello = await _read(reader)
         if hello.get("Kind") != "ready" or hello.get("Value") != str(PROTOCOL_VERSION):
             raise ClientError("Incompatible Go chat client. Rebuild with make install-go-chat.")
+        capabilities = hello.get("Values")
+        chat.shell.supported = isinstance(capabilities, list) and "terminal" in capabilities
 
     result: str | None = None
 
@@ -173,6 +176,7 @@ async def _shutdown(chat: GoChat) -> None:
     for task in jobs:
         task.cancel()
     await asyncio.gather(*jobs, return_exceptions=True)
+    chat.shell.close()
     # Quitting asked background commands to stop. Exiting now would end the threads that
     # still have to kill those that ignore it.
     await asyncio.to_thread(stop_background_tasks, wait=True)
@@ -210,7 +214,7 @@ async def _run(chat: GoChat, binary: Path, picker: ModelPicker | None) -> str | 
             if proc.returncode is not None and proc.returncode < 0:
                 # A killed renderer could not restore mouse, paste, cursor
                 # or alternate-screen modes. termios alone cannot reset these.
-                with suppress(OSError):
+                with suppress(OSError), nonblocking(sys.stdout.fileno()):
                     os.write(
                         sys.stdout.fileno(),
                         b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"

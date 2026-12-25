@@ -64,19 +64,22 @@ class Endpoint(BaseHTTPRequestHandler):
             payload = {"choices": [{"index": 0, "delta": delta}]}
             self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
 
+        def tool(call_id, name, **args):
+            function = {"name": name, "arguments": json.dumps(args)}
+            event(
+                tool_calls=[{"index": 0, "id": call_id, "type": "function", "function": function}]
+            )
+
         try:
             if msg["role"] == "user" and msg["content"] in ("ask", "interrupt"):
                 if msg["content"] == "interrupt":
                     event(content="waiting for approval test")
                     if not self.server.release.wait(timeout=20):
                         return
-                args = json.dumps({"path": "approval.txt", "content": "allowed"})
-                function = {"name": "write_file", "arguments": args}
-                event(
-                    tool_calls=[
-                        {"index": 0, "id": "write", "type": "function", "function": function}
-                    ]
-                )
+                tool("write", "write_file", path="approval.txt", content="allowed")
+            elif msg["role"] == "user" and msg["content"] in ("handoff", "reuse"):
+                mode = msg["content"]
+                tool(mode, "shell_execute", terminal=mode, **self.server.shell_args)
             elif msg["content"] in ("hold", "stop"):
                 event(content="**BeforePause**" if msg["content"] == "hold" else "StopPoint")
                 if not self.server.release.wait(timeout=20):
@@ -147,6 +150,7 @@ def chat(tmp_path, request):
         env["DROVE_SNAPSHOTS_DIR"] = str(tmp_path / "snapshots")
     with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         server.requests = []
+        server.shell_args = {}
         server.release = threading.Event()
         server.catalog_waiting = None
         server.catalog_release = threading.Event()
@@ -162,6 +166,8 @@ def chat(tmp_path, request):
             argv = [cli, "chat", "--endpoint", endpoint]
             if not picker:
                 argv.append("bench")
+            if getattr(request, "param", None) == "skip-permissions":
+                argv.append("--dangerously-skip-permissions")
             with subprocess.Popen(
                 argv,
                 stdin=slave,
@@ -172,6 +178,7 @@ def chat(tmp_path, request):
                 start_new_session=True,
             ) as process:
                 term = Terminal(process, master, server, cwd)
+                term.slave = slave
                 try:
                     if picker:
                         term.expect("Choose a model")
@@ -468,6 +475,221 @@ def test_go_chat_shell_output_scope(chat):
     assert chat.requests[1]["messages"][-1]["content"] == "!literal"
 
 
+def _open_private_shell(chat):
+    chat.send("/shell\r")
+    chat.expect("drove$ ")
+    chat.send("echo $$ > shell.pid\r")
+    chat.expect("drove$ ")
+    return psutil.Process(int((chat.cwd / "shell.pid").read_text()))
+
+
+@pytest.mark.parametrize("end", ["/shell close", "/new"])
+def test_go_chat_private_shell_lifetime(chat, end):
+    shell = _open_private_shell(chat)
+    chat.send("export TAG=local; cd ..\r")
+    chat.expect("drove$ ")
+    chat.send("\x1d")  # Ctrl+] returns control without terminating Bash.
+    chat.expect("Message…")
+
+    chat.send("/shell\r")
+    chat.expect("drove$ ")
+    chat.send('printf "resumed-%s-%s-%s\\n" "$$" "$TAG" "$PWD"\r')
+    chat.expect(f"resumed-{shell.pid}-local-{chat.cwd.parent}")
+    chat.expect("drove$ ")
+    chat.send("\x1d")
+    chat.expect("Message…")
+    chat.send(end + "\r")
+    if end == "/shell close":
+        chat.expect("Shell closed.")
+    shell.wait(timeout=5)
+    assert chat.requests == []
+
+
+@pytest.mark.parametrize("unexpected", [False, True])
+def test_go_chat_private_shell_exit_returns_to_chat(chat, unexpected):
+    shell = _open_private_shell(chat)
+    if unexpected:
+        chat.send("read -rsp 'Type''Dummy>' k\r")
+        chat.expect("TypeDummy>")
+        shell.kill()
+    else:
+        chat.send("exit\r")
+    chat.expect("Handoff ended. Press Ctrl+] to return")
+    chat.send("dummy-late-input\r\x1d")
+    chat.expect("Message…")
+    shell.wait(timeout=5)
+    chat.send("back from Bash\r")
+    chat.expect("ReplyNumber1")
+    assert chat.requests[0]["messages"][-1]["content"] == "back from Bash"
+
+
+def test_go_chat_private_shell_exit_stops_background_job(chat):
+    shell = _open_private_shell(chat)
+    # Make the job survive terminal hangup so cleanup must find it after Bash exits.
+    chat.send(
+        """sh -c 'trap "" HUP; echo $$ > job.pid; printf "Job%s" "-ready"; exec sleep 30' &\r"""
+    )
+    chat.expect("Job-ready")
+    job = psutil.Process(int((chat.cwd / "job.pid").read_text()))
+    try:
+        assert job.ppid() == shell.pid
+        chat.send("exit\r")
+        chat.expect("Handoff ended. Press Ctrl+] to return")
+        chat.send("\x1d")
+        chat.expect("Message…")
+        shell.wait(timeout=5)
+        job.wait(timeout=5)
+        assert chat.requests == []
+    finally:
+        if job.is_running():
+            job.kill()
+
+
+def test_go_chat_handoff_to_replacement_process(chat, tmp_path):
+    # exec closes Bash's control socket before the interactive program reads input.
+    chat.server.shell_args["command"] = (
+        """exec /bin/sh -c 'stty -echo; printf "Exec%s " ">"; read -r value; stty echo; """
+        """printf "\\nprivate-length-%s\\n" "${#value}"; exit 7'"""
+    )
+    chat.send("handoff\r")
+    chat.expect("Approve shell_execute")
+    chat.send("y")
+    chat.expect("Exec> ")
+    secret = "dummy-private-input\x1d"  # This Ctrl+] belongs to the program.
+    chat.send(secret + "\r")
+    private_output = f"private-length-{len(secret)}"
+    chat.expect(private_output)
+    chat.expect("Handoff ended. Press Ctrl+] to return")
+    assert len(chat.requests) == 1
+    chat.send("dummy-late-input\r\x1d")
+    chat.expect("ReplyNumber2")
+    assert "Return code: 7" in chat.requests[1]["messages"][-1]["content"]
+
+    chat.server.shell_args["command"] = "touch rejected"
+    chat.send("reuse\r")
+    chat.expect("ReplyNumber4")
+    assert "no open shell" in chat.requests[3]["messages"][-1]["content"]
+    assert not (chat.cwd / "rejected").exists()
+    chat.quit()
+    assert load_history(tmp_path / "history.json") == ["handoff", "reuse"]
+    saved = latest_session(tmp_path / "sessions", "bench")
+    assert saved is not None
+    for private in ("dummy-private-input", private_output, "dummy-late-input"):
+        assert private not in json.dumps(chat.requests)
+        assert private not in json.dumps(saved.messages)
+
+
+def test_shell_exit_preserves_original_handoff_status(chat):
+    chat.server.shell_args["command"] = "false"
+    chat.send("handoff\r")
+    chat.expect("Approve shell_execute")
+    chat.send("y")
+    chat.expect("drove$ ")
+    chat.send("exit 0\r")
+    chat.expect("Handoff ended. Press Ctrl+] to return")
+    chat.send("\x1d")
+    chat.expect("ReplyNumber2")
+    assert "Return code: 1" in chat.requests[1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("consume_key", [False, True])
+def test_unexpected_handoff_exit_waits_for_explicit_return(chat, tmp_path, consume_key):
+    chat.server.shell_args["command"] = (
+        "read -rsn1 -p 'Test''Key:' k; exit 1" if consume_key else "exit 1"
+    )
+    chat.send("handoff\r")
+    chat.expect("Approve shell_execute")
+    chat.send("y")
+    if consume_key:
+        chat.expect("TestKey:")
+        chat.send("\x1d")  # The foreground reader consumes this key, not the Bash prompt.
+    chat.expect("Handoff ended. Press Ctrl+] to return")
+    assert len(chat.requests) == 1
+    chat.send("dummy-late-input\r\x1d")
+    chat.expect("ReplyNumber2")
+    chat.send("continue\r")
+    chat.expect("ReplyNumber3")
+    assert chat.requests[-1]["messages"][-1]["content"] == "continue"
+    assert "dummy-late-input" not in chat.raw_history
+    assert load_history(tmp_path / "history.json") == ["handoff", "continue"]
+
+
+def test_go_chat_reuse_timeout_closes_shell(chat):
+    shell = _open_private_shell(chat)
+    chat.send("\x1d")
+    chat.expect("Message…")
+    chat.server.shell_args = {"command": "sleep 30", "timeout": 1}
+    chat.send("reuse\r")
+    chat.expect("Approve shell_execute")
+    chat.send("y")
+    chat.expect("ReplyNumber2")
+    assert "timed out after 1s" in chat.requests[1]["messages"][-1]["content"]
+    shell.wait(timeout=5)
+
+    chat.server.shell_args = {"command": "touch rejected"}
+    chat.send("reuse\r")
+    chat.expect("ReplyNumber4")
+    assert "no open shell" in chat.requests[3]["messages"][-1]["content"]
+    assert not (chat.cwd / "rejected").exists()
+
+
+def test_go_chat_private_handoff_and_approved_reuse(chat, tmp_path):
+    # Split the prompt so neither the approval preview nor command echo can match it.
+    chat.server.shell_args["command"] = (
+        "[[ -t 0 && -t 1 && -t 2 ]] && read -rsp 'Secret''> ' data </dev/tty && "
+        """printf '\\nprivate-length-%s\\n' "${#data}" && unset data"""
+    )
+    chat.send("handoff\r")
+    chat.expect("Approve shell_execute")
+    chat.send("y")
+    chat.expect("Secret> ")
+    secret = "dummy-private-input"
+    chat.send(secret + "\r")
+    private_output = f"private-length-{len(secret)}"
+    chat.expect(private_output)
+    chat.expect("drove$ ")
+    assert secret not in chat.raw_history
+    # The user's final status must not replace the requested command's exit code.
+    chat.send("original_pid=$$; export RESUME_TAG=ready; echo user-terminal-only; false\r")
+    chat.expect("drove$ ")
+    assert len(chat.requests) == 1
+    chat.send("\x1d")
+    chat.expect("ReplyNumber2")
+    result = chat.requests[1]["messages"][-1]
+    assert result["role"] == "tool" and result["tool_call_id"] == "handoff"
+    assert "Return code: 0" in result["content"]
+
+    chat.server.shell_args["command"] = 'test "$$" = "$original_pid" && echo "shared-$RESUME_TAG"'
+    chat.send("reuse\r")
+    chat.expect("Approve shell_execute")
+    chat.send("y")
+    chat.expect("ReplyNumber4")
+    result = chat.requests[3]["messages"][-1]
+    assert result["role"] == "tool" and result["tool_call_id"] == "reuse"
+    assert "shared-ready" in result["content"]
+    chat.quit()
+
+    assert load_history(tmp_path / "history.json") == ["handoff", "reuse"]
+    saved = latest_session(tmp_path / "sessions", "bench")
+    assert saved is not None
+    bash_history = tmp_path / ".bash_history"
+    for private in (secret, private_output, "user-terminal-only"):
+        assert private not in json.dumps(chat.requests)
+        assert private not in json.dumps(saved.messages)
+        assert not bash_history.exists() or private not in bash_history.read_text()
+
+
+@pytest.mark.parametrize("chat", ["skip-permissions"], indirect=True)
+def test_go_chat_denied_handoff_never_starts_command(chat):
+    chat.server.shell_args["command"] = "touch rejected"
+    chat.send("handoff\r")
+    chat.expect("Approve shell_execute")
+    chat.send("n")
+    chat.expect("ReplyNumber2")
+    assert "denied by user" in chat.requests[1]["messages"][-1]["content"]
+    assert not (chat.cwd / "rejected").exists()
+
+
 @pytest.mark.parametrize("decision", ["n", "\x1b", "y"], ids=["deny", "escape", "allow-once"])
 def test_go_chat_tool_approval(chat, decision):
     chat.send("ask\r")
@@ -529,15 +751,47 @@ def test_approval_during_follow_up_typing(chat):
     assert chat.requests[-1]["messages"][-1]["content"] == "try again"
 
 
-@pytest.mark.parametrize("chat", ["crash"], indirect=True)
-def test_renderer_crash_restores_terminal_and_denies_pending_write(chat):
-    chat.send("ask\r")
-    chat.expect("Approve write_file")
+def _kill_renderer(chat):
     binary = Path(os.environ["DROVE_CHAT_BIN"]).resolve()
     (child,) = [
         p for p in psutil.Process(chat.process.pid).children() if Path(p.exe()).resolve() == binary
     ]
     child.kill()
+
+
+@pytest.mark.parametrize("chat", ["crash"], indirect=True)
+@pytest.mark.parametrize("stalled", [False, True])
+def test_renderer_crash_during_handoff_reaps_shell_and_foreground_job(chat, stalled):
+    flood = 'printf "%0262144d" 1; ' if stalled else ""
+    chat.server.shell_args["command"] = (
+        "echo $$ > shell.pid; "
+        f"""sh -c 'echo $$ > job.pid; printf "Waiting%s " ">"; {flood}read line'"""
+    )
+    chat.send("handoff\r")
+    chat.expect("Approve shell_execute")
+    chat.send("y")
+    chat.expect("Waiting> ")
+    shell = psutil.Process(int((chat.cwd / "shell.pid").read_text()))
+    job = psutil.Process(int((chat.cwd / "job.pid").read_text()))
+    assert job.ppid() == shell.pid
+    if stalled:
+        # Stop reading. Even a final diagnostic must not block shutdown here.
+        deadline = time.monotonic() + 5
+        while select.select([], [chat.slave], [], 0.05)[1]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    _kill_renderer(chat)
+    assert chat.process.wait(timeout=10) == 1
+    shell.wait(timeout=5)
+    job.wait(timeout=5)
+    assert len(chat.requests) == 1
+
+
+@pytest.mark.parametrize("chat", ["crash"], indirect=True)
+def test_renderer_crash_restores_terminal_and_denies_pending_write(chat):
+    chat.send("ask\r")
+    chat.expect("Approve write_file")
+    _kill_renderer(chat)
     chat.expect("\x1b[?1049l", raw=True)
     assert chat.process.wait(timeout=10) == 1
     assert not (chat.cwd / "approval.txt").exists()

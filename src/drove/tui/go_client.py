@@ -91,6 +91,7 @@ class GoChat(ChatApp):
             self._finished_tools.pop(entry, None)
 
     async def _reset_transcript(self) -> None:
+        self.shell.close()
         self._checkpoint_key = None
         self._finished_tools.clear()
         await super()._reset_transcript()
@@ -218,7 +219,7 @@ class GoChat(ChatApp):
         ):
             self.notify("Checkpoint changed. Reopen Checkpoints to choose again.")
             return
-        if command not in {"/undo", "/model", "/sessions", "/fork", "/new", "/clear"}:
+        if command not in {"/undo", "/model", "/sessions", "/fork", "/new", "/clear", "/shell"}:
             await super()._dispatch_command(text)
             return
         if self._session_command:
@@ -275,7 +276,9 @@ class GoChat(ChatApp):
 
     async def _handle(self, action: dict[str, Any], stop_count: int) -> None:
         kind, value = action["Kind"], action.get("Value", "")
-        if kind == "quit":
+        if kind == "terminal-ready":
+            self.shell.ready(action.get("ID"))
+        elif kind == "quit":
             await self.action_quit()
         elif kind == "resize":
             width, height = value.split("x")

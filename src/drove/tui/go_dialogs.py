@@ -46,10 +46,11 @@ def _tool_request(prompt: InlineToolApproval) -> dict[str, Any]:
         rows.extend(
             [_button("s", "allow-session", "session"), _button("a", "allow-always", "always")]
         )
-    rows.append(_button("g", "allow-all", "all"))
+    if not prompt._terminal:
+        rows.append(_button("g", "allow-all", "all"))
     if prompt._destination:
         detail = prompt._destination
-        if prompt._tool_name == "shell_execute":
+        if prompt._tool_name == "shell_execute" and not prompt._terminal:
             detail += " · " + shell_details(prompt._arguments)
         lines.append(detail)
     if diff:

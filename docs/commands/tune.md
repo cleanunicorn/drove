@@ -202,6 +202,11 @@ distinct cause once. The JSON report lists baseline errors in
 `sweep_failures`, keyed by the same group names as `completed_groups`
 (for example, `load` and `threads`).
 
+If the baseline starts but the tuned settings fail, Drove reports that
+distinction and leaves your settings unchanged. If the server rejects both
+the model architecture and the projector, update the runtime first. Even
+text-only use requires a build that supports the model architecture.
+
 For an unsupported projector type, update the [llama.cpp runtime](../runtimes.md)
 to a build that supports the model's vision projector. If the managed
 `default` profile already supports it but `auto` picks an older system binary,

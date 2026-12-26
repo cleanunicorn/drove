@@ -81,7 +81,8 @@ def notice(
     style = {"Success": "green", "Warning": "yellow", "Error": "red", "Info": "cyan"}[level]
     target.print(Text.assemble((f"{level}: ", f"bold {style}"), message))
     if next_step:
-        target.print(Text.assemble(("Next: ", "bold"), next_step))
+        # Preserve copyable command lines in explicitly formatted instructions.
+        target.print(Text.assemble(("Next: ", "bold"), next_step), soft_wrap="\n" in next_step)
 
 
 def success(message: str, *, next_step: str | None = None) -> None:

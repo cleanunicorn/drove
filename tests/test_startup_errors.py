@@ -29,6 +29,12 @@ _CASES = [
         id="llama-architecture",
     ),
     pytest.param(
+        "unknown projector type: new-projector\nunknown model architecture: 'new_arch'",
+        "does not support architecture 'new_arch'",
+        "Update llama.cpp",
+        id="llama-architecture-and-projector",
+    ),
+    pytest.param(
         "mtmd_get_memory_usage: error: load_hparams: unknown projector type: muse-glimmer-1.5\n"
         "srv load_model: [mtmd] failed to get memory usage of mmproj\n"
         "srv load_model: failed to load multimodal model, '/private/mmproj.gguf'",
@@ -75,13 +81,13 @@ _CASES = [
     pytest.param(
         "gguf_init_from_file_impl: invalid magic characters: 'abcd', expected 'GGUF'",
         "could not be read",
-        "Download any damaged files again",
+        "Move damaged files out of the model directory, then download the model again",
         id="corrupt-gguf",
     ),
     pytest.param(
         "safetensors_rust.SafetensorError: Error while deserializing header: HeaderTooLarge",
         "could not be read",
-        "Download any damaged files again",
+        "Move damaged files out of the model directory, then download the model again",
         id="corrupt-safetensors",
     ),
     pytest.param(
@@ -201,6 +207,14 @@ def test_a_missing_mlx_submodule_is_not_reported_as_missing_mlx_lm() -> None:
 def test_message_names_model_reason_and_hint() -> None:
     diagnosis = StartupDiagnosis("a reason", "Do this.")
     assert diagnosis.message("qwen") == "Model 'qwen' failed to start: a reason. Do this."
+
+
+def test_recovery_commands_preserve_literal_model_and_config_names() -> None:
+    diagnosis = StartupDiagnosis("a reason", "  drove models config <model> runtime managed")
+    command = "drove --config '/tmp/<model> config'"
+    assert diagnosis.for_model("drove", drove_command=command).hint == (
+        f"  {command} models config drove runtime managed"
+    )
 
 
 def test_errors_keep_their_builtin_types_and_diagnosis() -> None:

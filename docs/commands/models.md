@@ -100,6 +100,9 @@ output gives plain progress lines. If progress stalls, see
   A transfer error names the failed file and exits with status 1. Run the
   printed retry command. Drove keeps finished files and reuses partial data
   where Hugging Face supports it. A changed file may require a new transfer.
+- **Damaged file.** Drove can skip a corrupt file if it has the expected
+  size. Move the damaged file out of the model directory before repeating
+  the download. Keep the other weights and configuration in place.
 - **Repeat the same selection.** The retry command carries over the config
   path, selected tag, custom name and explicit TTS engine. For an all-variants
   download, select **Download every variant** again. If you supplied

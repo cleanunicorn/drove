@@ -1174,7 +1174,8 @@ def _tune_model(
         if mmproj_path is None:
             bench_baseline.pop("mmproj", None)
         else:
-            bench_baseline["mmproj"] = str(mmproj_path)
+            # The runner resolves relative paths against the model directory again.
+            bench_baseline["mmproj"] = str(mmproj_path.absolute())
         # Only the parsed tuning overrides belong in reports. Raw server arguments
         # can include credentials and are never forwarded to the benchmark runner.
         bench_baseline.pop("extra_args", None)
@@ -1220,6 +1221,8 @@ def _tune_model(
                     if reason != failure.reason:
                         warning(f"Earlier benchmark sweep failed: {reason}.")
                 detail = f": {failure.reason}"
+                if bench_report.baseline_score > 0:
+                    detail = f": baseline passed, but the tuned settings failed ({failure.reason})"
                 next_step = failure.hint
             else:
                 for note in bench_report.notes:

@@ -517,9 +517,12 @@ def test_benchmark_model_settings_kv_and_batch_sweeps(tmp_path: Path) -> None:
     assert report.recommended_settings["ubatch_size"] == 1024
 
 
-@pytest.mark.parametrize("placement", [[], ["--fit", "on", "--n-gpu-layers", "7"]])
+@pytest.mark.parametrize(
+    ("placement", "tuned_fails"),
+    [([], False), (["--fit", "on", "--n-gpu-layers", "7"], False), ([], True)],
+)
 def test_cli_tune_bench_writes_json_and_applies_sidecar(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: list[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: list[str], tuned_fails: bool
 ) -> None:
     models_dir = tmp_path / "models"
     model_dir = models_dir / "qwen4"
@@ -569,6 +572,8 @@ def test_cli_tune_bench_writes_json_and_applies_sidecar(
             assert _flag_value(cmd, "--n-gpu-layers") == "7"
         assert "private" not in cmd
         poll = int(_flag_value(cmd, "--poll") or "50")
+        if tuned_fails and repetitions >= 3 and poll == 0:
+            return bench_mod._server_startup_failure("", 1)
         return ServerTrialResult(220.0 if poll == 0 else 180.0, 48.0 if poll == 0 else 40.0, None)
 
     def patched_bench(**kwargs: Any) -> BenchReport:
@@ -595,6 +600,11 @@ def test_cli_tune_bench_writes_json_and_applies_sidecar(
             "--apply",
         ],
     )
+    if tuned_fails:
+        assert result.exit_code == 1, result.output
+        assert "baseline passed, but the tuned settings failed" in " ".join(result.output.split())
+        assert load_model_config(model_path).poll is None
+        return
     assert result.exit_code == 0, result.output
     assert "llama-server" in result.output
     data = json.loads(out_json.read_text(encoding="utf-8"))
@@ -659,7 +669,7 @@ def test_cli_tune_bench_aborts_without_writing_when_unverified(
     monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: _moe_profile())
     monkeypatch.setattr("drove.cli.doctor.uses_sliding_window_attention", lambda *_a, **_kw: False)
 
-    monkeypatch.setenv("COLUMNS", "512")
+    monkeypatch.setenv("COLUMNS", "80")
     report = tmp_path / "report.json"
     result = _RUNNER.invoke(
         app,
@@ -682,6 +692,7 @@ def test_cli_tune_bench_aborts_without_writing_when_unverified(
     assert "/private/mmproj.gguf" not in raw + output
     data = json.loads(raw)
     assert not data["verified"]
+    assert data["baseline_settings"]["mmproj"] == str(model_dir / "mmproj.gguf")
     assert "muse-glimmer-1.5" in data["sweep_failures"]["threads"]
     failure = data["verification_failure"]
     if silent_retry:
@@ -695,7 +706,7 @@ def test_cli_tune_bench_aborts_without_writing_when_unverified(
             command = f"DROVE_MODELS_DIR='{models_dir}' {command}"
         for action in ("runtime managed", "--unset mmproj"):
             assert f"{command} {action}" in failure["hint"]
-            assert f"{command} {action}" in output
+            assert f"  {command} {action}" in result.output.splitlines()
     assert any("verification failed" in note for note in data["notes"])
 
 

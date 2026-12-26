@@ -37,8 +37,10 @@ class StartupDiagnosis:
 
     def for_model(self, model_name: str, *, drove_command: str = "drove") -> StartupDiagnosis:
         """Fill in the model and keep suggested commands on the caller's configuration."""
-        hint = self.hint.replace(MODEL, model_name)
-        return StartupDiagnosis(self.reason, hint.replace("'drove ", f"'{drove_command} "))
+        # Substitute in one pass so paths and model names are never reinterpreted.
+        values = {MODEL: model_name, "drove ": f"{drove_command} "}
+        hint = re.sub(r"<model>|\bdrove ", lambda m: values[m[0]], self.hint)
+        return StartupDiagnosis(self.reason, hint)
 
     def message(self, model_name: str) -> str:
         hint = self.for_model(model_name).hint
@@ -97,10 +99,10 @@ def _llama_projector(match: re.Match[str], *, local: bool) -> StartupDiagnosis:
     subject = f"projector type {token!r}" if token else "this model's projector type"
     if local:
         hint = (
-            "Update llama.cpp or, if your managed build supports this projector, select it with "
-            f"'drove models config {MODEL} runtime managed'. For text-only use, "
-            "disable mmproj where configured. For a model sidecar, run "
-            f"'drove models config {MODEL} --unset mmproj'."
+            "Update llama.cpp or select a compatible managed build for this model.\n"
+            f"  drove models config {MODEL} runtime managed\n"
+            "For text-only use, disable mmproj where configured. For a model sidecar, run\n"
+            f"  drove models config {MODEL} --unset mmproj"
         )
     else:
         hint = (
@@ -133,7 +135,6 @@ def _fixed(reason: str, hint: str) -> Callable[[re.Match[str]], StartupDiagnosis
 # specific causes come before broad ones such as memory or file errors.
 _SIGNATURES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], StartupDiagnosis]]] = [
     (re.compile(r"Model type (\S+?) not supported"), _mlx_model_type),
-    (re.compile(r"unknown model architecture: '([^'\n]*)'"), _llama_architecture),
     (re.compile(r"error: (?:invalid|unknown) argument: (\S+)"), _llama_argument),
     (
         re.compile(r"The 'mlx-lm' package is required|No module named '?mlx(?:_lm)?(?![\w.])"),
@@ -178,7 +179,7 @@ _SIGNATURES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], StartupDiagno
         _fixed(
             "the model files could not be read; they may be corrupt or truncated",
             f"Check the model and companion files ('drove models config {MODEL}'). "
-            "Download any damaged files again.",
+            "Move damaged files out of the model directory, then download the model again.",
         ),
     ),
 ]
@@ -186,6 +187,9 @@ _SIGNATURES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], StartupDiagno
 
 def match_startup_failure(stderr: str, *, local: bool = False) -> StartupDiagnosis | None:
     """Return a safe diagnosis only when the backend logged a known failure."""
+    # Disabling the projector cannot help when even text-only loading fails.
+    if match := re.search(r"unknown model architecture: '([^'\n]*)'", stderr):
+        return _llama_architecture(match)
     # Only the local benchmark knows which store a model-changing command should target.
     if match := re.search(r"unknown projector type:[ \t]*([^\r\n]*)", stderr):
         return _llama_projector(match, local=local)

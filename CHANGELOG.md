@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.61.0 (2026-12-26)
+
 ### Added
 
 - Added settings for categories and tools in [`/permissions`](docs/commands/chat-tools.md#edit-conversation-rules).

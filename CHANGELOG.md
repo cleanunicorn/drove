@@ -35,6 +35,7 @@
   [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
 - Kept the text of private config files unreadable to other users during a save.
+- Kept accented letters in `config.toml` intact when the system does not use UTF-8.
 
 ## v0.61.0 (2026-12-26)
 

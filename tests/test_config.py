@@ -7,6 +7,7 @@ import errno
 import os
 import resource
 import struct
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -638,17 +639,47 @@ def test_failed_migration_leaves_no_partial_config(tmp_path, monkeypatch) -> Non
     assert load_config(new).models_dir == Path("/data/models")  # The next run tries again.
 
 
-def test_config_that_is_not_a_file_is_never_replaced(tmp_path) -> None:
+@pytest.mark.parametrize("linked", [False, True])
+def test_config_that_is_not_a_file_is_never_replaced(tmp_path, linked) -> None:
     # As root, a new file in place of /dev/null would break the whole system.
-    device = tmp_path / "null"
+    device = path = tmp_path / "null"
     os.mkfifo(device)
+    if linked:
+        path = tmp_path / "config.toml"
+        path.symlink_to(device)
     reader = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        _write_config_file({"listen_port": 7000}, device)
+        _write_config_file({"listen_port": 7000}, path)
         assert os.read(reader, 100) == b"listen_port = 7000\n"
     finally:
         os.close(reader)
     assert device.is_fifo()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+def test_config_can_be_written_to_a_pipe() -> None:
+    reader, writer = os.pipe()
+    try:
+        _write_config_file({"listen_port": 7000}, Path(f"/proc/self/fd/{writer}"))
+        assert os.read(reader, 100) == b"listen_port = 7000\n"
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+def test_paths_survive_migration_and_saving_in_any_locale(tmp_path) -> None:
+    old = tmp_path / ".config/vllama/config.toml"
+    old.parent.mkdir(parents=True)
+    old.write_bytes('models_dir = "/data/modèles"\n'.encode())
+    code = (
+        "from drove.config import load_config, set_config_value; load_config();"
+        "set_config_value('listen_port', '7000'); print(ascii(str(load_config().models_dir)))"
+    )
+    # Python then reads text as ASCII unless told otherwise.
+    env = {"HOME": str(tmp_path), "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert done.stdout.splitlines()[-1:] == ["'/data/mod\\xe8les'"], done.stderr
+    assert "modèles".encode() in (tmp_path / ".config/drove/config.toml").read_bytes()
 
 
 def test_failed_config_write_names_the_config(tmp_path) -> None:

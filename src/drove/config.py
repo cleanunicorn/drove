@@ -400,7 +400,7 @@ def read_config_file(path: Path | None = None) -> dict[str, Any]:
     if not config_path.exists():
         return {}
     try:
-        return tomllib.loads(config_path.read_text())
+        return tomllib.loads(config_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(
             f"Config file {config_path} is not valid TOML: {exc}.",
@@ -600,6 +600,11 @@ def _write_config_file(data: dict[str, Any], config_path: Path) -> None:
 
 def _write_config_text(text: str, config_path: Path) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
+    if config_path.exists() and not config_path.is_file():
+        # A pipe such as /dev/stdout has no path to resolve, and root could replace
+        # /dev/null for the whole system.
+        config_path.write_bytes(text.encode())
+        return
     # Keep a config that is linked from elsewhere, such as a dotfiles repository.
     target = config_path.resolve() if config_path.is_symlink() else config_path
     if _replaceable(target):
@@ -622,8 +627,6 @@ def _replaceable(target: Path) -> bool:
         info = target.stat()
     except FileNotFoundError:
         return True
-    if not stat.S_ISREG(info.st_mode):
-        return False  # For example /dev/null, which root could replace for the whole system.
     folder = target.parent.stat()  # New files take the group of a setgid directory.
     group = folder.st_gid if folder.st_mode & stat.S_ISGID else os.getegid()
     ours = (info.st_uid, info.st_gid) == (os.geteuid(), group)
@@ -700,5 +703,5 @@ def _migrate_legacy_config(config_path: Path) -> None:
     if config_path.exists() or not LEGACY_CONFIG_PATH.exists():
         return
 
-    _write_config_text(LEGACY_CONFIG_PATH.read_text(), config_path)
+    _write_config_text(LEGACY_CONFIG_PATH.read_text(encoding="utf-8"), config_path)
     print(f"[drove] migrated config from {LEGACY_CONFIG_PATH} to {config_path}")

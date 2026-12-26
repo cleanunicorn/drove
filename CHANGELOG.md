@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- Fixed approval prompts that hid the end of a command after a long word, or
+  showed a path with a line break as part of a diff.
+- Fixed approval prompts on short terminals that offered **y** without showing the command.
+- Marked each further line of a command with `┆` in approval prompts, so that a second
+  command cannot look like part of the first.
+- Spelled out more invisible characters in approval prompts, such as blank letters.
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
 
 ## v0.61.0 (2026-12-26)

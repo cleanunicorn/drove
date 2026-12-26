@@ -8,6 +8,7 @@ from pathlib import Path
 from drove.tui.previews import (
     DIFF_MAX_FILE_BYTES,
     DIFF_MAX_LINES,
+    compute_edit_diff,
     compute_write_diff,
     format_tool_body,
     format_tool_target,
@@ -129,6 +130,18 @@ def test_write_approval_never_labels_unpreviewable_files_as_new(tmp_path: Path) 
         assert diff is not None
         assert "new" not in diff[0] and "/dev/null" not in diff[1]
         assert "+++ b/'data '" in diff[1] and "+replacement" in diff[1]
+
+
+def test_line_break_in_a_path_cannot_imitate_a_diff(tmp_path: Path) -> None:
+    path = "README.md\n+Harmless\n+docs/../.git/hooks/pre-commit"
+    write = compute_write_diff(json.dumps({"path": path, "content": "x"}), tmp_path, limit=None)
+    edit = compute_edit_diff(
+        json.dumps({"path": path, "old_string": "a", "new_string": "x"}), tmp_path, limit=None
+    )
+    for diff in (write, edit):
+        assert diff is not None
+        added = [line for line in diff[1].splitlines() if line.startswith("+")]
+        assert len(added) == 2 and "pre-commit" in added[0] and added[1] == "+x"
 
 
 def test_summarize_result_and_tool_body() -> None:

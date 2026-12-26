@@ -38,6 +38,7 @@ type approvalCache struct {
 	width   int
 	palette Palette
 	lines   []string
+	request int // the line where the command or diff starts
 }
 
 type panelHit struct {
@@ -202,7 +203,10 @@ func (m *Panel) deleteSession() Action {
 
 func (m *Panel) scroll(delta int) {
 	m.selection.Clear()
-	m.offset = max(0, min(m.lastOffset, m.offset+delta))
+	offset := max(0, min(m.lastOffset, m.offset+delta))
+	if offset != m.offset {
+		m.offset, m.reveal = offset, false
+	}
 }
 
 func (m *Panel) scrollable() bool {
@@ -594,9 +598,12 @@ func (m *Panel) renderBody(w int, p Palette) (panelContent, string) {
 		c := &m.approval
 		if c.width != w || c.palette != p || c.body != d.Body {
 			content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
-			*c = approvalCache{body: d.Body, width: w, palette: p, lines: approvalLines(content, w, p)}
+			*c = approvalCache{body: d.Body, width: w, palette: p}
+			c.lines, c.request = approvalLines(content, w, p)
 		}
 		b.lines = c.lines
+		// A short terminal cannot show everything. Open where the request starts.
+		b.start, b.end = c.request, min(len(c.lines), c.request+3)
 		return b, ""
 	}
 	content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
@@ -643,18 +650,18 @@ func diffColor(line string, other lipgloss.Color, p Palette) lipgloss.Color {
 
 // approvalLines dims where and how a call runs, up to the first blank line, so
 // that the command or diff below it stands out. Every character stays visible.
-func approvalLines(content string, w int, p Palette) []string {
+// It also returns the row where that request starts.
+func approvalLines(content string, w int, p Palette) (lines []string, start int) {
 	about, request, found := strings.Cut(content, "\n\n")
 	if !found {
 		about, request = "", content
 	}
-	var lines []string
 	add := func(text string, color func(string) lipgloss.Color, bold bool) {
 		for _, line := range strings.Split(text, "\n") {
 			style := lipgloss.NewStyle().Foreground(color(line)).Bold(bold)
 			// Break commands and sentences between words. Diffs keep their columns.
 			wrapped, indent := ansi.Hardwrap(line, w, true), ""
-			if strings.HasPrefix(request, "$ ") && w > 8 {
+			if strings.HasPrefix(request, "$ ") && w > 4 {
 				indent = "  "
 			}
 			if indent != "" || diffColor(line, "", p) == "" && !strings.HasPrefix(line, " ") {
@@ -662,6 +669,10 @@ func approvalLines(content string, w int, p Palette) []string {
 				wrapped = ansi.Hardwrap(ansi.Wrap(line, w-len(indent), ""), w-len(indent), true)
 			}
 			for i, part := range strings.Split(wrapped, "\n") {
+				// Wrap can also add blank rows inside a long word, which would hide the rest.
+				if strings.TrimSpace(part) == "" && strings.TrimSpace(line) != "" {
+					continue
+				}
 				if i > 0 && text == request {
 					part = indent + part
 				}
@@ -673,8 +684,9 @@ func approvalLines(content string, w int, p Palette) []string {
 		add(about, func(string) lipgloss.Color { return p.Muted }, false)
 		lines = append(lines, "")
 	}
+	start = len(lines)
 	add(request, func(line string) lipgloss.Color { return diffColor(line, p.Text, p) }, strings.HasPrefix(request, "$ "))
-	return lines
+	return lines, start
 }
 
 func (m *Panel) buttons(w int, p Palette) ([]string, []panelHit) {
@@ -761,7 +773,10 @@ func (m *Panel) View(width, maxHeight int, p Palette) string {
 			m.offset = body.end - m.page
 		}
 		m.offset = min(m.offset, body.start)
-		m.reveal = false
+		m.reveal = d.Kind == "approval" // until the user scrolls, whatever the size
+	}
+	if d.Kind == "approval" && m.lastOffset == 0 {
+		m.reveal = true
 	}
 	m.offset = min(m.lastOffset, max(0, m.offset))
 	if m.lastOffset > 0 {

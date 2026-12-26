@@ -15,8 +15,11 @@ including when you use a remote endpoint.
 ## Tool approvals
 
 Review the command, path or URL in the prompt above the composer. Scroll
-to see the full request. Drove spells out characters that can hide or
-reorder text and labels long gaps, for example `⟨U+202E⟩` and `⟨500 spaces⟩`.
+to see the full request. On a short terminal, the prompt opens at the command
+or diff. Scroll up for the directory and what a grant covers. A `┆` marks each
+further line of a command. Drove spells out characters that can hide or reorder
+text and labels long gaps, for example `⟨U+202E⟩`, `⟨900 × U+2800⟩` and
+`⟨500 spaces⟩`.
 
 For `write_file` and `edit_file`, the prompt shows the full unified diff
 against a regular UTF-8 file of up to 256 KiB in the workspace. If Drove

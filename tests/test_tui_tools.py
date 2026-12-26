@@ -871,7 +871,7 @@ async def test_shell_approval_shows_the_literal_command(tmp_path):
         dialog = app.frame()["Dialog"]
         assert dialog is not None
         assert "Session and always cover this exact command in ~/x." in dialog["Body"]
-        assert dialog["Body"].endswith("\n\n$ echo [red]⟨U+202E⟩\n  echo x")
+        assert dialog["Body"].endswith("\n\n$ echo [red]⟨U+202E⟩\n┆ echo x")
         await answer(app, dialog, "allow-session")
         assert choices == ["allow-session"] and app.frame()["Dialog"] is None
 

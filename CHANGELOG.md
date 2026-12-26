@@ -4,11 +4,13 @@
 
 ### Fixed
 
-- Fixed “Context size has been exceeded” bypassing
-  [automatic compaction](docs/commands/chat-controls.md#automatic-compaction)
-  in terminal chat, headless chat and ACP. If the summary fails, Drove now
-  tries to shorten older tool results before retrying once. Successful
-  retries no longer save the unfinished draft alongside the final answer.
+- Fixed [automatic compaction](docs/commands/chat-controls.md#automatic-compaction)
+  when the server reported “Context size has been exceeded” in terminal
+  chat, headless chat and ACP. Drove now tries to shorten older tool results
+  if a summary fails and discards the unfinished draft before retrying once.
+- Prevented interrupted summaries from replacing the conversation.
+- Fixed `/undo` leaving tool results shortened after overflow recovery,
+  including after resuming a saved chat.
 
 ## v0.61.0 (2026-12-26)
 

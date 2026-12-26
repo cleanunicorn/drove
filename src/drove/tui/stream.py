@@ -27,7 +27,7 @@ class ContextOverflowError(RuntimeError):
 
 # Error markers for a request longer than the context: llama-server's error type and
 # message, and the OpenAI-compatible error code and message.
-_OVERFLOW_TYPES = frozenset({"exceed_context_size_error", "context_length_exceeded"})
+_OVERFLOW_TYPES = ("exceed_context_size_error", "context_length_exceeded")
 _OVERFLOW_PHRASES = (
     "exceeds the available context size",
     "context size has been exceeded",
@@ -35,15 +35,19 @@ _OVERFLOW_PHRASES = (
 )
 
 
-def _is_context_overflow(body: bytes | str) -> bool:
+def _error_payload(body: bytes | str) -> object:
+    """Explicit SSE errors can carry plain text instead of JSON."""
     try:
-        data = json.loads(body)
+        return json.loads(body)
     except ValueError, UnicodeDecodeError:
-        return False
-    if not isinstance(data, dict):
-        return False
+        return body
+
+
+def _is_context_overflow(data: object) -> bool:
     # An SSE error can be a bare error object, an envelope or a string in "error".
-    error = data.get("error", data)
+    error = data.get("error") if isinstance(data, dict) else None
+    if error is None:  # Some servers include a null error alongside the message.
+        error = data
     if isinstance(error, dict):
         if error.get("type") in _OVERFLOW_TYPES or error.get("code") in _OVERFLOW_TYPES:
             return True
@@ -59,10 +63,7 @@ _SELF_EXPLAINED = ("Model '", "invalid model config for ")
 
 def _http_error(status: int, body: bytes) -> str:
     """Extract known proxy/OpenAI messages without exposing a raw response envelope."""
-    try:
-        data = json.loads(body)
-    except ValueError, UnicodeDecodeError:
-        data = None
+    data = _error_payload(body)
     message = ""
     if isinstance(data, dict):
         error = data.get("error")
@@ -182,7 +183,7 @@ async def stream_chat_events(
             if resp.status_code != 200:
                 body = await resp.aread()
                 message = _http_error(resp.status_code, body)
-                if _is_context_overflow(body):
+                if _is_context_overflow(_error_payload(body)):
                     raise ContextOverflowError(message)
                 raise RuntimeError(message)
             # Some providers send [DONE] even after reporting a failure.
@@ -195,23 +196,27 @@ async def stream_chat_events(
                     continue
                 if line.startswith("event:"):
                     error_event = line[6:].strip() == "error"
-                if report_completion and (error_event or line.startswith("error:")):
+                error_line = line.startswith("error:")
+                explicit_error = error_event or error_line
+                if report_completion and explicit_error:
                     failed = True
-                # With "event: error", the data may carry just a message or code.
-                if line.startswith(("error:", "data:")) and (error_event or "error" in line):
-                    payload_text = line.split(":", 1)[1].strip()
-                    if _is_context_overflow(payload_text):
-                        raise ContextOverflowError(
-                            "Request failed: the conversation exceeds the model's context."
-                        )
-                if not line.startswith("data:"):
+                if not error_line and not line.startswith("data:"):
                     continue
-                data = line[5:].strip()
-                if data == "[DONE]":
+                data = line.partition(":")[2].strip()
+                if not error_line and data == "[DONE]":
                     finished = ended = True
                     break
                 try:
-                    obj = json.loads(data)
+                    obj = _error_payload(data) if explicit_error else json.loads(data)
+                    # Check the envelope, never text inside an assistant delta.
+                    envelope = isinstance(obj, dict) and ("error" in obj or "choices" not in obj)
+                    if (explicit_error or envelope) and _is_context_overflow(obj):
+                        raise ContextOverflowError(
+                            "Request failed: the conversation exceeds the model's context."
+                        )
+                    if error_line or not isinstance(obj, dict):
+                        failed = True
+                        continue
                     if obj.get("error") is not None:
                         raise RuntimeError(_stream_error(obj["error"]))
                     if report_completion and obj.get("type") == "error":

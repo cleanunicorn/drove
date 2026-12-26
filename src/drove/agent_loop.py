@@ -713,14 +713,20 @@ class AgentLoop:
 
     @staticmethod
     async def collect_summary(events: Any, set_context: Callable[[int], None]) -> str:
+        """Only a cleanly completed, tool-free response may replace live history."""
         chunks: list[str] = []
+        complete = False
         async for event in events:
             if event["kind"] == "context_length":
                 set_context(event["context_length"])
-            elif event["kind"] == "stop_reason":
+            elif event["kind"] == "done":
+                complete = True
+            elif event["kind"] in {"error", "stop_reason", "tool_call"}:
                 raise ValueError("The model could not finish the summary.")
             elif event["kind"] == "content":
                 chunks.append(event["chunk"])
+        if not complete:
+            raise ValueError("The summary stream ended without confirming completion.")
         return "".join(chunks).strip()
 
     async def _summarise(self, span: slice) -> str:
@@ -732,6 +738,7 @@ class AgentLoop:
             messages=summary_request(self.history, span),
             api_key=self.run.api_key,
             tools=False,
+            report_completion=True,
             **({"request_options": options} if options else {}),
         )
         async with aclosing(stream) as events:
@@ -741,6 +748,7 @@ class AgentLoop:
 
     def _archive(self, result: Compaction) -> int:
         self.history = result.history
+        self.session.messages = self.history
         self.session.record_compaction(result.kind, result.archived, result.summary)
         self.last_usage = {}
         self.session.context_tokens = None

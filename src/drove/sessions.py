@@ -388,7 +388,7 @@ class Session:
         self.model = model
         self.id = session_id
         self.messages = messages
-        # One record per /compact: {"kind", "at", "messages"[, "summary"]}, oldest first.
+        # One record per compaction, oldest first.
         # "messages" holds the originals the compaction removed from (or stubbed in) the
         # live history, so the full conversation stays on disk.
         self.compactions = compactions if compactions is not None else []
@@ -410,14 +410,18 @@ class Session:
     def record_compaction(
         self, kind: CompactionKind, archived: list[dict[str, Any]], summary: str | None
     ) -> None:
-        self.compactions.append(
-            {
-                "kind": kind,
-                "at": datetime.now().isoformat(timespec="seconds"),
-                "messages": archived,
-                **({"summary": summary} if summary is not None else {}),
-            }
-        )
+        record: dict[str, Any] = {
+            "kind": kind,
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "messages": archived,
+        }
+        if summary is not None:
+            record["summary"] = summary
+        if kind == "tools":
+            # Tool compaction changes no message positions. /undo can compare this
+            # boundary with the target prompt once later summaries are reversed.
+            record["history_length"] = len(self.messages)
+        self.compactions.append(record)
 
     def _all_messages(self) -> Iterator[dict[str, Any]]:
         """Archived then live messages: compactions archive the oldest turns first.
@@ -767,6 +771,8 @@ def _check_compaction(record: Any) -> None:
         raise ValueError(f"each compaction needs a 'kind' from {sorted(_COMPACTION_KINDS)}")
     _optional_str(record, "at")
     _optional_str(record, "summary")
+    if "history_length" in record and _optional_count(record, "history_length") is None:
+        raise ValueError("compaction 'history_length' must be a non-negative integer")
     messages = record.get("messages")
     if not isinstance(messages, list):
         raise ValueError("each compaction needs a 'messages' list")

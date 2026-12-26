@@ -321,13 +321,18 @@ to reduce what goes into the next request.
   older results with placeholders when that shortens them, skipping results
   already masked. It keeps the other messages and makes no model request.
 
+Before replacing history, Drove waits for the server to confirm that the
+summary finished. It rejects a partial summary if the stream ends early,
+reports an error or contains a tool call.
+
 Drove archives replaced content in the session's `compactions` records.
 The picker retains the original title and message count. Earlier messages
 remain on screen until reload. Wait for any reply to finish or stop before
 running `/compact`. While the summary runs, new messages queue. **Esc**
 cancels compaction. A failed or empty summary leaves the conversation
 unchanged and pauses the queue. [`/undo`](./chat-tools.md#undo-file-changes-undo-and-diff)
-also reverses compactions since the turn being undone.
+also reverses summaries and restores tool results shortened since the turn
+being undone. Earlier compactions stay in effect.
 
 ### Automatic compaction
 
@@ -356,11 +361,12 @@ requests a summary.
   turn or a successful overflow recovery. Pressing **Esc** during a summary
   stops the reply without changing the history.
 - **After a reply**, Drove checks again before sending any queued message.
-- **If the server reports a context overflow**, even mid-stream or without
-  usage counts, Drove tries to summarize the conversation including the
-  latest tool results. If the summary fails or comes back empty, Drove
-  tries `/compact tools` locally. The saved session keeps the original
-  results.
+- **If the server reports a context overflow** in an HTTP response or a
+  streamed error, Drove tries to summarize the conversation including the
+  latest tool results. Drove can recognize an overflow by its error code
+  or message even without usage counts. If the summary fails, ends early
+  or comes back empty, Drove tries `/compact tools` locally. The saved
+  session keeps the original results.
 
 After either recovery succeeds, Drove keeps your current message, discards
 the unfinished draft and retries the model request once. Completed tools

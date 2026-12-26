@@ -170,7 +170,7 @@ always take precedence.
 | `/permissions` | `/perms` | Set [tool approvals](./chat-tools.md#edit-conversation-rules) for this conversation or save defaults for new ones. |
 | `/skills` | | List [skills](./chat-controls.md#custom-commands-and-skills). Use `/<skill> [args]` to invoke one. |
 | `/diff [all]` | `/changes` | Inspect changes since the last message or the first snapshot. |
-| `/undo [N]` | `/rewind` | Rewind one or more turns and [restore snapshotted files](./chat-tools.md#undo-file-changes-undo-and-diff) when possible. |
+| `/undo [N]` | `/rewind` | Rewind one or more turns, reverse their [compactions](./chat-controls.md#compacting-the-context) and [restore snapshotted files](./chat-tools.md#undo-file-changes-undo-and-diff) when possible. |
 | `/shell [close]` | | Open, resume or close an [interactive Bash shell](./chat-tools.md#interactive-shell). **Ctrl+]** switches between Bash and chat. |
 
 | Controls | Aliases | Action |

@@ -260,7 +260,9 @@ Checkpoints** to review changes or prepare a rewind.
 - `/undo` rewinds one turn, or use `/undo N` to rewind N turns at once. The
   earliest rewound prompt returns to the composer with its images, excluding
   any shared `!` output. Wait for active tools or replies to finish first.
-  Queued follow-ups are kept.
+  Queued follow-ups are kept. Drove restores tool results shortened during
+  the rewound turns, including after you resume the session. Older sessions
+  that lack a record of when results were shortened may keep placeholders.
 - With a matching snapshot, `/undo` also restores changed or deleted files
   and removes new ones. **This includes changes by you or other processes**
   since the snapshot. Review `/diff` first.

@@ -1906,24 +1906,25 @@ class ChatApp:
         if count > available:
             await self._show_note(f"Only {available} message(s) in this conversation to undo.")
             return
-        # A message a summary replaced comes back first: compactions are undone, newest
-        # first, until it is live again (not a restated copy).
+        # Undo newest first until the original prompt is live and no tool outputs
+        # shortened since that prompt remain. Older tool archives lack a boundary.
         history, compactions = list(self._history), list(self._session.compactions)
-        users = [
-            i
-            for i, msg in enumerate(history)
-            if msg["role"] == "user" and not msg.get("automated_check")
-        ]
-        while compactions and (count > len(users) or history[users[-count]].get(RESTATED)):
-            record = compactions.pop()
-            previous = next((r["summary"] for r in reversed(compactions) if "summary" in r), None)
-            history = revert_compaction(history, record, previous)
+        while True:
             users = [
                 i
                 for i, msg in enumerate(history)
                 if msg["role"] == "user" and not msg.get("automated_check")
             ]
-        index = users[-count]
+            if count <= len(users):
+                index = users[-count]
+                if not compactions or (
+                    not history[index].get(RESTATED)
+                    and compactions[-1].get("history_length", 0) <= index
+                ):
+                    break
+            record = compactions.pop()
+            previous = next((r["summary"] for r in reversed(compactions) if "summary" in r), None)
+            history = revert_compaction(history, record, previous)
         message = history[index]
         snapshot_id = message.get("snapshot")
         files = self._snapshot_off_reason()

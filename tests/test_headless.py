@@ -648,10 +648,14 @@ def _compacting_run(tmp_path: Path, stream: FakeStream, *, auto: bool = True):
     return code, _events(stdout.getvalue()), stderr.getvalue()
 
 
+def _summary(text: str) -> Script:
+    return [*_text(text), {"kind": "done"}]
+
+
 def test_headless_compacts_past_the_threshold(tmp_path: Path) -> None:
     low = {"prompt_tokens": 90, "completion_tokens": 10}
     high = {"prompt_tokens": 890, "completion_tokens": 10}
-    stream = FakeStream(_tool("c1", low), _tool("c2", high), _text("gist"), _text("done"))
+    stream = FakeStream(_tool("c1", low), _tool("c2", high), _summary("gist"), _text("done"))
     code, events, _ = _compacting_run(tmp_path, stream)
     assert code == 0
     summary_request, resent = stream.requests[2], stream.requests[3]
@@ -682,7 +686,7 @@ def test_headless_compacts_and_resends_an_overflowing_request(tmp_path: Path) ->
     stream = FakeStream(
         _tool("c1", low),
         ContextOverflowError("Request failed (HTTP 400): too long."),
-        _text("gist"),
+        _summary("gist"),
         _text("done"),
     )
     code, events, _ = _compacting_run(tmp_path, stream)
@@ -692,8 +696,9 @@ def test_headless_compacts_and_resends_an_overflowing_request(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("earlier_failure", [False, True])
+@pytest.mark.parametrize("summary", [_summary(""), _text("fragment")], ids=["empty", "early-eof"])
 def test_headless_overflow_drops_old_outputs_then_resumes_threshold_checks(
-    tmp_path: Path, earlier_failure: bool
+    tmp_path: Path, earlier_failure: bool, summary: Script
 ) -> None:
     from drove.compaction import TOOL_OUTPUT_DROPPED
     from drove.tui.stream import ContextOverflowError
@@ -703,11 +708,11 @@ def test_headless_overflow_drops_old_outputs_then_resumes_threshold_checks(
         _tool("c1", {}),
         _tool("c2", {}),
         _tool("c3", high if earlier_failure else {}),
-        *([_text()] if earlier_failure else []),
+        *([_summary("")] if earlier_failure else []),
         ContextOverflowError("too long"),
-        _text(),  # The forced summary is empty.
+        summary,
         _tool("c4", high),
-        _text("gist"),  # The next tool batch reaches the normal threshold.
+        _summary("gist"),  # The next tool batch reaches the normal threshold.
         _text("done"),
     )
     code, events, stderr = _compacting_run(tmp_path, stream)

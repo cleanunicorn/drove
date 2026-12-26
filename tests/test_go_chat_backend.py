@@ -354,6 +354,7 @@ async def test_compaction_keeps_displayed_history_and_saves_summary(running, mon
     async def summary(messages, model=None):
         assert "question 0" in json.dumps(messages)
         yield {"kind": "content", "chunk": "short summary"}
+        yield {"kind": "done"}
 
     async with running(session=session) as chat:
         monkeypatch.setattr(chat, "_stream_summary", summary)

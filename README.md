@@ -23,8 +23,8 @@ drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon
 ## Quickstart
 
 On **Linux or macOS**, start with Git, Make and `curl`. Setup installs
-Python 3.14 and uv, and offers to install **Go 1.25+** locally for
-`drove chat`. If it can't find a working `llama-server`, **press Enter
+Python 3.14 and uv. It offers to install **Go 1.25+** if the chat client
+needs a local build. If it can't find a working `llama-server`, **press Enter
 to install it** for the starter GGUF model. Already have Drove?
 [Install just llama-server](#install-llama-server).
 
@@ -194,11 +194,13 @@ recording. See [retention and redaction](./docs/configuration.md#request-log-ret
 
 ## Installation
 
-Interactive `drove chat` uses the [Go chat interface](./go/chat/README.md) and
-requires **Go 1.25 or newer** locally. During `make install`, drove builds the
-client automatically when Go is present, or asks if you want to install Go now
-(you can also run `make install-go` later). The [Go chat guide](./docs/go-migration.md)
-explains upgrading, resuming sessions, and managing a standalone client.
+Interactive `drove chat` uses the [Go chat interface](./go/chat/README.md).
+Tagged releases ship prebuilt binaries for Linux and macOS. Drove checks
+the source digest and SHA-256 checksum before caching a download. If no
+matching binary is available, Drove can compile the bundled sources locally
+with **Go 1.25 or newer**. The [Go chat guide](./docs/go-migration.md)
+explains prebuilt binaries, upgrading, resuming sessions, and managing a
+standalone client.
 
 ### Install llama-server
 
@@ -255,8 +257,8 @@ drove serve --host 127.0.0.1 # then, in a second terminal: drove chat
 - `make install` bootstraps `uv` if missing, installs `drove` into an isolated
   `uv` tool environment (your system Python is untouched) with speech-to-text and
   Apple Silicon MLX extras (`make install DROVE_EXTRAS=` for a minimal text-only install),
-  and builds the Go chat client (prompting to install Go 1.25+ if missing; run
-  `make install-go` anytime).
+  and downloads or builds the chat client. Use `make install-go` to install or
+  upgrade the compiler separately.
 - `make install-llama` keeps a working installation. Use `LLAMA_FORCE=1` to
   upgrade or `LLAMA_BACKEND=cuda|rocm|vulkan|cpu` to select a Linux build.
 - Already have `.gguf` files? Run `drove config models_dir /path/to/models`

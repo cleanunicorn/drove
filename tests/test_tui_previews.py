@@ -5,15 +5,23 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from drove.tools import TOOL_DEFINITIONS
 from drove.tui.previews import (
     DIFF_MAX_FILE_BYTES,
     DIFF_MAX_LINES,
+    TOOL_HELP,
+    compute_edit_diff,
     compute_write_diff,
     format_tool_body,
     format_tool_target,
     shell_details,
     summarize_result,
 )
+
+
+def test_each_builtin_has_a_transcript_explanation() -> None:
+    assert set(TOOL_HELP) == {tool["function"]["name"] for tool in TOOL_DEFINITIONS}
+    assert all(text.strip() for text in TOOL_HELP.values())
 
 
 def test_shell_details_only_shows_timeout_for_reuse() -> None:
@@ -62,6 +70,12 @@ def test_format_tool_target_summarizes_each_builtin_tool() -> None:
     assert (
         format_tool_target("fetch_url", json.dumps({"url": "https://example.com/api"}))
         == "https://example.com/api"
+    )
+    assert format_tool_target("search_files", '{"name_pattern":"*.py"}') == "*.py"
+    assert format_tool_target("check_background_task", '{"task_id":"a","wait":2}') == "a · wait 2s"
+    assert (
+        format_tool_target("read_tool_output", '{"output_id":"abc","query":"failed","end_line":12}')
+        == "“failed” in abc:L1-12"
     )
     # Incomplete or non-JSON arguments remain literal previews.
     assert format_tool_target("read_file", '{"path": ') == '{"path":'
@@ -131,7 +145,26 @@ def test_write_approval_never_labels_unpreviewable_files_as_new(tmp_path: Path) 
         assert "+++ b/'data '" in diff[1] and "+replacement" in diff[1]
 
 
+def test_line_break_in_a_path_cannot_imitate_a_diff(tmp_path: Path) -> None:
+    path = "README.md\n+Harmless\n+docs/../.git/hooks/pre-commit"
+    write = compute_write_diff(json.dumps({"path": path, "content": "x"}), tmp_path, limit=None)
+    edit = compute_edit_diff(
+        json.dumps({"path": path, "old_string": "a", "new_string": "x"}), tmp_path, limit=None
+    )
+    for diff in (write, edit):
+        assert diff is not None
+        added = [line for line in diff[1].splitlines() if line.startswith("+")]
+        assert len(added) == 2 and "pre-commit" in added[0] and added[1] == "+x"
+
+
 def test_summarize_result_and_tool_body() -> None:
+    assert summarize_result("read_file", "1| a\n2| b\n[total lines: 2]") == "2 lines"
+    assert summarize_result("read_file", "1| a\u2028b\n[total lines: 1]") == "1 line"
+    cut = "1| start\n… [output truncated][total lines: 1]"
+    assert summarize_result("read_file", cut) == "truncated"
+    assert summarize_result("read_tool_output", "2| b") == "1 excerpt"
+    assert summarize_result("read_tool_output", "1:123| a\n3| b") == "2 excerpts"
+    assert summarize_result("read_tool_output", "Error: bad ID") == "Error: bad ID"
     shell_out = "STDOUT:\n3 passed in 0.42s\n\nReturn code: 0"
     assert summarize_result("shell_execute", shell_out) == "exit 0 · 3 passed in 0.42s"
     assert (

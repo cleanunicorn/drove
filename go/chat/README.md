@@ -3,7 +3,7 @@
 [Go chat guide](../../docs/go-migration.md) · [CLI reference](../../docs/commands/chat.md#go-chat-frontend) · [Chat controls](../../docs/commands/chat.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
 The Go frontend powers interactive `drove chat` and its startup model picker on
-Linux and macOS, and requires **Go 1.25 or newer** locally. The same binary
+Linux and macOS. Only source builds require **Go 1.25 or newer**. The same binary
 also provides the `drove observe` request browser (`drove-chat observe`) and
 the download quantization picker (`drove-chat pick`); see
 [the Go guide](../../docs/go-migration.md#request-browser-and-download-picker).
@@ -22,15 +22,16 @@ frontend and never requires or builds the client.
 
 ## Build and install
 
-`make install` checks for Go 1.25 or newer, offers to install it if missing,
-and builds the frontend from the sources included in the Python package. You
-can also install or upgrade Go separately with `make install-go`. Direct uv
-installs, upgrades and editable checkouts build the client on the first
+`make install` tries a [matching prebuilt client](../../docs/go-migration.md#prebuilt-binaries-and-go-requirement)
+before compiling the sources included in the Python package. If a local build
+needs Go, setup offers to install it. You can also install or upgrade Go with
+`make install-go`. Direct uv installs and upgrades prepare the client on the first
 interactive launch if needed. The first build may download Go dependencies.
 The executable is cached under `~/.cache/drove/chat/` by platform and source
 revision.
 
-If Go 1.25+ is missing or the build fails, `drove chat` exits with instructions
+If no client is available and Go 1.25+ is missing or the build fails,
+`drove chat` exits with instructions
 to run `make install-go` (or install from https://go.dev/dl/).
 
 To test a specific build from a checkout without installing it, run
@@ -55,7 +56,7 @@ executable because it receives the conversation and handles tool approvals.
 | Recall | **↑** and **↓** at the first and last lines recall messages. **↑** in an empty composer takes back the latest queued message. **Ctrl+R** searches history. |
 | Navigate | **PgUp/PgDn** scroll. **Ctrl+End** follows output. **Alt+↑/↓** jumps between your messages. **Alt+←/→** selects a failed command. |
 | Find and copy | **Ctrl+F** opens search. **Tab** moves focus. On a focused message **Ctrl+Y** copies text and **Ctrl+B** opens the code picker. |
-| Inspect | **F1** shows help. **F2** toggles the side pane at 120 columns or wider and opens stats on smaller terminals. **Ctrl+O** toggles tool output. **Ctrl+]** switches to Bash and back. |
+| Inspect | **F1** shows help. **F2** toggles the side pane at 120 columns or wider and opens stats on smaller terminals. Click a tool row or **[?]** to see its [purpose, arguments and output](../../docs/commands/chat-tools.md#inspect-tool-output). **Ctrl+O** toggles all tool rows. **Ctrl+]** switches to Bash and back. |
 | Change model | Type `/model` and filter. **Enter** continues the conversation. **Ctrl+N** starts a fresh one. |
 | Manage sessions | Type `/sessions` and filter. **Ctrl+T** switches directory scope. **Ctrl+R** renames. **Ctrl+X** twice deletes the selected conversation. |
 | Change theme | Type `/theme` and use **↑/↓** to preview. **Enter** saves and **Esc** restores the original. |

@@ -54,6 +54,10 @@ Switch models in the client. Prompts can include text, images and embedded
 text resources. Drove streams replies, thinking and tool activity, plus
 context usage when token counts and the context limit are available.
 
+The client receives the captured tool output in the tool update. For large
+results the model receives a [preview and an output ID](./chat-tools.md#what-the-model-receives).
+It can query the saved text with `read_tool_output`, including in plan mode.
+
 Sessions live under `sessions_dir`. To reopen one, the client supplies its
 full session ID and original working directory. The saved model must still
 be available on the configured endpoint. `session/resume` continues silently
@@ -65,9 +69,10 @@ checks each against the saved session only if it recorded that value. If the
 session lacks an endpoint, ACP can send prior messages to the configured
 endpoint without asking for confirmation.
 
-Stopping a running shell command preserves partial output. Background jobs
-can run between replies. `session/cancel` stops that session's jobs even
-while idle, as does closing the session.
+Drove [discards pending tool calls](./chat-tools.md#tool-progress-and-recovery)
+if the response stream fails. Stopping a running shell command preserves
+partial output. Background jobs can run between replies. `session/cancel`
+stops that session's jobs even while idle, as does closing the session.
 
 ## Slash commands in ACP
 
@@ -78,7 +83,7 @@ that session.
 | --- | --- |
 | `/help` | List built-ins, enabled commands and skills. |
 | `/info` | Show the active model, session ID, directory, endpoint, context usage, planning mode and compaction setting. |
-| `/compact` | Ask the model for a summary. Drove archives the original messages and uses the summary for subsequent turns. |
+| `/compact` | Ask the model for a summary. Drove archives the original messages only after the summary finishes. An interrupted summary leaves the conversation unchanged. |
 | `/compact tools` | Drop older tool output from context locally, keeping the two most recent results. |
 | `/autocompact` | Show the current setting. Pass `on`, `off` or a threshold such as `75%` to change it. |
 | `/effort` | Show reasoning effort. Pass `low`, `medium`, `high` or `off` to change it. |
@@ -93,9 +98,15 @@ The aliases `/status`, `/perms`, `/think`, `/name` and `/h` also work.
 `/?` reaches the model as text. Use a second slash to send a literal command,
 for example `//info`.
 
-Auto-compaction and per-model reasoning choices share the terminal chat
-configuration. Turning thinking off suppresses the effort setting until
-thinking is enabled again. The client controls how visible thoughts are folded.
+ACP shares the terminal's [automatic compaction](./chat-controls.md#automatic-compaction)
+settings. If an overflow summary fails, Drove tries to shorten older tool
+results before retrying. An unresolved context overflow returns the
+`max_tokens` stop reason. ACP also returns `max_tokens` when the model
+reaches its output limit. That stop alone does not trigger a retry.
+
+Per-model reasoning settings also apply in both clients. Turning thinking
+off suppresses the effort setting until thinking is enabled again. The
+client controls how visible thoughts are folded.
 
 Drove discovers user commands in `commands/*.md` and skills in
 `skills/<name>/SKILL.md` beside the config file. Project commands under

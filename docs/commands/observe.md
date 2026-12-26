@@ -58,9 +58,9 @@ headers and bodies. New searches supersede older ones. Details reflect
 the page snapshot, so refresh to pick up changed files. Unreadable records
 are skipped but may still count toward the unfiltered total.
 
-The terminal browser uses `tui_theme` and prefers the Go chat client.
-If the client is unavailable it can fall back to Python. Set
-`DROVE_OBSERVE_IMPL=python` or `DROVE_OBSERVE_IMPL=go` to select one.
+The terminal browser uses `tui_theme` and runs in the Go chat client
+(`drove-chat`). Use [`drove observe web`](#drove-observe-web) when running
+without an interactive terminal or Go client.
 See [request browser and download picker](../go-migration.md#request-browser-and-download-picker).
 
 ## `drove observe web`

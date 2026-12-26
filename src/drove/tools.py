@@ -42,6 +42,7 @@ from drove.tool_policy import (
     normalize_command,
     split_leading_cd,
     url_port,
+    valid_path,
 )
 from drove.tools_edit import (
     _format_edit_diff as _format_edit_diff,
@@ -55,6 +56,8 @@ from drove.tools_edit import (
 from drove.tools_edit import (
     parse_edit_specs as parse_edit_specs,
 )
+
+OUTPUT_QUERY_LIMIT = 512
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -90,6 +93,48 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_tool_output",
+            "description": (
+                "Search or select lines from a large tool result in this conversation."
+                " Use the output_id from its preview. Request only the missing evidence"
+                " with query or a narrow range. This never repeats the original action."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "output_id": {
+                        "type": "string",
+                        "description": "ID shown in the tool result preview.",
+                    },
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": OUTPUT_QUERY_LIMIT,
+                        "description": "Find literal, case-sensitive matches with nearby text.",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "First output line, counting headers (1-based, default 1).",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Last output line, inclusive (default last line).",
+                    },
+                    "start_column": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "First character on start_line for long lines (1-based).",
+                    },
+                },
+                "required": ["output_id"],
             },
         },
     },
@@ -395,20 +440,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
-EXPLORE_READ_TOOL_NAMES = frozenset({"read_file", "list_files", "search_files"})
+# Reading a captured result can run alongside file reads, but never grants filesystem access.
+READ_ONLY_TOOLS = READ_TOOLS | {"read_tool_output"}
+EXPLORE_READ_TOOL_NAMES = frozenset({"read_file", "list_files", "search_files", "read_tool_output"})
 EXPLORE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     d for d in TOOL_DEFINITIONS if d["function"]["name"] in EXPLORE_READ_TOOL_NAMES
 ]
 PLAN_MODE_BLOCKED_TOOLS = frozenset({"write_file", "edit_file", "shell_execute"})
 PLAN_MODE_NOTE = (
     "[Plan mode active — read-only] Explore the codebase using read_file, search_files,"
-    " list_files, explore_codebase, and todo_write, then present a concrete step-by-step plan."
+    " list_files, read_tool_output, explore_codebase, and todo_write, then present a concrete"
+    " step-by-step plan."
     " Do NOT call write_file, edit_file, or shell_execute until plan mode is turned off."
 )
 PLAN_MODE_DENIED = (
     "Error: Plan mode is active (read-only). File edits and shell commands are disabled; use"
-    " read_file, search_files, list_files, explore_codebase, or todo_write to design the plan,"
-    " or ask the user to run /plan off to implement."
+    " read_file, search_files, list_files, read_tool_output, explore_codebase, or todo_write"
+    " to plan, or ask the user to run /plan off to implement."
 )
 
 
@@ -479,7 +527,7 @@ _fetch_transport: httpx.BaseTransport | None = None
 
 
 class ToolFailure(str):
-    """A tool result that reports a failure; its text is sent to the model unchanged."""
+    """A tool result that reports a failure, even when its text needs a preview."""
 
 
 class ToolBusy(ToolFailure):
@@ -535,7 +583,7 @@ class ToolLoopGuard:
     MAX_CONSECUTIVE_BUSY = 5
     #: Tools whose consecutive byte-identical repeats are a loop worth breaking, even
     #: when every call succeeds: reads, repeated shell probes and repeated searches.
-    CONSECUTIVE_LOOP_TOOLS = READ_TOOLS | {"shell_execute"}
+    CONSECUTIVE_LOOP_TOOLS = READ_ONLY_TOOLS | {"shell_execute"}
 
     def __init__(self) -> None:
         self._failures: dict[tuple[str, str], int] = {}
@@ -581,7 +629,7 @@ class ToolLoopGuard:
                 " identical arguments and the same result. Use the result already in context or"
                 " change your approach."
             )
-        if name in READ_TOOLS:
+        if name in READ_ONLY_TOOLS:
             reads = self._read_counts.get(sig, 0)
             if reads >= self.MAX_REPEAT_READS:
                 return ToolFailure(
@@ -626,7 +674,7 @@ class ToolLoopGuard:
             self._failures[sig] = self._failures.get(sig, 0) + 1
         else:
             self._failures.pop(sig, None)
-            if name in READ_TOOLS:
+            if name in READ_ONLY_TOOLS:
                 self._read_counts[sig] = self._read_counts.get(sig, 0) + 1
             elif name in {"write_file", "edit_file", "shell_execute"}:
                 self._failures.clear()
@@ -726,6 +774,8 @@ def _dispatch(
             return _check_background_task(args, context)
         elif name == "todo_write":
             return _todo_write(args, context)
+        elif name == "read_tool_output":
+            return ToolFailure("Error: read_tool_output requires an active chat session")
         elif name == "explore_codebase":
             validated = validate_explore_args(arguments, context)
             if isinstance(validated, ToolFailure):
@@ -735,6 +785,8 @@ def _dispatch(
             return ToolFailure(f"Error: unknown tool '{name}'")
     except _Refused as refusal:
         return ToolFailure(str(refusal))
+    except UnicodeEncodeError:  # Half of a surrogate pair, such as "\\ud83d" in the JSON.
+        return ToolFailure("Error: arguments must be valid Unicode")
 
 
 def _mark_truncated(text: str) -> str:
@@ -748,7 +800,16 @@ def _path_arg(args: dict[str, Any], context: ToolContext, default: str) -> Path:
         raise _Refused("Error: path must be a string")
     if "\x00" in value:
         raise _Refused("Error: path must not contain NUL bytes")
-    return join_tool_path(value, context.cwd)
+    if not valid_path(value):
+        raise _Refused("Error: path must be valid Unicode")
+    return _expanded(value, context.cwd)
+
+
+def _expanded(value: str, cwd: Path) -> Path:
+    try:
+        return join_tool_path(value, cwd)
+    except RuntimeError:  # An unknown user, or no home directory at all.
+        raise _Refused(f"Error: no home directory for {value}") from None
 
 
 def _count_arg(args: dict[str, Any], key: str, default: int) -> int:
@@ -940,7 +1001,7 @@ def resolve_edited_path(name: str, arguments: str, cwd: Path) -> Path | None:
         return None
     try:
         return join_tool_path(args["path"], cwd).resolve()
-    except OSError, RuntimeError:
+    except OSError, RuntimeError, ValueError:
         return None
 
 
@@ -1161,7 +1222,9 @@ def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
         raise _Refused("Error: workdir must be a non-empty string")
     if "\x00" in raw:
         raise _Refused("Error: workdir must not contain NUL bytes")
-    target = join_tool_path(raw, context.cwd)
+    if not valid_path(raw):
+        raise _Refused("Error: workdir must be valid Unicode")
+    target = _expanded(raw, context.cwd)
     if not target.exists():
         raise _Refused(f"Error: workdir not found: {target}")
     if not target.is_dir():

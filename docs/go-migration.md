@@ -2,20 +2,32 @@
 
 [Docs](./README.md) · [Chat controls](../go/chat/README.md#controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
-Interactive `drove chat` and its startup model picker use Go exclusively on
-Linux and macOS. The `drove observe` request browser and the quantization
-picker in `drove models download` use Go by default, with the Python screens
-as a fallback. The legacy Python (Textual) chat frontend has been removed.
+Interactive `drove chat`, its startup model picker, the `drove observe` request
+browser, and the quantization picker in `drove models download` all use the Go
+client (`drove-chat`) on Linux and macOS. The legacy Python (Textual) screens
+and `textual` dependency have been removed. When no Go client is available,
+`drove models download` falls back to a plain numbered prompt and
+`drove observe web` remains available in any browser.
 **Your existing saved conversations and configuration continue to work without
 changes.** You do not need to convert files, download models again, or restart
 the server.
 
-## Go requirement
+## Prebuilt binaries and Go requirement
 
-Interactive `drove chat` requires **Go 1.25 or newer** locally to compile the
-bundled Go terminal client from source.
+Tagged releases attach prebuilt `drove-chat` and `drove-proxy` archives for
+Linux and macOS (`amd64` and `arm64`) along with `drove-binaries-manifest.json`
+and `SHA256SUMS.txt`. On first launch, Drove tries to download the matching
+release archive, verifies both its SHA-256 checksum and that its bundled Go
+source digest matches your installed version, and caches it under
+`~/.cache/drove/`.
 
-- During `make install`, drove checks for Go 1.25+. If Go is missing or older,
+If a matching prebuilt binary is unavailable (for example, offline, on a local
+development checkout with modified Go sources, or with
+`DROVE_NO_PREBUILT_BINARIES=1`), Drove falls back to compiling the bundled Go
+sources locally with **Go 1.25 or newer**:
+
+- If the chat client needs a local build, `make install` checks for Go 1.25+.
+  If Go is missing or older,
   `make install` asks whether to install it now (via Homebrew on macOS when
   available, or an official SHA-256-verified archive from `go.dev` installed
   under `~/.local/share/drove/go` with symlinks in `~/.local/bin`) and then
@@ -26,8 +38,8 @@ bundled Go terminal client from source.
 - For non-interactive installs, pass `DROVE_INSTALL_GO=1` to install Go
   automatically or `DROVE_INSTALL_GO=0` to skip it.
 - [Headless chat](./commands/chat.md#headless-chat) (`drove chat -p`), `drove serve`,
-  `drove observe`, and `drove models download` do not require Go. Without it,
-  `drove observe` and the download picker show their Python screens.
+  `drove observe web`, and `drove models download` do not require a local Go
+  compiler.
 
 ## Upgrade an existing installation
 
@@ -49,15 +61,16 @@ bundled Go terminal client from source.
    using its original model. To choose another conversation, start
    `drove chat` and use `/sessions`.
 
-The Python package includes the matching Go sources. With Go 1.25 or newer
-available, `make install` builds the client during setup. Direct uv installs
-and `drove upgrade` build it on the first interactive launch if needed. That
+The Python package includes the matching Go sources. `make install` prepares
+the client during setup. Direct uv installs and `drove upgrade` download or
+build it on the first interactive launch if needed. That
 first build may download Go modules. Subsequent launches reuse
 `~/.cache/drove/chat/` until the platform or bundled sources change.
 
 ## Verify the setup
 
-Run `drove doctor` and check **Go (drove chat)** under **Backends**. Inside
+Run [`drove doctor`](./commands/doctor.md#follow-up-on-warnings) and check
+**Chat client** under **Backends**. **Go compiler** only matters for source builds. Inside
 `drove chat`, press **Ctrl+P** to open the command palette and **Esc** to
 close it. See the [Go controls](../go/chat/README.md#controls) for shortcuts,
 approvals, and the expanded code viewer.
@@ -76,7 +89,7 @@ that copy in use. Drove checks these locations in order:
 1. `DROVE_CHAT_BIN`, which must be an absolute path to a trusted executable.
    An empty value is invalid. Use `unset DROVE_CHAT_BIN` to clear it.
 2. An executable at `~/.local/bin/drove-chat`.
-3. The cached or newly built client from the installed package.
+3. The matching cached client, a verified release download or a local build.
 
 For automatic updates, clear the override and remove any standalone copy at
 `~/.local/bin/drove-chat`. To maintain a standalone copy, run
@@ -103,19 +116,8 @@ The Go browser reads the observe log directly from disk, read-only, using the
 same order, paging and search rules as the Python reader. Python still builds
 the picker's options, sizes and recommendation, and downloads the chosen files.
 
-Each screen has its own switch, read on every launch:
-
-| Variable | Values | Default |
-| --- | --- | --- |
-| `DROVE_OBSERVE_IMPL` | `auto`, `go`, `python` | `auto` |
-| `DROVE_PICKER_IMPL` | `auto`, `go`, `python` | `auto` |
-
-- `auto` uses Go in a terminal. If the client cannot be built or started, or a
-  standalone `drove-chat` predates these screens, drove prints a warning and
-  opens the Python screen instead. Without a terminal it uses Python silently.
-- `go` never falls back: a missing or outdated client is an error.
-- `python` always uses the Textual screen. Use it to switch back if the Go
-  screen misbehaves. Nothing is converted, so there is nothing to undo.
-
-If the Go screen fails after it has opened, drove reports the error rather
-than opening a second screen.
+- `drove observe` requires an interactive terminal and `drove-chat`. Use
+  `drove observe web` when running without a terminal or Go client.
+- `drove models download` falls back to a plain numbered terminal prompt if
+  `drove-chat` cannot be downloaded or built. If the Go picker fails after it
+  has opened, drove reports the error rather than opening a second prompt.

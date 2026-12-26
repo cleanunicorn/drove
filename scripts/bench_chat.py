@@ -107,7 +107,8 @@ def patch(before: Path, after: Path) -> str:
 async def benchmark_stream(**kwargs):
     """Reject silent EOF on text replies. The tool stream parser checks cut-off calls."""
     ended = False
-    async with aclosing(stream_chat_events(report_completion=True, **kwargs)) as events:
+    kwargs["report_completion"] = True
+    async with aclosing(stream_chat_events(**kwargs)) as events:
         async for event in events:
             if event["kind"] in {"done", "tool_call", "stop_reason"}:
                 ended = True
@@ -136,12 +137,16 @@ async def evaluate(
             ):
                 raise ValueError("Use source snapshots without symlinks")
             shutil.copytree(source, root, ignore=shutil.ignore_patterns(".git"))
-        tools = [
-            t
-            for t in TOOL_DEFINITIONS
-            if t["function"]["name"]
-            in {"read_file", "list_files", "search_files", "write_file", "edit_file", "todo_write"}
-        ]
+        allowed = {
+            "read_file",
+            "read_tool_output",
+            "list_files",
+            "search_files",
+            "write_file",
+            "edit_file",
+            "todo_write",
+        }
+        tools = [t for t in TOOL_DEFINITIONS if t["function"]["name"] in allowed]
         task = case["problem_statement"]
         if snapshots is not None:
             task = (

@@ -2,6 +2,110 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added help, labeled arguments and syntax highlighting for more results in
+  [expanded tool calls](docs/commands/chat-tools.md#inspect-tool-output).
+- Added [`read_tool_output`](docs/commands/chat-tools.md#what-the-model-receives)
+  so models in chat, headless runs, ACP and the coding benchmark can search
+  or select lines from a large result after seeing a short preview.
+- Added prebuilt `drove-chat` and `drove-proxy` archives (`linux`/`darwin`, `amd64`/`arm64`)
+  with `drove-binaries-manifest.json` and `SHA256SUMS.txt` to GitHub Releases. On first use,
+  Drove verifies the checksum and source digest before falling back to compiling locally with
+  Go 1.25+.
+
+### Changed
+
+- Lazy-loaded CLI subcommands and heavy dependencies (`drove.bench`, `drove.config`, `httpx`,
+  `uvicorn`, `rich`) to cut `drove` startup latency.
+- Replaced the legacy Textual quantization picker fallback with a lightweight numbered terminal
+  prompt when `drove-chat` is unavailable.
+- Separated the local chat client from the Go compiler in [`drove doctor`](docs/commands/doctor.md).
+  Only source builds need the compiler.
+- Added llama.cpp versions and source types to [`drove runtime list`](docs/commands/runtime.md#drove-runtime-list).
+  Use `--verbose` or `-V` to see where each build came from and where its
+  llama-server binary is installed.
+
+### Removed
+
+- Removed the `textual` dependency, the legacy Python `observe_tui` and `QuantPicker` screens,
+  and the `DROVE_OBSERVE_IMPL` / `DROVE_PICKER_IMPL` switches now that all terminal screens
+  use the Go client.
+
+### Fixed
+
+- Kept paths literal in the [numbered download prompt](docs/commands/models.md#choosing-files)
+  and prompted again after invalid or excessively long numeric input.
+- Fixed missing output in the [interactive shell](docs/commands/chat-tools.md#interactive-shell)
+  after you left while a command was printing or after you used a full-screen program.
+- Fixed **Esc** in the interactive shell reaching Vim joined to the next key, which
+  could change the wrong text.
+- Fixed typing being ignored after a pause if you pressed **Esc** as the model
+  opened the interactive shell.
+- Told the model that a handoff command was stopped when you press **Ctrl+C**, not
+  that it is still running.
+- Stopped crafted command output from freezing chat on the way back to the
+  interactive shell, and restored two terminal modes that tmux leaves on.
+- Fixed approval prompts that hid the end of a command after a long word, showed a
+  path or argument name with a line break as part of a diff, or dropped the **↑↓**
+  mark next to a long title.
+- Corrected what `/permissions`, `/info` and the status line say about a shell you
+  already approved, `--accept-edits` and `--dangerously-skip-permissions`.
+- Said in `/permissions` that rules are not saved with the defaults.
+- Fixed the model getting around **Ask every time**. For **Shell commands** it now also
+  covers the interactive shell, for a single read tool it covers `explore_codebase`, and
+  for **Read file** it covers `search_files`. Set **Interactive shell**, **Explore
+  codebase** or **Search files** itself to choose otherwise. An approved exploration no
+  longer reads outside the directory you approved.
+- Fixed approval prompts on short terminals that offered **y** without showing the command.
+- Marked each further line of a command or argument with `┆` in approval prompts, so
+  that a second command cannot look like part of the first.
+- Indented wrapped rows in approval prompts and marked with `↳` where a row continues
+  without a space, so that you can tell `rm -rf old /home` from `rm -rf old/home`.
+- Spelled out more invisible characters in approval prompts, such as blank letters.
+- Stopped a wall of emoji, accents or rare symbols from pushing the command out of an
+  approval prompt in terminals that draw them wider than usual.
+- Fixed the model being told that the interactive shell is busy after you typed something
+  at its prompt and erased it. This needs Bash 4 or newer, which macOS does not include.
+- Fixed the model erasing a line that you typed in the interactive shell while a command
+  was still running, with the Bash 3.2 that macOS includes.
+- Turned off command history in the interactive shell, as documented. **Up** no longer
+  recalls commands there.
+- Fixed the interactive shell dropping the rest of a very large paste if you left right
+  after it, and showing stray characters at the start of replayed output.
+- Removed stray Escape and 8-bit control characters from replayed shell output, where
+  they could turn the text after them into a terminal command.
+- Rang the bell when the model needs the interactive shell while you are using it, as
+  [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
+- Corrected `/permissions` for remote models, where rules never apply to reads.
+- Fixed replies ending with an error after the model used a NUL byte, broken Unicode or
+  the home directory of an unknown user in a path or URL, or listed a directory with a
+  file name that is not UTF-8.
+- Fixed chats that could not continue or be saved after the endpoint sent half of an
+  emoji or split one over two parts of a reply.
+- Kept the original `config.toml` intact when a temporary file write fails, for
+  example on a full disk.
+- Preserved access controls and extended attributes by [saving settings in
+  place](docs/commands/config.md#how-drove-saves-the-file) when Drove cannot
+  check the file or directory metadata.
+- Kept the text of private config files unreadable to other users during a save.
+- Kept accented letters in `config.toml` intact when the system does not use UTF-8.
+- Fixed [automatic compaction](docs/commands/chat-controls.md#automatic-compaction)
+  in terminal chat, headless chat and ACP when the server reported
+  “Context size has been exceeded” in JSON or plain text. Drove now tries
+  to shorten older tool results if a summary fails and discards the
+  unfinished draft before retrying once. Successful recovery resumes
+  automatic threshold checks for the rest of the turn.
+- Prevented interrupted summaries from replacing the conversation.
+- Discarded [pending tool calls](docs/commands/chat-tools.md#tool-progress-and-recovery)
+  when the server sent a completion marker after a stream error or malformed chunk.
+- Fixed [coding benchmark](docs/commands/chat.md#coding-benchmark) runs that
+  could not request a summary after a context overflow.
+- Made Textual optional in the [terminal benchmark](scripts/tui_go/README.md)
+  so the default comparison runs with the project dependencies.
+- Fixed `/undo` leaving tool results shortened after overflow recovery,
+  including after resuming a saved chat.
+
 ## v0.61.0 (2026-12-26)
 
 ### Added

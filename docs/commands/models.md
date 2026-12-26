@@ -72,6 +72,11 @@ Omit `:QUANT` on a multi-variant GGUF or ONNX download to compare sizes,
 local status and estimated memory needs. Use **↑/↓** and **Enter** to select
 one or **Download every variant**. **Esc** or **Ctrl+C** in the picker
 cancels the selection and exits successfully without downloading files.
+If the Go picker is unavailable, type a number at the plain prompt or press
+**Enter** for the recommendation. Type `q`, `quit` or `cancel` to cancel.
+If the Go picker starts and then fails, the command exits with status 1.
+Retry with an explicit tag to skip the picker.
+
 If an ONNX repository has only tagged weights, specify a tag such as `:int8`.
 Otherwise the download fails before the picker opens.
 

@@ -16,8 +16,8 @@ Choose a command for its arguments, options, examples and effects, or
 | Command | What it does |
 | --- | --- |
 | [`drove init`](./commands/init.md) | Create a configuration file with built-in or hardware-tuned defaults. |
-| [`drove config`](./commands/config.md) | Show effective settings, read one key or save a value in the selected file. |
-| [`drove doctor`](./commands/doctor.md) | Check hardware, backend availability, memory limits and llama.cpp build tools. |
+| [`drove config`](./commands/config.md) | Show effective settings, read one key or [save a value in the selected file](./commands/config.md#how-drove-saves-the-file). |
+| [`drove doctor`](./commands/doctor.md) | Check hardware, backends, memory limits, the local chat client and build tools. |
 | [`drove upgrade`](./commands/upgrade.md) | Preview or install a Drove update and restart a running user service. |
 
 ## Models and tuning
@@ -28,7 +28,7 @@ Use model names from `list` in chat and API requests.
 | Command | What it does |
 | --- | --- |
 | [`drove models list`](./commands/models.md#drove-models-list) | List installed models, capabilities, disk usage and incomplete downloads. |
-| [`drove models download`](./commands/models.md#drove-models-download) | Choose a Hugging Face variant, name it locally and download or resume its files. |
+| [`drove models download`](./commands/models.md#drove-models-download) | [Choose a variant](./commands/models.md#choosing-files), name it locally and download or resume its files from Hugging Face. |
 | [`drove models add-tts`](./commands/models.md#drove-models-add-tts) | Register a speech synthesis engine, voice and device for first use. |
 | [`drove models info`](./commands/models.md#drove-models-info) | Inspect one model's source, files, capabilities and overrides. |
 | [`drove models config`](./commands/models.md#drove-models-config) | Trace, change or remove per-model and shared backend settings. |
@@ -59,11 +59,18 @@ Use [`drove sessions`](./commands/sessions.md) to work with saved chats.
 
 Inside chat, see [slash commands](./commands/chat.md#chat-controls),
 [keyboard controls and settings](./commands/chat-controls.md),
-[tool approvals](./commands/chat-tools.md#tool-approvals) and
+[automatic compaction and overflow recovery](./commands/chat-controls.md#automatic-compaction),
+[rewinding turns](./commands/chat-tools.md#undo-file-changes-undo-and-diff),
+[tool approvals](./commands/chat-tools.md#tool-approvals),
+[tool help and output](./commands/chat-tools.md#inspect-tool-output) and
 [`/permissions`](./commands/chat-tools.md#edit-conversation-rules).
 Press **Ctrl+]** to switch between chat and the
 [interactive shell](./commands/chat-tools.md#interactive-shell) while programs run.
 ACP clients have a [separate command list](./commands/acp.md#slash-commands-in-acp).
+Interactive chat, headless chat, ACP and the
+[coding benchmark](./commands/chat.md#coding-benchmark) all use
+[previews and selective retrieval](./commands/chat-tools.md#what-the-model-receives)
+for large tool results. They [discard pending calls after stream failures](./commands/chat-tools.md#tool-progress-and-recovery).
 
 ## Managed runtimes
 
@@ -73,7 +80,7 @@ A profile selects the build to use the next time a model starts.
 | Command | What it does |
 | --- | --- |
 | [`drove runtime install`](./commands/runtime.md#drove-runtime-install) or [`drove runtime build`](./commands/runtime.md#drove-runtime-build) | Compile or install a verified build and activate it for a profile. |
-| [`drove runtime list`](./commands/runtime.md#drove-runtime-list) | Find profiles, installed build IDs and rollback targets. |
+| [`drove runtime list`](./commands/runtime.md#drove-runtime-list) | Find installed versions, build IDs, sources and rollback targets. Use `-V` for full source and binary paths. |
 | [`drove runtime doctor`](./commands/runtime.md#drove-runtime-doctor) | Check installed binaries, file integrity and device visibility. |
 | [`drove runtime outdated`](./commands/runtime.md#drove-runtime-outdated) | Check for updates without installing them. |
 | [`drove runtime update`](./commands/runtime.md#drove-runtime-update) | Update eligible profiles according to their channels. |

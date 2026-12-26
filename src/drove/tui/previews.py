@@ -8,24 +8,47 @@ import os
 import re
 import stat as stat_mod
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from drove.compaction import is_masked_tool_output
-from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_prefix, join_tool_path
-from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
+from drove.tool_policy import (
+    TOOL_OUTPUT_LIMIT,
+    TRUNCATION_NOTICE,
+    cap_prefix,
+    join_tool_path,
+    valid_path,
+)
+from drove.tools import _clamp_timeout, _Refused, _valid_wait, apply_edits_to_text, parse_edit_specs
 from drove.tui.pane import middle_truncate
 
 TOOL_DENIED = "Error: Tool execution denied by user."
 #: Recent warning toasts kept for the Info panel.
 WARNINGS_KEPT = 20
-#: Most recent tool output kept for the live preview; the model always gets all of it.
+#: Most recent tool output kept for the live preview.
 TOOL_OUTPUT_TAIL_CHARS = 4096
 #: Lines of that tail shown under a running tool.
 TOOL_OUTPUT_LINES = 6
 TOOL_ARGUMENTS_PREVIEW = 60
 DIFF_MAX_FILE_BYTES = 256 * 1024
 DIFF_MAX_LINES = 120
+
+# Short explanations for people inspecting a call. The model's tool descriptions
+# also contain usage instructions and option names that would crowd the row.
+TOOL_HELP = {
+    "read_file": "Reads a file or a range of lines and shows the line numbers.",
+    "read_tool_output": "Finds text or lines in a saved result without running the tool again.",
+    "write_file": "Creates a file or replaces all its contents, creating directories as needed.",
+    "edit_file": "Replaces matching text in an existing file and shows the changes.",
+    "list_files": "Lists files and folders, optionally including subfolders.",
+    "search_files": "Finds files by name or searches their contents for matching lines.",
+    "explore_codebase": "Asks a separate read-only agent to investigate the project.",
+    "shell_execute": "Runs a shell command, which can change files and start other programs.",
+    "check_background_task": "Checks a background command's status and latest output.",
+    "fetch_url": "Downloads a page or data from a web address, following redirects.",
+    "todo_write": "Updates the task checklist for this conversation.",
+}
 
 
 def _compact_tokens(count: int) -> str:
@@ -55,13 +78,43 @@ def _preview_arguments(arguments: str) -> str:
     return _truncate(arguments, TOOL_ARGUMENTS_PREVIEW)
 
 
+# Python calls these printable, but they draw nothing: fillers, blank letters and
+# variation selectors. One U+FE0F after a symbol, or in a key such as 1️⃣, is an emoji.
+_BLANK = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0e\uffa0"
+    "\U00011d45\U00011d97\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
+    "|(?<![\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u2bff\u3030\u303d\u3297\u3299"
+    "\U0001f000-\U0001faff])(?<![#*0-9](?=\ufe0f\u20e3))\ufe0f"
+    # Skin tones and the sound marks of half-width kana. After anything else, each takes
+    # a cell or two on some terminals and none on others, so a wall of them moves the rest.
+    "|(?<![\u261d\u26f9\u270a-\u270d\U0001f300-\U0001f3fa\U0001f400-\U0001faff])"
+    "[\U0001f3fb-\U0001f3ff]"
+    "|(?<![\uff66-\uff9d])[\uff9e\uff9f]"
+)
+#: Accents one letter may carry. More are named, as they cover the lines above and below.
+_ACCENTS = 4
+
+
+def _code(char: str) -> str:
+    return f"⟨U+{ord(char):04X}⟩"
+
+
 def visible(text: str) -> str:
     """Show characters that could hide or reorder part of a request the user approves.
 
     Long gaps are named instead of drawn, so they cannot push text out of view.
     """
-    shown = "".join(
-        char if char.isprintable() or char in "\n\t" else f"⟨U+{ord(char):04X}⟩" for char in text
+    chars = []
+    accents = 0
+    for char in _BLANK.sub(lambda blank: _code(blank[0]), text):
+        accents = accents + 1 if unicodedata.category(char) in ("Mn", "Me") else 0
+        plain = (char.isprintable() or char in "\n\t") and accents <= _ACCENTS
+        chars.append(char if plain else _code(char))
+    shown = "".join(chars)
+    shown = re.sub(
+        r"⟨(U\+[0-9A-F]+)⟩(?:⟨\1⟩){3,}",
+        lambda run: f"⟨{run[0].count('⟨')} × {run[1]}⟩",
+        shown,
     )
     shown = re.sub(r"[ \t]{40,}", lambda gap: f" ⟨{len(gap[0])} spaces⟩ ", shown)
     return re.sub(
@@ -69,15 +122,16 @@ def visible(text: str) -> str:
     )
 
 
-def _indent(text: str) -> str:
-    return text.replace("\n", "\n  ")
+def _mark_lines(text: str) -> str:
+    """Mark each further line, as the client only indents the rest of a wrapped one."""
+    return text.replace("\n", "\n┆ ")
 
 
 def _readable(value: Any) -> str:
     if isinstance(value, bool):
         return "yes" if value else "no"
     if isinstance(value, str):
-        return _indent(visible(value))
+        return _mark_lines(visible(value))
     return visible(json.dumps(value, ensure_ascii=False))
 
 
@@ -110,6 +164,15 @@ def approval_title(name: str, arguments: str, *, diff_stat: str | None = None) -
     }.get(name, f"Allow {visible(name)}?")
 
 
+def _argument_name(key: str) -> str:
+    """*key* for a prompt, quoted if it could pass for another argument or a line of a diff."""
+    if key == "url":
+        return "URL"
+    if key.isidentifier() and key == key.lower():
+        return visible(key).replace("_", " ").capitalize()
+    return visible(json.dumps(key, ensure_ascii=False))
+
+
 def approval_body(name: str, arguments: str, *, diff: str | None = None) -> str:
     """Everything a tool call will use, as text a person can check instead of JSON."""
     try:
@@ -123,12 +186,19 @@ def approval_body(name: str, arguments: str, *, diff: str | None = None) -> str:
     if name == "shell_execute" and isinstance(args.get("command"), str):
         # The details line names the directory, the mode and the timeout.
         shown = {"command", "workdir", "timeout", "background", "terminal"}
-        lines.append("$ " + _indent(visible(args["command"].strip(" \t\n"))))
+        command = visible(args["command"].strip(" \t\n"))
+        # A blank after a backslash makes the next line a command of its own.
+        command = re.sub(
+            r"(?<=\\)[ \t]+(?=\n)",
+            lambda gap: f"⟨{len(gap[0])} space{'s' if len(gap[0]) > 1 else ''}⟩",
+            command,
+        )
+        # Bash's own "> " would empty a file when copied with a line and run.
+        lines.append("$ " + _mark_lines(command))
     elif diff is not None:
         shown = {"path", "content", "edits", "old_string", "new_string"}
     lines.extend(
-        f"{'URL' if key == 'url' else visible(key).replace('_', ' ').capitalize()}: "
-        f"{_readable(value)}"
+        f"{_argument_name(key)}: {_readable(value)}"
         for key, value in args.items()
         if key not in shown
     )
@@ -207,6 +277,20 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
             return f"{path}{span}"
         return path
 
+    if name == "read_tool_output" and isinstance(parsed.get("output_id"), str):
+        target = _truncate(parsed["output_id"], 24)
+        start, end = parsed.get("start_line", 1), parsed.get("end_line")
+        if type(start) is int and ("start_line" in parsed or type(end) is int):
+            target += f":L{start}-{end}" if type(end) is int else f":L{start}…"
+        if isinstance(query := parsed.get("query"), str):
+            target = f"“{_truncate(query, 32)}” in {target}"
+        return target
+
+    if name == "check_background_task" and isinstance(parsed.get("task_id"), str):
+        target = _truncate(parsed["task_id"], 40)
+        wait = parsed.get("wait")
+        return f"{target} · wait {wait}s" if _valid_wait(wait) and wait else target
+
     if name == "list_files":
         raw_path = parsed.get("path")
         if isinstance(raw_path, str) and raw_path.strip():
@@ -217,12 +301,12 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
         parts: list[str] = []
         if isinstance(parsed.get("content_query"), str) and parsed["content_query"]:
             parts.append(f"/{_truncate(parsed['content_query'], 28)}/")
-        if isinstance(parsed.get("pattern"), str) and parsed["pattern"]:
-            parts.append(_truncate(parsed["pattern"], 24))
+        pattern = parsed.get("name_pattern", parsed.get("pattern"))
+        if isinstance(pattern, str) and pattern:
+            parts.append(_truncate(pattern, 24))
         if isinstance(parsed.get("path"), str) and parsed["path"] not in {"", "."}:
             parts.append(f"in {_truncate(parsed['path'], 24)}")
-        if parts:
-            return " ".join(parts)
+        return " ".join(parts) or "."
 
     if name == "fetch_url" and isinstance(parsed.get("url"), str):
         return _truncate(parsed["url"], TOOL_ARGUMENTS_PREVIEW)
@@ -241,6 +325,12 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
     return _preview_arguments(arguments)
 
 
+def _shown_path(raw_path: str) -> str:
+    """*raw_path* for a diff header, quoted if it could pass for another path or a diff line."""
+    plain = raw_path == raw_path.strip() and raw_path.isprintable()
+    return raw_path if plain else repr(raw_path)
+
+
 def _read_safe_cwd_file(raw_path: str, cwd: Path) -> tuple[bool, list[str] | None]:
     """Safely read an existing UTF-8 regular file strictly inside *cwd* without symlinks.
 
@@ -251,6 +341,8 @@ def _read_safe_cwd_file(raw_path: str, cwd: Path) -> tuple[bool, list[str] | Non
     - ``(True, None)`` only when inside *cwd* and absent (new file).
     - ``(True, lines)`` when an existing UTF-8 regular file inside *cwd* was read.
     """
+    if not valid_path(raw_path):
+        return False, None
     try:
         root = cwd.resolve()
         candidate = join_tool_path(raw_path, root)
@@ -320,7 +412,7 @@ def compute_write_diff(
     if not isinstance(raw_path, str) or not raw_path.strip() or not isinstance(content, str):
         return None
 
-    display = raw_path if raw_path == raw_path.strip() else repr(raw_path)
+    display = _shown_path(raw_path)
     new_lines = content.splitlines(keepends=True)
     comparable = False
     old_lines: list[str] | None = None
@@ -384,7 +476,7 @@ def compute_edit_diff(
     except _Refused:
         return None
 
-    display = raw_path if raw_path == raw_path.strip() else repr(raw_path)
+    display = _shown_path(raw_path)
     comparable = False
     old_lines: list[str] | None = None
     if cwd is not None:
@@ -415,7 +507,8 @@ def read_outcome(result: str) -> str:
     if TRUNCATION_NOTICE in result:
         return "truncated"
     content = re.sub(r"(?:^|\n)\[(?:more|total) lines: [^\]]+\]\Z", "", result)
-    count = len(content.splitlines())
+    # read_file numbers LF-delimited lines, even in text containing U+2028.
+    count = content.count("\n") + int(bool(content) and not content.endswith("\n"))
     return f"{count} line{'s' if count != 1 else ''}"
 
 
@@ -423,6 +516,18 @@ def summarize_result(name: str, result: str, *, diff_stat: str | None = None) ->
     """Produce a compact single-line summary of a tool's result."""
     if not result:
         return "ok"
+    if name == "read_file" and (
+        is_masked_tool_output(result)
+        or TRUNCATION_NOTICE in result
+        or result.rpartition("\n")[2].startswith(("[total lines: ", "[more lines: "))
+    ):
+        return read_outcome(result)
+    if name == "read_tool_output" and re.match(r"\d+(?::\d+)?\| ", result):
+        excerpts, more, _ = result.partition("\n[Continue with ")
+        count = excerpts.count("\n") + 1
+        if more:
+            return f"{count} shown · more available"
+        return f"{count} excerpt{'s' if count != 1 else ''}"
     if name == "shell_execute":
         code_line = ""
         first_output = ""
@@ -472,7 +577,7 @@ class ToolOutputTail:
     """Thread-safe record of a running tool's output, read by the UI timer.
 
     Keeps a short tail for the folded preview and, for the expanded view, the output
-    from its start up to the tool output cap, as the model will receive it.
+    from its start up to the tool output cap.
     """
 
     def __init__(

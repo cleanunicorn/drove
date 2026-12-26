@@ -2,8 +2,10 @@
 
 import json
 import runpy
+from functools import partial
 from pathlib import Path
 
+import httpx
 import pytest
 
 bench = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "bench_chat.py"))
@@ -11,6 +13,8 @@ bench = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "bench_chat.p
 
 async def test_benchmark_checks_edits_and_sums_usage(tmp_path):
     async def stream(**kw):
+        names = {tool["function"]["name"] for tool in kw["request_options"]["tools"]}
+        assert "read_tool_output" in names and "shell_execute" not in names
         yield {"kind": "usage", "usage": {"completion_tokens": 10}}
         if kw["messages"][-1]["role"] == "tool" or kw["messages"][-1].get("automated_check"):
             yield {"kind": "content", "chunk": "Done"}
@@ -124,9 +128,42 @@ async def test_interrupted_run_cannot_pass_or_export_an_edit(tmp_path, reason):
         assert row["tool_calls"] == 1
 
 
-async def test_benchmark_rejects_silent_eof():
-    import httpx
+async def test_benchmark_summarizes_on_overflow_and_counts_summary_tokens(monkeypatch):
+    requests = []
+    edit = {
+        "index": 0,
+        "id": "edit",
+        "function": {
+            "name": "edit_file",
+            "arguments": json.dumps({"path": "limits.py", "old_string": "<", "new_string": "<="}),
+        },
+    }
 
+    def respond(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 2:
+            return httpx.Response(400, json={"error": {"code": "context_length_exceeded"}})
+        if len(requests) == 1:
+            delta = {"tool_calls": [edit]}
+        elif len(requests) == 3:
+            delta = {"content": "Changed the comparison in limits.py."}
+        else:
+            delta = {"content": "Done"}
+        data = {"choices": [{"delta": delta}], "usage": {"total_tokens": 10}}
+        return httpx.Response(200, text=f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n")
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    row = await bench["evaluate"](
+        bench["CASES"][0], "test", "http://localhost", context_length=8192
+    )
+    assert row["passed"], row
+    assert row["compactions"] == ["summary"]
+    assert ["tools" in request for request in requests] == [True, True, False, True]
+    assert row["usage"]["total_tokens"] == 30
+
+
+async def test_benchmark_rejects_silent_eof():
     def respond(request):
         return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"Half"}}]}\n\n')
 

@@ -188,7 +188,7 @@ func TestToolbarClicksAndKeyboard(t *testing.T) {
 		t.Fatalf("Ctrl+] = %+v", a)
 	}
 	m.frame.Dialog = &Dialog{Kind: "approval", Inline: true}
-	if a := m.key(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket}); a.Kind != "notice" {
+	if a := m.key(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket}); a.Kind != "toast" {
 		t.Fatalf("Ctrl+] with a prompt open = %+v", a)
 	}
 	m.frame.Dialog = nil

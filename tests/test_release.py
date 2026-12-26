@@ -98,4 +98,115 @@ def test_publish_cli_uses_psr_version_even_from_older_checkout(
     monkeypatch.setitem(release.main.__globals__, "publish", publish)
     monkeypatch.setattr("sys.argv", ["release.py", "publish", "--version", "0.1.1"])
     release.main()
-    publish.assert_called_once_with("0.1.1")
+    publish.assert_called_once_with("0.1.1", assets_dir=None, build_assets=False)
+
+
+def test_build_binaries_writes_archives_manifest_and_checksums(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import hashlib
+    import json
+    import tarfile
+
+    repo = tmp_path / "repo"
+    (repo / "go/chat").mkdir(parents=True)
+    (repo / "go/cmd/drove-proxy").mkdir(parents=True)
+    (repo / "go/internal/proxy").mkdir(parents=True)
+    (repo / "go/go.mod").write_text("module example.com/go\n\ngo 1.25.0\n")
+    (repo / "go/chat/go.mod").write_text("module example.com/chat\n\ngo 1.25.0\n")
+    (repo / "go/chat/go.sum").write_text("")
+    (repo / "go/chat/main.go").write_text("package main\n")
+    (repo / "go/cmd/drove-proxy/main.go").write_text("package main\n")
+
+    def fake_go_build(args: list[str], *, cwd: Path, env: dict[str, str], check: bool) -> None:
+        assert args[:2] == ["go", "build"]
+        assert env["CGO_ENABLED"] == "0"
+        out = Path(args[args.index("-o") + 1])
+        out.write_bytes(f"{out.name}:{env['GOOS']}/{env['GOARCH']}".encode())
+        out.chmod(0o755)
+
+    monkeypatch.setattr(subprocess, "run", fake_go_build)
+    out_dir = tmp_path / "dist"
+    release.build_binaries(
+        "0.62.0", out_dir, targets=["linux/amd64", "darwin/arm64"], repo_root=repo
+    )
+
+    manifest = json.loads((out_dir / "drove-binaries-manifest.json").read_text())
+    assert manifest["version"] == "0.62.0"
+    assert set(manifest["sources"]) == {"drove-chat", "drove-proxy"}
+    expected_assets = {
+        "drove-chat-v0.62.0-linux-amd64.tar.gz",
+        "drove-chat-v0.62.0-darwin-arm64.tar.gz",
+        "drove-proxy-v0.62.0-linux-amd64.tar.gz",
+        "drove-proxy-v0.62.0-darwin-arm64.tar.gz",
+    }
+    assert set(manifest["assets"]) == expected_assets
+
+    for name, expected_sha in manifest["assets"].items():
+        archive = out_dir / name
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == expected_sha
+        with tarfile.open(archive, "r:gz") as tar:
+            members = tar.getmembers()
+            assert len(members) == 1
+            assert members[0].name == (
+                "drove-chat" if name.startswith("drove-chat") else "drove-proxy"
+            )
+            assert members[0].mode == 0o755
+
+    checksums = (out_dir / "SHA256SUMS.txt").read_text().splitlines()
+    assert len(checksums) == len(expected_assets) + 1
+
+
+def test_publish_attaches_assets_and_leaves_existing_release_immutable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    archive = assets_dir / "drove-chat-v0.1.1-linux-amd64.tar.gz"
+    manifest = assets_dir / "drove-binaries-manifest.json"
+    archive.write_bytes(b"tar")
+    manifest.write_text("{}")
+
+    # New release: assets passed to gh release create.
+    promoted = release.prepare(TEXT, "0.1.1", "2026-11-04")
+    monkeypatch.setattr(subprocess, "check_output", Mock(return_value=promoted))
+    calls: list[list[str]] = []
+
+    def run_create(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[2] == "view":
+            return subprocess.CompletedProcess(args, 1)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", run_create)
+    release.publish("0.1.1", assets_dir=assets_dir)
+    assert str(archive) in calls[1] and str(manifest) in calls[1]
+
+    # Existing release (e.g. no-bump push to main): never rebuilds or mutates assets.
+    calls.clear()
+    build_mock = Mock(side_effect=AssertionError("must not build for existing release"))
+    monkeypatch.setitem(release.publish.__globals__, "build_binaries", build_mock)
+
+    def run_existing(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", run_existing)
+    release.publish("0.1.1", build_assets=True)
+    assert calls == [["gh", "release", "view", "v0.1.1"]]
+    build_mock.assert_not_called()
+
+    # New release with build_assets=True builds from tag v0.1.1 and attaches assets.
+    calls.clear()
+
+    def fake_build(version: str, out_dir: Path, *, ref: str | None = None) -> Path:
+        assert version == "0.1.1" and ref == "v0.1.1"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "drove-binaries-manifest.json").write_text("{}")
+        return out_dir
+
+    monkeypatch.setitem(release.publish.__globals__, "build_binaries", fake_build)
+    monkeypatch.setattr(subprocess, "run", run_create)
+    release.publish("0.1.1", build_assets=True)
+    assert calls[1][:4] == ["gh", "release", "create", "v0.1.1"]
+    assert any(arg.endswith("drove-binaries-manifest.json") for arg in calls[1])

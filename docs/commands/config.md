@@ -63,3 +63,12 @@ you save until you unset it.
 - An unknown key or invalid change exits with an error. You can replace a bad
   value if the resulting file validates. Fix broken TOML syntax by hand or use
   `drove init --force` to reset the entire file.
+
+## How Drove saves the file
+
+On Linux, Drove normally writes a temporary file and replaces `config.toml`
+only after the write succeeds. It updates the existing file in place if
+replacement could change its access controls, extended attributes or hard
+links. It also writes in place on macOS and when it cannot check the file's
+attributes or the parent directory's default access control list (ACL).
+An interrupted in-place write can leave a partial file.

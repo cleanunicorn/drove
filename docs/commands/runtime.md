@@ -51,8 +51,8 @@ requires Git before these checks can run. Before the first managed install,
 Drove can use the system server to detect GPUs.
 
 Drove reuses a verified build when the profile, recipe, platform and
-toolchain match. Otherwise, it stages a new build, records file hashes,
-checks the executable and verifies device visibility for GPU builds.
+toolchain match. Otherwise, it stages a new build, records its source and
+file hashes, checks the executable and verifies device visibility for GPU builds.
 A failed installation leaves the previous selection in place. A successful
 one prints the active build ID.
 
@@ -95,10 +95,33 @@ drove models config qwen runtime workstation
 
 ## `drove runtime list`
 
-Show each managed build's profile, ID, hardware backend, abbreviated commit
-and status. An active build shows its channel or `pinned`. The previous build
-is marked `rollback`. Other stored versions show as `cached`. Run
-`drove runtime doctor` to investigate an invalid manifest.
+```bash
+drove runtime list
+drove runtime list --verbose
+```
+
+Show the runtime store and each managed build's profile, ID, llama.cpp
+version, source type, backend, abbreviated commit and status. The active
+build shows its update channel or `pinned`. The previous build is marked
+`rollback`. Other installed builds show as `cached`. An active build is
+the profile's selection for the next launch. In `auto` mode, a system
+llama-server can still [take priority](../runtimes.md#which-binary-runs).
+
+Use `--verbose` or `-V` for the global runtime setting and each build's full
+version, commit, platform, source and llama-server path. The report also
+shows the channel behind a pin, the local catalog path, the archive
+checksum and the Clef patch when applicable.
+
+- New source builds record the upstream URL or local Git checkout used to
+  fetch the commit. If the commit was already cached, the source is Drove's
+  Git cache. Older builds can show `repository not recorded`. Reusing an
+  installed build preserves its original record.
+- Archives show their local path or download URL. The report omits URL
+  credentials, query strings and fragments.
+
+Listing reads local records without running the binaries or contacting
+upstream. Run [`drove runtime doctor`](#drove-runtime-doctor) to verify the
+files or investigate an invalid manifest.
 
 ## `drove runtime doctor`
 
@@ -146,6 +169,18 @@ The channel chosen at installation controls what counts as an update.
 | `manual` | Keep this recipe until you explicitly run `install` or `build` again. |
 | `latest` | Follow the highest numbered upstream `bNNNN` build tag. |
 | `nightly` | Follow the source repository's Git HEAD. |
+
+If `update` reports `current` on `recommended` and you want the newest
+upstream tag, switch channels with `install`. For example, to keep CUDA
+on the default profile, preview the change, then activate it.
+
+```bash
+drove runtime install default --backend cuda --channel latest --dry-run
+drove runtime install default --backend cuda --channel latest
+```
+
+For subsequent tags, run `drove runtime update default`. For a one-time
+selection, use [`install --ref`](#drove-runtime-install) instead.
 
 Tracking `latest` or `nightly` requires ordinary, unpatched source builds.
 Omit `--ref` and `--recipe` when selecting either channel. Only an explicit

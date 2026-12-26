@@ -21,6 +21,7 @@ type Action struct {
 
 type Entry struct {
 	ID, Role, Body, Model, Timestamp, Thinking, State, Title, Tail, SearchText string
+	ToolName, ToolHelp, OutputID                                               string // optional details for tool calls
 	Group                                                                      string // ID of the batch row this call ran in
 	Millis                                                                     int    // run time of a call in a batch
 	Stopped, Continuation, Active, Expanded                                    bool
@@ -41,6 +42,9 @@ type Choice struct {
 // Standard says what happens when neither the setting nor Allow all decides.
 type Setting struct {
 	ID, Label, Parent, Value, Standard string
+	AsksWith                           []string // settings that make this one ask too
+	Approved                           bool     // already allowed for as long as it lasts
+	NoRules                            bool     // asks even where a rule allows it
 	Choices                            []Choice
 }
 

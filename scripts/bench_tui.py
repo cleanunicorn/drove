@@ -22,7 +22,7 @@ import threading
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.metadata import version
+from importlib import metadata
 from pathlib import Path
 from time import perf_counter as clock
 
@@ -433,7 +433,7 @@ def summarize(runs):
     return summary
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go", type=Path, default=Path("build/bench-go"))
     parser.add_argument("--native", type=Path, default=Path("build/drove-chat"))
@@ -441,16 +441,15 @@ def main():
         "--apps",
         nargs="+",
         choices=APPS,
-        default=APPS,
-        help="Compare the integrated Go chat client (native) or isolated controls (textual, go).",
+        default=("native", "go"),
+        help="Compare the integrated client (native) and Go control (go) by default. "
+        "The optional Python control (textual) requires Textual.",
     )
     parser.add_argument("--repeats", type=int, default=6)
     parser.add_argument("--turns", type=int, nargs="+", default=[0, 30])
     parser.add_argument("--rate", type=int, nargs="+", default=[60])
     parser.add_argument("--seconds", type=float, default=2.4, help="Rounded up to whole blocks")
-    args = parser.parse_args()
-    binary = args.go.resolve()
-    native = args.native.resolve()
+    args = parser.parse_args(argv)
     if (
         args.repeats < 1
         or any(n != 0 and n < 6 for n in args.turns)
@@ -460,10 +459,26 @@ def main():
             "Use positive repetitions, zero or at least six turns, 20–240 deltas/s, "
             f"at least 2.4 seconds and at most {MAX_DELTAS:,} deltas before the closing marker."
         )
-    if "go" in args.apps and not binary.is_file():
+    args.textual_version = None
+    if "textual" in args.apps:
+        try:
+            args.textual_version = metadata.version("textual")
+        except metadata.PackageNotFoundError:
+            parser.error(
+                "The textual worker requires Textual. Run "
+                "uv run --with textual python scripts/bench_tui.py --apps textual"
+            )
+    if "go" in args.apps and not args.go.is_file():
         parser.error("Build scripts/tui_go or supply --go PATH")
-    if "native" in args.apps and not native.is_file():
+    if "native" in args.apps and not args.native.is_file():
         parser.error("Build go/chat or supply --native PATH")
+    return args
+
+
+def main():
+    args = parse_args()
+    binary = args.go.resolve()
+    native = args.native.resolve()
     runs = []
     for i in range(args.repeats):
         offset = i % len(args.apps)
@@ -476,10 +491,10 @@ def main():
                     print(
                         i + 1, app, turns, rate, summarize([record])[0], file=sys.stderr, flush=True
                     )
-    metadata = {
+    info = {
         "os": platform.platform(),
         "python": platform.python_version(),
-        "textual": version("textual"),
+        "textual": args.textual_version,
         "go": subprocess.check_output(
             ["go", "version", str(native if "native" in args.apps else binary)], text=True
         ).split()[-1]
@@ -490,7 +505,7 @@ def main():
         "repeats": args.repeats,
         "seconds": args.seconds,
     }
-    print(json.dumps({"metadata": metadata, "summary": summarize(runs), "runs": runs}, indent=2))
+    print(json.dumps({"metadata": info, "summary": summarize(runs), "runs": runs}, indent=2))
 
 
 if __name__ == "__main__":

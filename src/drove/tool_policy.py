@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -46,6 +47,13 @@ TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
     "shell_execute": (),
     TERMINAL: (),
     "fetch_url": (),
+}
+#: Tools that can do what other tools do. Unless they have a setting of their own, asking
+#: about one of those covers them too. Otherwise the model could avoid a denied call.
+ASKS_WITH: dict[str, tuple[str, ...]] = {
+    TERMINAL: ("shell_execute",),
+    "search_files": ("read_file",),  # Its results quote the files.
+    "explore_codebase": ("read_file", "list_files", "search_files"),
 }
 _CATEGORY = {tool: category for category, tools in TOOL_CATEGORIES.items() for tool in tools}
 
@@ -139,7 +147,13 @@ def cap_prefix(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
 
 
 def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
-    """Keep the start and end of complete observations, including final diagnostics."""
+    """Keep the start and end of complete observations, including final diagnostics.
+
+    Bytes of a file name that are not UTF-8 arrive as halves of a character, which can
+    neither be sent nor saved. Each becomes a replacement character.
+    """
+    if re.search("[\ud800-\udfff]", text):
+        text = type(text)(re.sub("[\ud800-\udfff]", "\ufffd", text))
     return cap_middle_output(text, limit)
 
 
@@ -220,7 +234,7 @@ def canonical_host(url: str) -> str | None:
     """The lowercase, IDNA-encoded host of an http(s) *url*, or None when it has none."""
     try:
         parsed = httpx.URL(url)
-    except httpx.InvalidURL, TypeError:
+    except httpx.InvalidURL, TypeError, UnicodeEncodeError:
         return None
     if parsed.scheme not in {"http", "https"} or not parsed.raw_host:
         return None
@@ -293,17 +307,6 @@ class Grant:
         return json.dumps(
             data, sort_keys=True, separators=(",", ":"), ensure_ascii=self.command is not None
         )
-
-    def describe(self) -> str:
-        if self.command is not None:
-            return (
-                f"{self.tool} exactly {json.dumps(self.command, ensure_ascii=True)}"
-                f" in {json.dumps(self.directory, ensure_ascii=True)}"
-            )
-        if self.directory is not None:
-            return f"{self.tool} in {self.directory}"
-        suffix = ", including internal addresses" if self.internal else ""
-        return f"{self.tool} from {self.origin}{suffix}"
 
 
 def parse_grant(token: str) -> Grant | None:
@@ -410,9 +413,12 @@ _ASK_REASON = "/permissions is set to ask every time."
 
 def tool_access(name: str, ctx: PolicyContext) -> Access:
     """The access in force for a tool, a category or TERMINAL. The closest choice wins."""
-    for key in (name, _CATEGORY.get(name)):
-        if key is not None and (access := ctx.access.get(key, "default")) != "default":
-            return access
+    if (own := ctx.access.get(name, "default")) != "default":
+        return own
+    if any(ctx.access.get(other) == "ask" for other in ASKS_WITH.get(name, ())):
+        return "ask"
+    if (shared := ctx.access.get(_CATEGORY.get(name, ""), "default")) != "default":
+        return shared
     return "allow" if ctx.allow_all else "default"
 
 
@@ -424,6 +430,14 @@ def join_tool_path(value: str, cwd: Path) -> Path:
     """
     path = Path(value).expanduser()
     return path if path.is_absolute() else cwd / path
+
+
+def valid_path(value: str) -> bool:
+    """Whether the system can look up *value*, which may hold a NUL byte or half a character."""
+    try:
+        return b"\x00" not in os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
 
 
 def resolve_path(value: str, cwd: Path) -> Path:
@@ -531,7 +545,7 @@ def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
     assert isinstance(args, dict)
     workdir = args.get("workdir")
     if workdir is not None:
-        if not isinstance(workdir, str) or not workdir.strip() or "\x00" in workdir:
+        if not isinstance(workdir, str) or not workdir.strip() or not valid_path(workdir):
             return Decision(prompt=True)
         try:
             cwd_str = str(resolve_path(workdir, ctx.cwd))
@@ -559,7 +573,7 @@ def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext, always: bo
         if not isinstance(question, str) or not question.strip():
             return _NO_PROMPT
     value = args.get("path", "" if name == "read_file" else ".")
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not valid_path(value):
         return _NO_PROMPT
     try:
         target = resolve_path(value, ctx.cwd)
@@ -623,11 +637,15 @@ def fetch_origins(ctx: PolicyContext, approved: Grant | None) -> tuple[set[str],
 
 def read_roots(name: str, ctx: PolicyContext, approved: Grant | None) -> tuple[Path, ...]:
     """Directories a read tool may open at execution: cwd, skill directories and grants
-    (local endpoints only) plus the scope approved for this call."""
+    (local endpoints only) plus the scope approved for this call.
+
+    When the user is asked every time, cwd is no exception. explore_codebase reads more
+    than the path it names, and must keep to what was approved.
+    """
     roots: list[Path] = []
     if not ctx.remote_endpoint:
-        roots.append(ctx.cwd)
-        roots.extend(ctx.skill_roots)
+        if tool_access(name, ctx) != "ask":
+            roots += [ctx.cwd, *ctx.skill_roots]
         roots.extend(
             Path(g.directory)
             for g in sorted(ctx.grants, key=lambda g: g.directory or "")

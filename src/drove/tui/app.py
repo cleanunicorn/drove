@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, NamedTuple, Protocol, get_args
 
 import httpx
-from textual.theme import BUILTIN_THEMES, Theme
 
 from drove.chat_commands import (
     COMMANDS,
@@ -52,6 +51,8 @@ from drove.chat_titles import collect_title, title_request
 from drove.compaction import (
     CHARS_PER_TOKEN,
     RESTATED,
+    THRESHOLD_CHECKS_PAUSED,
+    Compaction,
     CompactionKind,
     apply_summary,
     automatic_mask,
@@ -120,7 +121,7 @@ from drove.snapshots import (
     SnapshotStore,
     is_snapshot_id,
 )
-from drove.theme import DROVE_THEME
+from drove.theme import AVAILABLE_THEMES, Theme
 from drove.tool_policy import (
     TERMINAL,
     WRITE_TOOLS,
@@ -262,9 +263,6 @@ def _phase_text(turn: ChatTurn) -> str:
     return "Waiting for the first token…"
 
 
-_IN_TURN_COMPACT_OFF = "Auto-compaction is off for the rest of this reply."
-
-
 @dataclass
 class RequestStream:
     """Counters for one chat request, retained through completion until the next request."""
@@ -320,8 +318,7 @@ class ChatTurn:
     phase: str = "waiting"
     cold: bool = False
     last_event_at: float | None = None
-    # A failed or empty mid-turn summary turns auto-compaction off for the rest of the
-    # turn, so it is not requested again after every tool call.
+    # Suspend threshold checks after failure until overflow recovery or a new turn.
     auto_compact_failed: bool = False
     # When the turn was created, on the plain clock, for the activity row's elapsed time.
     created_at: float = field(default_factory=time.monotonic)
@@ -537,10 +534,7 @@ class ChatApp:
                 self._model_costs = dict(config.chat_model_costs)
                 self._thinking_display = config.tui_thinking_display
                 self._pane_wanted = config.tui_side_pane
-        self.available_themes: dict[str, Theme] = {
-            **BUILTIN_THEMES,
-            DROVE_THEME.name: DROVE_THEME,
-        }
+        self.available_themes: dict[str, Theme] = dict(AVAILABLE_THEMES)
         self._theme = theme if theme in self.available_themes else DEFAULT_TUI_THEME
         self._session_allowed_tools: set[str] = set()
         self._conversation_rules: frozenset[Grant] | None = None
@@ -797,7 +791,7 @@ class ChatApp:
         if self._summary_task and self._summary_task.get_name() == COMPACTING:
             status = "Stopping summary…" if self._summary_stopped else "Writing summary…"
         elif self._turn and self._turn.auto_compact_failed:
-            status = "Suspended for this turn"
+            status = "Threshold checks paused"
 
         gen = self._session.generation
         return PaneState(
@@ -1271,6 +1265,7 @@ class ChatApp:
                     access=self._access,
                     accept_edits=self._accept_edits,
                     skip=self._skip_permissions,
+                    shell_trusted=self.shell.trusted,
                 ),
                 self._apply_permissions,
             )
@@ -1908,24 +1903,25 @@ class ChatApp:
         if count > available:
             await self._show_note(f"Only {available} message(s) in this conversation to undo.")
             return
-        # A message a summary replaced comes back first: compactions are undone, newest
-        # first, until it is live again (not a restated copy).
+        # Undo newest first until the original prompt is live and no tool outputs
+        # shortened since that prompt remain. Older tool archives lack a boundary.
         history, compactions = list(self._history), list(self._session.compactions)
-        users = [
-            i
-            for i, msg in enumerate(history)
-            if msg["role"] == "user" and not msg.get("automated_check")
-        ]
-        while compactions and (count > len(users) or history[users[-count]].get(RESTATED)):
-            record = compactions.pop()
-            previous = next((r["summary"] for r in reversed(compactions) if "summary" in r), None)
-            history = revert_compaction(history, record, previous)
+        while True:
             users = [
                 i
                 for i, msg in enumerate(history)
                 if msg["role"] == "user" and not msg.get("automated_check")
             ]
-        index = users[-count]
+            if count <= len(users):
+                index = users[-count]
+                if not compactions or (
+                    not history[index].get(RESTATED)
+                    and compactions[-1].get("history_length", 0) <= index
+                ):
+                    break
+            record = compactions.pop()
+            previous = next((r["summary"] for r in reversed(compactions) if "summary" in r), None)
+            history = revert_compaction(history, record, previous)
         message = history[index]
         snapshot_id = message.get("snapshot")
         files = self._snapshot_off_reason()
@@ -2677,15 +2673,17 @@ class ChatApp:
 
         async def authorize() -> bool:
             nonlocal grant, terminal
+            alerted = False
             if isinstance(terminal, TerminalRequest) and self.shell.in_use:
                 # The user can change the directory or start a program until they
                 # leave. Only then describe the shell in an approval.
+                alerted = self._alert_after_long_turn("shell")
                 await self.shell.wait_until_free()
                 terminal = self.shell.parse(call["arguments"])
             if isinstance(terminal, TerminalRequest):
                 # A saved command grant never covers this shell: its directory and
                 # credentials can change between calls.
-                approved = await self._terminal_allowed(terminal)
+                approved = await self._terminal_allowed(terminal, alert=not alerted)
                 allowed = approved is not None
                 terminal = approved or terminal
             elif isinstance(terminal, ToolFailure):
@@ -2795,6 +2793,8 @@ class ChatApp:
         return await AgentLoop.execute_local(
             name,
             arguments,
+            history=turn.history,
+            compactions=turn.session.compactions,
             policy=self._policy_context(),
             grant=grant,
             versions=self._file_versions,
@@ -2850,7 +2850,10 @@ class ChatApp:
         except ValueError, OSError:
             self._warn("The defaults could not be saved to config; they last until you quit.")
         else:
-            self.notify("Saved as the default for new conversations")
+            message = "Saved as the default for new conversations"
+            if chosen.rules != self._configured_grants():
+                message += ". Rule changes stay in this one"
+            self.notify(message)
 
     def _describe_scope(self, grant: Grant) -> str:
         if grant.command is not None and grant.directory is not None:
@@ -2873,8 +2876,25 @@ class ChatApp:
             self._conversation_rules is not None,
             skill_roots=self._skill_roots(),
             accept_edits=self._accept_edits,
-            access=self._access,
+            # Nothing asks with that flag, so an Ask must not narrow what a call may read.
+            # The usual limits stay, for example for links that lead out of the workspace.
+            access={
+                key: access
+                for key, access in self._access.items()
+                if not (self._skip_permissions and access == "ask")
+            },
         )
+
+    def _edits_accepted(self) -> str:
+        """Where file changes run without asking: "everywhere", "workspace" or "". Ignores rules."""
+        # _policy_context() reads the config file, which is too slow for the status line.
+        policy = PolicyContext(self._cwd, False, allow_all=self._allow_all, access=self._access)
+        access = {tool_access(tool, policy) for tool in WRITE_TOOLS}
+        if self._skip_permissions or access == {"allow"}:
+            return "everywhere"
+        if self._accept_edits and not self._remote_endpoint and "default" in access:
+            return "workspace"
+        return ""
 
     def _skill_roots(self) -> tuple[Path, ...]:
         """Directories of the skills listed to the model in this run."""
@@ -2892,22 +2912,25 @@ class ChatApp:
         self._call_grant = decision.grant if allowed and not unlimited else None
         return allowed
 
-    async def _terminal_allowed(self, request: TerminalRequest) -> TerminalRequest | None:
+    async def _terminal_allowed(
+        self, request: TerminalRequest, *, alert: bool = True
+    ) -> TerminalRequest | None:
         """The request to run in the interactive shell, or None if the user denied it."""
         await self._permission_edit_finished(mandatory=True)
         request = replace(request, approved_revision=self.shell.revision)
         access = tool_access(TERMINAL, self._policy_context())
         trusted = self.shell.trusted and access != "ask"
         if self._skip_permissions or access == "allow" or trusted:
-            if request.private:
-                self._alert_after_long_turn()
+            if request.private and alert:
+                self._alert_after_long_turn("shell")
             return replace(request, unasked=True)
         choice = await self._ask_approval(
             request.approval(
                 remote=self._remote_endpoint,
                 existing_directory=self.shell.existing_directory,
                 access=access,
-            )
+            ),
+            alert=alert,
         )
         if choice == "allow-all":
             self._allow_all = True
@@ -2941,17 +2964,24 @@ class ChatApp:
     async def _settle_approval_removal(self) -> None:
         self._dismiss_approval_sync()
 
-    def _alert_after_long_turn(self) -> None:
+    def _alert_after_long_turn(self, event: NotifyEvent = "approval") -> bool:
+        """Signal that a long turn waits for the user, and tell whether it did."""
         import drove.tui as _tui
 
-        if self._turn is not None and self._turn_ran_long(self._turn, float(_tui.time.monotonic())):
-            self._notify("approval")
+        turn = self._turn
+        if turn is None or not self._turn_ran_long(turn, float(_tui.time.monotonic())):
+            return False
+        self._notify(event)
+        return True
 
-    async def _ask_approval(self, approval: InlineToolApproval) -> str | None:
+    async def _ask_approval(
+        self, approval: InlineToolApproval, *, alert: bool = True
+    ) -> str | None:
         self._active_approval = approval
         self._approval_future = asyncio.get_running_loop().create_future()
         self._update_status()
-        self._alert_after_long_turn()
+        if alert:
+            self._alert_after_long_turn()
         try:
             result = await self._wait(approval, self._approval_future)
             return result if isinstance(result, str) else None
@@ -3093,7 +3123,7 @@ class ChatApp:
                 return True
 
             async def reply() -> dict[int, dict[str, str]]:
-                return await AgentLoop.with_overflow_retry(request, recover)
+                return await AgentLoop.with_overflow_retry(turn, request, recover)
 
             async def request() -> dict[int, dict[str, str]]:
                 nonlocal t_first, had_tool_calls, stop_reason
@@ -3509,39 +3539,21 @@ class ChatApp:
         finally:
             self._summary_task = None
 
-    async def _request_summary(
-        self,
-        history: list[dict[str, Any]],
-        span: slice,
-        model: str | None = None,
-        *,
-        in_turn: bool = False,
-    ) -> str | None:
-        """The model's summary of ``history[span]``, or None when it failed or was stopped.
-
-        Esc cancels the request (``_summary_stopped`` then tells why). A failure
-        between turns pauses queued messages; inside a turn the reply carries on.
-        """
+    async def _request_summary(self, span: slice) -> str | None:
+        """Request a summary between turns, pausing queued messages on failure."""
         try:
-            summary = await self._run_summary(summary_request(history, span), model)
+            summary = await self._run_summary(summary_request(self._history, span), None)
         except Exception as error:
             reason = f"Could not compact: {_chat_error(error, self._endpoint)}"
-            if in_turn:
-                await self._show_note(f"{reason}\n{_IN_TURN_COMPACT_OFF}")
-            else:
-                self._queue_paused = True
-                await self._display_item(Message("error", reason))
+            self._queue_paused = True
+            await self._display_item(Message("error", reason))
             return None
         if summary is None:
             await self._show_note("Compaction stopped; the conversation is unchanged.")
             return None
         if not summary:
-            empty = "The model returned an empty summary; nothing was compacted."
-            if in_turn:
-                empty += f"\n{_IN_TURN_COMPACT_OFF}"
-            else:
-                self._queue_paused = True
-            await self._show_note(empty)
+            self._queue_paused = True
+            await self._show_note("The model returned an empty summary; nothing was compacted.")
             return None
         return summary
 
@@ -3560,15 +3572,7 @@ class ChatApp:
             if not compaction.archived:
                 await self._show_note("No older tool output to drop.")
                 return False
-            count = len(compaction.archived)
-            await self._commit_compaction(
-                kind,
-                compaction.history,
-                compaction.archived,
-                None,
-                f"Dropped {count} older tool output{'s' * (count != 1)} from context",
-                "the saved session keeps them",
-            )
+            await self._commit_tool_compaction(compaction, masked=False)
             return True
 
         span = summary_span(self._history)
@@ -3580,7 +3584,7 @@ class ChatApp:
         # second compaction can start while the summary is requested.
         self.is_generating = True
         try:
-            summary = await self._request_summary(self._history, span)
+            summary = await self._request_summary(span)
         finally:
             self.is_generating = False
             self._update_status()
@@ -3591,10 +3595,7 @@ class ChatApp:
         compaction = apply_summary(self._history, span, summary)
         count = len(compaction.archived)
         await self._commit_compaction(
-            kind,
-            compaction.history,
-            compaction.archived,
-            summary,
+            compaction,
             f"{'Auto-compacted' if auto else 'Compacted'} {count} messages into a summary",
             "the saved session keeps the originals",
         )
@@ -3609,16 +3610,17 @@ class ChatApp:
         )
         if masked is None:
             return False
-        count = len(masked.archived)
+        await self._commit_tool_compaction(masked, masked=True)
+        return True
+
+    async def _commit_tool_compaction(self, result: Compaction, *, masked: bool) -> None:
+        count = len(result.archived)
+        outputs = f"{count} older tool output{'s' * (count != 1)}"
         await self._commit_compaction(
-            "tools",
-            masked.history,
-            masked.archived,
-            None,
-            f"Auto-masked {count} older tool output{'s' * (count != 1)}",
+            result,
+            f"Auto-masked {outputs}" if masked else f"Dropped {outputs} from context",
             "the saved session keeps them",
         )
-        return True
 
     async def _compact_in_turn(self, turn: ChatTurn, *, forced: bool = False) -> bool:
         """Compact a running turn's history before its next request; True if it did.
@@ -3627,51 +3629,53 @@ class ChatApp:
         when that brings estimated context below the threshold without an extra LLM call.
         Otherwise everything but the latest tool call and its results is summarised, and
         the turn's user message is carried after the summary. *forced* summarises the
-        latest call too. A stop during the summary stops the turn.
+        latest call too and allows dropping older outputs if that fails. A stop
+        during the summary stops the turn.
         """
         from drove.agent_loop import AgentLoop
 
-        async def mask() -> bool:
-            if not await self._try_mask():
-                return False
-            turn.history = self._history
-            return True
-
-        async def summarise(span: slice, carried: int | None) -> bool:
+        async def summarise(span: slice) -> str | None:
             # The snapshot id must be on the user message before it is archived and copied:
             # /undo restores files from the original once the compaction is undone.
             await self._await_snapshot(turn)
-            summary = await self._request_summary(
-                turn.history, span, turn.model or self._model, in_turn=True
+            summary = await self._run_summary(
+                summary_request(turn.history, span), turn.model or self._model
             )
-            self._update_status()
             if summary is None:
-                if self._summary_stopped:
-                    turn.stop_requested = True
-                else:
-                    turn.auto_compact_failed = True
-                return False
-            compaction = apply_summary(turn.history, span, summary, carried)
+                turn.stop_requested = True
+                await self._show_note("Compaction stopped; the conversation is unchanged.")
+            return summary
+
+        try:
+            compaction = await AgentLoop.compact_turn(
+                turn.history,
+                forced=forced,
+                used=_context_used(self._last_usage),
+                total=self._context_length,
+                threshold=self._auto_compact_threshold,
+                summarise=summarise,
+            )
+        except Exception as error:
+            turn.auto_compact_failed = True
+            reason = f"Could not compact: {_chat_error(error, self._endpoint)}"
+            await self._show_note(reason if forced else f"{reason}\n{THRESHOLD_CHECKS_PAUSED}")
+            self._update_status()
+            return False
+        if compaction is None:
+            return False
+        turn.auto_compact_failed = False
+        if compaction.kind == "tools":
+            await self._commit_tool_compaction(compaction, masked=not forced)
+        else:
             # The carried copy now stands for the turn's message (its snapshot id included).
             turn.user_message = compaction.history[1]
             count = len(compaction.archived)
             await self._commit_compaction(
-                "summary",
-                compaction.history,
-                compaction.archived,
-                summary,
+                compaction,
                 f"Auto-compacted {count} messages into a summary mid-reply",
                 "the saved session keeps the originals",
             )
-            return True
-
-        return await AgentLoop.compact_turn(
-            turn.history,
-            forced=forced,
-            try_mask=mask,
-            above_threshold=lambda: self._should_auto_compact(pending=pending_tokens(turn.history)),
-            summarise=summarise,
-        )
+        return True
 
     def _estimate_compaction(self, new_history: list[dict[str, Any]]) -> tuple[int, int] | None:
         """Tokens in context now and after switching to *new_history*, or None if unknown.
@@ -3729,25 +3733,22 @@ class ChatApp:
 
     async def _commit_compaction(
         self,
-        kind: CompactionKind,
-        history: list[dict[str, Any]],
-        archived: list[dict[str, Any]],
-        summary: str | None,
+        result: Compaction,
         note: str,
         detail: str,
     ) -> None:
         import drove.tui as _tui
 
-        estimate = self._estimate_compaction(history)
+        estimate = self._estimate_compaction(result.history)
         saved = estimate[0] - estimate[1] if estimate is not None else None
         if saved is not None and saved > 0:
             note += f" · ~{_compact_tokens(saved)} tokens saved"
         note += f"; {detail}."
 
         # In place: a running turn appends to this same list.
-        self._history[:] = history
+        self._history[:] = result.history
         self._session.messages = self._history
-        self._session.record_compaction(kind, archived, summary)
+        self._session.record_compaction(result.kind, result.archived, result.summary)
         # Usage described the old history: the meters show an estimate until the next reply.
         self._last_usage = {}
         self._set_context_estimate(estimate[1] if estimate is not None else None)
@@ -4069,7 +4070,7 @@ class ChatApp:
             f"Context messages: {len(self._history)}",
             self._project_details(),
             f"Plan mode: {'on (read-only)' if self._plan_mode else 'off'}",
-            f"Accept edits: {'on (workspace)' if self._accept_edits else 'off'}",
+            f"Accept edits: {f'on ({edits})' if (edits := self._edits_accepted()) else 'off'}",
             f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}",
         ]
         context_lines = [f"Context: {context}", f"Auto-compaction: {auto_compact}"]
@@ -4143,9 +4144,10 @@ class ChatApp:
             parts.append("Plan mode (read-only)")
         if self.shell.active:
             parts.append("Bash open · Ctrl+] switches · /shell close")
-        if access := access_summary(self._allow_all, self._access):
+        access = access_summary(self._allow_all, self._access)
+        if access and not self._skip_permissions:
             parts.append(f"{access} · this conversation")
-        if self._accept_edits and not (self._skip_permissions or self._allow_all):
+        if self._edits_accepted() == "workspace":
             parts.append("Accept edits · workspace")
         if run is not None and beside:
             parts.append(f"Running {one_line(run.entry.command, 40)}… {run.entry.elapsed()}s")

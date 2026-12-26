@@ -15,14 +15,19 @@ including when you use a remote endpoint.
 ## Tool approvals
 
 Review the command, path or URL in the prompt above the composer. Scroll
-to see the full request. Drove spells out characters that can hide or
-reorder text and labels long gaps, for example `⟨U+202E⟩` and `⟨500 spaces⟩`.
+to see the full request. On a short terminal, the prompt opens at the command
+or diff. Scroll up for the directory and what a grant covers. A `┆` marks each
+further line of a command or argument. Rows that continue a long line are
+indented. A `↳` there means that nothing is left out at the break. Without it,
+the line has one more space there. Drove spells out characters that can hide,
+move or reorder text and labels long gaps, for example `⟨U+202E⟩`,
+`⟨900 × U+2800⟩` and `⟨500 spaces⟩`.
 
 For `write_file` and `edit_file`, the prompt shows the full unified diff
 against a regular UTF-8 file of up to 256 KiB in the workspace. If Drove
 cannot preview the original, you see the proposed changes only. This
 includes paths outside the workspace or through symlinks. Completed tool
-entries show the literal arguments and up to 120 lines of the diff.
+entries show the arguments and up to 120 lines of the diff.
 
 If a prompt arrives while you're typing, the composer can keep focus. Press
 **Tab** to review the request before using the approval keys. Drove ignores
@@ -47,6 +52,7 @@ These are the defaults before you change [permissions](#edit-conversation-rules)
 | [Interactive shell](#interactive-shell) | Ask for each handoff or reuse request. Ordinary command grants never cover this shell. |
 | `fetch_url` | Ask for an HTTP(S) origin, including scheme, host and port. Up to five redirects are followed. A different origin needs its own approval. Private addresses need explicit approval. |
 | `check_background_task`, `todo_write` | Checking a job and updating the conversation's plan need no approval. |
+| [`read_tool_output`](#what-the-model-receives) | Selecting text from a captured result in this conversation needs no further approval, including on remote endpoints. |
 
 Drove resolves `~`, relative paths and symlinks before checking scope.
 Recursive reads stay within approved directories. An endpoint is local
@@ -82,7 +88,12 @@ grant takes priority, followed by the tool setting, its category and finally
   remote endpoints. For web pages it includes private addresses.
 - **Ask every time** requests approval even with **Allow all** or for local
   workspace reads, unless a matching grant already permits the call.
-  **Ask once per shell** grants access until that interactive shell closes.
+  For **Shell commands** it also covers the interactive shell. For **Read
+  file** it also covers **Search files**, which can show lines of a file.
+  For **Read file**, **List files** or **Search files** it covers **Explore
+  codebase**. Change those settings themselves to choose otherwise. Approving
+  `explore_codebase` for a directory then keeps its reads inside it.
+- **Ask once per shell** grants access until that interactive shell closes.
 - Press **n** to add a rule or **Enter** on a rule to edit it. Use **Tab**
   or **Shift+Tab** to choose a tool. Type a directory, exact command in the
   chat directory, or HTTP(S) origin. For `fetch_url`, **Ctrl+T** toggles
@@ -112,6 +123,7 @@ terminal = "once"
 Use `read_files` or `edit_files` for a file category, or name one of its
 tools from the table above. The other keys are `shell_execute` for ordinary
 commands, `terminal` for interactive Bash and `fetch_url` for web requests.
+With `shell_execute = "ask"`, `terminal` asks too unless you set it.
 The values are `allow` and `ask`. Only `terminal` also accepts `once`. Omit
 a key to inherit its category or **Allow all**.
 
@@ -170,24 +182,56 @@ A tool row appears as the model writes its arguments. It moves from
 The clock starts after approval. Denied and skipped calls have no execution
 time. A turn's total duration includes waits and approvals. Drove records
 outcomes and timings in saved chats. Older sessions can lack timing data.
+Folded file reads show the number of lines returned or a truncation notice.
+Searches of a saved result show the number of excerpts.
 
-- Click a row, or focus it with **Tab** and press **Enter**, to inspect its
-  arguments and output. **Ctrl+O** expands or folds all tool rows for the
-  current run. **Alt+←/→** moves between failed commands.
+- Click a row or its **[?]** marker, or focus it with **Tab** and press
+  **Enter**. The first line explains what the tool does. The marker may be
+  hidden on narrow screens. **Ctrl+O** expands or folds all tool rows for
+  the current run. **Alt+←/→** moves between failed commands.
+- Expanded calls show labeled arguments, with grouped lists and line breaks
+  preserved in values. A simple shell call shows the command after `$`.
+  Incomplete or malformed arguments stay literal. On color terminals, Drove
+  highlights recognized code, search matches, diffs, JSON and shell output
+  such as the exit status. Other text stays plain.
 - Calls run in order except adjacent read-only tools that need no approval.
   Those can run in parallel under a group row. Expand or fold the group
   with **Enter**. The grouping survives a session resume.
 - `shell_execute` streams recent lines while running. Expand it for output
   from the start. Drove sets `PYTHONUNBUFFERED=1` and uses `stdbuf` when
   available. Some programs still buffer output until exit. When a command finishes,
-  the row shows the result sent to the model, with stdout, stderr and the
+  the row shows the captured result, with stdout, stderr and the
   return code. Background jobs keep counting until completion, even after
   a reply. Quitting records unfinished commands as stopped.
 
-Tool results are capped at 20 KiB. Long shell output keeps the beginning and
-end of each stream so the model can see final errors. Truncated shell results
-include a private temporary log path for the interleaved output. Logs can
-contain secrets. Remove them when finished. Output beyond 64 MiB per command
+### What the model receives
+
+Drove sends results of up to 4,096 characters directly. For longer results,
+the model gets a preview with 512 characters from each end, the size and
+an `output_id`. Expand the row to see the captured text and the same ID.
+This works even with automatic compaction off.
+
+The model can use `read_tool_output` to select just what it needs. For
+example, after a long build, ask it to find `FAILED` in the previous output
+and show the surrounding lines. It can search with `query` (up to 512
+characters of literal, case-sensitive text on one line), then use
+`start_line` and `end_line` to read an inclusive range. Lines count from
+1 in the captured result, including headers. A match in a long line returns
+nearby text. To read further, the model can specify a 1-based
+`start_column` on the first selected line. Each reply fits within 4,096
+characters and gives continuation coordinates if more is available.
+
+An ID refers only to tool results in this conversation, including its
+archives after compaction and resume. After `/undo`, the model can no longer
+retrieve a result that belonged only to the discarded turns. Looking up an
+ID never reruns a tool or opens a file. Treat any captured text as shareable with the endpoint,
+since the model can ask for more of it without a new approval.
+
+The capture limit remains 20 KiB per result. Long shell output keeps the
+beginning and end of each stream. A lookup can only search the retained
+text. Truncated shell results include a private temporary log path for
+the interleaved output. Logs can contain secrets. Remove them when finished.
+Output beyond 64 MiB per command
 is omitted from the log and the path is labelled partial. Reading a log
 outside the workspace requires the usual read approval.
 
@@ -260,7 +304,9 @@ Checkpoints** to review changes or prepare a rewind.
 - `/undo` rewinds one turn, or use `/undo N` to rewind N turns at once. The
   earliest rewound prompt returns to the composer with its images, excluding
   any shared `!` output. Wait for active tools or replies to finish first.
-  Queued follow-ups are kept.
+  Queued follow-ups are kept. Drove restores tool results shortened during
+  the rewound turns, including after you resume the session. Older sessions
+  that lack a record of when results were shortened may keep placeholders.
 - With a matching snapshot, `/undo` also restores changed or deleted files
   and removes new ones. **This includes changes by you or other processes**
   since the snapshot. Review `/diff` first.
@@ -321,14 +367,16 @@ finish before `/new`, `/clear`, `/undo` or switching conversations.
 
 In interactive `drove chat` on Linux or macOS, press **Ctrl+]** or type
 `/shell` to open Bash in the chat's working directory. It starts without
-profile or rc files and with Bash history disabled.
+profile or rc files. Bash keeps no command history, so **Up** recalls nothing.
 
 **Ctrl+]** switches between Bash and chat even while a program runs or the
 model replies. Close any open chat prompt first. Programs keep running in
 the shell. When you return, Drove replays up to 256 KiB of missed output
-and full-screen programs repaint. If an approval arrives while you're in
-Bash, Drove can ring the bell according to `chat_notify`. Shell programs
-never receive **Ctrl+]**. In Vim, use `g]` or `:tag` instead.
+and full-screen programs repaint. Output that your background jobs print
+while the model runs a reuse command is not replayed. If a request needs your
+approval or this shell while you're in Bash, Drove can ring the bell according
+to `chat_notify`. Shell programs never receive **Ctrl+]**. In Vim, use `g]`
+or `:tag` instead.
 
 To end the session, type `exit` and press **Ctrl+]** when prompted, or use
 `/shell close` in chat. Quitting, changing conversations, forking or undoing
@@ -362,8 +410,12 @@ The model can request two modes of `shell_execute` in this shell.
   reuse command or hitting its timeout closes the shell.
 
 The model cannot use a shell with a running program or a partially typed
-command. Finish it yourself first. Both modes use the shell's current
-directory. For an existing shell, the approval
+command. Finish it yourself first. If Drove still says that the shell is busy
+at an empty prompt, press **Enter** there. This can happen after **Tab**
+completion, after you move the cursor in a line or use an **Alt** key, after you
+erase text that you typed while a command was running, and after any key in vi mode
+or in the Bash 3.2 that macOS includes.
+Both modes use the shell's current directory. For an existing shell, the approval
 shows that directory locally. Both modes reject `workdir` and `"background": true`.
 When Bash or its replacement exits, Drove stops jobs in that terminal session,
 including jobs started with `&`. A program that starts a separate session can
@@ -385,12 +437,18 @@ want the model to request access to its state.
 
 ## Tool progress and recovery
 
+Drove waits for the response stream to finish before running its tool calls.
+If the server reports an error, a chunk is malformed or the stream ends
+early, Drove discards those pending calls. A final `[DONE]` marker cannot
+override an earlier error. See [context overflow recovery](./chat-controls.md#automatic-compaction)
+for when Drove retries a request.
+
 During a user turn, Drove remembers file reads across automatic compaction and
 shell commands. Each read still checks permissions and runs again. Drove keeps
-the full result in the session. Prompts and summaries can shorten a large
-repeat only when an earlier read of the same path, line range and numbering
-mode returned the same text and is still visible. If that copy disappears,
-the next matching read supplies the text again.
+the captured result in the session. When an earlier read of the same path,
+line range and numbering mode returned the same text and is still visible,
+prompts and summaries can replace a repeat with a short reference. If that
+copy disappears, the next matching read supplies the text or its preview again.
 
 Eight unchanged reads in the last 20 tool calls trigger a reminder. At 12,
 the model gets a recovery checkpoint with recent file ranges and the window

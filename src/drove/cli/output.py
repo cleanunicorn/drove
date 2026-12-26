@@ -4,23 +4,28 @@ Use Text for all dynamic values: model names and paths are not Rich markup.
 Console detects redirected output and NO_COLOR without application settings.
 """
 
+from __future__ import annotations
+
 from collections.abc import Iterable
 from difflib import get_close_matches
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import typer
-from rich import box
-from rich.console import Console
-from rich.prompt import Confirm
-from rich.table import Table
-from rich.text import Text
+
+if TYPE_CHECKING:
+    from rich.console import Console
+    from rich.table import Table
 
 
 def console(*, stderr: bool = False) -> Console:
+    from rich.console import Console
+
     return Console(highlight=False, stderr=stderr)
 
 
 def heading(out: Console, title: str, detail: str | None = None) -> None:
+    from rich.text import Text
+
     out.print(Text.assemble(("drove", "bold cyan"), " / ", (title, "bold")))
     if detail:
         out.print(Text(detail, style="dim"))
@@ -28,11 +33,16 @@ def heading(out: Console, title: str, detail: str | None = None) -> None:
 
 
 def section(out: Console, title: str) -> None:
+    from rich.text import Text
+
     out.print()
     out.print(Text(title, style="bold cyan"))
 
 
 def table(*columns: str) -> Table:
+    from rich import box
+    from rich.table import Table
+
     result = Table(
         box=box.SIMPLE,
         padding=(0, 1),
@@ -47,6 +57,9 @@ def table(*columns: str) -> Table:
 
 
 def fields(out: Console, rows: Iterable[tuple[str, object]]) -> None:
+    from rich.table import Table
+    from rich.text import Text
+
     result = Table.grid(padding=(0, 2))
     result.add_column(style="dim")
     result.add_column(overflow="fold")
@@ -56,11 +69,16 @@ def fields(out: Console, rows: Iterable[tuple[str, object]]) -> None:
 
 
 def hint(out: Console, message: str) -> None:
+    from rich.text import Text
+
     out.print(Text(message, style="dim"))
 
 
 def confirm_action(out: Console, action: str) -> None:
     """Ask for explicit consent; rejection and EOF retain CLI abort semantics."""
+    from rich.prompt import Confirm
+    from rich.text import Text
+
     try:
         accepted = Confirm.ask(Text(action, style="bold"), console=out, default=False)
     except EOFError:
@@ -77,6 +95,8 @@ def notice(
     out: Console | None = None,
 ) -> None:
     """Print literal human feedback whose meaning does not depend on color."""
+    from rich.text import Text
+
     target = out if out is not None else console(stderr=level in {"Warning", "Error"})
     style = {"Success": "green", "Warning": "yellow", "Error": "red", "Info": "cyan"}[level]
     target.print(Text.assemble((f"{level}: ", f"bold {style}"), message))

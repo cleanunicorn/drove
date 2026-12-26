@@ -5,12 +5,15 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/cursor"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
+	"github.com/rivo/uniseg"
 	"golang.org/x/text/cases"
 )
 
@@ -38,6 +41,7 @@ type approvalCache struct {
 	width   int
 	palette Palette
 	lines   []string
+	request int // the line where the command or diff starts
 }
 
 type panelHit struct {
@@ -202,7 +206,10 @@ func (m *Panel) deleteSession() Action {
 
 func (m *Panel) scroll(delta int) {
 	m.selection.Clear()
-	m.offset = max(0, min(m.lastOffset, m.offset+delta))
+	offset := max(0, min(m.lastOffset, m.offset+delta))
+	if offset != m.offset {
+		m.offset, m.reveal = offset, false
+	}
 }
 
 func (m *Panel) scrollable() bool {
@@ -594,9 +601,12 @@ func (m *Panel) renderBody(w int, p Palette) (panelContent, string) {
 		c := &m.approval
 		if c.width != w || c.palette != p || c.body != d.Body {
 			content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
-			*c = approvalCache{body: d.Body, width: w, palette: p, lines: approvalLines(content, w, p)}
+			*c = approvalCache{body: d.Body, width: w, palette: p}
+			c.lines, c.request = approvalLines(content, w, p)
 		}
 		b.lines = c.lines
+		// A short terminal cannot show everything. Open where the request starts.
+		b.start, b.end = c.request, min(len(c.lines), c.request+3)
 		return b, ""
 	}
 	content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
@@ -641,31 +651,144 @@ func diffColor(line string, other lipgloss.Color, p Palette) lipgloss.Color {
 	return other
 }
 
+// Characters that terminals draw in two columns, although the width table of this
+// program says one: Unicode 16 widened most of them, the rest are emoji and numbers.
+var wide = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{0x261D, 0x261D, 1}, {0x2630, 0x2637, 1}, {0x268A, 0x268F, 1}, {0x26F9, 0x26F9, 1},
+		{0x270C, 0x270D, 1}, {0x31E4, 0x31E5, 1}, {0x3248, 0x324F, 1}, {0x4DC0, 0x4DFF, 1},
+	},
+	R32: []unicode.Range32{{0x18CFF, 0x18CFF, 1}, {0x1D300, 0x1D356, 1}, {0x1D360, 0x1D376, 1}, {0x1F000, 0x3FFFD, 1}},
+}
+
+// cells returns the most columns that a terminal may use for s. Some draw an emoji
+// with a skin tone or a syllable as one character, others draw each part of it. The
+// locale has no say, unlike in ansi.StringWidthWc: it would also widen frames.
+func cells(s string) int {
+	var table runewidth.Condition
+	total := 0
+	for s != "" {
+		if s[0] < 0x80 && (len(s) == 1 || s[1] < 0x80) {
+			total++
+			s = s[1:]
+			continue
+		}
+		cluster, rest, width, _ := uniseg.FirstGraphemeClusterInString(s, -1)
+		s = rest
+		parts := 0
+		for _, r := range cluster {
+			width := table.RuneWidth(r)
+			if unicode.Is(wide, r) {
+				width = 2
+			} else if unicode.Is(unicode.Mc, r) {
+				width = max(width, 1)
+			}
+			parts += width
+		}
+		total += max(parts, width)
+	}
+	return total
+}
+
+// narrow cuts s so that no terminal draws it wider than width.
+func narrow(s string, width int, tail string) string {
+	plain := ansi.Strip(s)
+	if cells(plain) <= width && ansi.StringWidth(plain) <= width {
+		return s
+	}
+	room, limit := width-cells(tail), ansi.StringWidth(tail)
+	for g := uniseg.NewGraphemes(plain); g.Next(); {
+		if room -= cells(g.Str()); room < 0 {
+			break
+		}
+		limit += ansi.StringWidth(g.Str())
+	}
+	// Characters without a width of their own can make this one too low.
+	for limit = min(width, limit+1); limit > 0; limit-- {
+		if line := ansi.Truncate(s, limit, tail); cells(ansi.Strip(line)) <= width {
+			return line
+		}
+	}
+	return ""
+}
+
+type wrappedRow struct {
+	text   string
+	joined bool // continues a word of the row above
+}
+
+// wrapRows breaks a line into rows of at most first and then rest columns, either
+// between words or right at the edge. Where it breaks at a blank, it leaves out that
+// one, as nobody would see it there. Every other character is kept.
+func wrapRows(line string, first, rest int, words bool) []wrappedRow {
+	var parts []string
+	var widths []int
+	for g := uniseg.NewGraphemes(line); g.Next(); {
+		if width := cells(g.Str()); width <= min(first, rest) {
+			parts, widths = append(parts, g.Str()), append(widths, width)
+			continue
+		}
+		for _, r := range g.Runes() { // Marks stacked on one character can fill rows.
+			parts, widths = append(parts, string(r)), append(widths, cells(string(r)))
+		}
+	}
+	var rows []wrappedRow
+	joined, limit := false, first
+	for start := 0; ; limit = rest {
+		end, gap, width := start, -1, 0
+		for ; end < len(parts); end++ {
+			if parts[end] == " " && end > start && parts[end-1] != " " {
+				gap = end
+			}
+			if width += widths[end]; width > limit && end > start {
+				break
+			}
+		}
+		if end == len(parts) {
+			return append(rows, wrappedRow{strings.Join(parts[start:], ""), joined})
+		}
+		next := end
+		if gap > 0 && (words || strings.Trim(strings.Join(parts[gap:end], ""), " ") == "") {
+			end, next = gap, gap+1
+		}
+		rows = append(rows, wrappedRow{strings.Join(parts[start:end], ""), joined})
+		start, joined = next, next == end
+	}
+}
+
 // approvalLines dims where and how a call runs, up to the first blank line, so
 // that the command or diff below it stands out. Every character stays visible.
-func approvalLines(content string, w int, p Palette) []string {
+// It also returns the row where that request starts.
+func approvalLines(content string, w int, p Palette) (lines []string, start int) {
 	about, request, found := strings.Cut(content, "\n\n")
 	if !found {
 		about, request = "", content
 	}
-	var lines []string
+	command := strings.HasPrefix(request, "$ ")
 	add := func(text string, color func(string) lipgloss.Color, bold bool) {
 		for _, line := range strings.Split(text, "\n") {
 			style := lipgloss.NewStyle().Foreground(color(line)).Bold(bold)
-			// Break commands and sentences between words. Diffs keep their columns.
-			wrapped, indent := ansi.Hardwrap(line, w, true), ""
-			if strings.HasPrefix(request, "$ ") && w > 8 {
-				indent = "  "
-			}
-			if indent != "" || diffColor(line, "", p) == "" && !strings.HasPrefix(line, " ") {
-				// Wrap can overshoot by a column at a hyphen, which would hide a character.
-				wrapped = ansi.Hardwrap(ansi.Wrap(line, w-len(indent), ""), w-len(indent), true)
-			}
-			for i, part := range strings.Split(wrapped, "\n") {
-				if i > 0 && text == request {
-					part = indent + part
+			mark, rest, words := "", w, true
+			if text == request {
+				// Break commands and sentences between words. Diffs keep their columns.
+				words = command || diffColor(line, "", p) == "" && !strings.HasPrefix(line, " ")
+				if command && strings.HasPrefix(line, "$ ") || strings.HasPrefix(line, "┆ ") {
+					mark, line, _ = strings.Cut(line, " ")
+					mark += " "
 				}
-				lines = append(lines, style.Render(part))
+			}
+			if w > 4 {
+				rest = w - 2
+			}
+			for i, row := range wrapRows(line, w-cells(mark), rest, words) {
+				if i > 0 && rest < w {
+					// Only a new line starts at the edge, so a value cannot pass for one.
+					mark = "  "
+					if row.joined {
+						mark = "↳ " // Nothing is left out here, not even a blank.
+					}
+				}
+				lines = append(lines, style.Render(mark+row.text))
 			}
 		}
 	}
@@ -673,8 +796,9 @@ func approvalLines(content string, w int, p Palette) []string {
 		add(about, func(string) lipgloss.Color { return p.Muted }, false)
 		lines = append(lines, "")
 	}
-	add(request, func(line string) lipgloss.Color { return diffColor(line, p.Text, p) }, strings.HasPrefix(request, "$ "))
-	return lines
+	start = len(lines)
+	add(request, func(line string) lipgloss.Color { return diffColor(line, p.Text, p) }, command)
+	return lines, start
 }
 
 func (m *Panel) buttons(w int, p Palette) ([]string, []panelHit) {
@@ -761,19 +885,30 @@ func (m *Panel) View(width, maxHeight int, p Palette) string {
 			m.offset = body.end - m.page
 		}
 		m.offset = min(m.offset, body.start)
-		m.reveal = false
+		m.reveal = d.Kind == "approval" // until the user scrolls, whatever the size
+	}
+	if d.Kind == "approval" && m.lastOffset == 0 {
+		m.reveal = true
 	}
 	m.offset = min(m.lastOffset, max(0, m.offset))
+	measure := ansi.StringWidth
+	cut := ansi.Truncate
+	if d.Kind == "approval" {
+		// A row that the terminal breaks would push the request out of view.
+		measure = func(s string) int { return cells(ansi.Strip(s)) }
+		cut = narrow
+	}
 	if m.lastOffset > 0 {
-		header[0] += fmt.Sprintf("  ↑↓ %d/%d", m.offset+1, m.lastOffset+1)
+		// A long title must not push out the only sign that there is more to read.
+		mark := fmt.Sprintf("  ↑↓ %d/%d", m.offset+1, m.lastOffset+1)
+		header[0] = cut(header[0], max(0, w-ansi.StringWidth(mark)), "…") + mark
 	}
 	if showBorder {
 		m.lines = append(m.lines, "")
 	}
 	appendLine := func(s string) {
-		line := ansi.Truncate(s, w, "…")
-		line += strings.Repeat(" ", w-ansi.StringWidth(line))
-		m.lines = append(m.lines, line)
+		line := cut(s, w, "…")
+		m.lines = append(m.lines, line+strings.Repeat(" ", w-measure(line)))
 	}
 	for _, s := range header {
 		appendLine(s)

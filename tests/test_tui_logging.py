@@ -10,12 +10,13 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 from click.testing import Result
-from textual.logging import TextualHandler
 from typer.testing import CliRunner
 
 from drove.chat_models import ChatModel, fetch_models_async
 from drove.cli.main import app
-from drove.cli.tui_logging import textual_logging
+from drove.cli.quant_picker import build_candidates
+from drove.cli.tui_logging import suppress_terminal_logging
+from drove.downloader import DownloadPlan
 from drove.sessions import new_session
 from drove.tui.go_client import GoChat
 
@@ -67,7 +68,7 @@ def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def emitting_run(seen: list[list[logging.Handler]]) -> Callable[..., None]:
-    """Stand in for App.run: note the root handlers and log like a live chat would."""
+    """Stand in for a full-screen runner: note the root handlers and log like a live chat would."""
 
     def run(*args: object, **kwargs: object) -> None:
         seen.append(logging.getLogger().handlers[:])
@@ -78,9 +79,9 @@ def emitting_run(seen: list[list[logging.Handler]]) -> Callable[..., None]:
     return run
 
 
-def assert_routed_to_textual(seen: list[list[logging.Handler]], output: str) -> None:
+def assert_suppressed(seen: list[list[logging.Handler]], output: str) -> None:
     assert len(seen) == 1
-    assert len(seen[0]) == 1 and isinstance(seen[0][0], TextualHandler)
+    assert len(seen[0]) == 1 and isinstance(seen[0][0], logging.NullHandler)
     assert "HTTP Request" not in output
     assert "sentinel" not in output
 
@@ -103,7 +104,7 @@ def test_chat_keeps_logging_off_the_terminal(cfg: Path, tmp_path: Path, verbose:
     ):
         result = invoke(args)
     assert result.exit_code == 0, result.output
-    assert_routed_to_textual(seen, result.output)
+    assert_suppressed(seen, result.output)
 
 
 def test_initial_model_picker_keeps_logging_off_the_terminal(
@@ -118,33 +119,39 @@ def test_initial_model_picker_keeps_logging_off_the_terminal(
     ):
         result = invoke(["-c", str(cfg), "chat"])
     assert result.exit_code == 0, result.output
-    assert_routed_to_textual(seen, result.output)
+    assert_suppressed(seen, result.output)
 
 
 def test_observe_tui_keeps_logging_off_the_terminal(cfg: Path) -> None:
     seen: list[list[logging.Handler]] = []
-    with patch("drove.observe_tui.ObserveApp.run", emitting_run(seen)):
+    with (
+        patch("drove.go_screens.is_terminal", return_value=True),
+        patch("drove.go_screens.run_observe", side_effect=emitting_run(seen)),
+    ):
         result = invoke(["-c", str(cfg), "observe"])
     assert result.exit_code == 0, result.output
-    assert_routed_to_textual(seen, result.output)
+    assert_suppressed(seen, result.output)
 
 
-def test_quant_picker_keeps_logging_off_the_terminal() -> None:
+def test_quant_picker_keeps_logging_off_the_terminal(tmp_path: Path) -> None:
     from drove.cli.models import _prompt_quant_choice
 
+    plan = DownloadPlan(
+        "org/model", {"model-Q4_K_M.gguf": 400, "model-Q8_0.gguf": 800}, "org/model", False
+    )
+    candidates = build_candidates(plan, None, tmp_path)
     terminal = io.StringIO()
     seen: list[list[logging.Handler]] = []
     with (
         bare_root() as root,
         patch("sys.stdin.isatty", return_value=True),
         patch("sys.stdout.isatty", return_value=True),
-        patch("drove.cli.quant_picker.QuantPicker") as picker,
+        patch("drove.go_screens.run_picker", side_effect=emitting_run(seen)),
     ):
         root.addHandler(logging.StreamHandler(terminal))
         root.setLevel(logging.INFO)
-        picker.return_value.run.side_effect = emitting_run(seen)
-        assert _prompt_quant_choice([], "textual-dark") is None
-    assert_routed_to_textual(seen, terminal.getvalue())
+        assert _prompt_quant_choice(candidates, "textual-dark") is None
+    assert_suppressed(seen, terminal.getvalue())
 
 
 @pytest.mark.parametrize("command", ["server", "serve"])
@@ -155,12 +162,12 @@ def test_server_still_logs_to_stderr(cfg: Path, command: str, verbose: bool) -> 
     run_stub = emitting_run(seen)
     with (
         patch("drove.proxy.create_app"),
-        patch("drove.cli.server.uvicorn.run", side_effect=run_stub),
+        patch("uvicorn.run", side_effect=run_stub),
         patch("drove.proxy_runner.run_go_proxy_server", side_effect=run_stub),
     ):
         result = invoke(args)
     assert result.exit_code == 0, result.output
-    assert not any(isinstance(h, TextualHandler) for h in seen[0])
+    assert not any(isinstance(h, logging.NullHandler) for h in seen[0])
     assert f"INFO httpx: {HTTP_LINE}" in result.stderr
     assert "WARNING drove.test: sentinel warning" in result.stderr
     assert ("DEBUG drove.test: sentinel debug" in result.stderr) is verbose
@@ -190,7 +197,7 @@ async def test_live_chat_requests_stay_off_terminal(
     with bare_root() as root:
         root.addHandler(logging.StreamHandler(terminal))
         root.setLevel(logging.DEBUG if verbose else logging.INFO)
-        with textual_logging():
+        with suppress_terminal_logging():
             assert chat._history[-1]["content"] == "earlier"
             assert [event async for event in chat._stream_chat(chat._history)]
             assert await fetch_models_async("http://x.test", None) == [ChatModel("a")]
@@ -198,36 +205,36 @@ async def test_live_chat_requests_stay_off_terminal(
     assert terminal.getvalue() == ""
 
 
-def test_textual_logging_is_silent_without_an_active_app() -> None:
+def test_suppress_terminal_logging_is_silent() -> None:
     terminal = io.StringIO()
     with bare_root() as root, patch("sys.stderr", io.StringIO()) as err:
         root.addHandler(logging.StreamHandler(terminal))
-        with textual_logging():
+        with suppress_terminal_logging():
             logging.getLogger("drove.test").error("no app yet")
     assert terminal.getvalue() == "" and err.getvalue() == ""
 
 
-def test_textual_logging_reuses_the_cli_formatter() -> None:
+def test_suppress_terminal_logging_reuses_the_cli_formatter() -> None:
     original = logging.StreamHandler(io.StringIO())
     original.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
     with bare_root() as root:
         root.addHandler(original)
-        with textual_logging():
+        with suppress_terminal_logging():
             (handler,) = root.handlers
             assert handler.formatter is original.formatter
 
 
 @pytest.mark.parametrize("exc", [None, RuntimeError, KeyboardInterrupt])
-def test_textual_logging_restores_handlers(exc: type[BaseException] | None) -> None:
+def test_suppress_terminal_logging_restores_handlers(exc: type[BaseException] | None) -> None:
     first, second = logging.StreamHandler(io.StringIO()), logging.NullHandler()
     with bare_root() as root:
         root.addHandler(first)
         root.addHandler(second)
         root.setLevel(logging.DEBUG)
         try:
-            with textual_logging():
+            with suppress_terminal_logging():
                 (handler,) = root.handlers
-                assert isinstance(handler, TextualHandler)
+                assert isinstance(handler, logging.NullHandler)
                 if exc is not None:
                     raise exc
         except BaseException as caught:
@@ -237,8 +244,8 @@ def test_textual_logging_restores_handlers(exc: type[BaseException] | None) -> N
     assert not first.stream.closed
 
 
-def test_textual_logging_with_no_prior_handlers() -> None:
+def test_suppress_terminal_logging_with_no_prior_handlers() -> None:
     with bare_root() as root:
-        with textual_logging():
+        with suppress_terminal_logging():
             assert len(root.handlers) == 1
         assert root.handlers == []

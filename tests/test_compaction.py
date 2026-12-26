@@ -172,7 +172,8 @@ def test_second_compaction_replaces_the_summary_and_feeds_the_old_one_in():
 
 def test_summary_request_clips_long_tool_output_and_has_no_tools():
     outcome = "HTTP 403: this device was removed by an administrator\nReturn code: 1"
-    output = "begin log\n" + "y" * 50_000 + outcome
+    # Full inline observations can still exceed the smaller summary budget.
+    output = "begin log\n" + "y" * 3000 + outcome
     history = conversation(1) + tool_turn(2, output=output)
     request = summary_request(history, summary_span(history))
     assert [m["role"] for m in request] == ["system", "user"]
@@ -338,6 +339,17 @@ def test_old_session_files_without_compactions_still_load(tmp_path: Path):
     assert "compactions" not in session.to_dict()
 
 
+def test_legacy_tool_archive_without_history_length_still_loads(tmp_path: Path):
+    history = conversation(4)
+    compacted = drop_tool_outputs(history)
+    session = new_session("m")
+    session.messages = compacted.history
+    session.compactions = [{"kind": "tools", "messages": compacted.archived}]
+    save_session(tmp_path, session)
+    saved = load_session(next(tmp_path.rglob("*.json")))
+    assert full_conversation(saved) == history
+
+
 @pytest.mark.parametrize(
     "compactions",
     [
@@ -345,6 +357,8 @@ def test_old_session_files_without_compactions_still_load(tmp_path: Path):
         [{"kind": "other", "messages": []}],
         [{"kind": "summary"}],
         [{"kind": "tools", "messages": [{"role": "nobody"}]}],
+        [{"kind": "tools", "messages": [], "history_length": -1}],
+        [{"kind": "tools", "messages": [], "history_length": "5"}],
         [{"kind": "summary", "messages": [], "summary": 3}],
     ],
 )
@@ -442,8 +456,11 @@ def test_worth_summarising_needs_a_quarter_of_the_text():
     history = conversation(1) + running_turn(2, output="r" * 100)
     cut = turn_summary_span(history)
     assert worth_summarising(history, cut.span)
-    history[-1] = {**history[-1], "content": "r" * 50_000}
+    history[-1] = {**history[-1], "content": "r" * 4000}
     assert not worth_summarising(history, cut.span)
+    # Above the inline threshold only the preview contributes to the denominator.
+    history[-1] = {**history[-1], "content": "r" * 20_000}
+    assert worth_summarising(history, cut.span)
 
 
 @pytest.mark.parametrize(
@@ -452,12 +469,20 @@ def test_worth_summarising_needs_a_quarter_of_the_text():
         {"error": {"code": 400, "type": "exceed_context_size_error", "message": "x"}},
         {"error": {"code": "context_length_exceeded", "message": "x"}},
         {"error": {"message": "This model's maximum context length is 8192 tokens"}},
+        {"error": {"type": "server_error", "message": "Context size has been exceeded."}},
+        {"detail": "Context size has been exceeded."},
+        {"error": None, "message": "This request exceeds the available context size."},
+        {"error": None, "code": "context_length_exceeded", "message": "Too long."},
+        {"type": {"name": "server_error"}, "detail": "Context size has been exceeded."},
+        "Context size has been exceeded.",
     ],
 )
 async def test_context_overflow_is_its_own_error(body):
     real = httpx.AsyncClient
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if isinstance(body, str):
+            return httpx.Response(400, text=body)
         return httpx.Response(400, json=body)
 
     with pytest.raises(ContextOverflowError, match="HTTP 400"):
@@ -470,10 +495,13 @@ async def test_context_overflow_is_its_own_error(body):
             pass
 
 
-async def test_other_http_errors_are_not_context_overflow():
+@pytest.mark.parametrize("plain_text", [False, True])
+async def test_other_http_errors_are_not_context_overflow(plain_text):
     real = httpx.AsyncClient
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if plain_text:
+            return httpx.Response(400, text="bad request")
         return httpx.Response(400, json={"error": {"message": "bad request"}})
 
     with pytest.raises(RuntimeError) as raised:
@@ -493,6 +521,14 @@ async def test_other_http_errors_are_not_context_overflow():
         'error: {"code": 400, "message": "the request exceeds the available context size",'
         ' "type": "exceed_context_size_error"}',
         'data: {"error": {"code": "context_length_exceeded", "message": "x"}}',
+        'data: {"error": {"type": "server_error", "message": "Context size has been exceeded."}}',
+        'data: {"error": "Context size has been exceeded."}',
+        'data: {"error": null, "message": "This request exceeds the available context size."}',
+        'data: {"code": "context_length_exceeded", "message": "Too long."}',
+        'error: {"message": "Context size has been exceeded."}',
+        "event: error\ndata: Context size has been exceeded.",
+        'event: error\ndata: {"message": "Context size has been exceeded."}',
+        'event: error\ndata: {"code": "context_length_exceeded"}',
     ],
 )
 async def test_context_overflow_inside_the_stream_is_raised(line):
@@ -511,9 +547,68 @@ async def test_context_overflow_inside_the_stream_is_raised(line):
             pass
 
 
-async def test_content_mentioning_errors_is_not_an_overflow():
+@pytest.mark.parametrize("report_completion", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        'error: {"message":"interrupted"}',
+        'event: error\ndata: {"message":"interrupted"}',
+        "event: error\ndata: interrupted",
+        "event: error",
+        'data: {"type":"error","message":"interrupted"}',
+        'data: {"choices":[{"finish_reason":"error"}]}',
+        'data: {"choices":',
+        "data: null",
+    ],
+)
+async def test_done_after_stream_failure_rejects_pending_tools(failure, report_completion):
+    call = {"index": 0, "id": "a", "function": {"name": "list_files", "arguments": "{}"}}
+    chunk = {"choices": [{"delta": {"tool_calls": [call]}}]}
+    body = f"data: {json.dumps(chunk)}\n\n{failure}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    events = []
+    with pytest.raises(RuntimeError) as raised:
+        async for event in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[],
+            report_completion=report_completion,
+            client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+        ):
+            events.append(event["kind"])
+    assert not isinstance(raised.value, ContextOverflowError)
+    assert events == ["tool_call"]
+
+
+async def test_clean_tool_finish_is_valid_with_completion_reporting():
+    call = {"index": 0, "id": "a", "function": {"name": "list_files", "arguments": "{}"}}
+    chunk = {"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+    body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    events = [
+        event["kind"]
+        async for event in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[],
+            report_completion=True,
+            client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+        )
+    ]
+    assert events == ["tool_call"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "an error: maximum context length",
+        "Context size has been exceeded.",
+        "context_length_exceeded",
+    ],
+)
+async def test_content_mentioning_errors_is_not_an_overflow(text):
     real = httpx.AsyncClient
-    chunk = {"choices": [{"delta": {"content": "an error: maximum context length"}}]}
+    chunk = {"choices": [{"delta": {"content": text}}]}
 
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
@@ -527,7 +622,7 @@ async def test_content_mentioning_errors_is_not_an_overflow():
             client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
         )
     ]
-    assert events == [{"kind": "content", "chunk": "an error: maximum context length"}]
+    assert events == [{"kind": "content", "chunk": text}]
 
 
 def test_summary_share_counts_an_existing_summary_once_and_ignores_tool_clocks():

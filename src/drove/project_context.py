@@ -29,7 +29,7 @@ from drove.chat_extensions import (
 from drove.config import ProjectContextChoice
 
 INSTRUCTION_NAMES = ("AGENTS.md", "CLAUDE.md")
-# Total bytes of instruction text sent to the model, matching the tool output cap.
+# Total bytes of instruction text sent to the model.
 INSTRUCTIONS_LIMIT = 64 * 1024
 TRUNCATED_NOTICE = "\n… [instructions truncated]"
 
@@ -43,6 +43,12 @@ CODING_GUIDELINES = "\n".join(
             " `list_files`, and `read_file` (with `start_line`/`end_line`) over `shell_execute`"
             " (`rg`/`grep`/`find`/`cat`), and batch independent read-only calls in one turn to"
             " avoid redundant round-trips."
+        ),
+        (
+            "- Keep output focused. Filter commands at the source when possible. For a large"
+            " result, use its preview first. If you need more, call `read_tool_output` with"
+            " its output_id and a specific query or line range. Avoid paging through entire"
+            " results or rerunning commands to see more."
         ),
         (
             "- Read before editing: always inspect the relevant lines of an existing file with"

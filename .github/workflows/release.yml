@@ -34,6 +34,12 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Set up Go for prebuilt release binaries
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go/chat/go.mod
+          cache-dependency-path: go/chat/go.sum
+
       # Run on the host so build_command can use the same uv installation.
       # PSR 9 runs on Python 3.12; drove and its lock retain Python 3.14.
       - name: Version, prepare reviewed notes and refresh lock
@@ -42,10 +48,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: uvx --python 3.12 --from python-semantic-release==9.21.2 semantic-release version --no-changelog --no-vcs-release
 
-      # Also runs on a retry with no new bump: publish the tagged notes if the
-      # preceding run pushed the tag but failed to create the GitHub Release.
-      - name: Publish tagged release notes
+      # Also runs on a retry with no new bump: leaves an existing release
+      # untouched, and otherwise builds prebuilt Go binaries from the tag
+      # and publishes notes + archives together.
+      - name: Publish tagged release notes and Go binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
-        run: uv run --no-project --python 3.14 python scripts/release.py publish --version "$RELEASE_VERSION"
+        run: >
+          uv run --no-project --python 3.14 python scripts/release.py publish
+          --version "$RELEASE_VERSION"
+          --build-binaries

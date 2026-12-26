@@ -11,11 +11,11 @@ release notes. Commit messages determine only whether to bump and by how much.
 
 | Component | Purpose |
 | --- | --- |
-| `.github/workflows/release.yml` | Gates releases on Check, runs pinned python-semantic-release 9.21.2, then publishes saved notes. |
+| `.github/workflows/release.yml` | Gates releases on Check, runs pinned python-semantic-release 9.21.2, cross-compiles prebuilt Go binaries, then publishes saved notes and assets. |
 | `.github/workflows/check.yml` | Checks the lock, lint, types, tests, and the Go chat frontend (`go-chat`). |
 | `.github/workflows/pr-title.yml` | Checks Conventional Commit PR titles. |
 | `pyproject.toml`, `[tool.semantic_release]` | Sets version rules, release commit assets and build command. |
-| `scripts/release.py` | Promotes handwritten notes and publishes the tagged section. |
+| `scripts/release.py` | Promotes handwritten notes, builds cross-compiled Go release archives + SHA-256 manifest, and publishes the tagged release. |
 | `scripts/check_release.py`, `make release-check` | Rehearses two releases in a disposable local repository, without pushing. |
 
 ## Step 1 — Write the PR
@@ -97,16 +97,21 @@ Expected: `true`, `false`, `false`, respectively.
    stamped project version; unrelated dependencies are not upgraded.
 5. PSR commits `pyproject.toml`, `CHANGELOG.md`, and `uv.lock` together as
    `chore(release): vX.Y.Z` with `[skip ci]`, and pushes the commit and tag.
-6. The workflow runs publication through `uv run --no-project --python 3.14`,
-   selecting the interpreter explicitly. `scripts/release.py publish
-   --version "$RELEASE_VERSION"` checks for a
-   GitHub Release for PSR's computed version (the step's `version` output).
-   A rerun checks out the original push SHA; its project version is stale, so
-   publication must use PSR's output rather than the working copy. An existing release is left alone. Otherwise it
-   reads that tag's changelog section and passes it to `gh release create
-   --verify-tag --notes-file`. A missing tag fails rather than creating one.
-   This reconciliation also runs when PSR makes no new bump, allowing a rerun
-   to recover publication after the tag was pushed successfully.
+6. The workflow sets up Go and runs publication through
+   `uv run --no-project --python 3.14`, selecting the interpreter explicitly.
+   `scripts/release.py publish --version "$RELEASE_VERSION" --build-binaries`
+   checks for a GitHub Release for PSR's computed version (the step's `version`
+   output). A rerun checks out the original push SHA; its project version is
+   stale, so publication must use PSR's output rather than the working copy.
+   An existing release is left completely untouched (so no-bump pushes do not
+   recompile Go or overwrite published checksums). Otherwise it cross-compiles
+   `drove-chat` and `drove-proxy` from the tagged commit (`v$RELEASE_VERSION`)
+   for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` along
+   with `drove-binaries-manifest.json` and `SHA256SUMS.txt`, reads that tag's
+   changelog section, and passes notes and assets together to
+   `gh release create --verify-tag --notes-file`. A missing tag fails rather
+   than creating one. This reconciliation also runs when PSR makes no new bump,
+   allowing a rerun to recover publication after the tag was pushed successfully.
 
 The workflow uses `contents: write` and `GITHUB_TOKEN`; no PAT is required.
 There is no PyPI publication. Distribution remains `make install` / `uv tool

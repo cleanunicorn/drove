@@ -49,6 +49,10 @@ instructions, attachments and tool results go to the server. Tools run on
 your machine. Remote endpoints require approval for each file read by default.
 Drove treats `localhost` and loopback IPs as local, including with `--endpoint`.
 
+Expand a [tool row](./chat-tools.md#inspect-tool-output) to see what the tool
+does, its arguments and its captured result. For large results the model gets
+a [preview and can select matching text](./chat-tools.md#what-the-model-receives).
+
 ## Chat model selection
 
 For a new chat, an explicit `MODEL` wins over [the configured default](../configuration.md#default-model),
@@ -170,7 +174,7 @@ always take precedence.
 | `/permissions` | `/perms` | Set [tool approvals](./chat-tools.md#edit-conversation-rules) for this conversation or save defaults for new ones. |
 | `/skills` | | List [skills](./chat-controls.md#custom-commands-and-skills). Use `/<skill> [args]` to invoke one. |
 | `/diff [all]` | `/changes` | Inspect changes since the last message or the first snapshot. |
-| `/undo [N]` | `/rewind` | Rewind one or more turns and [restore snapshotted files](./chat-tools.md#undo-file-changes-undo-and-diff) when possible. |
+| `/undo [N]` | `/rewind` | Rewind one or more turns, reverse their [compactions](./chat-controls.md#compacting-the-context) and [restore snapshotted files](./chat-tools.md#undo-file-changes-undo-and-diff) when possible. |
 | `/shell [close]` | | Open, resume or close an [interactive Bash shell](./chat-tools.md#interactive-shell). **Ctrl+]** switches between Bash and chat. |
 
 | Controls | Aliases | Action |
@@ -180,7 +184,7 @@ always take precedence.
 | `/pane [on\|off]` | | Toggle or set the [side pane](./chat-controls.md#side-pane) preference. |
 | `/context` | | Inspect context usage, threshold and active summary. |
 | `/compact [tools]` | | [Summarize the chat or trim tool results](./chat-controls.md#compacting-the-context). |
-| `/autocompact [on\|off\|THRESHOLD]` | | Show or set automatic compaction. `/autocompact 80%` enables it at 80%. |
+| `/autocompact [on\|off\|THRESHOLD]` | | Show or set [automatic compaction and overflow recovery](./chat-controls.md#automatic-compaction). `/autocompact 80%` enables it at 80%. |
 | `/effort [low\|medium\|high\|off]` | | Check or set [reasoning effort](./chat-controls.md#reasoning-controls) for the active model. |
 | `/thinking [on\|off\|show\|fold\|hide]` | `/think` | Control model thinking or its display. |
 | `/theme [NAME]` | | Preview a [theme](./chat-controls.md#chat-presentation-and-copying) or apply it directly. |
@@ -205,10 +209,13 @@ drove chat qwen --plan -p "Review the code" --json | jq -c 'select(.type == "res
 ```
 
 The final successful reply goes to stdout. Progress, errors and denials go
-to stderr. `drove -v chat …` enables debug logging. Drove saves the session
+to stderr. Tool progress shows a short target such as a path or command.
+The model uses the same [result previews](./chat-tools.md#what-the-model-receives)
+as in interactive chat. Drove [discards pending tool calls](./chat-tools.md#tool-progress-and-recovery)
+if the response stream fails. `drove -v chat …` enables debug logging. Drove saves the session
 even after a failed or interrupted turn when possible. Resume it from a
 script or open it in `/sessions`. Headless chat uses the same [automatic
-compaction](./chat-controls.md#compacting-the-context) and loads project
+compaction](./chat-controls.md#automatic-compaction) and loads project
 instructions only for projects previously marked **Always**.
 
 **Tools that need a prompt are denied.** The model receives a denial and
@@ -257,7 +264,8 @@ jobs stay active even if it resumed the same session.
 
 From a source checkout with a running local server, run
 `uv run python scripts/bench_chat.py MODEL`. Each task starts with a fresh
-temporary directory. The two built-in checks compare Python syntax trees
+temporary directory. The model can [search large results](./chat-tools.md#what-the-model-receives)
+with `read_tool_output`. The two built-in checks compare Python syntax trees
 without executing generated code. Each JSON line reports the outcome, tool
 calls and endpoint-reported token usage. A failed check exits nonzero.
 A paused run, a token limit, an endpoint refusal, a truncated text stream
@@ -272,9 +280,10 @@ unified diffs in `model_patch`. Use the SWE-bench evaluator to score those
 predictions. Generating a patch alone does not establish a pass.
 The default per-task timeout is 300 seconds. Set `--timeout SECONDS` for
 slower models. Shell calls receive no approval.
-Set `--context-length TOKENS` to match a fixed server context window. Automatic
-compaction is enabled. Results list compaction events and include usage
-reported for summary requests.
+Set `--context-length TOKENS` to match a fixed server context window.
+[Automatic compaction](./chat-controls.md#automatic-compaction) can request
+a summary without tools when the context overflows. Results list compaction
+events and include usage reported for summary requests.
 
 To score predictions, use complete SWE-bench Lite instance records including
 the test patch and grading fields. The scorer uses Docker and the official
@@ -292,12 +301,13 @@ failed tests are reported separately. Any unsolved task exits nonzero.
 ## Go chat frontend
 
 Interactive chat needs a terminal on stdin and stdout. On Linux and macOS,
-the bundled client builds with Go 1.25 or newer. `make install` offers to
-install Go if needed. Direct uv installs and upgrades can build the client
-on first use, which may download Go dependencies. Subsequent launches reuse
-`~/.cache/drove/chat/`. An absolute path in `DROVE_CHAT_BIN` takes precedence
-over `~/.local/bin/drove-chat`, then the bundled client. Only use a trusted
-binary. [Headless mode](#headless-chat) requires no Go client.
+Drove first checks for a SHA-256-verified prebuilt release binary matching the
+installed Go sources and otherwise builds the bundled client locally with
+Go 1.25 or newer. `make install` offers to install Go if needed. Subsequent
+launches reuse `~/.cache/drove/chat/`. An absolute path in `DROVE_CHAT_BIN`
+takes precedence over `~/.local/bin/drove-chat`, then the cached/prebuilt or
+bundled client. Only use a trusted binary. [Headless mode](#headless-chat)
+requires no Go client.
 
 Go renders the picker and chat. Python handles model requests, tools,
 permissions and session files. A disconnect ends the run without replaying

@@ -64,6 +64,25 @@ def test_keep_mode_copies_the_existing_target_mode(tmp_path: Path, umask_022: No
     assert _mode(target) == 0o640
 
 
+def test_keep_mode_never_exposes_the_text_of_a_private_file(
+    tmp_path: Path, umask_022: None
+) -> None:
+    target = tmp_path / "f.json"
+    target.write_text("old")
+    target.chmod(0o600)
+    created = []
+
+    def create(path: Path, flags: int, mode: int) -> int:
+        fd = os_open(path, flags, mode)
+        created.append(_mode(path))
+        return fd
+
+    os_open = os.open
+    with patch("drove.atomic_write.os.open", side_effect=create):
+        write_text_atomic(target, "new", mode=0o666, keep_mode=True)
+    assert created == [0o600] and _mode(target) == 0o600
+
+
 def test_keep_mode_without_a_target_stays_private(tmp_path: Path, umask_022: None) -> None:
     target = tmp_path / "f.json"
     write_text_atomic(target, "x", keep_mode=True)

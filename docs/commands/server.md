@@ -29,7 +29,8 @@ background, see [Install a user service](../operations.md#install-a-background-u
 | `--proxy go` or `--proxy python` | Select the Go streaming proxy or the Python FastAPI/Uvicorn implementation. This overrides `DROVE_PROXY_IMPL`. |
 
 Drove prefers Go. It looks for `~/.local/bin/drove-proxy`, then a cached
-build, and can build the bundled sources with Go 1.25+. Set `DROVE_PROXY_BIN`
+build, then a [matching prebuilt release](../go-migration.md#prebuilt-binaries-and-go-requirement).
+It can build the bundled sources with Go 1.25+. Set `DROVE_PROXY_BIN`
 to an absolute executable path to take precedence over both. If the default
 Go proxy is unavailable, Drove warns and falls back to Python. Explicitly
 selecting Go requires a working binary. An invalid `DROVE_PROXY_BIN` stops

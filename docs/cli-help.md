@@ -131,7 +131,7 @@ Examples:
 ## [`drove doctor`](./commands/doctor.md)
 
 ```text
-Inspect hardware, backend acceleration and llama.cpp build tools.
+Inspect hardware, backends, the chat client and build tools.
 ```
 
 ## [`drove init`](./commands/init.md)
@@ -388,7 +388,9 @@ Install a verified archive or compile a pinned build. Use profile clef for Clef-
 ## [`drove runtime list`](./commands/runtime.md#drove-runtime-list)
 
 ```text
-List installed builds, including rollback targets and inactive versions.
+List active, rollback and cached llama.cpp builds with versions and sources.
+
+-V, --verbose  Show full versions, sources and binary paths.
 ```
 
 ## [`drove runtime outdated`](./commands/runtime.md#drove-runtime-outdated)

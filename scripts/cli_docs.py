@@ -18,9 +18,11 @@ def public_commands(
 ) -> Iterator[tuple[tuple[str, ...], click.Command]]:
     yield path, command
     if isinstance(command, TyperGroup):
-        for name, child in sorted(command.commands.items()):
-            if not child.hidden:
-                yield from public_commands(child, (*path, name))
+        with click.Context(command) as ctx:
+            for name in sorted(command.list_commands(ctx)):
+                child = command.get_command(ctx, name)
+                if child is not None and not child.hidden:
+                    yield from public_commands(child, (*path, name))
 
 
 def guide_link(path: tuple[str, ...]) -> str:

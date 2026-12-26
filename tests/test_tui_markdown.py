@@ -301,9 +301,8 @@ async def test_invalid_theme_retains_existing_selection(chat):
 
 
 async def test_drove_is_default_across_terminal_apps(chat, tmp_path):
-    from drove.cli.quant_picker import QuantPicker
     from drove.config import load_config
-    from drove.observe_tui import ObserveApp
+    from drove.ui_palette import theme_palette
 
     chat._config_path = tmp_path / "config.toml"
     assert chat.theme == "drove"
@@ -318,8 +317,7 @@ async def test_drove_is_default_across_terminal_apps(chat, tmp_path):
         assert reloaded.available_themes[reloaded.theme] == DROVE_THEME
     finally:
         await shutdown_chat(reloaded)
-    for screen in (QuantPicker([], None), ObserveApp(tmp_path)):
-        assert screen.current_theme == DROVE_THEME
+    assert theme_palette(saved)["Background"].lower() == "#11141a"
 
 
 async def test_theme_save_writes_only_theme(chat, monkeypatch, tmp_path):

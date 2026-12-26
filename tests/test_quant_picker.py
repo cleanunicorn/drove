@@ -4,15 +4,14 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from textual.widgets import OptionList
 from typer.testing import CliRunner
 
 from drove.cli.main import app
 from drove.cli.quant_picker import (
     ALL_VARIANTS,
-    QuantPicker,
     available_memory,
     build_candidates,
+    prompt_quant_plain,
     recommended_tag,
 )
 from drove.downloader import DownloadPlan
@@ -178,41 +177,22 @@ def test_onnx_candidates_default_all_and_preferred_int8(tmp_path: Path) -> None:
     assert recommended_tag(choices, 2000) == "int8"
 
 
-async def test_keyboard_navigation_enter_and_separated_all(tmp_path: Path) -> None:
+def test_plain_prompt_selects_default_choice_and_cancels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     choices = build_candidates(_plan(), None, tmp_path)
-    picker = QuantPicker(choices, 2000)
-    async with picker.run_test() as pilot:
-        options = picker.query_one(OptionList)
-        assert options.highlighted == 0
-        await pilot.press("down", "enter")
-    assert picker.return_value == "Q8_0"
-    picker = QuantPicker(choices, 2000)
-    async with picker.run_test() as pilot:
-        await pilot.press("down", "down", "enter")
-    assert picker.return_value == ALL_VARIANTS
+    monkeypatch.setattr("builtins.input", Mock(return_value=""))
+    assert prompt_quant_plain(choices, 2000) == "Q4_K_M"
+
+    monkeypatch.setattr("builtins.input", Mock(side_effect=["invalid", "99", "2"]))
+    assert prompt_quant_plain(choices, 2000) == "Q8_0"
+
+    monkeypatch.setattr("builtins.input", Mock(return_value="3"))
+    assert prompt_quant_plain(choices, 2000) == ALL_VARIANTS
     assert "Download every variant" in choices[-1].label(2000).plain
 
-
-@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
-async def test_keyboard_cancel(tmp_path: Path, key: str) -> None:
-    picker = QuantPicker(build_candidates(_plan(), None, tmp_path), 2000)
-    async with picker.run_test() as pilot:
-        await pilot.press(key)
-    assert picker.return_value is None
-
-
-async def test_narrow_terminal_long_list_scroll_and_literal_labels(tmp_path: Path) -> None:
-    plan = _plan()
-    plan.files = {f"model-Q{i}_K.gguf": i * 100 for i in range(2, 20)}
-    choices = build_candidates(plan, None, tmp_path)
-    picker = QuantPicker(choices, 100_000)
-    async with picker.run_test(size=(45, 15)) as pilot:
-        options = picker.query_one(OptionList)
-        await pilot.press(*(["down"] * 17))
-        assert options.highlighted == 17
-        assert options.scroll_y > 0
-        await pilot.press("enter")
-    assert picker.return_value == "Q19_K"
+    monkeypatch.setattr("builtins.input", Mock(return_value="q"))
+    assert prompt_quant_plain(choices, 2000) is None
 
 
 def test_remote_label_is_literal(tmp_path: Path) -> None:
@@ -313,11 +293,12 @@ def test_prompt_interrupts_cancel(
 ) -> None:
     import sys
 
+    from drove import go_screens
     from drove.cli.models import _prompt_quant_choice
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(QuantPicker, "run", Mock(side_effect=error))
+    monkeypatch.setattr(go_screens, "run_picker", Mock(side_effect=error))
     assert _prompt_quant_choice(build_candidates(_plan(), None, tmp_path), "textual-dark") is None
 
 
@@ -364,16 +345,16 @@ def test_prompt_reads_memory_once_and_uses_configured_theme(
 ) -> None:
     import sys
 
+    from drove import go_screens
     from drove.cli.models import _prompt_quant_choice
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     memory = Mock(return_value=1024)
-    picker = Mock()
-    picker.return_value.run.return_value = "Q4_K_M"
+    picker = Mock(return_value="Q4_K_M")
     monkeypatch.setattr("drove.cli.quant_picker.available_memory", memory)
-    monkeypatch.setattr("drove.cli.quant_picker.QuantPicker", picker)
+    monkeypatch.setattr(go_screens, "run_picker", picker)
     candidates = build_candidates(_plan(), None, tmp_path)
     assert _prompt_quant_choice(candidates, "textual-light") == "Q4_K_M"
     memory.assert_called_once()
-    picker.assert_called_once_with(candidates, 1024, "textual-light")
+    assert picker.call_args.kwargs["theme"] == "textual-light"

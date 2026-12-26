@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import platform
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from drove.chat_binary import find_go_toolchain
+from drove.go_release import download_prebuilt_binary, proxy_source_digest
 
 PROXY_IMPL_ENV = "DROVE_PROXY_IMPL"
 PROXY_BIN_ENV = "DROVE_PROXY_BIN"
@@ -69,26 +70,17 @@ def _go_module_root() -> Path:
     )
 
 
-def _cache_path(go_root: Path) -> Path:
+def _cache_path(go_root: Path, digest: str | None = None) -> Path:
     home = Path.home()
     if not home.is_absolute():
         raise ProxyBinaryUnavailable("Go proxy needs an absolute home directory for its cache.")
-    digest = hashlib.sha256()
-    files = [
-        go_root / "go.mod",
-        *sorted((go_root / "cmd/drove-proxy").glob("*.go")),
-        *sorted((go_root / "internal/proxy").glob("*.go")),
-    ]
-    for path in files:
-        if path.is_file() and not path.name.endswith("_test.go"):
-            rel = path.relative_to(go_root).as_posix()
-            digest.update(rel.encode() + b"\0" + path.read_bytes() + b"\0")
-    key = f"{sys.platform}-{platform.machine()}-{digest.hexdigest()[:24]}"
+    source_digest = digest if digest is not None else proxy_source_digest(go_root)
+    key = f"{sys.platform}-{platform.machine()}-{source_digest[:24]}"
     return home / ".cache/drove/proxy" / key / "drove-proxy"
 
 
 def resolve_proxy_binary() -> Path:
-    """Locate an explicit, installed, or cached Go drove-proxy binary."""
+    """Locate an explicit, installed, cached, prebuilt, or locally built drove-proxy."""
     override = os.environ.get(PROXY_BIN_ENV)
     if override is not None:
         if not override.strip():
@@ -105,13 +97,21 @@ def resolve_proxy_binary() -> Path:
         return installed
 
     go_root = _go_module_root()
-    target = _cache_path(go_root)
+    digest = proxy_source_digest(go_root)
+    target = _cache_path(go_root, digest)
     if target.is_file() and os.access(target, os.X_OK):
         return target
 
-    go = shutil.which("go")
-    if not go or not Path(go).is_absolute():
+    downloaded = download_prebuilt_binary(
+        binary_name="drove-proxy", source_digest=digest, target=target
+    )
+    if downloaded is not None:
+        return downloaded
+
+    toolchain = find_go_toolchain()
+    if toolchain is None:
         raise ProxyBinaryUnavailable("Go 1.25 or newer is needed to build drove-proxy.")
+    go = toolchain[0]
 
     print("Building the Go streaming proxy for this version…", file=sys.stderr)
     try:

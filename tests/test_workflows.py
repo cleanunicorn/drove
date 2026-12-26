@@ -102,7 +102,9 @@ def test_release_prepares_notes_and_lock_before_publishing() -> None:
     steps = load("release.yml")["jobs"]["release"]["steps"]
     setup = next(s for s in steps if str(s.get("uses", "")).startswith("astral-sh/setup-uv@"))
     assert setup["with"]["python-version"] == "3.14"
-    runs = [s["run"] for s in steps if "run" in s]
+    setup_go = next(s for s in steps if str(s.get("uses", "")).startswith("actions/setup-go@"))
+    assert setup_go["with"]["go-version-file"] == "go/chat/go.mod"
+    runs = [" ".join(s["run"].split()) for s in steps if "run" in s]
     assert runs == [
         (
             "uvx --python 3.12 --from python-semantic-release==9.21.2 "
@@ -110,11 +112,11 @@ def test_release_prepares_notes_and_lock_before_publishing() -> None:
         ),
         (
             "uv run --no-project --python 3.14 python scripts/release.py publish "
-            '--version "$RELEASE_VERSION"'
+            '--version "$RELEASE_VERSION" --build-binaries'
         ),
     ]
     # Publication must also reconcile a tag left by a partially successful run.
-    publish = next(s for s in steps if s.get("run") == runs[-1])
+    publish = next(s for s in steps if "run" in s and " ".join(s["run"].split()) == runs[-1])
     assert "if" not in publish
 
     version = next(s for s in steps if s.get("id") == "version")

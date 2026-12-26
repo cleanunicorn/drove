@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added prebuilt `drove-chat` and `drove-proxy` archives (`linux`/`darwin`, `amd64`/`arm64`)
+  with `drove-binaries-manifest.json` and `SHA256SUMS.txt` to GitHub Releases. On first use,
+  Drove verifies the checksum and source digest before falling back to compiling locally with
+  Go 1.25+.
+
+### Changed
+
+- Lazy-loaded CLI subcommands and heavy dependencies (`drove.bench`, `drove.config`, `httpx`,
+  `uvicorn`, `rich`) to cut `drove` startup latency.
+- Replaced the legacy Textual quantization picker fallback with a lightweight numbered terminal
+  prompt when `drove-chat` is unavailable.
+
+### Removed
+
+- Removed the `textual` dependency, the legacy Python `observe_tui` and `QuantPicker` screens,
+  and the `DROVE_OBSERVE_IMPL` / `DROVE_PICKER_IMPL` switches now that all terminal screens
+  use the Go client.
+
 ## v0.61.0 (2026-12-26)
 
 ### Added

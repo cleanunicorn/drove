@@ -44,7 +44,8 @@ Client → Drove proxy (Go or Python)
 - [`snapshots.py`](../src/drove/snapshots.py) — per-turn snapshots of the chat's working directory in a private git repository under `snapshots_dir`, behind chat `/undo` and `/diff`; the user's own repository is only read
 - [`tui/`](../src/drove/tui/) — headless Python chat controller and Go frontend adapter
 - [`go/chat/`](../go/chat/) — Go interactive chat frontend and startup model picker, plus the `drove observe` request browser and download quantization picker (`drove-chat observe` / `pick`)
-- [`go_screens.py`](../src/drove/go_screens.py) — launches those two Go screens, with `DROVE_OBSERVE_IMPL` / `DROVE_PICKER_IMPL` and the Python (Textual) fallback
+- [`go_screens.py`](../src/drove/go_screens.py) — launches the `drove observe` and download quantization picker Go screens (with a plain numbered prompt fallback for downloads when no Go client is available)
+- [`go_release.py`](../src/drove/go_release.py) — downloads and verifies SHA-256-checked prebuilt `drove-chat` and `drove-proxy` release binaries matching the installed Go source digest before falling back to local Go compilation
 - [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`) and `upgrade.py` ([`drove upgrade`](./operations.md#upgrade-drove), which skips reinstalling a current uv tool)
 
 ## Interactive chat
@@ -52,9 +53,10 @@ Client → Drove proxy (Go or Python)
 Interactive `drove chat` runs a Go terminal frontend backed by a Python
 controller. [`go_transport.py`](../src/drove/tui/go_transport.py) locates a
 standalone executable or asks [`chat_binary.py`](../src/drove/chat_binary.py)
-for a cached build of the packaged Go sources (requiring Go 1.25+ locally). It
-starts the client as a child process and exchanges versioned JSON messages over
-a private socket pair. The client needs no listening port.
+for a cached, prebuilt release, or locally built binary from the packaged Go
+sources (falling back to Go 1.25+ locally when no matching prebuilt binary is
+available). It starts the client as a child process and exchanges versioned JSON
+messages over a private socket pair. The client needs no listening port.
 
 [`go_client.py`](../src/drove/tui/go_client.py) translates controller state
 into display updates and routes user actions back to Python. Bubble Tea

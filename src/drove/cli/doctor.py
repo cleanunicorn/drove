@@ -10,31 +10,12 @@ import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import typer
 from rich.text import Text
 
 from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
-from drove.bench import (
-    BENCH_GROUPS,
-    BenchReport,
-    benchmark_model_settings,
-    parse_bench_groups,
-    parse_fixed_params,
-)
-from drove.cli.bench import (
-    BenchOptions as _BenchOptions,
-)
-from drove.cli.bench import (
-    print_bench_summary as _print_bench_summary,
-)
-from drove.cli.bench import (
-    wait_for_idle_server as _wait_for_idle_server,
-)
-from drove.cli.bench import (
-    write_bench_output as _write_bench_output,
-)
 from drove.cli.logo import banner
 from drove.cli.models import _drove_command, complete_model_name
 from drove.cli.output import (
@@ -91,6 +72,18 @@ from drove.model_store import (
 from drove.runtime_build import auto_backend, inspect_build_tools
 from drove.runtimes import diagnostic_binary, resolve_binary
 from drove.workload import recommend_workload, workload_context
+
+if TYPE_CHECKING:
+    from drove.bench import BenchReport
+    from drove.cli.bench import BenchOptions as _BenchOptions
+
+
+def benchmark_model_settings(*args: Any, **kwargs: Any) -> BenchReport:
+    """Lazy wrapper so `drove doctor` doesn't import drove.bench eagerly."""
+    from drove.bench import benchmark_model_settings as _benchmark_model_settings
+
+    return _benchmark_model_settings(*args, **kwargs)
+
 
 _GIB = 1024**3
 
@@ -738,10 +731,10 @@ def _tune_model(
     locked = set(fixed_keys or ())
     pinned = dict(fixed_values or {})
     locked.update(pinned.keys())
-    b_opts = bench_opts or _BenchOptions()
+    bench_enabled = bench_opts is not None and bench_opts.enabled
 
     if backend == BACKEND_CLEF:
-        if b_opts.enabled:
+        if bench_enabled:
             warning(f"Skipping Clef decision model '{model_name}' during benchmarking.")
             return False
         return _tune_clef_model(
@@ -750,7 +743,7 @@ def _tune_model(
     global_dict = global_cfg.to_dict()
     workload = workload or current_cfg.workload
     if backend == BACKEND_MLX:
-        if b_opts.enabled:
+        if bench_enabled:
             warning(f"Skipping MLX model '{model_name}' (benchmarking targets GGUF).")
             return False
         return _tune_mlx_model(
@@ -1142,7 +1135,9 @@ def _tune_model(
         cleared_reasons[key] = "Remove previous tuning so inherited or runtime settings apply"
 
     bench_report: BenchReport | None = None
-    if b_opts.enabled:
+    if bench_enabled:
+        assert bench_opts is not None
+        b_opts = bench_opts
         resolved_server = shutil.which(selected) or (
             selected if Path(selected).expanduser().is_file() else None
         )
@@ -1153,6 +1148,8 @@ def _tune_model(
             )
             raise typer.Exit(1)
         if b_opts.wait_seconds:
+            from drove.cli.bench import wait_for_idle_server as _wait_for_idle_server
+
             _wait_for_idle_server(conf, b_opts.wait_seconds)
         server_defaults = {
             **(host_defaults if conf.auto_tune else {}),
@@ -1366,6 +1363,8 @@ def _tune_model(
         plan_table.add_row(Text(key), Text(cur_label), Text(rec_label), Text(reason))
     out.print(plan_table)
     if bench_report is not None:
+        from drove.cli.bench import print_bench_summary as _print_bench_summary
+
         _print_bench_summary(out, bench_report)
 
     for note in notes:
@@ -1718,31 +1717,36 @@ def tune(
         )
         raise typer.Exit(1)
 
+    bench_opts: _BenchOptions | None = None
     fixed_keys: set[str] = set()
     fixed_values: dict[str, Any] = {}
-    if fix:
+    if bench_enabled or fix or bench_vars is not None:
+        from drove.bench import BENCH_GROUPS, parse_bench_groups, parse_fixed_params
+        from drove.cli.bench import BenchOptions as _BenchOptions
+
+        if fix:
+            try:
+                fixed_keys, fixed_values = parse_fixed_params(fix)
+            except ValueError as exc:
+                error(str(exc), next_step="Example: --fix ctx_size or --fix ctx_size=65536")
+                raise typer.Exit(1) from None
+
         try:
-            fixed_keys, fixed_values = parse_fixed_params(fix)
+            parsed_groups = parse_bench_groups(bench_vars)
         except ValueError as exc:
-            error(str(exc), next_step="Example: --fix ctx_size or --fix ctx_size=65536")
+            error(str(exc), next_step=f"Valid groups: {', '.join(BENCH_GROUPS)}, all")
             raise typer.Exit(1) from None
 
-    try:
-        parsed_groups = parse_bench_groups(bench_vars)
-    except ValueError as exc:
-        error(str(exc), next_step=f"Valid groups: {', '.join(BENCH_GROUPS)}, all")
-        raise typer.Exit(1) from None
-
-    bench_opts = _BenchOptions(
-        enabled=bench_enabled,
-        wait_seconds=bench_wait,
-        groups=parsed_groups,
-        n_prompt=512 if bench_prompt is None else bench_prompt,
-        n_gen=64 if bench_gen is None else bench_gen,
-        repetitions=1 if bench_reps is None else bench_reps,
-        timeout_seconds=600.0 if bench_timeout is None else float(bench_timeout),
-        drove_command=_benchmark_command(ctx),
-    )
+        bench_opts = _BenchOptions(
+            enabled=bench_enabled,
+            wait_seconds=bench_wait,
+            groups=parsed_groups,
+            n_prompt=512 if bench_prompt is None else bench_prompt,
+            n_gen=64 if bench_gen is None else bench_gen,
+            repetitions=1 if bench_reps is None else bench_reps,
+            timeout_seconds=600.0 if bench_timeout is None else float(bench_timeout),
+            drove_command=_benchmark_command(ctx),
+        )
     banner()
     detected = detect_hardware(diagnostic_binary(conf))
 
@@ -1792,7 +1796,7 @@ def tune(
         or vram is not None
         or wired_limit_mb is not None
     )
-    if bench_opts.enabled and simulated:
+    if bench_opts is not None and bench_opts.enabled and simulated:
         error(
             "--bench measures live hardware and cannot be combined with simulated "
             "--memory, --vram, --platform, or --wired-limit-mb overrides.",
@@ -1844,6 +1848,8 @@ def tune(
             )
         finally:
             if bench_reports:
+                from drove.cli.bench import write_bench_output as _write_bench_output
+
                 _write_bench_output(bench_output, bench_reports, multi=True)
         return
 
@@ -1866,6 +1872,8 @@ def tune(
             )
         finally:
             if bench_reports:
+                from drove.cli.bench import write_bench_output as _write_bench_output
+
                 _write_bench_output(bench_output, bench_reports, multi=False)
         return
 

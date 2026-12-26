@@ -514,8 +514,8 @@ def _prompt_quant_choice(candidates: list[QuantCandidate], theme: str) -> str | 
     """Run only on a terminal; None is cancellation, not the all choice."""
     import sys
 
-    from drove.cli.quant_picker import QuantPicker, available_memory
-    from drove.cli.tui_logging import textual_logging
+    from drove.cli.quant_picker import available_memory, prompt_quant_plain
+    from drove.cli.tui_logging import suppress_terminal_logging
 
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         typer.echo(
@@ -523,13 +523,15 @@ def _prompt_quant_choice(candidates: list[QuantCandidate], theme: str) -> str | 
             err=True,
         )
         raise typer.Exit(1)
+    if not candidates:
+        return None
     available = available_memory()
     try:
-        handled, chosen = _go_quant_choice(candidates, available, theme)
+        with suppress_terminal_logging():
+            handled, chosen = _go_quant_choice(candidates, available, theme)
         if handled:
             return chosen
-        with textual_logging():
-            return QuantPicker(candidates, available, theme).run()
+        return prompt_quant_plain(candidates, available)
     except KeyboardInterrupt, EOFError:
         return None
 
@@ -537,21 +539,15 @@ def _prompt_quant_choice(candidates: list[QuantCandidate], theme: str) -> str | 
 def _go_quant_choice(
     candidates: list[QuantCandidate], available: int | None, theme: str
 ) -> tuple[bool, str | None]:
-    """Run the Go picker. ``(False, None)`` means show the Python picker instead."""
+    """Run the Go picker. ``(False, None)`` means fall back to the plain prompt."""
     from drove.cli.quant_picker import (
         ALL_VARIANTS,
         PICKER_TITLE,
         picker_guidance,
         recommended_tag,
     )
-    from drove.go_screens import ScreenFailed, ScreenUnavailable, run_picker, selected_impl
+    from drove.go_screens import ScreenFailed, ScreenUnavailable, run_picker
 
-    impl = selected_impl("DROVE_PICKER_IMPL")
-    if impl is None:
-        warning("Unknown DROVE_PICKER_IMPL; use auto, go or python. Using the Python picker.")
-        return False, None
-    if impl == "python" or not candidates:
-        return False, None
     try:
         chosen = run_picker(
             title=PICKER_TITLE,
@@ -561,16 +557,19 @@ def _go_quant_choice(
             theme=theme,
         )
     except ScreenUnavailable as exc:
-        if impl == "go":
-            error(f"The Go quantization picker is unavailable: {exc}.", next_step=exc.next_step)
-            raise typer.Exit(1) from None
         warning(
-            f"The Go quantization picker is unavailable ({exc}). Using the Python picker.",
-            next_step=exc.next_step or "Set DROVE_PICKER_IMPL=python to skip the Go picker.",
+            f"The Go quantization picker is unavailable ({exc}). Using plain prompt.",
+            next_step=exc.next_step,
         )
         return False, None
     except ScreenFailed as exc:
-        error(str(exc), next_step="Set DROVE_PICKER_IMPL=python to use the Python picker.")
+        error(
+            str(exc),
+            next_step=(
+                "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
+                "or pass org/repo:QUANT directly."
+            ),
+        )
         raise typer.Exit(1) from None
     return True, chosen
 

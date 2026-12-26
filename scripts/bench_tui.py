@@ -479,7 +479,7 @@ def main():
     metadata = {
         "os": platform.platform(),
         "python": platform.python_version(),
-        "textual": version("textual"),
+        "textual": version("textual") if "textual" in args.apps else None,
         "go": subprocess.check_output(
             ["go", "version", str(native if "native" in args.apps else binary)], text=True
         ).split()[-1]

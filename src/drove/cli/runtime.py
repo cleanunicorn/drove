@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import click
-import httpx
 import typer
 from typer.core import TyperGroup
 
@@ -29,15 +28,25 @@ RUNTIME_ERRORS = (
     OSError,
     subprocess.SubprocessError,
     tarfile.TarError,
-    httpx.HTTPError,
 )
+
+
+def _is_runtime_error(exc: BaseException) -> bool:
+    if isinstance(exc, RUNTIME_ERRORS):
+        return True
+    # Avoid importing httpx at module load just to catch its error hierarchy.
+    import httpx
+
+    return isinstance(exc, httpx.HTTPError)
 
 
 class RuntimeGroup(TyperGroup):
     def invoke(self, ctx: click.Context) -> Any:
         try:
             return super().invoke(ctx)
-        except RUNTIME_ERRORS as exc:
+        except Exception as exc:
+            if not _is_runtime_error(exc):
+                raise
             error(str(exc))
             raise typer.Exit(1) from None
 

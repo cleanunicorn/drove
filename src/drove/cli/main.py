@@ -2,24 +2,19 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import select
 import shlex
 import sys
 from importlib.metadata import version as _package_version
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, NoReturn
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn
 
 import click
 import typer
-from rich.text import Text
 from typer.core import TyperCommand, TyperGroup
 
-from drove.cli.completions import completions_app
-from drove.cli.doctor import doctor, tune
-from drove.cli.integrate import integrate
-from drove.cli.logo import banner, logo
-from drove.cli.models import complete_model_name, models_app
 from drove.cli.output import (
     console,
     error,
@@ -30,28 +25,87 @@ from drove.cli.output import (
     unknown,
     warning,
 )
-from drove.cli.runtime import runtime_app
-from drove.cli.server import server_app
-from drove.cli.sessions import sessions_app
-from drove.cli.upgrade import upgrade
-from drove.config import (
-    Config,
-    ConfigError,
-    load_config,
-    resolve_config_path,
-    set_config_value,
-    user_commands_dir,
-    user_instructions_path,
-    user_skills_dir,
-    write_default_config,
-)
-from drove.hardware import detect_hardware
 
 if TYPE_CHECKING:
+    from drove.config import Config, ConfigError
+    from drove.hardware import HardwareProfile
     from drove.sessions import Session
 
 
+_LAZY_SUBCOMMANDS: dict[str, tuple[str, str, bool]] = {
+    "models": ("drove.cli.models", "models_app", True),
+    "runtime": ("drove.cli.runtime", "runtime_app", True),
+    "completions": ("drove.cli.completions", "completions_app", True),
+    "server": ("drove.cli.server", "server_app", True),
+    "serve": ("drove.cli.server", "server_app", True),
+    "sessions": ("drove.cli.sessions", "sessions_app", True),
+    "integrate": ("drove.cli.integrate", "integrate", False),
+    "logo": ("drove.cli.logo", "logo", False),
+    "doctor": ("drove.cli.doctor", "doctor", False),
+    "tune": ("drove.cli.doctor", "tune", False),
+    "upgrade": ("drove.cli.upgrade", "upgrade", False),
+}
+_HIDDEN_SUBCOMMANDS = frozenset({"serve"})
+
+
+def banner(*, help_text: bool = False) -> None:
+    """Lazy wrapper so importing drove.cli.main doesn't import drove.cli.logo eagerly."""
+    from drove.cli.logo import banner as _banner
+
+    _banner(help_text=help_text)
+
+
+def detect_hardware(llama_server_bin: str = "llama-server") -> HardwareProfile:
+    """Lazy wrapper preserving drove.cli.main.detect_hardware for callers and tests."""
+    from drove.hardware import detect_hardware as _detect_hardware
+
+    return _detect_hardware(llama_server_bin)
+
+
+def upgrade(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper so chat's /upgrade trigger doesn't import drove.cli.upgrade eagerly."""
+    from drove.cli.upgrade import upgrade as _upgrade
+
+    return _upgrade(*args, **kwargs)
+
+
+def _complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
+    from drove.cli.models import complete_model_name
+
+    return complete_model_name(ctx, incomplete)
+
+
 class _RootGroup(TyperGroup):
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        return sorted({*super().list_commands(ctx), *_LAZY_SUBCOMMANDS})
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        command = super().get_command(ctx, cmd_name)
+        if command is not None:
+            return command
+        spec = _LAZY_SUBCOMMANDS.get(cmd_name)
+        if spec is None:
+            return None
+        module_name, attr_name, is_group = spec
+        module = importlib.import_module(module_name)
+        target = getattr(module, attr_name)
+        wrapper = typer.Typer(add_completion=False)
+
+        @wrapper.callback()
+        def _placeholder() -> None:
+            return None
+
+        hidden = cmd_name in _HIDDEN_SUBCOMMANDS
+        if is_group:
+            wrapper.add_typer(target, name=cmd_name, hidden=hidden)
+        else:
+            wrapper.command(cmd_name, hidden=hidden)(target)
+        group = typer.main.get_command(wrapper)
+        assert isinstance(group, click.Group)
+        loaded = group.commands[cmd_name]
+        self.commands[cmd_name] = loaded
+        return loaded
+
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         banner(help_text=True)
         super().format_help(ctx, formatter)
@@ -63,17 +117,6 @@ app = typer.Typer(
     help="llama.cpp server manager and proxy.",
     no_args_is_help=True,
 )
-app.add_typer(models_app, name="models")
-app.add_typer(runtime_app, name="runtime")
-app.add_typer(completions_app, name="completions")
-app.add_typer(server_app, name="server")
-app.add_typer(server_app, name="serve", hidden=True)
-app.add_typer(sessions_app, name="sessions")
-app.command("integrate")(integrate)
-app.command("logo")(logo)
-app.command("doctor")(doctor)
-app.command("tune")(tune)
-app.command("upgrade")(upgrade)
 
 
 def _version_callback(value: bool) -> None:
@@ -109,6 +152,8 @@ def _root(
     # or DROVE_CONFIG is broken or uses settings introduced in a newer version.
     if ctx.invoked_subcommand in ("upgrade", "logo"):
         return
+    from drove.config import ConfigError, resolve_config_path
+
     try:
         ctx.obj["config_path"] = resolve_config_path(config_file)
         ctx.obj["config_file"] = config_file
@@ -128,6 +173,8 @@ def _exit_config_error(exc: ConfigError) -> NoReturn:
 
 def _load_or_exit(config_path: Path) -> Config:
     """Load the effective config, or explain what is wrong with it and exit 1."""
+    from drove.config import ConfigError, load_config
+
     try:
         return load_config(config_path)
     except ConfigError as exc:
@@ -212,6 +259,8 @@ def _config_set_command(ctx: typer.Context, cfg_path: Path, key: str | None, val
         )
         raise typer.Exit(1)
 
+    from drove.config import ConfigError
+
     try:
         _config_set(cfg_path, key, value)
     except ConfigError as exc:
@@ -245,7 +294,7 @@ def _config_get(conf: Config, key: str) -> object:
 
 def _config_set(cfg_path: Path, key: str, raw_value: str) -> None:
     """Coerce *raw_value* to the key's type and write only that key to *cfg_path*."""
-    from drove.config import LlamaServerDefaults
+    from drove.config import Config, LlamaServerDefaults, set_config_value
 
     section, _, name = key.rpartition(".")
     fields = LlamaServerDefaults.model_fields if section else Config.model_fields
@@ -386,6 +435,8 @@ def _chat_resume_command(
 
 def _print_resume_command(command: str) -> None:
     """Print the resume command after leaving the interactive chat screen."""
+    from rich.text import Text
+
     out = console()
     out.print(Text("Resume this session with:", style="dim"))
     out.print(Text(command), soft_wrap=True)
@@ -396,7 +447,7 @@ def chat(
     ctx: typer.Context,
     model: Annotated[
         str | None,
-        typer.Argument(help="Model name to chat with.", autocompletion=complete_model_name),
+        typer.Argument(help="Model name to chat with.", autocompletion=_complete_model_name),
     ] = None,
     host: Annotated[str | None, typer.Option(help="drove host (overrides config).")] = None,
     port: Annotated[int | None, typer.Option(help="drove port (overrides config).")] = None,
@@ -493,7 +544,8 @@ def chat(
     denied unless allowed_tools grants them or --dangerously-skip-permissions is set.
     Exit codes: 0 success, 1 error, 2 could not start, 130 interrupted.
     """
-    from drove.cli.tui_logging import textual_logging
+    from drove.cli.tui_logging import suppress_terminal_logging
+    from drove.config import user_commands_dir, user_instructions_path, user_skills_dir
     from drove.project_context import discover_project_context
     from drove.sessions import (
         latest_session,
@@ -662,7 +714,7 @@ def chat(
         snapshots_dir=config.snapshots_dir if config.snapshots else None,
         update_check_file=config.update_check_file if config.check_updates else None,
     )
-    with textual_logging():
+    with suppress_terminal_logging():
         try:
             run_client(tui, client)
         except ClientError as exc:
@@ -723,6 +775,7 @@ def _chat_headless(
     import asyncio
 
     from drove.chat_commands import reasoning_options
+    from drove.config import user_commands_dir, user_instructions_path, user_skills_dir
     from drove.headless import EXIT_INTERRUPTED, EXIT_USAGE, HeadlessRun, run_headless
     from drove.project_context import discover_project_context
     from drove.sessions import latest_session, session_endpoint
@@ -815,7 +868,7 @@ def _select_model_from_endpoint(
 ) -> str | None:
     """Fetch eligible models and show the Go keyboard picker."""
     from drove.chat_models import CatalogError, fetch_models
-    from drove.cli.tui_logging import textual_logging
+    from drove.cli.tui_logging import suppress_terminal_logging
     from drove.tui.go_transport import ClientError, pick_model
 
     try:
@@ -824,7 +877,7 @@ def _select_model_from_endpoint(
         error(str(exc), next_step="Check the endpoint, server and available chat models.")
         raise typer.Exit(1) from exc
     try:
-        with textual_logging():
+        with suppress_terminal_logging():
             try:
                 return pick_model(client, models, theme)
             except ClientError as exc:
@@ -848,39 +901,53 @@ observe_app = typer.Typer(
 app.add_typer(observe_app, name="observe")
 
 
-def _run_go_observe(config: Config, model: str | None) -> bool:
-    """Show the Go request browser; False means use the Python browser instead."""
+def _run_go_observe(config: Config, model: str | None) -> None:
+    """Show the Go request browser, or exit with a clear next step."""
+    from drove.cli.tui_logging import suppress_terminal_logging
     from drove.go_screens import (
         ScreenFailed,
         ScreenUnavailable,
         is_terminal,
         run_observe,
-        selected_impl,
     )
 
-    impl = selected_impl("DROVE_OBSERVE_IMPL")
-    if impl is None:
-        warning("Unknown DROVE_OBSERVE_IMPL; use auto, go or python. Using the Python browser.")
-        return False
-    if impl == "python" or (impl == "auto" and not is_terminal()):
-        return False
+    if not is_terminal():
+        if not config.observe_dir.exists():
+            warning(
+                "No observe logs found.",
+                next_step=(
+                    "Run drove config observe true, then make some requests."
+                    if not config.observe
+                    else "Make some requests through drove, then open observe again."
+                ),
+            )
+            raise typer.Exit(1)
+        error(
+            "drove observe requires an interactive terminal.",
+            next_step="Use `drove observe web` to browse logs in a browser.",
+        )
+        raise typer.Exit(1)
     try:
-        run_observe(
-            config.observe_dir, model, logging_enabled=config.observe, theme=config.tui_theme
-        )
+        with suppress_terminal_logging():
+            run_observe(
+                config.observe_dir, model, logging_enabled=config.observe, theme=config.tui_theme
+            )
     except ScreenUnavailable as exc:
-        if impl == "go":
-            error(f"The Go request browser is unavailable: {exc}.", next_step=exc.next_step)
-            raise typer.Exit(1) from None
-        warning(
-            f"The Go request browser is unavailable ({exc}). Using the Python browser.",
-            next_step=exc.next_step or "Set DROVE_OBSERVE_IMPL=python to skip the Go browser.",
+        error(
+            f"The Go request browser is unavailable: {exc}.",
+            next_step=exc.next_step
+            or "Use `drove observe web` or install Go with `make install-go`.",
         )
-        return False
-    except ScreenFailed as exc:
-        error(str(exc), next_step="Set DROVE_OBSERVE_IMPL=python to use the Python browser.")
         raise typer.Exit(1) from None
-    return True
+    except ScreenFailed as exc:
+        error(
+            str(exc),
+            next_step=(
+                "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
+                "or use `drove observe web`."
+            ),
+        )
+        raise typer.Exit(1) from None
 
 
 @observe_app.callback()
@@ -916,31 +983,7 @@ def _observe_default(
         return
 
     config = ctx.obj["config"]
-    if _run_go_observe(config, model):
-        return
-
-    from drove.cli.tui_logging import textual_logging
-    from drove.observe_tui import ObserveApp
-
-    if not config.observe_dir.exists() and not (sys.stdin.isatty() and sys.stdout.isatty()):
-        warning(
-            "No observe logs found.",
-            next_step=(
-                "Run drove config observe true, then make some requests."
-                if not config.observe
-                else "Make some requests through drove, then open observe again."
-            ),
-        )
-        raise typer.Exit(1)
-
-    tui = ObserveApp(
-        observe_dir=config.observe_dir,
-        logging_enabled=config.observe,
-        model=model,
-        theme=config.tui_theme,
-    )
-    with textual_logging():
-        tui.run()
+    _run_go_observe(config, model)
 
 
 @observe_app.command()
@@ -1012,6 +1055,8 @@ def init_config(
         raise typer.Exit(1)
 
     banner()
+    from drove.config import write_default_config
+
     hw = detect_hardware() if auto_tune else None
     try:
         conf = write_default_config(cfg_path, hardware=hw)

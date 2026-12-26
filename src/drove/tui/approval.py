@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from drove.update_check import UpdateInfo
 
 # Tool approval choices that grant beyond one call, and every choice that allows it.
@@ -21,7 +23,8 @@ class InlineToolApproval:
         destination: str = "",
         scope: str = "",
         per_call: bool = False,
-        terminal: bool = False,
+        allow_all: bool = True,
+        shell: Literal["", "call", "shell", "either"] = "",
         diff: tuple[str, str] | None = None,
     ) -> None:
         self._tool_name = tool_name
@@ -30,7 +33,10 @@ class InlineToolApproval:
         self._destination = destination
         self._scope = scope
         self._per_call = per_call
-        self._terminal = terminal
+        # Offer Allow all only when it would cover this tool from now on.
+        self._allow_all = allow_all
+        # For the interactive shell: approve this call, this shell until it closes, or either.
+        self._shell = shell
         self._diff = diff
 
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import tomllib
 from unittest.mock import AsyncMock
 
 import httpx
@@ -9,7 +10,7 @@ import pytest
 
 from drove import tools
 from drove.chat_models import ChatModel
-from drove.permissions import PermissionsModal, make_rule
+from drove.permissions import Permissions, PermissionsModal, make_rule
 from drove.sessions import new_session
 from drove.tool_policy import Grant, PolicyContext, decide, parse_grants
 from drove.tools import ToolContext, ToolFailure, execute_tool
@@ -375,7 +376,7 @@ async def test_remote_rules_are_labelled_inactive_and_editor_opens_during_genera
     try:
         await chat.start()
         await idle(chat)
-        chat._apply_permissions((frozenset({rule}), False))
+        chat._apply_permissions(Permissions(frozenset({rule}), False))
         assert decide(
             "read_file", json.dumps({"path": str(tmp_path / "a")}), chat._policy_context()
         ).prompt
@@ -401,7 +402,7 @@ async def test_model_switch_resets_and_session_save_does_not_persist_permissions
         await chat.start()
         await idle(chat)
         chat._apply_permissions(
-            (frozenset({make_rule("shell_execute", "git status", chat._cwd)}), True)
+            Permissions(frozenset({make_rule("shell_execute", "git status", chat._cwd)}), True)
         )
         await submit(chat, "/save")
         # A conversation file contains history, not permission state.
@@ -424,7 +425,7 @@ async def test_allow_always_still_joins_editor_override(tmp_path, monkeypatch):
     config.write_text("")
     chat = app_for(tmp_path, config=config)
     try:
-        chat._apply_permissions((frozenset(), False))
+        chat._apply_permissions(Permissions(frozenset(), False))
         monkeypatch.setattr(chat, "_ask_approval", AsyncMock(return_value="allow-always"))
         assert await chat._tool_allowed("fetch_url", '{"url":"https://example.com"}')
         grant = Grant("fetch_url", origin="https://example.com:443")
@@ -442,7 +443,7 @@ async def test_permissions_dialog_keeps_existing_rule_and_rejects_invalid_apply(
     try:
         await chat.start()
         await idle(chat)
-        chat._apply_permissions((frozenset({rule}), False))
+        chat._apply_permissions(Permissions(frozenset({rule}), False))
         dialog = await open_dialog(chat, "/permissions", "permissions")
         keep = json.dumps({"id": dialog["Rows"][0]["ID"]})
         frame = await answer(chat, dialog, "apply", "all", keep)
@@ -464,5 +465,153 @@ async def test_permissions_dialog_keeps_existing_rule_and_rejects_invalid_apply(
         await answer(chat, dialog, "")
         assert not chat.dialogs
         assert chat._allow_all and chat._policy_context().grants == frozenset({rule})
+    finally:
+        await shutdown_chat(chat)
+
+
+@pytest.mark.parametrize(
+    ("allow_all", "access", "asks"),
+    [
+        (False, {}, True),
+        (True, {}, False),
+        (True, {"edit_files": "ask"}, True),
+        (True, {"edit_files": "ask", "write_file": "allow"}, False),
+        (False, {"edit_files": "allow"}, False),
+        (False, {"edit_files": "allow", "write_file": "ask"}, True),
+        (False, {"edit_files": "allow", "write_file": "default"}, False),
+        (False, {"read_files": "allow", "shell_execute": "allow"}, True),
+    ],
+)
+def test_the_closest_setting_wins(tmp_path, allow_all, access, asks):
+    ctx = PolicyContext(tmp_path, False, allow_all=allow_all, access=access)
+    assert decide("write_file", '{"path":"a","content":"x"}', ctx).prompt == asks
+
+
+def test_ask_covers_calls_that_never_ask_but_not_rules(tmp_path):
+    notes = tmp_path / "notes"
+    ask = dict.fromkeys(["read_files", "edit_files", "shell_execute", "fetch_url"], "ask")
+    grants = frozenset(
+        {
+            make_rule("read_file", "notes", tmp_path),
+            make_rule("write_file", "notes", tmp_path),
+            make_rule("shell_execute", "git status", tmp_path),
+            make_rule("fetch_url", "https://example.com", tmp_path),
+        }
+    )
+    ctx = PolicyContext(
+        tmp_path, False, grants, True, True, accept_edits=True, skill_roots=(notes,), access=ask
+    )
+    for tool, asking, covered in [
+        ("read_file", {"path": "a"}, {"path": "notes/a"}),
+        ("write_file", {"path": "a", "content": ""}, {"path": "notes/a", "content": ""}),
+        ("shell_execute", {"command": "git diff"}, {"command": "git status"}),
+        ("fetch_url", {"url": "https://other.test"}, {"url": "https://example.com/a"}),
+    ]:
+        assert decide(tool, json.dumps(asking), ctx).prompt, tool
+        assert not decide(tool, json.dumps(covered), ctx).prompt, tool
+    # The approval offers to remember the directory.
+    decision = decide("list_files", "{}", ctx)
+    assert decision.grant == Grant("list_files", directory=str(tmp_path))
+    assert decision.scoped_choices
+
+
+async def test_allowed_category_reads_anywhere_and_others_keep_their_limits(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    chat = app_for(tmp_path, remote=True)
+    chat._cwd = tmp_path / "work"
+    chat._access = {"read_files": "allow", "list_files": "ask"}
+    turn = ChatTurn(chat._session, [], "x")
+    read = json.dumps({"path": str(outside)})
+    try:
+        assert await chat._tool_allowed("read_file", read)
+        assert "secret" in await chat._run_tool(turn, "read_file", read)
+        listing = json.dumps({"path": str(tmp_path)})
+        assert decide("list_files", listing, chat._policy_context()).prompt
+        assert isinstance(await chat._run_tool(turn, "list_files", listing), ToolFailure)
+    finally:
+        await shutdown_chat(chat)
+
+
+async def test_window_sets_categories_and_tools_until_the_next_conversation(tmp_path):
+    chat = app_for(tmp_path)
+    try:
+        await chat.start()
+        await idle(chat)
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        settings = {row["ID"]: row for row in dialog["Settings"]}
+        assert settings["write_file"]["Parent"] == "edit_files"
+        assert [c["ID"] for c in settings["terminal"]["Choices"]] == [
+            "default",
+            "allow",
+            "once",
+            "ask",
+        ]
+        assert {row["Value"] for row in settings.values()} == {"default"}
+        for bad in ['{"write_file":"once"}', '{"todo_write":"ask"}', '{"write_file":1}', "[]"]:
+            frame = await answer(chat, dialog, "apply", "all", f'{{"access":{bad}}}')
+            assert frame["Dialog"]["Hint"] and not chat._allow_all
+        chosen = {"write_file": "ask", "terminal": "once", "read_files": "default"}
+        frame = await answer(chat, dialog, "apply", "all", json.dumps({"access": chosen}))
+        assert chat._access == {"write_file": "ask", "terminal": "once"}
+        assert "Allow all tools except Write file, Interactive shell · this" in frame["Status"]
+        assert frame["Pane"]["allow_all"] and frame["Pane"]["allow_limits"]
+
+        # A client that does not send these settings must not turn them off.
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        frame = await answer(chat, dialog, "apply", "rules")
+        assert chat._access == {"write_file": "ask", "terminal": "once"}
+        assert "Allow" not in frame["Status"]
+
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        allow = json.dumps({"access": {"fetch_url": "allow", "edit_files": "allow"}})
+        frame = await answer(chat, dialog, "apply", "rules", allow)
+        assert "Allow Edit files, Web pages · this conversation" in frame["Status"]
+        await submit(chat, "/new")
+        assert chat._access == {}
+    finally:
+        await shutdown_chat(chat)
+
+
+async def test_window_saves_defaults_for_new_conversations(tmp_path, monkeypatch):
+    config = tmp_path / "config.toml"
+    config.write_text("listen_port = 7000\n")
+    chat = app_for(tmp_path, config=config)
+    try:
+        await chat.start()
+        await idle(chat)
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        values = ["all", json.dumps({"access": {"terminal": "ask"}})]
+        await answer(chat, dialog, "save", *values)
+        saved = tomllib.loads(config.read_text())
+        assert saved == {
+            "listen_port": 7000,
+            "chat_permissions": "allow-all",
+            "chat_tool_permissions": {"terminal": "ask"},
+        }
+        await submit(chat, "/new")
+        assert chat._allow_all and chat._access == {"terminal": "ask"}
+
+        def fail(*args):
+            raise OSError("read-only")
+
+        monkeypatch.setattr("drove.tui.app.save_chat_permissions", fail)
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        await answer(chat, dialog, "save", "rules", '{"access":{}}')
+        assert not chat._allow_all and "could not be saved" in chat._warnings[-1]
+        assert tomllib.loads(config.read_text()) == saved
+    finally:
+        await shutdown_chat(chat)
+
+
+async def test_allow_all_is_offered_only_where_it_would_help(tmp_path, monkeypatch):
+    chat = app_for(tmp_path)
+    ask = AsyncMock(return_value="allow-once")
+    monkeypatch.setattr(chat, "_ask_approval", ask)
+    try:
+        for access, offered in [({}, True), ({"shell_execute": "ask"}, False)]:
+            chat._access = access
+            assert await chat._tool_allowed("shell_execute", '{"command":"ls"}')
+            assert ask.await_args.args[0]._allow_all is offered
     finally:
         await shutdown_chat(chat)

@@ -12,9 +12,8 @@ from collections.abc import Callable
 from typing import Any
 
 from drove.model_picker import ModelPicker, model_label
-from drove.permissions import PermissionsModal, make_rule
+from drove.permissions import Permissions, PermissionsModal, make_rule, parse_access
 from drove.sessions import Session, delete_session, save_session, validate_session_name
-from drove.tool_policy import Grant
 from drove.tui.approval import InlineToolApproval, ProjectContextPrompt, UpdatePrompt
 from drove.tui.modals import (
     ChatDetails,
@@ -27,7 +26,7 @@ from drove.tui.modals import (
     ThemePicker,
     _short_dir,
 )
-from drove.tui.previews import format_tool_target, shell_details
+from drove.tui.previews import approval_body, approval_title, shell_details, visible
 
 
 def _button(key: str, action: str, label: str) -> dict[str, str]:
@@ -35,32 +34,34 @@ def _button(key: str, action: str, label: str) -> dict[str, str]:
 
 
 def _tool_request(prompt: InlineToolApproval) -> dict[str, Any]:
-    diff = prompt._diff
-    target = format_tool_target(
-        prompt._tool_name, prompt._arguments, diff_stat=diff[0] if diff else None
-    )
-    lines = [prompt._reason]
-    rows = [_button("y", "allow-once", "allow"), _button("n", "deny-once", "deny")]
+    name, arguments, diff = prompt._tool_name, prompt._arguments, prompt._diff
+    detail = prompt._destination
+    if detail and name == "shell_execute" and not prompt._shell:
+        detail += " · " + shell_details(arguments).removeprefix("foreground · ")
+    about = [detail, *prompt._reason.splitlines()]
+    if prompt._shell == "shell":
+        rows = [_button("y", "allow-session", "allow this shell")]
+    else:
+        rows = [_button("y", "allow-once", "allow")]
+    rows.append(_button("n", "deny-once", "deny"))
+    if prompt._shell == "either":
+        about.append("“This shell” allows every request until that shell closes.")
+        rows.append(_button("s", "allow-session", "this shell"))
     if not prompt._per_call:
         if prompt._scope:
-            lines.append(f"Session and Always allow {prompt._scope}.")
+            about.append(f"Session and always cover {prompt._scope}.")
         rows.extend(
             [_button("s", "allow-session", "session"), _button("a", "allow-always", "always")]
         )
-    if not prompt._terminal:
+    if prompt._allow_all:
         rows.append(_button("g", "allow-all", "all"))
-    if prompt._destination:
-        detail = prompt._destination
-        if prompt._tool_name == "shell_execute" and not prompt._terminal:
-            detail += " · " + shell_details(prompt._arguments)
-        lines.append(detail)
-    if diff:
-        lines.append(diff[1])
-    lines.append(prompt._arguments)
+    # The client dims everything above the first blank line, so keep that part solid.
+    facts = "\n".join(visible(line).replace("\n", " ") for line in about if line.strip())
+    body = approval_body(name, arguments, diff=diff[1] if diff else None)
     return {
         "Kind": "approval",
-        "Title": f"⚡ Approve {prompt._tool_name}  {target}".rstrip(),
-        "Body": "\n".join(filter(None, lines)),
+        "Title": "⚡ " + approval_title(name, arguments, diff_stat=diff[0] if diff else None),
+        "Body": f"{facts}\n\n{body}" if facts and body else facts or body,
         "Rows": rows,
         "Inline": True,
     }
@@ -87,13 +88,13 @@ def _session_row(screen: SessionPicker, key: str, session: Session) -> dict[str,
 def _permissions(screen: PermissionsModal) -> dict[str, Any]:
     return {
         "Kind": "permissions",
-        "Title": "Chat permissions — current conversation",
+        "Title": "Permissions · this conversation",
         "Body": (
-            "Changes apply to this conversation only. New, clear, model switch and session load "
-            "restore saved defaults. Local reads within the working directory need no rule. "
-            "Remote reads always ask unless Allow all is on. Background task status needs no "
-            f"approval.\nWorking directory: {screen._cwd}"
+            "--dangerously-skip-permissions is on, so no tool asks."
+            if screen._skip
+            else "The closest setting wins: rule, tool, category, then Allow all."
         ),
+        "Settings": screen.settings(),
         "Rows": [
             {
                 "ID": str(i),
@@ -108,24 +109,26 @@ def _permissions(screen: PermissionsModal) -> dict[str, Any]:
     }
 
 
-def _parse_permissions(
-    screen: PermissionsModal, values: list[str]
-) -> tuple[frozenset[Grant], bool]:
+def _parse_permissions(screen: PermissionsModal, values: list[str], save: bool) -> Permissions:
     """Resolve unchanged grants by ID and validate new rules using the shared policy."""
     if not values or values[0] not in {"all", "rules"}:
         raise ValueError("Invalid permission setting.")
     known = {str(i): grant for i, grant in enumerate(screen.rules)}
     grants = set()
+    # A client that does not know these settings must not reset them.
+    access = dict(screen.access)
     for raw in values[1:]:
         data = json.loads(raw)
         match data:
             case {"id": str(key)} if len(data) == 1 and key in known:
                 grants.add(known[key])
+            case {"access": chosen} if len(data) == 1:
+                access = parse_access(chosen)
             case {"tool": str(tool), "scope": str(scope), "internal": bool(internal)}:
                 grants.add(make_rule(tool, scope, screen._cwd, internal))
             case _:
                 raise ValueError("Invalid permission rule.")
-    return frozenset(grants), values[0] == "all"
+    return Permissions(frozenset(grants), values[0] == "all", access, save)
 
 
 class DialogAdapter:
@@ -323,8 +326,8 @@ class DialogAdapter:
                     result = "skip-once"
                 elif isinstance(screen, UpdatePrompt):
                     result = "later"
-            elif isinstance(screen, PermissionsModal) and key == "apply":
-                result = _parse_permissions(screen, values)
+            elif isinstance(screen, PermissionsModal) and key in {"apply", "save"}:
+                result = _parse_permissions(screen, values, key == "save")
             elif isinstance(screen, RenameSession) and key == "rename" and len(values) == 1:
                 result = validate_session_name(values[0])
             elif key not in {row["ID"] for row in self.data.get("Rows", [])}:

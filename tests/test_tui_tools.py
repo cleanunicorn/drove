@@ -544,7 +544,7 @@ async def test_allow_always_saves_a_directory_scope_and_nothing_else(tmp_path, m
         "read_file", json.dumps({"path": str(tmp_path / "sibling/c")})
     )
     assert len(shown) == 2
-    assert shown[0]._scope == f"read_file in {outside.resolve()}"
+    assert shown[0]._scope == f"Read file in {app._short_cwd(outside.resolve())} and below"
     token = Grant("read_file", directory=str(outside.resolve())).token()
     assert tomllib.loads(config.read_text()) == {"listen_port": 7000, "allowed_tools": [token]}
 
@@ -587,7 +587,7 @@ async def test_fetch_grants_are_per_origin_and_wider_grants_are_ignored(tmp_path
     assert not await fetch("https://example.com:8443/")
     assert not await fetch("https://other.org/")
     assert len(shown) == 4
-    assert shown[0]._scope == "fetch_url from https://example.com:443"
+    assert shown[0]._scope == "https://example.com:443"
     assert app._session_allowed_tools == {
         Grant("fetch_url", origin="https://example.com:443").token()
     }
@@ -830,10 +830,7 @@ async def test_shell_session_grant_reuses_exact_command_and_shows_scope(tmp_path
             "shell_execute", json.dumps({"command": command, "background": True})
         )
     assert len(shown) == 1
-    assert (
-        shown[0]._scope
-        == f'shell_execute exactly "git status" in {json.dumps(str(work.resolve()))}'
-    )
+    assert shown[0]._scope == f"this exact command in {app._short_cwd(work.resolve())}"
     assert not shown[0]._per_call
     for command in ["git status; rm -rf ~", "git status $(id)", "git status && x"]:
         assert not await app._tool_allowed("shell_execute", json.dumps({"command": command}))
@@ -862,18 +859,19 @@ async def test_shell_always_saves_and_fresh_chat_reuses_only_in_same_cwd(tmp_pat
     assert len(shown) == len(other_shown) == 1
 
 
-async def test_shell_scope_renders_literal_json_command(tmp_path):
+async def test_shell_approval_shows_the_literal_command(tmp_path):
     app = chat_app(tmp_path)
-    grant = Grant("shell_execute", directory=str(tmp_path), command="echo [red]\u202e\necho x")
+    arguments = json.dumps({"command": "echo [red]\u202e\necho x"})
     choices: list[str] = []
     async with running(app):
         app._open_dialog(
-            InlineToolApproval("shell_execute", "{}", scope=grant.describe()),
+            InlineToolApproval("shell_execute", arguments, scope="this exact command in ~/x"),
             callback=choices.append,
         )
         dialog = app.frame()["Dialog"]
         assert dialog is not None
-        assert f"Session and Always allow {grant.describe()}." in dialog["Body"]
+        assert "Session and always cover this exact command in ~/x." in dialog["Body"]
+        assert dialog["Body"].endswith("\n\n$ echo [red]⟨U+202E⟩\n  echo x")
         await answer(app, dialog, "allow-session")
         assert choices == ["allow-session"] and app.frame()["Dialog"] is None
 

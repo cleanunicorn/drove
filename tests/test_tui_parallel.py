@@ -214,7 +214,7 @@ async def test_cd_command_shows_its_directory_when_asking_live_and_resumed(tmp_p
     async with running(app):
         app._start_turn("go")
         await idle(app)
-        assert asked[0]._destination.startswith(f"{app._short_cwd(target.resolve())} · ")
+        assert asked[0]._destination.startswith(f"In {app._short_cwd(target.resolve())} · ")
         live = chat_tools(app)[0]._target()
         assert live.startswith("$ make (in ")
         await app._load_session(load_session(next(tmp_path.rglob("*.json"))))

@@ -57,10 +57,9 @@ Exit codes: 0 success, 1 error, 2 could not start, 130 interrupted.
                                 saved session by ID (or unique prefix).
 -c, --continue                  Continue the latest session started in this directory,
                                 with any model (or only MODEL's, when given).
---dangerously-skip-permissions  DANGEROUS: run ordinary tools without asking.
-                                Interactive shell access still asks. This permits
-                                shell commands, file writes and URL fetches for this
-                                run. Use only in a disposable sandbox.
+--dangerously-skip-permissions  DANGEROUS: run all tools without asking. This includes
+                                interactive shell access, file writes and URL fetches.
+                                Use only in a disposable sandbox.
 --accept-edits                  Auto-approve write_file and edit_file inside the
                                 working directory.
 --plan                          Start in read-only planning mode (blocks file edits

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -102,6 +103,21 @@ ChatHint = Literal["send", "newline", "commands", "details", "stop"]
 ProjectContextChoice = Literal["always", "never"]
 ChatNotify = Literal["bell", "system", "off"]
 ChatPermissions = Literal["ask", "allow-all"]
+# The settings and choices of /permissions. tool_policy.TOOL_CATEGORIES groups them.
+ChatPermissionSetting = Literal[
+    "read_files",
+    "read_file",
+    "list_files",
+    "search_files",
+    "explore_codebase",
+    "edit_files",
+    "write_file",
+    "edit_file",
+    "shell_execute",
+    "terminal",
+    "fetch_url",
+]
+ChatAccess = Literal["allow", "ask", "once"]
 ReasoningEffort = Literal["low", "medium", "high"]
 ThinkingDisplay = Literal["show", "fold", "hide"]
 
@@ -188,6 +204,7 @@ class Config(BaseSettings):
     # that need approval, or "allow-all" to run them all. /permissions overrides it for
     # one conversation. Headless and ACP runs ignore it and need their explicit flag.
     chat_permissions: ChatPermissions = "ask"
+    chat_tool_permissions: dict[ChatPermissionSetting, ChatAccess] = {}
     chat_command_groups: dict[str, list[Literal["git", "ruff", "pytest"]]] = {}
     # drove chat: remembered answers to loading a folder's AGENTS.md / CLAUDE.md,
     # keyed by the folder's git root (or the directory, outside a repository).
@@ -262,6 +279,16 @@ class Config(BaseSettings):
         text = str(v)
         parse_size(text)  # raises ValueError on invalid input
         return text
+
+    @field_validator("chat_tool_permissions")
+    @classmethod
+    def validate_chat_tool_permissions(
+        cls, v: dict[ChatPermissionSetting, ChatAccess]
+    ) -> dict[ChatPermissionSetting, ChatAccess]:
+        for setting, access in v.items():
+            if access == "once" and setting != "terminal":
+                raise ValueError(f"'once' only works for terminal, not {setting}")
+        return v
 
     @field_validator("chat_model_costs")
     @classmethod
@@ -421,6 +448,19 @@ def add_allowed_tool(entry: str, path: Path | None = None) -> None:
         set_config_value("allowed_tools", [*tools, entry], path)
 
 
+def save_chat_permissions(
+    allow_all: bool, access: Mapping[str, str], path: Path | None = None
+) -> None:
+    """Make the choices from /permissions the default for new conversations."""
+    # Never publish a new set of exceptions with the old Allow all switch.
+    config_path = resolve_config_path(path)
+    data = read_config_file(config_path)
+    data["chat_permissions"] = "allow-all" if allow_all else "ask"
+    data["chat_tool_permissions"] = dict(access)
+    _validate_file_data(data, config_path)
+    _write_config_file(data, config_path)
+
+
 def save_tui_completed_hints(hints: list[ChatHint], path: Path | None = None) -> None:
     """Persist chat tip progress without rewriting any other key."""
     set_config_value("tui_completed_hints", sorted(hints), path)
@@ -520,6 +560,7 @@ def write_default_config(
         "chat_coding_prompt": defaults.chat_coding_prompt,
         "chat_ruff_check": defaults.chat_ruff_check,
         "chat_permissions": defaults.chat_permissions,
+        "chat_tool_permissions": defaults.chat_tool_permissions,
         "chat_command_groups": defaults.chat_command_groups,
         "chat_project_context": defaults.chat_project_context,
         "chat_notify": defaults.chat_notify,

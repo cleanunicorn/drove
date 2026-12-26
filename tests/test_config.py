@@ -4,20 +4,25 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import tomli_w
 
 from drove.config import (
+    ChatAccess,
+    ChatPermissionSetting,
     ConfigError,
     load_config,
     parse_size,
     resolve_config_path,
+    save_chat_permissions,
     save_chat_reasoning,
     save_tui_completed_hints,
     set_config_value,
     write_default_config,
 )
+from drove.tool_policy import PER_CALL_TOOLS, READ_TOOLS, TOOL_CATEGORIES, Access
 
 
 def test_defaults(tmp_path: Path) -> None:
@@ -495,10 +500,42 @@ def test_chat_permissions_default_and_round_trip(tmp_path: Path) -> None:
     assert load_config(cfg_file).chat_permissions == "allow-all"
 
 
+def test_saved_chat_permissions_keep_other_settings(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text("listen_port = 7000\n")
+    save_chat_permissions(True, {"terminal": "once", "write_file": "ask"}, cfg_file)
+    config = load_config(cfg_file)
+    assert config.chat_permissions == "allow-all" and config.listen_port == 7000
+    assert config.chat_tool_permissions == {"terminal": "once", "write_file": "ask"}
+    save_chat_permissions(False, {}, cfg_file)
+    config = load_config(cfg_file)
+    assert config.chat_permissions == "ask" and config.chat_tool_permissions == {}
+
+
+def test_disabling_allow_all_saves_the_switch_and_exceptions_together(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.toml"
+    save_chat_permissions(True, {"terminal": "ask"}, cfg_file)
+    writes = []
+    monkeypatch.setattr("drove.config._write_config_file", lambda data, path: writes.append(data))
+    save_chat_permissions(False, {}, cfg_file)
+    assert writes == [{"chat_permissions": "ask", "chat_tool_permissions": {}}]
+
+
+def test_chat_permission_settings_match_the_policy() -> None:
+    tools = {tool for group in TOOL_CATEGORIES.values() for tool in group}
+    assert set(get_args(ChatPermissionSetting)) == {*TOOL_CATEGORIES, *tools}
+    assert {"default", *get_args(ChatAccess)} == set(get_args(Access))
+    # Every tool that can ask has a setting.
+    assert {*READ_TOOLS, *PER_CALL_TOOLS, "fetch_url"} <= {*TOOL_CATEGORIES, *tools}
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
         ("chat_permissions", "all"),
+        ("chat_tool_permissions", {"write_file": "never"}),
+        ("chat_tool_permissions", {"todo_write": "ask"}),
+        ("chat_tool_permissions", {"shell_execute": "once"}),
         ("chat_notify", "loud"),
         ("chat_notify", ""),
         ("chat_notify_after_seconds", 0),

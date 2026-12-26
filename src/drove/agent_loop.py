@@ -44,6 +44,7 @@ from drove.tool_policy import (
     is_local_endpoint,
     origin_decision,
     read_roots,
+    tool_access,
 )
 from drove.tools import (
     EXPLORE_READ_TOOL_NAMES,
@@ -470,7 +471,9 @@ class AgentLoop:
             cwd=policy.cwd,
             ruff_check=ruff_check,
             file_versions=versions,
-            read_roots=None if policy.allow_all else read_roots(name, policy, grant),
+            read_roots=None
+            if tool_access(name, policy) == "allow"
+            else read_roots(name, policy, grant),
             write_roots=(Path(grant.directory),)
             if name in WRITE_TOOLS and grant is not None and grant.directory is not None
             else None,

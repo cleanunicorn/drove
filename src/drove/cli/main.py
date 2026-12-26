@@ -439,9 +439,8 @@ def chat(
         typer.Option(
             "--dangerously-skip-permissions",
             help=(
-                "DANGEROUS: run ordinary tools without asking. "
-                "Interactive shell access still asks. "
-                "This permits shell commands, file writes and URL fetches for this run. "
+                "DANGEROUS: run all tools without asking. "
+                "This includes interactive shell access, file writes and URL fetches. "
                 "Use only in a disposable sandbox."
             ),
         ),
@@ -654,6 +653,7 @@ def chat(
         skip_permissions=dangerously_skip_permissions,
         accept_edits=accept_edits,
         allow_all=config.chat_permissions == "allow-all",
+        tool_permissions=config.chat_tool_permissions,
         plan_mode=plan_mode,
         project_context=project_context,
         notify=config.chat_notify,

@@ -25,10 +25,19 @@ type Panel struct {
 	pendingDelete, warning        string
 	filter, name                  textinput.Model
 	grants                        grantEditor
+	approval                      approvalCache
 	button                        int
 	selection                     TextSelection
 	lines                         []string
 	hits                          []panelHit
+}
+
+// Only the current approval is cached. Set clears it when the dialog changes.
+type approvalCache struct {
+	body    string
+	width   int
+	palette Palette
+	lines   []string
 }
 
 type panelHit struct {
@@ -223,7 +232,6 @@ func (m *Panel) Key(key tea.KeyMsg) Action {
 			m.renaming = false
 		case d.Kind == "permissions" && m.grants.editing:
 			m.grants.editing = false
-			m.grants.index = max(0, min(m.grants.index, len(m.grants.rules)-1))
 			m.reveal = true
 		default:
 			return m.answer("")
@@ -374,6 +382,14 @@ func (m *Panel) Mouse(mouse tea.MouseMsg) Action {
 				return Action{}
 			case "grant":
 				m.grants.selectRule(h.index)
+				m.reveal = true
+			case "permission", "permission-value":
+				m.grants.row = h.index
+				if h.kind == "permission" {
+					m.grants.activate()
+				} else {
+					m.grants.cycle(1)
+				}
 				m.reveal = true
 			default:
 				return m.permissionKey(h.kind, tea.KeyMsg{})
@@ -574,6 +590,15 @@ func (m *Panel) renderBody(w int, p Palette) (panelContent, string) {
 	if d.Kind == "details" && d.PlanView {
 		return m.renderPlanBody(w, p)
 	}
+	if d.Kind == "approval" {
+		c := &m.approval
+		if c.width != w || c.palette != p || c.body != d.Body {
+			content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
+			*c = approvalCache{body: d.Body, width: w, palette: p, lines: approvalLines(content, w, p)}
+		}
+		b.lines = c.lines
+		return b, ""
+	}
 	content := strings.ReplaceAll(clean(d.Body), "\t", "    ")
 	if d.Kind == "details" && d.ContextBarRow != nil {
 		// The controller marks the original line, before wrapping. Keep its
@@ -596,17 +621,60 @@ func (m *Panel) renderBody(w int, p Palette) (panelContent, string) {
 		}
 	}
 	for _, line := range strings.Split(ansi.Hardwrap(content, w, true), "\n") {
-		if d.Kind == "diff" || d.Kind == "approval" {
-			switch {
-			case strings.HasPrefix(line, "+"):
-				line = lipgloss.NewStyle().Foreground(p.Good).Render(line)
-			case strings.HasPrefix(line, "-"):
-				line = lipgloss.NewStyle().Foreground(p.Bad).Render(line)
+		if d.Kind == "diff" {
+			if color := diffColor(line, "", p); color != "" {
+				line = tint(color, line)
 			}
 		}
 		b.lines = append(b.lines, line)
 	}
 	return b, ""
+}
+
+func diffColor(line string, other lipgloss.Color, p Palette) lipgloss.Color {
+	switch {
+	case strings.HasPrefix(line, "+"):
+		return p.Good
+	case strings.HasPrefix(line, "-"):
+		return p.Bad
+	}
+	return other
+}
+
+// approvalLines dims where and how a call runs, up to the first blank line, so
+// that the command or diff below it stands out. Every character stays visible.
+func approvalLines(content string, w int, p Palette) []string {
+	about, request, found := strings.Cut(content, "\n\n")
+	if !found {
+		about, request = "", content
+	}
+	var lines []string
+	add := func(text string, color func(string) lipgloss.Color, bold bool) {
+		for _, line := range strings.Split(text, "\n") {
+			style := lipgloss.NewStyle().Foreground(color(line)).Bold(bold)
+			// Break commands and sentences between words. Diffs keep their columns.
+			wrapped, indent := ansi.Hardwrap(line, w, true), ""
+			if strings.HasPrefix(request, "$ ") && w > 8 {
+				indent = "  "
+			}
+			if indent != "" || diffColor(line, "", p) == "" && !strings.HasPrefix(line, " ") {
+				// Wrap can overshoot by a column at a hyphen, which would hide a character.
+				wrapped = ansi.Hardwrap(ansi.Wrap(line, w-len(indent), ""), w-len(indent), true)
+			}
+			for i, part := range strings.Split(wrapped, "\n") {
+				if i > 0 && text == request {
+					part = indent + part
+				}
+				lines = append(lines, style.Render(part))
+			}
+		}
+	}
+	if about != "" {
+		add(about, func(string) lipgloss.Color { return p.Muted }, false)
+		lines = append(lines, "")
+	}
+	add(request, func(line string) lipgloss.Color { return diffColor(line, p.Text, p) }, strings.HasPrefix(request, "$ "))
+	return lines
 }
 
 func (m *Panel) buttons(w int, p Palette) ([]string, []panelHit) {

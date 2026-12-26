@@ -55,6 +55,88 @@ def _preview_arguments(arguments: str) -> str:
     return _truncate(arguments, TOOL_ARGUMENTS_PREVIEW)
 
 
+def visible(text: str) -> str:
+    """Show characters that could hide or reorder part of a request the user approves.
+
+    Long gaps are named instead of drawn, so they cannot push text out of view.
+    """
+    shown = "".join(
+        char if char.isprintable() or char in "\n\t" else f"⟨U+{ord(char):04X}⟩" for char in text
+    )
+    shown = re.sub(r"[ \t]{40,}", lambda gap: f" ⟨{len(gap[0])} spaces⟩ ", shown)
+    return re.sub(
+        r"\n(?:[ \t]*\n){3,}", lambda gap: f"\n⟨{gap[0].count('\n') - 1} blank lines⟩\n", shown
+    )
+
+
+def _indent(text: str) -> str:
+    return text.replace("\n", "\n  ")
+
+
+def _readable(value: Any) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, str):
+        return _indent(visible(value))
+    return visible(json.dumps(value, ensure_ascii=False))
+
+
+def approval_title(name: str, arguments: str, *, diff_stat: str | None = None) -> str:
+    """Ask about a tool call in plain words."""
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        args = None
+    if name == "shell_execute":
+        match args:
+            case {"terminal": "handoff"}:
+                return "Open the interactive shell for this command?"
+            case {"terminal": "reuse"}:
+                return "Run this command in the interactive shell?"
+            case {"background": True}:
+                return "Run this command in the background?"
+        return "Run this command?"
+    if name in ("write_file", "edit_file") and isinstance(args, dict):
+        verb = "Write" if name == "write_file" else "Edit"
+        return f"{verb} {visible(format_tool_target(name, arguments, diff_stat=diff_stat))}?"
+    if name == "fetch_url" and isinstance(args, dict) and "origin" in args:
+        return "Fetch from this site?"
+    return {
+        "read_file": "Read this file?",
+        "list_files": "List these files?",
+        "search_files": "Search these files?",
+        "explore_codebase": "Explore this code?",
+        "fetch_url": "Fetch this page?",
+    }.get(name, f"Allow {visible(name)}?")
+
+
+def approval_body(name: str, arguments: str, *, diff: str | None = None) -> str:
+    """Everything a tool call will use, as text a person can check instead of JSON."""
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return visible(arguments)
+    if not isinstance(args, dict):
+        return visible(arguments)
+    lines = []
+    shown: set[str] = set()
+    if name == "shell_execute" and isinstance(args.get("command"), str):
+        # The details line names the directory, the mode and the timeout.
+        shown = {"command", "workdir", "timeout", "background", "terminal"}
+        lines.append("$ " + _indent(visible(args["command"].strip(" \t\n"))))
+    elif diff is not None:
+        shown = {"path", "content", "edits", "old_string", "new_string"}
+    lines.extend(
+        f"{'URL' if key == 'url' else visible(key).replace('_', ' ').capitalize()}: "
+        f"{_readable(value)}"
+        for key, value in args.items()
+        if key not in shown
+    )
+    if diff is not None:
+        lines.append(visible(diff.replace("\r\n", "\n")))
+    return "\n".join(lines)
+
+
 def shell_details(arguments: str) -> str:
     try:
         args = json.loads(arguments)
@@ -162,10 +244,11 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
 def _read_safe_cwd_file(raw_path: str, cwd: Path) -> tuple[bool, list[str] | None]:
     """Safely read an existing UTF-8 regular file strictly inside *cwd* without symlinks.
 
-    Returns ``(in_cwd, lines)``:
+    Returns ``(comparable, lines)``:
     - ``(False, None)`` when the target lies outside *cwd* or traverses any symlink, so
       unapproved out-of-tree paths are never probed or revealed before confirmation.
-    - ``(True, None)`` when inside *cwd* and absent (new file) or binary/oversized.
+    - ``(False, None)`` also for files whose contents cannot be previewed safely.
+    - ``(True, None)`` only when inside *cwd* and absent (new file).
     - ``(True, lines)`` when an existing UTF-8 regular file inside *cwd* was read.
     """
     try:
@@ -196,27 +279,35 @@ def _read_safe_cwd_file(raw_path: str, cwd: Path) -> tuple[bool, list[str] | Non
     try:
         st = os.fstat(fd)
         if not stat_mod.S_ISREG(st.st_mode) or st.st_size > DIFF_MAX_FILE_BYTES:
-            return True, None
+            return False, None
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             data = handle.read(DIFF_MAX_FILE_BYTES + 1)
         if len(data) > DIFF_MAX_FILE_BYTES:
-            return True, None
+            return False, None
         return True, data.decode("utf-8").splitlines(keepends=True)
     except OSError, UnicodeDecodeError:
-        return True, None
+        return False, None
     finally:
         if fd >= 0:
             os.close(fd)
 
 
-def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | None:
+def _cut_diff(lines: list[str], limit: int | None, what: str = "lines") -> list[str]:
+    if limit is None or len(lines) <= limit:
+        return lines
+    return [*lines[:limit], f"… (+{len(lines) - limit} more {what})\n"]
+
+
+def compute_write_diff(
+    arguments: str, cwd: Path | None, limit: int | None = DIFF_MAX_LINES
+) -> tuple[str, str] | None:
     """Build a ``(stat, unified_diff)`` preview for ``write_file`` before disk mutation.
 
     Reads an existing file only when it resides strictly inside *cwd* with no symlink
     components, is a regular UTF-8 file up to ``DIFF_MAX_FILE_BYTES``, and is opened
     with ``O_NOFOLLOW | O_NONBLOCK``. Paths outside *cwd* show only the proposed content
-    without probing disk existence.
+    without probing disk existence. An approval passes no *limit*, to show every line.
     """
     try:
         parsed = json.loads(arguments)
@@ -229,36 +320,32 @@ def compute_write_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | No
     if not isinstance(raw_path, str) or not raw_path.strip() or not isinstance(content, str):
         return None
 
-    display = raw_path.strip()
+    display = raw_path if raw_path == raw_path.strip() else repr(raw_path)
     new_lines = content.splitlines(keepends=True)
-    in_cwd = False
+    comparable = False
     old_lines: list[str] | None = None
     if cwd is not None:
-        in_cwd, old_lines = _read_safe_cwd_file(raw_path, cwd)
+        comparable, old_lines = _read_safe_cwd_file(raw_path, cwd)
 
-    if not in_cwd:
+    if not comparable:
         count = len(content.splitlines()) or (1 if content else 0)
         stat = f"{count} lines"
         header = [f"+++ b/{display}\n"]
-        body = [f"+{line.rstrip('\r\n')}\n" for line in new_lines[:DIFF_MAX_LINES]]
-        if len(new_lines) > DIFF_MAX_LINES:
-            body.append(f"… (+{len(new_lines) - DIFF_MAX_LINES} more lines)\n")
+        body = _cut_diff([f"+{line.rstrip('\r\n')}\n" for line in new_lines], limit)
         return stat, "".join(header + body).rstrip("\n")
 
     if old_lines is None:
         added = len(content.splitlines()) or (1 if content else 0)
         stat = f"+{added} new"
         header = ["--- /dev/null\n", f"+++ b/{display}\n"]
-        body = [f"+{line.rstrip('\r\n')}\n" for line in new_lines[:DIFF_MAX_LINES]]
-        if len(new_lines) > DIFF_MAX_LINES:
-            body.append(f"… (+{len(new_lines) - DIFF_MAX_LINES} more lines)\n")
+        body = _cut_diff([f"+{line.rstrip('\r\n')}\n" for line in new_lines], limit)
         return stat, "".join(header + body).rstrip("\n")
 
-    return _format_unified_diff(old_lines, new_lines, display)
+    return _format_unified_diff(old_lines, new_lines, display, limit)
 
 
 def _format_unified_diff(
-    old_lines: list[str], new_lines: list[str], display: str
+    old_lines: list[str], new_lines: list[str], display: str, limit: int | None
 ) -> tuple[str, str]:
     diff_iter = list(
         difflib.unified_diff(
@@ -274,13 +361,14 @@ def _format_unified_diff(
     added = sum(1 for line in diff_iter if line.startswith("+") and not line.startswith("+++"))
     removed = sum(1 for line in diff_iter if line.startswith("-") and not line.startswith("---"))
     stat = f"+{added} -{removed}"
-    shown = [line if line.endswith("\n") else line + "\n" for line in diff_iter[:DIFF_MAX_LINES]]
-    if len(diff_iter) > DIFF_MAX_LINES:
-        shown.append(f"… (+{len(diff_iter) - DIFF_MAX_LINES} more diff lines)\n")
+    ended = [line if line.endswith("\n") else line + "\n" for line in diff_iter]
+    shown = _cut_diff(ended, limit, "diff lines")
     return stat, "".join(shown).rstrip("\n")
 
 
-def compute_edit_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | None:
+def compute_edit_diff(
+    arguments: str, cwd: Path | None, limit: int | None = DIFF_MAX_LINES
+) -> tuple[str, str] | None:
     """Build a ``(stat, unified_diff)`` preview for ``edit_file`` before disk mutation."""
     try:
         parsed = json.loads(arguments)
@@ -296,19 +384,19 @@ def compute_edit_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | Non
     except _Refused:
         return None
 
-    display = raw_path.strip()
-    in_cwd = False
+    display = raw_path if raw_path == raw_path.strip() else repr(raw_path)
+    comparable = False
     old_lines: list[str] | None = None
     if cwd is not None:
-        in_cwd, old_lines = _read_safe_cwd_file(raw_path, cwd)
-    if not in_cwd or old_lines is None:
+        comparable, old_lines = _read_safe_cwd_file(raw_path, cwd)
+    if not comparable or old_lines is None:
         body: list[str] = [f"+++ b/{display}\n"]
-        for old, new, _ in specs:
+        for old, new, replace_all in specs:
+            if replace_all:
+                body.append("@@ every match @@\n")
             body.extend(f"-{ln}\n" for ln in old.splitlines())
             body.extend(f"+{ln}\n" for ln in new.splitlines())
-        shown = body[:DIFF_MAX_LINES]
-        if len(body) > DIFF_MAX_LINES:
-            shown.append(f"… (+{len(body) - DIFF_MAX_LINES} more lines)\n")
+        shown = _cut_diff(body, limit)
         return f"{len(specs)} edit{'s' if len(specs) != 1 else ''}", "".join(shown).rstrip("\n")
 
     original = "".join(old_lines)
@@ -317,7 +405,7 @@ def compute_edit_diff(arguments: str, cwd: Path | None) -> tuple[str, str] | Non
     except _Refused:
         return None
 
-    return _format_unified_diff(old_lines, updated.splitlines(keepends=True), display)
+    return _format_unified_diff(old_lines, updated.splitlines(keepends=True), display, limit)
 
 
 def read_outcome(result: str) -> str:

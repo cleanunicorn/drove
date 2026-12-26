@@ -93,7 +93,7 @@ func (m *client) tooltip(name string) string {
 		}
 		return text
 	case "unsafe":
-		return "Only interactive shell requests require approval. Restart without --dangerously-skip-permissions to restore other prompts."
+		return "No tool asks for approval. Restart without --dangerously-skip-permissions to be asked again."
 	case "model":
 		return "Switch model · /model"
 	case "sessions":

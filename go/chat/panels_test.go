@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -176,10 +177,166 @@ func TestPermissionsStageUntilApply(t *testing.T) {
 	}
 }
 
-func TestPanelsStayWithinTerminalBounds(t *testing.T) {
-	for _, kind := range []string{"history", "permissions", "project", "sessions", "model", "rename", "details", "theme", "diff", "legacy"} {
+func permissionDialog() *Dialog {
+	choices := []Choice{{ID: "default", Label: "Follow Allow all"}, {ID: "allow", Label: "Allow"}, {ID: "ask", Label: "Ask every time"}}
+	return &Dialog{ID: "grants", Kind: "permissions", Title: "Permissions", Value: "rules",
+		Settings: []Setting{
+			{ID: "edit_files", Label: "Edit files", Value: "default", Standard: "asks for changes", Choices: choices},
+			{ID: "write_file", Label: "Write file", Parent: "edit_files", Value: "default", Standard: "asks for changes", Choices: choices},
+			{ID: "edit_file", Label: "Edit file", Parent: "edit_files", Value: "default", Standard: "asks for changes", Choices: choices},
+			{ID: "terminal", Label: "Interactive shell", Value: "default", Standard: "asks each time",
+				Choices: append(choices, Choice{ID: "once", Label: "Ask once per shell"})},
+		},
+		Rows: []Choice{{ID: "0", Key: "read_file", Group: "/tmp", Label: "Read file · /tmp"}},
+	}
+}
+
+func appliedAccess(t *testing.T, a Action) map[string]string {
+	t.Helper()
+	var sent struct{ Access map[string]string }
+	if len(a.Values) < 2 || json.Unmarshal([]byte(a.Values[1]), &sent) != nil {
+		t.Fatal(a)
+	}
+	return sent.Access
+}
+
+func TestPermissionSettings(t *testing.T) {
+	var m Panel
+	d := permissionDialog()
+	m.Set(d)
+	view := func() string { return ansi.Strip(m.View(100, 40, Palette{})) }
+	if v := view(); strings.Contains(v, "Write file") || !strings.Contains(v, "asks for changes") {
+		t.Fatal("tools should start folded", v)
+	}
+	panelKey(&m, tea.KeyRight) // Allow all
+	if v := view(); strings.Count(v, "never asks") != 2 {
+		t.Fatal(v)
+	}
+	panelKey(&m, tea.KeyDown)
+	panelKey(&m, tea.KeyEnter) // open Edit files
+	panelKey(&m, tea.KeyLeft)  // the last choice: ask
+	if v := view(); !strings.Contains(v, "Write file") || strings.Count(v, "always asks, except for your rules") != 3 {
+		t.Fatal(v)
+	}
+	panelKey(&m, tea.KeyDown)
+	panelKey(&m, tea.KeyRight) // Write file: allow
+	panelKey(&m, tea.KeyUp)
+	panelKey(&m, tea.KeyEnter) // fold again
+	if v := view(); strings.Contains(v, "Write file") || !strings.Contains(v, "1 tool set separately") {
+		t.Fatal(v)
+	}
+	panelKey(&m, tea.KeyDown)
+	panelKey(&m, tea.KeyLeft) // Interactive shell: once
+	if v := view(); !strings.Contains(v, "asks once, until that shell closes") {
+		t.Fatal(v)
+	}
+	a := panelKey(&m, tea.KeyCtrlS)
+	want := map[string]string{"edit_files": "ask", "write_file": "allow", "edit_file": "default", "terminal": "once"}
+	if got := appliedAccess(t, a); a.Value != "apply" || a.Values[0] != "all" || !reflect.DeepEqual(got, want) || a.Values[2] != `{"id":"0"}` {
+		t.Fatal(a)
+	}
+	if d.Settings[0].Value != "default" {
+		t.Fatal("the draft changed the dialog")
+	}
+	panelType(&m, "x") // back to the default
+	if a = panelKey(&m, tea.KeyCtrlD); a.Value != "save" || appliedAccess(t, a)["terminal"] != "default" {
+		t.Fatal(a)
+	}
+
+	// An override that is folded away would be easy to miss.
+	d.Settings[1].Value = "ask"
+	m.Set(nil)
+	m.Set(d)
+	if v := view(); !strings.Contains(v, "Write file") {
+		t.Fatal(v)
+	}
+}
+
+func TestPermissionSettingsByMouse(t *testing.T) {
+	for _, width := range []int{100, 50} {
 		var m Panel
-		m.Set(&Dialog{ID: "a", Kind: kind, Title: "界長い", Body: "界長い", Rows: []Choice{{Key: "y", Label: "界長い", ID: "ok", Selected: true}}})
+		m.Set(permissionDialog())
+		click := func(label, part string) {
+			t.Helper()
+			for y, line := range strings.Split(ansi.Strip(m.View(width, 60, Palette{})), "\n") {
+				if at := strings.Index(line, part); at >= 0 && strings.Contains(line, label) {
+					m.Mouse(tea.MouseMsg{Button: tea.MouseButtonLeft, X: ansi.StringWidth(line[:at]), Y: y})
+					return
+				}
+			}
+			t.Fatalf("no %q in %q", part, label)
+		}
+		click("Allow all", "Off")
+		click("Edit files", "Edit files")
+		click("Write file", "Follow Allow all")
+		click("Interactive shell", "Follow Allow all")
+		click("Interactive shell", "Allow")
+		got := appliedAccess(t, panelKey(&m, tea.KeyCtrlS))
+		if !m.grants.allowAll || !m.grants.open["edit_files"] || got["write_file"] != "allow" || got["terminal"] != "ask" || got["edit_files"] != "default" {
+			t.Fatal(width, got)
+		}
+		click("New rule", "New rule")
+		if !m.grants.editing {
+			t.Fatal("new rule did not open")
+		}
+	}
+}
+
+func TestApprovalScrollReusesLinesUntilContentOrLayoutChanges(t *testing.T) {
+	var m Panel
+	d := Dialog{ID: "a", Kind: "approval", Inline: true, Body: "first\n" + strings.Repeat("-abc\n", 1000)}
+	m.Set(&d)
+	first := m.View(95, 18, Palette{})
+	lines := m.approval.lines
+	m.scroll(1)
+	m.Set(&d) // The controller can resend the same approval on a status update.
+	next := m.View(95, 18, Palette{})
+	if next == first || &lines[0] != &m.approval.lines[0] {
+		t.Fatal("scroll should change the viewport and reuse the formatted diff")
+	}
+	for _, change := range []struct {
+		width int
+		p     Palette
+		body  string
+	}{
+		{40, Palette{}, d.Body},
+		{40, Palette{Bad: "1"}, d.Body},
+		{40, Palette{Bad: "1"}, "updated"},
+	} {
+		d.Body = change.body
+		m.Set(&d)
+		m.View(change.width, 18, change.p)
+		if &lines[0] == &m.approval.lines[0] {
+			t.Fatal("stale approval after width, palette or body changed")
+		}
+		lines = m.approval.lines
+	}
+	m.Set(nil)
+	if m.approval.lines != nil || m.approval.body != "" {
+		t.Fatal("dismissed approval retained")
+	}
+}
+
+func TestApprovalKeepsEveryCharacterOfTheCommand(t *testing.T) {
+	command := "$ sudo update-symlinks --verbose 2>&1 || ls /usr/lib/a-very-long-path/that/has/to/break"
+	body := "In ~/project · timeout 30s\n\n" + command + "\n    indented"
+	for _, width := range []int{12, 40, 100} {
+		var m Panel
+		m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Title: "Run this command?", Body: body})
+		m.View(width, 60, Palette{})
+		seen := strings.Join(strings.Fields(ansi.Strip(strings.Join(m.lines, ""))), "")
+		for _, text := range []string{command, "indented"} {
+			if want := strings.Join(strings.Fields(text), ""); !strings.Contains(seen, want) {
+				t.Fatalf("width %d lost part of %q:\n%s", width, text, seen)
+			}
+		}
+	}
+}
+
+func TestPanelsStayWithinTerminalBounds(t *testing.T) {
+	for _, kind := range []string{"approval", "history", "permissions", "project", "sessions", "model", "rename", "details", "theme", "diff", "legacy"} {
+		var m Panel
+		m.Set(&Dialog{ID: "a", Kind: kind, Title: "界長い", Body: "界長い", Settings: permissionDialog().Settings, Rows: []Choice{{Key: "y", Label: "界長い", ID: "ok", Selected: true}}})
 		for _, width := range []int{1, 2, 4, 5, 8, 35, 100} {
 			for _, height := range []int{1, 4, 12} {
 				v := m.View(width, height, Palette{})

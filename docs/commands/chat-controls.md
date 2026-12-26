@@ -24,6 +24,7 @@ a draft for review. Press **Esc** to close the palette.
 | **Ctrl+R** | Search sent messages, newest first. Filter by typing, use **↑/↓** to choose, **Enter** to replace your draft, **Esc** to cancel. |
 | **Ctrl+Z**, **Ctrl+Y** | Undo and redo edits to your draft. [`/undo`](./chat-tools.md#undo-file-changes-undo-and-diff) rewinds sent turns. |
 | **Esc** | Close suggestions, decline an approval or stop a reply, depending on focus. |
+| **Ctrl+]** | Switch between chat and [interactive Bash](./chat-tools.md#interactive-shell). Close any open prompt first. Programs keep running while you chat. |
 | **Ctrl+Q** | Quit. **Ctrl+C** also quits from the composer. |
 
 The input history file (`chat_history_file`, normally

@@ -55,18 +55,20 @@ executable because it receives the conversation and handles tool approvals.
 | Recall | **↑** and **↓** at the first and last lines recall messages. **↑** in an empty composer takes back the latest queued message. **Ctrl+R** searches history. |
 | Navigate | **PgUp/PgDn** scroll. **Ctrl+End** follows output. **Alt+↑/↓** jumps between your messages. **Alt+←/→** selects a failed command. |
 | Find and copy | **Ctrl+F** opens search. **Tab** moves focus. On a focused message **Ctrl+Y** copies text and **Ctrl+B** opens the code picker. |
-| Inspect | **F1** shows help. **F2** toggles the side pane at 120 columns or wider and opens stats on smaller terminals. **Ctrl+O** toggles tool output. |
+| Inspect | **F1** shows help. **F2** toggles the side pane at 120 columns or wider and opens stats on smaller terminals. **Ctrl+O** toggles tool output. **Ctrl+]** switches to Bash and back. |
 | Change model | Type `/model` and filter. **Enter** continues the conversation. **Ctrl+N** starts a fresh one. |
 | Manage sessions | Type `/sessions` and filter. **Ctrl+T** switches directory scope. **Ctrl+R** renames. **Ctrl+X** twice deletes the selected conversation. |
 | Change theme | Type `/theme` and use **↑/↓** to preview. **Enter** saves and **Esc** restores the original. |
 | Stop or quit | **Esc** closes suggestions or a prompt first, then stops the reply. **Ctrl+Q** quits. |
 
-In an approval prompt, scroll to review the full arguments or diff.
-**y** allows once and **n** or **Esc** denies. Where offered, **s** grants
-the displayed scope for this session and **a** saves it. **g** allows
-ordinary tools for this chat, including file changes, commands and private
-URL fetches. [Interactive shell](../../docs/commands/chat-tools.md#interactive-shell) requests
-always require separate approval. Bracketed paste cannot grant approval.
+In an approval prompt, scroll to review the full command or diff.
+**y** allows once or until the shell closes with **Ask once per shell**.
+**n** or **Esc** denies. Where offered, **s** grants
+the displayed scope for this session and **a** saves it. For the
+[interactive shell](../../docs/commands/chat-tools.md#interactive-shell), **s** lasts until
+that shell closes. **g** enables **Allow all** for this chat, including
+interactive Bash and private URL fetches, subject to your category and
+tool settings. Bracketed paste cannot grant approval.
 If a request arrives while you're typing, a draft is restored during
 an approval prompt, or you press **Ctrl+P** during approval, keystrokes
 stay in the composer.
@@ -133,14 +135,18 @@ Reopen it to see later changes.
 
 ### Permissions editor
 
-The Go `/permissions` dialog uses a keyboard editor. Press **n** to add,
-**↑/↓** and **Enter** to edit or **x** to remove a rule. During editing,
+The Go `/permissions` dialog lists Allow all, the categories and your rules.
+**↑/↓** selects a line and **←/→** changes it. **Enter** opens a category's
+tools or edits a rule. Press **n** to add a rule and **x** to remove one or
+reset a setting. You can also click. While editing a rule,
 **Tab/Shift+Tab** cycles through tools. Type the directory, exact shell
 command or HTTP(S) origin. For a fetch rule **Ctrl+T** toggles private
 addresses. **Enter** saves the rule to the draft and **Esc** cancels the
 edit. Outside an edit, **a** toggles Allow all, **Ctrl+S** applies the
-draft to the current conversation and **Esc** discards it. Python validates
-the submitted rules together before changing the policy.
+draft to the current conversation and **Esc** discards it. **Ctrl+D** applies
+the draft and saves **Allow all** and the category and tool settings as
+defaults. Rules stay with the conversation and its forks. Python validates
+the whole draft before changing the policy.
 
 ## Runtime and recovery
 

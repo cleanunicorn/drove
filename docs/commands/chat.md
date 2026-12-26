@@ -39,7 +39,7 @@ drove chat qwen -p "Summarize README.md" # print a reply and exit
 | `-r, --resume [ID]` | Open a session by ID or unique prefix. Omit the ID to resume the selected model's latest session across directories. |
 | `--plan` | Start in planning mode. Blocks model edits and shell commands, even with other approvals. Use `/plan off` in chat to allow implementation. |
 | `--accept-edits` | On a local endpoint, approve `write_file` and `edit_file` within the workspace automatically. Other [tool rules](./chat-tools.md#tool-approvals) still apply. |
-| `--dangerously-skip-permissions` | Allow ordinary tool calls, including writes, shell commands and private network requests, for this run. Use only in an isolated sandbox. [Interactive shell](./chat-tools.md#interactive-shell) requests still ask. |
+| `--dangerously-skip-permissions` | Skip all tool prompts, including [interactive shell](./chat-tools.md#interactive-shell) access, file writes and private network requests. Overrides `/permissions` for this run. Use only in a disposable sandbox. |
 | `-p, --print TASK` | Run one task without a terminal or a model picker. Use `-p -` to read the task from stdin. |
 | `--json` | With `-p`, emit [one JSON event per line](#json-events) on stdout. |
 | `--help` | Show the command's usage and options, then exit. |
@@ -129,8 +129,9 @@ directory still runs tools in the directory where you started this process.
   excerpt and no tools. This makes an extra request without adding a chat
   turn. **Esc** cancels generation. `/rename NAME` sets a title directly.
 - `/fork` saves the original and continues in a copy with the same model,
-  endpoint and directory. The copy keeps the active [permission rules](./chat-tools.md#edit-conversation-rules),
-  including **Allow all**. Forking requires at least one message. Wait for any
+  endpoint and directory. The copy keeps the active [permission rules](./chat-tools.md#edit-conversation-rules)
+  and tool settings, including **Allow all**. Forking closes the interactive
+  shell and requires at least one message. Wait for any
   reply or tool to finish before forking, starting a new conversation or
   opening another one. `/save` can save a partial reply while it streams.
 - `/export` writes the current history to `<title-slug>-<id>.md` in the
@@ -166,11 +167,11 @@ always take precedence.
 | Workspace | Aliases | Action |
 | --- | --- | --- |
 | `/plan [on\|off]` | | Inspect the plan or toggle read-only planning for the model. |
-| `/permissions` | `/perms` | Review or change [tool approvals](./chat-tools.md#tool-approvals) for this conversation. |
+| `/permissions` | `/perms` | Set [tool approvals](./chat-tools.md#edit-conversation-rules) for this conversation or save defaults for new ones. |
 | `/skills` | | List [skills](./chat-controls.md#custom-commands-and-skills). Use `/<skill> [args]` to invoke one. |
 | `/diff [all]` | `/changes` | Inspect changes since the last message or the first snapshot. |
 | `/undo [N]` | `/rewind` | Rewind one or more turns and [restore snapshotted files](./chat-tools.md#undo-file-changes-undo-and-diff) when possible. |
-| `/shell [close]` | | Open, resume or close an [interactive Bash shell](./chat-tools.md#interactive-shell). |
+| `/shell [close]` | | Open, resume or close an [interactive Bash shell](./chat-tools.md#interactive-shell). **Ctrl+]** switches between Bash and chat. |
 
 | Controls | Aliases | Action |
 | --- | --- | --- |
@@ -215,7 +216,7 @@ can continue. Local workspace reads need no approval. Other calls need
 [appropriate grants](./chat-tools.md#tool-approvals), such as an exact saved
 shell command, a trusted command group or an approved URL origin. Remote
 file reads are denied by default. `--accept-edits` allows local workspace
-writes. Headless chat ignores `chat_permissions = "allow-all"`. The
+writes. Headless chat ignores `chat_permissions` and `chat_tool_permissions`. The
 `--dangerously-skip-permissions` flag applies for this run. Interactive Bash
 is unavailable. Plan mode still blocks shell and write tools.
 

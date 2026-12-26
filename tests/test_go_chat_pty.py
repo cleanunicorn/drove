@@ -13,6 +13,7 @@ import sys
 import termios
 import threading
 import time
+import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -80,6 +81,10 @@ class Endpoint(BaseHTTPRequestHandler):
                 tool("write", "write_file", path="approval.txt", content="allowed")
             elif msg["role"] == "user" and msg["content"] in ("handoff", "reuse"):
                 mode = msg["content"]
+                if self.server.delayed:
+                    event(content="waiting for approval test")
+                    if not self.server.release.wait(timeout=20):
+                        return
                 tool(mode, "shell_execute", terminal=mode, **self.server.shell_args)
             elif msg["content"] in ("hold", "stop"):
                 event(content="**BeforePause**" if msg["content"] == "hold" else "StopPoint")
@@ -149,11 +154,14 @@ def chat(tmp_path, request):
     if getattr(request, "param", None) == "snapshots":
         env["DROVE_SNAPSHOTS"] = "true"
         env["DROVE_SNAPSHOTS_DIR"] = str(tmp_path / "snapshots")
+    if getattr(request, "param", None) == "bell":
+        env.update(DROVE_CHAT_NOTIFY="bell", DROVE_CHAT_NOTIFY_AFTER_SECONDS="1")
     if getattr(request, "param", None) == "tips":
         Tips(uses={k: 3 for k in TIPS if k != "palette"}).save(tmp_path / "config.toml.tips.json")
     with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         server.requests = []
         server.shell_args = {}
+        server.delayed = False
         server.release = threading.Event()
         server.catalog_waiting = None
         server.catalog_release = threading.Event()
@@ -458,7 +466,7 @@ def test_can_deny_tool_during_image_lookup(chat):
     chat.send("\x1b[200~photo.png\x1b[201~")
     assert chat.server.catalog_waiting.wait(timeout=3)
     chat.server.release.set()
-    chat.expect("Approve write_file")
+    chat.expect("Write approval.txt")
     chat.send("\x1b")
     chat.expect("ReplyNumber2", timeout=3)
     assert "denied by user" in chat.requests[1]["messages"][-1]["content"]
@@ -506,6 +514,18 @@ def _open_private_shell(chat):
     return psutil.Process(int((chat.cwd / "shell.pid").read_text()))
 
 
+def _wait_for_prompt(chat):
+    """Wait until Bash edits a command line, without looking at the shell's output."""
+    tty = os.open((chat.cwd / "shell.tty").read_text().strip(), os.O_RDWR | os.O_NOCTTY)
+    try:
+        deadline = time.monotonic() + 5
+        while termios.tcgetattr(tty)[3] & termios.ICANON:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    finally:
+        os.close(tty)
+
+
 @pytest.mark.parametrize("end", ["/shell close", "/new"])
 def test_go_chat_private_shell_lifetime(chat, end):
     shell = _open_private_shell(chat)
@@ -514,7 +534,7 @@ def test_go_chat_private_shell_lifetime(chat, end):
     chat.send("\x1d")  # Ctrl+] returns control without terminating Bash.
     chat.expect("Message…")
 
-    chat.send("/shell\r")
+    chat.send("\x1d")  # The same key goes back.
     chat.expect("drove$ ")
     chat.send('printf "resumed-%s-%s-%s\\n" "$$" "$TAG" "$PWD"\r')
     chat.expect(f"resumed-{shell.pid}-local-{chat.cwd.parent}")
@@ -575,10 +595,10 @@ def test_go_chat_handoff_to_replacement_process(chat, tmp_path):
         """printf "\\nprivate-length-%s\\n" "${#value}"; exit 7'"""
     )
     chat.send("handoff\r")
-    chat.expect("Approve shell_execute")
+    chat.expect("Open the interactive shell for this")
     chat.send("y")
     chat.expect("Exec> ")
-    secret = "dummy-private-input\x1d"  # This Ctrl+] belongs to the program.
+    secret = "dummy-private-input"
     chat.send(secret + "\r")
     private_output = f"private-length-{len(secret)}"
     chat.expect(private_output)
@@ -605,7 +625,7 @@ def test_go_chat_handoff_to_replacement_process(chat, tmp_path):
 def test_shell_exit_preserves_original_handoff_status(chat):
     chat.server.shell_args["command"] = "false"
     chat.send("handoff\r")
-    chat.expect("Approve shell_execute")
+    chat.expect("Open the interactive shell for this")
     chat.send("y")
     chat.expect("drove$ ")
     chat.send("exit 0\r")
@@ -615,17 +635,11 @@ def test_shell_exit_preserves_original_handoff_status(chat):
     assert "Return code: 1" in chat.requests[1]["messages"][-1]["content"]
 
 
-@pytest.mark.parametrize("consume_key", [False, True])
-def test_unexpected_handoff_exit_waits_for_explicit_return(chat, tmp_path, consume_key):
-    chat.server.shell_args["command"] = (
-        "read -rsn1 -p 'Test''Key:' k; exit 1" if consume_key else "exit 1"
-    )
+def test_unexpected_handoff_exit_waits_for_explicit_return(chat, tmp_path):
+    chat.server.shell_args["command"] = "exit 1"
     chat.send("handoff\r")
-    chat.expect("Approve shell_execute")
+    chat.expect("Open the interactive shell for this")
     chat.send("y")
-    if consume_key:
-        chat.expect("TestKey:")
-        chat.send("\x1d")  # The foreground reader consumes this key, not the Bash prompt.
     chat.expect("Handoff ended. Press Ctrl+] to return")
     assert len(chat.requests) == 1
     chat.send("dummy-late-input\r\x1d")
@@ -637,13 +651,174 @@ def test_unexpected_handoff_exit_waits_for_explicit_return(chat, tmp_path, consu
     assert load_history(tmp_path / "history.json") == ["handoff", "continue"]
 
 
+def test_go_chat_leaves_a_running_program_and_returns_to_it(chat):
+    shell = _open_private_shell(chat)
+    # The program reads one line before the user leaves and another after.
+    chat.send(
+        """sh -c 'echo $$ > job.pid; printf "Ready%s" ">"; read -r a; while [ ! -f go ]; do """
+        """sleep 0.02; done; echo "missed-$a"; touch gone; read -r b; echo "got-$b"'\r"""
+    )
+    chat.expect("Ready>")
+    job = psutil.Process(int((chat.cwd / "job.pid").read_text()))
+    chat.send("first\r\x1d")
+    chat.expect("Still running")
+    chat.send("draft")
+    chat.expect("draft")
+    assert job.is_running() and shell.is_running()
+
+    (chat.cwd / "go").touch()
+    deadline = time.monotonic() + 5
+    while not (chat.cwd / "gone").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    chat.send("\x1d")
+    chat.expect("Back in the private terminal")
+    chat.expect("missed-first")
+    chat.send("second\r")
+    chat.expect("got-second")
+    chat.expect("drove$ ")
+    chat.send("half typed\x1b\x1d")  # An unfinished key sequence cannot swallow Ctrl+].
+    chat.expect("draft")  # Opening the shell keeps the message being written.
+    chat.send("\x1d")
+    chat.expect("drove$ half typed")
+    chat.send("\x1d")
+    chat.expect("draft")
+    chat.send("\x15")
+    assert chat.requests == []
+
+
+def test_go_chat_leaves_a_full_screen_program(chat):
+    _open_private_shell(chat)
+    # Raw mode, keys reported in the Kitty protocol, and input it never reads.
+    (chat.cwd / "full.py").write_text(
+        "import os, signal, time, tty\n"
+        "tty.setraw(0)\n"
+        "size = lambda *_: print('Size%dx%d' % os.get_terminal_size(), flush=True)\n"
+        "signal.signal(signal.SIGWINCH, size)\n"
+        "print('\\033[?1049h\\033[>1u\\033[?1000hFull-screen', flush=True)\n"
+        "while True: time.sleep(1)\n"
+    )
+    chat.send(f"{shlex.quote(sys.executable)} full.py\r")
+    chat.expect("Full-screen")
+    chat.send("x" * 100000 + "\x1b[93;5u")
+    chat.expect("\x1b[<1u", raw=True)
+    chat.expect("\x1b[?1049l", raw=True)
+    chat.expect("Still running")
+    chat.send("\x1d")
+    chat.expect("\x1b[?1049h\x1b[>1u", raw=True)
+    chat.expect("\x1b[?1000h", raw=True)
+    chat.expect("Size110x36")  # The program is told to repaint, at the real size.
+    chat.send("\x1b[93;")
+    time.sleep(0.05)
+    chat.send("5u")  # A slow connection can split the key.
+    chat.expect("Still running")
+    chat.send("/shell close\r")
+    chat.expect("Shell closed.")
+
+
+def test_go_chat_returns_from_a_running_handoff(chat):
+    chat.server.shell_args["command"] = (
+        "tty > shell.tty; until [ -f go ]; do sleep 0.02; done; echo late-output; false"
+    )
+    chat.send("handoff\r")
+    chat.expect("Open the interactive shell for this")
+    chat.send("y")
+    chat.expect("private terminal")
+    chat.send("\x1d")
+    chat.expect("ReplyNumber2")
+    result = chat.requests[1]["messages"][-1]["content"]
+    assert "still running" in result and "Return code" not in result
+
+    # The model cannot type into the user's program, and does not ask to.
+    chat.server.shell_args["command"] = "echo shared; printf 'tty-%s' only >/dev/tty"
+    for number, mode in ((4, "reuse"), (6, "handoff")):
+        chat.send(mode + "\r")
+        chat.expect(f"ReplyNumber{number}")
+        assert "shell is busy" in chat.requests[number - 1]["messages"][-1]["content"]
+
+    # The user can go back while the model replies.
+    chat.send("hold\r")
+    chat.expect("BeforePause")
+    chat.send("/shell\r")
+    chat.expect("Back in the private terminal")
+    chat.send("\x1d")
+    chat.expect("Still running")
+    chat.server.release.set()
+    chat.expect("AfterPause")
+    (chat.cwd / "go").touch()
+
+    _wait_for_prompt(chat)
+    chat.send("reuse\r")
+    chat.expect("Run this command in the interactive")
+    chat.send("y")
+    chat.expect("ReplyNumber9")
+    result = chat.requests[8]["messages"][-1]["content"]
+    assert "shared" in result and "late-output" not in result
+    chat.send("\x1d")
+    chat.expect("late-output")  # The user still sees what finished in the meantime.
+    chat.expect("Drove private terminal")
+    assert "tty-only" not in chat.raw_history
+    chat.send("\x1d")
+    chat.expect("Message…")
+
+
+def _request_during_visit(chat, message, wait=0):
+    """Open the shell while the model prepares *message*'s tool call."""
+    chat.server.release.clear()
+    chat.send(message + "\r")
+    chat.expect("waiting for approval test")
+    chat.send("\x1d")
+    chat.expect("drove$ ")
+    time.sleep(wait)  # Chat only rings for a turn that ran this long.
+    chat.server.release.set()
+
+
+@pytest.mark.parametrize("chat", ["bell"], indirect=True)
+def test_approval_that_arrives_during_a_visit_waits_for_the_user(chat):
+    _request_during_visit(chat, "interrupt", wait=1.1)
+    chat.expect("\x07", raw=True)  # Chat rings while it cannot draw.
+    chat.send("\x1d")
+    chat.expect("Write approval.txt")
+    chat.send("yes, it is done")  # Typed before reading the prompt.
+    chat.expect("yes, it is done")
+    assert not (chat.cwd / "approval.txt").exists() and len(chat.requests) == 1
+    chat.send("\x1d")
+    chat.expect("Answer or close the prompt")
+    chat.send("\t")
+    chat.send("y")
+    chat.expect("ReplyNumber2")
+    assert (chat.cwd / "approval.txt").exists()
+    chat.send("\x15")
+
+
+def test_shell_approval_names_the_directory_the_user_left(chat):
+    (chat.cwd / "elsewhere").mkdir()
+    _open_private_shell(chat)
+    chat.send("\x1d")
+    chat.expect("Message…")
+    chat.server.shell_args["command"] = "touch ran-here"
+    chat.server.delayed = True
+    _request_during_visit(chat, "reuse")
+    time.sleep(0.3)  # The model's request arrives now.
+    chat.send("cd elsewhere; echo mov''ed\r")
+    chat.expect("moved")
+    chat.expect("drove$ ")
+    chat.send("\x1d")
+    chat.expect("Run this command in the interactive")
+    chat.expect("here")  # The path can wrap.
+    chat.send("\t")
+    chat.send("y")
+    chat.expect("ReplyNumber2")
+    assert (chat.cwd / "elsewhere" / "ran-here").exists()
+
+
 def test_go_chat_reuse_timeout_closes_shell(chat):
     shell = _open_private_shell(chat)
     chat.send("\x1d")
     chat.expect("Message…")
     chat.server.shell_args = {"command": "sleep 30", "timeout": 1}
     chat.send("reuse\r")
-    chat.expect("Approve shell_execute")
+    chat.expect("Run this command in the interactive")
     chat.send("y")
     chat.expect("ReplyNumber2")
     assert "timed out after 1s" in chat.requests[1]["messages"][-1]["content"]
@@ -663,7 +838,7 @@ def test_go_chat_private_handoff_and_approved_reuse(chat, tmp_path):
         """printf '\\nprivate-length-%s\\n' "${#data}" && unset data"""
     )
     chat.send("handoff\r")
-    chat.expect("Approve shell_execute")
+    chat.expect("Open the interactive shell for this")
     chat.send("y")
     chat.expect("Secret> ")
     secret = "dummy-private-input"
@@ -681,10 +856,12 @@ def test_go_chat_private_handoff_and_approved_reuse(chat, tmp_path):
     result = chat.requests[1]["messages"][-1]
     assert result["role"] == "tool" and result["tool_call_id"] == "handoff"
     assert "Return code: 0" in result["content"]
+    # Without this, models send every later command to the user's shell.
+    assert "Omit terminal for further commands" in result["content"]
 
     chat.server.shell_args["command"] = 'test "$$" = "$original_pid" && echo "shared-$RESUME_TAG"'
     chat.send("reuse\r")
-    chat.expect("Approve shell_execute")
+    chat.expect("Run this command in the interactive")
     chat.send("y")
     chat.expect("ReplyNumber4")
     result = chat.requests[3]["messages"][-1]
@@ -702,21 +879,76 @@ def test_go_chat_private_handoff_and_approved_reuse(chat, tmp_path):
         assert not bash_history.exists() or private not in bash_history.read_text()
 
 
-@pytest.mark.parametrize("chat", ["skip-permissions"], indirect=True)
 def test_go_chat_denied_handoff_never_starts_command(chat):
     chat.server.shell_args["command"] = "touch rejected"
     chat.send("handoff\r")
-    chat.expect("Approve shell_execute")
+    chat.expect("Open the interactive shell for this")
     chat.send("n")
     chat.expect("ReplyNumber2")
     assert "denied by user" in chat.requests[1]["messages"][-1]["content"]
     assert not (chat.cwd / "rejected").exists()
 
 
+@pytest.mark.parametrize("chat", ["skip-permissions"], indirect=True)
+def test_shell_requests_run_without_asking_when_permissions_are_off(chat):
+    chat.server.shell_args["command"] = "TAG=kept"
+    chat.send("handoff\r")
+    chat.expect("drove$ ")
+    chat.send("\x1d")
+    chat.expect("ReplyNumber2")
+    chat.server.shell_args["command"] = 'echo "tag-$TAG"'
+    chat.send("reuse\r")
+    chat.expect("ReplyNumber4")
+    assert "tag-kept" in chat.requests[3]["messages"][-1]["content"]
+
+
+def test_shell_approval_can_last_until_that_shell_closes(chat):
+    chat.server.shell_args["command"] = "TAG=kept"
+    chat.send("handoff\r")
+    chat.expect("Open the interactive shell for this")
+    chat.send("s")
+    chat.expect("drove$ ")
+    chat.send("\x1d")
+    chat.expect("ReplyNumber2")
+    chat.server.shell_args["command"] = 'echo "tag-$TAG"'
+    chat.send("reuse\r")
+    chat.expect("ReplyNumber4")
+    assert "tag-kept" in chat.requests[3]["messages"][-1]["content"]
+    chat.send("/shell close\r")
+    chat.expect("Shell closed.")
+    chat.send("handoff\r")
+    chat.expect("Open the interactive shell for this")
+    chat.send("n")
+    chat.expect("ReplyNumber6")
+
+
+def test_permissions_window_sets_a_tool_and_saves_the_default(chat, tmp_path):
+    chat.send("/permissions\r")
+    chat.expect("Permissions · this conversation")
+    chat.send("a")
+    chat.expect("nothing asks")
+    chat.send("\x1b[B\x1b[B")  # Down to Edit files, open it and choose for Write file.
+    chat.expect("Enter tools")
+    chat.send("\r")
+    chat.expect("Write file")
+    chat.send("\x1b[B\x1b[D")
+    chat.expect("always asks")
+    chat.send("\x04")
+    chat.expect("Allow all tools except Write file")
+    config = tomllib.loads((tmp_path / "config.toml").read_text())
+    assert config["chat_permissions"] == "allow-all"
+    assert config["chat_tool_permissions"] == {"write_file": "ask"}
+    chat.send("ask\r")
+    chat.expect("Write approval.txt")
+    chat.send("n")
+    chat.expect("ReplyNumber2")
+    assert not (chat.cwd / "approval.txt").exists()
+
+
 @pytest.mark.parametrize("decision", ["n", "\x1b", "y"], ids=["deny", "escape", "allow-once"])
 def test_go_chat_tool_approval(chat, decision):
     chat.send("ask\r")
-    chat.expect("Approve write_file")
+    chat.expect("Write approval.txt")
     target = chat.cwd / "approval.txt"
     assert not target.exists()
     # A pasted grant must never approve a pending write. The explicit key decides.
@@ -735,7 +967,7 @@ def test_go_chat_tool_approval(chat, decision):
 @pytest.mark.parametrize("quit_key", ["\x11", "\x03"], ids=["ctrl-q", "ctrl-c"])
 def test_go_chat_quitting_during_approval_never_runs_the_tool(chat, quit_key):
     chat.send("ask\r")
-    chat.expect("Approve write_file")
+    chat.expect("Write approval.txt")
     chat.send(quit_key)
     assert chat.process.wait(timeout=5) == 0
     assert not (chat.cwd / "approval.txt").exists()
@@ -744,7 +976,7 @@ def test_go_chat_quitting_during_approval_never_runs_the_tool(chat, quit_key):
 
 def test_palette_search_immediately_after_approval_cannot_grant_tools(chat):
     chat.send("ask\r")
-    chat.expect("Approve write_file")
+    chat.expect("Write approval.txt")
     chat.send("\x10")
     chat.expect("Tab to review")
     for i, letter in enumerate("toggle", start=1):
@@ -791,7 +1023,7 @@ def test_renderer_crash_during_handoff_reaps_shell_and_foreground_job(chat, stal
         f"""sh -c 'echo $$ > job.pid; printf "Waiting%s " ">"; {flood}read line'"""
     )
     chat.send("handoff\r")
-    chat.expect("Approve shell_execute")
+    chat.expect("Open the interactive shell for this")
     chat.send("y")
     chat.expect("Waiting> ")
     shell = psutil.Process(int((chat.cwd / "shell.pid").read_text()))
@@ -813,7 +1045,7 @@ def test_renderer_crash_during_handoff_reaps_shell_and_foreground_job(chat, stal
 @pytest.mark.parametrize("chat", ["crash"], indirect=True)
 def test_renderer_crash_restores_terminal_and_denies_pending_write(chat):
     chat.send("ask\r")
-    chat.expect("Approve write_file")
+    chat.expect("Write approval.txt")
     _kill_renderer(chat)
     chat.expect("\x1b[?1049l", raw=True)
     assert chat.process.wait(timeout=10) == 1
@@ -968,6 +1200,8 @@ def test_go_chat_mouse_mode_setup_and_cleanup(chat):
 def test_go_chat_mouse_wheel_scrolls_messages(chat):
     chat.send("long\r")
     chat.expect("ScrollLine59")
+    # A summary arriving after we scroll changes “↓ Bottom” to “↓ new output”.
+    chat.expect("Finished")
 
     # SGR wheel up at header/fallback (1,1), as sent by multiplexers without
     # pointer coordinates (e.g. Herdr attach scroll), must scroll the transcript.

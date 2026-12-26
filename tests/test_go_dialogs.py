@@ -6,8 +6,9 @@ import pytest
 
 from drove.chat_models import ChatModel
 from drove.model_picker import ModelPicker
-from drove.permissions import PermissionsModal, make_rule
+from drove.permissions import Permissions, PermissionsModal, make_rule
 from drove.sessions import list_sessions, new_session, save_session
+from drove.tui import GoChat
 from drove.tui.approval import InlineToolApproval, ProjectContextPrompt, UpdatePrompt
 from drove.tui.go_dialogs import DialogAdapter
 from drove.tui.modals import (
@@ -19,6 +20,7 @@ from drove.tui.modals import (
     SessionPicker,
     ThemePicker,
 )
+from drove.tui.previews import DIFF_MAX_LINES
 from drove.update_check import UpdateInfo
 
 
@@ -36,8 +38,8 @@ async def test_only_live_approval_can_authorize_an_offered_choice():
     )
     adapter = DialogAdapter(prompt, "active")
     data = adapter.data
-    assert data["Inline"] and "shell_execute" in data["Title"] and "ls" in data["Title"]
-    assert "Needs review" in data["Body"] and "timeout 22s" in data["Body"]
+    assert data["Inline"] and data["Title"] == "⚡ Run this command?"
+    assert data["Body"] == "Output goes to the model · timeout 22s\nNeeds review\n\n$ ls"
     assert {row["Key"] for row in data["Rows"]} == {"g", "y", "n"}
     assert await adapter.handle({**action("allow-once"), "ID": "expired"}) == (False, None)
     assert await adapter.handle(action("allow-always")) == (False, None)
@@ -124,7 +126,10 @@ async def test_permission_draft_is_all_or_nothing(tmp_path):
         assert modal.rules == [rule] and not modal._allow_all
     new = json.dumps({"tool": "shell_execute", "scope": "echo hi", "internal": False})
     expected = frozenset({rule, make_rule("shell_execute", "echo hi", tmp_path)})
-    assert await adapter.handle(action("apply", "all", keep, new)) == (True, (expected, True))
+    assert await adapter.handle(action("apply", "all", keep, new)) == (
+        True,
+        Permissions(expected, True),
+    )
 
 
 async def test_session_picker_guards_active_and_stale_rows_and_preserves_rename(tmp_path):
@@ -157,3 +162,85 @@ async def test_session_picker_guards_active_and_stale_rows_and_preserves_rename(
     assert await adapter.handle(action("1")) == (True, active)
     (saved,) = list_sessions(tmp_path, active.model)
     assert saved.name == "Name" and saved.updated_at == before
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "title", "body"),
+    [
+        (
+            "shell_execute",
+            {"command": " make\n\ttest ", "background": True, "workdir": "sub", "note": True},
+            "Run this command in the background?",
+            "$ make\n  \ttest\nNote: yes",
+        ),
+        (
+            "read_file",
+            {"path": "/etc/a b", "start_line": 3},
+            "Read this file?",
+            "Path: /etc/a b\nStart line: 3",
+        ),
+        ("list_files", {}, "List these files?", ""),
+        (
+            "fetch_url",
+            {"url": "https://a.test/?q=1"},
+            "Fetch this page?",
+            "URL: https://a.test/?q=1",
+        ),
+        (
+            "fetch_url",
+            {"origin": "https://a.test:443"},
+            "Fetch from this site?",
+            "Origin: https://a.test:443",
+        ),
+        (
+            "other",
+            {"items": ["é", 1], "text": "a\nb"},
+            "Allow other?",
+            'Items: ["é", 1]\nText: a\n  b',
+        ),
+    ],
+)
+def test_approval_shows_words_instead_of_json(name, args, title, body):
+    data = DialogAdapter(InlineToolApproval(name, json.dumps(args)), "active").data
+    assert (data["Title"], data["Body"]) == (f"⚡ {title}", body)
+
+
+@pytest.mark.parametrize("arguments", ['{"command": ', '["rm"]', '"\\u202e"'])
+def test_approval_shows_arguments_it_cannot_read(arguments):
+    data = DialogAdapter(InlineToolApproval("shell_execute", arguments), "active").data
+    assert data["Body"] == arguments
+
+
+@pytest.mark.parametrize(
+    ("command", "shown"),
+    [
+        ("ls \u202egpj.exe", "ls ⟨U+202E⟩gpj.exe"),
+        ("ls\r\x1b[2Krm", "ls⟨U+000D⟩⟨U+001B⟩[2Krm"),
+        ("ls\u00a0-a", "ls⟨U+00A0⟩-a"),
+        ("ls" + " " * 500 + "; rm x", "ls ⟨500 spaces⟩ ; rm x"),
+        ("ls\n" + "\n \t" * 90 + "\nrm x", "ls\n  ⟨91 blank lines⟩\n  rm x"),
+        ("printf 'é 漢 🙂'", "printf 'é 漢 🙂'"),
+    ],
+    ids=["bidi", "escape", "no-break-space", "spaces", "blank-lines", "plain"],
+)
+def test_approval_reveals_text_that_could_mislead(command, shown):
+    prompt = InlineToolApproval("shell_execute", json.dumps({"command": command}))
+    assert DialogAdapter(prompt, "active").data["Body"] == f"$ {shown}"
+
+
+async def test_edit_approval_shows_every_line_and_replace_all(tmp_path, monkeypatch):
+    chat = GoChat("http://localhost:8080", "m", tmp_path, None)
+    chat._cwd = tmp_path
+    asked = []
+
+    async def ask(approval):
+        asked.append(DialogAdapter(approval, "active").data["Body"])
+        return "deny-once"
+
+    monkeypatch.setattr(chat, "_ask_approval", ask)
+    content = "".join(f"line {i}\n" for i in range(DIFF_MAX_LINES + 50))
+    await chat._tool_allowed("write_file", json.dumps({"path": "a.txt", "content": content}))
+    assert f"+line {DIFF_MAX_LINES + 49}" in asked[0] and "more lines" not in asked[0]
+    edit = {"path": "/etc/none", "old_string": "a", "new_string": "b", "replace_all": True}
+    await chat._tool_allowed("edit_file", json.dumps(edit))
+    assert "@@ every match @@\n-a\n+b" in asked[1] and "Replace all: yes" in asked[1]

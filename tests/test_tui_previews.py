@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from drove.tui.previews import (
+    DIFF_MAX_FILE_BYTES,
     DIFF_MAX_LINES,
     compute_write_diff,
     format_tool_body,
@@ -117,6 +118,17 @@ def test_compute_write_diff_for_new_modified_unchanged_and_escaped_paths(tmp_pat
     big_diff = compute_write_diff(json.dumps({"path": "big.txt", "content": big_content}), work)
     assert big_diff is not None
     assert "+25 more lines" in big_diff[1]
+
+
+def test_write_approval_never_labels_unpreviewable_files_as_new(tmp_path: Path) -> None:
+    path = tmp_path / "data "
+    for data in (b"\xff", b"x" * (DIFF_MAX_FILE_BYTES + 1)):
+        path.write_bytes(data)
+        args = json.dumps({"path": path.name, "content": "replacement"})
+        diff = compute_write_diff(args, tmp_path, limit=None)
+        assert diff is not None
+        assert "new" not in diff[0] and "/dev/null" not in diff[1]
+        assert "+++ b/'data '" in diff[1] and "+replacement" in diff[1]
 
 
 def test_summarize_result_and_tool_body() -> None:

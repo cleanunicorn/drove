@@ -437,6 +437,12 @@ want the model to request access to its state.
 
 ## Tool progress and recovery
 
+Drove waits for the response stream to finish before running its tool calls.
+If the server reports an error, a chunk is malformed or the stream ends
+early, Drove discards those pending calls. A final `[DONE]` marker cannot
+override an earlier error. See [context overflow recovery](./chat-controls.md#automatic-compaction)
+for when Drove retries a request.
+
 During a user turn, Drove remembers file reads across automatic compaction and
 shell commands. Each read still checks permissions and runs again. Drove keeps
 the captured result in the session. When an earlier read of the same path,

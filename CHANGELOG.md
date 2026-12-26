@@ -97,6 +97,8 @@
   unfinished draft before retrying once. Successful recovery resumes
   automatic threshold checks for the rest of the turn.
 - Prevented interrupted summaries from replacing the conversation.
+- Discarded [pending tool calls](docs/commands/chat-tools.md#tool-progress-and-recovery)
+  when the server sent a completion marker after a stream error or malformed chunk.
 - Fixed [coding benchmark](docs/commands/chat.md#coding-benchmark) runs that
   could not request a summary after a context overflow.
 - Made Textual optional in the [terminal benchmark](scripts/tui_go/README.md)

@@ -69,9 +69,10 @@ checks each against the saved session only if it recorded that value. If the
 session lacks an endpoint, ACP can send prior messages to the configured
 endpoint without asking for confirmation.
 
-Stopping a running shell command preserves partial output. Background jobs
-can run between replies. `session/cancel` stops that session's jobs even
-while idle, as does closing the session.
+Drove [discards pending tool calls](./chat-tools.md#tool-progress-and-recovery)
+if the response stream fails. Stopping a running shell command preserves
+partial output. Background jobs can run between replies. `session/cancel`
+stops that session's jobs even while idle, as does closing the session.
 
 ## Slash commands in ACP
 

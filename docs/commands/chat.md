@@ -211,7 +211,8 @@ drove chat qwen --plan -p "Review the code" --json | jq -c 'select(.type == "res
 The final successful reply goes to stdout. Progress, errors and denials go
 to stderr. Tool progress shows a short target such as a path or command.
 The model uses the same [result previews](./chat-tools.md#what-the-model-receives)
-as in interactive chat. `drove -v chat …` enables debug logging. Drove saves the session
+as in interactive chat. Drove [discards pending tool calls](./chat-tools.md#tool-progress-and-recovery)
+if the response stream fails. `drove -v chat …` enables debug logging. Drove saves the session
 even after a failed or interrupted turn when possible. Resume it from a
 script or open it in `/sessions`. Headless chat uses the same [automatic
 compaction](./chat-controls.md#automatic-compaction) and loads project

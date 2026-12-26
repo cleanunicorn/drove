@@ -547,6 +547,57 @@ async def test_context_overflow_inside_the_stream_is_raised(line):
             pass
 
 
+@pytest.mark.parametrize("report_completion", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        'error: {"message":"interrupted"}',
+        'event: error\ndata: {"message":"interrupted"}',
+        "event: error\ndata: interrupted",
+        "event: error",
+        'data: {"type":"error","message":"interrupted"}',
+        'data: {"choices":[{"finish_reason":"error"}]}',
+        'data: {"choices":',
+        "data: null",
+    ],
+)
+async def test_done_after_stream_failure_rejects_pending_tools(failure, report_completion):
+    call = {"index": 0, "id": "a", "function": {"name": "list_files", "arguments": "{}"}}
+    chunk = {"choices": [{"delta": {"tool_calls": [call]}}]}
+    body = f"data: {json.dumps(chunk)}\n\n{failure}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    events = []
+    with pytest.raises(RuntimeError) as raised:
+        async for event in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[],
+            report_completion=report_completion,
+            client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+        ):
+            events.append(event["kind"])
+    assert not isinstance(raised.value, ContextOverflowError)
+    assert events == ["tool_call"]
+
+
+async def test_clean_tool_finish_is_valid_with_completion_reporting():
+    call = {"index": 0, "id": "a", "function": {"name": "list_files", "arguments": "{}"}}
+    chunk = {"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+    body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    events = [
+        event["kind"]
+        async for event in stream_chat_events(
+            base_url="http://x",
+            model="m",
+            messages=[],
+            report_completion=True,
+            client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+        )
+    ]
+    assert events == ["tool_call"]
+
+
 @pytest.mark.parametrize(
     "text",
     [

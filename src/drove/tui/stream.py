@@ -221,24 +221,24 @@ async def stream_chat_events(
                     raise ContextOverflowError(message)
                 raise RuntimeError(message)
             # Some providers send [DONE] even after reporting a failure.
-            finished = failed = False
+            finished = failed = malformed = False
             ended = tool_called = False
             halves = _Halves()
             error_event = False
             async for line in resp.aiter_lines():
                 if not line:
-                    error_event = False
+                    if error_event:  # An error event with no data.
+                        raise RuntimeError(_stream_error(None))
                     continue
                 if line.startswith("event:"):
                     error_event = line[6:].strip() == "error"
+                    continue
                 error_line = line.startswith("error:")
-                explicit_error = error_event or error_line
-                if report_completion and explicit_error:
-                    failed = True
                 if not error_line and not line.startswith("data:"):
                     continue
+                explicit_error = error_event or error_line
                 data = line.partition(":")[2].strip()
-                if not error_line and data == "[DONE]":
+                if not explicit_error and data == "[DONE]":
                     finished = ended = True
                     break
                 try:
@@ -249,13 +249,14 @@ async def stream_chat_events(
                         raise ContextOverflowError(
                             "Request failed: the conversation exceeds the model's context."
                         )
-                    if error_line or not isinstance(obj, dict):
-                        failed = True
-                        continue
-                    if obj.get("error") is not None:
+                    # A later [DONE] must never release pending calls from a failed stream.
+                    if isinstance(obj, dict) and obj.get("error") is not None:
                         raise RuntimeError(_stream_error(obj["error"]))
-                    if report_completion and obj.get("type") == "error":
-                        failed = True
+                    if explicit_error or (isinstance(obj, dict) and obj.get("type") == "error"):
+                        raise RuntimeError(_stream_error(obj))
+                    if not isinstance(obj, dict):
+                        malformed = True
+                        continue
                     usage = obj.get("usage")
                     if isinstance(usage, dict):
                         parsed_usage: dict[str, int | float] = {
@@ -286,6 +287,8 @@ async def stream_chat_events(
                         continue
                     choice = obj["choices"][0]
                     reason = choice.get("finish_reason")
+                    if reason == "error":
+                        raise RuntimeError(_stream_error(choice.get("error")))
                     ended = ended or reason is not None
                     if report_completion and reason is not None:
                         if reason == "stop":
@@ -324,15 +327,17 @@ async def stream_chat_events(
                             "arguments": halves.join(index, function.get("arguments") or ""),
                         }
                 except KeyError, json.JSONDecodeError:
-                    failed = True
+                    malformed = True
                     continue
+            if error_event:
+                raise RuntimeError(_stream_error(None))
             for event in halves.rest():
                 yield event
-            if tool_called and not ended:
-                # The arguments may be cut off, so the call must not run.
+            if tool_called and (not ended or malformed):
+                # Missing deltas can change the arguments even when the stream ends cleanly.
                 raise RuntimeError(
                     "The reply was cut off during a tool call, so the call was not run. "
                     "Check drove server status and the server logs, then retry."
                 )
-            if report_completion and finished and not failed:
+            if report_completion and finished and not failed and not malformed:
                 yield {"kind": "done"}

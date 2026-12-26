@@ -163,6 +163,23 @@ A partial run can still verify improvements from completed groups. Repeat
 `--fix` to hold more settings constant. Without `--apply`, the run previews
 changes and leaves model settings untouched.
 
+If `llama-server` fails to start during verification, `verification_failure`
+contains a reason and a suggested next step. The terminal shows each
+distinct cause once. The JSON report lists baseline errors in
+`sweep_failures`, keyed by the same group names as `completed_groups`
+(for example, `load` and `threads`).
+
+For an unsupported projector type, update the [llama.cpp runtime](./runtimes.md)
+to a build that supports the model's vision projector. If the managed
+`default` profile already supports it but `auto` picks an older system binary,
+run `drove models config MODEL runtime managed` to switch just that model.
+
+For text-only use, `drove models config MODEL --unset mmproj` removes the
+per-model setting and keeps the projector file. If the setting comes from
+`_global.toml` or `extra_args`, change it there. The recovery command printed
+by the benchmark preserves `--config`, `DROVE_CONFIG` and `DROVE_MODELS_DIR`
+overrides so it targets the same model store.
+
 The baseline includes the tuning profile and fixed values. Each sweep starts
 from the previous winner. Memory estimates, fixed parameters and runtime
 capabilities can limit the candidates. For example, repacking is tested on CPU

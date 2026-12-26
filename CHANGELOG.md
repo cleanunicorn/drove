@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Drove now identifies unsupported vision projectors when a model fails to
+  start. `drove tune --bench` reports the startup cause and a suggested fix
+  when verification fails.
+
 ## v0.59.0 (2026-12-25)
 
 ### Added

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 from dataclasses import replace
@@ -35,7 +36,7 @@ from drove.cli.bench import (
     write_bench_output as _write_bench_output,
 )
 from drove.cli.logo import banner
-from drove.cli.models import complete_model_name
+from drove.cli.models import _drove_command, complete_model_name
 from drove.cli.output import (
     console,
     error,
@@ -1198,17 +1199,29 @@ def _tune_model(
                 repetitions=b_opts.repetitions,
                 timeout_seconds=b_opts.timeout_seconds,
                 progress_cb=info,
+                drove_command=b_opts.drove_command,
             )
         finally:
             http_logger.setLevel(saved_level)
         if bench_reports is not None:
             bench_reports.append(bench_report)
         if not bench_report.verified:
-            for note in bench_report.notes:
-                warning(note)
+            if failure := bench_report.verification_failure:
+                # Sweeps can share a failed launch. A fresh verification can
+                # fail differently, so preserve each distinct cause once.
+                for reason in dict.fromkeys(bench_report.sweep_failures.values()):
+                    if reason != failure.reason:
+                        warning(f"Earlier benchmark sweep failed: {reason}.")
+                detail = f": {failure.reason}"
+                next_step = failure.hint
+            else:
+                for note in bench_report.notes:
+                    warning(note)
+                detail = ""
+                next_step = "Check free memory and llama.cpp compatibility, then retry."
             error(
-                f"Benchmark verification failed for {model_name}. No settings written.",
-                next_step="Check free memory and llama.cpp compatibility, then retry.",
+                f"Benchmark verification failed for {model_name}{detail}. No settings written.",
+                next_step=next_step,
             )
             raise typer.Exit(1)
         notes.extend(bench_report.notes)
@@ -1476,6 +1489,17 @@ def _tune_all_models(
         raise typer.Exit(1)
 
 
+def _benchmark_command(ctx: typer.Context) -> str:
+    """Keep recovery commands on the same store after one-shot shell overrides."""
+    config_path: Path = ctx.obj["config_path"]
+    explicit_config = ctx.obj.get("config_file") is not None or os.environ.get("DROVE_CONFIG")
+    command = _drove_command(config_path.absolute() if explicit_config else None)
+    models_dir: Path = ctx.obj["config"].models_dir
+    if not models_dir.is_absolute() or any(key.upper() == "DROVE_MODELS_DIR" for key in os.environ):
+        command = f"DROVE_MODELS_DIR={shlex.quote(str(models_dir.absolute()))} {command}"
+    return command
+
+
 def tune(
     ctx: typer.Context,
     model: Annotated[
@@ -1707,6 +1731,7 @@ def tune(
         n_gen=64 if bench_gen is None else bench_gen,
         repetitions=1 if bench_reps is None else bench_reps,
         timeout_seconds=600.0 if bench_timeout is None else float(bench_timeout),
+        drove_command=_benchmark_command(ctx),
     )
     banner()
     detected = detect_hardware(diagnostic_binary(conf))

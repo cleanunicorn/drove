@@ -66,6 +66,8 @@ class Manifest(BaseModel):
     toolchain: dict[str, str]
     version: str
     files: dict[str, str]
+    # Older builds only recorded the commit. The repository isn't part of build identity.
+    git_source: str | None = None
 
 
 class Selection(BaseModel):
@@ -175,6 +177,7 @@ class RuntimeStore:
     def __init__(self, root: Path):
         self.root = root.absolute()
         self.builds = self.root / "builds"
+        self.source_cache = self.root / "source.git"
         self.index = self.root / "registry.json"
 
     def read(self) -> dict[str, Selection]:
@@ -227,7 +230,7 @@ class RuntimeStore:
         profile: str,
         recipe: Recipe,
         toolchain: dict[str, str],
-        populate: Callable[[Path], None],
+        populate: Callable[[Path], str | None],
         *,
         before_activate: Callable[[], object] | None = None,
         force: bool = False,
@@ -272,7 +275,7 @@ class RuntimeStore:
                 key = f"{fingerprint[:16]}-{uuid.uuid4().hex[:12]}"
                 with tempfile.TemporaryDirectory(dir=self.builds, prefix=".stage-") as tmp:
                     stage = Path(tmp)
-                    populate(stage / "bin")
+                    git_source = populate(stage / "bin")
                     files = inventory(stage / "bin")
                     version = probe(stage / "bin" / "llama-server", recipe)
                     manifest = Manifest(
@@ -283,6 +286,7 @@ class RuntimeStore:
                         toolchain=toolchain,
                         version=version,
                         files=files,
+                        git_source=git_source,
                     )
                     write_text_atomic(stage / "manifest.json", manifest.model_dump_json(indent=2))
                     stage.rename(self.directory(key))

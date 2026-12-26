@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Added llama.cpp versions and source types to [`drove runtime list`](docs/commands/runtime.md#drove-runtime-list).
+  Use `--verbose` or `-V` to see where each build came from and where its
+  llama-server binary is installed.
+
 ## v0.61.0 (2026-12-26)
 
 ### Added

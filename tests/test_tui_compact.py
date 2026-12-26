@@ -60,6 +60,7 @@ def summaries(*texts: str, usage: dict | None = None):
         yield {"kind": "content", "chunk": pending.pop(0)}
         if usage is not None:
             yield {"kind": "usage", "usage": usage}
+        yield {"kind": "done"}
 
     stream.requests = requests  # type: ignore[attr-defined]
     stream.models = models  # type: ignore[attr-defined]
@@ -334,7 +335,10 @@ async def test_auto_compaction_then_sends_queued_prompt(tmp_path, monkeypatch):
         assert second[-1] == {"role": "user", "content": "question 6"}
 
 
-async def test_summary_request_goes_to_the_active_model_without_tools(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ending", ["data: [DONE]", 'data: {"choices":[{"finish_reason":"stop"}]}'])
+async def test_summary_request_goes_to_the_active_model_without_tools(
+    tmp_path, monkeypatch, ending
+):
     app = resumed_app(tmp_path)
     payloads: list[dict] = []
 
@@ -344,7 +348,7 @@ async def test_summary_request_goes_to_the_active_model_without_tools(tmp_path, 
         return httpx.Response(
             200,
             headers={"X-Drove-Context-Length": "64000"},
-            text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+            text=f"data: {json.dumps(chunk)}\n\n{ending}\n\n",
         )
 
     real_client = httpx.AsyncClient
@@ -359,6 +363,36 @@ async def test_summary_request_goes_to_the_active_model_without_tools(tmp_path, 
         assert "tools" not in payload
         assert app._history[0]["summary"] == "server gist"
         assert app._context_length == 64000
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        pytest.param("", id="early-eof"),
+        pytest.param('error: {"message":"interrupted"}', id="llama-error"),
+        pytest.param('event: error\ndata: {"message":"interrupted"}', id="sse-error"),
+        pytest.param('data: {"choices":', id="broken-json"),
+        pytest.param('data: {"choices":[{"finish_reason":"error"}]}', id="failed"),
+        pytest.param('data: {"choices":[{"delta":{"tool_calls":[{}]}}]}', id="tool-call"),
+    ],
+)
+async def test_interrupted_summary_preserves_history(tmp_path, monkeypatch, ending):
+    app = resumed_app(tmp_path)
+    body = 'data: {"choices":[{"delta":{"content":"fragment"}}]}\n\n'
+    if ending:
+        body += f"{ending}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient", lambda **kw: client(transport=transport, **kw)
+    )
+    async with running(app):
+        before = list(app._history)
+        await submit(app, "/compact")
+        assert app._history == before
+        assert not app._session.compactions
+        assert app._queue_paused
+        assert "Could not compact" in messages(app, "error")[-1].source_text
 
 
 async def test_quit_during_compaction_exits_without_compacting(tmp_path, monkeypatch):
@@ -592,7 +626,7 @@ async def test_failed_mid_turn_summary_is_not_retried_and_the_reply_continues(
         assert app._history[-1]["content"] == "done"
         assert app._session.compactions == []
         assert not app._queue_paused
-        assert any("Auto-compaction is off for the rest of this reply." in n for n in notes(app))
+        assert any("Threshold checks are paused" in n for n in notes(app))
 
 
 async def test_escape_during_mid_turn_compaction_stops_the_reply(tmp_path, monkeypatch):
@@ -666,6 +700,66 @@ async def test_undo_of_a_mid_reply_compacted_message_restores_the_original(tmp_p
         assert app._session.compactions == []
 
 
+@pytest.mark.parametrize(("turns", "calls"), [(2, 1), (0, 3)])
+async def test_undo_after_overflow_restores_outputs_on_resume(tmp_path, monkeypatch, turns, calls):
+    app = auto_app(tmp_path, monkeypatch, turns=turns)
+    original = list(app._history)
+    steps = iter([*(f"t{i}" for i in range(calls)), "overflow", "done"])
+
+    async def chat(messages):
+        step = next(steps)
+        if step == "overflow":
+            raise ContextOverflowError("too long")
+        if step == "done":
+            yield {"kind": "content", "chunk": "done"}
+        else:
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": step,
+                "name": "read_file",
+                "arguments": "{}",
+            }
+
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    monkeypatch.setattr(app, "_stream_summary", summaries(""))
+    async with running(app):
+        await submit(app, "read the notes")
+        assert app._history[-1]["content"] == "done"
+        assert any(m["content"] == TOOL_OUTPUT_DROPPED for m in app._history)
+    sessions = tmp_path / "sessions"
+    path = next(sessions.rglob("*.json"))
+    again = GoChat(ENDPOINT, "m", sessions, None, resume_session=load_session(path))
+    async with running(again):
+        frame = await submit(again, "/undo")
+        assert {"Kind": "draft", "Value": "read the notes"} in frame["Events"]
+        assert again._history == original
+        assert not again._session.compactions
+    saved = load_session(path)
+    assert saved.messages == original
+    assert not saved.compactions
+
+
+async def test_undo_reverses_only_tool_compactions_since_the_target_turn(tmp_path, monkeypatch):
+    app = resumed_app(tmp_path)
+    monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
+    async with running(app):
+        original = list(app._history)
+        await submit(app, "/compact tools")
+        before = list(app._history)
+        [earlier] = app._session.compactions
+        app._history += tool_turn(5)
+        await submit(app, "/compact tools")
+        await submit(app, "/compact")
+        assert [r["kind"] for r in app._session.compactions] == ["tools", "tools", "summary"]
+        await submit(app, "/undo")
+        assert app._history == before
+        assert app._session.compactions == [earlier]
+        await submit(app, "/undo")
+        assert app._history == original[: -len(tool_turn(4))]
+        assert not app._session.compactions
+
+
 async def test_undo_counts_compacted_messages(tmp_path, monkeypatch):
     app = resumed_app(tmp_path)
     monkeypatch.setattr(app, "_stream_summary", summaries("gist"))
@@ -700,28 +794,100 @@ async def test_overflowing_request_is_compacted_and_resent(tmp_path, monkeypatch
         assert messages(app, "assistant")[-1].source_text == "done"
 
 
-async def test_overflow_after_a_tool_call_summarises_that_call_too(tmp_path, monkeypatch):
-    app = auto_app(tmp_path, monkeypatch)
-    summary = summaries("gist")
-    requests: list[list[dict]] = []
+@pytest.mark.parametrize(
+    ("summary_reply", "kind"),
+    [
+        pytest.param('data: {"choices":[{"delta":{"content":"gist"}}]}', "summary", id="summary"),
+        pytest.param('data: {"choices":[{"delta":{"content":""}}]}', "tools", id="empty"),
+        pytest.param('data: {"error":{"code":"context_length_exceeded"}}', "tools", id="overflow"),
+        pytest.param(
+            'data: {"choices":[{"delta":{"content":"fragment"}}]}\n\n'
+            'event: error\ndata: {"message":"interrupted"}',
+            "tools",
+            id="interrupted-summary",
+        ),
+    ],
+)
+async def test_stream_overflow_after_a_tool_call(tmp_path, monkeypatch, summary_reply, kind):
+    app = auto_app(tmp_path, monkeypatch, turns=2)
+    # No usage report to warn us before the follow-up hits the context limit.
+    responses = iter(
+        [
+            'data: {"choices":[{"delta":{"tool_calls":[{"id":"t1","function":'
+            '{"name":"read_file","arguments":"{}"}}]}}]}',
+            'data: {"choices":[{"delta":{"reasoning_content":"thinking","content":"partial"}}]}\n\n'
+            'data: {"error":{"type":"server_error","message":"Context size has been exceeded."}}',
+            summary_reply,
+            'data: {"choices":[{"delta":{"content":"done"}}]}',
+        ]
+    )
+    requests: list[dict] = []
+    client = httpx.AsyncClient
 
-    async def chat(messages, model=None):
-        requests.append([dict(m) for m in messages])
-        if len(requests) == 1:
-            yield {"kind": "tool_call", "index": 0, "id": "t1", "name": "read_file"}
-            yield {"kind": "usage", "usage": usage(100)}
-            return
-        if len(requests) == 2:
-            raise ContextOverflowError("Request failed (HTTP 400): too long.")
-        yield {"kind": "content", "chunk": "done"}
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, text=f"{next(responses)}\n\ndata: [DONE]\n\n")
 
-    monkeypatch.setattr(app, "_stream_summary", summary)
-    monkeypatch.setattr(app, "_stream_chat", chat)
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(handle), **kw),
+    )
     async with running(app):
         await submit(app, "do the task")
-        assert "r" * 100 in summary.requests[0][1]["content"]
-        assert [m["role"] for m in requests[2]] == ["system", "user"]
-        assert app._history[-1]["content"] == "done"
+        assert not messages(app, "error")
+        _, follow_up, summary, retry = requests
+        assert follow_up["messages"][-1]["tool_call_id"] == "t1"
+        assert "tools" not in summary and "r" * 100 in summary["messages"][1]["content"]
+        assert not any("Threshold checks are paused" in note for note in notes(app))
+        assert messages(app, "assistant")[-1].source_text == "done"
+        assert not app._queue_paused
+    saved = load_session(next((tmp_path / "sessions").rglob("*.json")))
+    assert saved.messages[-1]["content"] == "done"
+    assert "thinking" not in saved.messages[-1]
+    [record] = saved.compactions
+    assert record["kind"] == kind
+    if kind == "summary":
+        assert [m["role"] for m in retry["messages"]] == ["system", "user"]
+        assert "gist" in retry["messages"][0]["content"]
+        assert retry["messages"][1]["content"] == "do the task"
+        assert record["messages"][-1]["tool_call_id"] == "t1"
+    else:
+        [original] = record["messages"]
+        assert original["tool_call_id"] == "c1" and original["content"].startswith("output 1")
+        # Preserve the prompt, tool calls and the two latest results verbatim.
+        expected = [
+            {**m, "content": TOOL_OUTPUT_DROPPED} if m.get("tool_call_id") == "c1" else m
+            for m in follow_up["messages"]
+        ]
+        assert retry["messages"] == expected
+
+
+async def test_stopping_overflow_summary_never_drops_tools_or_retries(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+    started = asyncio.Event()
+    attempts = []
+
+    async def chat(messages):
+        attempts.append(messages)
+        raise ContextOverflowError("too long")
+        yield {}
+
+    async def hang(messages, model=None):
+        started.set()
+        await asyncio.Event().wait()
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    monkeypatch.setattr(app, "_stream_summary", hang)
+    async with running(app):
+        await app.handle({"Kind": "submit", "Value": "do the task"})
+        await asyncio.wait_for(started.wait(), 2)
+        await app.handle({"Kind": "stop"})
+        await idle(app)
+        assert len(attempts) == 1
+        assert app._session.compactions == []
+        assert app._history[-1].get("stopped") is True
+        assert not messages(app, "error")
 
 
 @pytest.mark.parametrize("auto", [True, False])
@@ -839,7 +1005,8 @@ async def test_overflow_with_nothing_to_summarise_fails_cleanly(tmp_path, monkey
 
 
 async def test_overflow_whose_summary_fails_reports_both(tmp_path, monkeypatch):
-    app = auto_app(tmp_path, monkeypatch)
+    # There is no older output to drop beyond the two protected results.
+    app = auto_app(tmp_path, monkeypatch, turns=2)
 
     async def chat(messages, model=None):
         raise ContextOverflowError("Request failed (HTTP 400): too long.")

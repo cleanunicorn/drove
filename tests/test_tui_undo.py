@@ -373,6 +373,7 @@ async def test_undo_restores_files_of_a_turn_compacted_on_its_first_request(
 
     async def summary(history, model=None):
         yield {"kind": "content", "chunk": "gist"}
+        yield {"kind": "done"}
 
     async with open_chat(tmp_path) as chat:
         monkeypatch.setattr(chat, "_stream_chat", stream)
@@ -399,6 +400,7 @@ async def test_undo_restores_files_of_a_turn_compacted_on_its_first_request(
 async def test_review_actions_after_summary_keep_the_last_snapshot(tmp_path, work, monkeypatch):
     async def summary(history, model=None):
         yield {"kind": "content", "chunk": "Edited a.txt"}
+        yield {"kind": "done"}
 
     async with open_chat(tmp_path) as chat:
         monkeypatch.setattr(chat, "_stream_chat", writes([], "a.py", "x = 1\n"))

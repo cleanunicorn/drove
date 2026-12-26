@@ -59,11 +59,18 @@ def endpoint(tmp_path):
             if "tools" not in requests[-1]:  # Model restarted before the summary.
                 self.send_header("X-Drove-Context-Length", "8192")
             self.end_headers()
-            chunk = {
-                "choices": [{"delta": replies.pop(0)}],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 3},
-            }
-            self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            reply = replies.pop(0)
+            # A list supplies explicit SSE events, including errors after a delta.
+            if not isinstance(reply, list):
+                reply = [
+                    {
+                        "choices": [{"delta": reply}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+                    }
+                ]
+            for chunk in reply:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
         (tmp_path / "config.toml").write_text(
@@ -475,6 +482,55 @@ async def test_compact_tools_locally(tmp_path, endpoint):
         saved = find_session(tmp_path / "sessions", sid)
         assert saved.compactions[0]["kind"] == "tools"
         assert "data" * 100 in saved.compactions[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("summary", "new_turn"),
+    [
+        pytest.param({"content": ""}, False, id="empty"),
+        pytest.param(
+            [{"choices": [{"delta": {"content": "fragment"}}]}, {"type": "error"}],
+            True,
+            id="interrupted-on-new-turn",
+        ),
+    ],
+)
+async def test_acp_overflow_falls_back_without_saving_partial_reply(
+    tmp_path, endpoint, summary, new_turn
+):
+    from drove.compaction import TOOL_OUTPUT_DROPPED
+
+    replies, requests = endpoint
+    for i in range(3):
+        (tmp_path / f"note-{i}").write_text(f"note {i} " * 100)
+        replies.append(call("read_file", path=f"note-{i}"))
+    if new_turn:
+        replies.append({"content": "Read the notes."})
+    replies.extend(
+        [
+            [
+                {"choices": [{"delta": {"content": "partial", "reasoning_content": "old"}}]},
+                {"error": {"type": "server_error", "message": "Context size has been exceeded."}},
+            ],
+            summary,
+            {"content": "done"},
+        ]
+    )
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        if new_turn:
+            assert await c.prompt(sid) == {"stopReason": "end_turn"}
+        assert await c.prompt(sid) == {"stopReason": "end_turn"}
+        assert len(requests) == (7 if new_turn else 6) and "tools" not in requests[-2]
+        results = [m["content"] for m in requests[-1]["messages"] if m["role"] == "tool"]
+        assert results[0] == TOOL_OUTPUT_DROPPED
+        assert "note 1" in results[1] and "note 2" in results[2]
+        saved = find_session(tmp_path / "sessions", sid)
+        [record] = saved.compactions
+        assert record["kind"] == "tools" and "note 0" in record["messages"][0]["content"]
+        assert record["history_length"] == len(saved.messages) - 1
+        assert saved.messages[-1]["content"] == "done"
+        assert "thinking" not in saved.messages[-1]
 
 
 async def test_custom_commands_and_project_trust(tmp_path, endpoint):

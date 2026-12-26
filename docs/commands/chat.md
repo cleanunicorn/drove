@@ -170,7 +170,7 @@ always take precedence.
 | `/permissions` | `/perms` | Set [tool approvals](./chat-tools.md#edit-conversation-rules) for this conversation or save defaults for new ones. |
 | `/skills` | | List [skills](./chat-controls.md#custom-commands-and-skills). Use `/<skill> [args]` to invoke one. |
 | `/diff [all]` | `/changes` | Inspect changes since the last message or the first snapshot. |
-| `/undo [N]` | `/rewind` | Rewind one or more turns and [restore snapshotted files](./chat-tools.md#undo-file-changes-undo-and-diff) when possible. |
+| `/undo [N]` | `/rewind` | Rewind one or more turns, reverse their [compactions](./chat-controls.md#compacting-the-context) and [restore snapshotted files](./chat-tools.md#undo-file-changes-undo-and-diff) when possible. |
 | `/shell [close]` | | Open, resume or close an [interactive Bash shell](./chat-tools.md#interactive-shell). **Ctrl+]** switches between Bash and chat. |
 
 | Controls | Aliases | Action |
@@ -180,7 +180,7 @@ always take precedence.
 | `/pane [on\|off]` | | Toggle or set the [side pane](./chat-controls.md#side-pane) preference. |
 | `/context` | | Inspect context usage, threshold and active summary. |
 | `/compact [tools]` | | [Summarize the chat or trim tool results](./chat-controls.md#compacting-the-context). |
-| `/autocompact [on\|off\|THRESHOLD]` | | Show or set automatic compaction. `/autocompact 80%` enables it at 80%. |
+| `/autocompact [on\|off\|THRESHOLD]` | | Show or set [automatic compaction and overflow recovery](./chat-controls.md#automatic-compaction). `/autocompact 80%` enables it at 80%. |
 | `/effort [low\|medium\|high\|off]` | | Check or set [reasoning effort](./chat-controls.md#reasoning-controls) for the active model. |
 | `/thinking [on\|off\|show\|fold\|hide]` | `/think` | Control model thinking or its display. |
 | `/theme [NAME]` | | Preview a [theme](./chat-controls.md#chat-presentation-and-copying) or apply it directly. |
@@ -208,7 +208,7 @@ The final successful reply goes to stdout. Progress, errors and denials go
 to stderr. `drove -v chat …` enables debug logging. Drove saves the session
 even after a failed or interrupted turn when possible. Resume it from a
 script or open it in `/sessions`. Headless chat uses the same [automatic
-compaction](./chat-controls.md#compacting-the-context) and loads project
+compaction](./chat-controls.md#automatic-compaction) and loads project
 instructions only for projects previously marked **Always**.
 
 **Tools that need a prompt are denied.** The model receives a denial and

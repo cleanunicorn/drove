@@ -32,7 +32,7 @@ from drove.chat_images import content_text
 
 CompactionKind = Literal["summary", "tools"]
 
-# Most recent tool results kept verbatim by a manual /compact tools command.
+# Most recent results kept by /compact tools and the overflow fallback.
 KEEP_TOOL_RESULTS = 2
 # Most recent tool observations kept verbatim by automatic Tier-1 observation masking.
 KEEP_RECENT_OBSERVATIONS = 6
@@ -60,6 +60,9 @@ MIN_SUMMARY_SHARE = 0.25
 # otherwise-forced (and far more expensive) LLM summary (see automatic_mask).
 MIN_AUTO_MASK_SHARE = 0.15
 
+THRESHOLD_CHECKS_PAUSED = (
+    "Threshold checks are paused. Drove will still try to compact on context overflow."
+)
 SUMMARY_HEADER = "Summary of the earlier conversation (older turns were compacted):"
 TOOL_OUTPUT_DROPPED = "[Tool output removed from context by /compact tools.]"
 TOOL_OUTPUT_MASKED_PREFIX = "[Tool output masked from context:"
@@ -83,6 +86,12 @@ class Compaction:
 
     history: list[dict[str, Any]]
     archived: list[dict[str, Any]]
+    # Only a new summary. A tool compaction can retain an earlier one in history.
+    summary: str | None = None
+
+    @property
+    def kind(self) -> CompactionKind:
+        return "summary" if self.summary is not None else "tools"
 
 
 def summary_block(summary: str) -> str:
@@ -455,7 +464,7 @@ def apply_summary(
     else:
         head = {"role": "system", "content": "", "summary": summary}
     kept = [{**history[carried], RESTATED: True}] if carried is not None else []
-    return Compaction([head, *kept, *history[span.stop :]], list(history[span]))
+    return Compaction([head, *kept, *history[span.stop :]], list(history[span]), summary)
 
 
 def drop_tool_outputs(

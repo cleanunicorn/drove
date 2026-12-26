@@ -338,6 +338,17 @@ def test_old_session_files_without_compactions_still_load(tmp_path: Path):
     assert "compactions" not in session.to_dict()
 
 
+def test_legacy_tool_archive_without_history_length_still_loads(tmp_path: Path):
+    history = conversation(4)
+    compacted = drop_tool_outputs(history)
+    session = new_session("m")
+    session.messages = compacted.history
+    session.compactions = [{"kind": "tools", "messages": compacted.archived}]
+    save_session(tmp_path, session)
+    saved = load_session(next(tmp_path.rglob("*.json")))
+    assert full_conversation(saved) == history
+
+
 @pytest.mark.parametrize(
     "compactions",
     [
@@ -345,6 +356,8 @@ def test_old_session_files_without_compactions_still_load(tmp_path: Path):
         [{"kind": "other", "messages": []}],
         [{"kind": "summary"}],
         [{"kind": "tools", "messages": [{"role": "nobody"}]}],
+        [{"kind": "tools", "messages": [], "history_length": -1}],
+        [{"kind": "tools", "messages": [], "history_length": "5"}],
         [{"kind": "summary", "messages": [], "summary": 3}],
     ],
 )
@@ -452,12 +465,20 @@ def test_worth_summarising_needs_a_quarter_of_the_text():
         {"error": {"code": 400, "type": "exceed_context_size_error", "message": "x"}},
         {"error": {"code": "context_length_exceeded", "message": "x"}},
         {"error": {"message": "This model's maximum context length is 8192 tokens"}},
+        {"error": {"type": "server_error", "message": "Context size has been exceeded."}},
+        {"detail": "Context size has been exceeded."},
+        {"error": None, "message": "This request exceeds the available context size."},
+        {"error": None, "code": "context_length_exceeded", "message": "Too long."},
+        {"type": {"name": "server_error"}, "detail": "Context size has been exceeded."},
+        "Context size has been exceeded.",
     ],
 )
 async def test_context_overflow_is_its_own_error(body):
     real = httpx.AsyncClient
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if isinstance(body, str):
+            return httpx.Response(400, text=body)
         return httpx.Response(400, json=body)
 
     with pytest.raises(ContextOverflowError, match="HTTP 400"):
@@ -470,10 +491,13 @@ async def test_context_overflow_is_its_own_error(body):
             pass
 
 
-async def test_other_http_errors_are_not_context_overflow():
+@pytest.mark.parametrize("plain_text", [False, True])
+async def test_other_http_errors_are_not_context_overflow(plain_text):
     real = httpx.AsyncClient
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if plain_text:
+            return httpx.Response(400, text="bad request")
         return httpx.Response(400, json={"error": {"message": "bad request"}})
 
     with pytest.raises(RuntimeError) as raised:
@@ -493,6 +517,14 @@ async def test_other_http_errors_are_not_context_overflow():
         'error: {"code": 400, "message": "the request exceeds the available context size",'
         ' "type": "exceed_context_size_error"}',
         'data: {"error": {"code": "context_length_exceeded", "message": "x"}}',
+        'data: {"error": {"type": "server_error", "message": "Context size has been exceeded."}}',
+        'data: {"error": "Context size has been exceeded."}',
+        'data: {"error": null, "message": "This request exceeds the available context size."}',
+        'data: {"code": "context_length_exceeded", "message": "Too long."}',
+        'error: {"message": "Context size has been exceeded."}',
+        "event: error\ndata: Context size has been exceeded.",
+        'event: error\ndata: {"message": "Context size has been exceeded."}',
+        'event: error\ndata: {"code": "context_length_exceeded"}',
     ],
 )
 async def test_context_overflow_inside_the_stream_is_raised(line):
@@ -511,9 +543,17 @@ async def test_context_overflow_inside_the_stream_is_raised(line):
             pass
 
 
-async def test_content_mentioning_errors_is_not_an_overflow():
+@pytest.mark.parametrize(
+    "text",
+    [
+        "an error: maximum context length",
+        "Context size has been exceeded.",
+        "context_length_exceeded",
+    ],
+)
+async def test_content_mentioning_errors_is_not_an_overflow(text):
     real = httpx.AsyncClient
-    chunk = {"choices": [{"delta": {"content": "an error: maximum context length"}}]}
+    chunk = {"choices": [{"delta": {"content": text}}]}
 
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
@@ -527,7 +567,7 @@ async def test_content_mentioning_errors_is_not_an_overflow():
             client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
         )
     ]
-    assert events == [{"kind": "content", "chunk": "an error: maximum context length"}]
+    assert events == [{"kind": "content", "chunk": text}]
 
 
 def test_summary_share_counts_an_existing_summary_once_and_ignores_tool_clocks():

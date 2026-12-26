@@ -791,25 +791,45 @@ def test_approval_that_arrives_during_a_visit_waits_for_the_user(chat):
     chat.send("\x15")
 
 
-def test_shell_approval_names_the_directory_the_user_left(chat):
-    (chat.cwd / "elsewhere").mkdir()
+@pytest.mark.parametrize("chat", ["bell"], indirect=True)
+@pytest.mark.parametrize("mode", ["reuse", "handoff"])
+def test_shell_request_during_a_visit_rings_once(chat, mode):
     _open_private_shell(chat)
     chat.send("\x1d")
     chat.expect("Message…")
-    chat.server.shell_args["command"] = "touch ran-here"
+    chat.server.shell_args["command"] = "true"
+    chat.server.delayed = True
+    _request_during_visit(chat, mode, wait=1.1)
+    chat.expect("\x07", raw=True)
+    rung = chat.raw_history.count("\x07")
+    chat.send("\x1d")
+    chat.expect("deny")
+    # A bell is written before the prompt that came with it is drawn.
+    assert chat.raw_history.count("\x07") == rung
+    chat.send("\t")
+    chat.send("n")
+    chat.expect("ReplyNumber2")
+
+
+def test_shell_approval_names_the_directory_the_user_left(chat):
+    (chat.cwd / "dir2").mkdir()
+    _open_private_shell(chat)
+    chat.send("\x1d")
+    chat.expect("Message…")
+    chat.server.shell_args["command"] = "touch ran-it"
     chat.server.delayed = True
     _request_during_visit(chat, "reuse")
     time.sleep(0.3)  # The model's request arrives now.
-    chat.send("cd elsewhere; echo mov''ed\r")
+    chat.send("cd dir2; echo mov''ed\r")
     chat.expect("moved")
     chat.expect("drove$ ")
     chat.send("\x1d")
     chat.expect("Run this command in the interactive")
-    chat.expect("here")  # The path can wrap.
+    chat.expect("dir2")  # The command must not contain this name.
     chat.send("\t")
     chat.send("y")
     chat.expect("ReplyNumber2")
-    assert (chat.cwd / "elsewhere" / "ran-here").exists()
+    assert (chat.cwd / "dir2" / "ran-it").exists()
 
 
 def test_go_chat_reuse_timeout_closes_shell(chat):

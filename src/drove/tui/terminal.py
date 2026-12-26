@@ -56,6 +56,13 @@ os.execv('/bin/bash', ['bash', '--noprofile', '--norc', '-i'])
 # line is empty, and only then does the controller press Enter. A continuation
 # prompt or a half-typed command is left as it is.
 _PROMPT = r"""
+__drove_last=$?
+if [[ $__drove_mode == private && -n ${__drove_cmd-} ]]; then
+    # Ctrl+C made Bash jump from the private eval below to this new prompt,
+    # before it could report a status. Bash 3 sets 1 instead of 130.
+    builtin printf '%s!%03d' "$__drove_id" "$((__drove_last ? __drove_last : 130))" >&9
+    unset __drove_cmd
+fi
 if [[ -z $__drove_mode ]]; then
     export -n PROMPT_COMMAND PS1 INPUTRC HISTFILE
     set +o history
@@ -100,10 +107,14 @@ while [[ $__drove_mode != private ]]; do
     fi
     unset __drove_cmd
 done
+unset __drove_cmd  # Ctrl+Z ends the loop early. A suspended command has no result yet.
 __drove_more=
-# A line typed ahead is about to run.
 __drove_ahead=0
-builtin read -t 0 2>/dev/null && __drove_ahead=1
+if builtin read -t 0 2>/dev/null; then
+    __drove_ahead=1  # A line typed ahead is about to run.
+elif ((BASH_VERSINFO < 4)) || [[ -o vi ]]; then
+    __drove_ahead=2  # The controller cannot follow what is typed here (see _edit).
+fi
 builtin printf '%s>%03d' "$__drove_id" "$__drove_ahead" >&9
 """
 
@@ -124,8 +135,21 @@ _RETURN_KEY = re.compile(
 )
 _CTRL, _LOCKS = 4, 64 | 128  # Caps Lock and Num Lock can be on.
 _KEY_PREFIX = re.compile(rb"\x1b(?:\[[\d;:]*)?\Z")
-_ESCAPE_WAIT = 0.2  # A lone Escape must still reach a program such as Vim.
+# A lone Escape must reach a program such as Vim before the next key is typed.
+# The cost: Ctrl+] is missed if a connection splits it here for longer than this.
+_ESCAPE_WAIT = 0.02
 _INPUT_PARTIAL_LIMIT = 128
+# Keys that only edit the line at Bash's main prompt, by what they do to it.
+_LINE_KEY = re.compile(
+    rb"(?P<text>[ -~\xc0-\xff])|(?P<erase>[\x08\x7f])|(?P<word>\x17)|(?P<all>\x15)"
+    # The rest of a character, Ctrl+E and Ctrl+L.
+    rb"|(?P<rest>[\x80-\xbf])|(?P<same>[\x05\x0c])"
+    rb"|(?P<paste>\x1b\[200~)|(?P<pasted>\x1b\[201~)"
+    rb"|(?P<up>\x1b[\[O]A)|(?P<down>\x1b[\[O]B)"
+    # Moving the cursor and Ctrl+K. These do nothing to an empty line. Ctrl+Left and
+    # Delete are missing, as Bash 4 inserts a part of them.
+    rb"|(?P<other>[\x01\x02\x06\x0b]|\x1b[\[O][CDFH])"
+)
 
 # Until typing stops, accept only Ctrl+] and terminal replies, never a whole
 # read just because it starts with Escape. A read may contain several events.
@@ -147,14 +171,15 @@ _ALTERNATE = (47, 1047, 1049)
 _ON_BY_DEFAULT = (7, 25)  # Line wrap and a visible cursor.
 _SYNCHRONIZED = 2026
 _TRACKED = {
-    *(1, 5, 6, 9, 66, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048),
-    *(_SYNCHRONIZED, *_ALTERNATE, *_ON_BY_DEFAULT),
+    *(1, 5, 6, 9, 66, 69, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2031, 2048),
+    *(7727, _SYNCHRONIZED, *_ALTERNATE, *_ON_BY_DEFAULT),
 }
 
 # Output that arrived while the user was in chat. Replaying a mode change would
 # apply it twice, and a query's reply would be typed into the program.
 _MISSED_LIMIT = 262144
-_SCREEN_SWITCH = re.compile(rb"\x1b\[\?(?:[\d;]*;)?(?:47|1047|1049)(?:;[\d;]*)?([hl])")
+# The limits keep the search linear on crafted output.
+_SCREEN_SWITCH = re.compile(rb"\x1b\[\?(?:[\d;]{0,32};)?(?:47|1047|1049)(?:;[\d;]{0,32})?([hl])")
 _ESCAPE = re.compile(
     rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_].*?(?:\x07|\x1b\\|\Z)|[ -/]*[0-Z\\^-~])", re.DOTALL
 )
@@ -213,6 +238,48 @@ async def _write(fd: int, pending: bytearray) -> None:
                 loop.remove_writer(fd)
 
 
+def _edit(line: bytes, typed: bytes) -> bytes | None:
+    """The line at Bash's prompt after *typed*, or None once that cannot be told.
+
+    Words are kept as x's, so nothing the user types in the shell is stored. A ^ stands
+    for each step back in the history from an empty line, and a final [ for an open paste.
+    """
+    shape = bytearray(line)
+    end = 0
+    while end < len(typed):
+        key = _LINE_KEY.match(typed, end)
+        if key is None:
+            return None  # It can run the line or start something, such as completion.
+        end = key.end()
+        if shape.startswith(b"^") and key.lastgroup not in ("up", "down"):
+            return None  # This edits a recalled command.
+        pasting = shape.endswith(b"[")
+        if pasting and key.lastgroup not in ("text", "rest", "pasted"):
+            return None  # Bash inserts even a control character from a paste.
+        match key.lastgroup:
+            case "up" | "other" if shape.strip(b"^"):
+                return None
+            case "up":
+                shape += b"^"
+            case "down" if not shape.strip(b"^"):
+                del shape[-1:]
+            case "text":
+                shape.insert(len(shape) - pasting, ord(" " if key[0] == b" " else "x"))
+            case "paste":
+                shape += b"["
+            case "pasted" if not pasting:
+                return None
+            case "pasted":
+                del shape[-1:]
+            case "erase":
+                del shape[-1:]
+            case "word":
+                del shape[shape.rstrip(b" ").rfind(b" ") + 1 :]
+            case "all":
+                shape.clear()
+    return bytes(shape)
+
+
 def _return_key(data: bytes) -> int | None:
     """Where Ctrl+] starts in *data*, if it was pressed."""
     for match in _RETURN_KEY.finditer(data):
@@ -231,10 +298,12 @@ class _HandoffGuard:
         self.partial = b""
 
     def filter(self, data: bytes, now: float) -> bytes:
-        if not self.pasting and not self.partial and now >= self.until:
-            return data
-        data = self.partial + data
-        self.partial = b""
+        held, self.partial = self.partial, b""
+        if now >= self.until and not self.pasting:
+            # An Escape from before the pause is not part of later text.
+            if held in (b"", b"\x1b") or not _GUARDED_INPUT.match(held + data):
+                return data
+        data = held + data
         accepted = bytearray()
         for token in _GUARDED_INPUT.finditer(data):
             if token["partial"]:
@@ -447,8 +516,12 @@ class TerminalSession:
         # Done once Bash reads the control socket again. Until then the shell
         # belongs to the user, whether they are looking at it or not.
         self._returned: asyncio.Task[int] | None = None
-        # Bash shows its main prompt, and the user has typed nothing since.
-        self._at_prompt = False
+        # What the user has typed since Bash showed its main prompt (see _edit), or None
+        # if something else may be reading the terminal.
+        self._line: bytes | None = None
+        # The line can hold more than that: text typed before Bash reported its prompt,
+        # or in Bash 3 and vi mode, where keys do other things. Then any key counts.
+        self._ahead = False
         self._refused = asyncio.Event()
         self._modes = _TerminalModes()
         # Output for the user to see on their next visit.
@@ -605,6 +678,11 @@ class TerminalSession:
         )
 
     @property
+    def _at_prompt(self) -> bool:
+        """Whether Bash showed its main prompt and its line is empty again."""
+        return self._line == b""
+
+    @property
     def busy(self) -> bool:
         """Whether something other than an empty Bash prompt has the terminal."""
         if not self.held:
@@ -666,8 +744,10 @@ class TerminalSession:
             if kind == b"!":
                 self._private_status = status
             elif kind == b">":
-                self._at_prompt = not status
+                self._line = None if status == 1 else b""
+                self._ahead |= status == 2
             elif kind == b"?" and status == 1:
+                self._line = None  # Do not ask the user about the next request.
                 self._refused.set()
             elif kind == b"?":
                 # Bash has checked that this Enter meets an empty line. Bash 3
@@ -738,7 +818,8 @@ class TerminalSession:
         if not resume:
             self._discard()
             self._private_status = None
-            self._at_prompt = False
+            self._line = None
+            self._ahead = False
             self._returned = asyncio.create_task(self._command(command))
             # The task can end while nobody awaits it.
             self._returned.add_done_callback(lambda task: task.cancelled() or task.exception())
@@ -767,8 +848,12 @@ class TerminalSession:
         finally:
             termios.tcsetattr(stdin, termios.TCSANOW, saved)
             termios.tcflush(stdin, termios.TCIFLUSH)
+            # Keep everything that the relay did not show, starting from this screen.
+            if not self._missed:
+                self._missed_alternate = self._modes.alternate
+                self._missed_region = self._modes.region()
+            self._collect = True
             loop.add_reader(self.master, self._drain)
-            self._watch(True)
 
     async def _relay(self, stdin: int, stdout: int, settle: bool) -> int | None:
         assert self._returned is not None
@@ -788,7 +873,9 @@ class TerminalSession:
                 loop.remove_writer(self.master)
 
         def send_input(data: bytes) -> None:
-            self._at_prompt = False
+            if self._line is not None:
+                self._line = None if self._ahead else _edit(self._line, data)
+            self._ahead = self._line is None and data[-1:] not in (b"\r", b"\n", b"\x03")
             typed.extend(data)
             flush_input()
 

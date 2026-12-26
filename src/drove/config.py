@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
+import stat
+import sys
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,6 +23,8 @@ from pydantic_settings import (
     SettingsError,
     TomlConfigSettingsSource,
 )
+
+from drove.atomic_write import write_text_atomic
 
 if TYPE_CHECKING:
     from drove.hardware import HardwareProfile
@@ -395,7 +400,7 @@ def read_config_file(path: Path | None = None) -> dict[str, Any]:
     if not config_path.exists():
         return {}
     try:
-        return tomllib.loads(config_path.read_text())
+        return tomllib.loads(config_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(
             f"Config file {config_path} is not valid TOML: {exc}.",
@@ -590,8 +595,55 @@ def write_default_config(
 
 
 def _write_config_file(data: dict[str, Any], config_path: Path) -> None:
+    _write_config_text(tomli_w.dumps(data), config_path)
+
+
+def _write_config_text(text: str, config_path: Path) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_bytes(tomli_w.dumps(data).encode())
+    if config_path.exists() and not config_path.is_file():
+        # A pipe such as /dev/stdout has no path to resolve, and root could replace
+        # /dev/null for the whole system.
+        config_path.write_bytes(text.encode())
+        return
+    # Keep a config that is linked from elsewhere, such as a dotfiles repository.
+    target = config_path.resolve() if config_path.is_symlink() else config_path
+    if _replaceable(target):
+        try:
+            write_text_atomic(target, text, mode=0o666, keep_mode=True)
+            return
+        except OSError as error:
+            # A single file mounted into a container cannot be replaced, and neither can
+            # one in a read-only directory. Such a file can still be writable. If not, or
+            # if the directory is missing, this error names the config.
+            direct = (errno.EBUSY, errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOENT)
+            if error.errno not in direct:
+                raise
+    target.write_bytes(text.encode())
+
+
+def _replaceable(target: Path) -> bool:
+    """Whether a new file in place of *target* keeps its owner, links, ACL and write protection."""
+    try:
+        info = target.stat()
+    except FileNotFoundError:
+        return True
+    folder = target.parent.stat()  # New files take the group of a setgid directory.
+    group = folder.st_gid if folder.st_mode & stat.S_ISGID else os.getegid()
+    ours = (info.st_uid, info.st_gid) == (os.geteuid(), group)
+    plain = info.st_nlink == 1 and not _extended_attributes(target)
+    # New files also take the default ACL of their directory.
+    plain &= "system.posix_acl_default" not in _extended_attributes(target.parent)
+    return ours and plain and os.access(target, os.W_OK)
+
+
+def _extended_attributes(path: Path) -> list[str]:
+    """ACLs and other attributes that a new file would lack. The system sets the security ones."""
+    if sys.platform != "linux":
+        return []
+    try:
+        return [name for name in os.listxattr(path) if not name.startswith("security.")]
+    except OSError:
+        return []  # The filesystem has none.
 
 
 def _validate_file_data(data: dict[str, Any], config_path: Path) -> _FileConfig:
@@ -651,6 +703,5 @@ def _migrate_legacy_config(config_path: Path) -> None:
     if config_path.exists() or not LEGACY_CONFIG_PATH.exists():
         return
 
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(LEGACY_CONFIG_PATH.read_text())
+    _write_config_text(LEGACY_CONFIG_PATH.read_text(encoding="utf-8"), config_path)
     print(f"[drove] migrated config from {LEGACY_CONFIG_PATH} to {config_path}")

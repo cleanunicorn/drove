@@ -1049,6 +1049,9 @@ async def run_explore_subagent(
         if target.resolve() != context.cwd.resolve()
         else f"Working directory: `{context.cwd}`."
     )
+    roots = context.read_roots
+    if roots is not None and not any(context.cwd.resolve().is_relative_to(r) for r in roots):
+        scope_note += f" Only `{target}` can be read, so always pass a path inside it."
     run = AgentRun(
         base_url=base_url,
         model=model,

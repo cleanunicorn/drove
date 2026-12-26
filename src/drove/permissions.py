@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from drove.tool_policy import (
+    ASKS_WITH,
     READ_TOOLS,
     TERMINAL,
     TOOL_CATEGORIES,
@@ -133,8 +134,8 @@ class PermissionsModal:
         access: Mapping[str, Access] | None = None,
         accept_edits: bool = False,
         skip: bool = False,
+        shell_trusted: bool = False,
     ) -> None:
-        self.rules = sorted(grants, key=lambda g: g.describe())
         self._allow_all = allow_all
         self._cwd = cwd
         self._remote = remote
@@ -142,6 +143,8 @@ class PermissionsModal:
         self.access = dict(access or {})
         self._accept_edits = accept_edits
         self._skip = skip
+        self._shell_trusted = shell_trusted
+        self.rules = sorted(grants, key=self._row)
 
     def _standard(self, category: str) -> str:
         """What a category does when nothing else is chosen and Allow all is off."""
@@ -156,6 +159,8 @@ class PermissionsModal:
                 return "asks for each new command"
             case "fetch_url":
                 return "asks for each new site"
+            case "terminal" if self._shell_trusted:
+                return "allowed until this shell closes"
         return "asks every time"
 
     def settings(self) -> list[dict[str, Any]]:
@@ -170,6 +175,8 @@ class PermissionsModal:
                         "Parent": category if key in tools else "",
                         "Value": self.access.get(key, "default"),
                         "Standard": self._standard(category),
+                        "AsksWith": list(ASKS_WITH.get(key, ())),
+                        "Approved": key == TERMINAL and self._shell_trusted,
                         "Choices": [
                             {"ID": access, "Label": label} for access, label in access_choices(key)
                         ],

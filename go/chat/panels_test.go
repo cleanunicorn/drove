@@ -333,6 +333,139 @@ func TestApprovalKeepsEveryCharacterOfTheCommand(t *testing.T) {
 	}
 }
 
+func TestApprovalKeepsTheCommandTogether(t *testing.T) {
+	for _, command := range []string{
+		// An accented character in the last column used to add a blank row per byte.
+		"$ ls " + strings.Repeat("a", 73) + "é" + strings.Repeat("b", 300) + ";rm -rf ~/x",
+		// Flags must not lose their hyphen to another row.
+		"$ cd /srv/customer-uploads/archive/2026 && sudo rm -rf --one-file-system ./tmp",
+	} {
+		for width := 60; width <= 90; width++ {
+			lines, start := approvalLines("In ~/project\n\n"+command, width, Palette{})
+			for _, line := range lines[start:] {
+				if row := strings.TrimSpace(ansi.Strip(line)); row == "" || row == "-" {
+					t.Fatalf("width %d: row %q in the command:\n%s", width, row, strings.Join(lines, "\n"))
+				}
+			}
+		}
+	}
+}
+
+func TestApprovalOpensAtTheRequest(t *testing.T) {
+	where := "In ~/Development/github.com/someone/project/packages/server · output to remote model"
+	facts := where + "\nSession and always cover this exact command in ~/Development/github.com/someone/project/packages/server."
+	rows := []Choice{{ID: "y", Key: "y", Label: "y·allow"}, {ID: "n", Key: "n", Label: "n·deny"}, {ID: "s", Key: "s", Label: "s·session"}, {ID: "a", Key: "a", Label: "a·always"}, {ID: "g", Key: "g", Label: "g·all"}}
+	for _, size := range [][2]int{{80, 8}, {80, 7}, {60, 9}, {60, 7}, {50, 8}, {120, 6}} {
+		var m Panel
+		m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Title: "Run this command?", Body: facts + "\n\n$ rm -rf build", Rows: rows})
+		view := func(width int) string { return ansi.Strip(m.View(width, size[1], Palette{})) }
+		if v := view(size[0]); !strings.Contains(v, "rm -rf build") {
+			t.Fatalf("%v hides the command:\n%s", size, v)
+		}
+		if v := view(size[0] - 10); !strings.Contains(v, "rm -rf build") {
+			t.Fatalf("%v hides the command after a resize:\n%s", size, v)
+		}
+		view(size[0])
+		panelKey(&m, tea.KeyHome)
+		for range 2 { // The facts stay in view once the user has scrolled to them.
+			if v := view(size[0]); !strings.Contains(v, "│ In") {
+				t.Fatalf("%v hides the directory:\n%s", size, v)
+			}
+		}
+	}
+	// With enough room nothing scrolls, so a key there does not count as scrolling away.
+	for _, keys := range [][]tea.KeyType{nil, {tea.KeyDown}, {tea.KeyHome}, {tea.KeyEnd, tea.KeyPgUp}} {
+		var m Panel
+		m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Body: facts + "\n\n$ rm -rf build", Rows: rows})
+		view := func(height int) string { return ansi.Strip(m.View(80, height, Palette{})) }
+		if v := view(20); !strings.Contains(v, "In ~/") || !strings.Contains(v, "rm -rf") {
+			t.Fatal(v)
+		}
+		for _, key := range keys {
+			panelKey(&m, key)
+		}
+		if v := view(8); !strings.Contains(v, "rm -rf build") {
+			t.Fatalf("%v hides the command:\n%s", keys, v)
+		}
+		panelKey(&m, tea.KeyHome)
+		view(20)
+		if v := view(8); !strings.Contains(v, "rm -rf build") {
+			t.Fatalf("a larger window should bring the command back:\n%s", v)
+		}
+	}
+}
+
+func TestLongTitleKeepsTheScrollMark(t *testing.T) {
+	var m Panel
+	title := "⚡ Write src/some/deep/package/that/is/long/previews.py (+60 new)?"
+	m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Title: title, Body: strings.Repeat("+line\n", 60)})
+	for width := 20; width <= 100; width++ {
+		view := ansi.Strip(m.View(width, 12, Palette{}))
+		if !strings.Contains(view, "↑↓ 1/") || !strings.Contains(view, "⚡ W") {
+			t.Fatalf("width %d does not say that more follows:\n%s", width, view)
+		}
+		for _, line := range strings.Split(view, "\n") {
+			if ansi.StringWidth(line) > width {
+				t.Fatalf("width %d: %q", width, line)
+			}
+		}
+	}
+}
+
+func TestApprovalMarksEachLineOfACommand(t *testing.T) {
+	const long = "$ echo Compare the build output with the previous release and then run it"
+	for _, width := range []int{10, 12} { // A command can also contain the mark itself.
+		one, _ := approvalLines("$ echo a ┆ ls", width-4, Palette{})
+		two, _ := approvalLines("$ echo a\n┆ ls", width-4, Palette{})
+		if ansi.Strip(strings.Join(one, "\n")) == ansi.Strip(strings.Join(two, "\n")) {
+			t.Fatalf("width %d: %q", width, one)
+		}
+	}
+	for width := 20; width <= 100; width++ {
+		one, _ := approvalLines(long+" rm -r build", width, Palette{})
+		lines, _ := approvalLines(long+"\n┆ rm -r build", width, Palette{})
+		two := ansi.Strip(strings.Join(lines, "\n"))
+		if ansi.Strip(strings.Join(one, "\n")) == two || !strings.Contains(two, "\n┆ rm -r build") {
+			t.Fatalf("width %d hides that a second command starts:\n%s", width, two)
+		}
+	}
+}
+
+func TestPermissionSettingAsksLikeAnother(t *testing.T) {
+	d := permissionDialog()
+	ask := []Choice{{ID: "default", Label: "Follow Allow all"}, {ID: "allow", Label: "Allow"}, {ID: "ask", Label: "Ask every time"}}
+	d.Value = "all"
+	d.Settings[3].AsksWith = []string{"shell_execute"}
+	d.Settings = append(d.Settings, Setting{ID: "shell_execute", Label: "Shell commands", Value: "default", Standard: "asks", Choices: ask})
+	var g grantEditor
+	g.init(d)
+	terminal, shell := &g.settings[3], &g.settings[4]
+	for _, c := range []struct{ shell, terminal, want string }{
+		{"default", "default", "never asks"},
+		{"ask", "default", "always asks, like Shell commands"},
+		{"ask", "once", "asks once, until that shell closes"},
+		{"ask", "allow", "never asks"},
+		{"allow", "default", "never asks"},
+	} {
+		shell.Value, terminal.Value = c.shell, c.terminal
+		if got, allowed := g.effect(*terminal); got != c.want || allowed != (c.want == "never asks") {
+			t.Fatalf("%+v: %q %v", c, got, allowed)
+		}
+	}
+	shell.Value, terminal.Value, terminal.Approved, terminal.Standard = "default", "once", true, "allowed until this shell closes"
+	if got, _ := g.effect(*terminal); got != terminal.Standard {
+		t.Fatal(got)
+	}
+	// Reading has rules of its own, which still apply.
+	if got, _ := g.effect(Setting{ID: "explore_codebase", Value: "default", AsksWith: []string{"write_file"}}); got != "never asks" {
+		t.Fatal(got)
+	}
+	g.settings[1].Value = "ask"
+	if got, _ := g.effect(Setting{ID: "explore_codebase", Value: "default", AsksWith: []string{"write_file"}}); got != "asks like Write file" {
+		t.Fatal(got)
+	}
+}
+
 func TestPanelsStayWithinTerminalBounds(t *testing.T) {
 	for _, kind := range []string{"approval", "history", "permissions", "project", "sessions", "model", "rename", "details", "theme", "diff", "legacy"} {
 		var m Panel

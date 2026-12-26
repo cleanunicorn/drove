@@ -55,13 +55,33 @@ def _preview_arguments(arguments: str) -> str:
     return _truncate(arguments, TOOL_ARGUMENTS_PREVIEW)
 
 
+# Python calls these printable, but they draw nothing: fillers, blank letters and
+# variation selectors. One U+FE0F after a symbol, or in a key such as 1️⃣, is an emoji.
+_BLANK = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0e\uffa0"
+    "\U00011d45\U00011d97\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
+    "|(?<![\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u2bff\u3030\u303d\u3297\u3299"
+    "\U0001f000-\U0001faff])(?<![#*0-9](?=\ufe0f\u20e3))\ufe0f"
+)
+
+
+def _code(char: str) -> str:
+    return f"⟨U+{ord(char):04X}⟩"
+
+
 def visible(text: str) -> str:
     """Show characters that could hide or reorder part of a request the user approves.
 
     Long gaps are named instead of drawn, so they cannot push text out of view.
     """
     shown = "".join(
-        char if char.isprintable() or char in "\n\t" else f"⟨U+{ord(char):04X}⟩" for char in text
+        char if char.isprintable() or char in "\n\t" else _code(char)
+        for char in _BLANK.sub(lambda blank: _code(blank[0]), text)
+    )
+    shown = re.sub(
+        r"⟨(U\+[0-9A-F]+)⟩(?:⟨\1⟩){3,}",
+        lambda run: f"⟨{run[0].count('⟨')} × {run[1]}⟩",
+        shown,
     )
     shown = re.sub(r"[ \t]{40,}", lambda gap: f" ⟨{len(gap[0])} spaces⟩ ", shown)
     return re.sub(
@@ -110,6 +130,15 @@ def approval_title(name: str, arguments: str, *, diff_stat: str | None = None) -
     }.get(name, f"Allow {visible(name)}?")
 
 
+def _argument_name(key: str) -> str:
+    """*key* for a prompt, quoted if it could pass for another argument or a line of a diff."""
+    if key == "url":
+        return "URL"
+    if key.isidentifier() and key == key.lower():
+        return visible(key).replace("_", " ").capitalize()
+    return visible(json.dumps(key, ensure_ascii=False))
+
+
 def approval_body(name: str, arguments: str, *, diff: str | None = None) -> str:
     """Everything a tool call will use, as text a person can check instead of JSON."""
     try:
@@ -123,12 +152,20 @@ def approval_body(name: str, arguments: str, *, diff: str | None = None) -> str:
     if name == "shell_execute" and isinstance(args.get("command"), str):
         # The details line names the directory, the mode and the timeout.
         shown = {"command", "workdir", "timeout", "background", "terminal"}
-        lines.append("$ " + _indent(visible(args["command"].strip(" \t\n"))))
+        command = visible(args["command"].strip(" \t\n"))
+        # A blank after a backslash makes the next line a command of its own.
+        command = re.sub(
+            r"(?<=\\)[ \t]+(?=\n)",
+            lambda gap: f"⟨{len(gap[0])} space{'s' if len(gap[0]) > 1 else ''}⟩",
+            command,
+        )
+        # Mark each line, as the client only indents the rest of a wrapped one. Copied
+        # with a line and run, Bash's own "> " would empty a file.
+        lines.append("$ " + command.replace("\n", "\n┆ "))
     elif diff is not None:
         shown = {"path", "content", "edits", "old_string", "new_string"}
     lines.extend(
-        f"{'URL' if key == 'url' else visible(key).replace('_', ' ').capitalize()}: "
-        f"{_readable(value)}"
+        f"{_argument_name(key)}: {_readable(value)}"
         for key, value in args.items()
         if key not in shown
     )
@@ -241,6 +278,12 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
     return _preview_arguments(arguments)
 
 
+def _shown_path(raw_path: str) -> str:
+    """*raw_path* for a diff header, quoted if it could pass for another path or a diff line."""
+    plain = raw_path == raw_path.strip() and raw_path.isprintable()
+    return raw_path if plain else repr(raw_path)
+
+
 def _read_safe_cwd_file(raw_path: str, cwd: Path) -> tuple[bool, list[str] | None]:
     """Safely read an existing UTF-8 regular file strictly inside *cwd* without symlinks.
 
@@ -320,7 +363,7 @@ def compute_write_diff(
     if not isinstance(raw_path, str) or not raw_path.strip() or not isinstance(content, str):
         return None
 
-    display = raw_path if raw_path == raw_path.strip() else repr(raw_path)
+    display = _shown_path(raw_path)
     new_lines = content.splitlines(keepends=True)
     comparable = False
     old_lines: list[str] | None = None
@@ -384,7 +427,7 @@ def compute_edit_diff(
     except _Refused:
         return None
 
-    display = raw_path if raw_path == raw_path.strip() else repr(raw_path)
+    display = _shown_path(raw_path)
     comparable = False
     old_lines: list[str] | None = None
     if cwd is not None:

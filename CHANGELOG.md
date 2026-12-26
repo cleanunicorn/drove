@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed missing output in the [interactive shell](docs/commands/chat-tools.md#interactive-shell)
+  after you left while a command was printing or after you used a full-screen program.
+- Fixed **Esc** in the interactive shell reaching Vim joined to the next key, which
+  could change the wrong text.
+- Fixed typing being ignored after a pause if you pressed **Esc** as the model
+  opened the interactive shell.
+- Told the model that a handoff command was stopped when you press **Ctrl+C**, not
+  that it is still running.
+- Stopped crafted command output from freezing chat on the way back to the
+  interactive shell, and restored two terminal modes that tmux leaves on.
+- Fixed approval prompts that hid the end of a command after a long word, showed a
+  path or argument name with a line break as part of a diff, or dropped the **↑↓**
+  mark next to a long title.
+- Corrected what `/permissions`, `/info` and the status line say about a shell you
+  already approved, `--accept-edits` and `--dangerously-skip-permissions`.
+- Said in `/permissions` that rules are not saved with the defaults.
+- Fixed the model getting around **Ask every time**. For **Shell commands** it now also
+  covers the interactive shell, and for a single read tool it covers `explore_codebase`.
+  Set **Interactive shell** or **Explore codebase** itself to choose otherwise. An
+  approved exploration no longer reads outside the directory you approved.
+- Fixed approval prompts on short terminals that offered **y** without showing the command.
+- Marked each further line of a command with `┆` in approval prompts, so that a second
+  command cannot look like part of the first.
+- Spelled out more invisible characters in approval prompts, such as blank letters.
+- Fixed the model being told that the interactive shell is busy after you typed something
+  at its prompt and erased it. This needs Bash 4 or newer, which macOS does not include.
+  Right after closing a pager with **q**, press **Enter** at the empty prompt instead.
+- Rang the bell when the model needs the interactive shell while you are using it, as
+  [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
+- Kept `config.toml` intact when saving a setting fails, for example on a full disk.
+- Kept the text of private config files unreadable to other users during a save.
+- Kept accented letters in `config.toml` intact when the system does not use UTF-8.
+
 ## v0.61.0 (2026-12-26)
 
 ### Added

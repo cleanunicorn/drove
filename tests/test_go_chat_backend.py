@@ -976,6 +976,36 @@ async def test_pending_approval_cannot_run_in_a_replacement_shell(reusing, monke
         assert not chat.shell.trusted
 
 
+@pytest.mark.parametrize(
+    ("options", "long", "during", "after"),
+    [
+        ({}, True, ["shell"], []),
+        ({}, False, [], ["approval"]),
+        ({"allow_all": True}, True, ["shell"], []),
+    ],
+    ids=["long-reply", "becomes-long", "allowed"],
+)
+async def test_shell_request_during_a_visit_signals_once(
+    reusing, monkeypatch, options, long, during, after
+):
+    async with reusing(**options) as chat:
+        sent = []
+        monkeypatch.setattr(chat, "_notify", sent.append)
+        monkeypatch.setattr(chat, "_turn_ran_long", lambda turn, now: long)
+        async with chat.shell._using:  # The user is in the shell.
+            await chat.handle({"Kind": "submit", "Value": "go"})
+            await until(lambda: chat.shell._using._waiters)
+            assert sent == during
+            sent.clear()
+            long = True
+        if not options:
+            await until(lambda: chat.dialogs)
+            assert sent == after
+            await answer(chat, chat.frame()["Dialog"], "deny-once")
+        await idle(chat)
+        assert sent == [*after, "done"]
+
+
 async def test_allow_all_from_a_shell_request_covers_the_next_one(reusing):
     async with reusing() as chat:
         frame = await answer(chat, await open_dialog(chat, "go", "approval"), "allow-all")

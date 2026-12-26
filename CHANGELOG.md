@@ -29,6 +29,8 @@
 - Spelled out more invisible characters in approval prompts, such as blank letters.
 - Fixed the model being told that the interactive shell is busy after you typed something
   at its prompt and erased it. This needs Bash 4 or newer, which macOS does not include.
+- Rang the bell when the model needs the interactive shell while you are using it, as
+  [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
 
 ## v0.61.0 (2026-12-26)

@@ -334,9 +334,11 @@ profile or rc files and with Bash history disabled.
 **Ctrl+]** switches between Bash and chat even while a program runs or the
 model replies. Close any open chat prompt first. Programs keep running in
 the shell. When you return, Drove replays up to 256 KiB of missed output
-and full-screen programs repaint. If an approval arrives while you're in
-Bash, Drove can ring the bell according to `chat_notify`. Shell programs
-never receive **Ctrl+]**. In Vim, use `g]` or `:tag` instead.
+and full-screen programs repaint. Output that your background jobs print
+while the model runs a reuse command is not replayed. If a request needs your
+approval or this shell while you're in Bash, Drove can ring the bell according
+to `chat_notify`. Shell programs never receive **Ctrl+]**. In Vim, use `g]`
+or `:tag` instead.
 
 To end the session, type `exit` and press **Ctrl+]** when prompted, or use
 `/shell close` in chat. Quitting, changing conversations, forking or undoing

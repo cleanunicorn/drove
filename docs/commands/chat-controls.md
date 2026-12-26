@@ -55,7 +55,8 @@ See [background commands](./chat-tools.md#background-commands).
 ### Notifications and tips
 
 Replies longer than `chat_notify_after_seconds` (default 30) signal when
-they finish, fail or start waiting for tool approval. Stopping a reply
+they finish, fail or start waiting for tool approval or the
+[interactive shell](./chat-tools.md#interactive-shell). Stopping a reply
 stays silent. `chat_notify` supports `bell` (default), `off` and `system`.
 The last uses `notify-send` on Linux or `osascript` on macOS, with a bell
 if the utility fails or is missing.

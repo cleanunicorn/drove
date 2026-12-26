@@ -2678,15 +2678,17 @@ class ChatApp:
 
         async def authorize() -> bool:
             nonlocal grant, terminal
+            alerted = False
             if isinstance(terminal, TerminalRequest) and self.shell.in_use:
                 # The user can change the directory or start a program until they
                 # leave. Only then describe the shell in an approval.
+                alerted = self._alert_after_long_turn("shell")
                 await self.shell.wait_until_free()
                 terminal = self.shell.parse(call["arguments"])
             if isinstance(terminal, TerminalRequest):
                 # A saved command grant never covers this shell: its directory and
                 # credentials can change between calls.
-                approved = await self._terminal_allowed(terminal)
+                approved = await self._terminal_allowed(terminal, alert=not alerted)
                 allowed = approved is not None
                 terminal = approved or terminal
             elif isinstance(terminal, ToolFailure):
@@ -2912,22 +2914,25 @@ class ChatApp:
         self._call_grant = decision.grant if allowed and not unlimited else None
         return allowed
 
-    async def _terminal_allowed(self, request: TerminalRequest) -> TerminalRequest | None:
+    async def _terminal_allowed(
+        self, request: TerminalRequest, *, alert: bool = True
+    ) -> TerminalRequest | None:
         """The request to run in the interactive shell, or None if the user denied it."""
         await self._permission_edit_finished(mandatory=True)
         request = replace(request, approved_revision=self.shell.revision)
         access = tool_access(TERMINAL, self._policy_context())
         trusted = self.shell.trusted and access != "ask"
         if self._skip_permissions or access == "allow" or trusted:
-            if request.private:
-                self._alert_after_long_turn()
+            if request.private and alert:
+                self._alert_after_long_turn("shell")
             return replace(request, unasked=True)
         choice = await self._ask_approval(
             request.approval(
                 remote=self._remote_endpoint,
                 existing_directory=self.shell.existing_directory,
                 access=access,
-            )
+            ),
+            alert=alert,
         )
         if choice == "allow-all":
             self._allow_all = True
@@ -2961,17 +2966,24 @@ class ChatApp:
     async def _settle_approval_removal(self) -> None:
         self._dismiss_approval_sync()
 
-    def _alert_after_long_turn(self) -> None:
+    def _alert_after_long_turn(self, event: NotifyEvent = "approval") -> bool:
+        """Signal that a long turn waits for the user, and tell whether it did."""
         import drove.tui as _tui
 
-        if self._turn is not None and self._turn_ran_long(self._turn, float(_tui.time.monotonic())):
-            self._notify("approval")
+        turn = self._turn
+        if turn is None or not self._turn_ran_long(turn, float(_tui.time.monotonic())):
+            return False
+        self._notify(event)
+        return True
 
-    async def _ask_approval(self, approval: InlineToolApproval) -> str | None:
+    async def _ask_approval(
+        self, approval: InlineToolApproval, *, alert: bool = True
+    ) -> str | None:
         self._active_approval = approval
         self._approval_future = asyncio.get_running_loop().create_future()
         self._update_status()
-        self._alert_after_long_turn()
+        if alert:
+            self._alert_after_long_turn()
         try:
             result = await self._wait(approval, self._approval_future)
             return result if isinstance(result, str) else None

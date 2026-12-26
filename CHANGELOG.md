@@ -82,6 +82,14 @@
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
 - Kept the text of private config files unreadable to other users during a save.
 - Kept accented letters in `config.toml` intact when the system does not use UTF-8.
+- Fixed [automatic compaction](docs/commands/chat-controls.md#automatic-compaction)
+  in terminal chat, headless chat and ACP when the server reported
+  “Context size has been exceeded” in JSON or plain text. Drove now tries
+  to shorten older tool results if a summary fails and discards the
+  unfinished draft before retrying once.
+- Prevented interrupted summaries from replacing the conversation.
+- Fixed `/undo` leaving tool results shortened after overflow recovery,
+  including after resuming a saved chat.
 
 ## v0.61.0 (2026-12-26)
 

@@ -24,11 +24,13 @@ def stage_text(target: Path, text: str, *, mode: int = 0o600, keep_mode: bool = 
     *mode* is the creation mode, filtered by the umask as for ``open(2)``:
     ``0o600`` keeps the file private (as ``tempfile.mkstemp`` does), ``0o666``
     gives the umask default. With *keep_mode*, an existing *target*'s
-    permission bits are copied instead, so a private file stays private.
+    permission bits are copied instead. The new file is private until then, so
+    nobody can read the text of a private file while it is being written.
     The caller renames the result into place or unlinks it; it is unlinked
     here if anything fails first. The target's directory must exist.
     """
-    fd, tmp = _create_temp(target, mode)
+    kept = stat.S_IMODE(target.stat().st_mode) if keep_mode and target.exists() else None
+    fd, tmp = _create_temp(target, mode if kept is None else 0o600)
     try:
         try:
             f = os.fdopen(fd, "w", encoding="utf-8")
@@ -37,8 +39,8 @@ def stage_text(target: Path, text: str, *, mode: int = 0o600, keep_mode: bool = 
             raise
         with f:
             f.write(text)
-        if keep_mode and target.exists():
-            os.chmod(tmp, stat.S_IMODE(target.stat().st_mode))
+        if kept is not None:
+            os.chmod(tmp, kept)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

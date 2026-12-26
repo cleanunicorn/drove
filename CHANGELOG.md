@@ -32,6 +32,7 @@
 - Rang the bell when the model needs the interactive shell while you are using it, as
   [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
+- Kept the text of private config files unreadable to other users during a save.
 
 ## v0.61.0 (2026-12-26)
 

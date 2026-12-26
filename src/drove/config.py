@@ -7,6 +7,7 @@ import math
 import os
 import re
 import stat
+import sys
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -594,10 +595,13 @@ def write_default_config(
 
 
 def _write_config_file(data: dict[str, Any], config_path: Path) -> None:
+    _write_config_text(tomli_w.dumps(data), config_path)
+
+
+def _write_config_text(text: str, config_path: Path) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     # Keep a config that is linked from elsewhere, such as a dotfiles repository.
     target = config_path.resolve() if config_path.is_symlink() else config_path
-    text = tomli_w.dumps(data)
     if _replaceable(target):
         try:
             write_text_atomic(target, text, mode=0o666, keep_mode=True)
@@ -613,15 +617,30 @@ def _write_config_file(data: dict[str, Any], config_path: Path) -> None:
 
 
 def _replaceable(target: Path) -> bool:
-    """Whether a new file in place of *target* keeps its owner, links and write protection."""
+    """Whether a new file in place of *target* keeps its owner, links, ACL and write protection."""
     try:
         info = target.stat()
     except FileNotFoundError:
         return True
+    if not stat.S_ISREG(info.st_mode):
+        return False  # For example /dev/null, which root could replace for the whole system.
     folder = target.parent.stat()  # New files take the group of a setgid directory.
     group = folder.st_gid if folder.st_mode & stat.S_ISGID else os.getegid()
     ours = (info.st_uid, info.st_gid) == (os.geteuid(), group)
-    return ours and info.st_nlink == 1 and os.access(target, os.W_OK)
+    plain = info.st_nlink == 1 and not _extended_attributes(target)
+    # New files also take the default ACL of their directory.
+    plain &= "system.posix_acl_default" not in _extended_attributes(target.parent)
+    return ours and plain and os.access(target, os.W_OK)
+
+
+def _extended_attributes(path: Path) -> list[str]:
+    """ACLs and other attributes that a new file would lack. The system sets the security ones."""
+    if sys.platform != "linux":
+        return []
+    try:
+        return [name for name in os.listxattr(path) if not name.startswith("security.")]
+    except OSError:
+        return []  # The filesystem has none.
 
 
 def _validate_file_data(data: dict[str, Any], config_path: Path) -> _FileConfig:
@@ -681,6 +700,5 @@ def _migrate_legacy_config(config_path: Path) -> None:
     if config_path.exists() or not LEGACY_CONFIG_PATH.exists():
         return
 
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(LEGACY_CONFIG_PATH.read_text())
+    _write_config_text(LEGACY_CONFIG_PATH.read_text(), config_path)
     print(f"[drove] migrated config from {LEGACY_CONFIG_PATH} to {config_path}")

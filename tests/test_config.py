@@ -6,6 +6,8 @@ import contextlib
 import errno
 import os
 import resource
+import struct
+import sys
 import tomllib
 from pathlib import Path
 from typing import get_args
@@ -18,6 +20,7 @@ from drove.config import (
     ChatAccess,
     ChatPermissionSetting,
     ConfigError,
+    _write_config_file,
     load_config,
     parse_size,
     resolve_config_path,
@@ -588,6 +591,64 @@ def test_config_in_a_shared_directory_survives_a_failed_write(tmp_path, monkeypa
     before = cfg_file.stat().st_ino
     set_config_value("listen_port", "7001", cfg_file)
     assert cfg_file.stat().st_ino != before
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux attributes")
+@pytest.mark.parametrize("folder", [False, True], ids=["file", "folder"])
+def test_config_with_an_acl_is_written_in_place(tmp_path, folder) -> None:
+    # The owner, another user and nobody else, as setfacl would store it.
+    entries = [(1, 6, -1), (2, 6, 65534), (4, 0, -1), (16, 6, -1), (32, 0, -1)]
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *entry) for entry in entries)
+    cfg_file = tmp_path / "config.toml"
+    set_config_value("listen_port", "7000", cfg_file)
+    path, name = (tmp_path, "default") if folder else (cfg_file, "access")
+    try:
+        os.setxattr(path, f"system.posix_acl_{name}", acl)
+    except OSError:
+        pytest.skip("this filesystem has no ACLs")
+    before = os.listxattr(cfg_file), cfg_file.stat().st_ino
+    set_config_value("listen_port", "7001", cfg_file)
+    assert (os.listxattr(cfg_file), cfg_file.stat().st_ino) == before
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux attributes")
+def test_labelled_config_survives_a_failed_write(tmp_path, monkeypatch) -> None:
+    # SELinux labels every file, and labels a new one by its directory.
+    cfg_file = tmp_path / "config.toml"
+    monkeypatch.setattr("drove.config.os.listxattr", lambda path: ["security.selinux"])
+    set_config_value("listen_port", "7000", cfg_file)
+    before = cfg_file.stat().st_ino
+    set_config_value("listen_port", "7001", cfg_file)
+    assert cfg_file.stat().st_ino != before
+
+
+def test_failed_migration_leaves_no_partial_config(tmp_path, monkeypatch) -> None:
+    old, new = tmp_path / "old.toml", tmp_path / "new.toml"
+    old.write_text('listen_port = 7000\nmodels_dir = "/data/models"\n')
+    monkeypatch.setattr("drove.config.LEGACY_CONFIG_PATH", old)
+    monkeypatch.setattr("drove.config.DEFAULT_CONFIG_PATH", new)
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (19, limits[1]))
+    try:
+        with pytest.raises(OSError):
+            load_config(new)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert not new.exists()
+    assert load_config(new).models_dir == Path("/data/models")  # The next run tries again.
+
+
+def test_config_that_is_not_a_file_is_never_replaced(tmp_path) -> None:
+    # As root, a new file in place of /dev/null would break the whole system.
+    device = tmp_path / "null"
+    os.mkfifo(device)
+    reader = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        _write_config_file({"listen_port": 7000}, device)
+        assert os.read(reader, 100) == b"listen_port = 7000\n"
+    finally:
+        os.close(reader)
+    assert device.is_fifo()
 
 
 def test_failed_config_write_names_the_config(tmp_path) -> None:

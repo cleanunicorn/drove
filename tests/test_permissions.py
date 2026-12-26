@@ -9,10 +9,18 @@ import httpx
 import pytest
 
 from drove import tools
+from drove.agent_loop import run_explore_subagent
 from drove.chat_models import ChatModel
-from drove.permissions import Permissions, PermissionsModal, make_rule
+from drove.permissions import (
+    CATEGORY_LABELS,
+    TOOL_LABELS,
+    Permissions,
+    PermissionsModal,
+    access_summary,
+    make_rule,
+)
 from drove.sessions import new_session
-from drove.tool_policy import Grant, PolicyContext, decide, parse_grants
+from drove.tool_policy import Grant, PolicyContext, decide, parse_grants, read_roots, tool_access
 from drove.tools import ToolContext, ToolFailure, execute_tool
 from drove.tui import ChatTurn, GoChat
 from tests.chat_helpers import answer, idle, notes, open_dialog, shutdown_chat, submit
@@ -323,6 +331,38 @@ async def test_origin_bypass_and_disabled_restores_prompt(tmp_path, monkeypatch)
         await shutdown_chat(chat)
 
 
+@pytest.mark.parametrize(("allow_all", "access"), [(True, "ask"), (False, "allow")])
+async def test_redirect_follows_the_web_pages_setting(tmp_path, monkeypatch, allow_all, access):
+    chat = app_for(tmp_path)
+    try:
+        chat._allow_all, chat._access = allow_all, {"fetch_url": access}
+        confirm = AsyncMock(return_value="deny-once")
+        monkeypatch.setattr(chat, "_ask_approval", confirm)
+        turn = ChatTurn(chat._session, [], "")
+        allowed = await chat._approve_origin(turn, "http://127.0.0.1:80", True)
+        assert allowed == (access == "allow")
+        assert confirm.await_count == (access == "ask")
+    finally:
+        await shutdown_chat(chat)
+
+
+async def test_approved_read_runs_when_only_reads_ask(tmp_path, monkeypatch):
+    chat = app_for(tmp_path)
+    try:
+        (tmp_path / "outside.txt").write_text("content")
+        (tmp_path / "work").mkdir()
+        chat._cwd = tmp_path / "work"
+        chat._allow_all, chat._access = True, {"read_files": "ask"}
+        monkeypatch.setattr(chat, "_ask_approval", AsyncMock(return_value="allow-once"))
+        turn = ChatTurn(chat._session, [], "")
+        read = json.dumps({"path": str(tmp_path / "outside.txt")})
+        assert isinstance(await chat._run_tool(turn, "read_file", read), ToolFailure)
+        assert await chat._tool_allowed("read_file", read)
+        assert "content" in await chat._run_tool(turn, "read_file", read, grant=chat._call_grant)
+    finally:
+        await shutdown_chat(chat)
+
+
 async def test_allow_all_execution_redirect_private_and_read_limits(tmp_path, monkeypatch):
     chat = app_for(tmp_path, remote=True)
     outside = tmp_path / "outside.txt"
@@ -487,6 +527,72 @@ def test_the_closest_setting_wins(tmp_path, allow_all, access, asks):
     assert decide("write_file", '{"path":"a","content":"x"}', ctx).prompt == asks
 
 
+@pytest.mark.parametrize(
+    ("tool", "access", "expected"),
+    [
+        ("terminal", {"shell_execute": "ask"}, "ask"),
+        ("terminal", {"shell_execute": "ask", "terminal": "once"}, "once"),
+        ("terminal", {"shell_execute": "allow"}, "default"),
+        ("explore_codebase", {"read_file": "ask"}, "ask"),
+        ("explore_codebase", {"search_files": "ask", "read_files": "allow"}, "ask"),
+        ("explore_codebase", {"list_files": "ask", "explore_codebase": "allow"}, "allow"),
+        ("read_file", {"explore_codebase": "ask"}, "default"),
+    ],
+)
+def test_ask_covers_other_tools_that_do_the_same(tmp_path, tool, access, expected):
+    for allow_all in (False, True):
+        ctx = PolicyContext(tmp_path, False, allow_all=allow_all, access=access)
+        inherited = "allow" if allow_all else "default"
+        assert tool_access(tool, ctx) == (inherited if expected == "default" else expected)
+    named = access_summary(True, access)
+    assert (TOOL_LABELS | CATEGORY_LABELS)[tool] in named or expected in ("allow", "default")
+
+
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("key", ["read_file", "read_files", "explore_codebase"])
+async def test_approved_exploration_stays_in_the_approved_directory(tmp_path, key, skip):
+    (tmp_path / "docs").mkdir()
+    chat = GoChat(
+        "http://localhost:8080",
+        "m",
+        tmp_path,
+        None,
+        tool_permissions={key: "ask"},
+        skip_permissions=skip,
+    )
+    chat._cwd = tmp_path
+    try:
+        arguments = json.dumps({"question": "Where?", "path": "docs"})
+        approved = decide(
+            "explore_codebase", arguments, PolicyContext(tmp_path, False, access={key: "ask"})
+        )
+        assert approved.prompt
+        roots = read_roots("explore_codebase", chat._policy_context(), approved.grant)
+        # Without approvals there is nothing to limit.
+        assert tmp_path / "docs" in roots and (tmp_path in roots) == skip
+        assert read_roots("explore_codebase", PolicyContext(tmp_path, False), None) == (tmp_path,)
+
+        (tmp_path / "secret.txt").write_text("private-token")
+        requests = []
+
+        async def stream(**request):
+            requests.append(json.dumps(request["messages"]))
+            if len(requests) == 1:
+                read = {"name": "read_file", "arguments": '{"path": "secret.txt"}'}
+                yield {"kind": "tool_call", "index": 0, "id": "c1", **read}
+            else:
+                yield {"kind": "content", "chunk": "done"}
+
+        context = ToolContext(cwd=tmp_path, read_roots=roots)
+        await run_explore_subagent(
+            arguments, context, base_url="http://localhost:8080", model="m", stream=stream
+        )
+        assert ("always pass a path inside it" in requests[0]) != skip
+        assert ("private-token" in requests[1]) == skip
+    finally:
+        await shutdown_chat(chat)
+
+
 def test_ask_covers_calls_that_never_ask_but_not_rules(tmp_path):
     notes = tmp_path / "notes"
     ask = dict.fromkeys(["read_files", "edit_files", "shell_execute", "fetch_url"], "ask")
@@ -541,6 +647,9 @@ async def test_window_sets_categories_and_tools_until_the_next_conversation(tmp_
         dialog = await open_dialog(chat, "/permissions", "permissions")
         settings = {row["ID"]: row for row in dialog["Settings"]}
         assert settings["write_file"]["Parent"] == "edit_files"
+        assert settings["terminal"]["AsksWith"] == ["shell_execute"]
+        assert "read_file" in settings["explore_codebase"]["AsksWith"]
+        assert settings["read_file"]["AsksWith"] == []
         assert [c["ID"] for c in settings["terminal"]["Choices"]] == [
             "default",
             "allow",
@@ -600,6 +709,52 @@ async def test_window_saves_defaults_for_new_conversations(tmp_path, monkeypatch
         await answer(chat, dialog, "save", "rules", '{"access":{}}')
         assert not chat._allow_all and "could not be saved" in chat._warnings[-1]
         assert tomllib.loads(config.read_text()) == saved
+    finally:
+        await shutdown_chat(chat)
+
+
+@pytest.mark.parametrize("removed", [False, True])
+async def test_saving_defaults_says_that_rule_changes_are_not_saved(tmp_path, monkeypatch, removed):
+    config = tmp_path / "config.toml"
+    rule = make_rule("read_file", ".", tmp_path)
+    config.write_text(f"allowed_tools = [{json.dumps(rule.token())}]\n")
+    chat = app_for(tmp_path, config=config)
+    toasts = []
+    monkeypatch.setattr(chat, "notify", toasts.append)
+    try:
+        dialog = await open_dialog(chat, "/permissions", "permissions")
+        kept = [] if removed else [json.dumps({"id": dialog["Rows"][0]["ID"]})]
+        await answer(chat, dialog, "save", "rules", *kept)
+        assert toasts[-1].startswith("Saved as the default for new conversations")
+        assert ("Rule changes" in toasts[-1]) == removed
+    finally:
+        await shutdown_chat(chat)
+
+
+@pytest.mark.parametrize(
+    ("options", "access", "shown", "hidden", "edits"),
+    [
+        ({"accept_edits": True}, {}, "Accept edits", "Allow", "on (workspace)"),
+        ({"accept_edits": True}, {"edit_files": "ask"}, "", "Accept edits", "off"),
+        (
+            {"accept_edits": True},
+            {"edit_files": "allow"},
+            "Allow Edit files",
+            "Accept edits",
+            "on (everywhere)",
+        ),
+        ({"accept_edits": True}, {"write_file": "ask"}, "Accept edits", "Allow", "on (workspace)"),
+        ({"skip_permissions": True}, {"terminal": "allow"}, "", "Allow", "on (everywhere)"),
+    ],
+)
+async def test_status_line_names_only_settings_in_force(
+    tmp_path, options, access, shown, hidden, edits
+):
+    chat = GoChat("http://localhost:8080", "m", tmp_path, None, tool_permissions=access, **options)
+    try:
+        status = chat.frame()["Status"]
+        assert shown in status and hidden not in status
+        assert f"Accept edits: {edits}\n" in chat._details_text()
     finally:
         await shutdown_chat(chat)
 

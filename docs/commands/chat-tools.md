@@ -85,7 +85,11 @@ grant takes priority, followed by the tool setting, its category and finally
   remote endpoints. For web pages it includes private addresses.
 - **Ask every time** requests approval even with **Allow all** or for local
   workspace reads, unless a matching grant already permits the call.
-  **Ask once per shell** grants access until that interactive shell closes.
+  For **Shell commands** it also covers the interactive shell, and for
+  **Read file**, **List files** or **Search files** it covers **Explore
+  codebase**, unless you change those settings themselves. Approving
+  `explore_codebase` for a directory then keeps its reads inside it.
+- **Ask once per shell** grants access until that interactive shell closes.
 - Press **n** to add a rule or **Enter** on a rule to edit it. Use **Tab**
   or **Shift+Tab** to choose a tool. Type a directory, exact command in the
   chat directory, or HTTP(S) origin. For `fetch_url`, **Ctrl+T** toggles
@@ -115,6 +119,7 @@ terminal = "once"
 Use `read_files` or `edit_files` for a file category, or name one of its
 tools from the table above. The other keys are `shell_execute` for ordinary
 commands, `terminal` for interactive Bash and `fetch_url` for web requests.
+With `shell_execute = "ask"`, `terminal` asks too unless you set it.
 The values are `allow` and `ask`. Only `terminal` also accepts `once`. Omit
 a key to inherit its category or **Allow all**.
 

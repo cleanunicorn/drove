@@ -16,6 +16,13 @@
   interactive shell, and restored two terminal modes that tmux leaves on.
 - Fixed approval prompts that hid the end of a command after a long word, or
   showed a path with a line break as part of a diff.
+- Corrected what `/permissions`, `/info` and the status line say about a shell you
+  already approved, `--accept-edits` and `--dangerously-skip-permissions`.
+- Said in `/permissions` that rules are not saved with the defaults.
+- Fixed the model getting around **Ask every time**. For **Shell commands** it now also
+  covers the interactive shell, and for a single read tool it covers `explore_codebase`.
+  Set **Interactive shell** or **Explore codebase** itself to choose otherwise. An
+  approved exploration no longer reads outside the directory you approved.
 - Fixed approval prompts on short terminals that offered **y** without showing the command.
 - Marked each further line of a command with `┆` in approval prompts, so that a second
   command cannot look like part of the first.

@@ -14,7 +14,7 @@ COMMANDS = {
     "/help": "Show commands and keyboard shortcuts",
     "/model": "Switch active model in-place (or Ctrl+N for new chat)",
     "/sessions": "Search and resume conversations across all models",
-    "/permissions": "Manage tool rules and Allow all for this conversation",
+    "/permissions": "Choose which tools ask for approval, now or by default",
     "/context": "Inspect the context window, compaction threshold, and active summary",
     "/info": "Show connection, context, and last-reply details",
     "/new": "Start a new conversation",

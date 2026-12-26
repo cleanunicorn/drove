@@ -916,6 +916,11 @@ async def test_shell_requests_run_without_asking(reusing, options):
             {"allow_all": True, "tool_permissions": {"terminal": "ask"}},
             ["allow-once", "deny-once"],
         ),
+        # Or the model could get around a denied command by asking for this shell.
+        (
+            {"allow_all": True, "tool_permissions": {"shell_execute": "ask"}},
+            ["allow-once", "deny-once"],
+        ),
     ],
 )
 async def test_shell_requests_offer_only_choices_that_last(reusing, options, offered):
@@ -936,6 +941,8 @@ async def test_shell_approval_lasts_until_the_shell_closes_or_permissions_say_as
         assert (await submit(chat, "again"))["Dialog"] is None and ran(chat)
 
         editor = await open_dialog(chat, "/permissions", "permissions")
+        terminal = next(row for row in editor["Settings"] if row["ID"] == "terminal")
+        assert terminal["Standard"] == "allowed until this shell closes" and terminal["Approved"]
         ask = json.dumps({"access": {"terminal": "ask"}})
         await answer(chat, editor, "apply", "rules", ask)
         await answer(chat, await open_dialog(chat, "go", "approval"), "deny-once")

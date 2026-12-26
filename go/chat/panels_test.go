@@ -414,6 +414,41 @@ func TestApprovalMarksEachLineOfACommand(t *testing.T) {
 	}
 }
 
+func TestPermissionSettingAsksLikeAnother(t *testing.T) {
+	d := permissionDialog()
+	ask := []Choice{{ID: "default", Label: "Follow Allow all"}, {ID: "allow", Label: "Allow"}, {ID: "ask", Label: "Ask every time"}}
+	d.Value = "all"
+	d.Settings[3].AsksWith = []string{"shell_execute"}
+	d.Settings = append(d.Settings, Setting{ID: "shell_execute", Label: "Shell commands", Value: "default", Standard: "asks", Choices: ask})
+	var g grantEditor
+	g.init(d)
+	terminal, shell := &g.settings[3], &g.settings[4]
+	for _, c := range []struct{ shell, terminal, want string }{
+		{"default", "default", "never asks"},
+		{"ask", "default", "always asks, like Shell commands"},
+		{"ask", "once", "asks once, until that shell closes"},
+		{"ask", "allow", "never asks"},
+		{"allow", "default", "never asks"},
+	} {
+		shell.Value, terminal.Value = c.shell, c.terminal
+		if got, allowed := g.effect(*terminal); got != c.want || allowed != (c.want == "never asks") {
+			t.Fatalf("%+v: %q %v", c, got, allowed)
+		}
+	}
+	shell.Value, terminal.Value, terminal.Approved, terminal.Standard = "default", "once", true, "allowed until this shell closes"
+	if got, _ := g.effect(*terminal); got != terminal.Standard {
+		t.Fatal(got)
+	}
+	// Reading has rules of its own, which still apply.
+	if got, _ := g.effect(Setting{ID: "explore_codebase", Value: "default", AsksWith: []string{"write_file"}}); got != "never asks" {
+		t.Fatal(got)
+	}
+	g.settings[1].Value = "ask"
+	if got, _ := g.effect(Setting{ID: "explore_codebase", Value: "default", AsksWith: []string{"write_file"}}); got != "asks like Write file" {
+		t.Fatal(got)
+	}
+}
+
 func TestPanelsStayWithinTerminalBounds(t *testing.T) {
 	for _, kind := range []string{"approval", "history", "permissions", "project", "sessions", "model", "rename", "details", "theme", "diff", "legacy"} {
 		var m Panel

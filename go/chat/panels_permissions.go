@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -142,10 +143,18 @@ func (g *grantEditor) remove() {
 	}
 }
 
-// effect says what a setting does right now. Its own choice wins over its
-// category's, and that one over Allow all.
+// effect says what a setting does right now, like tool_access in tool_policy.py.
+// Its own choice wins, then an Ask it shares, its category's and Allow all.
 func (g *grantEditor) effect(s Setting) (text string, allowed bool) {
 	value := s.Value
+	for _, other := range g.settings {
+		if value == "default" && other.Value == "ask" && slices.Contains(s.AsksWith, other.ID) {
+			if s.ID == "terminal" {
+				return "always asks, like " + panelLine(other.Label), false
+			}
+			return "asks like " + panelLine(other.Label), false
+		}
+	}
 	for _, parent := range g.settings {
 		if value == "default" && s.Parent == parent.ID && s.Parent != "" {
 			value = parent.Value
@@ -155,6 +164,9 @@ func (g *grantEditor) effect(s Setting) (text string, allowed bool) {
 	case "allow":
 		return "never asks", true
 	case "once":
+		if s.Approved {
+			return s.Standard, false
+		}
 		return "asks once, until that shell closes", false
 	case "ask":
 		if s.ID == "terminal" {
@@ -447,6 +459,6 @@ func (m *Panel) permissionBody(w int, p Palette) (panelContent, string) {
 	}
 	b.lines = append(b.lines, "")
 	button("ctrl+s", "Apply to this conversation · Ctrl+S")
-	button("ctrl+d", "Apply and save as default · Ctrl+D")
+	button("ctrl+d", "Apply and save as default · Ctrl+D (not rules)")
 	return b, "↑/↓ choose · " + hint + " · Ctrl+S apply · Esc discard"
 }

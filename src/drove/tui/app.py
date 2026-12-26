@@ -1271,6 +1271,7 @@ class ChatApp:
                     access=self._access,
                     accept_edits=self._accept_edits,
                     skip=self._skip_permissions,
+                    shell_trusted=self.shell.trusted,
                 ),
                 self._apply_permissions,
             )
@@ -2850,7 +2851,10 @@ class ChatApp:
         except ValueError, OSError:
             self._warn("The defaults could not be saved to config; they last until you quit.")
         else:
-            self.notify("Saved as the default for new conversations")
+            message = "Saved as the default for new conversations"
+            if chosen.rules != self._configured_grants():
+                message += ". Rule changes stay in this one"
+            self.notify(message)
 
     def _describe_scope(self, grant: Grant) -> str:
         if grant.command is not None and grant.directory is not None:
@@ -2873,8 +2877,24 @@ class ChatApp:
             self._conversation_rules is not None,
             skill_roots=self._skill_roots(),
             accept_edits=self._accept_edits,
-            access=self._access,
+            # Nothing asks with that flag, so no approval limits what a call may read.
+            access={
+                key: access
+                for key, access in self._access.items()
+                if not (self._skip_permissions and access == "ask")
+            },
         )
+
+    def _edits_accepted(self) -> str:
+        """Where file changes run without asking: "everywhere", "workspace" or "". Ignores rules."""
+        # _policy_context() reads the config file, which is too slow for the status line.
+        policy = PolicyContext(self._cwd, False, allow_all=self._allow_all, access=self._access)
+        access = {tool_access(tool, policy) for tool in WRITE_TOOLS}
+        if self._skip_permissions or access == {"allow"}:
+            return "everywhere"
+        if self._accept_edits and not self._remote_endpoint and "default" in access:
+            return "workspace"
+        return ""
 
     def _skill_roots(self) -> tuple[Path, ...]:
         """Directories of the skills listed to the model in this run."""
@@ -4069,7 +4089,7 @@ class ChatApp:
             f"Context messages: {len(self._history)}",
             self._project_details(),
             f"Plan mode: {'on (read-only)' if self._plan_mode else 'off'}",
-            f"Accept edits: {'on (workspace)' if self._accept_edits else 'off'}",
+            f"Accept edits: {f'on ({edits})' if (edits := self._edits_accepted()) else 'off'}",
             f"File snapshots: {self._snapshot_off_reason() or 'on (/undo, /diff)'}",
         ]
         context_lines = [f"Context: {context}", f"Auto-compaction: {auto_compact}"]
@@ -4143,9 +4163,10 @@ class ChatApp:
             parts.append("Plan mode (read-only)")
         if self.shell.active:
             parts.append("Bash open · Ctrl+] switches · /shell close")
-        if access := access_summary(self._allow_all, self._access):
+        access = access_summary(self._allow_all, self._access)
+        if access and not self._skip_permissions:
             parts.append(f"{access} · this conversation")
-        if self._accept_edits and not (self._skip_permissions or self._allow_all):
+        if self._edits_accepted() == "workspace":
             parts.append("Accept edits · workspace")
         if run is not None and beside:
             parts.append(f"Running {one_line(run.entry.command, 40)}… {run.entry.elapsed()}s")

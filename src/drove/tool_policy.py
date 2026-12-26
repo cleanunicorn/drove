@@ -47,6 +47,12 @@ TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
     TERMINAL: (),
     "fetch_url": (),
 }
+#: Tools that can do what other tools do. Unless they have a setting of their own, asking
+#: about one of those covers them too. Otherwise the model could avoid a denied call.
+ASKS_WITH: dict[str, tuple[str, ...]] = {
+    TERMINAL: ("shell_execute",),
+    "explore_codebase": ("read_file", "list_files", "search_files"),
+}
 _CATEGORY = {tool: category for category, tools in TOOL_CATEGORIES.items() for tool in tools}
 
 _GRANT_VERSION = 1
@@ -294,17 +300,6 @@ class Grant:
             data, sort_keys=True, separators=(",", ":"), ensure_ascii=self.command is not None
         )
 
-    def describe(self) -> str:
-        if self.command is not None:
-            return (
-                f"{self.tool} exactly {json.dumps(self.command, ensure_ascii=True)}"
-                f" in {json.dumps(self.directory, ensure_ascii=True)}"
-            )
-        if self.directory is not None:
-            return f"{self.tool} in {self.directory}"
-        suffix = ", including internal addresses" if self.internal else ""
-        return f"{self.tool} from {self.origin}{suffix}"
-
 
 def parse_grant(token: str) -> Grant | None:
     """Parse an ``allowed_tools`` entry; bare tool names and unknown shapes give None.
@@ -410,9 +405,12 @@ _ASK_REASON = "/permissions is set to ask every time."
 
 def tool_access(name: str, ctx: PolicyContext) -> Access:
     """The access in force for a tool, a category or TERMINAL. The closest choice wins."""
-    for key in (name, _CATEGORY.get(name)):
-        if key is not None and (access := ctx.access.get(key, "default")) != "default":
-            return access
+    if (own := ctx.access.get(name, "default")) != "default":
+        return own
+    if any(ctx.access.get(other) == "ask" for other in ASKS_WITH.get(name, ())):
+        return "ask"
+    if (shared := ctx.access.get(_CATEGORY.get(name, ""), "default")) != "default":
+        return shared
     return "allow" if ctx.allow_all else "default"
 
 
@@ -623,11 +621,15 @@ def fetch_origins(ctx: PolicyContext, approved: Grant | None) -> tuple[set[str],
 
 def read_roots(name: str, ctx: PolicyContext, approved: Grant | None) -> tuple[Path, ...]:
     """Directories a read tool may open at execution: cwd, skill directories and grants
-    (local endpoints only) plus the scope approved for this call."""
+    (local endpoints only) plus the scope approved for this call.
+
+    When the user is asked every time, cwd is no exception. explore_codebase reads more
+    than the path it names, and must keep to what was approved.
+    """
     roots: list[Path] = []
     if not ctx.remote_endpoint:
-        roots.append(ctx.cwd)
-        roots.extend(ctx.skill_roots)
+        if tool_access(name, ctx) != "ask":
+            roots += [ctx.cwd, *ctx.skill_roots]
         roots.extend(
             Path(g.directory)
             for g in sorted(ctx.grants, key=lambda g: g.directory or "")

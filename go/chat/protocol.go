@@ -41,6 +41,8 @@ type Choice struct {
 // Standard says what happens when neither the setting nor Allow all decides.
 type Setting struct {
 	ID, Label, Parent, Value, Standard string
+	AsksWith                           []string // settings that make this one ask too
+	Approved                           bool     // already allowed for as long as it lasts
 	Choices                            []Choice
 }
 

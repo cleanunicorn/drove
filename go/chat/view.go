@@ -633,6 +633,16 @@ func (m *client) View() string {
 	m.regions = nil
 	p := m.palette()
 	rows := make([]string, h)
+	approval := f.Dialog != nil && f.Dialog.Kind == "approval"
+	// share fits the left part of a row. While a prompt is open, it counts emoji at their
+	// widest. A terminal that draws one narrower then moves the right part of that row.
+	share := func(s string, width int) string {
+		if approval {
+			s = narrow(s, width, "")
+			return s + strings.Repeat(" ", max(0, width-cells(ansi.Strip(s))))
+		}
+		return fit(s, width)
+	}
 	page := m.menu.current()
 	if m.transcript.ViewingCode() && f.Dialog == nil && page == nil {
 		copy(rows, strings.Split(m.transcript.View(w, h, p), "\n"))
@@ -690,7 +700,7 @@ func (m *client) View() string {
 	m.regions = append(m.regions, region{"composer", 0, bottom, w - sendWidth, len(input), Action{}})
 	if sendWidth > 0 {
 		y, x := bottom+len(input)-1, w-sendWidth
-		rows[y] = fit(rows[y], x) + m.button("send", " Send ↵ ", x, y, Action{Kind: "send"}, p)
+		rows[y] = share(rows[y], x) + m.button("send", " Send ↵ ", x, y, Action{Kind: "send"}, p)
 		if f.Busy {
 			rows[y] += m.button("stop", " Stop ", x+8, y, Action{Kind: "stop"}, p)
 		}
@@ -751,7 +761,7 @@ func (m *client) View() string {
 			m.sidebar.resizing = m.resizing
 			m.regions = append(m.regions, region{"pane-body", width, top, cols, height, Action{}})
 			for i, line := range strings.Split(m.sidebar.View(f.Pane, cols, height, m.paneOffset, p), "\n") {
-				rows[top+i] = fit(rows[top+i], width) + line
+				rows[top+i] = share(rows[top+i], width) + line
 			}
 			m.paneOffset = m.sidebar.offset
 		}
@@ -789,6 +799,10 @@ func (m *client) View() string {
 	shown := make([]string, h)
 	for i, row := range rows {
 		shown[i] = fit(m.selection.Highlight(row, i), w)
+		if approval {
+			// Text around the prompt must not break into more rows and move it either.
+			shown[i] = narrow(shown[i], w, "")
+		}
 	}
 	p.paint(shown)
 	if m.hovered != "" && h >= 4 && f.Dialog == nil && page == nil {

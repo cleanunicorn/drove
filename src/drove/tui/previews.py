@@ -8,6 +8,7 @@ import os
 import re
 import stat as stat_mod
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +69,14 @@ _BLANK = re.compile(
     "\U00011d45\U00011d97\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
     "|(?<![\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u2bff\u3030\u303d\u3297\u3299"
     "\U0001f000-\U0001faff])(?<![#*0-9](?=\ufe0f\u20e3))\ufe0f"
+    # Skin tones and the sound marks of half-width kana. After anything else, each takes
+    # a cell or two on some terminals and none on others, so a wall of them moves the rest.
+    "|(?<![\u261d\u26f9\u270a-\u270d\U0001f300-\U0001f3fa\U0001f400-\U0001faff])"
+    "[\U0001f3fb-\U0001f3ff]"
+    "|(?<![\uff66-\uff9d])[\uff9e\uff9f]"
 )
+#: Accents one letter may carry. More are named, as they cover the lines above and below.
+_ACCENTS = 4
 
 
 def _code(char: str) -> str:
@@ -80,10 +88,13 @@ def visible(text: str) -> str:
 
     Long gaps are named instead of drawn, so they cannot push text out of view.
     """
-    shown = "".join(
-        char if char.isprintable() or char in "\n\t" else _code(char)
-        for char in _BLANK.sub(lambda blank: _code(blank[0]), text)
-    )
+    chars = []
+    accents = 0
+    for char in _BLANK.sub(lambda blank: _code(blank[0]), text):
+        accents = accents + 1 if unicodedata.category(char) in ("Mn", "Me") else 0
+        plain = (char.isprintable() or char in "\n\t") and accents <= _ACCENTS
+        chars.append(char if plain else _code(char))
+    shown = "".join(chars)
     shown = re.sub(
         r"⟨(U\+[0-9A-F]+)⟩(?:⟨\1⟩){3,}",
         lambda run: f"⟨{run[0].count('⟨')} × {run[1]}⟩",
@@ -95,15 +106,16 @@ def visible(text: str) -> str:
     )
 
 
-def _indent(text: str) -> str:
-    return text.replace("\n", "\n  ")
+def _mark_lines(text: str) -> str:
+    """Mark each further line, as the client only indents the rest of a wrapped one."""
+    return text.replace("\n", "\n┆ ")
 
 
 def _readable(value: Any) -> str:
     if isinstance(value, bool):
         return "yes" if value else "no"
     if isinstance(value, str):
-        return _indent(visible(value))
+        return _mark_lines(visible(value))
     return visible(json.dumps(value, ensure_ascii=False))
 
 
@@ -165,9 +177,8 @@ def approval_body(name: str, arguments: str, *, diff: str | None = None) -> str:
             lambda gap: f"⟨{len(gap[0])} space{'s' if len(gap[0]) > 1 else ''}⟩",
             command,
         )
-        # Mark each line, as the client only indents the rest of a wrapped one. Copied
-        # with a line and run, Bash's own "> " would empty a file.
-        lines.append("$ " + command.replace("\n", "\n┆ "))
+        # Bash's own "> " would empty a file when copied with a line and run.
+        lines.append("$ " + _mark_lines(command))
     elif diff is not None:
         shown = {"path", "content", "edits", "old_string", "new_string"}
     lines.extend(

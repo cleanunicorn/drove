@@ -26,9 +26,13 @@
   codebase** or **Search files** itself to choose otherwise. An approved exploration no
   longer reads outside the directory you approved.
 - Fixed approval prompts on short terminals that offered **y** without showing the command.
-- Marked each further line of a command with `┆` in approval prompts, so that a second
-  command cannot look like part of the first.
+- Marked each further line of a command or argument with `┆` in approval prompts, so
+  that a second command cannot look like part of the first.
+- Indented wrapped rows in approval prompts and marked with `↳` where a row continues
+  without a space, so that you can tell `rm -rf old /home` from `rm -rf old/home`.
 - Spelled out more invisible characters in approval prompts, such as blank letters.
+- Stopped a wall of emoji, accents or rare symbols from pushing the command out of an
+  approval prompt in terminals that draw them wider than usual.
 - Fixed the model being told that the interactive shell is busy after you typed something
   at its prompt and erased it. This needs Bash 4 or newer, which macOS does not include.
   Right after closing a pager with **q**, press **Enter** at the empty prompt instead.

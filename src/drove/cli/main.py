@@ -90,18 +90,12 @@ class _RootGroup(TyperGroup):
         module = importlib.import_module(module_name)
         target = getattr(module, attr_name)
         wrapper = typer.Typer(add_completion=False)
-
-        @wrapper.callback()
-        def _placeholder() -> None:
-            return None
-
         hidden = cmd_name in _HIDDEN_SUBCOMMANDS
         if is_group:
             wrapper.add_typer(target, name=cmd_name, hidden=hidden)
         else:
             wrapper.command(cmd_name, hidden=hidden)(target)
-        group = typer.main.get_command(wrapper)
-        assert isinstance(group, click.Group)
+        group = typer.main.get_group(wrapper)
         loaded = group.commands[cmd_name]
         self.commands[cmd_name] = loaded
         return loaded

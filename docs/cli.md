@@ -63,7 +63,9 @@ efficiency CPU cores, Apple Silicon Metal wired-memory ceiling or Linux
 NVIDIA CUDA / AMD ROCm VRAM), checks installed backends (`llama-server`,
 `mlx-lm`, `onnx-asr` execution providers, `uv`, `go` for `drove chat`, `ffmpeg`),
 and prints the active configuration including auto-tuned eviction limits and macOS
-`iogpu.wired_limit_mb` recommendations.
+`iogpu.wired_limit_mb` recommendations. Under **Backends**, **llama.cpp build**
+checks the tools needed to [compile a managed runtime](./runtimes.md) for the
+detected hardware. Missing build tools do not prevent using a prebuilt server.
 
 `drove tune` operates in three modes:
 

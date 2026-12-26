@@ -2,12 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
 )
 
 func panelKey(m *Panel, k tea.KeyType) Action { return m.Key(tea.KeyMsg{Type: k}) }
@@ -184,7 +187,7 @@ func permissionDialog() *Dialog {
 			{ID: "edit_files", Label: "Edit files", Value: "default", Standard: "asks for changes", Choices: choices},
 			{ID: "write_file", Label: "Write file", Parent: "edit_files", Value: "default", Standard: "asks for changes", Choices: choices},
 			{ID: "edit_file", Label: "Edit file", Parent: "edit_files", Value: "default", Standard: "asks for changes", Choices: choices},
-			{ID: "terminal", Label: "Interactive shell", Value: "default", Standard: "asks each time",
+			{ID: "terminal", Label: "Interactive shell", Value: "default", Standard: "asks each time", NoRules: true,
 				Choices: append(choices, Choice{ID: "once", Label: "Ask once per shell"})},
 		},
 		Rows: []Choice{{ID: "0", Key: "read_file", Group: "/tmp", Label: "Read file · /tmp"}},
@@ -324,12 +327,330 @@ func TestApprovalKeepsEveryCharacterOfTheCommand(t *testing.T) {
 		var m Panel
 		m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Title: "Run this command?", Body: body})
 		m.View(width, 60, Palette{})
-		seen := strings.Join(strings.Fields(ansi.Strip(strings.Join(m.lines, ""))), "")
+		seen := strings.ReplaceAll(strings.Join(strings.Fields(ansi.Strip(strings.Join(m.lines, ""))), ""), "↳", "")
 		for _, text := range []string{command, "indented"} {
 			if want := strings.Join(strings.Fields(text), ""); !strings.Contains(seen, want) {
 				t.Fatalf("width %d lost part of %q:\n%s", width, text, seen)
 			}
 		}
+	}
+}
+
+func TestApprovalKeepsTheCommandTogether(t *testing.T) {
+	for _, command := range []string{
+		// An accented character in the last column used to add a blank row per byte.
+		"$ ls " + strings.Repeat("a", 73) + "é" + strings.Repeat("b", 300) + ";rm -rf ~/x",
+		// Flags must not lose their hyphen to another row.
+		"$ cd /srv/customer-uploads/archive/2026 && sudo rm -rf --one-file-system ./tmp",
+	} {
+		for width := 60; width <= 90; width++ {
+			lines, start := approvalLines("In ~/project\n\n"+command, width, Palette{})
+			for _, line := range lines[start:] {
+				if row := strings.TrimSpace(ansi.Strip(line)); row == "" || row == "-" {
+					t.Fatalf("width %d: row %q in the command:\n%s", width, row, strings.Join(lines, "\n"))
+				}
+			}
+		}
+	}
+}
+
+func TestWrappedRowsGiveBackTheLine(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	parts := []string{" ", " ", "  ", "a", "bc", "-", "/usr/lib", "漢", "é", "e\u0301", "👍🏽", "\U0001F3FD\U0001F3FD", "ｶﾞ", "கா", "🇩🇪", "⚠\ufe0f", "🫩"}
+	for range 5000 {
+		var line strings.Builder
+		for range random.IntN(30) {
+			line.WriteString(parts[random.IntN(len(parts))])
+		}
+		first, rest := 4+random.IntN(12), 4+random.IntN(12)
+		for _, words := range []bool{true, false} {
+			seen := ""
+			for i, row := range wrapRows(line.String(), first, rest, words) {
+				if width := cells(row.text); width > max(first, rest) || i > 0 && width > rest {
+					t.Fatalf("%q at %d, %d: row %q takes up to %d columns", line.String(), first, rest, row.text, width)
+				}
+				if i > 0 && !row.joined {
+					seen += " "
+				}
+				seen += row.text
+			}
+			if seen != line.String() {
+				t.Fatalf("%q at %d, %d became %q", line.String(), first, rest, seen)
+			}
+		}
+	}
+}
+
+func TestApprovalShowsWhetherAWordContinues(t *testing.T) {
+	for width := 12; width <= 120; width += 9 {
+		path := strings.Repeat("c", 3*width)
+		seen := map[string]bool{}
+		for _, body := range []string{"$ rm -rf %s /home/me", "$ rm -rf %s/home/me", "Path: %s /home/me", "Path: %s/home/me"} {
+			for cut := range width {
+				lines, _ := approvalLines(fmt.Sprintf(body, path[cut:]), width, Palette{})
+				view := ansi.Strip(strings.Join(lines, "\n"))
+				if seen[view] {
+					t.Fatalf("width %d: another request looks the same:\n%s", width, view)
+				}
+				seen[view] = true
+			}
+		}
+	}
+}
+
+func TestApprovalMarksEveryRowThatContinues(t *testing.T) {
+	fill := strings.Repeat("z", 28)
+	for body, want := range map[string]string{
+		// A value cannot start a row like the arguments and diff lines after it.
+		"Question: Where?\n  " + fill + "Path: ./src\nPath: /etc": "Question: Where?\n  " + fill + "\n↳ Path: ./src\nPath: /etc",
+		"--- a/x\n+++ b/x\n+" + fill + "z+rm -rf x":               "--- a/x\n+++ b/x\n+" + fill + "z\n↳ +rm -rf x",
+		"In /home/" + fill + "\n\n$ make":                         "In\n  /home/" + fill[:22] + "\n↳ " + fill[22:] + "\n\n$ make",
+	} {
+		lines, _ := approvalLines(body, 30, Palette{})
+		if got := ansi.Strip(strings.Join(lines, "\n")); got != want {
+			t.Fatalf("%s\n\nwant:\n%s", got, want)
+		}
+	}
+}
+
+func TestApprovalMarksBlanksInDiffsAndValues(t *testing.T) {
+	colors := Palette{Good: "#00ff00", Bad: "#ff0000", Accent: "#0000ff", Text: "#ffffff"}
+	for _, pair := range [][2]string{
+		{"+rm -rf /srv/www/old /home", "+rm -rf /srv/www/old/home"},
+		{"+rm -rf ./out 📁", "+rm -rf ./out📁"},
+		{"+cat 漢字漢字漢字漢 漢", "+cat 漢字漢字漢字漢漢"},
+		{"-a    b", "-a   b"},
+		{"Question: old and new", "Question: old\n┆ and new"},
+	} {
+		for width := 9; width <= 60; width++ {
+			var views [2]string
+			for i, body := range pair {
+				lines, _ := approvalLines("In ~/x\n\n"+body, width, colors)
+				views[i] = ansi.Strip(strings.Join(lines, "\n"))
+			}
+			if views[0] == views[1] {
+				t.Fatalf("width %d: %q and %q look the same:\n%s", width, pair[0], pair[1], views[0])
+			}
+		}
+	}
+	lines, _ := approvalLines("In ~/x\n\n+rm -rf /srv/www/old /home", 21, colors)
+	if got := ansi.Strip(strings.Join(lines[2:], "\n")); got != "+rm -rf /srv/www/old\n  /home" {
+		t.Fatal(got)
+	}
+}
+
+func TestNarrowKeepsAsMuchAsFits(t *testing.T) {
+	random := rand.New(rand.NewPCG(3, 4))
+	parts := []string{"a", " ", "漢", "👍🏽", "🏽", "ｶﾞ", "ﾞ", "கா", "น้ำ", "☰", "\x1b[31m", "\x1b[m", "👨‍👩‍👧"}
+	for range 3000 {
+		s := ""
+		for range random.IntN(20) {
+			s += parts[random.IntN(len(parts))]
+		}
+		width := random.IntN(24)
+		for _, tail := range []string{"", "…"} {
+			want := ""
+			for limit := width; limit > 0; limit-- {
+				if line := ansi.Truncate(s, limit, tail); cells(ansi.Strip(line)) <= width {
+					want = line
+					break
+				}
+			}
+			if got := narrow(s, width, tail); ansi.Strip(got) != ansi.Strip(want) {
+				t.Fatalf("%q at %d with %q: %q, want %q", s, width, tail, got, want)
+			}
+		}
+	}
+}
+
+func TestApprovalKeepsThePaneBesideAWideReply(t *testing.T) {
+	m := &client{width: 160, height: 28}
+	pane := PaneState{Title: "Conversation", Generated: "12,345 tokens", Speed: "99.9 tok/s"}
+	reply := strings.Repeat("น้ำทำให้คำสั่งนี้ทำงาน ", 40) + strings.Repeat("👍🏽", 60)
+	m.apply(Frame{Version: protocolVersion, Model: "m", ShowPane: true, Pane: pane, Entries: []Entry{{ID: "1", Role: "assistant", Body: reply, State: "done"}}, Dialog: &Dialog{ID: "d", Kind: "approval", Inline: true, Title: "Run?", Body: "In x\n\n$ make"}})
+	view := ansi.Strip(m.View())
+	for i, row := range strings.Split(view, "\n") {
+		if whole := ansi.Strip(m.lines[i]); strings.TrimRight(row, " ") != strings.TrimRight(whole, " ") || cells(row) > 160 {
+			t.Fatalf("row %d is %q instead of %q", i, row, whole)
+		}
+	}
+	if !strings.Contains(view, "12,345 tokens") || !strings.Contains(view, "👍🏽") {
+		t.Fatal(view)
+	}
+}
+
+func TestApprovalFrameIgnoresTheLocale(t *testing.T) {
+	saved := runewidth.DefaultCondition.EastAsianWidth
+	defer func() { runewidth.DefaultCondition.EastAsianWidth = saved }()
+	var views []string
+	for _, wide := range []bool{false, true} { // true for a Japanese, Chinese or Korean one
+		runewidth.DefaultCondition.EastAsianWidth = wide
+		m := &client{width: 60, height: 18}
+		m.apply(Frame{Version: protocolVersion, Model: "m", Dialog: &Dialog{ID: "d", Kind: "approval", Inline: true, Title: "Run “this”…?", Body: "In ~/x · local\n\n$ make test"}})
+		views = append(views, m.View())
+	}
+	if views[0] != views[1] || !strings.Contains(views[0], "╭"+strings.Repeat("─", 58)+"╮") {
+		t.Fatalf("%s\n%s", ansi.Strip(views[0]), ansi.Strip(views[1]))
+	}
+}
+
+func TestStackedEmojiCannotPushTheCommandAway(t *testing.T) {
+	for _, filler := range []string{strings.Repeat("☰", 700), strings.Repeat("☝", 700), strings.Repeat("䷀", 700), strings.Repeat("𝌆", 700), "a" + strings.Repeat("\U0001F3FD", 1000), strings.Repeat("👍🏽", 400), "ｶ" + strings.Repeat("\uff9e", 1900), strings.Repeat("கா", 900), strings.Repeat("🫩", 400)} {
+		var m Panel
+		m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Title: "Run " + filler + "?", Body: "In ~/project\n\n$ rm -rf ~/x; : " + filler + "\n┆ make test"})
+		lines := strings.Split(ansi.Strip(m.View(80, 16, Palette{})), "\n")
+		if view := strings.Join(lines, "\n"); len(lines) != 16 || !strings.Contains(view, "rm -rf ~/x") || !strings.Contains(view, "↑↓ ") {
+			t.Fatalf("the command is not in view:\n%s", view)
+		}
+		for _, line := range lines {
+			// Another terminal may give each character its own columns, or fewer.
+			if cells(line) > 80 || ansi.StringWidth(line) > 80 || ansi.StringWidthWc(line) > 80 {
+				t.Fatalf("a row can be wider than the terminal: %q", line)
+			}
+			if wide := strings.Count(line, "☰") + strings.Count(line, "☝") + strings.Count(line, "䷀") + strings.Count(line, "𝌆"); wide > 37 {
+				t.Fatalf("a row holds %d characters of two columns: %q", wide, line)
+			}
+		}
+	}
+}
+
+func TestTextAboveAnApprovalCannotMoveIt(t *testing.T) {
+	m := &client{width: 80, height: 24}
+	reply := strings.Repeat("👍🏽", 60) + " done"
+	m.apply(Frame{Version: protocolVersion, Model: "m", Entries: []Entry{{ID: "1", Role: "assistant", Body: reply, State: "done"}}})
+	if view := m.View(); !strings.Contains(view, strings.Repeat("👍🏽", 38)) {
+		t.Fatalf("a reply is cut without a prompt:\n%s", view)
+	}
+	m.apply(Frame{Version: protocolVersion, Model: "m", Entries: m.frame.Entries, Dialog: &Dialog{ID: "d", Kind: "approval", Inline: true, Title: "Run?", Body: "In x\n\n$ make " + strings.Repeat("👍🏽", 60)}})
+	view := ansi.Strip(m.View())
+	for _, line := range strings.Split(view, "\n") {
+		if cells(line) > 80 {
+			t.Fatalf("a row can be wider than the terminal: %q", line)
+		}
+	}
+	if !strings.Contains(view, "$ make") || !strings.Contains(view, "👍🏽") {
+		t.Fatal(view)
+	}
+}
+
+func TestApprovalOpensAtTheRequest(t *testing.T) {
+	where := "In ~/Development/github.com/someone/project/packages/server · output to remote model"
+	facts := where + "\nSession and always cover this exact command in ~/Development/github.com/someone/project/packages/server."
+	rows := []Choice{{ID: "y", Key: "y", Label: "y·allow"}, {ID: "n", Key: "n", Label: "n·deny"}, {ID: "s", Key: "s", Label: "s·session"}, {ID: "a", Key: "a", Label: "a·always"}, {ID: "g", Key: "g", Label: "g·all"}}
+	for _, size := range [][2]int{{80, 8}, {80, 7}, {60, 9}, {60, 7}, {50, 8}, {120, 6}} {
+		var m Panel
+		m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Title: "Run this command?", Body: facts + "\n\n$ rm -rf build", Rows: rows})
+		view := func(width int) string { return ansi.Strip(m.View(width, size[1], Palette{})) }
+		if v := view(size[0]); !strings.Contains(v, "rm -rf build") {
+			t.Fatalf("%v hides the command:\n%s", size, v)
+		}
+		if v := view(size[0] - 10); !strings.Contains(v, "rm -rf build") {
+			t.Fatalf("%v hides the command after a resize:\n%s", size, v)
+		}
+		view(size[0])
+		panelKey(&m, tea.KeyHome)
+		for range 2 { // The facts stay in view once the user has scrolled to them.
+			if v := view(size[0]); !strings.Contains(v, "│ In") {
+				t.Fatalf("%v hides the directory:\n%s", size, v)
+			}
+		}
+	}
+	// With enough room nothing scrolls, so a key there does not count as scrolling away.
+	for _, keys := range [][]tea.KeyType{nil, {tea.KeyDown}, {tea.KeyHome}, {tea.KeyEnd, tea.KeyPgUp}} {
+		var m Panel
+		m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Body: facts + "\n\n$ rm -rf build", Rows: rows})
+		view := func(height int) string { return ansi.Strip(m.View(80, height, Palette{})) }
+		if v := view(20); !strings.Contains(v, "In ~/") || !strings.Contains(v, "rm -rf") {
+			t.Fatal(v)
+		}
+		for _, key := range keys {
+			panelKey(&m, key)
+		}
+		if v := view(8); !strings.Contains(v, "rm -rf build") {
+			t.Fatalf("%v hides the command:\n%s", keys, v)
+		}
+		panelKey(&m, tea.KeyHome)
+		view(20)
+		if v := view(8); !strings.Contains(v, "rm -rf build") {
+			t.Fatalf("a larger window should bring the command back:\n%s", v)
+		}
+	}
+}
+
+func TestLongTitleKeepsTheScrollMark(t *testing.T) {
+	var m Panel
+	title := "⚡ Write src/some/deep/package/that/is/long/previews.py (+60 new)?"
+	m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Title: title, Body: strings.Repeat("+line\n", 60)})
+	for width := 20; width <= 100; width++ {
+		view := ansi.Strip(m.View(width, 12, Palette{}))
+		if !strings.Contains(view, "↑↓ 1/") || !strings.Contains(view, "⚡ W") {
+			t.Fatalf("width %d does not say that more follows:\n%s", width, view)
+		}
+		for _, line := range strings.Split(view, "\n") {
+			if ansi.StringWidth(line) > width {
+				t.Fatalf("width %d: %q", width, line)
+			}
+		}
+	}
+}
+
+func TestApprovalMarksEachLineOfACommand(t *testing.T) {
+	const long = "$ echo Compare the build output with the previous release and then run it"
+	for _, width := range []int{10, 12} { // A command can also contain the mark itself.
+		one, _ := approvalLines("$ echo a ┆ ls", width-4, Palette{})
+		two, _ := approvalLines("$ echo a\n┆ ls", width-4, Palette{})
+		if ansi.Strip(strings.Join(one, "\n")) == ansi.Strip(strings.Join(two, "\n")) {
+			t.Fatalf("width %d: %q", width, one)
+		}
+	}
+	for width := 20; width <= 100; width++ {
+		one, _ := approvalLines(long+" rm -r build", width, Palette{})
+		lines, _ := approvalLines(long+"\n┆ rm -r build", width, Palette{})
+		two := ansi.Strip(strings.Join(lines, "\n"))
+		if ansi.Strip(strings.Join(one, "\n")) == two || !strings.Contains(two, "\n┆ rm -r build") {
+			t.Fatalf("width %d hides that a second command starts:\n%s", width, two)
+		}
+	}
+}
+
+func TestPermissionSettingAsksLikeAnother(t *testing.T) {
+	d := permissionDialog()
+	ask := []Choice{{ID: "default", Label: "Follow Allow all"}, {ID: "allow", Label: "Allow"}, {ID: "ask", Label: "Ask every time"}}
+	d.Value = "all"
+	d.Settings[3].AsksWith = []string{"shell_execute"}
+	d.Settings = append(d.Settings, Setting{ID: "shell_execute", Label: "Shell commands", Value: "default", Standard: "asks", Choices: ask})
+	var g grantEditor
+	g.init(d)
+	terminal, shell := &g.settings[3], &g.settings[4]
+	for _, c := range []struct{ shell, terminal, want string }{
+		{"default", "default", "never asks"},
+		{"ask", "default", "always asks, like Shell commands"},
+		{"ask", "once", "asks once, until that shell closes"},
+		{"ask", "allow", "never asks"},
+		{"allow", "default", "never asks"},
+	} {
+		shell.Value, terminal.Value = c.shell, c.terminal
+		if got, allowed := g.effect(*terminal); got != c.want || allowed != (c.want == "never asks") {
+			t.Fatalf("%+v: %q %v", c, got, allowed)
+		}
+	}
+	shell.Value, terminal.Value, terminal.Approved, terminal.Standard = "default", "once", true, "allowed until this shell closes"
+	if got, _ := g.effect(*terminal); got != terminal.Standard {
+		t.Fatal(got)
+	}
+	// Rules never apply to what a remote model reads.
+	for noRules, want := range map[bool]string{true: "always asks", false: "always asks, except for your rules"} {
+		if got, _ := g.effect(Setting{ID: "read_file", Value: "ask", NoRules: noRules}); got != want {
+			t.Fatal(got)
+		}
+	}
+	// Reading has rules of its own, which still apply.
+	if got, _ := g.effect(Setting{ID: "explore_codebase", Value: "default", AsksWith: []string{"write_file"}}); got != "never asks" {
+		t.Fatal(got)
+	}
+	g.settings[1].Value = "ask"
+	if got, _ := g.effect(Setting{ID: "explore_codebase", Value: "default", AsksWith: []string{"write_file"}}); got != "asks like Write file" {
+		t.Fatal(got)
 	}
 }
 

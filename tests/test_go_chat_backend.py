@@ -916,6 +916,11 @@ async def test_shell_requests_run_without_asking(reusing, options):
             {"allow_all": True, "tool_permissions": {"terminal": "ask"}},
             ["allow-once", "deny-once"],
         ),
+        # Or the model could get around a denied command by asking for this shell.
+        (
+            {"allow_all": True, "tool_permissions": {"shell_execute": "ask"}},
+            ["allow-once", "deny-once"],
+        ),
     ],
 )
 async def test_shell_requests_offer_only_choices_that_last(reusing, options, offered):
@@ -936,6 +941,8 @@ async def test_shell_approval_lasts_until_the_shell_closes_or_permissions_say_as
         assert (await submit(chat, "again"))["Dialog"] is None and ran(chat)
 
         editor = await open_dialog(chat, "/permissions", "permissions")
+        terminal = next(row for row in editor["Settings"] if row["ID"] == "terminal")
+        assert terminal["Standard"] == "allowed until this shell closes" and terminal["Approved"]
         ask = json.dumps({"access": {"terminal": "ask"}})
         await answer(chat, editor, "apply", "rules", ask)
         await answer(chat, await open_dialog(chat, "go", "approval"), "deny-once")
@@ -967,6 +974,36 @@ async def test_pending_approval_cannot_run_in_a_replacement_shell(reusing, monke
         await idle(chat)
         assert "shell changed after approval" in chat._history[-2]["content"]
         assert not chat.shell.trusted
+
+
+@pytest.mark.parametrize(
+    ("options", "long", "during", "after"),
+    [
+        ({}, True, ["shell"], []),
+        ({}, False, [], ["approval"]),
+        ({"allow_all": True}, True, ["shell"], []),
+    ],
+    ids=["long-reply", "becomes-long", "allowed"],
+)
+async def test_shell_request_during_a_visit_signals_once(
+    reusing, monkeypatch, options, long, during, after
+):
+    async with reusing(**options) as chat:
+        sent = []
+        monkeypatch.setattr(chat, "_notify", sent.append)
+        monkeypatch.setattr(chat, "_turn_ran_long", lambda turn, now: long)
+        async with chat.shell._using:  # The user is in the shell.
+            await chat.handle({"Kind": "submit", "Value": "go"})
+            await until(lambda: chat.shell._using._waiters)
+            assert sent == during
+            sent.clear()
+            long = True
+        if not options:
+            await until(lambda: chat.dialogs)
+            assert sent == after
+            await answer(chat, chat.frame()["Dialog"], "deny-once")
+        await idle(chat)
+        assert sent == [*after, "done"]
 
 
 async def test_allow_all_from_a_shell_request_covers_the_next_one(reusing):

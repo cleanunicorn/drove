@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from drove.chat_models import CatalogError, ChatModel
 from drove.cli.main import app
+from drove.tool_policy import decide
 from drove.tui.go_client import GoChat
 
 
@@ -273,6 +274,16 @@ def test_chat_permissions_setting_needs_no_flag(
     chat = go_chat("chat", "specific")
     assert chat._policy_context().allow_all is expected
     assert not chat._skip_permissions
+
+
+def test_saved_tool_permissions_reach_the_chat(go_chat, tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'chat_permissions = "allow-all"\n[chat_tool_permissions]\nwrite_file = "ask"\n'
+    )
+    policy = go_chat("--config", str(config), "chat", "specific")._policy_context()
+    assert policy.allow_all and policy.access == {"write_file": "ask"}
+    assert decide("write_file", '{"path": "a", "content": "x"}', policy).prompt
 
 
 @pytest.mark.parametrize("force_terminal", [False, True])

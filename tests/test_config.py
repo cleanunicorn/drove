@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import os
+import resource
+import struct
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import get_args
+from unittest.mock import Mock
 
 import pytest
 import tomli_w
@@ -13,6 +21,7 @@ from drove.config import (
     ChatAccess,
     ChatPermissionSetting,
     ConfigError,
+    _write_config_file,
     load_config,
     parse_size,
     resolve_config_path,
@@ -519,6 +528,176 @@ def test_disabling_allow_all_saves_the_switch_and_exceptions_together(tmp_path, 
     monkeypatch.setattr("drove.config._write_config_file", lambda data, path: writes.append(data))
     save_chat_permissions(False, {}, cfg_file)
     assert writes == [{"chat_permissions": "ask", "chat_tool_permissions": {}}]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_failed_write_keeps_the_config(tmp_path, linked) -> None:
+    cfg_file = target = tmp_path / "config.toml"
+    if linked:
+        target = tmp_path / "dotfiles.toml"
+        cfg_file.symlink_to(target)
+    save_chat_permissions(True, {"shell_execute": "ask"}, cfg_file)
+    target.chmod(0o600)
+    before = target.read_bytes()
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(before) // 2, limits[1]))
+    try:
+        with pytest.raises(OSError):
+            set_config_value("listen_port", "7000", cfg_file)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert target.read_bytes() == before
+    set_config_value("listen_port", "7000", cfg_file)
+    assert load_config(cfg_file).listen_port == 7000
+    assert cfg_file.is_symlink() == linked and target.stat().st_mode & 0o777 == 0o600
+    assert {path.name for path in tmp_path.iterdir()} == {cfg_file.name, target.name}
+
+
+@pytest.mark.parametrize(
+    ("error", "saved"),
+    [(errno.EBUSY, True), (errno.EACCES, True), (errno.ENOSPC, False)],
+    ids=["mounted-file", "read-only-directory", "full-disk"],
+)
+def test_config_that_cannot_be_replaced_is_written_in_place(
+    tmp_path, monkeypatch, error, saved
+) -> None:
+    cfg_file = tmp_path / "config.toml"
+    set_config_value("listen_port", "7000", cfg_file)
+    monkeypatch.setattr("drove.atomic_write.os.replace", Mock(side_effect=OSError(error, "no")))
+    with contextlib.nullcontext() if saved else pytest.raises(OSError):
+        set_config_value("listen_port", "7001", cfg_file)
+    assert load_config(cfg_file).listen_port == (7001 if saved else 7000)
+    assert list(tmp_path.iterdir()) == [cfg_file]
+
+
+@pytest.mark.parametrize("why", ["hard-link", "other-owner"])
+def test_config_that_a_new_file_would_change_is_written_in_place(tmp_path, monkeypatch, why):
+    cfg_file = tmp_path / "config.toml"
+    set_config_value("listen_port", "7000", cfg_file)
+    before = cfg_file.stat().st_ino
+    if why == "hard-link":
+        os.link(cfg_file, tmp_path / "second-name.toml")
+    else:  # For example root, saving the config of the user it acts for.
+        monkeypatch.setattr("drove.config.os.geteuid", lambda: cfg_file.stat().st_uid + 1)
+    set_config_value("listen_port", "7001", cfg_file)
+    assert load_config(cfg_file).listen_port == 7001 and cfg_file.stat().st_ino == before
+
+
+def test_config_in_a_shared_directory_survives_a_failed_write(tmp_path, monkeypatch) -> None:
+    # New files take the group of a setgid directory, so replacing one keeps its group.
+    cfg_file = tmp_path / "config.toml"
+    monkeypatch.setattr("drove.config.os.getegid", lambda: tmp_path.stat().st_gid + 1)
+    tmp_path.chmod(0o2755)
+    set_config_value("listen_port", "7000", cfg_file)
+    before = cfg_file.stat().st_ino
+    set_config_value("listen_port", "7001", cfg_file)
+    assert cfg_file.stat().st_ino != before
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux attributes")
+@pytest.mark.parametrize("folder", [False, True], ids=["file", "folder"])
+def test_config_with_an_acl_is_written_in_place(tmp_path, folder) -> None:
+    # The owner, another user and nobody else, as setfacl would store it.
+    entries = [(1, 6, -1), (2, 6, 65534), (4, 0, -1), (16, 6, -1), (32, 0, -1)]
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *entry) for entry in entries)
+    cfg_file = tmp_path / "config.toml"
+    set_config_value("listen_port", "7000", cfg_file)
+    path, name = (tmp_path, "default") if folder else (cfg_file, "access")
+    try:
+        os.setxattr(path, f"system.posix_acl_{name}", acl)
+    except OSError:
+        pytest.skip("this filesystem has no ACLs")
+    before = os.listxattr(cfg_file), cfg_file.stat().st_ino
+    set_config_value("listen_port", "7001", cfg_file)
+    assert (os.listxattr(cfg_file), cfg_file.stat().st_ino) == before
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux attributes")
+def test_labelled_config_survives_a_failed_write(tmp_path, monkeypatch) -> None:
+    # SELinux labels every file, and labels a new one by its directory.
+    cfg_file = tmp_path / "config.toml"
+    monkeypatch.setattr("drove.config.os.listxattr", lambda path: ["security.selinux"])
+    set_config_value("listen_port", "7000", cfg_file)
+    before = cfg_file.stat().st_ino
+    set_config_value("listen_port", "7001", cfg_file)
+    assert cfg_file.stat().st_ino != before
+
+
+def test_failed_migration_leaves_no_partial_config(tmp_path, monkeypatch) -> None:
+    old, new = tmp_path / "old.toml", tmp_path / "new.toml"
+    old.write_text('listen_port = 7000\nmodels_dir = "/data/models"\n')
+    monkeypatch.setattr("drove.config.LEGACY_CONFIG_PATH", old)
+    monkeypatch.setattr("drove.config.DEFAULT_CONFIG_PATH", new)
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (19, limits[1]))
+    try:
+        with pytest.raises(OSError):
+            load_config(new)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert not new.exists()
+    assert load_config(new).models_dir == Path("/data/models")  # The next run tries again.
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_config_that_is_not_a_file_is_never_replaced(tmp_path, linked) -> None:
+    # As root, a new file in place of /dev/null would break the whole system.
+    device = path = tmp_path / "null"
+    os.mkfifo(device)
+    if linked:
+        path = tmp_path / "config.toml"
+        path.symlink_to(device)
+    reader = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        _write_config_file({"listen_port": 7000}, path)
+        assert os.read(reader, 100) == b"listen_port = 7000\n"
+    finally:
+        os.close(reader)
+    assert device.is_fifo()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+def test_config_can_be_written_to_a_pipe() -> None:
+    reader, writer = os.pipe()
+    try:
+        _write_config_file({"listen_port": 7000}, Path(f"/proc/self/fd/{writer}"))
+        assert os.read(reader, 100) == b"listen_port = 7000\n"
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+def test_paths_survive_migration_and_saving_in_any_locale(tmp_path) -> None:
+    old = tmp_path / ".config/vllama/config.toml"
+    old.parent.mkdir(parents=True)
+    old.write_bytes('models_dir = "/data/modèles"\n'.encode())
+    code = (
+        "from drove.config import load_config, set_config_value; load_config();"
+        "set_config_value('listen_port', '7000'); print(ascii(str(load_config().models_dir)))"
+    )
+    # Python then reads text as ASCII unless told otherwise.
+    env = {"HOME": str(tmp_path), "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert done.stdout.splitlines()[-1:] == ["'/data/mod\\xe8les'"], done.stderr
+    assert "modèles".encode() in (tmp_path / ".config/drove/config.toml").read_bytes()
+
+
+def test_failed_config_write_names_the_config(tmp_path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.symlink_to(tmp_path / "missing" / "dotfiles.toml")
+    with pytest.raises(FileNotFoundError) as caught:
+        set_config_value("listen_port", "7000", cfg_file)
+    assert caught.value.filename == str(tmp_path / "missing" / "dotfiles.toml")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write to any file")
+def test_read_only_config_is_left_alone(tmp_path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    set_config_value("listen_port", "7000", cfg_file)
+    cfg_file.chmod(0o444)
+    with pytest.raises(PermissionError):
+        set_config_value("listen_port", "7001", cfg_file)
+    assert load_config(cfg_file).listen_port == 7000
 
 
 def test_chat_permission_settings_match_the_policy() -> None:

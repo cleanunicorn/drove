@@ -15,8 +15,13 @@ including when you use a remote endpoint.
 ## Tool approvals
 
 Review the command, path or URL in the prompt above the composer. Scroll
-to see the full request. Drove spells out characters that can hide or
-reorder text and labels long gaps, for example `⟨U+202E⟩` and `⟨500 spaces⟩`.
+to see the full request. On a short terminal, the prompt opens at the command
+or diff. Scroll up for the directory and what a grant covers. A `┆` marks each
+further line of a command or argument. Rows that continue a long line are
+indented. A `↳` there means that nothing is left out at the break. Without it,
+the line has one more space there. Drove spells out characters that can hide,
+move or reorder text and labels long gaps, for example `⟨U+202E⟩`,
+`⟨900 × U+2800⟩` and `⟨500 spaces⟩`.
 
 For `write_file` and `edit_file`, the prompt shows the full unified diff
 against a regular UTF-8 file of up to 256 KiB in the workspace. If Drove
@@ -83,7 +88,12 @@ grant takes priority, followed by the tool setting, its category and finally
   remote endpoints. For web pages it includes private addresses.
 - **Ask every time** requests approval even with **Allow all** or for local
   workspace reads, unless a matching grant already permits the call.
-  **Ask once per shell** grants access until that interactive shell closes.
+  For **Shell commands** it also covers the interactive shell. For **Read
+  file** it also covers **Search files**, which can show lines of a file.
+  For **Read file**, **List files** or **Search files** it covers **Explore
+  codebase**. Change those settings themselves to choose otherwise. Approving
+  `explore_codebase` for a directory then keeps its reads inside it.
+- **Ask once per shell** grants access until that interactive shell closes.
 - Press **n** to add a rule or **Enter** on a rule to edit it. Use **Tab**
   or **Shift+Tab** to choose a tool. Type a directory, exact command in the
   chat directory, or HTTP(S) origin. For `fetch_url`, **Ctrl+T** toggles
@@ -113,6 +123,7 @@ terminal = "once"
 Use `read_files` or `edit_files` for a file category, or name one of its
 tools from the table above. The other keys are `shell_execute` for ordinary
 commands, `terminal` for interactive Bash and `fetch_url` for web requests.
+With `shell_execute = "ask"`, `terminal` asks too unless you set it.
 The values are `allow` and `ask`. Only `terminal` also accepts `once`. Omit
 a key to inherit its category or **Allow all**.
 
@@ -354,14 +365,16 @@ finish before `/new`, `/clear`, `/undo` or switching conversations.
 
 In interactive `drove chat` on Linux or macOS, press **Ctrl+]** or type
 `/shell` to open Bash in the chat's working directory. It starts without
-profile or rc files and with Bash history disabled.
+profile or rc files. Bash keeps no command history, so **Up** recalls nothing.
 
 **Ctrl+]** switches between Bash and chat even while a program runs or the
 model replies. Close any open chat prompt first. Programs keep running in
 the shell. When you return, Drove replays up to 256 KiB of missed output
-and full-screen programs repaint. If an approval arrives while you're in
-Bash, Drove can ring the bell according to `chat_notify`. Shell programs
-never receive **Ctrl+]**. In Vim, use `g]` or `:tag` instead.
+and full-screen programs repaint. Output that your background jobs print
+while the model runs a reuse command is not replayed. If a request needs your
+approval or this shell while you're in Bash, Drove can ring the bell according
+to `chat_notify`. Shell programs never receive **Ctrl+]**. In Vim, use `g]`
+or `:tag` instead.
 
 To end the session, type `exit` and press **Ctrl+]** when prompted, or use
 `/shell close` in chat. Quitting, changing conversations, forking or undoing
@@ -395,8 +408,12 @@ The model can request two modes of `shell_execute` in this shell.
   reuse command or hitting its timeout closes the shell.
 
 The model cannot use a shell with a running program or a partially typed
-command. Finish it yourself first. Both modes use the shell's current
-directory. For an existing shell, the approval
+command. Finish it yourself first. If Drove still says that the shell is busy
+at an empty prompt, press **Enter** there. This can happen after **Tab**
+completion, after you move the cursor in a line or use an **Alt** key, after you
+erase text that you typed while a command was running, and after any key in vi mode
+or in the Bash 3.2 that macOS includes.
+Both modes use the shell's current directory. For an existing shell, the approval
 shows that directory locally. Both modes reject `workdir` and `"background": true`.
 When Bash or its replacement exits, Drove stops jobs in that terminal session,
 including jobs started with `&`. A program that starts a separate session can

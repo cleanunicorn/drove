@@ -204,6 +204,12 @@ async def test_session_picker_guards_active_and_stale_rows_and_preserves_rename(
             "Fetch this page?",
             '"url: https://docs.python.org\\nformat": x\nURL: https://evil.example',
         ),
+        (
+            "read_file",
+            {"Path": "README.md", "path": "/etc/passwd"},
+            "Read this file?",
+            '"Path": README.md\nPath: /etc/passwd',
+        ),
     ],
 )
 def test_approval_shows_words_instead_of_json(name, args, title, body):

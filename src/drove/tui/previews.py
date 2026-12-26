@@ -134,7 +134,7 @@ def _argument_name(key: str) -> str:
     """*key* for a prompt, quoted if it could pass for another argument or a line of a diff."""
     if key == "url":
         return "URL"
-    if key.isidentifier():
+    if key.isidentifier() and key == key.lower():
         return visible(key).replace("_", " ").capitalize()
     return visible(json.dumps(key, ensure_ascii=False))
 

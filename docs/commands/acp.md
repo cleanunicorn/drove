@@ -93,9 +93,14 @@ The aliases `/status`, `/perms`, `/think`, `/name` and `/h` also work.
 `/?` reaches the model as text. Use a second slash to send a literal command,
 for example `//info`.
 
-Auto-compaction and per-model reasoning choices share the terminal chat
-configuration. Turning thinking off suppresses the effort setting until
-thinking is enabled again. The client controls how visible thoughts are folded.
+ACP shares the terminal's [automatic compaction](./chat-controls.md#automatic-compaction)
+settings. If an overflow summary fails, Drove tries to shorten older tool
+results before retrying. An unresolved context overflow returns the
+`max_tokens` stop reason.
+
+Per-model reasoning settings also apply in both clients. Turning thinking
+off suppresses the effort setting until thinking is enabled again. The
+client controls how visible thoughts are folded.
 
 Drove discovers user commands in `commands/*.md` and skills in
 `skills/<name>/SKILL.md` beside the config file. Project commands under

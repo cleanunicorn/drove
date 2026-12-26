@@ -691,6 +691,56 @@ def test_headless_compacts_and_resends_an_overflowing_request(tmp_path: Path) ->
     assert events[-1]["reply"] == "done"
 
 
+@pytest.mark.parametrize("earlier_failure", [False, True])
+def test_headless_overflow_drops_old_outputs_then_resumes_threshold_checks(
+    tmp_path: Path, earlier_failure: bool
+) -> None:
+    from drove.compaction import TOOL_OUTPUT_DROPPED
+    from drove.tui.stream import ContextOverflowError
+
+    high = {"prompt_tokens": 890, "completion_tokens": 10}
+    stream = FakeStream(
+        _tool("c1", {}),
+        _tool("c2", {}),
+        _tool("c3", high if earlier_failure else {}),
+        *([_text()] if earlier_failure else []),
+        ContextOverflowError("too long"),
+        _text(),  # The forced summary is empty.
+        _tool("c4", high),
+        _text("gist"),  # The next tool batch reaches the normal threshold.
+        _text("done"),
+    )
+    code, events, stderr = _compacting_run(tmp_path, stream)
+    assert code == 0 and events[-1]["reply"] == "done"
+    assert "Auto-compaction is off" not in stderr
+    assert stderr.count("Threshold checks are paused") == int(earlier_failure)
+    assert [e["messages"] for e in events if e["type"] == "compaction"] == [1, 7]
+    resent = [m for m in stream.requests[-3] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in resent] == ["c1", "c2", "c3"]
+    assert [m["content"] for m in resent] == [TOOL_OUTPUT_DROPPED, "r" * 4000, "r" * 4000]
+    session = latest_session(tmp_path / "sessions", "m")
+    assert session is not None
+    assert [record["kind"] for record in session.compactions] == ["tools", "summary"]
+    assert session.compactions[0]["messages"][0]["content"] == "r" * 4000
+
+
+def test_headless_overflow_fallback_retries_only_once(tmp_path: Path) -> None:
+    from drove.tui.stream import ContextOverflowError
+
+    stream = FakeStream(
+        _tool("c1", {}),
+        _tool("c2", {}),
+        _tool("c3", {}),
+        ContextOverflowError("too long"),
+        ContextOverflowError("summary too long"),
+        ContextOverflowError("still too long"),
+    )
+    code, events, stderr = _compacting_run(tmp_path, stream)
+    assert code == 1 and "still too long" in stderr
+    assert len(stream.requests) == 6
+    assert [e["messages"] for e in events if e["type"] == "compaction"] == [1]
+
+
 def test_headless_overflow_without_auto_compaction_fails(tmp_path: Path) -> None:
     from drove.tui.stream import ContextOverflowError
 
@@ -713,7 +763,7 @@ def test_headless_failed_summary_is_not_retried(tmp_path: Path) -> None:
     code, events, stderr = _compacting_run(tmp_path, stream)
     assert code == 0
     assert stderr.count("Could not compact") == 1
-    assert "Auto-compaction is off for the rest of this run." in stderr
+    assert "Threshold checks are paused" in stderr
     assert events[-1]["reply"] == "done"
 
 

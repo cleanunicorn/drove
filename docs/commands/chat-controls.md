@@ -317,8 +317,9 @@ to reduce what goes into the next request.
   arguments and outputs, retaining the end for diagnostics. A transcript
   note reports the number of messages compacted and estimates tokens saved
   when usage was reported.
-- `/compact tools` replaces all but the two latest tool results with short
-  placeholders. It keeps the other messages and makes no model request.
+- `/compact tools` keeps the two latest tool results intact. It replaces
+  older results with placeholders when that shortens them, skipping results
+  already masked. It keeps the other messages and makes no model request.
 
 Drove archives replaced content in the session's `compactions` records.
 The picker retains the original title and message count. Earlier messages
@@ -339,7 +340,7 @@ one, or an equivalent percentage. Drove saves `tui_auto_compact` (default
 `DROVE_TUI_AUTO_COMPACT_THRESHOLD` override the saved values. Outside chat,
 use `drove config tui_auto_compact false` to disable the feature.
 
-Automatic checks need token usage and the model's context length. Drove
+Threshold checks need token usage and the model's context length. Drove
 first tries to shorten large older tool results locally at 70% usage or at
 your threshold if lower. It keeps the six latest results intact. Below
 the summary threshold, it waits until shortening would free at least
@@ -351,11 +352,21 @@ requests a summary.
   toward usage at about four characters per token. A summary preserves the
   current user message, latest tool call and its results. Drove skips
   summaries that would replace less than a quarter of the conversation
-  text. A failure disables further attempts until this reply ends. Pressing
-  **Esc** during the summary stops the reply.
+  text. If a summary fails, Drove pauses threshold checks until the next
+  turn or a successful overflow recovery. Pressing **Esc** during a summary
+  stops the reply without changing the history.
 - **After a reply**, Drove checks again before sending any queued message.
-- **On a context overflow error**, Drove tries to summarize earlier history
-  and retries the request once. An unsuccessful retry reports the error.
+- **If the server reports a context overflow**, even mid-stream or without
+  usage counts, Drove tries to summarize the conversation including the
+  latest tool results. If the summary fails or comes back empty, Drove
+  tries `/compact tools` locally. The saved session keeps the original
+  results.
 
-[Headless chat](./chat.md#headless-chat) uses the same settings for checks
-within its task and overflow recovery.
+After either recovery succeeds, Drove keeps your current message, discards
+the unfinished draft and retries the model request once. Completed tools
+do not run again as part of the retry. If neither method can compact the
+history or the retry still exceeds the limit, Drove reports the error.
+
+[Headless chat](./chat.md#headless-chat) and [ACP](./acp.md#slash-commands-in-acp)
+use the same overflow recovery. Clients that receive streamed updates may
+already have displayed part of the interrupted draft.

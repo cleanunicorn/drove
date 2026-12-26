@@ -452,6 +452,8 @@ def test_worth_summarising_needs_a_quarter_of_the_text():
         {"error": {"code": 400, "type": "exceed_context_size_error", "message": "x"}},
         {"error": {"code": "context_length_exceeded", "message": "x"}},
         {"error": {"message": "This model's maximum context length is 8192 tokens"}},
+        {"error": {"type": "server_error", "message": "Context size has been exceeded."}},
+        {"detail": "Context size has been exceeded."},
     ],
 )
 async def test_context_overflow_is_its_own_error(body):
@@ -493,6 +495,11 @@ async def test_other_http_errors_are_not_context_overflow():
         'error: {"code": 400, "message": "the request exceeds the available context size",'
         ' "type": "exceed_context_size_error"}',
         'data: {"error": {"code": "context_length_exceeded", "message": "x"}}',
+        'data: {"error": {"type": "server_error", "message": "Context size has been exceeded."}}',
+        'data: {"error": "Context size has been exceeded."}',
+        'error: {"message": "Context size has been exceeded."}',
+        'event: error\ndata: {"message": "Context size has been exceeded."}',
+        'event: error\ndata: {"code": "context_length_exceeded"}',
     ],
 )
 async def test_context_overflow_inside_the_stream_is_raised(line):
@@ -511,9 +518,12 @@ async def test_context_overflow_inside_the_stream_is_raised(line):
             pass
 
 
-async def test_content_mentioning_errors_is_not_an_overflow():
+@pytest.mark.parametrize(
+    "text", ["an error: maximum context length", "Context size has been exceeded."]
+)
+async def test_content_mentioning_errors_is_not_an_overflow(text):
     real = httpx.AsyncClient
-    chunk = {"choices": [{"delta": {"content": "an error: maximum context length"}}]}
+    chunk = {"choices": [{"delta": {"content": text}}]}
 
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
@@ -527,7 +537,7 @@ async def test_content_mentioning_errors_is_not_an_overflow():
             client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
         )
     ]
-    assert events == [{"kind": "content", "chunk": "an error: maximum context length"}]
+    assert events == [{"kind": "content", "chunk": text}]
 
 
 def test_summary_share_counts_an_existing_summary_once_and_ignores_tool_clocks():

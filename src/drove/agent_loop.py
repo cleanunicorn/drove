@@ -15,6 +15,7 @@ from drove.chat_images import payload_messages, referenced_assets
 from drove.chat_models import fetch_context_length
 from drove.compaction import (
     RESTATED,
+    THRESHOLD_CHECKS_PAUSED,
     Compaction,
     apply_summary,
     automatic_mask,
@@ -236,7 +237,7 @@ class AgentLoop:
         self.last_usage: dict[str, int] = {}
         self.context_length: int | None = None
         self.request_options: dict[str, Any] = dict(run.request_options)
-        # A failed or empty summary turns auto-compaction off for the rest of the run.
+        # Suspend threshold checks after failure until overflow recovery or a new turn.
         self.compact_failed = False
         self.interrupted = False
         self.snapshots = SnapshotStore(run.snapshots_dir, run.cwd) if run.snapshots_dir else None
@@ -623,9 +624,7 @@ class AgentLoop:
         )
         if masked is None:
             return False
-        count = self._archive(masked, None)
-        self.out.progress(f"masked {count} older tool outputs")
-        await self.out.event("compaction", messages=count)
+        await self._commit_auto_compaction(masked, forced=False)
         return True
 
     @staticmethod
@@ -633,44 +632,69 @@ class AgentLoop:
         history: list[dict[str, Any]],
         *,
         forced: bool,
-        try_mask: Callable[[], Awaitable[bool]],
-        above_threshold: Callable[[], bool],
-        summarise: Callable[[slice, int | None], Awaitable[bool]],
-    ) -> bool:
-        """Prefer local masking. On overflow include the last tool batch in the summary."""
+        used: int | None,
+        total: int | None,
+        threshold: float,
+        summarise: Callable[[slice], Awaitable[str | None]],
+    ) -> Compaction | None:
+        """Choose a rewrite for the client to archive, or None on a stop or no change.
+
+        On overflow the one retry needs as much room as possible. Include the latest
+        tool batch in the summary, falling back to /compact tools only if it fails.
+        """
         if not forced:
-            if await try_mask():
-                return True
-            if not above_threshold():
-                return False
+            masked = automatic_mask(history, used, total, threshold)
+            if masked is not None:
+                return masked
+            if not past_threshold(used, pending_tokens(history), total, threshold):
+                return None
         cut = turn_summary_span(history, keep_latest=not forced)
         if cut is None or not (forced or worth_summarising(history, cut.span)):
-            return False
-        return await summarise(cut.span, cut.carried)
+            return None
+        try:
+            summary = await summarise(cut.span)
+            if summary is None:  # The user stopped the summary.
+                return None
+            if not summary:
+                raise ValueError("The model returned an empty summary.")
+        except Exception:
+            if forced:
+                dropped = drop_tool_outputs(history)
+                if dropped.archived:
+                    return dropped
+            raise
+        return apply_summary(history, cut.span, summary, cut.carried)
 
     async def _compact(self, *, forced: bool = False) -> bool:
-        return await self.compact_turn(
-            self.history,
-            forced=forced,
-            try_mask=self.try_mask,
-            above_threshold=lambda: past_threshold(
-                _context_used(self.last_usage),
-                pending_tokens(self.history),
-                self.context_length,
-                self.run.auto_compact_threshold,
-            ),
-            summarise=self._summarise_turn,
-        )
-
-    async def _summarise_turn(self, span: slice, carried: int | None) -> bool:
         try:
-            result, summary = await self._summarise(span, carried)
+            result = await self.compact_turn(
+                self.history,
+                forced=forced,
+                used=_context_used(self.last_usage),
+                total=self.context_length,
+                threshold=self.run.auto_compact_threshold,
+                summarise=self._summarise,
+            )
         except Exception as exc:
-            return self._compact_failed(f"Could not compact: {_chat_error(exc, self.run.base_url)}")
-        count = self._archive(result, summary)
-        self.out.progress(f"compacted {count} messages into a summary")
-        await self.out.event("compaction", messages=count)
+            self.compact_failed = True
+            reason = f"Could not compact: {_chat_error(exc, self.run.base_url)}"
+            self.out.note(reason if forced else f"{reason} {THRESHOLD_CHECKS_PAUSED}")
+            return False
+        if result is None:
+            return False
+        await self._commit_auto_compaction(result, forced=forced)
         return True
+
+    async def _commit_auto_compaction(self, result: Compaction, *, forced: bool) -> None:
+        count = self._archive(result)
+        self.compact_failed = False
+        if result.kind == "summary":
+            self.out.progress(f"compacted {count} messages into a summary")
+        elif forced:
+            self.out.progress(f"dropped {count} older tool outputs to recover from overflow")
+        else:
+            self.out.progress(f"masked {count} older tool outputs")
+        await self.out.event("compaction", messages=count)
 
     async def compact(self, *, tools_only: bool = False) -> int:
         """Compact between turns. Keep the original history on failure or cancellation."""
@@ -678,12 +702,14 @@ class AgentLoop:
             result = drop_tool_outputs(self.history)
             if not result.archived:
                 return 0
-            return self._archive(result, None)
+            return self._archive(result)
         span = summary_span(self.history)
         if span is None:
             return 0
-        result, summary = await self._summarise(span)
-        return self._archive(result, summary)
+        summary = await self._summarise(span)
+        if not summary:
+            raise ValueError("The model returned an empty summary.")
+        return self._archive(apply_summary(self.history, span, summary))
 
     @staticmethod
     async def collect_summary(events: Any, set_context: Callable[[int], None]) -> str:
@@ -697,7 +723,7 @@ class AgentLoop:
                 chunks.append(event["chunk"])
         return "".join(chunks).strip()
 
-    async def _summarise(self, span: slice, carried: int | None = None) -> tuple[Compaction, str]:
+    async def _summarise(self, span: slice) -> str:
         self.out.progress("compacting the conversation")
         options = {k: v for k, v in self.request_options.items() if k != "tools"}
         stream = self.stream(
@@ -709,42 +735,39 @@ class AgentLoop:
             **({"request_options": options} if options else {}),
         )
         async with aclosing(stream) as events:
-            summary = await self.collect_summary(
+            return await self.collect_summary(
                 events, lambda size: setattr(self, "context_length", size)
             )
-        if not summary:
-            raise ValueError("The model returned an empty summary.")
-        return apply_summary(self.history, span, summary, carried), summary
 
-    def _archive(self, result: Compaction, summary: str | None) -> int:
+    def _archive(self, result: Compaction) -> int:
         self.history = result.history
-        self.session.record_compaction("summary" if summary else "tools", result.archived, summary)
+        self.session.record_compaction(result.kind, result.archived, result.summary)
         self.last_usage = {}
         self.session.context_tokens = None
         return len(result.archived)
 
-    def _compact_failed(self, reason: str) -> bool:
-        self.out.note(f"{reason} Auto-compaction is off for the rest of this run.")
-        self.compact_failed = True
-        return False
-
     @staticmethod
     async def with_overflow_retry(
+        state: TurnState,
         request: Callable[[], Awaitable[dict[int, Call]]],
         recover: Callable[[], Awaitable[bool]],
     ) -> dict[int, Call]:
+        # A stream may overflow after sending partial text, reasoning or usage.
+        # Discard that draft only if we can actually retry the request.
+        draft = state.record.copy()
         try:
             return await request()
         except ContextOverflowError:
             if not await recover():
                 raise
+        state.record = draft
         return await request()
 
     async def _reply(self) -> dict[int, Call]:
         async def recover() -> bool:
             return self.run.auto_compact and await self._compact(forced=True)
 
-        return await self.with_overflow_retry(self._stream, recover)
+        return await self.with_overflow_retry(self, self._stream, recover)
 
     async def prompt(self, content: str | list[dict[str, str]]) -> None:
         self.stop_reason = "end_turn"

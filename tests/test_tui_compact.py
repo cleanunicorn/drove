@@ -592,7 +592,7 @@ async def test_failed_mid_turn_summary_is_not_retried_and_the_reply_continues(
         assert app._history[-1]["content"] == "done"
         assert app._session.compactions == []
         assert not app._queue_paused
-        assert any("Auto-compaction is off for the rest of this reply." in n for n in notes(app))
+        assert any("Threshold checks are paused" in n for n in notes(app))
 
 
 async def test_escape_during_mid_turn_compaction_stops_the_reply(tmp_path, monkeypatch):
@@ -700,28 +700,94 @@ async def test_overflowing_request_is_compacted_and_resent(tmp_path, monkeypatch
         assert messages(app, "assistant")[-1].source_text == "done"
 
 
-async def test_overflow_after_a_tool_call_summarises_that_call_too(tmp_path, monkeypatch):
-    app = auto_app(tmp_path, monkeypatch)
-    summary = summaries("gist")
-    requests: list[list[dict]] = []
+@pytest.mark.parametrize(
+    ("summary_reply", "kind"),
+    [
+        pytest.param('data: {"choices":[{"delta":{"content":"gist"}}]}', "summary", id="summary"),
+        pytest.param('data: {"choices":[{"delta":{"content":""}}]}', "tools", id="empty"),
+        pytest.param('data: {"error":{"code":"context_length_exceeded"}}', "tools", id="overflow"),
+    ],
+)
+async def test_stream_overflow_after_a_tool_call(tmp_path, monkeypatch, summary_reply, kind):
+    app = auto_app(tmp_path, monkeypatch, turns=2)
+    # No usage report to warn us before the follow-up hits the context limit.
+    responses = iter(
+        [
+            'data: {"choices":[{"delta":{"tool_calls":[{"id":"t1","function":'
+            '{"name":"read_file","arguments":"{}"}}]}}]}',
+            'data: {"choices":[{"delta":{"reasoning_content":"thinking","content":"partial"}}]}\n\n'
+            'data: {"error":{"type":"server_error","message":"Context size has been exceeded."}}',
+            summary_reply,
+            'data: {"choices":[{"delta":{"content":"done"}}]}',
+        ]
+    )
+    requests: list[dict] = []
+    client = httpx.AsyncClient
 
-    async def chat(messages, model=None):
-        requests.append([dict(m) for m in messages])
-        if len(requests) == 1:
-            yield {"kind": "tool_call", "index": 0, "id": "t1", "name": "read_file"}
-            yield {"kind": "usage", "usage": usage(100)}
-            return
-        if len(requests) == 2:
-            raise ContextOverflowError("Request failed (HTTP 400): too long.")
-        yield {"kind": "content", "chunk": "done"}
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, text=f"{next(responses)}\n\ndata: [DONE]\n\n")
 
-    monkeypatch.setattr(app, "_stream_summary", summary)
-    monkeypatch.setattr(app, "_stream_chat", chat)
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(handle), **kw),
+    )
     async with running(app):
         await submit(app, "do the task")
-        assert "r" * 100 in summary.requests[0][1]["content"]
-        assert [m["role"] for m in requests[2]] == ["system", "user"]
-        assert app._history[-1]["content"] == "done"
+        assert not messages(app, "error")
+        _, follow_up, summary, retry = requests
+        assert follow_up["messages"][-1]["tool_call_id"] == "t1"
+        assert "tools" not in summary and "r" * 100 in summary["messages"][1]["content"]
+        assert not any("Threshold checks are paused" in note for note in notes(app))
+        assert messages(app, "assistant")[-1].source_text == "done"
+        assert not app._queue_paused
+    saved = load_session(next((tmp_path / "sessions").rglob("*.json")))
+    assert saved.messages[-1]["content"] == "done"
+    assert "thinking" not in saved.messages[-1]
+    [record] = saved.compactions
+    assert record["kind"] == kind
+    if kind == "summary":
+        assert [m["role"] for m in retry["messages"]] == ["system", "user"]
+        assert "gist" in retry["messages"][0]["content"]
+        assert retry["messages"][1]["content"] == "do the task"
+        assert record["messages"][-1]["tool_call_id"] == "t1"
+    else:
+        [original] = record["messages"]
+        assert original["tool_call_id"] == "c1" and original["content"].startswith("output 1")
+        # Preserve the prompt, tool calls and the two latest results verbatim.
+        expected = [
+            {**m, "content": TOOL_OUTPUT_DROPPED} if m.get("tool_call_id") == "c1" else m
+            for m in follow_up["messages"]
+        ]
+        assert retry["messages"] == expected
+
+
+async def test_stopping_overflow_summary_never_drops_tools_or_retries(tmp_path, monkeypatch):
+    app = auto_app(tmp_path, monkeypatch)
+    started = asyncio.Event()
+    attempts = []
+
+    async def chat(messages):
+        attempts.append(messages)
+        raise ContextOverflowError("too long")
+        yield {}
+
+    async def hang(messages, model=None):
+        started.set()
+        await asyncio.Event().wait()
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_chat", chat)
+    monkeypatch.setattr(app, "_stream_summary", hang)
+    async with running(app):
+        await app.handle({"Kind": "submit", "Value": "do the task"})
+        await asyncio.wait_for(started.wait(), 2)
+        await app.handle({"Kind": "stop"})
+        await idle(app)
+        assert len(attempts) == 1
+        assert app._session.compactions == []
+        assert app._history[-1].get("stopped") is True
+        assert not messages(app, "error")
 
 
 @pytest.mark.parametrize("auto", [True, False])
@@ -839,7 +905,8 @@ async def test_overflow_with_nothing_to_summarise_fails_cleanly(tmp_path, monkey
 
 
 async def test_overflow_whose_summary_fails_reports_both(tmp_path, monkeypatch):
-    app = auto_app(tmp_path, monkeypatch)
+    # There is no older output to drop beyond the two protected results.
+    app = auto_app(tmp_path, monkeypatch, turns=2)
 
     async def chat(messages, model=None):
         raise ContextOverflowError("Request failed (HTTP 400): too long.")

@@ -28,7 +28,11 @@ class ContextOverflowError(RuntimeError):
 # Error markers for a request longer than the context: llama-server's error type and
 # message, and the OpenAI-compatible error code and message.
 _OVERFLOW_TYPES = frozenset({"exceed_context_size_error", "context_length_exceeded"})
-_OVERFLOW_PHRASES = ("exceeds the available context size", "maximum context length")
+_OVERFLOW_PHRASES = (
+    "exceeds the available context size",
+    "context size has been exceeded",
+    "maximum context length",
+)
 
 
 def _is_context_overflow(body: bytes | str) -> bool:
@@ -36,14 +40,16 @@ def _is_context_overflow(body: bytes | str) -> bool:
         data = json.loads(body)
     except ValueError, UnicodeDecodeError:
         return False
-    error = data.get("error") if isinstance(data, dict) else None
-    if error is None and isinstance(data, dict) and "message" in data:
-        error = data  # llama-server's SSE "error:" event carries the error object itself
-    if not isinstance(error, dict):
+    if not isinstance(data, dict):
         return False
-    if error.get("type") in _OVERFLOW_TYPES or error.get("code") in _OVERFLOW_TYPES:
-        return True
-    message = error.get("message")
+    # An SSE error can be a bare error object, an envelope or a string in "error".
+    error = data.get("error", data)
+    if isinstance(error, dict):
+        if error.get("type") in _OVERFLOW_TYPES or error.get("code") in _OVERFLOW_TYPES:
+            return True
+        message = error.get("message") or error.get("detail")
+    else:
+        message = error
     return isinstance(message, str) and any(p in message.lower() for p in _OVERFLOW_PHRASES)
 
 
@@ -182,14 +188,17 @@ async def stream_chat_events(
             # Some providers send [DONE] even after reporting a failure.
             finished = failed = False
             ended = tool_called = False
+            error_event = False
             async for line in resp.aiter_lines():
-                if report_completion and (
-                    line.startswith("error:")
-                    or (line.startswith("event:") and line[6:].strip() == "error")
-                ):
+                if not line:
+                    error_event = False
+                    continue
+                if line.startswith("event:"):
+                    error_event = line[6:].strip() == "error"
+                if report_completion and (error_event or line.startswith("error:")):
                     failed = True
-                # An error after the stream started: only a context overflow is raised.
-                if line.startswith(("error:", "data:")) and "error" in line:
+                # With "event: error", the data may carry just a message or code.
+                if line.startswith(("error:", "data:")) and (error_event or "error" in line):
                     payload_text = line.split(":", 1)[1].strip()
                     if _is_context_overflow(payload_text):
                         raise ContextOverflowError(

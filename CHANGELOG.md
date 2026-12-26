@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed “Context size has been exceeded” bypassing
+  [automatic compaction](docs/commands/chat-controls.md#automatic-compaction)
+  in terminal chat, headless chat and ACP. If the summary fails, Drove now
+  tries to shorten older tool results before retrying once. Successful
+  retries no longer save the unfinished draft alongside the final answer.
+
 ## v0.61.0 (2026-12-26)
 
 ### Added

@@ -59,6 +59,7 @@ Use [`drove sessions`](./commands/sessions.md) to work with saved chats.
 
 Inside chat, see [slash commands](./commands/chat.md#chat-controls),
 [keyboard controls and settings](./commands/chat-controls.md),
+[automatic compaction](./commands/chat-controls.md#automatic-compaction),
 [tool approvals](./commands/chat-tools.md#tool-approvals) and
 [`/permissions`](./commands/chat-tools.md#edit-conversation-rules).
 Press **Ctrl+]** to switch between chat and the

@@ -73,7 +73,7 @@ A profile selects the build to use the next time a model starts.
 | Command | What it does |
 | --- | --- |
 | [`drove runtime install`](./commands/runtime.md#drove-runtime-install) or [`drove runtime build`](./commands/runtime.md#drove-runtime-build) | Compile or install a verified build and activate it for a profile. |
-| [`drove runtime list`](./commands/runtime.md#drove-runtime-list) | Find profiles, installed build IDs and rollback targets. |
+| [`drove runtime list`](./commands/runtime.md#drove-runtime-list) | Find installed versions, build IDs, sources and rollback targets. Use `-V` for full source and binary paths. |
 | [`drove runtime doctor`](./commands/runtime.md#drove-runtime-doctor) | Check installed binaries, file integrity and device visibility. |
 | [`drove runtime outdated`](./commands/runtime.md#drove-runtime-outdated) | Check for updates without installing them. |
 | [`drove runtime update`](./commands/runtime.md#drove-runtime-update) | Update eligible profiles according to their channels. |

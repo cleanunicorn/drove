@@ -10,9 +10,10 @@ from typing import Annotated, Any
 import click
 import httpx
 import typer
+from rich.text import Text
 from typer.core import TyperGroup
 
-from drove.cli.output import console, error, table
+from drove.cli.output import console, error, fields, heading, hint, section, table
 from drove.hardware import detect_hardware
 from drove.runtime_build import (
     UPSTREAM,
@@ -22,7 +23,15 @@ from drove.runtime_build import (
     resolve_ref,
     upgrade,
 )
-from drove.runtimes import Backend, Channel, Recipe, RuntimeStore, check_name, diagnostic_binary
+from drove.runtimes import (
+    Backend,
+    Channel,
+    Manifest,
+    Recipe,
+    RuntimeStore,
+    check_name,
+    diagnostic_binary,
+)
 
 RUNTIME_ERRORS = (
     ValueError,
@@ -53,17 +62,60 @@ def store_for(ctx: typer.Context) -> RuntimeStore:
     return RuntimeStore(ctx.obj["config"].runtimes_dir)
 
 
+def _build_source(store: RuntimeStore, manifest: Manifest) -> tuple[str, str]:
+    if archive := manifest.recipe.archive:
+        if archive.startswith("https://"):
+            # Signed download URLs can contain credentials and temporary tokens.
+            try:
+                archive = str(
+                    httpx.URL(archive).copy_with(
+                        username=None, password=None, query=None, fragment=None
+                    )
+                )
+            except httpx.InvalidURL:
+                archive = "invalid URL"
+        return "archive", archive
+    if not manifest.git_source:
+        return "Git", "repository not recorded"
+    if manifest.git_source == UPSTREAM:
+        return "upstream Git", UPSTREAM
+    if manifest.git_source == str(store.source_cache):
+        return "Git cache", manifest.git_source
+    return "local Git", manifest.git_source
+
+
 @runtime_app.command("list")
-def list_runtimes(ctx: typer.Context) -> None:
-    """List installed builds, including rollback targets and inactive versions."""
+def list_runtimes(
+    ctx: typer.Context,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-V", help="Show full versions, sources and binary paths.")
+    ] = False,
+) -> None:
+    """List active, rollback and cached llama.cpp builds with versions and sources."""
     store = store_for(ctx)
     state = store.read()
+    out = console()
+    heading(out, "Runtimes", str(store.root))
+    keys = store.keys()
+    if not keys:
+        out.print("No managed builds installed.")
+        return
+    if verbose:
+        policy = ctx.obj["config"].runtime
+        fields(out, [("Global runtime", policy)])
+        if policy == "auto":
+            hint(out, "A working system llama-server can take priority over the default profile.")
     rows = table("PROFILE", "BUILD", "BACKEND", "COMMIT", "STATUS")
-    for key in store.keys():
+    if out.width < 83:  # Keep the default profile's full build ID copyable at 80 columns.
+        rows.padding = (0, 0)
+    for key in keys:
         try:
             manifest = store.manifest(key)
         except ValueError, OSError:
-            rows.add_row("?", key, "-", "-", "invalid manifest")
+            if verbose:
+                section(out, f"{key} · invalid manifest")
+            else:
+                rows.add_row("?", Text(key), "-", "-", "invalid manifest")
             continue
         item = state.get(manifest.profile)
         status = "cached"
@@ -71,10 +123,38 @@ def list_runtimes(ctx: typer.Context) -> None:
             status = "active " + ("pinned" if item.pinned else item.channel)
         elif item and key == item.previous:
             status = "rollback"
-        rows.add_row(
-            manifest.profile, key, manifest.recipe.backend, manifest.recipe.commit[:12], status
-        )
-    console().print(rows)
+        recipe = manifest.recipe
+        kind, source = _build_source(store, manifest)
+        version = manifest.version.removeprefix("version:").strip()
+        if not verbose:
+            build = Text.assemble(key, (f"\n{version.partition(' (')[0]} · {kind}", "dim"))
+            rows.add_row(manifest.profile, build, recipe.backend, recipe.commit[:12], status)
+            continue
+
+        section(out, f"{manifest.profile} · {key}")
+        details: list[tuple[str, object]] = [
+            ("Status", status),
+            ("Backend", recipe.backend),
+            ("Platform", manifest.platform),
+            ("Version", version),
+            ("Commit", recipe.commit),
+            ("Source", f"{kind} · {source}"),
+            ("Binary", store.binary(key)),
+        ]
+        if item and key == item.active and item.pinned:
+            details.append(("Channel", item.channel))
+        if recipe.from_catalog:
+            details.append(("Catalog", store.root / "recipes" / f"{manifest.profile}.json"))
+        if recipe.archive:
+            details.append(("SHA-256", recipe.sha256))
+        if recipe.clef:
+            details.append(("Patch", "Clef-2"))
+        # Let the terminal wrap long paths and URLs so they stay copyable.
+        for label, value in details:
+            out.print(Text.assemble((f"{label:<10}", "dim"), str(value)), soft_wrap=True)
+    if not verbose:
+        out.print(rows)
+        hint(out, "Use --verbose for full versions, sources and binary paths.")
 
 
 @runtime_app.command()

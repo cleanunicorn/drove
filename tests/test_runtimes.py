@@ -14,7 +14,14 @@ from typer.testing import CliRunner
 from drove.cli.main import app
 from drove.config import Config
 from drove.model_config import ModelConfig
-from drove.runtime_build import _cuda_compiler, install, recommended, resolve_ref
+from drove.runtime_build import (
+    _cuda_compiler,
+    inspect_build_tools,
+    install,
+    recommended,
+    resolve_ref,
+    toolchain,
+)
 from drove.runtimes import Recipe, RuntimeStore, digest, lease, resolve_binary
 
 SERVER = b"""#!/bin/sh
@@ -367,7 +374,11 @@ def test_cuda_compiler_precedence(tmp_path, monkeypatch, cuda_env):
         nvcc.parent.mkdir(parents=True)
         nvcc.touch(mode=0o755)
     monkeypatch.setenv("PATH", str(on_path.parent))
+    monkeypatch.setenv("CUDA_HOME", str(explicit.parent.parent))
     assert _cuda_compiler({}) == str(on_path)
+    with pytest.raises(ValueError, match="CUDAToolkit_ROOT"):
+        _cuda_compiler({"CUDAToolkit_ROOT": str(tmp_path / "missing")})
+    assert _cuda_compiler({"CUDAToolkit_ROOT": str(toolkit.parent)}) == str(toolkit)
     monkeypatch.setenv("CUDAToolkit_ROOT", str(toolkit.parent.parent))
     assert _cuda_compiler({}) == str(toolkit)
     monkeypatch.setenv("CUDACXX", f"{explicit} --verbose")
@@ -378,6 +389,37 @@ def test_cuda_compiler_precedence(tmp_path, monkeypatch, cuda_env):
     monkeypatch.setenv("CUDACXX", "'unclosed")
     with pytest.raises(ValueError, match="CUDACXX"):
         _cuda_compiler({})
+
+
+def test_cuda_build_allows_slow_probes_but_doctor_is_bounded(monkeypatch, cuda_env):
+    def probe(args, *, timeout, **kwargs):
+        if args[0] == "/tools/nvidia-smi" and timeout < 60:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return "version"
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/tools/{name}")
+    monkeypatch.setattr(subprocess, "check_output", probe)
+    monkeypatch.setattr("drove.runtime_build.cpu_signature", lambda: "cpu")
+    assert inspect_build_tools("cuda").problems == ["nvidia-smi timed out after 5s."]
+    recipe = Recipe(commit="a" * 40, backend="cuda")
+    assert toolchain(recipe).versions["gpu"] == "version"
+
+
+def test_compiler_launcher_checks_the_actual_compiler(tmp_path, monkeypatch):
+    monkeypatch.delenv("CMAKE_GENERATOR", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("CC", "")
+    monkeypatch.setenv("CXX", "ccache g++")
+    for name in ("cc", "ccache", "cmake", "git", "make"):
+        tool = tmp_path / name
+        tool.write_text(f"#!/bin/sh\necho {name}\n")
+        tool.chmod(0o755)
+    issues = inspect_build_tools("cpu").problems
+    assert len(issues) == 1 and "ccache g++ not found" in issues[0]
+    compiler = tmp_path / "g++"
+    compiler.write_text("#!/bin/sh\necho 'test compiler'\n")
+    compiler.chmod(0o755)
+    assert inspect_build_tools("cpu").versions["ccache g++"] == "test compiler"
 
 
 def test_cuda_archive_does_not_require_compiler(store, tmp_path, monkeypatch):

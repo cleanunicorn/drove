@@ -252,7 +252,8 @@ def doctor(ctx: typer.Context) -> None:
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
     banner()
-    hw = detect_hardware(diagnostic_binary(conf))
+    selected = diagnostic_binary(conf)
+    hw = detect_hardware(selected or conf.llama_server_bin)
 
     out = console()
     heading(out, "Doctor", hw.chip_brand or f"{hw.os_name} {hw.arch}")
@@ -288,7 +289,7 @@ def doctor(ctx: typer.Context) -> None:
     fields(out, hw_rows)
 
     section(out, "Backends")
-    llama_path = shutil.which(diagnostic_binary(conf))
+    llama_path = shutil.which(selected)
     mlx_installed = importlib.util.find_spec("mlx_lm") is not None
     uv_path = shutil.which("uv")
     onnx_installed = importlib.util.find_spec("onnx_asr") is not None
@@ -299,9 +300,8 @@ def doctor(ctx: typer.Context) -> None:
 
         ort_providers = select_onnx_providers("auto")
 
-    backend_rows: list[tuple[str, object]] = [
-        ("llama-server", llama_path or f"missing ({conf.llama_server_bin!r} not on PATH)"),
-    ]
+    missing = f"missing ({selected!r} not on PATH)" if selected else f"{conf.runtime!r} unavailable"
+    backend_rows: list[tuple[str, object]] = [("llama-server", llama_path or missing)]
     build_backend = auto_backend(hw)
     tools = inspect_build_tools(build_backend)
     build_status = "\n".join(tools.problems) or "tools available"
@@ -374,7 +374,7 @@ def doctor(ctx: typer.Context) -> None:
     if hw.gpu_warning:
         warning(hw.gpu_warning)
 
-    if not diagnostic_binary(conf):
+    if not selected:
         warning(f"Runtime {conf.runtime!r} is unavailable.", next_step="drove runtime doctor")
     elif not llama_path:
         install_hint = (

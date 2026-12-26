@@ -72,6 +72,16 @@ def test_doctor_checks_cuda_build_separately_from_installed_server(
     assert "nvidia-smi" in install.output
     assert not (tmp_path / "runtimes").exists()
 
+    # Even before the first managed build, the system server can enumerate GPUs.
+    monkeypatch.setenv("DROVE_RUNTIME", "managed")
+    preview = runner.invoke(app, ["runtime", "install", "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert "default: cuda" in preview.stdout
+    managed = runner.invoke(app, ["doctor"])
+    assert managed.exit_code == 0, managed.output
+    assert "llama.cpp build (CUDA)" in managed.stdout
+    assert "Runtime 'managed' is unavailable" in managed.output
+
 
 def test_doctor_displays_metal_budget_and_sysctl_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

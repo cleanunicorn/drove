@@ -42,8 +42,8 @@ current profile intact. It never silently switches to CPU.
 
 CUDA builds need the compiler even when the NVIDIA driver can run a
 prebuilt server. Drove honors an explicit `--define CMAKE_CUDA_COMPILER=...`,
-`CUDACXX` or `CUDAToolkit_ROOT`. Otherwise it looks for `nvcc` under
-`CUDA_PATH` and `CUDA_HOME`, on `PATH`, then at `/usr/local/cuda/bin/nvcc`.
+`CUDACXX` or `CUDAToolkit_ROOT`. Otherwise it looks for `nvcc` on `PATH`,
+then under `CUDA_PATH` and `CUDA_HOME`, then at `/usr/local/cuda/bin/nvcc`.
 To select a specific toolkit for one install, set `CUDACXX` to the compiler's
 full path.
 

@@ -109,14 +109,19 @@ def upgrade(
 
 
 def _compiler_path(command: str) -> str | None:
-    """Probe only the executable. CMake consumes the original compiler options."""
+    """Find the compiler to probe without running arbitrary build options."""
     if path := shutil.which(command):
         return path
     try:
         parts = shlex.split(command)
     except ValueError:
         return None
-    return shutil.which(parts[0]) if parts else None
+    if not parts or not (executable := shutil.which(parts[0])):
+        return None
+    # A launcher can be installed even when its compiler is missing.
+    if len(parts) > 1 and Path(parts[0]).name in {"ccache", "sccache"}:
+        return shutil.which(parts[1])
+    return executable
 
 
 def _cuda_compiler(defines: dict[str, str]) -> str:
@@ -133,14 +138,20 @@ def _cuda_compiler(defines: dict[str, str]) -> str:
             return os.path.abspath(executable)
         raise ValueError("CUDA compiler nvcc not found. Correct the path in CUDACXX or unset it.")
     if root:
-        candidates = [str(Path(root) / "bin/nvcc")]
-    else:
-        candidates = [
-            str(Path(directory) / "bin/nvcc")
-            for name in ("CUDA_PATH", "CUDA_HOME")
-            if (directory := os.getenv(name))
-        ]
-        candidates.extend(["nvcc", DEFAULT_NVCC])
+        bin_dir = Path(root)
+        if bin_dir.name != "bin":
+            bin_dir /= "bin"
+        if executable := shutil.which(str(bin_dir / "nvcc")):
+            return os.path.abspath(executable)
+        raise ValueError(f"CUDA compiler nvcc not found under CUDAToolkit_ROOT={root}.")
+    # Preserve the compiler used by existing builds when it is on PATH.
+    candidates = ["nvcc"]
+    candidates.extend(
+        str(Path(directory) / "bin/nvcc")
+        for name in ("CUDA_PATH", "CUDA_HOME")
+        if (directory := os.getenv(name))
+    )
+    candidates.append(DEFAULT_NVCC)
     for candidate in candidates:
         if executable := shutil.which(candidate):
             return os.path.abspath(executable)
@@ -166,20 +177,22 @@ class BuildTools:
             raise ValueError(f"Cannot build llama.cpp for {backend}.\n" + "\n".join(self.problems))
 
 
-def _probe_tool(*args: str) -> str:
+def _probe_tool(*args: str, timeout: int) -> str:
     return subprocess.check_output(
-        args, text=True, errors="replace", stderr=subprocess.PIPE, timeout=5
+        args, text=True, errors="replace", stderr=subprocess.PIPE, timeout=timeout
     ).strip()
 
 
-def inspect_build_tools(backend: Backend, flags: Sequence[str] = ()) -> BuildTools:
+def inspect_build_tools(
+    backend: Backend, flags: Sequence[str] = (), *, timeout: int = 5
+) -> BuildTools:
     """Check local prerequisites without touching the runtime store or fetching source."""
     result = BuildTools()
     defines = dict(flag.split("=", 1) for flag in flags)
     tools = {
         "cmake": "Install CMake and add cmake to PATH.",
-        os.getenv("CXX", "c++"): "Install a C++ compiler or set CXX to its path.",
-        os.getenv("CC", "cc"): "Install a C compiler or set CC to its path.",
+        os.getenv("CXX") or "c++": "Install a C++ compiler or set CXX to its path.",
+        os.getenv("CC") or "cc": "Install a C compiler or set CC to its path.",
     }
     if backend == "cuda":
         try:
@@ -190,8 +203,10 @@ def inspect_build_tools(backend: Backend, flags: Sequence[str] = ()) -> BuildToo
         if smi := shutil.which("nvidia-smi"):
             try:
                 result.versions["gpu"] = _probe_tool(
-                    smi, "--query-gpu=name,compute_cap", "--format=csv,noheader"
+                    smi, "--query-gpu=name,compute_cap", "--format=csv,noheader", timeout=timeout
                 )
+            except subprocess.TimeoutExpired:
+                result.compiler_issues.append(f"nvidia-smi timed out after {timeout}s.")
             except OSError, subprocess.SubprocessError:
                 result.compiler_issues.append(
                     "nvidia-smi could not query GPU compute capability. "
@@ -209,7 +224,7 @@ def inspect_build_tools(backend: Backend, flags: Sequence[str] = ()) -> BuildToo
             result.compiler_issues.append(f"{tool} not found. {hint}")
             continue
         try:
-            result.versions[tool] = _probe_tool(executable, "--version")
+            result.versions[tool] = _probe_tool(executable, "--version", timeout=timeout)
         except OSError, subprocess.SubprocessError:
             result.compiler_issues.append(f"Could not run {executable} --version. {hint}")
 
@@ -235,7 +250,8 @@ def inspect_build_tools(backend: Backend, flags: Sequence[str] = ()) -> BuildToo
 def toolchain(recipe: Recipe) -> BuildTools:
     if recipe.archive:
         return BuildTools()
-    tools = inspect_build_tools(recipe.backend, recipe.flags)
+    # A slow driver or compiler can exceed the short advisory doctor timeout.
+    tools = inspect_build_tools(recipe.backend, recipe.flags, timeout=60)
     if tools.compiler_issues:
         tools.require(recipe.backend)
     tools.versions["cpu"] = cpu_signature()
@@ -243,7 +259,8 @@ def toolchain(recipe: Recipe) -> BuildTools:
     # CMake defines already belong to the recipe. Keep raw environment flags private.
     if tools.nvcc and not any(flag.startswith("CMAKE_CUDA_COMPILER=") for flag in recipe.flags):
         command = os.getenv("CUDACXX")
-        if command or any(os.getenv(key) for key in ("CUDAToolkit_ROOT", "CUDA_PATH", "CUDA_HOME")):
+        fallback = (os.getenv("CUDA_PATH") or os.getenv("CUDA_HOME")) and not shutil.which("nvcc")
+        if command or os.getenv("CUDAToolkit_ROOT") or fallback:
             selection = os.fsencode(tools.nvcc) + b"\0" + os.fsencode(command or "")
             tools.versions["CUDACXX"] = hashlib.sha256(selection).hexdigest()
     return tools

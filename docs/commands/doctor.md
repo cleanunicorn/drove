@@ -41,6 +41,8 @@ wired-memory ceiling. You can preview its effect with
 Under **Backends**, **llama.cpp build** checks the tools needed to
 [compile a managed runtime](../runtimes.md#first-install) for the detected
 hardware. Missing build tools do not prevent using a prebuilt server.
+Doctor waits up to five seconds per tool. Source builds allow up to a
+minute per tool, so a slow driver can still pass the build check.
 
 Limits marked `(auto-tuned)` come from hardware detection. With `auto_tune`
 enabled, Drove can use a weight budget when neither limit is explicitly set.

@@ -46,7 +46,9 @@ archives. Build scripts and installed programs run as your user.
 
 Source builds check for the selected backend's compilers and build tools
 before fetching source. Run [`drove doctor`](./doctor.md) to check the tools
-for the detected hardware first.
+for the detected hardware first. Resolving a tag, `latest` or `nightly`
+requires Git before these checks can run. Before the first managed install,
+Drove can use the system server to detect GPUs.
 
 Drove reuses a verified build when the profile, recipe, platform and
 toolchain match. Otherwise, it stages a new build, records file hashes,

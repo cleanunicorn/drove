@@ -140,7 +140,11 @@ def provision(
     if recipe:
         plan = Recipe.model_validate_json(recipe.read_bytes())
     else:
-        selected = backend or auto_backend(detect_hardware(diagnostic_binary(ctx.obj["config"])))
+        config = ctx.obj["config"]
+        # A first managed install has no binary yet. A system server can still list devices.
+        selected = backend or auto_backend(
+            detect_hardware(diagnostic_binary(config) or config.llama_server_bin)
+        )
         plan = recommended(store, profile, selected)
         if plan.archive and (ref or define or backend):
             raise ValueError("Cannot override compiler settings for a prebuilt archive")

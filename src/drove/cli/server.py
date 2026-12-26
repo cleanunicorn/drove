@@ -12,7 +12,6 @@ from typing import Annotated
 
 import click
 import typer
-import uvicorn
 from rich.console import Console
 from rich.text import Text
 from typer.core import TyperCommand
@@ -126,6 +125,8 @@ def _server_default(
             error(str(e))
             raise typer.Exit(code=1) from e
         return
+
+    import uvicorn
 
     fastapi_app = create_app(config, config_path=cfg_path if cfg_path.exists() else None)
     uvicorn.run(

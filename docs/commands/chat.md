@@ -292,12 +292,13 @@ failed tests are reported separately. Any unsolved task exits nonzero.
 ## Go chat frontend
 
 Interactive chat needs a terminal on stdin and stdout. On Linux and macOS,
-the bundled client builds with Go 1.25 or newer. `make install` offers to
-install Go if needed. Direct uv installs and upgrades can build the client
-on first use, which may download Go dependencies. Subsequent launches reuse
-`~/.cache/drove/chat/`. An absolute path in `DROVE_CHAT_BIN` takes precedence
-over `~/.local/bin/drove-chat`, then the bundled client. Only use a trusted
-binary. [Headless mode](#headless-chat) requires no Go client.
+Drove first checks for a SHA-256-verified prebuilt release binary matching the
+installed Go sources and otherwise builds the bundled client locally with
+Go 1.25 or newer. `make install` offers to install Go if needed. Subsequent
+launches reuse `~/.cache/drove/chat/`. An absolute path in `DROVE_CHAT_BIN`
+takes precedence over `~/.local/bin/drove-chat`, then the cached/prebuilt or
+bundled client. Only use a trusted binary. [Headless mode](#headless-chat)
+requires no Go client.
 
 Go renders the picker and chat. Python handles model requests, tools,
 permissions and session files. A disconnect ends the run without replaying

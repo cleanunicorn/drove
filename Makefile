@@ -1,4 +1,4 @@
-.PHONY: install install-go install-llama install-go-chat build-go-chat install-go-proxy build-go-proxy setup completions test test-observe-web-browser cov lint fmt typecheck \
+.PHONY: install install-go install-llama install-go-chat build-go-chat install-go-proxy build-go-proxy build-release-binaries setup completions test test-observe-web-browser cov lint fmt typecheck \
         service-install service-uninstall service-start service-stop service-restart service-status service-logs
 
 DROVE_BIN := $(HOME)/.local/share/uv/tools/drove/bin/drove
@@ -54,7 +54,9 @@ install:
 			echo "[drove] warning: could not record checkout revision." >&2; \
 	fi; \
 	if [ -z "$${DROVE_CHAT_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-chat" ]; then \
-		if ! "$$tool_python" scripts/install_go.py --check --quiet --bin-dir "$$GO_BIN_DIR"; then \
+		if "$$tool_python" -I -m drove.chat_binary --prebuilt-only; then \
+			:; \
+		elif ! "$$tool_python" scripts/install_go.py --check --quiet --bin-dir "$$GO_BIN_DIR"; then \
 			case "$${DROVE_INSTALL_GO:-}" in \
 				1|[Tt][Rr][Uu][Ee]|[Yy]|[Yy][Ee][Ss]) install_go=1 ;; \
 				0|[Ff][Aa][Ll][Ss][Ee]|[Nn]|[Nn][Oo]) install_go=0 ;; \
@@ -190,6 +192,9 @@ build-go-proxy:
 install-go-proxy: build-go-proxy
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 build/drove-proxy "$(HOME)/.local/bin/drove-proxy"
+
+build-release-binaries:
+	uv run python scripts/release.py build-binaries --out-dir build/release-binaries
 
 # ── Development ────────────────────────────────────────────────────────────────
 

@@ -1,18 +1,13 @@
 """Run the Go request browser and quantization picker from the bundled chat client.
 
 ``drove observe`` and the ``drove models download`` quantization picker use
-``drove-chat observe`` and ``drove-chat pick`` by default. Each has its own
-switch, so one can go back to the Textual screen without the other:
-
-- ``DROVE_OBSERVE_IMPL`` / ``DROVE_PICKER_IMPL`` = ``auto`` (default),
-  ``go`` or ``python``. ``auto`` uses Go on a terminal and falls back to
-  Python when the client cannot be built or started. ``go`` never falls back.
+``drove-chat observe`` and ``drove-chat pick``.
 
 The client gets one request line over a private socket pair and answers
 ``ready`` before it takes the terminal. Until then nothing has been drawn,
-so a missing, outdated or broken client raises :class:`ScreenUnavailable`
-and the caller may show the Python screen instead. Once the screen is up,
-a failure raises :class:`ScreenFailed`: the user has already seen it.
+so a missing, outdated or broken client raises :class:`ScreenUnavailable`.
+Once the screen is up, a failure raises :class:`ScreenFailed`: the user has
+already seen it.
 """
 
 from __future__ import annotations
@@ -29,7 +24,7 @@ import tempfile
 import termios
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from drove.chat_binary import (
     BuildUnavailable,
@@ -49,11 +44,9 @@ _RESET_TERMINAL = (
     b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l\x1b[0m"
 )
 
-Impl = Literal["auto", "go", "python"]
-
 
 class ScreenUnavailable(Exception):
-    """The Go screen did not start. Nothing was drawn, so another screen may run."""
+    """The Go screen did not start. Nothing was drawn."""
 
     def __init__(self, message: str, *, next_step: str | None = None) -> None:
         super().__init__(message)
@@ -62,14 +55,6 @@ class ScreenUnavailable(Exception):
 
 class ScreenFailed(Exception):
     """The Go screen started and then failed."""
-
-
-def selected_impl(variable: str) -> Impl | None:
-    """The implementation chosen by *variable*; None for an unrecognized value."""
-    value = os.environ.get(variable, "").strip().lower() or "auto"
-    if value in ("auto", "go", "python"):
-        return value  # type: ignore[return-value]
-    return None
 
 
 def is_terminal() -> bool:

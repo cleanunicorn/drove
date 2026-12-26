@@ -77,7 +77,7 @@ TIPS = {
     "diff": "/diff shows file changes since your last message.",
     "plan": "/plan opens the full task list and shows progress.",
     "plan-mode": "/plan on blocks edits and shell commands. /plan off ends planning.",
-    "shell": "/shell opens Bash. Press Ctrl+] at its prompt to return to chat.",
+    "shell": "Ctrl+] switches between chat and Bash. Programs keep running.",
     **CLIENT_TIPS,
 }
 

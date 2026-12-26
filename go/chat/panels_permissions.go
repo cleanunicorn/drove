@@ -21,9 +21,17 @@ type pendingGrant struct {
 
 type grantEditor struct {
 	rules                       []Choice
+	settings                    []Setting
+	open                        map[string]bool // categories that show their tools
 	allowAll, editing, internal bool
-	index, tool                 int
+	row, index, tool            int // selected row, edited rule and its tool
 	scope                       textinput.Model
+}
+
+// A grantRow is one line to choose: Allow all, a setting, a rule or a new rule.
+type grantRow struct {
+	kind  string
+	index int
 }
 
 var permissionTools = []struct{ id, label string }{
@@ -34,12 +42,139 @@ var permissionTools = []struct{ id, label string }{
 
 func (g *grantEditor) init(d *Dialog) {
 	g.rules = append([]Choice(nil), d.Rows...)
+	g.settings = append([]Setting(nil), d.Settings...)
 	g.allowAll = d.Value == "all"
+	g.open = map[string]bool{}
+	for _, s := range g.settings {
+		if s.Parent != "" && s.Value != "default" {
+			g.open[s.Parent] = true
+		}
+	}
+}
+
+func (g *grantEditor) rows() []grantRow {
+	rows := []grantRow{{"all", 0}}
+	for i, s := range g.settings {
+		if s.Parent == "" || g.open[s.Parent] {
+			rows = append(rows, grantRow{"setting", i})
+		}
+	}
+	for i := range g.rules {
+		rows = append(rows, grantRow{"rule", i})
+	}
+	return append(rows, grantRow{"new", len(g.rules)})
+}
+
+func (g *grantEditor) current() grantRow {
+	rows := g.rows()
+	return rows[max(0, min(g.row, len(rows)-1))]
+}
+
+func (g *grantEditor) move(delta int) {
+	g.row = max(0, min(g.row+delta, len(g.rows())-1))
+}
+
+func (g *grantEditor) highlight(kind string, index int) {
+	for i, row := range g.rows() {
+		if row == (grantRow{kind, index}) {
+			g.row = i
+		}
+	}
+}
+
+// tools counts a category's tools and those with their own choice.
+func (g *grantEditor) tools(category string) (all, chosen int) {
+	for _, s := range g.settings {
+		if s.Parent == category && category != "" {
+			all++
+			if s.Value != "default" {
+				chosen++
+			}
+		}
+	}
+	return
+}
+
+// cycle picks the next or previous choice for the selected row.
+func (g *grantEditor) cycle(delta int) {
+	row := g.current()
+	if row.kind == "all" {
+		g.allowAll = !g.allowAll
+	}
+	if row.kind != "setting" {
+		return
+	}
+	s := &g.settings[row.index]
+	for i, c := range s.Choices {
+		if c.ID == s.Value {
+			s.Value = s.Choices[(i+delta+len(s.Choices))%len(s.Choices)].ID
+			return
+		}
+	}
+}
+
+// activate opens what the selected row holds, or changes it if there is nothing inside.
+func (g *grantEditor) activate() {
+	row := g.current()
+	if row.kind == "rule" || row.kind == "new" {
+		g.selectRule(row.index)
+		return
+	}
+	if row.kind == "setting" {
+		s := g.settings[row.index]
+		if tools, _ := g.tools(s.ID); tools > 0 {
+			g.open[s.ID] = !g.open[s.ID]
+			return
+		}
+	}
+	g.cycle(1)
+}
+
+func (g *grantEditor) remove() {
+	switch row := g.current(); row.kind {
+	case "setting":
+		g.settings[row.index].Value = "default"
+	case "rule":
+		g.rules = append(g.rules[:row.index], g.rules[row.index+1:]...)
+		if row.index == len(g.rules) && row.index > 0 {
+			g.row--
+		}
+	}
+}
+
+// effect says what a setting does right now. Its own choice wins over its
+// category's, and that one over Allow all.
+func (g *grantEditor) effect(s Setting) (text string, allowed bool) {
+	value := s.Value
+	for _, parent := range g.settings {
+		if value == "default" && s.Parent == parent.ID && s.Parent != "" {
+			value = parent.Value
+		}
+	}
+	switch value {
+	case "allow":
+		return "never asks", true
+	case "once":
+		return "asks once, until that shell closes", false
+	case "ask":
+		if s.ID == "terminal" {
+			return "always asks", false
+		}
+		return "always asks, except for your rules", false
+	}
+	if g.allowAll {
+		return "never asks", true
+	}
+	return s.Standard, false
 }
 
 func (g *grantEditor) selectRule(index int) {
 	if g.editing || index < 0 || index > len(g.rules) {
 		return
+	}
+	g.highlight("rule", index)
+	if index == len(g.rules) {
+		g.highlight("new", index)
 	}
 	g.editing = true
 	g.index = index
@@ -65,10 +200,11 @@ func (g *grantEditor) save() string {
 	}
 	tool := permissionTools[g.tool]
 	internal := tool.id == "fetch_url" && g.internal
-	label := tool.label + " | " + scope + " | this conversation"
+	label := tool.label + " · " + scope
 	if internal {
 		label += " (including private addresses)"
 	}
+	label += " · this conversation"
 	updated := Choice{Key: tool.id, Group: scope, Selected: internal, Label: label}
 	if g.index < len(g.rules) {
 		old := g.rules[g.index]
@@ -79,6 +215,7 @@ func (g *grantEditor) save() string {
 		g.rules = append(g.rules, updated)
 	}
 	g.editing = false
+	g.highlight("rule", g.index)
 	return ""
 }
 
@@ -88,6 +225,14 @@ func (g *grantEditor) values() []string {
 		mode = "all"
 	}
 	values := []string{mode}
+	if len(g.settings) > 0 {
+		access := map[string]string{}
+		for _, s := range g.settings {
+			access[s.ID] = s.Value
+		}
+		data, _ := json.Marshal(map[string]any{"access": access})
+		values = append(values, string(data))
+	}
 	for _, c := range g.rules {
 		var item any = pendingGrant{Tool: c.Key, Scope: c.Group, Internal: c.Selected}
 		if c.ID != "" {
@@ -124,14 +269,24 @@ func (m *Panel) permissionKey(k string, key tea.KeyMsg) Action {
 	switch k {
 	case "n":
 		g.selectRule(len(g.rules))
-	case "e", "enter":
-		if len(g.rules) > 0 {
-			g.selectRule(g.index)
+	case "e":
+		if row := g.current(); row.kind == "rule" {
+			g.selectRule(row.index)
 		}
-	case "up":
-		g.index = max(0, g.index-1)
-	case "down":
-		g.index = max(0, min(len(g.rules)-1, g.index+1))
+	case "enter", " ":
+		g.activate()
+	case "up", "shift+tab":
+		g.move(-1)
+	case "down", "tab":
+		g.move(1)
+	case "left":
+		g.cycle(-1)
+	case "right":
+		g.cycle(1)
+	case "home":
+		g.move(-len(g.rows()))
+	case "end":
+		g.move(len(g.rows()))
 	case "pgup":
 		m.scroll(-m.page)
 		return Action{}
@@ -139,14 +294,13 @@ func (m *Panel) permissionKey(k string, key tea.KeyMsg) Action {
 		m.scroll(m.page)
 		return Action{}
 	case "x", "delete":
-		if g.index >= 0 && g.index < len(g.rules) {
-			g.rules = append(g.rules[:g.index], g.rules[g.index+1:]...)
-			g.index = max(0, min(g.index, len(g.rules)-1))
-		}
+		g.remove()
 	case "a":
 		g.allowAll = !g.allowAll
 	case "ctrl+s":
 		return m.answer("apply", g.values()...)
+	case "ctrl+d":
+		return m.answer("save", g.values()...)
 	}
 	m.reveal = true
 	return Action{}
@@ -185,19 +339,114 @@ func (m *Panel) permissionBody(w int, p Palette) (panelContent, string) {
 		button("enter", "Save rule · Enter")
 		return b, "Tab tool · Enter save rule · Esc cancel edit"
 	}
-	b.lines = strings.Split(ansi.Wrap(clean(m.dialog.Body), w, ""), "\n")
-	button("a", toggle(g.allowAll)+" Allow all · a")
-	b.lines = append(b.lines, strings.Split(ansi.Wrap("Skips prompts even for private fetches. Interactive shell requests still require approval.", w, ""), "\n")...)
-	for i, c := range g.rules {
-		b.row(strings.Split(ansi.Hardwrap(panelLine(c.Label), max(1, w-2), true), "\n"), i == g.index, "grant", i, w, p)
+	muted := lipgloss.NewStyle().Foreground(p.Muted)
+	for _, line := range wrapText(clean(m.dialog.Body), w) {
+		b.lines = append(b.lines, muted.Render(line))
 	}
-	if len(g.rules) == 0 {
-		b.lines = append(b.lines, "No scoped rules")
+	b.lines = append(b.lines, "")
+	// Label and choice share a line. What it does goes beside them, or below if narrow.
+	const labels = 23
+	choices := 0
+	for _, s := range g.settings {
+		for _, c := range s.Choices {
+			choices = max(choices, ansi.StringWidth(c.Label)+4)
+		}
 	}
-	button("n", "New rule · n")
-	if len(g.rules) > 0 {
-		button("x", "Remove selected rule · x")
+	setting := func(i int, label, choice, effect string, chosen, allowed bool) {
+		label = ansi.Truncate(label, labels-1, "…")
+		label += strings.Repeat(" ", labels-ansi.StringWidth(label))
+		choice = "‹ " + choice + " ›"
+		choice += strings.Repeat(" ", max(0, choices-ansi.StringWidth(choice)))
+		lead, selected := "  ", i == g.row
+		text, value, note := lipgloss.NewStyle().Foreground(p.Text), muted, muted
+		if chosen {
+			value = lipgloss.NewStyle().Foreground(p.Accent).Bold(true)
+		}
+		if allowed {
+			note = lipgloss.NewStyle().Foreground(p.Warn)
+		}
+		if selected {
+			lead = "› "
+			text = lipgloss.NewStyle().Foreground(p.Accent).Reverse(true).Bold(true)
+			value, b.start = text, len(b.lines)
+		}
+		y := len(b.lines)
+		b.hits = append(b.hits, panelHit{2 + labels, y, ansi.StringWidth(choice), "permission-value", i})
+		b.hits = append(b.hits, panelHit{0, y, w, "permission", i})
+		line := text.Render(lead+label) + value.Render(choice)
+		if ansi.StringWidth(line)+2+ansi.StringWidth(effect) <= w {
+			b.lines = append(b.lines, line+"  "+note.Render(effect))
+		} else {
+			b.lines = append(b.lines, line)
+			for _, part := range wrapText(effect, max(1, w-6)) {
+				b.hits = append(b.hits, panelHit{0, len(b.lines), w, "permission", i})
+				b.lines = append(b.lines, "      "+note.Render(part))
+			}
+		}
+		if selected {
+			b.end = len(b.lines)
+		}
 	}
+	hint := "Enter change"
+	for i, row := range g.rows() {
+		selected := i == g.row
+		switch row.kind {
+		case "all":
+			choice, effect := "Off", "each setting below decides"
+			if g.allowAll {
+				choice, effect = "On", "nothing asks, except where you choose Ask"
+			}
+			setting(i, "Allow all", choice, effect, g.allowAll, g.allowAll)
+			if len(g.settings) > 0 {
+				b.lines = append(b.lines, "")
+			}
+		case "setting":
+			s := g.settings[row.index]
+			choice := s.Value
+			for _, c := range s.Choices {
+				if c.ID == s.Value {
+					choice = c.Label
+				}
+			}
+			label := "    " + panelLine(s.Label)
+			effect, allowed := g.effect(s)
+			if s.Parent == "" {
+				label = "  " + panelLine(s.Label)
+				if tools, chosen := g.tools(s.ID); tools > 0 {
+					mark := "▸ "
+					if g.open[s.ID] {
+						mark = "▾ "
+					}
+					label = mark + panelLine(s.Label)
+					if chosen > 0 {
+						effect += " · " + panelPlural(chosen, "tool") + " set separately"
+					}
+					if selected {
+						hint = "←/→ change · Enter tools"
+					}
+				}
+			}
+			setting(i, label, choice, effect, s.Value != "default", allowed)
+		case "rule", "new":
+			if row.index == 0 {
+				b.lines = append(b.lines, "", muted.Render("Rules allow one directory, exact command or site"))
+			}
+			if row.kind == "new" {
+				b.row([]string{"+ New rule · n"}, selected, "grant", row.index, w, p)
+				if selected {
+					hint = "Enter new rule"
+				}
+				continue
+			}
+			rule := panelLine(g.rules[row.index].Label)
+			b.row(strings.Split(ansi.Hardwrap(rule, max(1, w-2), true), "\n"), selected, "grant", row.index, w, p)
+			if selected {
+				hint = "Enter edit · x remove"
+			}
+		}
+	}
+	b.lines = append(b.lines, "")
 	button("ctrl+s", "Apply to this conversation · Ctrl+S")
-	return b, "↑/↓ choose · Enter edit · n new · x remove · Ctrl+S apply · Esc discard"
+	button("ctrl+d", "Apply and save as default · Ctrl+D")
+	return b, "↑/↓ choose · " + hint + " · Ctrl+S apply · Esc discard"
 }

@@ -75,6 +75,7 @@ class PaneState:
     messages: int = 0
     queued: int = 0
     allow_all: bool = False
+    allow_limits: bool = False  # Allow all is on, but some tools still ask.
     #: "Tool calls" is a request that ended in tool calls while its turn runs on.
     outcome: str = "Ended"
     last_reply_at: str | None = None
@@ -265,7 +266,7 @@ class PaneState:
         if self.unsafe:
             return "UNSAFE"
         if self.allow_all:
-            return "Allow all"
+            return "Allow most" if self.allow_limits else "Allow all"
         return ""
 
     def counts(self) -> str:
@@ -278,7 +279,7 @@ class PaneState:
         return "\n".join(rows)
 
     def workspace(self) -> str:
-        access = "Off · UNSAFE" if self.unsafe else "Allow all" if self.allow_all else "By rule"
+        access = "Off · UNSAFE" if self.unsafe else self.workspace_summary() or "By rule"
         workspace = [pair("Snapshots", "On" if self.snapshots else "Off")]
         if self.files is not None:
             workspace.insert(0, pair("Last turn files", str(self.files)))

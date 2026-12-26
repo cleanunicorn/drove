@@ -75,18 +75,20 @@ the exact command or a diff of the edit:
 
 The question names the scope. For a shell command it is that exact command in that
 exact directory, so saving `make test` does not allow `make deploy`. File edits
-offer only **y**, **n** and **g**.
+offer only **y**, **n** and **g**. For the interactive shell, **s** lasts until that
+shell closes.
 
 If a command needs your input, ask for a **terminal handoff**. Check the command
-before you approve it. Chat pauses while you use the terminal. Enter a password
-only at a trusted program's password prompt. When the `drove$` prompt appears,
-press **Ctrl+]** to return to chat. The model gets the command's exit status.
+first. Chat pauses while you use the terminal. Enter a password
+only at a trusted program's password prompt. Press **Ctrl+]** to return to chat.
+The model gets the command's exit status, or learns that it is still running.
 Your keystrokes and terminal output stay out of the conversation.
 
 You can also open the [interactive shell](./cli.md#interactive-shell) yourself
-with `/shell`. It keeps its working directory and variables between visits.
-Every model request to use that shell needs your approval, even with Allow all
-or `--dangerously-skip-permissions`. Close it with `/shell close` when done.
+with `/shell` or **Ctrl+]**. Press **Ctrl+]** to switch back and forth. Programs
+keep running, and the shell keeps its directory and variables between visits.
+The model asks before it uses that shell, unless Allow all or your setting for it
+in `/permissions` says otherwise. Close it with `/shell close` when done.
 
 ### 4. Watch, steer or stop
 
@@ -144,7 +146,7 @@ These are the built-in tools and what happens by default with a local server:
 | `explore_codebase` | Answers a broad question using a separate read-only agent, returning a summary | Only outside the working directory |
 | `edit_file` | Replaces text in a file | Every time |
 | `write_file` | Creates or replaces a file | Every time |
-| `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory. Always for the interactive shell. |
+| `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory |
 | `check_background_task` | Reads the latest output or waits up to 10 minutes for the command to end | Never |
 | `fetch_url` | Downloads a web page | Once per site until you allow it; private addresses get a separate warning |
 | `todo_write` | Updates the plan shown in the side pane | Never |
@@ -162,7 +164,8 @@ endpoint, **every** read asks, because the content leaves your machine.
 | **g**, or **Allow all** in `/permissions` | Allowed | Allowed | You trust this conversation's work |
 | `--dangerously-skip-permissions` | Allowed | Allowed | You are in a disposable container or VM |
 
-`/permissions` shows and edits the rules for the open conversation. The last two
+In `/permissions` you can also set each category or tool to **Allow** or **Ask every
+time**. For example, turn on Allow all but keep web pages on Ask. The last two
 rows let the model run any command as you, including ones `/undo` cannot reverse.
 To allow a few routine commands in a trusted project instead, use
 [command groups](./cli.md#chat-controls).
@@ -222,7 +225,7 @@ To use the harness from an editor or another app, see
 | **Ctrl+P** | Search commands, messages and files |
 | `@` | Insert a file path |
 | `!cmd` / `!!cmd` | Run a command, sharing its output or not |
-| `/shell` / **Ctrl+]** | Open the interactive shell / return to chat at the `drove$` prompt |
+| **Ctrl+]** or `/shell` | Open the interactive shell. **Ctrl+]** there returns to chat and leaves programs running |
 | `/shell close` | End the interactive shell session |
 | `/model` | Switch models and keep the conversation |
 | `/plan on` / `/plan off` | Block or allow changes |

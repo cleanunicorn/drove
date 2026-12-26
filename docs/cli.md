@@ -21,7 +21,7 @@ the command; subcommand options follow it.
 | `drove server status` | Inspect the running proxy | `-w, --watch [N]`, `-V, --verbose` |
 | `drove acp` | Run the [ACP agent](#acp-agent) on stdio | `--accept-edits`, `--dangerously-skip-permissions` |
 | `drove integrate bb` | Register the ACP agent in bb | `--dry-run`, `--remove` |
-| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume [ID]`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (skips ordinary tool approvals, sandboxes only) |
+| `drove chat [MODEL]` | Open terminal chat, or run one task headlessly | `-p, --print TASK` and `--json` ([headless](#headless-chat)), `-c, --continue`, `-r, --resume [ID]`, `-s, --system`, `-e, --endpoint`, `-k, --api-key`, `--accept-edits`, `--plan`, `--coding-prompt`, `--dangerously-skip-permissions` (skips all tool approvals, sandboxes only) |
 | `drove config [KEY] [VALUE]` | Show, get, or set global settings | Dotted keys, e.g. `llama_server.n_gpu_layers` |
 | `drove models list` | List installed models | `-V, --verbose` |
 | `drove models download REF` | Download `org/repo[:QUANT]` | `-n, --name`, `-y, --yes`, `--tts-engine`, `--repair-config`, `-V, --verbose` |
@@ -732,18 +732,44 @@ Tool confirmations dock inline directly above the composer so the conversation
 transcript stays visible and scrollable while you decide. Shortcuts are **y**
 (allow once), **n** or **Esc** (deny once), **s** (allow this scope for the
 session), **a** (save this scope), and **g** (turn on Allow all for this chat).
-[Interactive shell](#interactive-shell) requests only offer allow once or deny.
-`write_file` and `edit_file` approvals and completed entries include a unified diff preview
-against any existing regular UTF-8 file inside the working directory alongside
-the exact literal arguments; paths outside the working directory or traversing
-symlinks show only the proposed content without probing disk.
+For an [interactive shell](#interactive-shell) request, **s** allows every request
+until that shell closes.
+
+The question shows the full command, path or URL in plain text. Characters that
+could hide or reorder text appear as codes, such as `⟨U+202E⟩`, and long gaps are
+named, such as `⟨500 spaces⟩`. `write_file` and `edit_file` approvals show the whole
+change as a unified diff for regular UTF-8 files up to 256 KiB inside the working
+directory. When the original cannot be previewed, you see only the proposed changes.
+This includes paths outside the working directory and paths through symlinks.
+Completed entries show the diff, cut after
+120 lines, and the literal arguments.
 Esc on an inline approval denies the call rather than stopping the whole turn.
 
-Use `/permissions` (also listed by `/help` and autocomplete) to inspect and stage
-permissions before a tool asks. Select a rule to edit it, or choose **New rule**;
-choose a readable tool name, enter the scope, then **Save rule**. **Remove** deletes
-the selected rule from the draft. **Apply** installs the draft; **Cancel** or **Esc**
-leaves the active permissions unchanged. Save or clear a pending scope before Apply.
+Use `/permissions` (also listed by `/help` and autocomplete) to choose what asks.
+The most specific setting wins. Drove checks a rule first, then the tool, then its
+category, then **Allow all**. Each line says what it does right now.
+
+| Category | Tools you can set separately | With **Follow Allow all**, while Allow all is off |
+| --- | --- | --- |
+| Read files | `read_file`, `list_files`, `search_files`, `explore_codebase` | Asks outside the working directory |
+| Edit files | `write_file`, `edit_file` | Asks every time |
+| Shell commands | `shell_execute` | Asks for each new command |
+| [Interactive shell](#interactive-shell) | Requests to use your open shell | Asks every time |
+| Web pages | `fetch_url` | Asks for each new site |
+
+- **Allow** never asks. For reads, that includes any directory and remote endpoints.
+  For web pages, it includes private addresses.
+- **Ask every time** asks even while Allow all is on, and for reads inside the
+  working directory. Only your rules are exempt.
+- **Ask once per shell** is for the interactive shell. One approval lasts until
+  that shell closes.
+
+Press **Enter** on a category to set its tools, and **←/→** to change a line. Select a
+rule to edit it, or choose **New rule**: choose a tool, enter the scope, then **Save
+rule**. **x** removes a rule or resets a setting. **Ctrl+S** applies the draft to this
+conversation. **Ctrl+D** also saves Allow all and the settings, but not the rules, as
+the default for new conversations. **Esc** discards the draft. Save or clear a pending
+scope before you apply.
 The editor is available at any time, including while a reply runs. A tool call that
 would ask for approval waits until the editor closes, then follows the new rules.
 
@@ -753,22 +779,21 @@ directory. Shell scopes match the exact command after trimming surrounding
 whitespace, in this chat's working directory, including background calls and any
 timeout; there are no prefix or glob matches. Fetch scopes name one HTTP(S) origin
 (scheme, host, port), with a separate option for private/internal addresses.
-Remote reads still ask on every call, even with a directory rule; the editor marks
-these rules inactive. Local reads inside the working directory and background-task
+Remote reads still ask on every call, even with a directory rule, unless you set them
+to **Allow**; the editor marks these rules inactive. Local reads inside the working directory and background-task
 status checks already need no approval.
 
-**Allow all** permits ordinary shell commands, writes, remote reads and
-private-address fetches and redirects without approval. **Allow All
+**Allow all** permits shell commands, including those in the interactive shell, writes,
+remote reads and private-address fetches and redirects without approval. **Allow All
 Tools for This Chat (g)** in a confirmation also approves the pending call. Its
 active state stays visible in the chat status bar. To restore prompts, turn off
 **Allow all** in `/permissions` and select **Apply**. Argument validation, output
 caps, timeouts, DNS pinning and URL validation still apply. Changes in the editor
 affect subsequent tool calls.
 
-Allow all and other conversation settings, such as shell/write rules in the editor,
-last only for the current conversation. `/new`, `/clear`, switching model, or
-loading a saved conversation restores your saved defaults. They are never saved to config or
-conversation files. Saved config rules appear as **saved defaults**; removing or
+Unless you save them with **Ctrl+D**, Allow all and the category and tool settings last
+only for the current conversation, as do shell/write rules in the editor. `/new`, `/clear`, switching model, or
+loading a saved conversation restores your saved defaults. They are never saved to conversation files. Saved config rules appear as **saved defaults**; removing or
 changing one in this editor overrides it for this conversation only, and a new
 conversation restores the saved default.
 Later **Allow for session** or **Allow always** approvals (directory, origin or exact
@@ -840,19 +865,33 @@ plan and `/plan off` returns to normal tool permissions.
 
 **`chat_permissions = "allow-all"` makes Allow all the default.** Set it once to start
 every interactive conversation, including after `/new`, a model switch or loading a
-session, with ordinary tool approvals disabled:
+session, with tool approvals disabled:
 
 ```bash
 drove config chat_permissions allow-all   # `ask` restores the prompts
 ```
 
-The model can then do everything described for `--dangerously-skip-permissions` below,
+Use `chat_tool_permissions` for exceptions, or to set a category or tool without Allow
+all. **Ctrl+D** in `/permissions` writes both settings for you:
+
+```toml
+chat_permissions = "allow-all"
+
+[chat_tool_permissions]
+fetch_url = "ask"
+terminal = "once"      # the interactive shell
+```
+
+The keys are `read_files`, `edit_files`, `terminal` and the tool names in the table
+above. The values are `allow`, `ask` and, only for `terminal`, `once`.
+
+With Allow all, the model can do everything described for `--dangerously-skip-permissions` below,
 in every directory you open and on remote endpoints too. Unlike the flag, `/permissions`
 can turn it off for the open conversation, and plan mode still blocks edits and shell
-commands. `drove chat -p` and `drove acp` ignore the setting and still need the flag.
+commands. `drove chat -p` and `drove acp` ignore both settings and still need the flag.
 
-**`--dangerously-skip-permissions` skips ordinary tool approvals.** With it, the
-model can run shell commands, write or overwrite files, read outside the working
+**`--dangerously-skip-permissions` skips every tool approval,** whatever `/permissions`
+says. With it, the model can run shell commands, use the interactive shell, write or overwrite files, read outside the working
 directory and fetch HTTP(S) URLs, internal addresses included, without asking.
 Execution checks still apply: recursive reads stay within the approved scope,
 invalid paths and URLs still fail, and tool output is still capped. With
@@ -1023,34 +1062,57 @@ machine. Never put passwords in a command line, including `!!cmd`.
 
 In interactive `drove chat` on Linux or macOS, type `/shell` to open Bash in
 the chat's working directory. It starts without profile or rc files and with
-Bash history disabled. At the `drove$` prompt, **Ctrl+]** returns to chat and
-leaves Bash running. Type `/shell` again to continue in the same directory with
-the same shell variables. To end the session, type `exit` and press **Ctrl+]**
-when prompted, or use `/shell close` in chat. Quitting, changing conversations,
-forking or undoing closes the shell. It cannot be restored from a saved conversation.
+Bash history disabled.
 
-The model can request two modes of `shell_execute` in this shell. Check the
-exact command every time. **y** allows one call and **n** or **Esc** denies it.
-Saved rules, Allow all and `--dangerously-skip-permissions` cannot skip this check.
+Press **Ctrl+]** to switch between the shell and chat at any time, including
+while a command or a full-screen program is running or the model is replying. In
+chat, answer or close an open prompt first. If the model needs an approval while
+you are in the shell, chat rings the bell according to `chat_notify`.
+Whatever runs in the shell keeps running. When you go back, you see the output you
+missed, up to the last 256 KiB, and full-screen programs repaint. Programs in the
+shell never receive **Ctrl+]**, so use another key for it in Vim (`g]` or `:tag`).
+
+To end the session, type `exit` and press **Ctrl+]** when prompted, or use
+`/shell close` in chat. Quitting, changing conversations, forking or undoing
+closes the shell and stops what runs in it. It cannot be restored from a saved
+conversation.
+
+The model can request two modes of `shell_execute` in this shell. By default each
+request asks. **y** allows one call, **s** allows every call until this shell closes and
+**n** or **Esc** denies it. Allow all covers these requests too. To treat the shell
+differently, set **Interactive shell** in `/permissions` to **Allow**, **Ask once per
+shell** or **Ask every time**. Rules for ordinary commands never apply here, because the
+shell's directory and credentials can change between calls.
+
+A handoff that runs without asking can start while you type a message. The shell
+ignores typing until you pause for a moment. If a bracketed paste starts during
+that time, Drove discards the entire paste, even if it arrives in parts.
 
 - **Handoff** (`"terminal": "handoff"`) pauses chat and runs the command with
-  you at the terminal. Finish interacting with the program, then press **Ctrl+]**
-  at the `drove$` prompt. The model receives the requested command's exit status.
+  you at the terminal. Press **Ctrl+]** to return to chat. The model receives the
+  requested command's exit status. If you return before the command ends, the model
+  learns only that it is still running, so tell it when the command is done.
   If a command replaces Bash with `exec`, you can keep interacting with that
   program until it exits. When the shell or its replacement exits, press
   **Ctrl+]** at the return prompt. The next handoff starts a new shell.
 - **Reuse** (`"terminal": "reuse"`) runs a follow-up command in the same Bash
   session without interactive input. **Its output goes to the model**, which
   may be remote. Stopping a reuse command or hitting its timeout closes the shell.
+  The model is told to use this only for commands that need the shell's directory,
+  variables or sudo access. After you use `sudo` in the shell, a reuse command can
+  run `sudo` without a password until those credentials expire.
 
+The model cannot use the shell while a program is running or a command is half
+typed in it. It is told to ask you to finish first.
 Both modes use the shell's current directory. For an existing shell, the approval
 shows that directory locally. Both modes reject `workdir` and `"background": true`.
 When Bash or its replacement exits, Drove stops jobs in that terminal session,
 including jobs started with `&`. A program that starts a separate session can
 outlive it.
 Ordinary tool calls, `!` and `!!` still start separate shells.
-Interactive shell access is unavailable in plan mode, headless chat, ACP and
-older Go clients.
+Interactive shell access is unavailable in headless chat, ACP and older Go
+clients. In plan mode you can return to an open shell but not start one, and the
+model cannot use it.
 
 **Enter passwords only at a trusted program's password prompt.** Drove excludes
 private terminal input and output from chat, model requests and command logs.

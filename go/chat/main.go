@@ -103,6 +103,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 	if f.Palettes != nil {
 		m.palettes = f.Palettes
 	}
+	away := m.terminalID != ""
 	dialogChanged := (f.Dialog == nil) != (m.frame.Dialog == nil) || (f.Dialog != nil && m.frame.Dialog.ID != f.Dialog.ID)
 	approval := f.Dialog != nil && f.Dialog.Kind == "approval"
 	if dialogChanged {
@@ -226,6 +227,11 @@ func (m *client) apply(f Frame) tea.Cmd {
 	if f.Follow {
 		m.transcript.Follow()
 	}
+	if approval && (away || m.terminalID != "") {
+		// The user has not seen this prompt. Do not let the first letter they
+		// type after returning answer it.
+		m.reviewRequired = true
+	}
 	if m.terminalID != "" {
 		// Stop scheduling socket reads. The handoff loop takes over the decoder.
 		m.notice = "" // The toast's dismissal timer won't run while detached.
@@ -256,6 +262,8 @@ func (m *client) dispatch(a Action) tea.Cmd {
 	switch a.Kind {
 	case "":
 		return nil
+	case "notice":
+		return m.toast(a.Value)
 	case "palette":
 		if m.openMenu() {
 			return m.tipUse("palette")
@@ -370,6 +378,13 @@ func (m *client) key(k tea.KeyMsg) Action {
 	if m.paste.active() && k.Type != tea.KeyEsc && (m.frame.Dialog == nil || m.reviewRequired) {
 		m.paste.keys = append(m.paste.keys, k)
 		return Action{}
+	}
+	if k.Type == tea.KeyCtrlCloseBracket && m.menu.current() == nil && !m.transcript.Capturing() {
+		// The controller reads the same key in the shell to return here.
+		if m.frame.Dialog != nil {
+			return Action{Kind: "notice", Value: "Answer or close the prompt before you switch to Bash."}
+		}
+		return Action{Kind: "command", Value: "/shell"}
 	}
 	if m.frame.Dialog != nil {
 		if m.reviewRequired {

@@ -66,6 +66,7 @@ func (m *client) rootItems() []menuItem {
 		option(layout, "", "layout", ""),
 		option("Search conversation", "Ctrl+F", "find", ""),
 		option("Toggle tool output", "Ctrl+O", "tools", ""),
+		option("Switch to Bash", "Ctrl+]", "command", "/shell"),
 		option("Toggle side pane", "F2", "pane", ""),
 		option("Side pane sections", "Collapse or expand", "page", "pane-sections"),
 		option("Jump to latest output", "Ctrl+End", "follow", ""),

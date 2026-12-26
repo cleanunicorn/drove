@@ -184,6 +184,14 @@ func TestToolbarClicksAndKeyboard(t *testing.T) {
 	if a := m.key(tea.KeyMsg{Type: tea.KeyF2}); a.Kind != "pane" {
 		t.Fatal(a)
 	}
+	if a := m.key(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket}); a.Kind != "command" || a.Value != "/shell" {
+		t.Fatalf("Ctrl+] = %+v", a)
+	}
+	m.frame.Dialog = &Dialog{Kind: "approval", Inline: true}
+	if a := m.key(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket}); a.Kind != "notice" {
+		t.Fatalf("Ctrl+] with a prompt open = %+v", a)
+	}
+	m.frame.Dialog = nil
 	if a := m.key(tea.KeyMsg{Type: tea.KeyCtrlO}); a.Kind != "tools" {
 		t.Fatal(a)
 	}

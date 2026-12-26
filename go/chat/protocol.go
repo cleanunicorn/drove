@@ -37,9 +37,17 @@ type Choice struct {
 	Selected, Disabled                    bool
 }
 
+// Setting is one /permissions choice. A category's tools name it as their Parent.
+// Standard says what happens when neither the setting nor Allow all decides.
+type Setting struct {
+	ID, Label, Parent, Value, Standard string
+	Choices                            []Choice
+}
+
 type Dialog struct {
 	ID, Kind, Title, Body, Hint, Value string
 	Rows                               []Choice
+	Settings                           []Setting
 	Inline                             bool
 	ContextBarRow                      *int
 	ContextBarPercent                  bool

@@ -40,11 +40,10 @@ An invalid value (in the file or a `DROVE_*` variable) stops commands with a
 message naming the file or variable and the key. `drove config <key> <value>`
 still works on a file with a bad value, so it can fix it; a file that is not
 valid TOML must be fixed by hand or reset with `drove init --force`.
-`/permissions` in chat provides a readable, conversation-only editor and an explicit
-Allow all switch. It can override these saved defaults for the current conversation;
-`/new`, `/clear`, model switching and session loading restore the defaults. Editor
-shell/write rules and Allow all are never written here. Remote reads still ask unless
-Allow all is on. See [Chat controls](cli.md#chat-controls) for scopes and Apply/Cancel.
+`/permissions` in chat has an Allow all switch, a setting for each category and tool, and
+rules. It overrides these saved defaults for the current conversation; `/new`, `/clear`,
+model switching and session loading restore the defaults. **Ctrl+D** there saves Allow all
+and the settings here. Editor shell/write rules are never written here. See [Chat controls](cli.md#chat-controls) for scopes and Apply/Cancel.
 
 `allowed_tools` is a list, so set it in the file (or with "allow always" in
 `drove chat`), not with `drove config`.
@@ -92,7 +91,8 @@ not the example budget in the next section.
 | `chat_coding_prompt` | `true` | Include coding guidelines in chat and ACP. Override with `--coding-prompt` or `--no-coding-prompt` in interactive or headless chat. |
 | `chat_command_groups` | `{}` | Opt into [exact command groups](cli.md#chat-controls) for a trusted directory on local endpoints. Available groups are `git`, `ruff` and `pytest`. |
 | `chat_ruff_check` | `false` | After Python edits in chat or ACP, run Ruff from PATH with isolated settings. Return diagnostics to the model without applying fixes. |
-| `chat_permissions` | `ask` | Each interactive conversation starts with `ask` for standard [tool approvals](cli.md#chat-controls) or `allow-all` to skip them. [Interactive shell](cli.md#interactive-shell) requests always ask. |
+| `chat_permissions` | `ask` | Each interactive conversation starts with `ask` for standard [tool approvals](cli.md#chat-controls) or `allow-all` to skip them. |
+| `chat_tool_permissions` | `{}` | Exceptions to `chat_permissions` for a category or tool: `allow`, `ask`, or `once` for the [interactive shell](cli.md#interactive-shell). See [Chat controls](cli.md#chat-controls). |
 | `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |
 | `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` (and its chat commands and skills) in `drove chat`, keyed by git root: `"always"` or `"never"` |
 | `chat_notify` | `bell` | How `drove chat` signals a long turn: `bell` (terminal bell), `system` (desktop notification via `notify-send` or `osascript`; bell when unavailable), or `off` — see [Chat controls](cli.md#chat-controls) |

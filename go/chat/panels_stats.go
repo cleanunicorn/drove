@@ -28,6 +28,7 @@ type PaneState struct {
 	Snapshots, Unsafe                                bool
 	Files                                            *int
 	AllowAll                                         bool   `json:"allow_all"`
+	AllowLimits                                      bool   `json:"allow_limits"`
 	LastReplyAt                                      string `json:"last_reply_at"`
 	PromptTokens                                     *int   `json:"prompt_tokens"`
 	CompletionTokens                                 *int   `json:"completion_tokens"`
@@ -69,6 +70,14 @@ func panelDuration(ms float64) string {
 	default:
 		return fmt.Sprintf("%dm %02ds", int(ms)/60000, int(ms)/1000%60)
 	}
+}
+
+// allowLabel names Allow all, or that some tools still ask while it is on.
+func (s PaneState) allowLabel() string {
+	if s.AllowLimits {
+		return "Allow most"
+	}
+	return "Allow all"
 }
 
 func panelPlural(n int, noun string) string {
@@ -542,7 +551,7 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		case s.Unsafe:
 			wsDetail, wsColor = "UNSAFE", p.Bad
 		case s.AllowAll:
-			wsDetail, wsColor = "Allow all", p.Warn
+			wsDetail, wsColor = s.allowLabel(), p.Warn
 		}
 	}
 	if heading("workspace", "Workspace", wsDetail, wsColor) {
@@ -559,7 +568,7 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		case s.Unsafe:
 			linkPair(permissions, "Permissions", "Off · UNSAFE", p.Bad)
 		case s.AllowAll:
-			linkPair(permissions, "Permissions", "Allow all", p.Warn)
+			linkPair(permissions, "Permissions", s.allowLabel(), p.Warn)
 		default:
 			linkPair(permissions, "Permissions", "By rule", p.Text)
 		}

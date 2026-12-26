@@ -7,6 +7,9 @@ and before fetching from an origin (scheme, host and port) it has not been allow
 to reach. "Allow for session" and "Allow always" record a :class:`Grant` scoped to
 one directory, one origin, or one exact command in its working directory, never a
 bare tool name.
+
+Above those rules, a conversation can choose an :data:`Access` for a tool or a whole
+category. The most specific choice wins: rule, tool, category, then Allow all.
 """
 
 from __future__ import annotations
@@ -14,10 +17,10 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 import httpx
 
@@ -29,6 +32,22 @@ READ_TOOLS = frozenset({"read_file", "list_files", "search_files", "explore_code
 WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 #: Tools that ask per call by default; only the conversation editor can grant them.
 PER_CALL_TOOLS = frozenset({"shell_execute", *WRITE_TOOLS})
+
+#: How a tool asks. "default" follows the next level up and, with Allow all off, the
+#: standard checks below. "ask" asks even where those would not. "once" is only for
+#: TERMINAL: one approval lasts until that shell closes.
+Access = Literal["default", "allow", "ask", "once"]
+#: The setting for shell_execute calls that use the interactive shell.
+TERMINAL = "terminal"
+#: What /permissions groups together. A category without tools is a single setting.
+TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "read_files": ("read_file", "list_files", "search_files", "explore_codebase"),
+    "edit_files": ("write_file", "edit_file"),
+    "shell_execute": (),
+    TERMINAL: (),
+    "fetch_url": (),
+}
+_CATEGORY = {tool: category for category, tools in TOOL_CATEGORIES.items() for tool in tools}
 
 _GRANT_VERSION = 1
 
@@ -371,6 +390,8 @@ class PolicyContext:
     # local endpoint, like the working directory.
     skill_roots: tuple[Path, ...] = ()
     accept_edits: bool = False
+    # Chosen access by tool or category (see TOOL_CATEGORIES). Missing means "default".
+    access: Mapping[str, Access] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -384,6 +405,15 @@ class Decision:
 
 
 _NO_PROMPT = Decision(prompt=False)
+_ASK_REASON = "/permissions is set to ask every time."
+
+
+def tool_access(name: str, ctx: PolicyContext) -> Access:
+    """The access in force for a tool, a category or TERMINAL. The closest choice wins."""
+    for key in (name, _CATEGORY.get(name)):
+        if key is not None and (access := ctx.access.get(key, "default")) != "default":
+            return access
+    return "allow" if ctx.allow_all else "default"
 
 
 def join_tool_path(value: str, cwd: Path) -> Path:
@@ -409,13 +439,19 @@ def decide(
     Calls whose arguments the tool itself rejects need no prompt: they fail before
     doing anything.
     """
-    if ctx.allow_all:
-        return _NO_PROMPT
     if mcp_server is not None:
+        if ctx.allow_all:
+            return _NO_PROMPT
         grant = Grant(name)
         if mcp_server == "bb-bridge" or grant in ctx.grants:
             return _NO_PROMPT
         return Decision(True, grant, True, f"MCP server {mcp_server}")
+    access = tool_access(name, ctx)
+    if access == "allow":
+        return _NO_PROMPT
+    always = access == "ask"
+    if always:
+        ctx = replace(ctx, accept_edits=False)
     if name == "shell_execute":
         return _decide_shell(arguments, ctx)
     if name in PER_CALL_TOOLS:
@@ -451,7 +487,7 @@ def decide(
         return _NO_PROMPT
     if name == "fetch_url":
         return _decide_fetch(args, ctx)
-    return _decide_read(name, args, ctx)
+    return _decide_read(name, args, ctx, always)
 
 
 def valid_command(command: Any) -> TypeGuard[str]:
@@ -517,7 +553,7 @@ def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
     return Decision(prompt=True, grant=grant, scoped_choices=True, reason=reason)
 
 
-def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext) -> Decision:
+def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext, always: bool) -> Decision:
     if name == "explore_codebase":
         question = args.get("question")
         if not isinstance(question, str) or not question.strip():
@@ -537,13 +573,14 @@ def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext) -> Decisio
             " to a remote server."
         )
         return Decision(prompt=True, grant=grant, reason=reason)
-    if target.is_relative_to(ctx.cwd) or any(target.is_relative_to(r) for r in ctx.skill_roots):
+    free = any(target.is_relative_to(root) for root in (ctx.cwd, *ctx.skill_roots))
+    if free and not always:
         return _NO_PROMPT
     for granted in ctx.grants:
         if granted.tool == name and granted.directory is not None:
             if target.is_relative_to(granted.directory):
                 return _NO_PROMPT
-    reason = f"{target} is outside the working directory {ctx.cwd}."
+    reason = _ASK_REASON if free else f"{target} is outside the working directory {ctx.cwd}."
     return Decision(prompt=True, grant=grant, scoped_choices=True, reason=reason)
 
 

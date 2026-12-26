@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a setting for each category and tool to `/permissions`: follow Allow all,
+  allow, or ask every time. Press **Ctrl+D** to save them as the default, or set
+  [`chat_tool_permissions`](docs/configuration.md).
+- Added approval of the interactive shell for as long as that shell is open. Press
+  **s** when the model asks, or choose **Ask once per shell** in `/permissions`.
+
+### Changed
+
+- Redesigned the `/permissions` window. Each line says what it does right now.
+- Made Allow all and `--dangerously-skip-permissions` cover the
+  [interactive shell](docs/cli.md#interactive-shell). To keep being asked, start
+  chat without the flag and set **Interactive shell** to **Ask every time** in
+  `/permissions`.
+- Made approval prompts show the command, path or URL as plain text instead of JSON,
+  with the whole diff for file changes.
+- Made **Ctrl+]** switch between chat and the [interactive shell](docs/cli.md#interactive-shell)
+  at any time. Commands and full-screen programs keep running while you are in
+  chat, and you see the output you missed when you go back. You can also open the
+  shell while the model replies.
+
+### Fixed
+
+- Fixed **Ctrl+]** not leaving the interactive shell while a program was running,
+  after an unfinished key sequence such as **Ctrl+[**, or in programs that use the
+  Kitty keyboard protocol.
+- Stopped telling the model to run every command after a handoff in the interactive
+  shell, which asked for approval each time.
+- Stopped an approved model command from erasing or running text you had started to
+  type in the interactive shell.
+
 ## v0.59.0 (2026-12-25)
 
 ### Added

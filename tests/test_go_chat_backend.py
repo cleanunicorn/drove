@@ -11,6 +11,7 @@ import pytest
 
 from drove.chat_images import ImageAttachment
 from drove.chat_models import ChatModel
+from drove.permissions import make_rule
 from drove.sessions import load_session, new_session
 from drove.tools import UserCommandResult
 from drove.tui import TOOL_DENIED
@@ -589,7 +590,8 @@ async def test_denying_inline_tool_does_not_execute_and_preserves_agent_loop(run
     args = json.dumps({"path": "change.txt", "content": "new text"})
     async with running(stream=tool_then_reply(requests, "write_file", args)) as chat:
         dialog = await open_dialog(chat, "please edit", "approval")
-        assert dialog["Inline"] and args in dialog["Body"]
+        assert dialog["Inline"] and dialog["Title"] == "⚡ Write change.txt (+1 new)?"
+        assert "+new text" in dialog["Body"] and "{" not in dialog["Body"]
         result = await answer(chat, dialog, "deny-once")
         assert not (tmp_path / "change.txt").exists()
         [tool] = [e for e in result["Entries"] if e["Role"] == "tool"]
@@ -833,11 +835,13 @@ async def test_plan_command_opens_live_plan_dialog_and_preserves_on_off(running)
         assert not chat._plan_mode
 
 
-async def test_terminal_approval_ignores_saved_rules_and_allow_all(running, tmp_path):
+async def test_terminal_approval_ignores_saved_rules(running, tmp_path):
     requests = []
     args = json.dumps({"command": "cd .. && echo hello", "terminal": "handoff"})
     stream = tool_then_reply(requests, "shell_execute", args)
-    async with running(stream=stream, allow_all=True) as chat:
+    rule = make_rule("shell_execute", "cd .. && echo hello", tmp_path).token()
+    (tmp_path / "config.toml").write_text(f"allowed_tools = [{json.dumps(rule)}]")
+    async with running(stream=stream) as chat:
         assert "tools" not in chat._chat_request_options("demo")
         chat.shell.supported = True
         tools = chat._chat_request_options("demo")["tools"]
@@ -845,40 +849,144 @@ async def test_terminal_approval_ignores_saved_rules_and_allow_all(running, tmp_
         prop = shell["parameters"]["properties"]["terminal"]
         assert prop["enum"] == ["handoff", "reuse"]
         dialog = await open_dialog(chat, "please run", "approval")
-        assert "Private handoff" in dialog["Body"] and "cd .. && echo hello" in dialog["Body"]
-        assert [row["ID"] for row in dialog["Rows"]] == ["allow-once", "deny-once"]
-        await chat.handle({"Kind": "answer", "ID": dialog["ID"], "Value": "allow-all"})
-        assert chat.frame()["Dialog"]["ID"] == dialog["ID"]
+        assert dialog["Title"] == "⚡ Open the interactive shell for this command?"
+        assert dialog["Body"].endswith("\n\n$ cd .. && echo hello")
         await answer(chat, dialog, "deny-once")
         assert requests[1][-1]["content"] == TOOL_DENIED
 
 
-async def test_terminal_approval_waits_for_permission_edits_even_when_skipping(running):
-    release = asyncio.Event()
-    requests = []
-    args = json.dumps({"command": "true", "terminal": "handoff"})
-    reply = tool_then_reply(requests, "shell_execute", args)
+@pytest.fixture
+def reusing(running, tmp_path):
+    """A chat with an open shell where every message makes the model reuse it."""
 
-    async def stream(messages):
-        await release.wait()
-        async for event in reply(messages):
-            yield event
+    @asynccontextmanager
+    async def create(*, release=None, **options):
+        async def stream(messages):
+            if release is not None:
+                await release.wait()
+            if messages[-1]["role"] == "tool":
+                yield {"kind": "content", "chunk": "done"}
+                return
+            arguments = json.dumps({"command": "echo ran", "terminal": "reuse"})
+            yield {
+                "kind": "tool_call",
+                "index": 0,
+                "id": "c1",
+                "name": "shell_execute",
+                "arguments": arguments,
+            }
 
-    async with running(stream=stream, skip_permissions=True) as chat:
-        chat.shell.supported = True
-        await chat.handle({"Kind": "submit", "Value": "please run"})
+        async with running(stream=stream, **options) as chat:
+            chat.shell.supported = True
+            chat.shell._session = TerminalSession(tmp_path)
+            try:
+                yield chat
+            finally:
+                chat.shell.close()
+
+    return create
+
+
+def ran(chat):
+    return "ran" in chat._history[-2]["content"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"allow_all": True},
+        {"skip_permissions": True},
+        {"tool_permissions": {"terminal": "allow"}},
+        {"skip_permissions": True, "tool_permissions": {"terminal": "ask"}},
+    ],
+)
+async def test_shell_requests_run_without_asking(reusing, options):
+    async with reusing(**options) as chat:
+        frame = await submit(chat, "go")
+        assert ran(chat) and frame["Dialog"] is None
+
+
+@pytest.mark.parametrize(
+    ("options", "offered"),
+    [
+        ({}, ["allow-once", "deny-once", "allow-session", "allow-all"]),
+        ({"tool_permissions": {"terminal": "once"}}, ["allow-session", "deny-once"]),
+        ({"tool_permissions": {"terminal": "ask"}}, ["allow-once", "deny-once"]),
+        (
+            {"allow_all": True, "tool_permissions": {"terminal": "ask"}},
+            ["allow-once", "deny-once"],
+        ),
+    ],
+)
+async def test_shell_requests_offer_only_choices_that_last(reusing, options, offered):
+    async with reusing(**options) as chat:
+        for _ in range(2):
+            dialog = await open_dialog(chat, "go", "approval")
+            assert [row["ID"] for row in dialog["Rows"]] == offered
+            await answer(chat, dialog, "deny-once")
+            assert not ran(chat)
+
+
+@pytest.mark.parametrize("access", ["default", "once"])
+async def test_shell_approval_lasts_until_the_shell_closes_or_permissions_say_ask(reusing, access):
+    async with reusing(tool_permissions={"terminal": access}) as chat:
+        dialog = await open_dialog(chat, "go", "approval")
+        await answer(chat, dialog, "allow-session")
+        assert ran(chat)
+        assert (await submit(chat, "again"))["Dialog"] is None and ran(chat)
+
         editor = await open_dialog(chat, "/permissions", "permissions")
+        ask = json.dumps({"access": {"terminal": "ask"}})
+        await answer(chat, editor, "apply", "rules", ask)
+        await answer(chat, await open_dialog(chat, "go", "approval"), "deny-once")
+        assert not ran(chat)
+
+        editor = await open_dialog(chat, "/permissions", "permissions")
+        await answer(chat, editor, "apply", "rules", json.dumps({"access": {"terminal": access}}))
+        chat.shell.close()
+        chat.shell._session = TerminalSession(chat._cwd)
+        await answer(chat, await open_dialog(chat, "go", "approval"), "deny-once")
+
+
+async def test_pending_approval_cannot_run_in_a_replacement_shell(reusing, monkeypatch):
+    async with reusing(tool_permissions={"terminal": "once"}) as chat:
+        chat.shell._session.trusted = True
+        pending, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_snapshot(turn):
+            pending.set()
+            await release.wait()
+
+        monkeypatch.setattr(chat, "_await_snapshot", hold_snapshot)
+        await chat.handle({"Kind": "submit", "Value": "go"})
+        await until(pending.is_set)
+        await chat.handle({"Kind": "command", "Value": "/shell close"})
+        await until(lambda: not chat.shell.active)
+        chat.shell._session = TerminalSession(chat._cwd)
         release.set()
-        await until(lambda: chat.dialogs[-1].dialog.hint or len(chat.dialogs) > 1)
-        assert chat.frame()["Dialog"]["ID"] == editor["ID"]
-        await chat.handle(
-            {"Kind": "answer", "ID": editor["ID"], "Value": "apply", "Values": ["all"]}
-        )
-        await until(lambda: chat.dialogs)
-        approval = chat.frame()["Dialog"]
-        assert chat._allow_all and approval["Kind"] == "approval"
-        await answer(chat, approval, "deny-once")
-        assert requests[1][-1]["content"] == TOOL_DENIED
+        await idle(chat)
+        assert "shell changed after approval" in chat._history[-2]["content"]
+        assert not chat.shell.trusted
+
+
+async def test_allow_all_from_a_shell_request_covers_the_next_one(reusing):
+    async with reusing() as chat:
+        frame = await answer(chat, await open_dialog(chat, "go", "approval"), "allow-all")
+        assert ran(chat) and "Allow all tools · this conversation" in frame["Status"]
+        assert (await submit(chat, "again"))["Dialog"] is None and ran(chat)
+
+
+async def test_terminal_request_waits_for_permission_edits_even_when_skipping(reusing):
+    release = asyncio.Event()
+    async with reusing(release=release, skip_permissions=True) as chat:
+        await chat.handle({"Kind": "submit", "Value": "go"})
+        editor = await open_dialog(chat, "/permissions", "permissions")
+        assert "no tool asks" in editor["Body"]
+        release.set()
+        await until(lambda: chat.dialogs[-1].dialog.hint)
+        assert chat.frame()["Dialog"]["ID"] == editor["ID"]  # The screen is still the editor's.
+        await answer(chat, editor, "")
+        assert ran(chat)
 
 
 @pytest.mark.parametrize("mode", ["handoff", "reuse"])
@@ -894,7 +1002,7 @@ async def test_existing_shell_approval_shows_only_user_the_live_directory(runnin
         try:
             assert await chat.shell._session.reuse("cd private-directory", 5) == (0, "")
             dialog = await open_dialog(chat, "please run", "approval")
-            assert json.dumps(str(directory.resolve())) in dialog["Body"]
+            assert f"In {directory.resolve()}" in dialog["Body"]
             await answer(chat, dialog, "deny-once")
             assert "private-directory" not in json.dumps(requests)
         finally:

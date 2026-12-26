@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.60.0 (2026-12-26)
+
 ### Added
 
 - Added rotating [chat tips](docs/commands/chat-controls.md#notifications-and-tips).

@@ -25,7 +25,7 @@ service. For live requests and loaded models, use
 | Section | What to check |
 | --- | --- |
 | Hardware | OS and architecture, total RAM, CPU core counts, GPU memory and the recommended weight budget when available. |
-| Backends | The selected `llama-server` path, llama.cpp build tools, MLX availability, ONNX speech recognition providers, `uv` for speech synthesis and MLX, Go for interactive chat, and `ffmpeg` for audio codecs. |
+| Backends | The selected `llama-server` path, llama.cpp build tools, MLX availability, ONNX speech recognition providers, `uv` for speech synthesis and MLX, the local chat client, the Go compiler, and `ffmpeg` for audio codecs. |
 | Active configuration | The selected file or built-in defaults, `auto_tune`, effective `max_loaded_models` and `max_memory`, idle timeout and prompt caching. |
 
 On **Linux**, Drove checks `nvidia-smi`, AMD device information in sysfs,
@@ -57,8 +57,12 @@ rows for the workload you plan to run.
 - **GGUF** — If the binary is missing, [install llama-server](../../README.md#install-llama-server)
   or use [`drove runtime doctor`](./runtime.md#drove-runtime-doctor) to verify
   managed builds. A path alone does not establish that the binary starts.
-- **Interactive chat** — Check the Go version and any standalone client
-  override. See the [Go chat guide](../go-migration.md#verify-the-setup).
+- **Interactive chat** — **Chat client** checks `DROVE_CHAT_BIN`, then
+  `~/.local/bin/drove-chat`, then the cache for the installed sources.
+  An invalid override blocks launch. The check never downloads, builds or
+  runs a client. If none is installed, chat can download a
+  [matching release](../go-migration.md#prebuilt-binaries-and-go-requirement).
+  **Go compiler** reports whether Go 1.25+ is available for a source build.
 - **Audio** — Check the [speech-to-text](../speech-to-text.md) or
   [text-to-speech](../text-to-speech.md) requirements for your engine.
 - **Unexpected settings** — Inspect [`drove config`](./config.md) and check

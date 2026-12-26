@@ -20,6 +20,8 @@
   `uvicorn`, `rich`) to cut `drove` startup latency.
 - Replaced the legacy Textual quantization picker fallback with a lightweight numbered terminal
   prompt when `drove-chat` is unavailable.
+- Separated the local chat client from the Go compiler in [`drove doctor`](docs/commands/doctor.md).
+  Only source builds need the compiler.
 - Added llama.cpp versions and source types to [`drove runtime list`](docs/commands/runtime.md#drove-runtime-list).
   Use `--verbose` or `-V` to see where each build came from and where its
   llama-server binary is installed.
@@ -32,6 +34,8 @@
 
 ### Fixed
 
+- Kept paths literal in the [numbered download prompt](docs/commands/models.md#choosing-files)
+  and prompted again after invalid or excessively long numeric input.
 - Fixed missing output in the [interactive shell](docs/commands/chat-tools.md#interactive-shell)
   after you left while a command was printing or after you used a full-screen program.
 - Fixed **Esc** in the interactive shell reaching Vim joined to the next key, which

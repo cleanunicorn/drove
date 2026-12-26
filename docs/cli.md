@@ -17,7 +17,7 @@ Choose a command for its arguments, options, examples and effects, or
 | --- | --- |
 | [`drove init`](./commands/init.md) | Create a configuration file with built-in or hardware-tuned defaults. |
 | [`drove config`](./commands/config.md) | Show effective settings, read one key or [save a value in the selected file](./commands/config.md#how-drove-saves-the-file). |
-| [`drove doctor`](./commands/doctor.md) | Check hardware, backend availability, memory limits and llama.cpp build tools. |
+| [`drove doctor`](./commands/doctor.md) | Check hardware, backends, memory limits, the local chat client and build tools. |
 | [`drove upgrade`](./commands/upgrade.md) | Preview or install a Drove update and restart a running user service. |
 
 ## Models and tuning
@@ -28,7 +28,7 @@ Use model names from `list` in chat and API requests.
 | Command | What it does |
 | --- | --- |
 | [`drove models list`](./commands/models.md#drove-models-list) | List installed models, capabilities, disk usage and incomplete downloads. |
-| [`drove models download`](./commands/models.md#drove-models-download) | Choose a Hugging Face variant, name it locally and download or resume its files. |
+| [`drove models download`](./commands/models.md#drove-models-download) | [Choose a variant](./commands/models.md#choosing-files), name it locally and download or resume its files from Hugging Face. |
 | [`drove models add-tts`](./commands/models.md#drove-models-add-tts) | Register a speech synthesis engine, voice and device for first use. |
 | [`drove models info`](./commands/models.md#drove-models-info) | Inspect one model's source, files, capabilities and overrides. |
 | [`drove models config`](./commands/models.md#drove-models-config) | Trace, change or remove per-model and shared backend settings. |

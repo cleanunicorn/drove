@@ -131,7 +131,7 @@ Examples:
 ## [`drove doctor`](./commands/doctor.md)
 
 ```text
-Inspect hardware, backend acceleration and llama.cpp build tools.
+Inspect hardware, backends, the chat client and build tools.
 ```
 
 ## [`drove init`](./commands/init.md)

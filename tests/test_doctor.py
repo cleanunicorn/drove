@@ -106,11 +106,11 @@ def test_doctor_displays_metal_budget_and_sysctl_hint(
         ),
         (
             (None, ("/usr/bin/go", "go1.23.4")),
-            "outdated: /usr/bin/go (go1.23.4; Go 1.25+ required",
+            "outdated: /usr/bin/go (go1.23.4) · source builds need Go 1.25+",
         ),
         (
             (None, None),
-            "missing (Go 1.25+ required — run make install-go or https://go.dev/dl/)",
+            "missing · source builds need Go 1.25+ (make install-go)",
         ),
     ],
 )
@@ -129,8 +129,36 @@ def test_doctor_reports_go_toolchain_status(
 
     res = CliRunner().invoke(app, ["-c", str(cfg_path), "doctor"])
     assert res.exit_code == 0, res.output
-    assert "Go (drove chat)" in res.stdout
+    assert "Go compiler" in res.stdout
+    assert "no local client" in res.stdout
     assert expected in " ".join(res.stdout.split())
+
+
+def test_doctor_checks_local_chat_clients_in_launch_order_without_downloading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove import chat_binary
+    from drove.cli.doctor import _chat_client_status
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DROVE_CHAT_BIN", raising=False)
+    monkeypatch.setattr(
+        chat_binary, "download_prebuilt_binary", lambda **kw: pytest.fail("download")
+    )
+    cached = chat_binary._cache_path(chat_binary._sources())
+    cached.parent.mkdir(parents=True)
+    cached.touch(mode=0o600)
+    assert "no local client" in _chat_client_status()
+    cached.chmod(0o700)
+    assert _chat_client_status() == f"cached {cached}"
+    standalone = tmp_path / ".local/bin/drove-chat"
+    standalone.parent.mkdir(parents=True)
+    standalone.touch(mode=0o700)
+    assert _chat_client_status() == f"standalone {standalone}"
+    monkeypatch.setenv("DROVE_CHAT_BIN", str(cached))
+    assert _chat_client_status() == f"DROVE_CHAT_BIN={cached}"
+    monkeypatch.setenv("DROVE_CHAT_BIN", "")
+    assert "invalid override" in _chat_client_status()
 
 
 def test_tune_previews_and_applies_mac_studio_settings(tmp_path: Path) -> None:

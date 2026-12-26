@@ -222,14 +222,16 @@ def prompt_quant_plain(candidates: list[QuantCandidate], available: int | None) 
     out.print(f"Choose a quantization · available RAM: {memory}")
     for idx, candidate in enumerate(candidates, 1):
         marker = " (recommended)" if idx == default_index else ""
-        out.print(f"  [{idx}] {candidate.label(available).plain}{marker}")
+        out.print(Text(f"  [{idx}] {candidate.label(available).plain}{marker}"))
     while True:
         raw = input(f"Selection [{default_index}] (q to cancel): ").strip()
         if not raw:
             return candidates[default_index - 1].tag
         if raw.lower() in {"q", "quit", "cancel"}:
             return None
-        if raw.isdigit():
+        # Some digits (e.g. ²) cannot be parsed by int. Bound long pasted numbers too.
+        raw = raw.lstrip("0")
+        if raw.isdecimal() and len(raw) <= len(str(len(candidates))):
             choice = int(raw)
             if 1 <= choice <= len(candidates):
                 return candidates[choice - 1].tag

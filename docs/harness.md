@@ -9,12 +9,13 @@ takes you through one task from start to finish. See the
 
 ## Before you start
 
-Finish [Getting started](./getting-started.md) first. You need:
+Finish [Getting started](./getting-started.md) first. Check that you have the following.
 
-- a running server (`drove serve`, or the background service);
-- Go 1.25 or newer for the chat interface ([setup](./go-migration.md));
-- a model that supports tool calls. The model picker labels these **tools**.
-- git, if you want `/undo` to restore files.
+- A running server (`drove serve` or the background service).
+- A [chat client](./go-migration.md#verify-the-setup). Drove can download one
+  or build it locally with Go 1.25 or newer.
+- A model that supports tool calls. The model picker labels these **tools**.
+- Git, if you want `/undo` to restore files.
 
 To use another OpenAI-compatible endpoint, add `--endpoint URL --api-key KEY`.
 Your messages, project files the model reads and command output are then sent to

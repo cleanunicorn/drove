@@ -240,8 +240,26 @@ def _cpu_cores_label(hw: HardwareProfile) -> str | None:
     return label
 
 
+def _chat_client_status() -> str:
+    """Follow chat's lookup order without downloading, building or running a client."""
+    from drove.chat_binary import BuildUnavailable, prebuilt_client, standalone_client
+
+    try:
+        client = standalone_client()
+    except BuildUnavailable as exc:
+        return f"invalid override. {exc}"
+    if client:
+        return (
+            f"DROVE_CHAT_BIN={client}" if "DROVE_CHAT_BIN" in os.environ else f"standalone {client}"
+        )
+    cached = prebuilt_client(download=False)
+    if cached:
+        return f"cached {cached}"
+    return "no local client (needs a prebuilt binary or a source build)"
+
+
 def doctor(ctx: typer.Context) -> None:
-    """Inspect hardware, backend acceleration and llama.cpp build tools."""
+    """Inspect hardware, backends, the chat client and build tools."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
     banner()
@@ -317,21 +335,11 @@ def doctor(ctx: typer.Context) -> None:
     from drove.chat_binary import inspect_go_toolchain
 
     go_info, go_old = inspect_go_toolchain()
-    standalone_override = os.environ.get("DROVE_CHAT_BIN")
-    standalone_default = Path.home() / ".local/bin/drove-chat"
     if go_info:
         go_status = f"{go_info[0]} ({go_info[2]})"
-    elif go_old:
-        go_status = (
-            f"outdated: {go_old[0]} ({go_old[1]}; Go 1.25+ required — "
-            "run make install-go or https://go.dev/dl/)"
-        )
     else:
-        go_status = "missing (Go 1.25+ required — run make install-go or https://go.dev/dl/)"
-    if standalone_override:
-        go_status = f"{go_status} · DROVE_CHAT_BIN={standalone_override}"
-    elif standalone_default.is_file() and os.access(standalone_default, os.X_OK):
-        go_status = f"{go_status} · standalone {standalone_default}"
+        detail = f"outdated: {go_old[0]} ({go_old[1]})" if go_old else "missing"
+        go_status = f"{detail} · source builds need Go 1.25+ (make install-go)"
     backend_rows.extend(
         [
             (
@@ -339,7 +347,8 @@ def doctor(ctx: typer.Context) -> None:
                 f"installed · {', '.join(ort_providers)}" if onnx_installed else "not installed",
             ),
             ("uv (TTS / MLX runtime)", uv_path or "missing"),
-            ("Go (drove chat)", go_status),
+            ("Chat client", _chat_client_status()),
+            ("Go compiler", go_status),
             ("ffmpeg (audio codecs)", shutil.which("ffmpeg") or "missing (WAV only)"),
         ]
     )

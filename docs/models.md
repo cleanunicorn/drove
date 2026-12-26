@@ -80,8 +80,9 @@ in the [global configuration](./configuration.md) to use another disk.
 
 ## Choosing a download variant
 
-When a GGUF or ONNX repository has several variants, use ↑/↓ and Enter to
-choose. The picker uses your `tui_theme` and shows each variant's full download
+When a GGUF or ONNX repository has several variants, use ↑/↓ and Enter in
+the Go picker or [choose by number](./commands/models.md#choosing-files) at
+the plain prompt. Both show each variant's full download
 size (weights plus companion files), whether it is fully or partly downloaded,
 and an advisory memory estimate. Unknown metadata is shown explicitly.
 
@@ -96,8 +97,9 @@ shows that limitation instead of claiming a fit.
 **Download every variant** is separated below the individual variants and
 shows the total with shared files counted once. Files found in a different
 all-variants directory are labeled with that location; they are not silently
-moved or reused in a new quantization directory. Esc or Ctrl+C cancels without
-downloading. The usual download/resume confirmation follows selection.
+moved or reused in a new quantization directory. Press Esc in the Go picker or
+type `q` at the plain prompt to cancel. The usual download/resume confirmation
+follows selection.
 
 For scripts or redirected output, pass `org/repo:QUANT` to bypass the picker.
 With `--yes`, a multi-variant GGUF repository requires a tag. For ONNX,

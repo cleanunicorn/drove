@@ -26,7 +26,8 @@ development checkout with modified Go sources, or with
 `DROVE_NO_PREBUILT_BINARIES=1`), Drove falls back to compiling the bundled Go
 sources locally with **Go 1.25 or newer**:
 
-- During `make install`, drove checks for Go 1.25+. If Go is missing or older,
+- If the chat client needs a local build, `make install` checks for Go 1.25+.
+  If Go is missing or older,
   `make install` asks whether to install it now (via Homebrew on macOS when
   available, or an official SHA-256-verified archive from `go.dev` installed
   under `~/.local/share/drove/go` with symlinks in `~/.local/bin`) and then
@@ -60,15 +61,16 @@ sources locally with **Go 1.25 or newer**:
    using its original model. To choose another conversation, start
    `drove chat` and use `/sessions`.
 
-The Python package includes the matching Go sources. With Go 1.25 or newer
-available, `make install` builds the client during setup. Direct uv installs
-and `drove upgrade` build it on the first interactive launch if needed. That
+The Python package includes the matching Go sources. `make install` prepares
+the client during setup. Direct uv installs and `drove upgrade` download or
+build it on the first interactive launch if needed. That
 first build may download Go modules. Subsequent launches reuse
 `~/.cache/drove/chat/` until the platform or bundled sources change.
 
 ## Verify the setup
 
-Run `drove doctor` and check **Go (drove chat)** under **Backends**. Inside
+Run [`drove doctor`](./commands/doctor.md#follow-up-on-warnings) and check
+**Chat client** under **Backends**. **Go compiler** only matters for source builds. Inside
 `drove chat`, press **Ctrl+P** to open the command palette and **Esc** to
 close it. See the [Go controls](../go/chat/README.md#controls) for shortcuts,
 approvals, and the expanded code viewer.
@@ -87,7 +89,7 @@ that copy in use. Drove checks these locations in order:
 1. `DROVE_CHAT_BIN`, which must be an absolute path to a trusted executable.
    An empty value is invalid. Use `unset DROVE_CHAT_BIN` to clear it.
 2. An executable at `~/.local/bin/drove-chat`.
-3. The cached or newly built client from the installed package.
+3. The matching cached client, a verified release download or a local build.
 
 For automatic updates, clear the override and remove any standalone copy at
 `~/.local/bin/drove-chat`. To maintain a standalone copy, run

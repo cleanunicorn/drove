@@ -210,8 +210,8 @@ def standalone_client() -> Path | None:
     return None
 
 
-def prebuilt_client() -> Path | None:
-    """Return a cached or freshly downloaded prebuilt client, or None if Go must build it."""
+def prebuilt_client(*, download: bool = True) -> Path | None:
+    """Look up the matching cached client, optionally fetching a release on a cache miss."""
     source = _sources()
     try:
         digest = chat_source_digest(source)
@@ -220,6 +220,8 @@ def prebuilt_client() -> Path | None:
         return None
     if target.is_file() and os.access(target, os.X_OK):
         return target
+    if not download:
+        return None
     return download_prebuilt_binary(binary_name="drove-chat", source_digest=digest, target=target)
 
 

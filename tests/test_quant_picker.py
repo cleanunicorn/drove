@@ -184,7 +184,9 @@ def test_plain_prompt_selects_default_choice_and_cancels(
     monkeypatch.setattr("builtins.input", Mock(return_value=""))
     assert prompt_quant_plain(choices, 2000) == "Q4_K_M"
 
-    monkeypatch.setattr("builtins.input", Mock(side_effect=["invalid", "99", "2"]))
+    monkeypatch.setattr(
+        "builtins.input", Mock(side_effect=["invalid", "99", "²", "9" * 5000, "02"])
+    )
     assert prompt_quant_plain(choices, 2000) == "Q8_0"
 
     monkeypatch.setattr("builtins.input", Mock(return_value="3"))
@@ -195,15 +197,20 @@ def test_plain_prompt_selects_default_choice_and_cancels(
     assert prompt_quant_plain(choices, 2000) is None
 
 
-def test_remote_label_is_literal(tmp_path: Path) -> None:
+def test_remote_label_is_literal(tmp_path: Path, monkeypatch, capsys) -> None:
     plan = _plan()
     plan.local_name = "custom"
     # Model names cannot hold markup (#110), but the models directory can.
     models_dir = tmp_path / "[red]custom[/red]"
     _write_files(models_dir / plan.local_name, {"model-Q4_K_M.gguf": 1})
-    label = build_candidates(plan, None, models_dir)[0].label(2000)
+    candidates = build_candidates(plan, None, models_dir)
+    label = candidates[0].label(2000)
     assert "[red]custom[/red]" in label.plain
     assert label.spans == []
+    monkeypatch.setattr("builtins.input", Mock(return_value="q"))
+    monkeypatch.setenv("COLUMNS", "500")
+    prompt_quant_plain(candidates, 2000)
+    assert "[red]custom[/red]" in capsys.readouterr().out
 
 
 def _stub_download(

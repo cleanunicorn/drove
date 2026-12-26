@@ -97,10 +97,10 @@ install:
 					PATH="$$go_path" "$$tool_python" -I -m drove.chat_binary || \
 						echo "[drove] warning: could not build drove-chat now; it will build on first 'drove chat' launch." >&2; \
 				else \
-					echo "[drove] warning: Go installation failed; 'drove chat' requires Go 1.25+. Retry with: make install-go" >&2; \
+					echo "[drove] warning: Go installation failed. Building the chat client requires Go 1.25+. Retry with make install-go." >&2; \
 				fi; \
 			else \
-				echo "[drove] warning: Go 1.25+ was not installed; 'drove chat' requires it." >&2; \
+				echo "[drove] warning: Go 1.25+ was not installed. Building the chat client locally requires it." >&2; \
 				echo "[drove] install Go later with: make install-go  (or https://go.dev/dl/)" >&2; \
 			fi; \
 		else \

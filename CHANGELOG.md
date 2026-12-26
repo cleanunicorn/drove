@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.62.0 (2026-12-26)
+
 ### Added
 
 - Added help, labeled arguments and syntax highlighting for more results in

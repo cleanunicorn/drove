@@ -262,8 +262,6 @@ func (m *client) dispatch(a Action) tea.Cmd {
 	switch a.Kind {
 	case "":
 		return nil
-	case "notice":
-		return m.toast(a.Value)
 	case "palette":
 		if m.openMenu() {
 			return m.tipUse("palette")
@@ -382,7 +380,7 @@ func (m *client) key(k tea.KeyMsg) Action {
 	if k.Type == tea.KeyCtrlCloseBracket && m.menu.current() == nil && !m.transcript.Capturing() {
 		// The controller reads the same key in the shell to return here.
 		if m.frame.Dialog != nil {
-			return Action{Kind: "notice", Value: "Answer or close the prompt before you switch to Bash."}
+			return Action{Kind: "toast", Value: "Answer or close the prompt before you switch to Bash."}
 		}
 		return Action{Kind: "command", Value: "/shell"}
 	}

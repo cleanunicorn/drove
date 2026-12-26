@@ -4,15 +4,19 @@ import asyncio
 import contextlib
 import json
 import os
+import re
+import subprocess
 import sys
 import termios
 import threading
+import time
 
 import psutil
 import pytest
 
 from drove.tools import TOOL_DEFINITIONS, ToolFailure, execute_tool
 from drove.tui.terminal import (
+    _LAUNCH,
     ChatShell,
     TerminalRequest,
     TerminalSession,
@@ -106,6 +110,28 @@ async def test_unrelated_sequences_and_standalone_escape_are_forwarded(monkeypat
     assert sent == b"\x1b[93;7u\x1b[A\x1b"
 
 
+async def test_escape_is_not_joined_to_the_next_key(monkeypatch):
+    # Vim reads Escape and O in one write as the start of a keypad key.
+    chunks = iter([b"\x1b", b"O", b"\x1d"])
+
+    async def read(fd):
+        await asyncio.sleep(0.1)
+        return next(chunks)
+
+    monkeypatch.setattr("drove.tui.terminal._read", read)
+    sent = []
+    await _read_until_return(0, sent.append)
+    assert sent == [b"\x1b", b"O"]
+
+
+def test_escape_before_the_pause_does_not_swallow_later_input():
+    guard = _HandoffGuard(0)
+    assert guard.filter(b"\x1b", 0.1) == b""
+    assert guard.filter(b"\r", 0.15) == b""  # Alt+Enter split across reads.
+    assert guard.filter(b"\x1b", 0.2) == b""
+    assert guard.filter(b"password\r", 3.0) == b"password\r"
+
+
 def test_unasked_switch_filters_individual_replies_and_whole_pastes():
     guard = _HandoffGuard(0)
     assert guard.filter(b"\x1b[Atext\x1b[93;7u\x1b[1;", 0.1) == b""
@@ -122,6 +148,7 @@ def test_terminal_modes_are_undone_for_chat_and_restored():
     modes = _TerminalModes()
     program = (
         b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[?1000;1006h\x1b[?25l\x1b[?2026h\x1b[>4;2m"
+        b"\x1b[?69h\x1b[?7727h"  # tmux leaves both on.
         b"\x1b[2;9r\x1b[4 q\x1b=text\x1b[31m\x1b[c\x1b[>c\x1b[?u"
     )
     for byte in program:  # Output can split a sequence anywhere.
@@ -130,6 +157,7 @@ def test_terminal_modes_are_undone_for_chat_and_restored():
     assert modes.alternate
     for sequence in (b"\x1b[?1000l", b"\x1b[?1006l", b"\x1b[?25h", b"\x1b[?2026l", b"\x1b>"):
         assert sequence in undo
+    assert b"\x1b[?69l" in undo and b"\x1b[?7727l" in undo
     # Each screen has its own keyboard modes, so the order matters.
     assert undo.startswith(b"\x1b[<1u") and undo.endswith(b"\x1b[?1049l\x1b[<1u")
 
@@ -159,6 +187,22 @@ def test_missed_output_leaves_out_full_screen_programs():
     assert _main_screen(b"rest of vim\x1b[?1049l" + missed, True) == b"onetwo"
 
 
+def test_crafted_output_cannot_stall_the_return_to_the_shell():
+    hostile = b"\x1b[?" + b"47;" * 16_000
+    started = time.monotonic()
+    assert _main_screen(hostile, False) == hostile
+    assert time.monotonic() - started < 1
+
+
+# Bash 3, which macOS includes, cannot tell what is on its command line.
+_BASH = re.search(r"execv\('(.+?)'", _LAUNCH)
+needs_bash_4 = pytest.mark.skipif(
+    _BASH is None
+    or int(subprocess.check_output([_BASH[1], "-c", "echo $BASH_VERSINFO"], text=True)) < 4,
+    reason="needs Bash 4 or newer",
+)
+
+
 class Visitor:
     """A person at the outer terminal of a ChatShell, without the Go client."""
 
@@ -175,13 +219,13 @@ class Visitor:
     def fileno(self):
         return self.slave
 
-    async def visit(self, keys, until, after=b"", leave=b"\x1d"):
+    async def visit(self, keys, until, after=b"", leave=b"\x1d", greeting=b"rivate terminal |"):
         """Open the shell, type *keys*, wait for *until* on the screen and press Ctrl+]."""
         request = TerminalRequest("", private=True)
         task = asyncio.create_task(self.shell.run(request, self.cwd))
         self.seen = b""
         async with asyncio.timeout(10):
-            await self.expect(b"rivate terminal |")
+            await self.expect(greeting)
             if after:
                 await self.expect(after)
             os.write(self.master, keys)
@@ -205,6 +249,11 @@ class Visitor:
 
     async def reuse(self, command):
         return await self.shell.run(TerminalRequest(command, private=False, timeout=5), self.cwd)
+
+    async def idle(self):
+        async with asyncio.timeout(10):
+            while self.shell.busy:
+                await asyncio.sleep(0.005)
 
     async def wait_for(self, name):
         async with asyncio.timeout(10):
@@ -257,9 +306,9 @@ async def test_model_request_leaves_unfinished_input_alone(
         # A main-prompt notification may arrive just after the typeahead that
         # started this program. Even then, never send a probe to its raw tty.
         session = visitor.shell._session
-        session._at_prompt = True
+        session._line = b""
         assert session.busy
-        session._at_prompt = False
+        session._line = None
     if after:
         # The user is not even asked to approve it.
         args = {"command": "touch model-ran", "terminal": "reuse"}
@@ -279,6 +328,99 @@ async def test_model_request_leaves_unfinished_input_alone(
                 await asyncio.sleep(0.005)
     assert (visitor.cwd / "ran").exists() == (not expected)
     assert not (visitor.cwd / "model-ran").exists()
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        b"\x1b[A\x1b[A\x1bOB\x1b[B\x1b[B",
+        b"\x01\x06\x05\x0b\x1bOD\x1b[C",
+        b"ls\x7f\x7f",
+        "é漢\x7f\x7f".encode(),
+        b"ls -la\x15",
+        b"git log  \x17\x17",
+        b"\x0c",
+        b"\x7f\x08",
+        b"\x1b[200~ls\x1b[201~\x15",
+    ],
+    ids=["history", "moves", "erased", "wide", "cleared", "words", "redrawn", "nothing", "pasted"],
+)
+@needs_bash_4
+async def test_model_can_use_a_prompt_that_the_user_emptied(visitor, typed):
+    await visitor.visit(b"echo fir''st\r", b"first\r\n")  # Bash keeps a history.
+    await visitor.visit(typed, b"", after=b"drove$ ")
+    assert not visitor.shell.busy
+    assert await visitor.reuse("echo mine") == "mine\n\nReturn code: 0"
+
+
+@pytest.mark.parametrize(
+    ("typed", "finish"),
+    [
+        (b"echo halfx\x7f", b"-typed > text\r"),
+        # The cursor is at the start, so these erase nothing.
+        (b"echo half\x01" + b"\x7f" * 9, b"\x05-typed > text\r"),
+        (b"echo half" + b"\x1b[D" * 9 + b"\x15\x17", b"\x05-typed > text\r"),
+        (b"echo half -typed\x17\x7f", b"-typed > text\r"),
+        (b"echo half\x15\x19", b"-typed > text\r"),
+        (b"echo half\r\x1b[A", b"-typed > text\r"),
+        (b"echo half\r\x1b[A\x1b[A\x1b[B\x05", b"-typed > text\r"),
+        (b"echo half\rx\x7f\x10", b"-typed > text\r"),
+        (b"echo halfx\r\x1b[A\x7f", b"-typed > text\r"),
+    ],
+    ids=[
+        *("erased", "at-the-start", "moved", "word", "yanked"),
+        *("recalled", "recalled-back", "recalled-by-key", "recalled-and-erased"),
+    ],
+)
+async def test_model_leaves_a_partly_erased_command_alone(visitor, typed, finish):
+    if b"\r" in typed:  # Recall it from a prompt that Bash has reported.
+        first, _, typed = typed.partition(b"\r")
+        await visitor.visit(b"true\r" + first + b"\r", b"half", after=b"drove$ ")
+        await visitor.idle()
+    await visitor.visit(typed, b"echo half", after=b"drove$ ")
+    assert visitor.shell.busy
+    assert "shell is busy" in await visitor.reuse("touch model-ran")
+    await visitor.visit(finish, b"drove$ ")
+    await visitor.wait_for("text")
+    async with asyncio.timeout(10):
+        while (visitor.cwd / "text").read_text() != "half-typed\n":
+            await asyncio.sleep(0.005)
+    assert not (visitor.cwd / "model-ran").exists()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [b"\x7f", b"\x17", b"\x1b[D", b"\x05", b" foo\x7f\x7f\x7f\x7f", b"\x1b[A\x1b[B"],
+    ids=["erase", "word", "left", "end", "more", "history"],
+)
+@pytest.mark.parametrize("queued", [b"", b"sleep 0.2\r"], ids=["one", "two"])
+async def test_model_leaves_text_from_before_the_prompt_alone(visitor, key, queued):
+    typed = b"until [ -f go ]; do sleep 0.01; done; echo rea''dy\r" + queued + b"make deploy now"
+    await visitor.visit(typed, b"''dy\r\n", after=b"drove$ ")
+    (visitor.cwd / "go").touch()
+    await visitor.visit(key, b"", after=b"drove$ make deploy")
+    assert visitor.shell.busy
+    assert "shell is busy" in await visitor.reuse("echo mine")
+    await visitor.visit(b"", b"drove$ make deploy")
+
+
+async def test_any_key_counts_where_drove_cannot_follow_the_line(visitor):
+    # These insert themselves in vi mode, or leave the rest of a word.
+    await visitor.visit(b"set -o vi\r", b"vi\r\n", after=b"drove$ ")
+    for keys in (b"\x0c", b"./a.sh\x17", b"\x1b[3~make\x7f\x7f\x7f\x7f"):
+        await visitor.idle()
+        await visitor.visit(keys, b"")
+        assert visitor.shell.busy
+        await visitor.visit(b"\x1bddi\r", b"drove$ ")
+
+
+@needs_bash_4
+async def test_model_does_not_ask_again_for_a_shell_that_refused(visitor):
+    await visitor.visit(b"echo half", b"echo half", after=b"drove$ ")
+    visitor.shell._session._line = b""  # If Drove misjudges the line, Bash still refuses.
+    assert not visitor.shell.busy
+    assert "shell is busy" in await visitor.reuse("touch model-ran")
+    assert visitor.shell.busy
 
 
 @pytest.mark.parametrize("mode", ["emacs", "vi"])
@@ -361,6 +503,61 @@ async def test_output_before_a_pager_is_not_lost(visitor):
     assert b"RESULT-42" in visitor.seen.partition(b"\x1b[?1049h")[0]
 
 
+@pytest.mark.parametrize("after_pager", [False, True])
+async def test_leaving_while_a_command_prints_loses_nothing(visitor, after_pager):
+    count = b"for ((i = 1; i <= 20000; i++)); do echo L$i; done; echo fin''ished\r"
+    if after_pager:  # Its screen must not decide what happens to later output.
+        pager = rb"printf '\e[?1049h%s' PA''GER; read -rsn 1; printf '\e[?1049l'" + b"\r"
+        await visitor.visit(pager, b"PAGER")
+        await visitor.visit(b"q" + count, b"L300\r\n", greeting=b"\x1b[?1049h")
+    else:
+        await visitor.visit(count, b"L300\r\n")
+    shown = visitor.seen
+    await visitor.visit(b"", b"finished")
+    lines = {int(number) for number in re.findall(rb"L(\d+)", shown + visitor.seen)}
+    # The visits can meet in the middle of one line.
+    assert len(set(range(1, 20001)) - lines) <= 1
+
+
+async def test_missed_full_screen_drawing_is_not_replayed(visitor):
+    program = (
+        rb"printf '\e[?1049h%s' OP''EN; until [ -f go ]; do sleep 0.01; done; "
+        rb"printf '%s\e[?1049l%s' DRA''WN AFT''ER; touch end" + b"\r"
+    )
+    await visitor.visit(program, b"OPEN")
+    (visitor.cwd / "go").touch()
+    await visitor.wait_for("end")
+    await visitor.visit(b"", b"AFTER")
+    assert b"DRAWN" not in visitor.seen
+
+
+# Bash 3 on macOS reports 1 after Ctrl+C.
+STOPPED = r"Return code: (130|1)\b"
+
+
+@pytest.mark.parametrize(
+    ("typed", "screen", "expected"),
+    [
+        ([b"\x03"], b"drove$ ", STOPPED),
+        ([b"\x03", b"exit 0\r"], b"Handoff ended", STOPPED),
+        ([b"\x1a"], b"drove$ ", "still running|Return code: 148"),
+        ([b"\x1a", b"true\r", b"echo ba''ck\r"], b"back", "still running|Return code: 148"),
+    ],
+    ids=["interrupt", "interrupt-then-exit", "suspend", "suspend-then-continue"],
+)
+async def test_handoff_result_when_the_command_does_not_finish(visitor, typed, screen, expected):
+    request = TerminalRequest("echo star''ted; sleep 30", private=True)
+    task = asyncio.create_task(visitor.shell.run(request, visitor.cwd))
+    async with asyncio.timeout(10):
+        await visitor.expect(b"started")
+        for keys in typed:
+            os.write(visitor.master, keys)
+            await visitor.expect(b"drove$ ")
+        await visitor.expect(screen)
+        os.write(visitor.master, b"\x1d")
+        assert re.search(expected, await task)
+
+
 async def test_shell_that_exits_while_the_user_is_away(visitor):
     fresh = visitor.shell.revision
     await visitor.visit(b"until [ -f go ]; do sleep 0.01; done; echo by''e; exit 3\r", b"")
@@ -385,7 +582,7 @@ async def test_failed_switch_or_stopped_request_keeps_the_shell(visitor, monkeyp
         patch.setattr(asyncio, "timeout", lambda _, real=asyncio.timeout: real(0.05))
         result = await visitor.shell.run(TerminalRequest("", private=True), visitor.cwd)
     assert "handoff failed" in result
-    visitor.shell._session._at_prompt = True  # Only Bash's answer now protects the quote.
+    visitor.shell._session._line = b""  # Only Bash's answer now protects the quote.
     stopped = asyncio.create_task(visitor.reuse("true"))
     await asyncio.sleep(0)
     stopped.cancel()

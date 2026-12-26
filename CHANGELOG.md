@@ -4,12 +4,24 @@
 
 ### Fixed
 
+- Fixed missing output in the [interactive shell](docs/commands/chat-tools.md#interactive-shell)
+  after you left while a command was printing or after you used a full-screen program.
+- Fixed **Esc** in the interactive shell reaching Vim joined to the next key, which
+  could change the wrong text.
+- Fixed typing being ignored after a pause if you pressed **Esc** as the model
+  opened the interactive shell.
+- Told the model that a handoff command was stopped when you press **Ctrl+C**, not
+  that it is still running.
+- Stopped crafted command output from freezing chat on the way back to the
+  interactive shell, and restored two terminal modes that tmux leaves on.
 - Fixed approval prompts that hid the end of a command after a long word, or
   showed a path with a line break as part of a diff.
 - Fixed approval prompts on short terminals that offered **y** without showing the command.
 - Marked each further line of a command with `┆` in approval prompts, so that a second
   command cannot look like part of the first.
 - Spelled out more invisible characters in approval prompts, such as blank letters.
+- Fixed the model being told that the interactive shell is busy after you typed something
+  at its prompt and erased it. This needs Bash 4 or newer, which macOS does not include.
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
 
 ## v0.61.0 (2026-12-26)

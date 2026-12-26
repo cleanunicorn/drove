@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added rotating [chat tips](docs/commands/chat-controls.md#notifications-and-tips).
+  Each tip retires after you use its feature three times across conversations.
 - Added llama.cpp build tool checks to `drove doctor` and managed source
   installs, with setup instructions for missing compilers.
 
@@ -20,9 +22,9 @@
 
 - Fixed CUDA runtime builds that failed to find `nvcc` when the toolkit was
   installed in `/usr/local/cuda` or a configured location outside `PATH`.
-- Drove now identifies unsupported vision projectors when a model fails to
-  start. `drove tune --bench` reports the startup cause and a suggested fix
-  when verification fails.
+- Improved startup diagnostics for unsupported model architectures and vision
+  projectors. `drove tune --bench` reports the startup cause and a suggested
+  fix when verification fails.
 
 ## v0.59.0 (2026-12-25)
 

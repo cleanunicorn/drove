@@ -332,7 +332,7 @@ finish before `/new`, `/clear`, `/undo` or switching conversations.
 
 In interactive `drove chat` on Linux or macOS, press **Ctrl+]** or type
 `/shell` to open Bash in the chat's working directory. It starts without
-profile or rc files and with Bash history disabled.
+profile or rc files. Bash keeps no command history, so **Up** recalls nothing.
 
 **Ctrl+]** switches between Bash and chat even while a program runs or the
 model replies. Close any open chat prompt first. Programs keep running in
@@ -377,10 +377,9 @@ The model can request two modes of `shell_execute` in this shell.
 The model cannot use a shell with a running program or a partially typed
 command. Finish it yourself first. If Drove still says that the shell is busy
 at an empty prompt, press **Enter** there. This can happen after **Tab**
-completion, after you typed and erased something right after closing a pager
-with **q**, and after any key in vi mode or in the Bash 3.2 that macOS includes.
-Both modes use the shell's current
-directory. For an existing shell, the approval
+completion, after you erase text that you typed while a command was running, and
+after any key in vi mode or in the Bash 3.2 that macOS includes.
+Both modes use the shell's current directory. For an existing shell, the approval
 shows that directory locally. Both modes reject `workdir` and `"background": true`.
 When Bash or its replacement exits, Drove stops jobs in that terminal session,
 including jobs started with `&`. A program that starts a separate session can

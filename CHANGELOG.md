@@ -35,7 +35,12 @@
   approval prompt in terminals that draw them wider than usual.
 - Fixed the model being told that the interactive shell is busy after you typed something
   at its prompt and erased it. This needs Bash 4 or newer, which macOS does not include.
-  Right after closing a pager with **q**, press **Enter** at the empty prompt instead.
+- Fixed the model erasing a line that you typed in the interactive shell while a command
+  was still running, with the Bash 3.2 that macOS includes.
+- Turned off command history in the interactive shell, as documented. **Up** no longer
+  recalls commands there.
+- Fixed the interactive shell dropping the rest of a very large paste if you left right
+  after it, and showing stray characters at the start of replayed output.
 - Rang the bell when the model needs the interactive shell while you are using it, as
   [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
 - Corrected `/permissions` for remote models, where rules never apply to reads.

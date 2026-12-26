@@ -361,12 +361,12 @@ requests a summary.
   turn or a successful overflow recovery. Pressing **Esc** during a summary
   stops the reply without changing the history.
 - **After a reply**, Drove checks again before sending any queued message.
-- **If the server reports a context overflow** in an HTTP response or a
-  streamed error, Drove tries to summarize the conversation including the
-  latest tool results. Drove can recognize an overflow by its error code
-  or message even without usage counts. If the summary fails, ends early
-  or comes back empty, Drove tries `/compact tools` locally. The saved
-  session keeps the original results.
+- **If the server reports a context overflow**, Drove tries to summarize
+  the conversation including the latest tool results. It recognizes JSON
+  errors and plain-text messages in HTTP error responses and streamed
+  errors, even without usage counts. If the summary fails, ends early or
+  comes back empty, Drove tries `/compact tools` locally. The saved session
+  keeps the original results.
 
 After either recovery succeeds, Drove keeps your current message, discards
 the unfinished draft and retries the model request once. Completed tools

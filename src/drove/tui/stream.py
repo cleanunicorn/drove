@@ -36,11 +36,11 @@ _OVERFLOW_PHRASES = (
 
 
 def _error_payload(body: bytes | str) -> object:
-    """Explicit SSE errors can carry plain text instead of JSON."""
+    """HTTP and explicit SSE errors can carry plain text instead of JSON."""
     try:
         return json.loads(body)
     except ValueError, UnicodeDecodeError:
-        return body
+        return body.decode(errors="replace") if isinstance(body, bytes) else body
 
 
 def _is_context_overflow(data: object) -> bool:

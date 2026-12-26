@@ -470,12 +470,15 @@ def test_worth_summarising_needs_a_quarter_of_the_text():
         {"error": None, "message": "This request exceeds the available context size."},
         {"error": None, "code": "context_length_exceeded", "message": "Too long."},
         {"type": {"name": "server_error"}, "detail": "Context size has been exceeded."},
+        "Context size has been exceeded.",
     ],
 )
 async def test_context_overflow_is_its_own_error(body):
     real = httpx.AsyncClient
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if isinstance(body, str):
+            return httpx.Response(400, text=body)
         return httpx.Response(400, json=body)
 
     with pytest.raises(ContextOverflowError, match="HTTP 400"):
@@ -488,10 +491,13 @@ async def test_context_overflow_is_its_own_error(body):
             pass
 
 
-async def test_other_http_errors_are_not_context_overflow():
+@pytest.mark.parametrize("plain_text", [False, True])
+async def test_other_http_errors_are_not_context_overflow(plain_text):
     real = httpx.AsyncClient
 
     def handle(request: httpx.Request) -> httpx.Response:
+        if plain_text:
+            return httpx.Response(400, text="bad request")
         return httpx.Response(400, json={"error": {"message": "bad request"}})
 
     with pytest.raises(RuntimeError) as raised:

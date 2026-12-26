@@ -2,12 +2,35 @@
 
 import os
 import runpy
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 bench = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "bench_tui.py"))
+
+
+def test_textual_worker_is_opt_in(monkeypatch):
+    version = Mock(return_value="8.2.8")
+    monkeypatch.setattr(metadata, "version", version)
+    args = bench["parse_args"](["--go", __file__, "--native", __file__])
+    assert tuple(args.apps) == ("native", "go")
+    assert args.textual_version is None
+    version.assert_not_called()
+    args = bench["parse_args"](["--apps", "textual"])
+    assert args.textual_version == "8.2.8"
+    version.assert_called_once_with("textual")
+
+
+def test_missing_optional_textual_explains_how_to_run_it(monkeypatch, capsys):
+    missing = Mock(side_effect=metadata.PackageNotFoundError("textual"))
+    monkeypatch.setattr(metadata, "version", missing)
+    with pytest.raises(SystemExit) as exc:
+        bench["parse_args"](["--apps", "textual"])
+    assert exc.value.code == 2
+    assert "uv run --with textual" in capsys.readouterr().err
 
 
 def test_fixture_markers_are_unique_even_at_the_longest_supported_length():

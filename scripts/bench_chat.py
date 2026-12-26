@@ -107,7 +107,8 @@ def patch(before: Path, after: Path) -> str:
 async def benchmark_stream(**kwargs):
     """Reject silent EOF on text replies. The tool stream parser checks cut-off calls."""
     ended = False
-    async with aclosing(stream_chat_events(report_completion=True, **kwargs)) as events:
+    kwargs["report_completion"] = True
+    async with aclosing(stream_chat_events(**kwargs)) as events:
         async for event in events:
             if event["kind"] in {"done", "tool_call", "stop_reason"}:
                 ended = True

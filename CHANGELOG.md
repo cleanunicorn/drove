@@ -79,7 +79,11 @@
   file name that is not UTF-8.
 - Fixed chats that could not continue or be saved after the endpoint sent half of an
   emoji or split one over two parts of a reply.
-- Kept `config.toml` intact when saving a setting fails, for example on a full disk.
+- Kept the original `config.toml` intact when a temporary file write fails, for
+  example on a full disk.
+- Preserved access controls and extended attributes by [saving settings in
+  place](docs/commands/config.md#how-drove-saves-the-file) when Drove cannot
+  check the file or directory metadata.
 - Kept the text of private config files unreadable to other users during a save.
 - Kept accented letters in `config.toml` intact when the system does not use UTF-8.
 - Fixed [automatic compaction](docs/commands/chat-controls.md#automatic-compaction)
@@ -89,6 +93,10 @@
   unfinished draft before retrying once. Successful recovery resumes
   automatic threshold checks for the rest of the turn.
 - Prevented interrupted summaries from replacing the conversation.
+- Fixed [coding benchmark](docs/commands/chat.md#coding-benchmark) runs that
+  could not request a summary after a context overflow.
+- Made Textual optional in the [terminal benchmark](scripts/tui_go/README.md)
+  so the default comparison runs with the project dependencies.
 - Fixed `/undo` leaving tool results shortened after overflow recovery,
   including after resuming a saved chat.
 

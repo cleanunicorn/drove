@@ -16,13 +16,20 @@ uv run python scripts/bench_tui.py > build/short.json
 uv run python scripts/bench_tui.py --turns 30 --seconds 9.6 --repeats 3 > build/long.json
 ```
 
-The runner writes progress to stderr and JSON to stdout. Use
-`--apps textual` to run just the minimal Python control, `--apps native` to
-benchmark only `drove chat`, or `--native PATH` to test an alternate build of
-the Go frontend. Use `--rate` for deltas per second; increasing it with the
-same duration also lengthens the reply. The runner rounds up to whole
-16-delta blocks plus a closing marker. The Go prototype module is separate
-from the app.
+The default comparison runs the integrated client and the isolated Go
+control (`--apps native go`). Use `--apps native` to benchmark only
+`drove chat`, or `--native PATH` to test an alternate build of the Go frontend.
+To include the optional Python control, let uv supply Textual for that run.
+
+```sh
+uv run --with textual python scripts/bench_tui.py --apps native textual go > build/all.json
+```
+
+Use `--apps textual` with the same `--with textual` option to run just that
+control. The runner writes progress to stderr and JSON to stdout. Use
+`--rate` for deltas per second. Increasing it with the same duration also
+lengthens the reply. The runner rounds up to whole 16-delta blocks plus a
+closing marker. The Go prototype module is separate from the app.
 
 ## What runs
 

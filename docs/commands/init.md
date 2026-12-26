@@ -25,7 +25,7 @@ and server startup to [`drove models`](./models.md) and
 | --- | --- |
 | `--auto-tune` (default `off`) | Detect the host. On Apple Silicon and Linux, enable runtime auto-tuning and save hardware-specific backend defaults and a memory budget when available. |
 | `--no-auto-tune` | Write built-in defaults, including a limit of one loaded model and a 30-minute idle timeout. |
-| `-f`, `--force` | Replace the entire file without a confirmation prompt. Back up any settings you want to keep first. |
+| `-f`, `--force` | [Rewrite the entire file](./config.md#how-drove-saves-the-file) without a confirmation prompt. Back up any settings you want to keep first. |
 
 If the file already exists, `init` exits with status 1 unless you pass
 `--force`. To keep existing settings, use [`drove config`](./config.md)

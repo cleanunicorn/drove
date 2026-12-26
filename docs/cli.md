@@ -16,7 +16,7 @@ Choose a command for its arguments, options, examples and effects, or
 | Command | What it does |
 | --- | --- |
 | [`drove init`](./commands/init.md) | Create a configuration file with built-in or hardware-tuned defaults. |
-| [`drove config`](./commands/config.md) | Show effective settings, read one key or save a value in the selected file. |
+| [`drove config`](./commands/config.md) | Show effective settings, read one key or [save a value in the selected file](./commands/config.md#how-drove-saves-the-file). |
 | [`drove doctor`](./commands/doctor.md) | Check hardware, backend availability, memory limits and llama.cpp build tools. |
 | [`drove upgrade`](./commands/upgrade.md) | Preview or install a Drove update and restart a running user service. |
 

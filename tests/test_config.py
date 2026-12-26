@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import Mock
 
@@ -530,6 +531,16 @@ def test_disabling_allow_all_saves_the_switch_and_exceptions_together(tmp_path, 
     assert writes == [{"chat_permissions": "ask", "chat_tool_permissions": {}}]
 
 
+@pytest.fixture
+def linux_attributes(monkeypatch):
+    """Exercise the replacement path even on hosts without Linux attribute support."""
+    monkeypatch.setattr("drove.config.sys", SimpleNamespace(platform="linux"))
+    attributes = Mock(return_value=[])
+    monkeypatch.setattr(os, "listxattr", attributes, raising=False)
+    return attributes
+
+
+@pytest.mark.usefixtures("linux_attributes")
 @pytest.mark.parametrize("linked", [False, True])
 def test_failed_write_keeps_the_config(tmp_path, linked) -> None:
     cfg_file = target = tmp_path / "config.toml"
@@ -553,6 +564,7 @@ def test_failed_write_keeps_the_config(tmp_path, linked) -> None:
     assert {path.name for path in tmp_path.iterdir()} == {cfg_file.name, target.name}
 
 
+@pytest.mark.usefixtures("linux_attributes")
 @pytest.mark.parametrize(
     ("error", "saved"),
     [(errno.EBUSY, True), (errno.EACCES, True), (errno.ENOSPC, False)],
@@ -583,6 +595,7 @@ def test_config_that_a_new_file_would_change_is_written_in_place(tmp_path, monke
     assert load_config(cfg_file).listen_port == 7001 and cfg_file.stat().st_ino == before
 
 
+@pytest.mark.usefixtures("linux_attributes")
 def test_config_in_a_shared_directory_survives_a_failed_write(tmp_path, monkeypatch) -> None:
     # New files take the group of a setgid directory, so replacing one keeps its group.
     cfg_file = tmp_path / "config.toml"
@@ -592,6 +605,27 @@ def test_config_in_a_shared_directory_survives_a_failed_write(tmp_path, monkeypa
     before = cfg_file.stat().st_ino
     set_config_value("listen_port", "7001", cfg_file)
     assert cfg_file.stat().st_ino != before
+
+
+@pytest.mark.parametrize("failure", ["macos", "file", "folder", "missing-api"])
+def test_config_keeps_its_inode_when_attributes_are_unknown(
+    tmp_path, monkeypatch, linux_attributes, failure
+):
+    cfg_file = tmp_path / "config.toml"
+    set_config_value("listen_port", "7000", cfg_file)
+    before = cfg_file.stat().st_ino
+    if failure == "macos":
+        monkeypatch.setattr("drove.config.sys.platform", "darwin")
+    elif failure == "missing-api":
+        monkeypatch.delattr(os, "listxattr")
+    elif failure == "file":
+        linux_attributes.side_effect = PermissionError()
+    else:
+        # The file looks plain, but its directory may have a default ACL.
+        linux_attributes.side_effect = [[], PermissionError()]
+    set_config_value("listen_port", "7001", cfg_file)
+    assert load_config(cfg_file).listen_port == 7001
+    assert cfg_file.stat().st_ino == before
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux attributes")
@@ -612,15 +646,19 @@ def test_config_with_an_acl_is_written_in_place(tmp_path, folder) -> None:
     assert (os.listxattr(cfg_file), cfg_file.stat().st_ino) == before
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux attributes")
-def test_labelled_config_survives_a_failed_write(tmp_path, monkeypatch) -> None:
-    # SELinux labels every file, and labels a new one by its directory.
+@pytest.mark.parametrize(
+    ("name", "replace"),
+    [("security.selinux", True), ("security.other", False), ("user.note", False)],
+)
+def test_config_replacement_only_assumes_selinux_will_relabel(
+    tmp_path, linux_attributes, name, replace
+) -> None:
     cfg_file = tmp_path / "config.toml"
-    monkeypatch.setattr("drove.config.os.listxattr", lambda path: ["security.selinux"])
+    linux_attributes.return_value = [name]
     set_config_value("listen_port", "7000", cfg_file)
     before = cfg_file.stat().st_ino
     set_config_value("listen_port", "7001", cfg_file)
-    assert cfg_file.stat().st_ino != before
+    assert (cfg_file.stat().st_ino != before) == replace
 
 
 def test_failed_migration_leaves_no_partial_config(tmp_path, monkeypatch) -> None:

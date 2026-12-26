@@ -627,23 +627,23 @@ def _replaceable(target: Path) -> bool:
         info = target.stat()
     except FileNotFoundError:
         return True
+    # Only Linux exposes the ACLs we check below through os.listxattr.
+    listxattr = getattr(os, "listxattr", None)
+    if sys.platform != "linux" or listxattr is None:
+        return False
     folder = target.parent.stat()  # New files take the group of a setgid directory.
     group = folder.st_gid if folder.st_mode & stat.S_ISGID else os.getegid()
     ours = (info.st_uid, info.st_gid) == (os.geteuid(), group)
-    plain = info.st_nlink == 1 and not _extended_attributes(target)
-    # New files also take the default ACL of their directory.
-    plain &= "system.posix_acl_default" not in _extended_attributes(target.parent)
-    return ours and plain and os.access(target, os.W_OK)
-
-
-def _extended_attributes(path: Path) -> list[str]:
-    """ACLs and other attributes that a new file would lack. The system sets the security ones."""
-    if sys.platform != "linux":
-        return []
+    if not ours or info.st_nlink != 1 or not os.access(target, os.W_OK):
+        return False
     try:
-        return [name for name in os.listxattr(path) if not name.startswith("security.")]
-    except OSError:
-        return []  # The filesystem has none.
+        # SELinux labels new files. Other attributes would be lost on replacement.
+        if any(name != "security.selinux" for name in listxattr(target)):
+            return False
+        # New files also take the default ACL of their directory.
+        return "system.posix_acl_default" not in listxattr(target.parent)
+    except OSError, NotImplementedError:
+        return False  # Keep the original file if either check failed.
 
 
 def _validate_file_data(data: dict[str, Any], config_path: Path) -> _FileConfig:

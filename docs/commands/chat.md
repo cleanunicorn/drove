@@ -279,9 +279,10 @@ unified diffs in `model_patch`. Use the SWE-bench evaluator to score those
 predictions. Generating a patch alone does not establish a pass.
 The default per-task timeout is 300 seconds. Set `--timeout SECONDS` for
 slower models. Shell calls receive no approval.
-Set `--context-length TOKENS` to match a fixed server context window. Automatic
-compaction is enabled. Results list compaction events and include usage
-reported for summary requests.
+Set `--context-length TOKENS` to match a fixed server context window.
+[Automatic compaction](./chat-controls.md#automatic-compaction) can request
+a summary without tools when the context overflows. Results list compaction
+events and include usage reported for summary requests.
 
 To score predictions, use complete SWE-bench Lite instance records including
 the test patch and grading fields. The scorer uses Docker and the official

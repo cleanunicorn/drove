@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
+import stat
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,6 +22,8 @@ from pydantic_settings import (
     SettingsError,
     TomlConfigSettingsSource,
 )
+
+from drove.atomic_write import write_text_atomic
 
 if TYPE_CHECKING:
     from drove.hardware import HardwareProfile
@@ -591,7 +595,33 @@ def write_default_config(
 
 def _write_config_file(data: dict[str, Any], config_path: Path) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_bytes(tomli_w.dumps(data).encode())
+    # Keep a config that is linked from elsewhere, such as a dotfiles repository.
+    target = config_path.resolve() if config_path.is_symlink() else config_path
+    text = tomli_w.dumps(data)
+    if _replaceable(target):
+        try:
+            write_text_atomic(target, text, mode=0o666, keep_mode=True)
+            return
+        except OSError as error:
+            # A single file mounted into a container cannot be replaced, and neither can
+            # one in a read-only directory. Such a file can still be writable. If not, or
+            # if the directory is missing, this error names the config.
+            direct = (errno.EBUSY, errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOENT)
+            if error.errno not in direct:
+                raise
+    target.write_bytes(text.encode())
+
+
+def _replaceable(target: Path) -> bool:
+    """Whether a new file in place of *target* keeps its owner, links and write protection."""
+    try:
+        info = target.stat()
+    except FileNotFoundError:
+        return True
+    folder = target.parent.stat()  # New files take the group of a setgid directory.
+    group = folder.st_gid if folder.st_mode & stat.S_ISGID else os.getegid()
+    ours = (info.st_uid, info.st_gid) == (os.geteuid(), group)
+    return ours and info.st_nlink == 1 and os.access(target, os.W_OK)
 
 
 def _validate_file_data(data: dict[str, Any], config_path: Path) -> _FileConfig:

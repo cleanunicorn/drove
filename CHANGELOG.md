@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept `config.toml` intact when saving a setting fails, for example on a full disk.
+
 ## v0.61.0 (2026-12-26)
 
 ### Added

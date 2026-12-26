@@ -1200,6 +1200,8 @@ def test_go_chat_mouse_mode_setup_and_cleanup(chat):
 def test_go_chat_mouse_wheel_scrolls_messages(chat):
     chat.send("long\r")
     chat.expect("ScrollLine59")
+    # A summary arriving after we scroll changes “↓ Bottom” to “↓ new output”.
+    chat.expect("Finished")
 
     # SGR wheel up at header/fallback (1,1), as sent by multiplexers without
     # pointer coordinates (e.g. Herdr attach scroll), must scroll the transcript.

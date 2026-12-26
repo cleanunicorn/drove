@@ -198,6 +198,10 @@ _ESCAPE = re.compile(
 )
 _STRING_LINE = re.compile(rb"\x1b[\]PX^_k](?:[^\x1b\n]|\x1b\x1b)*+")
 _REPLAYABLE = re.compile(rb"\x1b(?:[78]|\[[\d;:]*[@-HJ-MPXdfmrsu])")
+# What could still act as a command: an Escape that would join with later text, and the
+# 8-bit controls, which are a sequence start in two bytes of UTF-8.
+_STRAY_ESCAPE = re.compile(rb"\x1b(?!%s)" % _REPLAYABLE.pattern.removeprefix(rb"\x1b"))
+_CONTROL_CHARACTER = re.compile(rb"(?<!\xc2)\xc2++[\x80-\x9f]+")
 # A sequence or character at the end of a read that the next one completes.
 _UNFINISHED = re.compile(rb"\x1b(?:[ -/]+|\[[0-?]*[ -/]*|[\]PX^_k][^\x07\x1b\n]*)?\Z")
 _UNFINISHED_CHARACTER = re.compile(
@@ -399,13 +403,17 @@ def _replay(missed: bytes) -> bytes:
     """Keep the text, colors and cursor movement of *missed*, and nothing else."""
 
     def keep(match: re.Match[bytes]) -> bytes:
-        if match["string"] and not match["end"]:
-            _, line_break, rest = match["string"].partition(b"\n")
-            return line_break + _STRING_LINE.sub(b"", rest)
         return match[0] if _REPLAYABLE.fullmatch(match[0]) else b""
 
-    text = _ESCAPE.sub(keep, missed)
-    return text.translate(None, b"\x05\x07\x0e\x0f")
+    def resume(match: re.Match[bytes]) -> bytes:
+        if match["string"] and not match["end"]:
+            _, line_break, rest = match["string"].partition(b"\n")
+            return line_break + _ESCAPE.sub(keep, _STRING_LINE.sub(b"", rest))
+        return keep(match)
+
+    text = _ESCAPE.sub(resume, missed).translate(None, b"\x05\x07\x0e\x0f")
+    # Last, as removing anything can bring the parts of another sequence together.
+    return _CONTROL_CHARACTER.sub(b"", _STRAY_ESCAPE.sub(b"", text))
 
 
 class _TerminalModes:

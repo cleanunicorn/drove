@@ -41,6 +41,8 @@
   recalls commands there.
 - Fixed the interactive shell dropping the rest of a very large paste if you left right
   after it, and showing stray characters at the start of replayed output.
+- Removed stray Escape and 8-bit control characters from replayed shell output, where
+  they could turn the text after them into a terminal command.
 - Rang the bell when the model needs the interactive shell while you are using it, as
   [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
 - Corrected `/permissions` for remote models, where rules never apply to reads.

@@ -377,8 +377,9 @@ The model can request two modes of `shell_execute` in this shell.
 The model cannot use a shell with a running program or a partially typed
 command. Finish it yourself first. If Drove still says that the shell is busy
 at an empty prompt, press **Enter** there. This can happen after **Tab**
-completion, after you erase text that you typed while a command was running, and
-after any key in vi mode or in the Bash 3.2 that macOS includes.
+completion, after you move the cursor in a line or use an **Alt** key, after you
+erase text that you typed while a command was running, and after any key in vi mode
+or in the Bash 3.2 that macOS includes.
 Both modes use the shell's current directory. For an existing shell, the approval
 shows that directory locally. Both modes reject `workdir` and `"background": true`.
 When Bash or its replacement exits, Drove stops jobs in that terminal session,

@@ -207,7 +207,33 @@ def test_replay_shows_what_follows_a_string(missed, shown):
 
 
 @pytest.mark.parametrize(
-    "crafted", [b"\x1b]", b"\x1b\x1b]", b"\x1b]\n", b"\x1b]\n\x1b\x1b", b"\x1bPtmux;\n\x1b"]
+    ("missed", "shown"),
+    [
+        (b"\x1b\x07]52;c;QQ==\x07", b"]52;c;QQ=="),
+        (b"\x1b\x1b[?25l[6n", b"[6n"),
+        (b"\x1b\x1b]0;title\x07cat", b"cat"),
+        (b"\x1b[\r6n", b"[\r6n"),
+        (b"\x1b]0;ti\nx\x1b\x1b[6ny\x1b\x1bcz", b"\nxyz"),
+        (b"\x1b\x1b[6n\x1b\\cat", b"cat"),
+        (b"a\xc2\x9b6n", b"a6n"),
+        (b"\xc2\xc2\x9b\x9b6n\xc2\x1b\x9b6n", b"6n6n"),
+        (b"\x1b\x1b[31mred\x1b\x07[0m \xc2\xa9", b"\x1b[31mred\x1b[0m \xc2\xa9"),
+    ],
+    ids=[
+        *("bell", "mode", "title", "line-break", "unfinished-title", "cut-passthrough"),
+        *("8-bit", "nested-8-bit", "colors"),
+    ],
+)
+def test_replay_never_joins_the_parts_of_a_command(missed, shown):
+    assert _replay(missed) == shown
+
+
+@pytest.mark.parametrize(
+    "crafted",
+    [
+        *(b"\x1b]", b"\x1b\x1b]", b"\x1b]\n", b"\x1b]\n\x1b\x1b", b"\x1bPtmux;\n\x1b"),
+        *(b"\x1b", b"\x1b[1;", b"\x1b]\n\x1b\x1b[", b"\xc2", b"\xc2\x9b", b"\xc2\x1b\x9b"),
+    ],
 )
 def test_replay_is_fast_on_crafted_output(crafted):
     start = time.process_time()

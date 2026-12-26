@@ -62,6 +62,7 @@ def _neutral_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
         "drove.server_manager.detect_hardware",
         "drove.cli.main.detect_hardware",
         "drove.cli.doctor.detect_hardware",
+        "drove.cli.runtime.detect_hardware",
         "drove.cli.models.detect_hardware",
     ):
         monkeypatch.setattr(target, neutral)

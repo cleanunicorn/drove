@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added rotating [chat tips](docs/commands/chat-controls.md#notifications-and-tips).
+  Each tip retires after you use its feature three times across conversations.
+- Added llama.cpp build tool checks to `drove doctor` and managed source
+  installs, with setup instructions for missing compilers.
+
+### Changed
+
+- Added [dedicated command guides](docs/cli.md) and linked them from the
+  [README](README.md#commands), with examples, options and subcommand behavior.
+- Added `make docs-update` and `make docs-check` to keep the
+  [CLI help page](docs/cli-help.md) and command guides in sync with Drove.
+  The checks catch outdated argument and option defaults in the guides
+  even after regenerating help.
+
+### Fixed
+
+- Fixed CUDA runtime builds that failed to find `nvcc` when the toolkit was
+  installed in `/usr/local/cuda` or a configured location outside `PATH`.
+- Improved startup diagnostics for unsupported model architectures and vision
+  projectors. `drove tune --bench` reports the startup cause and a suggested
+  fix when verification fails.
+
 ## v0.59.0 (2026-12-25)
 
 ### Added

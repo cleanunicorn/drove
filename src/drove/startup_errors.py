@@ -18,7 +18,7 @@ from dataclasses import dataclass
 # What a value quoted from stderr may look like: identifiers and flag names only.
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}|--?[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}")
 
-# Stands in for the model name in a hint; StartupDiagnosis.message() fills it in.
+# Stands in for the model name in a hint.
 MODEL = "<model>"
 
 # Next step when drove cannot say more than "it failed": doctor, then the log.
@@ -35,8 +35,15 @@ class StartupDiagnosis:
     reason: str
     hint: str
 
+    def for_model(self, model_name: str, *, drove_command: str = "drove") -> StartupDiagnosis:
+        """Fill in the model and keep suggested commands on the caller's configuration."""
+        # Substitute in one pass so paths and model names are never reinterpreted.
+        values = {MODEL: model_name, "drove ": f"{drove_command} "}
+        hint = re.sub(r"<model>|\bdrove ", lambda m: values[m[0]], self.hint)
+        return StartupDiagnosis(self.reason, hint)
+
     def message(self, model_name: str) -> str:
-        hint = self.hint.replace(MODEL, model_name)
+        hint = self.for_model(model_name).hint
         return f"Model {model_name!r} failed to start: {self.reason}. {hint}"
 
 
@@ -83,9 +90,26 @@ def _llama_architecture(match: re.Match[str]) -> StartupDiagnosis:
     subject = f"architecture {token!r}" if token else "this model's architecture"
     return StartupDiagnosis(
         f"this llama-server build does not support {subject}",
-        "Update llama.cpp to a newer build, or point 'llama_server_bin' at one that "
-        "supports it ('drove config llama_server_bin /path/to/llama-server').",
+        "Update llama.cpp in the runtime selected for this model to support this architecture.",
     )
+
+
+def _llama_projector(match: re.Match[str], *, local: bool) -> StartupDiagnosis:
+    token = _token(match)
+    subject = f"projector type {token!r}" if token else "this model's projector type"
+    if local:
+        hint = (
+            "Update llama.cpp or select a compatible managed build for this model.\n"
+            f"  drove models config {MODEL} runtime managed\n"
+            "For text-only use, disable mmproj where configured. For a model sidecar, run\n"
+            f"  drove models config {MODEL} --unset mmproj"
+        )
+    else:
+        hint = (
+            "Update llama.cpp on the server or select a runtime that supports this projector. "
+            "For text-only use, disable mmproj in the server's model configuration."
+        )
+    return StartupDiagnosis(f"this llama-server build does not support {subject}", hint)
 
 
 def _llama_argument(match: re.Match[str]) -> StartupDiagnosis:
@@ -111,7 +135,6 @@ def _fixed(reason: str, hint: str) -> Callable[[re.Match[str]], StartupDiagnosis
 # specific causes come before broad ones such as memory or file errors.
 _SIGNATURES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], StartupDiagnosis]]] = [
     (re.compile(r"Model type (\S+?) not supported"), _mlx_model_type),
-    (re.compile(r"unknown model architecture: '([^'\n]*)'"), _llama_architecture),
     (re.compile(r"error: (?:invalid|unknown) argument: (\S+)"), _llama_argument),
     (
         re.compile(r"The 'mlx-lm' package is required|No module named '?mlx(?:_lm)?(?![\w.])"),
@@ -155,10 +178,25 @@ _SIGNATURES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], StartupDiagno
         ),
         _fixed(
             "the model files could not be read; they may be corrupt or truncated",
-            f"Delete the model with 'drove models delete {MODEL}' and download it again.",
+            f"Check the model and companion files ('drove models config {MODEL}'). "
+            "Move damaged files out of the model directory, then download the model again.",
         ),
     ),
 ]
+
+
+def match_startup_failure(stderr: str, *, local: bool = False) -> StartupDiagnosis | None:
+    """Return a safe diagnosis only when the backend logged a known failure."""
+    # Disabling the projector cannot help when even text-only loading fails.
+    if match := re.search(r"unknown model architecture: '([^'\n]*)'", stderr):
+        return _llama_architecture(match)
+    # Only the local benchmark knows which store a model-changing command should target.
+    if match := re.search(r"unknown projector type:[ \t]*([^\r\n]*)", stderr):
+        return _llama_projector(match, local=local)
+    for pattern, build in _SIGNATURES:
+        if match := pattern.search(stderr):
+            return build(match)
+    return None
 
 
 def diagnose_startup_failure(stderr: str, *, timeout: float | None = None) -> StartupDiagnosis:
@@ -168,9 +206,8 @@ def diagnose_startup_failure(stderr: str, *, timeout: float | None = None) -> St
     a recognized stderr signature still takes precedence, since a backend can
     stall after logging the real cause.
     """
-    for pattern, build in _SIGNATURES:
-        if match := pattern.search(stderr):
-            return build(match)
+    if diagnosis := match_startup_failure(stderr):
+        return diagnosis
     if timeout is not None:
         # Never suggest a limit at or below the one that just ran out.
         suggested = max(1800, math.ceil(timeout * 2))
@@ -188,5 +225,5 @@ def lost_backend_message(model_name: str, diagnosis: StartupDiagnosis | None) ->
         return (
             f"Lost the connection to model {model_name!r} before it finished replying. {LOG_HINT}"
         )
-    hint = diagnosis.hint.replace(MODEL, model_name)
+    hint = diagnosis.for_model(model_name).hint
     return f"Model {model_name!r} stopped before it finished replying: {diagnosis.reason}. {hint}"

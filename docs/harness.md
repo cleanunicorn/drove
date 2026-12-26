@@ -4,8 +4,8 @@
 
 `drove chat` is a terminal coding agent. The model can read your project, edit
 files and run commands, and it asks you before doing anything risky. This guide
-takes you through one task from start to finish. The [CLI reference](./cli.md)
-has every option.
+takes you through one task from start to finish. See the
+[`drove chat` reference](./commands/chat.md) for all options and slash commands.
 
 ## Before you start
 
@@ -83,7 +83,7 @@ only at a trusted program's password prompt. When the `drove$` prompt appears,
 press **Ctrl+]** to return to chat. The model gets the command's exit status.
 Your keystrokes and terminal output stay out of the conversation.
 
-You can also open the [interactive shell](./cli.md#interactive-shell) yourself
+You can also open the [interactive shell](./commands/chat-tools.md#interactive-shell) yourself
 with `/shell`. It keeps its working directory and variables between visits.
 Every model request to use that shell needs your approval, even with Allow all
 or `--dangerously-skip-permissions`. Close it with `/shell close` when done.
@@ -118,7 +118,7 @@ goes back three messages.
 
 It covers files in the working directory only. It cannot reverse a `git push`, a
 commit, changes to ignored files or files over 1 MB, or anything outside the
-project. See [what `/undo` cannot reverse](./cli.md#undo-file-changes-undo-and-diff).
+project. See [what `/undo` cannot reverse](./commands/chat-tools.md#undo-file-changes-undo-and-diff).
 
 ### 7. Come back later
 
@@ -162,10 +162,11 @@ endpoint, **every** read asks, because the content leaves your machine.
 | **g**, or **Allow all** in `/permissions` | Allowed | Allowed | You trust this conversation's work |
 | `--dangerously-skip-permissions` | Allowed | Allowed | You are in a disposable container or VM |
 
-`/permissions` shows and edits the rules for the open conversation. The last two
-rows let the model run any command as you, including ones `/undo` cannot reverse.
+`/permissions` shows and edits the rules for the open conversation. A `/fork`
+inherits those rules, including Allow all. The last two rows let the model run
+any command as you, including ones `/undo` cannot reverse.
 To allow a few routine commands in a trusted project instead, use
-[command groups](./cli.md#chat-controls).
+[command groups](./commands/chat-tools.md#command-groups).
 
 ## Teach it your project
 
@@ -181,8 +182,8 @@ To allow a few routine commands in a trusted project instead, use
 
 Projects can include their own in `.drove/commands/` and `.agents/skills/`.
 Instructions apply to new conversations; restart chat to pick up new commands and
-skills. See [Project context](./cli.md#project-context) and
-[Custom commands and skills](./cli.md#custom-commands-and-skills).
+skills. See [Project context](./commands/chat-controls.md#project-context) and
+[Custom commands and skills](./commands/chat-controls.md#custom-commands-and-skills).
 
 ## Long conversations
 
@@ -194,7 +195,7 @@ reports token usage and the context length. To do it yourself:
 - `/compact tools` drops only older tool output.
 
 The saved conversation keeps everything. See
-[Compacting the context](./cli.md#compacting-the-context).
+[Compacting the context](./commands/chat-controls.md#compacting-the-context).
 
 ## Run it without the interface
 
@@ -209,10 +210,10 @@ drove chat qwen --accept-edits -p "Add type hints to src/upload.py"
 Nobody is there to answer questions, so any call that would ask is **denied**.
 Allow edits with `--accept-edits`, and save the shell commands it needs with **a**
 in an interactive chat first. Add `--json` for machine-readable events. See
-[Headless chat](./cli.md#headless-chat) for exit codes and event formats.
+[Headless chat](./commands/chat.md#headless-chat) for exit codes and event formats.
 
 To use the harness from an editor or another app, see
-[ACP agent](./cli.md#acp-agent).
+[ACP agent](./commands/acp.md).
 
 ## Quick reference
 
@@ -242,7 +243,7 @@ To use the harness from an editor or another app, see
 - **`/undo` did not restore files.** `/info` shows whether snapshots are on. They
   are off in your home directory and when git is not installed.
 - **A command hangs or fails waiting for input.** Ordinary commands have no
-  terminal input. Ask for a [handoff](./cli.md#interactive-shell) or use `/shell`.
+  terminal input. Ask for a [handoff](./commands/chat-tools.md#interactive-shell) or use `/shell`.
 - **A long command is killed.** Ordinary foreground commands default to 30 seconds
   and background commands to 10 minutes. Ask for a longer timeout, up to 10 minutes
   in the foreground or an hour in the background.

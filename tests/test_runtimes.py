@@ -1,6 +1,8 @@
 """Offline registry and CLI tests. No real GPU, model, or network required."""
 
 import io
+import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -12,7 +14,14 @@ from typer.testing import CliRunner
 from drove.cli.main import app
 from drove.config import Config
 from drove.model_config import ModelConfig
-from drove.runtime_build import install, recommended, resolve_ref
+from drove.runtime_build import (
+    _cuda_compiler,
+    inspect_build_tools,
+    install,
+    recommended,
+    resolve_ref,
+    toolchain,
+)
 from drove.runtimes import Recipe, RuntimeStore, digest, lease, resolve_binary
 
 SERVER = b"""#!/bin/sh
@@ -230,7 +239,8 @@ def test_tag_resolution(monkeypatch):
         resolve_ref("--upload-pack=x")
 
 
-def test_real_local_source_cache_rebuild_and_bad_patch(store, tmp_path):
+@pytest.fixture
+def local_source(tmp_path):
     repo = tmp_path / "local"
     repo.mkdir()
 
@@ -242,6 +252,9 @@ def test_real_local_source_cache_rebuild_and_bad_patch(store, tmp_path):
     (repo / "llama-server").chmod(0o755)
     (repo / "CMakeLists.txt").write_text("""cmake_minimum_required(VERSION 3.16)
 project(tiny NONE)
+if(GGML_CUDA)
+  file(WRITE "${CMAKE_BINARY_DIR}/bin/compiler" "$ENV{CUDACXX}")
+endif()
 add_custom_target(llama-server COMMAND ${CMAKE_COMMAND} -E make_directory bin
  COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/llama-server bin/llama-server)
 """)
@@ -257,11 +270,20 @@ add_custom_target(llama-server COMMAND ${CMAKE_COMMAND} -E make_directory bin
         "-qm",
         "fixture",
     )
-    sha = git("rev-parse", "HEAD")
+    return repo, git("rev-parse", "HEAD")
+
+
+def test_real_local_source_cache_rebuild_and_bad_patch(store, local_source, monkeypatch):
+    repo, sha = local_source
     args = ("build", "custom", "--source", str(repo), "--backend", "cpu", "--offline", "--ref", sha)
     cli(store, *args)
     first = store.read()["custom"].active
-    assert first in cli(store, *args)
+    with monkeypatch.context() as patch:
+        which = shutil.which
+        patch.setattr(shutil, "which", lambda cmd: None if cmd == "git" else which(cmd))
+        assert first in cli(store, *args)
+        assert "Install Git" in cli(store, "rebuild", "custom", "--offline", fail=True)
+        assert store.read()["custom"].active == first
     cli(store, "rebuild", "custom", "--offline")
     assert store.read()["custom"].previous == first
     assert "manual" in cli(store, "outdated")
@@ -270,6 +292,142 @@ add_custom_target(llama-server COMMAND ${CMAKE_COMMAND} -E make_directory bin
     with pytest.raises(subprocess.CalledProcessError):
         install(store, "clef", recipe, offline=True)
     assert "clef" not in store.read()
+
+
+@pytest.fixture
+def cuda_env(monkeypatch):
+    for name in ("CUDACXX", "CUDAToolkit_ROOT", "CUDA_PATH", "CUDA_HOME"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_cuda_source_without_nvcc_on_path(store, local_source, cuda_env, tmp_path, monkeypatch):
+    repo, sha = local_source
+    which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd: None if cmd in ("nvcc", "nvidia-smi") else which(cmd)
+    )
+    nvcc = tmp_path / "cuda/bin/nvcc"
+    monkeypatch.setattr("drove.runtime_build.DEFAULT_NVCC", str(nvcc))
+    args = ("install", "--backend", "cuda", "--source", str(repo), "--offline", "--ref", sha)
+    assert "CUDA compiler nvcc not found" in cli(store, *args, fail=True)
+    assert not store.index.exists()
+
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_text("#!/bin/sh\necho 'test CUDA compiler'\n")
+    nvcc.chmod(0o755)
+    assert not store.root.exists()
+    cli(store, *args)
+    key = store.read()["default"].active
+    assert store.manifest(key).toolchain["nvcc"] == "test CUDA compiler"
+    assert (store.binary(key).parent / "compiler").read_text() == str(nvcc)
+    assert "CUDACXX" not in os.environ
+    monkeypatch.setenv("CUDACXX", "")
+    cli(store, "rebuild", "--offline")
+    rebuilt = store.read()["default"].active
+    assert (store.binary(rebuilt).parent / "compiler").read_text() == str(nvcc)
+    assert os.environ["CUDACXX"] == ""
+
+    # A different toolkit or compiler options can report the same version.
+    other = tmp_path / "other/bin/nvcc"
+    other.parent.mkdir(parents=True)
+    shutil.copy(nvcc, other)
+    monkeypatch.setenv("CUDA_HOME", str(other.parent.parent))
+    cli(store, *args)
+    switched = store.read()["default"].active
+    assert (store.binary(switched).parent / "compiler").read_text() == str(other)
+    monkeypatch.setenv("CUDACXX", f"{other} --use_fast_math")
+    cli(store, *args)
+    changed = store.read()["default"].active
+    assert (store.binary(changed).parent / "compiler").read_text() == os.environ["CUDACXX"]
+    assert changed in cli(store, *args)
+
+
+@pytest.mark.parametrize(
+    ("backend", "missing"),
+    [("cuda", "nvcc"), ("rocm", "hipcc"), ("vulkan", "glslc"), ("sycl", "icpx")],
+)
+def test_missing_build_tools_are_reported_together(store, monkeypatch, backend, missing):
+    monkeypatch.setattr(shutil, "which", lambda cmd: None)
+    monkeypatch.delenv("CMAKE_GENERATOR", raising=False)
+    monkeypatch.delenv("CUDACXX", raising=False)
+    message = cli(store, "install", "--backend", backend, fail=True)
+    assert all(tool in message for tool in ("git", "cmake", "Ninja or Make", missing))
+    assert "Errno" not in message
+    assert not store.root.exists()
+
+
+def test_broken_compiler_keeps_current_build(store, tmp_path, monkeypatch):
+    first = provision(store, "a")
+    compiler = tmp_path / "c++"
+    compiler.write_text("#!/bin/sh\nexit 1\n")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("CXX", str(compiler))
+    message = cli(store, "rebuild", "--offline", fail=True)
+    assert "set CXX" in " ".join(message.split())
+    assert store.read()["default"].active == first
+    assert "OK" in cli(store, "doctor")
+
+
+def test_cuda_compiler_precedence(tmp_path, monkeypatch, cuda_env):
+    on_path, toolkit, explicit = [tmp_path / name / "bin/nvcc" for name in ("path", "root", "env")]
+    for nvcc in (on_path, toolkit, explicit):
+        nvcc.parent.mkdir(parents=True)
+        nvcc.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(on_path.parent))
+    monkeypatch.setenv("CUDA_HOME", str(explicit.parent.parent))
+    assert _cuda_compiler({}) == str(on_path)
+    with pytest.raises(ValueError, match="CUDAToolkit_ROOT"):
+        _cuda_compiler({"CUDAToolkit_ROOT": str(tmp_path / "missing")})
+    assert _cuda_compiler({"CUDAToolkit_ROOT": str(toolkit.parent)}) == str(toolkit)
+    monkeypatch.setenv("CUDAToolkit_ROOT", str(toolkit.parent.parent))
+    assert _cuda_compiler({}) == str(toolkit)
+    monkeypatch.setenv("CUDACXX", f"{explicit} --verbose")
+    assert _cuda_compiler({}) == str(explicit)
+    assert _cuda_compiler({"CMAKE_CUDA_COMPILER": str(toolkit)}) == str(toolkit)
+    with pytest.raises(ValueError, match="CMAKE_CUDA_COMPILER"):
+        _cuda_compiler({"CMAKE_CUDA_COMPILER": str(tmp_path / "missing")})
+    monkeypatch.setenv("CUDACXX", "'unclosed")
+    with pytest.raises(ValueError, match="CUDACXX"):
+        _cuda_compiler({})
+
+
+def test_cuda_build_allows_slow_probes_but_doctor_is_bounded(monkeypatch, cuda_env):
+    def probe(args, *, timeout, **kwargs):
+        if args[0] == "/tools/nvidia-smi" and timeout < 60:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return "version"
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/tools/{name}")
+    monkeypatch.setattr(subprocess, "check_output", probe)
+    monkeypatch.setattr("drove.runtime_build.cpu_signature", lambda: "cpu")
+    assert inspect_build_tools("cuda").problems == ["nvidia-smi timed out after 5s."]
+    recipe = Recipe(commit="a" * 40, backend="cuda")
+    assert toolchain(recipe).versions["gpu"] == "version"
+
+
+def test_compiler_launcher_checks_the_actual_compiler(tmp_path, monkeypatch):
+    monkeypatch.delenv("CMAKE_GENERATOR", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("CC", "")
+    monkeypatch.setenv("CXX", "ccache g++")
+    for name in ("cc", "ccache", "cmake", "git", "make"):
+        tool = tmp_path / name
+        tool.write_text(f"#!/bin/sh\necho {name}\n")
+        tool.chmod(0o755)
+    issues = inspect_build_tools("cpu").problems
+    assert len(issues) == 1 and "ccache g++ not found" in issues[0]
+    compiler = tmp_path / "g++"
+    compiler.write_text("#!/bin/sh\necho 'test compiler'\n")
+    compiler.chmod(0o755)
+    assert inspect_build_tools("cpu").versions["ccache g++"] == "test compiler"
+
+
+def test_cuda_archive_does_not_require_compiler(store, tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDACXX", str(tmp_path / "missing"))
+    recipe = archive(tmp_path)
+    recipe.backend = "cuda"
+    key = install(store, "default", recipe, offline=True)
+    assert store.manifest(key).toolchain == {}
 
 
 def test_patch_applies_inside_checkout_and_survives_upgrade(store, tmp_path, monkeypatch):

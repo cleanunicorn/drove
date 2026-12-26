@@ -29,6 +29,7 @@ class BenchOptions:
     n_gen: int = 64
     repetitions: int = 1
     timeout_seconds: float = 600.0
+    drove_command: str = "drove"
 
 
 def print_bench_summary(out: Any, report: BenchReport) -> None:

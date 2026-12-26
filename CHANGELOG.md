@@ -20,6 +20,9 @@
   `uvicorn`, `rich`) to cut `drove` startup latency.
 - Replaced the legacy Textual quantization picker fallback with a lightweight numbered terminal
   prompt when `drove-chat` is unavailable.
+- Added llama.cpp versions and source types to [`drove runtime list`](docs/commands/runtime.md#drove-runtime-list).
+  Use `--verbose` or `-V` to see where each build came from and where its
+  llama-server binary is installed.
 
 ### Removed
 

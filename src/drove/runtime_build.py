@@ -293,8 +293,9 @@ def compile_server(
     offline: bool,
     *,
     nvcc: str | None = None,
-) -> None:
-    cache = store.root / "source.git"
+) -> str:
+    """Build llama-server and return the repository that supplied the commit."""
+    cache = store.source_cache
     if not cache.exists():
         subprocess.run(["git", "init", "--bare", str(cache)], check=True)
     git = ["git", "-C", str(cache)]
@@ -307,6 +308,9 @@ def compile_server(
         subprocess.run(
             [*git, "update-ref", f"refs/drove/{recipe.commit}", recipe.commit], check=True
         )
+    else:
+        # A cached commit may have come from a different checkout or fork.
+        source = str(cache)
     with tempfile.TemporaryDirectory(dir=store.root) as tmp:
         src = Path(tmp) / "src"
         build = Path(tmp) / "build"
@@ -346,6 +350,7 @@ def compile_server(
             check=True,
         )
         shutil.copytree(build / "bin", target, symlinks=True)
+    return source
 
 
 def unpack(recipe: Recipe, target: Path, offline: bool) -> None:
@@ -392,20 +397,20 @@ def install(
         raise ValueError("Each --define requires KEY=VALUE")
     tools = toolchain(recipe)
 
-    def populate(target: Path) -> None:
+    def populate(target: Path) -> str | None:
         if recipe.archive:
             unpack(recipe, target, offline)
-        else:
-            tools.require(recipe.backend)
-            compile_server(
-                store,
-                recipe,
-                target,
-                str(source.resolve()) if source else UPSTREAM,
-                jobs,
-                offline,
-                nvcc=tools.nvcc,
-            )
+            return None
+        tools.require(recipe.backend)
+        return compile_server(
+            store,
+            recipe,
+            target,
+            str(source.resolve()) if source else UPSTREAM,
+            jobs,
+            offline,
+            nvcc=tools.nvcc,
+        )
 
     return store.provision(
         profile,

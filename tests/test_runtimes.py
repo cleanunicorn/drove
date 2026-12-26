@@ -1,6 +1,7 @@
 """Offline registry and CLI tests. No real GPU, model, or network required."""
 
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ from drove.cli.main import app
 from drove.config import Config
 from drove.model_config import ModelConfig
 from drove.runtime_build import (
+    UPSTREAM,
     _cuda_compiler,
     inspect_build_tools,
     install,
@@ -74,6 +76,69 @@ def cli(store, *args, fail=False):
     return result.output
 
 
+def test_list_empty_store_is_read_only(store):
+    assert "No managed builds installed." in cli(store, "list")
+    assert not store.root.exists()
+
+
+def test_list_versions_and_sources_without_probing_or_rewriting_builds(store, monkeypatch):
+    cached = provision(store, "a")
+    path = store.directory(cached) / "manifest.json"
+    legacy = json.loads(path.read_text())
+    del legacy["git_source"]
+    legacy["version"] = "version: 1.2.0-dev (build 0, commit aaaaaaaaa)"
+    path.write_text(json.dumps(legacy))
+    previous = provision(store, "b")
+    active = provision(store, "c", channel="latest")
+    cli(store, "pin")
+    monkeypatch.setattr("drove.runtimes.probe", lambda *args: pytest.fail("list ran a binary"))
+
+    monkeypatch.setenv("COLUMNS", "80")
+    short = cli(store, "list")
+    assert all(key in short for key in (cached, previous, active))
+    assert "1.2.0-dev" in short and "Git" in short and "a" * 12 in short
+    assert "cached" in short and "rollback" in short and "active pinned" in short
+    assert "--verbose" in short
+
+    monkeypatch.setenv("DROVE_RUNTIME", "auto")
+    detailed = cli(store, "list", "--verbose")
+    assert "Global runtime" in detailed and "system llama-server" in detailed
+    assert "1.2.0-dev (build 0, commit aaaaaaaaa)" in detailed
+    assert "repository not recorded" in detailed and UPSTREAM not in detailed
+    assert "a" * 40 in detailed and str(store.binary(cached)) in detailed
+    assert "active pinned" in detailed and "latest" in detailed
+    assert store.manifest(cached).platform in detailed
+    assert json.loads(path.read_text()) == legacy
+
+
+def test_list_keeps_original_source_when_switching_channels_on_a_cache_hit(store):
+    def upstream(target):
+        create_server(target)
+        return UPSTREAM
+
+    key = store.provision("default", Recipe(commit="a" * 40), {}, upstream)
+    assert provision(store, "a", channel="latest") == key
+    assert "upstream Git" in cli(store, "list")
+    detailed = cli(store, "list", "-V")
+    assert "active latest" in detailed and UPSTREAM in detailed
+
+
+def test_list_archive_hides_url_credentials_and_preserves_literal_paths(store, tmp_path):
+    recipe = archive(tmp_path)
+    local = tmp_path / "[red]server.tar"
+    Path(recipe.archive).rename(local)
+    recipe.archive = str(local)
+    install(store, "default", recipe, offline=True)
+
+    recipe.archive = "https://user:password@example.org:8080/server.tar?token=secret#fragment"
+    store.provision("other", recipe, {}, create_server)
+    assert "archive" in cli(store, "list")
+    detailed = cli(store, "list", "-V")
+    assert str(local) in detailed and recipe.sha256 in detailed
+    assert "https://example.org:8080/server.tar" in detailed
+    assert all(value not in detailed for value in ("user:password", "token", "secret", "fragment"))
+
+
 def test_reuse_rebuild_pin_and_rollback(store):
     first = provision(store, "a")
     assert provision(store, "a") == first
@@ -113,6 +178,7 @@ def test_prebuilt_upgrade_preview_and_repair(store, tmp_path):
     path.write_text(archive(tmp_path).model_dump_json())
     cli(store, "install", "--offline")
     first = store.read()["default"].active
+    assert "Catalog" in cli(store, "list", "-V")
     path.write_text(archive(tmp_path, "b").model_dump_json())
     for args in [("outdated",), ("update", "default", "--dry-run")]:
         assert "install archive" in cli(store, *args)
@@ -278,6 +344,8 @@ def test_real_local_source_cache_rebuild_and_bad_patch(store, local_source, monk
     args = ("build", "custom", "--source", str(repo), "--backend", "cpu", "--offline", "--ref", sha)
     cli(store, *args)
     first = store.read()["custom"].active
+    assert "local Git" in cli(store, "list")
+    assert str(repo.resolve()) in cli(store, "list", "-V")
     with monkeypatch.context() as patch:
         which = shutil.which
         patch.setattr(shutil, "which", lambda cmd: None if cmd == "git" else which(cmd))
@@ -286,6 +354,9 @@ def test_real_local_source_cache_rebuild_and_bad_patch(store, local_source, monk
         assert store.read()["custom"].active == first
     cli(store, "rebuild", "custom", "--offline")
     assert store.read()["custom"].previous == first
+    detailed = cli(store, "list", "-V")
+    assert "Git cache" in detailed and str(store.source_cache) in detailed
+    assert str(repo.resolve()) in detailed and UPSTREAM not in detailed
     assert "manual" in cli(store, "outdated")
     recipe = recommended(store, "clef", "cpu")
     recipe.commit = sha
@@ -459,6 +530,8 @@ def test_unknown_manifest_preserved_and_update_continues(store):
     manifest = store.directory(first) / "manifest.json"
     manifest.write_text('{"schema_version": 2}')
     assert "invalid manifest" in cli(store, "list")
+    detailed = cli(store, "list", "--verbose")
+    assert "invalid manifest" in detailed and "other" in detailed
     assert not store.collect(apply=True)
     assert manifest.exists()
     store.index.parent.joinpath("recipes").mkdir()

@@ -84,6 +84,11 @@ use separate workers.
 
 ## Updates and recovery
 
+Use [`drove runtime list -V`](./commands/runtime.md#drove-runtime-list) to
+check each build's version, source and executable path. The active profile's
+channel determines what `update` will install. If you want the newest upstream
+build tag, [switch to the `latest` channel](./commands/runtime.md#drove-runtime-update).
+
 ```bash
 drove runtime outdated
 drove runtime update default --dry-run

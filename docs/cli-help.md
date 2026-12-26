@@ -388,7 +388,9 @@ Install a verified archive or compile a pinned build. Use profile clef for Clef-
 ## [`drove runtime list`](./commands/runtime.md#drove-runtime-list)
 
 ```text
-List installed builds, including rollback targets and inactive versions.
+List active, rollback and cached llama.cpp builds with versions and sources.
+
+-V, --verbose  Show full versions, sources and binary paths.
 ```
 
 ## [`drove runtime outdated`](./commands/runtime.md#drove-runtime-outdated)

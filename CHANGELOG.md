@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped a long agentic turn from ending with a context-overflow error when
+  automatic compaction is on. On overflow, chat first tries an LLM summary as
+  before; if that summary cannot be produced (the model returns an empty summary,
+  or the summary request itself overflows), it now falls back to mechanically
+  dropping older tool outputs — which needs no model call and always shrinks the
+  next request — and retries, instead of giving up. This also re-enables automatic
+  compaction for the rest of the run after a summary failed.
+
 ## v0.61.0 (2026-12-26)
 
 ### Added

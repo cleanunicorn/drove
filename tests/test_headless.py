@@ -619,7 +619,9 @@ def _tool(call_id: str, usage: dict[str, int]) -> Script:
     ]
 
 
-def _compacting_run(tmp_path: Path, stream: FakeStream, *, auto: bool = True):
+def _compacting_run(
+    tmp_path: Path, stream: FakeStream, *, auto: bool = True, tool_output: str = "r" * 4000
+):
     stdout, stderr = io.StringIO(), io.StringIO()
     run = HeadlessRun(
         base_url="http://127.0.0.1:8080",
@@ -637,7 +639,7 @@ def _compacting_run(tmp_path: Path, stream: FakeStream, *, auto: bool = True):
         return 1000
 
     def tool(name: str, arguments: str, **kwargs: Any) -> str:
-        return "r" * 4000
+        return tool_output
 
     with (
         patch("drove.headless.stream_chat_events", stream),
@@ -688,6 +690,27 @@ def test_headless_compacts_and_resends_an_overflowing_request(tmp_path: Path) ->
     code, events, _ = _compacting_run(tmp_path, stream)
     assert code == 0
     assert [m["role"] for m in stream.requests[3]][-2:] == ["system", "user"]
+    assert events[-1]["reply"] == "done"
+
+
+def test_headless_overflow_falls_back_to_dropping_tool_outputs(tmp_path: Path) -> None:
+    from drove.tui.stream import ContextOverflowError
+
+    low = {"prompt_tokens": 90, "completion_tokens": 10}
+    stream = FakeStream(
+        _tool("c1", low),
+        _tool("c2", low),
+        _tool("c3", low),
+        ContextOverflowError("Request failed (HTTP 400): too long."),
+        _text(),  # the summary comes back empty, so summary compaction fails
+        _text("done"),  # the retried reply succeeds after older tool outputs are dropped
+    )
+    code, events, stderr = _compacting_run(tmp_path, stream, tool_output="r" * 200)
+    assert code == 0
+    # The empty summary failed, but mechanically dropping older tool outputs recovered
+    # the overflow instead of ending the turn.
+    assert "Could not compact" in stderr
+    assert any(event.get("type") == "compaction" for event in events)
     assert events[-1]["reply"] == "done"
 
 

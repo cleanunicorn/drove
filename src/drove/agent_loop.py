@@ -672,6 +672,24 @@ class AgentLoop:
         await self.out.event("compaction", messages=count)
         return True
 
+    async def _drop_tool_outputs(self) -> bool:
+        """Overflow fallback with no model call: archive all but the latest tool outputs.
+
+        When a forced summary cannot be produced -- the model returns an empty summary,
+        or the summary request itself overflows -- mechanically dropping older tool
+        results still shrinks the next request. It always reclaims while older outputs
+        remain, so it also re-enables auto-compaction for the rest of the run after a
+        summary failed and turned it off.
+        """
+        result = drop_tool_outputs(self.history)
+        if not result.archived:
+            return False
+        count = self._archive(result, None)
+        self.compact_failed = False
+        self.out.progress(f"dropped {count} older tool outputs to recover from overflow")
+        await self.out.event("compaction", messages=count)
+        return True
+
     async def compact(self, *, tools_only: bool = False) -> int:
         """Compact between turns. Keep the original history on failure or cancellation."""
         if tools_only:
@@ -742,7 +760,12 @@ class AgentLoop:
 
     async def _reply(self) -> dict[int, Call]:
         async def recover() -> bool:
-            return self.run.auto_compact and await self._compact(forced=True)
+            # Prefer an LLM summary; fall back to mechanically dropping older tool
+            # outputs when it cannot be produced, so a failed or empty summary never
+            # turns a recoverable overflow into a hard stop.
+            if not self.run.auto_compact:
+                return False
+            return await self._compact(forced=True) or await self._drop_tool_outputs()
 
         return await self.with_overflow_retry(self._stream, recover)
 

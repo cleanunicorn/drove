@@ -42,6 +42,7 @@ from drove.tool_policy import (
     normalize_command,
     split_leading_cd,
     url_port,
+    valid_path,
 )
 from drove.tools_edit import (
     _format_edit_diff as _format_edit_diff,
@@ -735,6 +736,8 @@ def _dispatch(
             return ToolFailure(f"Error: unknown tool '{name}'")
     except _Refused as refusal:
         return ToolFailure(str(refusal))
+    except UnicodeEncodeError:  # Half of a surrogate pair, such as "\\ud83d" in the JSON.
+        return ToolFailure("Error: arguments must be valid Unicode")
 
 
 def _mark_truncated(text: str) -> str:
@@ -748,7 +751,16 @@ def _path_arg(args: dict[str, Any], context: ToolContext, default: str) -> Path:
         raise _Refused("Error: path must be a string")
     if "\x00" in value:
         raise _Refused("Error: path must not contain NUL bytes")
-    return join_tool_path(value, context.cwd)
+    if not valid_path(value):
+        raise _Refused("Error: path must be valid Unicode")
+    return _expanded(value, context.cwd)
+
+
+def _expanded(value: str, cwd: Path) -> Path:
+    try:
+        return join_tool_path(value, cwd)
+    except RuntimeError:  # An unknown user, or no home directory at all.
+        raise _Refused(f"Error: no home directory for {value}") from None
 
 
 def _count_arg(args: dict[str, Any], key: str, default: int) -> int:
@@ -940,7 +952,7 @@ def resolve_edited_path(name: str, arguments: str, cwd: Path) -> Path | None:
         return None
     try:
         return join_tool_path(args["path"], cwd).resolve()
-    except OSError, RuntimeError:
+    except OSError, RuntimeError, ValueError:
         return None
 
 
@@ -1161,7 +1173,9 @@ def _resolve_workdir(args: dict[str, Any], context: ToolContext) -> Path:
         raise _Refused("Error: workdir must be a non-empty string")
     if "\x00" in raw:
         raise _Refused("Error: workdir must not contain NUL bytes")
-    target = join_tool_path(raw, context.cwd)
+    if not valid_path(raw):
+        raise _Refused("Error: workdir must be valid Unicode")
+    target = _expanded(raw, context.cwd)
     if not target.exists():
         raise _Refused(f"Error: workdir not found: {target}")
     if not target.is_dir():

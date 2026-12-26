@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from drove.compaction import is_masked_tool_output
-from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_prefix, join_tool_path
+from drove.tool_policy import (
+    TOOL_OUTPUT_LIMIT,
+    TRUNCATION_NOTICE,
+    cap_prefix,
+    join_tool_path,
+    valid_path,
+)
 from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
 from drove.tui.pane import middle_truncate
 
@@ -294,6 +300,8 @@ def _read_safe_cwd_file(raw_path: str, cwd: Path) -> tuple[bool, list[str] | Non
     - ``(True, None)`` only when inside *cwd* and absent (new file).
     - ``(True, lines)`` when an existing UTF-8 regular file inside *cwd* was read.
     """
+    if not valid_path(raw_path):
+        return False, None
     try:
         root = cwd.resolve()
         candidate = join_tool_path(raw_path, root)

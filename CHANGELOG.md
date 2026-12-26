@@ -35,6 +35,11 @@
 - Rang the bell when the model needs the interactive shell while you are using it, as
   [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
 - Corrected `/permissions` for remote models, where rules never apply to reads.
+- Fixed replies ending with an error after the model used a NUL byte, broken Unicode or
+  the home directory of an unknown user in a path or URL, or listed a directory with a
+  file name that is not UTF-8.
+- Fixed chats that could not continue or be saved after the endpoint sent half of an
+  emoji or split one over two parts of a reply.
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
 - Kept the text of private config files unreadable to other users during a save.
 - Kept accented letters in `config.toml` intact when the system does not use UTF-8.

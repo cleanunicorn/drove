@@ -71,7 +71,7 @@ def _tool(cwd: Path, id: str, name: str, arguments: str) -> Json:
         if isinstance(path, str) and path:
             try:
                 path = str(join_tool_path(path, cwd))
-            except RuntimeError:
+            except RuntimeError, ValueError:
                 return info
             info["locations"] = [{"path": path}]
             if name == "write_file" and isinstance(args.get("content"), str):

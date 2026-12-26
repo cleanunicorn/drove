@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -146,7 +147,13 @@ def cap_prefix(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
 
 
 def cap_output(text: str, limit: int = TOOL_OUTPUT_LIMIT) -> str:
-    """Keep the start and end of complete observations, including final diagnostics."""
+    """Keep the start and end of complete observations, including final diagnostics.
+
+    Bytes of a file name that are not UTF-8 arrive as halves of a character, which can
+    neither be sent nor saved. Each becomes a replacement character.
+    """
+    if re.search("[\ud800-\udfff]", text):
+        text = type(text)(re.sub("[\ud800-\udfff]", "\ufffd", text))
     return cap_middle_output(text, limit)
 
 
@@ -227,7 +234,7 @@ def canonical_host(url: str) -> str | None:
     """The lowercase, IDNA-encoded host of an http(s) *url*, or None when it has none."""
     try:
         parsed = httpx.URL(url)
-    except httpx.InvalidURL, TypeError:
+    except httpx.InvalidURL, TypeError, UnicodeEncodeError:
         return None
     if parsed.scheme not in {"http", "https"} or not parsed.raw_host:
         return None
@@ -425,6 +432,14 @@ def join_tool_path(value: str, cwd: Path) -> Path:
     return path if path.is_absolute() else cwd / path
 
 
+def valid_path(value: str) -> bool:
+    """Whether the system can look up *value*, which may hold a NUL byte or half a character."""
+    try:
+        return b"\x00" not in os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
+
+
 def resolve_path(value: str, cwd: Path) -> Path:
     """Resolve a tool's *value* path against *cwd*, expanding ``~`` and following symlinks."""
     return join_tool_path(value, cwd).resolve()
@@ -530,7 +545,7 @@ def _decide_shell(arguments: str, ctx: PolicyContext) -> Decision:
     assert isinstance(args, dict)
     workdir = args.get("workdir")
     if workdir is not None:
-        if not isinstance(workdir, str) or not workdir.strip() or "\x00" in workdir:
+        if not isinstance(workdir, str) or not workdir.strip() or not valid_path(workdir):
             return Decision(prompt=True)
         try:
             cwd_str = str(resolve_path(workdir, ctx.cwd))
@@ -558,7 +573,7 @@ def _decide_read(name: str, args: dict[str, Any], ctx: PolicyContext, always: bo
         if not isinstance(question, str) or not question.strip():
             return _NO_PROMPT
     value = args.get("path", "" if name == "read_file" else ".")
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not valid_path(value):
         return _NO_PROMPT
     try:
         target = resolve_path(value, ctx.cwd)

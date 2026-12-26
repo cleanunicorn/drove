@@ -1798,6 +1798,31 @@ def test_tools_reject_nul_bytes_in_path_and_workdir(tmp_path: Path) -> None:
     assert isinstance(r2, ToolFailure) and "NUL" in r2
 
 
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("write_file", {"path": "new", "content": "\ud800"}),
+        ("write_file", {"path": "\ud800", "content": ""}),
+        ("edit_file", {"path": "a", "old_string": "old", "new_string": "\ud800"}),
+        ("shell_execute", {"command": "true", "workdir": "\ud800"}),
+        ("fetch_url", {"url": "http://localhost/\ud800"}),
+    ],
+)
+def test_text_that_cannot_be_encoded_is_a_failure(tmp_path: Path, name: str, args: dict) -> None:
+    (tmp_path / "a").write_text("old")
+    result = execute_tool(name, json.dumps(args), context=ToolContext(cwd=tmp_path))
+    assert isinstance(result, ToolFailure) and result.endswith("must be valid Unicode")
+    assert [(p.name, p.read_text()) for p in tmp_path.iterdir()] == [("a", "old")]
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS allows only UTF-8 file names")
+@pytest.mark.parametrize("name", ["list_files", "search_files"])
+def test_a_file_name_that_is_not_utf8_can_be_sent_to_the_model(tmp_path: Path, name: str) -> None:
+    Path(os.fsdecode(os.fsencode(tmp_path) + b"/caf\xe9.txt")).write_text("hello")
+    result = execute_tool(name, "{}", context=ToolContext(cwd=tmp_path))
+    assert result.encode() == "caf\ufffd.txt".encode() and not isinstance(result, ToolFailure)
+
+
 def test_timeout_includes_partial_output_and_strips_ansi() -> None:
     code = (
         "import sys, time\n"

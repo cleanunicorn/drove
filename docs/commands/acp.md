@@ -54,6 +54,10 @@ Switch models in the client. Prompts can include text, images and embedded
 text resources. Drove streams replies, thinking and tool activity, plus
 context usage when token counts and the context limit are available.
 
+The client receives the captured tool output in the tool update. For large
+results the model receives a [preview and an output ID](./chat-tools.md#what-the-model-receives).
+It can query the saved text with `read_tool_output`, including in plan mode.
+
 Sessions live under `sessions_dir`. To reopen one, the client supplies its
 full session ID and original working directory. The saved model must still
 be available on the configured endpoint. `session/resume` continues silently

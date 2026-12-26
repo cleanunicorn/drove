@@ -59,11 +59,16 @@ Use [`drove sessions`](./commands/sessions.md) to work with saved chats.
 
 Inside chat, see [slash commands](./commands/chat.md#chat-controls),
 [keyboard controls and settings](./commands/chat-controls.md),
-[tool approvals](./commands/chat-tools.md#tool-approvals) and
+[tool approvals](./commands/chat-tools.md#tool-approvals),
+[tool help and output](./commands/chat-tools.md#inspect-tool-output) and
 [`/permissions`](./commands/chat-tools.md#edit-conversation-rules).
 Press **Ctrl+]** to switch between chat and the
 [interactive shell](./commands/chat-tools.md#interactive-shell) while programs run.
 ACP clients have a [separate command list](./commands/acp.md#slash-commands-in-acp).
+Interactive chat, headless chat, ACP and the
+[coding benchmark](./commands/chat.md#coding-benchmark) all use
+[previews and selective retrieval](./commands/chat-tools.md#what-the-model-receives)
+for large tool results.
 
 ## Managed runtimes
 

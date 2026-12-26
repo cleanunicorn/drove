@@ -172,7 +172,8 @@ def test_second_compaction_replaces_the_summary_and_feeds_the_old_one_in():
 
 def test_summary_request_clips_long_tool_output_and_has_no_tools():
     outcome = "HTTP 403: this device was removed by an administrator\nReturn code: 1"
-    output = "begin log\n" + "y" * 50_000 + outcome
+    # Full inline observations can still exceed the smaller summary budget.
+    output = "begin log\n" + "y" * 3000 + outcome
     history = conversation(1) + tool_turn(2, output=output)
     request = summary_request(history, summary_span(history))
     assert [m["role"] for m in request] == ["system", "user"]
@@ -442,8 +443,11 @@ def test_worth_summarising_needs_a_quarter_of_the_text():
     history = conversation(1) + running_turn(2, output="r" * 100)
     cut = turn_summary_span(history)
     assert worth_summarising(history, cut.span)
-    history[-1] = {**history[-1], "content": "r" * 50_000}
+    history[-1] = {**history[-1], "content": "r" * 4000}
     assert not worth_summarising(history, cut.span)
+    # Above the inline threshold only the preview contributes to the denominator.
+    history[-1] = {**history[-1], "content": "r" * 20_000}
+    assert worth_summarising(history, cut.span)
 
 
 @pytest.mark.parametrize(

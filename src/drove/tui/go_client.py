@@ -18,10 +18,12 @@ from drove.chat_commands import aliases_for
 from drove.chat_extensions import AUTOCOMPLETE_DESCRIPTION_LIMIT, Skill, one_line
 from drove.chat_images import content_text, dropped_image_paths
 from drove.snapshots import is_snapshot_id
+from drove.tool_output import INLINE_CHARS, output_id
 from drove.tui.app import ChatApp, TerminalSize, _output_tail
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
 from drove.tui.modals import HistorySearch
 from drove.tui.pane import format_duration
+from drove.tui.previews import TOOL_HELP
 from drove.tui.tips import CLIENT_TIPS, TIPS
 from drove.tui.widgets import (
     Message,
@@ -440,6 +442,11 @@ class GoChat(ChatApp):
             "State": state,
             "Active": active,
         }
+        if not shell:
+            row["ToolName"] = entry.tool_name
+            row["ToolHelp"] = TOOL_HELP.get(entry.tool_name, "")
+            if entry.result and len(entry.result) > INLINE_CHARS:
+                row["OutputID"] = output_id(entry.result)
         if entry.batch is not None:
             # The client draws timing bars from this. Their scale is the batch's
             # longest call, so a finished row stays valid while others still run.

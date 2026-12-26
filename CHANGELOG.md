@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added help, labeled arguments and syntax highlighting for more results in
+  [expanded tool calls](docs/commands/chat-tools.md#inspect-tool-output).
+- Added [`read_tool_output`](docs/commands/chat-tools.md#what-the-model-receives)
+  so models in chat, headless runs, ACP and the coding benchmark can search
+  or select lines from a large result after seeing a short preview.
+
 ## v0.61.0 (2026-12-26)
 
 ### Added

@@ -110,18 +110,21 @@ moves the images with the session, and deleting a session deletes them.
 
 Assistant replies render Markdown. User text, reasoning, errors and system
 notes stay literal. Links are displayed without opening a browser. Expanded
-tool calls highlight file diffs, numbered file contents and shell commands.
+[tool calls](./chat-tools.md#inspect-tool-output) explain the tool, label
+the arguments and highlight recognized code and structured output.
 
 - **PgUp/PgDn** scroll through the transcript. **Alt+↑/↓** jumps between
   messages you sent. Scrolling up pauses following. **Ctrl+End** or the
   **↓ Bottom** button follows new output again. This button reads
   **↓ new output** when more text has arrived below the visible area.
 - **Ctrl+F** searches the transcript case-insensitively, including visible
-  or folded reasoning and tool arguments, diffs and results. Matches count
+  or folded reasoning, tool help, argument labels and values, output IDs,
+  diffs and results. Matches count
   by message, thinking block or tool call. **Enter** or **F3** moves to an
   older match and **Shift+F3** or **Ctrl+J** to a newer one. A matching
   folded entry expands. **Esc** closes search. **Ctrl+F** reuses the query.
-- Use **Tab** to focus a message. **Ctrl+Y** copies its original Markdown.
+- Use **Tab** to focus a message. **Ctrl+Y** copies its original Markdown
+  or, for a tool, its unformatted body.
   **Ctrl+B** opens the code picker. Choose a block with **↑/↓**, press
   **Enter** to copy without the fences or **v** to expand it. In the
   [code viewer](../../go/chat/README.md#code-blocks), use **w** to wrap,
@@ -308,6 +311,8 @@ new files.
 ## Compacting the context
 
 Long conversations and tool output can fill the model's context window.
+[Previews of large tool results](./chat-tools.md#what-the-model-receives)
+apply before compaction and also when automatic compaction is off.
 `/context` shows the threshold and active summary. Choose one of two ways
 to reduce what goes into the next request.
 
@@ -347,7 +352,7 @@ the summary threshold, it waits until shortening would free at least
 reduction that brings usage below the limit is enough. Otherwise, Drove
 requests a summary.
 
-- **During a reply**, after a batch of tool calls, pending output counts
+- **During a reply**, after a batch of tool calls, pending output or its preview counts
   toward usage at about four characters per token. A summary preserves the
   current user message, latest tool call and its results. Drove skips
   summaries that would replace less than a quarter of the conversation

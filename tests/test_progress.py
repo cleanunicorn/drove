@@ -14,6 +14,7 @@ from drove.compaction import (
     summary_request,
 )
 from drove.progress import TurnProgress, adaptive_options
+from drove.tool_output import preview_output
 from scripts.replay_progress import replay
 
 
@@ -117,10 +118,12 @@ def test_repeated_observations_across_shell_and_compaction():
     assert automatic_mask(history, 8000, 10000, 0.85) is None
     history.insert(0, {"role": "tool", "content": "y" * 7000, "tool_call_id": "other"})
     history.insert(-1, {"role": "assistant", "content": ""})
-    masked = automatic_mask(history, 8000, 10000, 0.85)
+    # Only the preview can be reclaimed. Below the threshold that is too little.
+    assert automatic_mask(history, 8000, 10000, 0.85) is None
+    masked = automatic_mask(history, 8500, 10000, 0.85)
     assert masked is not None
-    assert outgoing_messages(masked.history)[-1]["content"] == body
-    assert outgoing_messages(history[-1:])[0]["content"] == body
+    assert outgoing_messages(masked.history)[-1]["content"] == preview_output(body)
+    assert outgoing_messages(history[-1:])[0]["content"] == preview_output(body)
     assert "progress" not in outgoing_messages(history)[-1]
     tracker.observe(read, body, "done", metrics)
     assert tracker.observe(read, body + "!", "done", metrics)["content"] == body + "!"
@@ -218,7 +221,7 @@ def test_summary_shortens_repeated_reads_and_keeps_checkpoint():
     for i in range(13):
         history += _read(tracker, {"path": "file"}, "file text" * 500, str(i))
     transcript = summary_request(history, slice(0, len(history)))[-1]["content"]
-    assert transcript.count("Tool result:\nfile text") == 1
+    assert transcript.count(preview_output("file text" * 500)) == 1
     assert transcript.count("[Recovery checkpoint]") == 1
 
 

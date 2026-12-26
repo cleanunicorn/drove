@@ -39,6 +39,7 @@ from drove.tui.stream import ContextOverflowError, _chat_error
 type Json = dict[str, Any]
 _KINDS = {
     "read_file": "read",
+    "read_tool_output": "read",
     "list_files": "search",
     "search_files": "search",
     "explore_codebase": "search",

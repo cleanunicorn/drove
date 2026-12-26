@@ -763,8 +763,10 @@ async def test_saved_estimate_counts_pending_tool_output(tmp_path):
 
 
 async def test_mid_turn_compaction_is_skipped_when_the_kept_call_dominates(tmp_path, monkeypatch):
-    # One old turn stays below 25% of a capped 20 KiB observation.
+    # Keep the older turn below 25% of the *preview* sent with the latest call.
     app = auto_app(tmp_path, monkeypatch, turns=1)
+    old_result = next(message for message in app._history if message["role"] == "tool")
+    old_result["content"] = "short"
 
     async def huge_tool(turn, call, entry=None, position=None):
         return "r" * 200_000

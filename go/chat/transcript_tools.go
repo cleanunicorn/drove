@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	glam "github.com/charmbracelet/glamour/ansi"
 	"github.com/charmbracelet/lipgloss"
@@ -19,6 +20,11 @@ import (
 // the terminal has no colors or highlighting would change the text, so callers
 // can always fall back to the plain lines.
 func highlightCode(src, language string, p Palette) []string {
+	if len(src)+len(language) > maxHighlightBytes {
+		// A user can still expand a large Markdown code block. The viewer
+		// keeps its own copy while open, so don't retain it here too.
+		return highlightUncached(src, language, p)
+	}
 	key := highlightKey{src, language, p, lipgloss.ColorProfile()}
 	highlights.Lock()
 	lines, ok := highlights.done[key]
@@ -37,9 +43,27 @@ func highlightCode(src, language string, p Palette) []string {
 
 // A running tool re-renders on every tick because its title shows the elapsed
 // time, while its arguments and diff stay the same. Remember recent results so
-// the same source is lexed once per theme. Sources are capped by the tool
-// output limit, so the cache stays within a few megabytes.
-const maxHighlights = 64
+// the same source is lexed once per theme. Arguments can exceed the tool
+// output limit, so bound both the number and size of cached inputs.
+const (
+	maxHighlights     = 64
+	maxHighlightBytes = 64 << 10
+)
+
+// An edit list or a search spanning many files can contain thousands of
+// separate snippets. Keep the rest literal once this section uses its share
+// of the cache, so one call cannot evict itself on every redraw.
+type toolSnippets struct{ count, size int }
+
+func (s *toolSnippets) highlight(src, language string, p Palette) []string {
+	size := len(src) + len(language)
+	if s.count >= maxHighlights/2 || s.size+size > maxHighlightBytes {
+		return nil
+	}
+	s.count++
+	s.size += size
+	return highlightCode(src, language, p)
+}
 
 type highlightKey struct {
 	src, language string
@@ -76,64 +100,165 @@ func highlightUncached(src, language string, p Palette) []string {
 	return strings.Split(highlighted, "\n")[:rows]
 }
 
-// A read_file result line: "12| code".
-var numberedLine = regexp.MustCompile(`^(\d+\| )(.*)$`)
+// A read_file result or an excerpt from read_tool_output, e.g. "12:7| code".
+var numberedLine = regexp.MustCompile(`^(\d+(?::\d+)?\| )(.*)$`)
 
-// styleToolBody colors an expanded tool body as built by Python's
-// format_tool_body: "Arguments: {json}", then an optional "Diff (+a -b):"
-// unified diff, then "Result:" or "Output so far:". It colors diffs and
-// numbered file reads by the file's language and a leading "$ command".
-// Anything it does not recognize stays literal.
-func styleToolBody(body string, p Palette) string {
-	lines := strings.Split(strings.ReplaceAll(body, "\t", "    "), "\n")
-	file := ""
-	for i := 0; i < len(lines); i++ {
-		line := lines[i]
-		switch {
-		// Shell calls start with "Started … · ended …" once they run, then "$ command".
-		case strings.HasPrefix(line, "$ ") && (i == 0 || i == 1 && strings.HasPrefix(lines[0], "Started ")):
-			if styled := highlightCode(line[2:], "bash", p); len(styled) == 1 {
-				lines[i] = tint(p.Muted, "$ ") + styled[0]
-			}
-		case strings.HasPrefix(line, "Arguments: "):
-			end := i + 1
-			for end < len(lines) && lines[end] != "" {
-				end++
-			}
-			file = toolFile(strings.Join(append([]string{line[len("Arguments: "):]}, lines[i+1:end]...), "\n"))
-			for j := i; j < end; j++ {
-				lines[j] = tint(p.Muted, lines[j])
-			}
-			i = end - 1
-		case strings.HasPrefix(line, "Diff (") && strings.HasSuffix(line, "):"):
-			lines[i] = lipgloss.NewStyle().Bold(true).Foreground(p.Text).Render(line)
-			end := i + 1
-			for end < len(lines) && lines[end] != "" {
-				end++
-			}
-			styleDiff(lines[i+1:end], file, p)
-			i = end - 1
-		case line == "Result:" || line == "Output so far:":
-			lines[i] = lipgloss.NewStyle().Bold(true).Foreground(p.Text).Render(line)
-			if line == "Result:" && file != "" {
-				styleNumbered(lines[i+1:], file, p)
-			}
-			return strings.Join(lines, "\n")
+// Python's format_tool_body supplies one argument object, an optional diff,
+// then the result or live output. The controller may prepend a timing line.
+func splitToolTiming(body string) (string, string) {
+	first, rest, ok := strings.Cut(body, "\n")
+	if !ok {
+		return "", body
+	}
+	if strings.HasPrefix(first, "Started ") {
+		return first + "\n", rest
+	}
+	if strings.HasPrefix(rest, "Arguments: ") {
+		if _, err := time.ParseDuration(first); err == nil {
+			return first + "\n", rest
 		}
 	}
-	return strings.Join(lines, "\n")
+	return "", body
 }
 
-// toolFile returns the base name of the "path" argument, which Chroma uses to
-// pick a lexer. Arguments that are not a JSON object have no file.
-func toolFile(arguments string) string {
-	var args struct {
-		Path string `json:"path"`
+func styleToolBody(body, name string, p Palette) string {
+	timing, body := splitToolTiming(safeText(body))
+	heading := lipgloss.NewStyle().Bold(true).Foreground(p.Text)
+	var out strings.Builder
+	out.WriteString(timing)
+	var file string
+	if raw, ok := strings.CutPrefix(body, "Arguments: "); ok {
+		args, rest, valid := parseToolArguments(raw)
+		if !valid {
+			return timing + body
+		}
+		for _, arg := range args {
+			if arg.depth == 1 && arg.key == "path" {
+				file = path.Base(strings.ReplaceAll(arg.value, "\\", "/"))
+			}
+		}
+		out.WriteString(heading.Render("Arguments:") + args.render(file, p))
+		if rest == "" {
+			return out.String()
+		}
+		out.WriteString("\n\n")
+		body = rest
 	}
-	if json.Unmarshal([]byte(arguments), &args) != nil || args.Path == "" {
-		return ""
+
+	lines := strings.Split(body, "\n")
+	if command, ok := strings.CutPrefix(lines[0], "$ "); ok {
+		// Plain shell calls and ! commands already look like a terminal.
+		var snippets toolSnippets
+		if styled := snippets.highlight(command, "bash", p); len(styled) == 1 {
+			lines[0] = tint(p.Muted, "$ ") + styled[0]
+		}
+		styleToolResult(lines[1:], name, file, p)
+		return out.String() + strings.Join(lines, "\n")
 	}
-	return path.Base(strings.ReplaceAll(args.Path, `\`, "/"))
+	at := 0
+	if strings.HasPrefix(lines[0], "Diff (") && strings.HasSuffix(lines[0], "):") {
+		lines[0] = heading.Render(lines[0])
+		at++
+		for at < len(lines) && lines[at] != "" {
+			at++
+		}
+		styleDiff(lines[1:at], file, p)
+		at++
+	}
+	if at < len(lines) && (lines[at] == "Result:" || lines[at] == "Output so far:") {
+		lines[at] = heading.Render(lines[at])
+		styleToolResult(lines[at+1:], name, file, p)
+	}
+	return out.String() + strings.Join(lines, "\n")
+}
+
+// Only color recognizable output formats. Never render tool output as Markdown
+// or scan it a second time for argument and result headings.
+func styleToolResult(lines []string, name, file string, p Palette) {
+	if len(lines) == 0 {
+		return
+	}
+	switch {
+	case name == "search_files":
+		styleSearchMatches(lines, p)
+	case name == "edit_file" && len(lines) >= 3 && strings.HasPrefix(lines[0], "Successfully edited ") &&
+		strings.HasPrefix(lines[1], "--- ") && strings.HasPrefix(lines[2], "+++ "):
+		styleDiff(lines[1:], file, p)
+	case name == "shell_execute" && lines[0] == "STDOUT:":
+		lines[0] = tint(p.Muted, lines[0])
+		lines = lines[1:]
+		if last := len(lines) - 1; last >= 0 && strings.HasPrefix(lines[last], "Return code: ") {
+			color := p.Bad
+			if lines[last] == "Return code: 0" {
+				color = p.Good
+			}
+			lines[last] = tint(color, lines[last])
+			lines = lines[:last]
+		}
+		if err := slices.Index(lines, "STDERR:"); err >= 0 {
+			lines[err] = tint(p.Warn, lines[err])
+			styleStructuredOutput(lines[err+1:], p)
+			lines = lines[:err]
+		}
+		styleStructuredOutput(lines, p)
+	case (name == "read_tool_output" || file != "") && numberedLine.MatchString(lines[0]):
+		styleNumbered(lines, file, p)
+	default:
+		styleStructuredOutput(lines, p)
+	}
+}
+
+func styleStructuredOutput(lines []string, p Palette) {
+	src := strings.Join(lines, "\n")
+	if len(src) > maxHighlightBytes {
+		return
+	}
+	trimmed := strings.TrimSpace(src)
+	language := ""
+	switch {
+	case (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(trimmed)):
+		language = "json"
+	case strings.HasPrefix(trimmed, "diff --git ") || strings.HasPrefix(trimmed, "--- ") && strings.Contains(trimmed, "\n+++ "):
+		language = "diff"
+	default:
+		return
+	}
+	copy(lines, highlightCode(src+"\n", language, p))
+}
+
+// search_files returns path:line: code for hits and path-line- code for context.
+var searchMatch = regexp.MustCompile(`^(.+?)(:\d+: |-\d+- )(.*)$`)
+
+func styleSearchMatches(lines []string, p Palette) {
+	var snippets toolSnippets
+	for start := 0; start < len(lines); {
+		match := searchMatch.FindStringSubmatch(lines[start])
+		if match == nil {
+			start++
+			continue
+		}
+		file := match[1]
+		var code []string
+		for i := start; i < len(lines); i++ {
+			parts := searchMatch.FindStringSubmatch(lines[i])
+			if parts == nil || parts[1] != file {
+				break
+			}
+			color := p.Accent
+			if parts[2][0] == '-' {
+				color = p.Muted
+			}
+			lines[i] = tint(color, file+parts[2])
+			code = append(code, parts[3])
+		}
+		if styled := snippets.highlight(strings.Join(code, "\n")+"\n", path.Base(file), p); len(styled) == len(code) {
+			code = styled
+		}
+		for i, snippet := range code {
+			lines[start+i] += snippet
+		}
+		start += len(code)
+	}
 }
 
 // styleDiff colors a unified diff in place. Headers are bold, hunks use the
@@ -184,11 +309,12 @@ func styleDiff(lines []string, file string, p Palette) {
 	// Removed lines take the old side's colors; added and context lines the new side's.
 	styled := make(map[int]string, len(rows))
 	if file != "" {
+		var snippets toolSnippets
 		for _, side := range []struct {
 			code []string
 			rows []int
 		}{old, updated} {
-			if out := highlightCode(strings.Join(side.code, "\n"), file, p); len(out) == len(side.rows) {
+			if out := snippets.highlight(strings.Join(side.code, "\n"), file, p); len(out) == len(side.rows) {
 				for k, i := range side.rows {
 					styled[i] = out[k]
 				}
@@ -211,12 +337,12 @@ func styleDiff(lines []string, file string, p Palette) {
 	}
 }
 
-// styleNumbered highlights a numbered read_file result. Every line before the
-// trailing "[total lines: …]" or "[more lines: …]" footer must carry a number,
-// so other tools that happen to take a path argument stay literal.
+// styleNumbered highlights numbered file reads and saved excerpts. Every line
+// before the optional footer must carry a number.
 func styleNumbered(lines []string, file string, p Palette) {
 	end := len(lines)
-	for end > 0 && (lines[end-1] == "" || strings.HasPrefix(lines[end-1], "[")) {
+	for end > 0 && (lines[end-1] == "" || strings.HasPrefix(lines[end-1], "[") ||
+		strings.HasPrefix(lines[end-1], "… [output truncated]")) {
 		end--
 	}
 	if end == 0 {
@@ -231,12 +357,13 @@ func styleNumbered(lines []string, file string, p Palette) {
 		}
 		prefixes[i], code[i] = m[1], m[2]
 	}
-	styled := highlightCode(strings.Join(code, "\n"), file, p)
-	if len(styled) != end {
-		return
+	if file == "" {
+		styleStructuredOutput(code, p)
+	} else if styled := highlightCode(strings.Join(code, "\n")+"\n", file, p); len(styled) == end {
+		code = styled
 	}
-	for i := range styled {
-		lines[i] = tint(p.Muted, prefixes[i]) + styled[i]
+	for i := range code {
+		lines[i] = tint(p.Muted, prefixes[i]) + code[i]
 	}
 	for i := end; i < len(lines); i++ {
 		lines[i] = tint(p.Muted, lines[i])

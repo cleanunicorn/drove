@@ -92,8 +92,14 @@ Close it with `/shell close` when done.
 
 ### 4. Watch, steer or stop
 
-Each tool call is one folded row with its outcome and duration. Click a row to
-open it, or press **Ctrl+O** to unfold them all.
+Each tool call is one folded row with its outcome and duration. Click the row
+or its **[?]** marker for an explanation, labeled arguments and highlighted
+output. **Ctrl+O** opens or closes all rows.
+
+After a long build you can ask, “Find the first failure in the last result
+and show me the lines around it.” The model gets a [preview of large
+results](./commands/chat-tools.md#what-the-model-receives) and can search the
+captured text without running the build again.
 
 - **Send another message** while the model works and it waits in a queue.
 - **Esc** stops the reply and commands it started. If the model is waiting for a
@@ -141,6 +147,7 @@ These are the built-in tools and what happens by default with a local server:
 | Tool | What it does | Asks first? |
 | --- | --- | --- |
 | `read_file` | Reads part or all of a file | Only outside the working directory |
+| `read_tool_output` | Searches or selects lines from a large result already in this conversation | Never |
 | `list_files` | Lists a directory | Only outside the working directory |
 | `search_files` | Finds files by name or content | Only outside the working directory |
 | `explore_codebase` | Answers a broad question using a separate read-only agent, returning a summary | Only outside the working directory |
@@ -152,7 +159,8 @@ These are the built-in tools and what happens by default with a local server:
 | `todo_write` | Updates the plan shown in the side pane | Never |
 
 Directories of your listed skills can also be read without asking. With a remote
-endpoint, **every** read asks, because the content leaves your machine.
+endpoint, **every file read** asks by default because the content leaves your
+machine. The model can ask for more of a captured result without another prompt.
 
 ## Choose how much to allow
 

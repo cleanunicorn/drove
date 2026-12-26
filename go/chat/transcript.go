@@ -268,9 +268,25 @@ func (t *Transcript) render(e Entry, expanded bool, bar string) renderedEntry {
 		if bar != "" && width >= 48 {
 			sign += bar + " "
 		}
-		title(toolTitle(sign+heading, width), color)
-		if expanded && e.Body != "" {
-			r.lines = append(r.lines, transcriptLines(styleToolBody(clean(e.Body), p), width)...)
+		help := panelLine(e.ToolHelp)
+		if !expanded && help != "" && width >= 36 {
+			// The whole row, including the hint, opens the details.
+			title(toolTitle(sign+heading, width-4), color)
+			r.lines[0] += tint(p.Accent, " [?]")
+		} else {
+			title(toolTitle(sign+heading, width), color)
+		}
+		if expanded {
+			if help != "" {
+				r.lines = append(r.lines, transcriptLines(tint(p.Accent, "? ")+help, width)...)
+			}
+			if e.OutputID != "" {
+				note := "Output ID " + panelLine(e.OutputID) + " · model can request excerpts"
+				r.lines = append(r.lines, transcriptLines(tint(p.Muted, note), width)...)
+			}
+			if e.Body != "" {
+				r.lines = append(r.lines, transcriptLines(styleToolBody(e.Body, e.ToolName, p), width)...)
+			}
 		}
 		if !expanded || !strings.Contains(e.Body, e.Tail) {
 			body(e.Tail)

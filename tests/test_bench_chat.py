@@ -11,6 +11,8 @@ bench = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "bench_chat.p
 
 async def test_benchmark_checks_edits_and_sums_usage(tmp_path):
     async def stream(**kw):
+        names = {tool["function"]["name"] for tool in kw["request_options"]["tools"]}
+        assert "read_tool_output" in names and "shell_execute" not in names
         yield {"kind": "usage", "usage": {"completion_tokens": 10}}
         if kw["messages"][-1]["role"] == "tool" or kw["messages"][-1].get("automated_check"):
             yield {"kind": "content", "chunk": "Done"}

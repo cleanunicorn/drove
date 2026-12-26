@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 
-from drove.hardware import detect_hardware
+from drove.hardware import HardwareProfile
 from drove.runtimes import Backend, Channel, Recipe, RuntimeStore, check_name, cpu_signature, digest
 
 UPSTREAM = "https://github.com/ggml-org/llama.cpp.git"
@@ -22,6 +26,13 @@ DEFAULT_COMMIT = "62e9a6c5690a52758c4c0e0ae2512b3f5ddb6d1c"
 CLEF_COMMIT = "72a780e6a6b5e64aee96379f67765760003d7948"
 # NetProjects' Apache-2.0 patch from netprojects/Clef-2-GGUF, revision 76d7a1c6.
 PATCH = Path(__file__).with_name("clef2-embd-out.patch")
+DEFAULT_NVCC = "/usr/local/cuda/bin/nvcc"
+GIT_HINT = "Install Git and make sure git is on PATH."
+GPU_TOOLS = {
+    "rocm": ("hipcc", "Install the ROCm development tools and add hipcc to PATH."),
+    "vulkan": ("glslc", "Install the Vulkan SDK and add glslc to PATH."),
+    "sycl": ("icpx", "Activate the Intel oneAPI environment to put icpx on PATH."),
+}
 BACKENDS = {
     "cpu": "CPU",
     "cuda": "CUDA",
@@ -36,8 +47,7 @@ def output(*cmd: str) -> str:
     return subprocess.check_output(cmd, text=True, timeout=60).strip()
 
 
-def auto_backend() -> Backend:
-    hw = detect_hardware()
+def auto_backend(hw: HardwareProfile) -> Backend:
     if hw.is_apple_silicon:
         return "metal"
     return hw.gpu_backend or "cpu"
@@ -48,6 +58,8 @@ def resolve_ref(ref: str, source: str = UPSTREAM) -> str:
         return ref
     if not re.fullmatch(r"b[0-9]+|latest|nightly", ref):
         raise ValueError("Use a full commit SHA, bNNNN tag, latest or nightly")
+    if not shutil.which("git"):
+        raise ValueError(GIT_HINT)
     if ref == "nightly":
         return output("git", "ls-remote", "--exit-code", source, "HEAD").split()[0]
     tags = output("git", "ls-remote", "--tags", source, "refs/tags/b*")
@@ -96,20 +108,162 @@ def upgrade(
     return recipe.model_copy(update={"commit": resolve_ref(channel, source)})
 
 
-def toolchain(recipe: Recipe) -> dict[str, str]:
-    if recipe.archive:
-        return {}
-    tools = ["cmake", os.getenv("CXX", "c++"), os.getenv("CC", "cc")]
-    gpu_tool = {"cuda": "nvcc", "rocm": "hipcc", "vulkan": "glslc", "sycl": "icpx"}
-    if recipe.backend in gpu_tool:
-        tools.append(gpu_tool[recipe.backend])
-    versions = {tool: output(tool, "--version") for tool in tools}
-    versions["cpu"] = cpu_signature()
-    if recipe.backend == "cuda" and shutil.which("nvidia-smi"):
-        versions["gpu"] = output(
-            "nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"
+def _compiler_path(command: str) -> str | None:
+    """Find the compiler to probe without running arbitrary build options."""
+    if path := shutil.which(command):
+        return path
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    if not parts or not (executable := shutil.which(parts[0])):
+        return None
+    # A launcher can be installed even when its compiler is missing.
+    if len(parts) > 1 and Path(parts[0]).name in {"ccache", "sccache"}:
+        return shutil.which(parts[1])
+    return executable
+
+
+def _cuda_compiler(defines: dict[str, str]) -> str:
+    """Find the compiler before fingerprinting a CUDA source build."""
+    root = defines.get("CUDAToolkit_ROOT") or os.getenv("CUDAToolkit_ROOT")
+    if compiler := defines.get("CMAKE_CUDA_COMPILER"):
+        if executable := shutil.which(compiler):
+            return os.path.abspath(executable)
+        raise ValueError(
+            f"CUDA compiler not found at {compiler}. Fix or remove CMAKE_CUDA_COMPILER."
         )
-    return versions
+    if compiler := os.getenv("CUDACXX"):
+        if executable := _compiler_path(compiler):
+            return os.path.abspath(executable)
+        raise ValueError("CUDA compiler nvcc not found. Correct the path in CUDACXX or unset it.")
+    if root:
+        bin_dir = Path(root)
+        if bin_dir.name != "bin":
+            bin_dir /= "bin"
+        if executable := shutil.which(str(bin_dir / "nvcc")):
+            return os.path.abspath(executable)
+        raise ValueError(f"CUDA compiler nvcc not found under CUDAToolkit_ROOT={root}.")
+    # Preserve the compiler used by existing builds when it is on PATH.
+    candidates = ["nvcc"]
+    candidates.extend(
+        str(Path(directory) / "bin/nvcc")
+        for name in ("CUDA_PATH", "CUDA_HOME")
+        if (directory := os.getenv(name))
+    )
+    candidates.append(DEFAULT_NVCC)
+    for candidate in candidates:
+        if executable := shutil.which(candidate):
+            return os.path.abspath(executable)
+    raise ValueError(
+        "CUDA compiler nvcc not found. Install the CUDA toolkit or set CUDACXX "
+        "to the full path of nvcc (for example, /usr/local/cuda/bin/nvcc)."
+    )
+
+
+@dataclass
+class BuildTools:
+    nvcc: str | None = None
+    versions: dict[str, str] = field(default_factory=dict)
+    compiler_issues: list[str] = field(default_factory=list)
+    build_issues: list[str] = field(default_factory=list)
+
+    @property
+    def problems(self) -> list[str]:
+        return self.compiler_issues + self.build_issues
+
+    def require(self, backend: Backend) -> None:
+        if self.problems:
+            raise ValueError(f"Cannot build llama.cpp for {backend}.\n" + "\n".join(self.problems))
+
+
+def _probe_tool(*args: str, timeout: int) -> str:
+    return subprocess.check_output(
+        args, text=True, errors="replace", stderr=subprocess.PIPE, timeout=timeout
+    ).strip()
+
+
+def inspect_build_tools(
+    backend: Backend, flags: Sequence[str] = (), *, timeout: int = 5
+) -> BuildTools:
+    """Check local prerequisites without touching the runtime store or fetching source."""
+    result = BuildTools()
+    defines = dict(flag.split("=", 1) for flag in flags)
+    tools = {
+        "cmake": "Install CMake and add cmake to PATH.",
+        os.getenv("CXX") or "c++": "Install a C++ compiler or set CXX to its path.",
+        os.getenv("CC") or "cc": "Install a C compiler or set CC to its path.",
+    }
+    if backend == "cuda":
+        try:
+            result.nvcc = _cuda_compiler(defines)
+            tools["nvcc"] = "Check the selected CUDA compiler and toolkit installation."
+        except ValueError as exc:
+            result.compiler_issues.append(str(exc))
+        if smi := shutil.which("nvidia-smi"):
+            try:
+                result.versions["gpu"] = _probe_tool(
+                    smi, "--query-gpu=name,compute_cap", "--format=csv,noheader", timeout=timeout
+                )
+            except subprocess.TimeoutExpired:
+                result.compiler_issues.append(f"nvidia-smi timed out after {timeout}s.")
+            except OSError, subprocess.SubprocessError:
+                result.compiler_issues.append(
+                    "nvidia-smi could not query GPU compute capability. "
+                    "Check the NVIDIA driver and GPU access."
+                )
+    elif backend in GPU_TOOLS:
+        tool, hint = GPU_TOOLS[backend]
+        tools[tool] = hint
+    elif backend == "metal" and platform.system() != "Darwin":
+        result.compiler_issues.append("Metal builds require macOS and Apple development tools.")
+
+    for tool, hint in tools.items():
+        executable = result.nvcc if tool == "nvcc" else _compiler_path(tool)
+        if not executable:
+            result.compiler_issues.append(f"{tool} not found. {hint}")
+            continue
+        try:
+            result.versions[tool] = _probe_tool(executable, "--version", timeout=timeout)
+        except OSError, subprocess.SubprocessError:
+            result.compiler_issues.append(f"Could not run {executable} --version. {hint}")
+
+    # Git and the generator are only needed on a cache miss.
+    if not shutil.which("git"):
+        result.build_issues.append(GIT_HINT)
+    generator = os.getenv("CMAKE_GENERATOR", "Unix Makefiles")
+    if program := defines.get("CMAKE_MAKE_PROGRAM"):
+        if not shutil.which(program):
+            result.build_issues.append(f"Check CMAKE_MAKE_PROGRAM. Could not find {program}.")
+    elif not shutil.which("ninja"):
+        if generator.startswith("Ninja") and not (
+            shutil.which("ninja-build") or shutil.which("samu")
+        ):
+            result.build_issues.append("Install Ninja and add it to PATH.")
+        elif generator == "Unix Makefiles" and not any(
+            shutil.which(x) for x in ("gmake", "make", "smake")
+        ):
+            result.build_issues.append("Install Ninja or Make.")
+    return result
+
+
+def toolchain(recipe: Recipe) -> BuildTools:
+    if recipe.archive:
+        return BuildTools()
+    # A slow driver or compiler can exceed the short advisory doctor timeout.
+    tools = inspect_build_tools(recipe.backend, recipe.flags, timeout=60)
+    if tools.compiler_issues:
+        tools.require(recipe.backend)
+    tools.versions["cpu"] = cpu_signature()
+    # Distinguish explicit toolkit choices even when nvcc reports the same version.
+    # CMake defines already belong to the recipe. Keep raw environment flags private.
+    if tools.nvcc and not any(flag.startswith("CMAKE_CUDA_COMPILER=") for flag in recipe.flags):
+        command = os.getenv("CUDACXX")
+        fallback = (os.getenv("CUDA_PATH") or os.getenv("CUDA_HOME")) and not shutil.which("nvcc")
+        if command or os.getenv("CUDAToolkit_ROOT") or fallback:
+            selection = os.fsencode(tools.nvcc) + b"\0" + os.fsencode(command or "")
+            tools.versions["CUDACXX"] = hashlib.sha256(selection).hexdigest()
+    return tools
 
 
 def apply_clef_patch(store: RuntimeStore, recipe: Recipe, src: Path) -> None:
@@ -131,7 +285,14 @@ def apply_clef_patch(store: RuntimeStore, recipe: Recipe, src: Path) -> None:
 
 
 def compile_server(
-    store: RuntimeStore, recipe: Recipe, target: Path, source: str, jobs: int, offline: bool
+    store: RuntimeStore,
+    recipe: Recipe,
+    target: Path,
+    source: str,
+    jobs: int,
+    offline: bool,
+    *,
+    nvcc: str | None = None,
 ) -> None:
     cache = store.root / "source.git"
     if not cache.exists():
@@ -174,7 +335,12 @@ def compile_server(
             f"-DLLAMA_BUILD_COMMIT={recipe.commit[:9]}",
         ]
         gen = ["-G", "Ninja"] if shutil.which("ninja") else []
-        subprocess.run(["cmake", "-S", str(src), "-B", str(build), *gen, *flags], check=True)
+        env = None
+        if nvcc and not os.getenv("CUDACXX"):
+            env = {**os.environ, "CUDACXX": nvcc}
+        subprocess.run(
+            ["cmake", "-S", str(src), "-B", str(build), *gen, *flags], check=True, env=env
+        )
         subprocess.run(
             ["cmake", "--build", str(build), "--target", "llama-server", "-j", str(jobs)],
             check=True,
@@ -224,19 +390,27 @@ def install(
         raise ValueError("Prebuilt runtime requires a SHA-256")
     if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.+", flag) for flag in recipe.flags):
         raise ValueError("Each --define requires KEY=VALUE")
+    tools = toolchain(recipe)
 
     def populate(target: Path) -> None:
         if recipe.archive:
             unpack(recipe, target, offline)
         else:
+            tools.require(recipe.backend)
             compile_server(
-                store, recipe, target, str(source.resolve()) if source else UPSTREAM, jobs, offline
+                store,
+                recipe,
+                target,
+                str(source.resolve()) if source else UPSTREAM,
+                jobs,
+                offline,
+                nvcc=tools.nvcc,
             )
 
     return store.provision(
         profile,
         recipe,
-        toolchain(recipe),
+        tools.versions,
         populate,
         before_activate=(lambda: install_clef_head(store, offline=offline)) if with_head else None,
         force=force,

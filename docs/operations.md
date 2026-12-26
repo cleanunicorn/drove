@@ -25,8 +25,9 @@ set clients to the server's reachable address, such as
 `http://192.168.1.20:8080/v1`. `0.0.0.0` is a bind address, not a client URL.
 Use an authenticated reverse proxy if you need an access boundary.
 
-`drove serve` and `drove server` start the same proxy. Stop a foreground server
-with Ctrl+C. CLI `--host` and `--port` override the configured bind for that run.
+[`drove serve` and `drove server`](./commands/server.md) start the same
+proxy. Stop a foreground server with Ctrl+C. CLI `--host` and `--port`
+override the configured bind for that run.
 
 ## Set a resource budget
 
@@ -67,11 +68,13 @@ drove tune                    # preview recommended config for this Mac or Linux
 drove tune --vram 24GiB       # plan for a Linux GPU workstation
 drove tune --platform macos --memory 128GiB  # plan for a 128 GB Mac Studio
 drove tune --keep-loaded --kv-quant --apply
-drove tune <model> --apply    # tune a specific GGUF/MLX model's sidecar (MoE cache, lazy PLE/Engram, MTP, fit)
-drove tune --all --apply      # tune sidecars across all installed GGUF and MLX models
+drove tune qwen --apply       # save settings for one model
+drove tune --all --apply      # tune all installed GGUF, Clef and MLX models
 ```
 
-See [Tune a model automatically](./models.md#tune-a-model-automatically) for how
+See [`drove doctor`](./commands/doctor.md) to interpret the hardware report and
+[`drove tune`](./commands/tune.md) for host and model options. The
+[model tuning guide](./models.md#tune-a-model-automatically) explains how
 runtime `auto_tune` and `drove tune` size per-model settings.
 
 On a 128 GB Mac Studio, macOS caps Metal wired memory at ~75% (96 GiB) by
@@ -128,46 +131,29 @@ it, lower `cache_ram` or `ctx_size`, or use a smaller quantization.
 
 ## Upgrade drove
 
-Interactive chat runs on Go and requires Go 1.25+ locally. The
-[Go chat guide](./go-migration.md) covers Go installation, saved sessions,
-and updating older standalone clients.
-
-Update the installed CLI to the latest `main` on GitHub, keeping its extras,
-Python version, and extra `--with` packages:
+Wait for active requests to finish. A successful upgrade restarts a running
+[background user service](#install-a-background-user-service) on Linux or
+macOS. Stopped services stay stopped.
 
 ```bash
+drove upgrade --dry-run
 drove upgrade
-drove upgrade --force           # reinstall even if already up to date
-drove upgrade --ref v0.28.0     # a specific tag, branch, or commit
-drove upgrade --repo ~/src/drove  # reinstall from a local checkout instead
-drove upgrade --dry-run         # print the uv command without running it
+drove --version
 ```
 
-Plain `drove upgrade` exits successfully without reinstalling if the installed
-Git commit matches the remote default branch. Use `--force` to reinstall.
-Explicit `--ref`, `--repo`, or `--extras` options also skip the check.
+If you started the server manually, restart it yourself. Check
+[`drove server status`](#watch-server-status) after a restart.
 
-`make install` and `drove upgrade --repo PATH` record the Git commit when
-the checkout is clean before and after installation. The check uses that
-saved commit even if you later change or remove the checkout. Older installs
-and builds with local changes may have no recorded commit. In that case,
-the next plain upgrade installs from GitHub to establish the revision.
-
-If an update is available or the check is inconclusive, drove runs
-`uv tool install --force --upgrade` and shows uv's progress. This replaces a
-checkout install with the GitHub version. An editable install is left alone
-unless you pass `--force` or `--repo`. The command works even when `config.toml`
-is broken.
-
-After a successful install, `drove upgrade` restarts the
-[background user service](#install-a-background-user-service) on Linux or macOS
-if it is running. This can interrupt active requests. Stopped services stay
-stopped. If the new executable fails its `--version` check, drove warns you
-and skips the restart. If the service manager reports an error, drove prints
-a command to retry. If you started the server manually, restart it yourself
-to use the new version.
+To keep installing from a checkout, use `drove upgrade --repo PATH`.
+See [`drove upgrade`](./commands/upgrade.md) for how Drove selects the
+revision, preserves package extras and handles a failed restart. The
+[Go chat guide](./go-migration.md#upgrade-an-existing-installation) covers
+saved sessions and standalone clients.
 
 ## Watch server status
+
+Use [`drove server status`](./commands/server.md#drove-server-status) to
+query the running proxy from a second terminal.
 
 ```bash
 drove server status
@@ -189,7 +175,8 @@ runtime metrics. Neither request loads a model. See [HTTP API](./api.md).
 
 ## Inspect request logs
 
-Request logging is off by default. Enable it to capture request/response pairs:
+Request logging is off by default. Enable it to capture request/response
+pairs, then send a request and open [`drove observe`](./commands/observe.md).
 
 ```bash
 drove config observe true
@@ -198,8 +185,8 @@ drove observe -m qwen
 drove observe web
 ```
 
-The web browser UI listens at `http://127.0.0.1:8877` by default; use
-`drove observe web --port 9090` to change it. Logs are stored under
+Open the URL printed by [`drove observe web`](./commands/observe.md#drove-observe-web).
+Use `drove observe web --port 9090` to change the port. Logs are stored under
 `~/.local/share/drove/observe/` unless `observe_dir` is set. They contain
 request and response content (credential headers redacted, bodies capped,
 binary payloads omitted); enable logging when you want that content saved.

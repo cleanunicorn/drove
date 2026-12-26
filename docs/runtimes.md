@@ -1,17 +1,27 @@
 # Managed llama.cpp runtimes
 
+[Docs](./README.md) / Managed llama.cpp runtimes
+
 Drove can build its own llama-server when the system has none, or keep a
 specialized build for one model. It ships pinned build recipes and the
 [Clef-2](./clef.md) patch. The first install fetches source and compiles locally.
-Serving never downloads, compiles or updates a runtime.
+Serving never downloads, compiles or updates a runtime. See the
+[`drove runtime` reference](./commands/runtime.md) for all subcommands, build
+options and profile defaults.
 
 ## First install
 
 Run these commands as the account that runs Drove. You'll need Git, CMake,
 a C/C++ toolchain and Make or Ninja. Ninja is preferred when installed.
+Run `drove doctor` and look for **llama.cpp build** under **Backends** to
+check the tools for the detected hardware. On CUDA hosts, this also checks
+whether `nvidia-smi` can report compute capability when installed.
+Source installs, updates and rebuilds check the selected backend before
+fetching source and compiling. Prebuilt servers need no compiler. Use
+`drove runtime doctor` to verify already installed builds.
 
 ```bash
-drove runtime install --backend cpu --jobs 4
+drove runtime install default --backend cpu --jobs 4
 drove runtime list
 drove runtime doctor
 ```
@@ -29,6 +39,17 @@ current profile intact. It never silently switches to CPU.
 | `vulkan` | Vulkan SDK with glslc and a GPU driver |
 | `sycl` | Intel oneAPI environment with icpx |
 | `cpu` | No GPU toolkit |
+
+CUDA builds need the compiler even when the NVIDIA driver can run a
+prebuilt server. Drove honors an explicit `--define CMAKE_CUDA_COMPILER=...`,
+`CUDACXX` or `CUDAToolkit_ROOT`. Otherwise it looks for `nvcc` on `PATH`,
+then under `CUDA_PATH` and `CUDA_HOME`, then at `/usr/local/cuda/bin/nvcc`.
+To select a specific toolkit for one install, set `CUDACXX` to the compiler's
+full path.
+
+```bash
+CUDACXX=/usr/local/cuda/bin/nvcc drove runtime install default --backend cuda --channel latest
+```
 
 For example, build a second profile for a CUDA device with compute capability 8.6
 and select it for one model. Use your device's architecture.

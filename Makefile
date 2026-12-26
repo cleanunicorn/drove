@@ -196,6 +196,14 @@ install-go-proxy: build-go-proxy
 completions: install
 	drove completions install
 
+.PHONY: docs-update docs-check
+docs-update:
+	uv run --locked python scripts/cli_docs.py
+	$(MAKE) docs-check
+
+docs-check:
+	uv run --locked pytest -q tests/test_cli_docs.py
+
 test:
 	uv run pytest -n auto --dist worksteal
 

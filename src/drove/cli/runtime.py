@@ -13,6 +13,7 @@ import typer
 from typer.core import TyperGroup
 
 from drove.cli.output import console, error, table
+from drove.hardware import detect_hardware
 from drove.runtime_build import (
     UPSTREAM,
     auto_backend,
@@ -21,7 +22,7 @@ from drove.runtime_build import (
     resolve_ref,
     upgrade,
 )
-from drove.runtimes import Backend, Channel, Recipe, RuntimeStore, check_name
+from drove.runtimes import Backend, Channel, Recipe, RuntimeStore, check_name, diagnostic_binary
 
 RUNTIME_ERRORS = (
     ValueError,
@@ -139,7 +140,12 @@ def provision(
     if recipe:
         plan = Recipe.model_validate_json(recipe.read_bytes())
     else:
-        plan = recommended(store, profile, backend or auto_backend())
+        config = ctx.obj["config"]
+        # A first managed install has no binary yet. A system server can still list devices.
+        selected = backend or auto_backend(
+            detect_hardware(diagnostic_binary(config) or config.llama_server_bin)
+        )
+        plan = recommended(store, profile, selected)
         if plan.archive and (ref or define or backend):
             raise ValueError("Cannot override compiler settings for a prebuilt archive")
         if backend and plan.from_catalog and backend != plan.backend:

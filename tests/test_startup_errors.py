@@ -10,6 +10,7 @@ from drove.startup_errors import (
     BackendStartupTimeout,
     StartupDiagnosis,
     diagnose_startup_failure,
+    lost_backend_message,
 )
 
 _CASES = [
@@ -26,6 +27,20 @@ _CASES = [
         "this llama-server build does not support architecture 'qwen4exp'",
         "Update llama.cpp",
         id="llama-architecture",
+    ),
+    pytest.param(
+        "unknown projector type: new-projector\nunknown model architecture: 'new_arch'",
+        "does not support architecture 'new_arch'",
+        "Update llama.cpp",
+        id="llama-architecture-and-projector",
+    ),
+    pytest.param(
+        "mtmd_get_memory_usage: error: load_hparams: unknown projector type: muse-glimmer-1.5\n"
+        "srv load_model: [mtmd] failed to get memory usage of mmproj\n"
+        "srv load_model: failed to load multimodal model, '/private/mmproj.gguf'",
+        "this llama-server build does not support projector type 'muse-glimmer-1.5'",
+        "Update llama.cpp",
+        id="llama-projector",
     ),
     pytest.param(
         "error: invalid argument: --n-parallel",
@@ -66,13 +81,13 @@ _CASES = [
     pytest.param(
         "gguf_init_from_file_impl: invalid magic characters: 'abcd', expected 'GGUF'",
         "could not be read",
-        "drove models delete",
+        "Move damaged files out of the model directory, then download the model again",
         id="corrupt-gguf",
     ),
     pytest.param(
         "safetensors_rust.SafetensorError: Error while deserializing header: HeaderTooLarge",
         "could not be read",
-        "drove models delete",
+        "Move damaged files out of the model directory, then download the model again",
         id="corrupt-safetensors",
     ),
     pytest.param(
@@ -119,6 +134,33 @@ def test_unreadable_gguf_path_is_not_called_corrupt() -> None:
     assert "delete" not in diagnosis.message("m")
 
 
+def test_corrupt_companion_does_not_prompt_deleting_primary_model() -> None:
+    stderr = (
+        "gguf_init_from_file_impl: invalid magic characters\n"
+        "srv load_model: failed to load multimodal model, '/private/another/mmproj.gguf'"
+    )
+    message = diagnose_startup_failure(stderr).message("primary")
+    assert "companion files" in message
+    assert "delete" not in message.lower()
+    assert "/private" not in message
+
+
+def test_projector_client_messages_do_not_change_the_clients_model_store() -> None:
+    failure = diagnose_startup_failure("unknown projector type: muse-glimmer-1.5")
+    for message in (failure.message("org/vision"), lost_backend_message("org/vision", failure)):
+        assert "org/vision" in message
+        assert "muse-glimmer-1.5" in message
+        assert "on the server" in message
+        assert "mmproj" in message
+        assert "drove models config" not in message
+
+
+def test_unknown_architecture_hint_applies_to_managed_runtimes() -> None:
+    failure = diagnose_startup_failure("unknown model architecture: 'new_arch'")
+    assert "runtime selected for this model" in failure.hint
+    assert "drove config llama_server_bin" not in failure.hint
+
+
 @pytest.mark.parametrize(
     "stderr",
     [
@@ -147,6 +189,8 @@ def test_unsafe_values_from_stderr_are_never_quoted(token: str) -> None:
     assert diagnosis.reason == "this llama-server build does not support this model's architecture"
     if token:
         assert token not in diagnosis.message("m")
+    projector = diagnose_startup_failure(f"unknown projector type: {token}\nprivate output")
+    assert projector.reason.endswith("does not support this model's projector type")
 
 
 def test_a_rejected_value_is_not_quoted_only_flags_are() -> None:
@@ -163,6 +207,14 @@ def test_a_missing_mlx_submodule_is_not_reported_as_missing_mlx_lm() -> None:
 def test_message_names_model_reason_and_hint() -> None:
     diagnosis = StartupDiagnosis("a reason", "Do this.")
     assert diagnosis.message("qwen") == "Model 'qwen' failed to start: a reason. Do this."
+
+
+def test_recovery_commands_preserve_literal_model_and_config_names() -> None:
+    diagnosis = StartupDiagnosis("a reason", "  drove models config <model> runtime managed")
+    command = "drove --config '/tmp/<model> config'"
+    assert diagnosis.for_model("drove", drove_command=command).hint == (
+        f"  {command} models config drove runtime managed"
+    )
 
 
 def test_errors_keep_their_builtin_types_and_diagnosis() -> None:

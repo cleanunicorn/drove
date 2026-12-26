@@ -4,8 +4,8 @@
 
 `drove chat` is a terminal coding agent. The model can read your project, edit
 files and run commands, and it asks you before doing anything risky. This guide
-takes you through one task from start to finish. The [CLI reference](./cli.md)
-has every option.
+takes you through one task from start to finish. See the
+[`drove chat` reference](./commands/chat.md) for all options and slash commands.
 
 ## Before you start
 
@@ -62,33 +62,33 @@ commands. `/plan` shows the full plan. When you are happy with it, run
 
 ### 3. Approve what it does
 
-When a tool needs permission, a question appears above the message box, showing
-the exact command or a diff of the edit:
+When a tool needs permission, a question appears above the message box.
+Scroll to review the command, path, URL or diff. The available keys depend
+on the tool and your settings.
 
 | Key | Effect |
 | --- | --- |
-| **y** | Allow this call |
-| **n** or **Esc** | Deny this call; the model carries on without it |
-| **s** | Allow this scope until the conversation ends |
+| **y** | Allow this call, or the whole shell with **Ask once per shell** |
+| **n** or **Esc** | Deny this call. The model carries on without it |
+| **s** | Allow this scope until the conversation ends, or until the interactive shell closes |
 | **a** | Allow this scope and save it for later conversations |
 | **g** | Turn on Allow all for this conversation |
 
 The question names the scope. For a shell command it is that exact command in that
-exact directory, so saving `make test` does not allow `make deploy`. File edits
-offer only **y**, **n** and **g**. For the interactive shell, **s** lasts until that
-shell closes.
+exact directory, so saving `make test` does not allow `make deploy`. Ordinary
+command rules never grant access to the interactive shell.
 
 If a command needs your input, ask for a **terminal handoff**. Check the command
-first. Chat pauses while you use the terminal. Enter a password
-only at a trusted program's password prompt. Press **Ctrl+]** to return to chat.
-The model gets the command's exit status, or learns that it is still running.
-Your keystrokes and terminal output stay out of the conversation.
+before you approve it. Chat pauses while you use the terminal. Enter a password
+only at a trusted program's password prompt. Press **Ctrl+]** to return to
+chat. The model gets the exit status or learns that the command is still
+running. Your keystrokes and handoff output stay out of the conversation.
+If the model reuses that shell for a later command, it gets that command's output.
 
-You can also open the [interactive shell](./cli.md#interactive-shell) yourself
+You can also open the [interactive shell](./commands/chat-tools.md#interactive-shell) yourself
 with `/shell` or **Ctrl+]**. Press **Ctrl+]** to switch back and forth. Programs
 keep running, and the shell keeps its directory and variables between visits.
-The model asks before it uses that shell, unless Allow all or your setting for it
-in `/permissions` says otherwise. Close it with `/shell close` when done.
+Close it with `/shell close` when done.
 
 ### 4. Watch, steer or stop
 
@@ -120,7 +120,7 @@ goes back three messages.
 
 It covers files in the working directory only. It cannot reverse a `git push`, a
 commit, changes to ignored files or files over 1 MB, or anything outside the
-project. See [what `/undo` cannot reverse](./cli.md#undo-file-changes-undo-and-diff).
+project. See [what `/undo` cannot reverse](./commands/chat-tools.md#undo-file-changes-undo-and-diff).
 
 ### 7. Come back later
 
@@ -146,7 +146,7 @@ These are the built-in tools and what happens by default with a local server:
 | `explore_codebase` | Answers a broad question using a separate read-only agent, returning a summary | Only outside the working directory |
 | `edit_file` | Replaces text in a file | Every time |
 | `write_file` | Creates or replaces a file | Every time |
-| `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory |
+| `shell_execute` | Runs a shell command, optionally in the background | Unless you allowed that exact command in that directory. Interactive shell access asks separately by default. |
 | `check_background_task` | Reads the latest output or waits up to 10 minutes for the command to end | Never |
 | `fetch_url` | Downloads a web page | Once per site until you allow it; private addresses get a separate warning |
 | `todo_write` | Updates the plan shown in the side pane | Never |
@@ -164,11 +164,18 @@ endpoint, **every** read asks, because the content leaves your machine.
 | **g**, or **Allow all** in `/permissions` | Allowed | Allowed | You trust this conversation's work |
 | `--dangerously-skip-permissions` | Allowed | Allowed | You are in a disposable container or VM |
 
-In `/permissions` you can also set each category or tool to **Allow** or **Ask every
-time**. For example, turn on Allow all but keep web pages on Ask. The last two
-rows let the model run any command as you, including ones `/undo` cannot reverse.
+**Allow all** and `--dangerously-skip-permissions` include interactive Bash.
+Both can let the model run commands as you that `/undo` cannot reverse.
+To keep approving each shell request, start chat without the flag and set
+**Interactive shell** to **Ask every time** in
+[`/permissions`](./commands/chat-tools.md#edit-conversation-rules).
+
+Press **Ctrl+S** to apply your changes to the open conversation. A `/fork`
+inherits its rules and settings. **Ctrl+D** also saves **Allow all** and the
+category and tool settings as defaults for future chats.
+
 To allow a few routine commands in a trusted project instead, use
-[command groups](./cli.md#chat-controls).
+[command groups](./commands/chat-tools.md#command-groups).
 
 ## Teach it your project
 
@@ -184,8 +191,8 @@ To allow a few routine commands in a trusted project instead, use
 
 Projects can include their own in `.drove/commands/` and `.agents/skills/`.
 Instructions apply to new conversations; restart chat to pick up new commands and
-skills. See [Project context](./cli.md#project-context) and
-[Custom commands and skills](./cli.md#custom-commands-and-skills).
+skills. See [Project context](./commands/chat-controls.md#project-context) and
+[Custom commands and skills](./commands/chat-controls.md#custom-commands-and-skills).
 
 ## Long conversations
 
@@ -197,7 +204,7 @@ reports token usage and the context length. To do it yourself:
 - `/compact tools` drops only older tool output.
 
 The saved conversation keeps everything. See
-[Compacting the context](./cli.md#compacting-the-context).
+[Compacting the context](./commands/chat-controls.md#compacting-the-context).
 
 ## Run it without the interface
 
@@ -212,10 +219,10 @@ drove chat qwen --accept-edits -p "Add type hints to src/upload.py"
 Nobody is there to answer questions, so any call that would ask is **denied**.
 Allow edits with `--accept-edits`, and save the shell commands it needs with **a**
 in an interactive chat first. Add `--json` for machine-readable events. See
-[Headless chat](./cli.md#headless-chat) for exit codes and event formats.
+[Headless chat](./commands/chat.md#headless-chat) for exit codes and event formats.
 
 To use the harness from an editor or another app, see
-[ACP agent](./cli.md#acp-agent).
+[ACP agent](./commands/acp.md).
 
 ## Quick reference
 
@@ -225,7 +232,7 @@ To use the harness from an editor or another app, see
 | **Ctrl+P** | Search commands, messages and files |
 | `@` | Insert a file path |
 | `!cmd` / `!!cmd` | Run a command, sharing its output or not |
-| **Ctrl+]** or `/shell` | Open the interactive shell. **Ctrl+]** there returns to chat and leaves programs running |
+| **Ctrl+]** or `/shell` | Open the interactive shell. **Ctrl+]** returns to chat and leaves programs running |
 | `/shell close` | End the interactive shell session |
 | `/model` | Switch models and keep the conversation |
 | `/plan on` / `/plan off` | Block or allow changes |
@@ -245,7 +252,7 @@ To use the harness from an editor or another app, see
 - **`/undo` did not restore files.** `/info` shows whether snapshots are on. They
   are off in your home directory and when git is not installed.
 - **A command hangs or fails waiting for input.** Ordinary commands have no
-  terminal input. Ask for a [handoff](./cli.md#interactive-shell) or use `/shell`.
+  terminal input. Ask for a [handoff](./commands/chat-tools.md#interactive-shell) or use `/shell`.
 - **A long command is killed.** Ordinary foreground commands default to 30 seconds
   and background commands to 10 minutes. Ask for a longer timeout, up to 10 minutes
   in the foreground or an hour in the background.

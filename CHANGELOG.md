@@ -4,8 +4,9 @@
 
 ### Added
 
-- Added a setting for each category and tool to `/permissions`: follow Allow all,
-  allow, or ask every time. Press **Ctrl+D** to save them as the default, or set
+- Added settings for categories and tools in [`/permissions`](docs/commands/chat-tools.md#edit-conversation-rules).
+  Each can follow Allow all, allow access or ask every time.
+  Press **Ctrl+D** to save defaults, or set
   [`chat_tool_permissions`](docs/configuration.md).
 - Added approval of the interactive shell for as long as that shell is open. Press
   **s** when the model asks, or choose **Ask once per shell** in `/permissions`.
@@ -14,12 +15,12 @@
 
 - Redesigned the `/permissions` window. Each line says what it does right now.
 - Made Allow all and `--dangerously-skip-permissions` cover the
-  [interactive shell](docs/cli.md#interactive-shell). To keep being asked, start
+  [interactive shell](docs/commands/chat-tools.md#interactive-shell). To keep being asked, start
   chat without the flag and set **Interactive shell** to **Ask every time** in
   `/permissions`.
 - Made approval prompts show the command, path or URL as plain text instead of JSON,
   with the whole diff for file changes.
-- Made **Ctrl+]** switch between chat and the [interactive shell](docs/cli.md#interactive-shell)
+- Made **Ctrl+]** switch between chat and the [interactive shell](docs/commands/chat-tools.md#interactive-shell)
   at any time. Commands and full-screen programs keep running while you are in
   chat, and you see the output you missed when you go back. You can also open the
   shell while the model replies.
@@ -33,6 +34,32 @@
   shell, which asked for approval each time.
 - Stopped an approved model command from erasing or running text you had started to
   type in the interactive shell.
+
+## v0.60.0 (2026-12-26)
+
+### Added
+
+- Added rotating [chat tips](docs/commands/chat-controls.md#notifications-and-tips).
+  Each tip retires after you use its feature three times across conversations.
+- Added llama.cpp build tool checks to `drove doctor` and managed source
+  installs, with setup instructions for missing compilers.
+
+### Changed
+
+- Added [dedicated command guides](docs/cli.md) and linked them from the
+  [README](README.md#commands), with examples, options and subcommand behavior.
+- Added `make docs-update` and `make docs-check` to keep the
+  [CLI help page](docs/cli-help.md) and command guides in sync with Drove.
+  The checks catch outdated argument and option defaults in the guides
+  even after regenerating help.
+
+### Fixed
+
+- Fixed CUDA runtime builds that failed to find `nvcc` when the toolkit was
+  installed in `/usr/local/cuda` or a configured location outside `PATH`.
+- Improved startup diagnostics for unsupported model architectures and vision
+  projectors. `drove tune --bench` reports the startup cause and a suggested
+  fix when verification fails.
 
 ## v0.59.0 (2026-12-25)
 

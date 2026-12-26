@@ -48,6 +48,33 @@ example commands against the CLI. Put each topic's full instructions in its
 guide or reference, and link to them from onboarding. Keep current behavior
 separate from [design proposals](./proposals/README.md).
 
+When changing the CLI, update the [command index](./cli.md) and the
+matching guide in [`docs/commands/`](./commands/). Group subcommands under
+their parent command and include examples, defaults and any file changes.
+Link new command families from the [README](../README.md#commands) and
+[docs hub](./README.md#command-guides). Remove obsolete entries when renaming
+or deleting commands.
+
+Run `make docs-update` to regenerate the [CLI help page](./cli-help.md)
+from Typer and check the handwritten guides. Only the help page is rewritten.
+Use `make docs-check` for a read-only check. It also runs as part of `make test`.
+
+### Document command defaults
+
+Put each literal default in the matching command section. The checks compare
+the following Markdown forms with the CLI.
+
+- For options, use `` `--jobs N` (default `4`) ``. Use `on` or `off` for
+  paired switches, such as `` `--offline` (default `off`) ``. Ordinary flags
+  that are off unless supplied need no label.
+- For positional arguments, use `` `PROFILE` defaults to `default` ``.
+- For `observe web`, the default URL gives both `--host` and `--port`.
+  Keep the form `` The default URL is `http://HOST:PORT` ``.
+
+An example with an explicit value doesn't establish a default. Review
+examples and behavior separately, including settings the handler resolves
+from configuration, the environment or hardware detection.
+
 ## Open a pull request
 
 Give every commit a Conventional Commits subject, push the branch, and open a

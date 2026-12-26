@@ -2,8 +2,9 @@
 
 [Docs](./README.md) / Configuration
 
-Global settings control the proxy and resource limits. Model parameters control
-individual backends; see [Per-model config](#per-model-config).
+Use [`drove config`](./commands/config.md) for proxy settings and resource
+limits. Use [`drove models config`](./commands/models.md#drove-models-config)
+for [per-model parameters](#per-model-config) and shared backend defaults.
 
 [Sources](#sources-and-precedence) · [Defaults](#global-settings) ·
 [Reload](#reload-behavior) · [Timeouts](#speech-request-timeout) ·
@@ -40,10 +41,13 @@ An invalid value (in the file or a `DROVE_*` variable) stops commands with a
 message naming the file or variable and the key. `drove config <key> <value>`
 still works on a file with a bad value, so it can fix it; a file that is not
 valid TOML must be fixed by hand or reset with `drove init --force`.
-`/permissions` in chat has an Allow all switch, a setting for each category and tool, and
-rules. It overrides these saved defaults for the current conversation; `/new`, `/clear`,
-model switching and session loading restore the defaults. **Ctrl+D** there saves Allow all
-and the settings here. Editor shell/write rules are never written here. See [Chat controls](cli.md#chat-controls) for scopes and Apply/Cancel.
+
+In chat, [`/permissions`](commands/chat-tools.md#edit-conversation-rules) sets
+approvals for categories, individual tools and specific command or file scopes.
+**Ctrl+S** applies the draft to this conversation. **Ctrl+D** also saves
+**Allow all** and the category and tool settings for future chats. Rules
+edited here stay in the conversation. A `/fork` inherits these choices.
+`/new`, `/clear`, model switching and session loading restore the defaults.
 
 `allowed_tools` is a list, so set it in the file (or with "allow always" in
 `drove chat`), not with `drove config`.
@@ -58,7 +62,7 @@ not the example budget in the next section.
 | `default_model` | unset | Preferred model for requests and chat without an explicit model; see [Default model](#default-model) |
 | `models_dir` | `~/.local/share/drove/models` | Downloaded model storage |
 | `sessions_dir` | `~/.local/share/drove/sessions` | Saved chat sessions |
-| `chat_history_file` | `~/.local/share/drove/chat-history.json` | Sent chat messages recalled with ↑/↓ and Ctrl+R — see [Chat controls](cli.md#chat-controls) |
+| `chat_history_file` | `~/.local/share/drove/chat-history.json` | Sent chat messages recalled with ↑/↓ and Ctrl+R — see [Chat history](commands/chat-controls.md#messages-and-queues) |
 | `listen_host` | `0.0.0.0` | Proxy bind address (all interfaces) |
 | `listen_port` | `8080` | Proxy port |
 | `runtime` | `auto` | [Runtime selection](./runtimes.md) globally or per model. Set to `auto`, `system`, `managed` or a profile name |
@@ -74,31 +78,31 @@ not the example budget in the next section.
 | `observe` | `false` | Save request/response logs |
 | `observe_dir` | `~/.local/share/drove/observe` | Request log storage |
 | `observe_max_age_days` | `30` | Delete observe records older than this many days (`0` = keep forever) |
-| `prompt_cache` | `true` | Persist llama-server KV caches across shutdowns |
+| `prompt_cache` | `true` | Persist llama-server and MLX prompt caches across shutdowns |
 | `prompt_cache_dir` | `~/.local/share/drove/prompt-cache` | KV cache storage |
 | `prompt_cache_ttl_seconds` | `3600` | Cache expiry (`0` = never) |
 | `prompt_cache_timeout_seconds` | `60` | Timeout per cache save/restore |
-| `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Chat controls](cli.md#chat-controls) |
+| `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Tool approvals](commands/chat-tools.md#tool-approvals) |
 | `tui_theme` | `drove` | Theme for chat, pickers and the observer |
-| `snapshots` | `true` | Detect shell edits across chat clients and save a pre-turn snapshot in the TUI for `/undo` and `/diff` — see [Undo file changes](cli.md#undo-file-changes-undo-and-diff) |
+| `snapshots` | `true` | Detect shell edits across chat clients and save a pre-turn snapshot in the TUI for `/undo` and `/diff` — see [Undo file changes](commands/chat-tools.md#undo-file-changes-undo-and-diff) |
 | `snapshots_dir` | `~/.local/share/drove/snapshots` | Private snapshot repositories, one per working directory |
 | `check_updates` | `true` | Check GitHub for a newer drove release on `drove chat` startup (at most once every 24 hours) and prompt to run `drove upgrade` |
 | `update_check_file` | `~/.local/share/drove/update-check.json` | Cached timestamp and latest release metadata for the `drove chat` update check |
 | `tui_completed_hints` | `[]` | Legacy chat tips. A full list keeps tips off until `/tips`. Chat now saves usage counts in `config.toml.tips.json` beside the active config. |
 | `tui_side_pane` | `false` | Show `drove chat`'s side pane (context gauge, token cost, input/output totals, active plan, tool timings, latest request, workspace) on terminals 120+ columns wide; toggle with **F2** or `/pane on\|off` |
-| `tui_auto_compact` | `true` | Summarise the chat automatically once the context passes the threshold (between replies, between tool calls within one, and when a request is rejected as too long), in the TUI and with `drove chat -p`; set with `/autocompact on\|off` — see [Compacting the context](cli.md#compacting-the-context) |
+| `tui_auto_compact` | `true` | Summarise the chat automatically once the context passes the threshold (between replies, between tool calls within one, and when a request is rejected as too long), in the TUI and with `drove chat -p`; set with `/autocompact on\|off` — see [Compacting the context](commands/chat-controls.md#compacting-the-context) |
 | `tui_auto_compact_threshold` | `0.85` | Fraction of the model's context length (above 0, up to 1) that triggers auto-compaction; set with `/autocompact 0.8` or `/autocompact 80%`, which also turns auto-compaction on |
 | `chat_coding_prompt` | `true` | Include coding guidelines in chat and ACP. Override with `--coding-prompt` or `--no-coding-prompt` in interactive or headless chat. |
-| `chat_command_groups` | `{}` | Opt into [exact command groups](cli.md#chat-controls) for a trusted directory on local endpoints. Available groups are `git`, `ruff` and `pytest`. |
+| `chat_command_groups` | `{}` | Opt into [exact command groups](commands/chat-tools.md#command-groups) for a trusted directory on local endpoints. Available groups are `git`, `ruff` and `pytest`. |
 | `chat_ruff_check` | `false` | After Python edits in chat or ACP, run Ruff from PATH with isolated settings. Return diagnostics to the model without applying fixes. |
-| `chat_permissions` | `ask` | Each interactive conversation starts with `ask` for standard [tool approvals](cli.md#chat-controls) or `allow-all` to skip them. |
-| `chat_tool_permissions` | `{}` | Exceptions to `chat_permissions` for a category or tool: `allow`, `ask`, or `once` for the [interactive shell](cli.md#interactive-shell). See [Chat controls](cli.md#chat-controls). |
-| `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](cli.md#project-context) |
+| `chat_permissions` | `ask` | Start each interactive conversation with standard [tool approvals](commands/chat-tools.md#tool-approvals) or `allow-all` to skip prompts, including access to the [interactive shell](commands/chat-tools.md#interactive-shell). |
+| `chat_tool_permissions` | `{}` | [Category and tool overrides](commands/chat-tools.md#edit-conversation-rules) for interactive chat. Values are `allow`, `ask` and, for `terminal` only, `once`. |
+| `chat_environment_context` | `true` | Start each `drove chat` conversation with the working directory, git root, OS and date — see [Project context](commands/chat-controls.md#project-context) |
 | `chat_project_context` | `{}` | Remembered answers to loading a folder's `AGENTS.md`/`CLAUDE.md` (and its chat commands and skills) in `drove chat`, keyed by git root: `"always"` or `"never"` |
-| `chat_notify` | `bell` | How `drove chat` signals a long turn: `bell` (terminal bell), `system` (desktop notification via `notify-send` or `osascript`; bell when unavailable), or `off` — see [Chat controls](cli.md#chat-controls) |
+| `chat_notify` | `bell` | How `drove chat` signals a long turn: `bell` (terminal bell), `system` (desktop notification via `notify-send` or `osascript`; bell when unavailable), or `off` — see [Notifications](commands/chat-controls.md#notifications-and-tips) |
 | `chat_notify_after_seconds` | `30` | A turn must run at least this long before it notifies (must be > 0) |
 | `tui_thinking_display` | `fold` | How chat shows thinking: `show`, `fold` (one line) or `hide`; set with `/thinking show\|fold\|hide` |
-| `tui_reasoning` | `{}` | Per-model chat reasoning choices saved by `/effort` and `/thinking`, e.g. `[tui_reasoning."qwen3"]` with `effort = "high"` and `thinking = false` — see [Reasoning controls](cli.md#reasoning-controls) |
+| `tui_reasoning` | `{}` | Per-model chat reasoning choices saved by `/effort` and `/thinking`, e.g. `[tui_reasoning."qwen3"]` with `effort = "high"` and `thinking = false` — see [Reasoning controls](commands/chat-controls.md#reasoning-controls) |
 | `chat_model_costs` | `{}` | Optional per-model token pricing in USD per 1M tokens for `drove chat`'s token cost display (used when an endpoint does not report `usage.cost`), e.g. `[chat_model_costs."gpt-4o"]` with `input = 2.5` and `output = 10.0` |
 | `llama_server.n_gpu_layers` | `-1` | Default GPU layer offload |
 | `llama_server.threads` | unset | Default backend thread count |
@@ -269,14 +273,11 @@ modes they were written with until retention deletes them.
 
 ## Prompt cache
 
-llama-server keeps a prompt (KV) cache in RAM so a follow-up request only
-processes the tokens that changed. That cache dies with the process — and drove
-stops the process on every idle timeout, so the first request after a model
-wakes up re-processes the whole prompt.
-
-drove carries it across sleep/wake: each slot's KV cache is written to disk
-before a model is stopped and restored as soon as the model is healthy again.
-This is on by default — set `prompt_cache = false` to turn it off.
+A prompt (KV) cache lets a model reuse a shared prompt prefix. By default,
+Drove saves each llama-server slot's cache to disk before stopping the model
+and restores it once the backend is healthy again. The MLX worker saves its
+own cache to `mlx-cache.safetensors` unless the model sets `cache_prompt = false`.
+Set `prompt_cache = false` to disable persistence globally.
 
 ```toml
 prompt_cache = true                  # default: true
@@ -419,7 +420,7 @@ extra_args = ["--no-webui", "--lora", "/models/adapter.gguf"]
 From the CLI the value is split shell-style:
 
 ```bash
-drove models config mymodel extra_args "--lora /models/adapter.gguf"
+drove models config mymodel extra_args -- "--lora /models/adapter.gguf"
 ```
 
 Drove-specific keys (never passed to llama-server): `runtime`, `backend` (`llama`, `mlx`, [`clef`](./clef.md), `asr`, or

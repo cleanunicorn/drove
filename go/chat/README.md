@@ -1,6 +1,6 @@
 # Go chat frontend
 
-[Go chat guide](../../docs/go-migration.md) · [CLI reference](../../docs/cli.md#go-chat-frontend) · [Chat controls](../../docs/cli.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
+[Go chat guide](../../docs/go-migration.md) · [CLI reference](../../docs/commands/chat.md#go-chat-frontend) · [Chat controls](../../docs/commands/chat.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
 The Go frontend powers interactive `drove chat` and its startup model picker on
 Linux and macOS, and requires **Go 1.25 or newer** locally. The same binary
@@ -17,7 +17,7 @@ drove chat
 Append a model name to skip the picker, or use `--continue` to reopen the
 last saved conversation for this directory. The standard endpoint, system
 prompt and tool policy options apply. Both stdin and stdout must be TTYs.
-For scripts, [headless chat](../../docs/cli.md#headless-chat) skips the Go
+For scripts, [headless chat](../../docs/commands/chat.md#headless-chat) skips the Go
 frontend and never requires or builds the client.
 
 ## Build and install
@@ -62,11 +62,13 @@ executable because it receives the conversation and handles tool approvals.
 | Stop or quit | **Esc** closes suggestions or a prompt first, then stops the reply. **Ctrl+Q** quits. |
 
 In an approval prompt, scroll to review the full command or diff.
-**y** allows once and **n** or **Esc** denies. Where offered, **s** grants
+**y** allows once or until the shell closes with **Ask once per shell**.
+**n** or **Esc** denies. Where offered, **s** grants
 the displayed scope for this session and **a** saves it. For the
-[interactive shell](../../docs/cli.md#interactive-shell), **s** lasts until
-that shell closes. **g** allows all tools for this chat, including file
-changes, commands and private URL fetches. Bracketed paste cannot grant approval.
+[interactive shell](../../docs/commands/chat-tools.md#interactive-shell), **s** lasts until
+that shell closes. **g** enables **Allow all** for this chat, including
+interactive Bash and private URL fetches, subject to your category and
+tool settings. Bracketed paste cannot grant approval.
 If a request arrives while you're typing, a draft is restored during
 an approval prompt, or you press **Ctrl+P** during approval, keystrokes
 stay in the composer.
@@ -141,9 +143,10 @@ reset a setting. You can also click. While editing a rule,
 command or HTTP(S) origin. For a fetch rule **Ctrl+T** toggles private
 addresses. **Enter** saves the rule to the draft and **Esc** cancels the
 edit. Outside an edit, **a** toggles Allow all, **Ctrl+S** applies the
-draft to the current conversation, **Ctrl+D** also saves it as the default
-and **Esc** discards it. Python supplies the settings and validates the
-submitted draft as a whole before changing the policy.
+draft to the current conversation and **Esc** discards it. **Ctrl+D** applies
+the draft and saves **Allow all** and the category and tool settings as
+defaults. Rules stay with the conversation and its forks. Python validates
+the whole draft before changing the policy.
 
 ## Runtime and recovery
 

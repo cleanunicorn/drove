@@ -249,6 +249,42 @@ def test_candidate_moe_cache_mibs_reserves_mmproj_compute_headroom() -> None:
     assert max(cands_with) < max(cands_without)
 
 
+@pytest.mark.parametrize(
+    ("returncode", "reason", "hint"),
+    [(7, "code 7", "doctor"), (-11, "signal 11", "doctor"), (None, "timed out", "--bench-timeout")],
+)
+def test_unknown_startup_failure_uses_status_without_log_output(
+    returncode: int | None, reason: str, hint: str
+) -> None:
+    result = bench_mod._server_startup_failure("unknown error: private text", returncode)
+    assert result.error and reason in result.error
+    assert result.startup_failure and hint in result.startup_failure.hint
+    assert "private" not in repr(result)
+
+
+def test_stalled_server_reports_logged_cause_without_moving_log_offset(tmp_path: Path) -> None:
+    with (tmp_path / "log").open("w+b") as log:
+        log.write(b"\xff" * (300 * 1024) + b"\nunknown projector type: muse-glimmer-1.5\n")
+        log.seek(7)
+        tail = bench_mod._read_log_tail(log.fileno())
+        assert log.tell() == 7
+    result = bench_mod._server_startup_failure(tail, None)
+    assert result.error and "projector type 'muse-glimmer-1.5'" in result.error
+    assert result.startup_failure and "Update llama.cpp" in result.startup_failure.hint
+
+
+def test_non_executable_server_has_a_startup_diagnosis(tmp_path: Path) -> None:
+    server = tmp_path / "llama-server"
+    server.touch(mode=0o600)
+    result = _default_server_runner([str(server)], 512, 64, 1, 30)
+    assert result.startup_failure is not None
+    assert result.error == result.startup_failure.reason
+    assert "could not launch llama-server" in result.error
+    assert "drove runtime doctor" in result.startup_failure.hint
+    assert "llama_server_bin" in result.startup_failure.hint
+    assert str(server) not in result.error
+
+
 def test_default_server_runner_measures_real_http_server_and_diagnoses_oom(tmp_path: Path) -> None:
     fake_server = tmp_path / "fake_server.py"
     fake_server.write_text(
@@ -481,9 +517,12 @@ def test_benchmark_model_settings_kv_and_batch_sweeps(tmp_path: Path) -> None:
     assert report.recommended_settings["ubatch_size"] == 1024
 
 
-@pytest.mark.parametrize("placement", [[], ["--fit", "on", "--n-gpu-layers", "7"]])
+@pytest.mark.parametrize(
+    ("placement", "tuned_fails"),
+    [([], False), (["--fit", "on", "--n-gpu-layers", "7"], False), ([], True)],
+)
 def test_cli_tune_bench_writes_json_and_applies_sidecar(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: list[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, placement: list[str], tuned_fails: bool
 ) -> None:
     models_dir = tmp_path / "models"
     model_dir = models_dir / "qwen4"
@@ -533,6 +572,8 @@ def test_cli_tune_bench_writes_json_and_applies_sidecar(
             assert _flag_value(cmd, "--n-gpu-layers") == "7"
         assert "private" not in cmd
         poll = int(_flag_value(cmd, "--poll") or "50")
+        if tuned_fails and repetitions >= 3 and poll == 0:
+            return bench_mod._server_startup_failure("", 1)
         return ServerTrialResult(220.0 if poll == 0 else 180.0, 48.0 if poll == 0 else 40.0, None)
 
     def patched_bench(**kwargs: Any) -> BenchReport:
@@ -559,6 +600,11 @@ def test_cli_tune_bench_writes_json_and_applies_sidecar(
             "--apply",
         ],
     )
+    if tuned_fails:
+        assert result.exit_code == 1, result.output
+        assert "baseline passed, but the tuned settings failed" in " ".join(result.output.split())
+        assert load_model_config(model_path).poll is None
+        return
     assert result.exit_code == 0, result.output
     assert "llama-server" in result.output
     data = json.loads(out_json.read_text(encoding="utf-8"))
@@ -571,25 +617,51 @@ def test_cli_tune_bench_writes_json_and_applies_sidecar(
     assert saved.poll == 0
 
 
+@pytest.mark.parametrize(
+    ("config_source", "silent_retry"),
+    [("flag", False), ("env", False), ("models_dir", False), ("flag", True)],
+)
 def test_cli_tune_bench_aborts_without_writing_when_unverified(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_source: str, silent_retry: bool
 ) -> None:
-    models_dir = tmp_path / "models"
+    models_dir = tmp_path / "other models"
     model_dir = models_dir / "qwen4"
     model_dir.mkdir(parents=True)
     model_path = model_dir / "qwen4.gguf"
     model_path.write_bytes(b"GGUF")
+    (model_dir / "mmproj.gguf").write_bytes(b"GGUF")
     save_model_config(
-        model_path, load_model_config(model_path).model_copy(update={"ctx_size": 32768})
+        model_path,
+        load_model_config(model_path).model_copy(
+            update={"ctx_size": 32768, "mmproj": "mmproj.gguf"}
+        ),
     )
+    sidecar = model_path.with_suffix(".toml")
+    before = sidecar.read_bytes()
 
     fake_server = tmp_path / "llama-server"
-    fake_server.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    retry = 'if [ -f "$0.started" ]; then exit 1; fi\ntouch "$0.started"\n' if silent_retry else ""
+    fake_server.write_text(
+        f"#!/bin/sh\n{retry}"
+        "echo 'mtmd_init_from_file: error: load_hparams: "
+        "unknown projector type: muse-glimmer-1.5' >&2\n"
+        "echo 'failed to load multimodal model, /private/mmproj.gguf' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
     fake_server.chmod(0o755)
 
-    cfg_file = tmp_path / "config.toml"
+    cfg_file = tmp_path / "other config.toml"
+    monkeypatch.chdir(tmp_path)
+    config_args = ["--config", cfg_file.name] if config_source == "flag" else []
+    if not config_args:
+        monkeypatch.setenv("DROVE_CONFIG", cfg_file.name)
+    configured_dir = models_dir
+    if config_source == "models_dir":
+        configured_dir = tmp_path / "default"
+        monkeypatch.setenv("DROVE_MODELS_DIR", models_dir.name)
     cfg_file.write_text(
-        f'models_dir = "{models_dir}"\nllama_server_bin = "{fake_server}"\n',
+        f'models_dir = "{configured_dir}"\nllama_server_bin = "{fake_server}"\n',
         encoding="utf-8",
     )
     monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda *_a, **_kw: _linux_rtx_hw())
@@ -597,31 +669,78 @@ def test_cli_tune_bench_aborts_without_writing_when_unverified(
     monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: _moe_profile())
     monkeypatch.setattr("drove.cli.doctor.uses_sliding_window_attention", lambda *_a, **_kw: False)
 
-    def failed_bench(**kwargs: Any) -> BenchReport:
-        return BenchReport(
-            model_name="qwen4",
-            workload="auto",
-            llama_server_bin=str(fake_server),
-            fixed_keys=(),
-            fixed_values={},
-            baseline_settings={},
-            recommended_settings={},
-            changed_settings={},
-            cleared_keys=(),
-            reasons={},
-            baseline_pp_tps=0.0,
-            baseline_tg_tps=0.0,
-            baseline_score=0.0,
-            final_pp_tps=0.0,
-            final_tg_tps=0.0,
-            final_score=0.0,
-            notes=("baseline OOM",),
-        )
-
-    monkeypatch.setattr("drove.cli.doctor.benchmark_model_settings", failed_bench)
-    result = _RUNNER.invoke(app, ["--config", str(cfg_file), "tune", "qwen4", "--bench", "--apply"])
+    monkeypatch.setenv("COLUMNS", "80")
+    report = tmp_path / "report.json"
+    result = _RUNNER.invoke(
+        app,
+        [
+            *config_args,
+            "tune",
+            "qwen4",
+            "--bench",
+            "--apply",
+            "--bench-output",
+            str(report),
+        ],
+    )
     assert result.exit_code == 1
-    assert load_model_config(model_path).ctx_size == 32768
+    assert sidecar.read_bytes() == before
+    output = " ".join(result.output.split())
+    assert output.count("projector type 'muse-glimmer-1.5'") == 1
+    assert "Check free memory" not in output
+    raw = report.read_text()
+    assert "/private/mmproj.gguf" not in raw + output
+    data = json.loads(raw)
+    assert not data["verified"]
+    assert data["baseline_settings"]["mmproj"] == str(model_dir / "mmproj.gguf")
+    assert "muse-glimmer-1.5" in data["sweep_failures"]["threads"]
+    failure = data["verification_failure"]
+    if silent_retry:
+        assert "code 1" in failure["reason"]
+        assert "code 1" in output
+    else:
+        assert "Next: Update llama.cpp" in output
+        assert "muse-glimmer-1.5" in failure["reason"]
+        command = f"drove --config '{cfg_file}' models config qwen4"
+        if config_source == "models_dir":
+            command = f"DROVE_MODELS_DIR='{models_dir}' {command}"
+        for action in ("runtime managed", "--unset mmproj"):
+            assert f"{command} {action}" in failure["hint"]
+            assert f"  {command} {action}" in result.output.splitlines()
+    assert any("verification failed" in note for note in data["notes"])
+
+
+def test_shared_sweep_failure_reported_once_when_fresh_verification_succeeds(
+    tmp_path: Path,
+) -> None:
+    model_path = tmp_path / "model.gguf"
+    model_path.write_bytes(b"GGUF")
+
+    def runner(
+        cmd: list[str], payload: dict[str, Any], reps: int, timeout: float
+    ) -> ServerTrialResult:
+        if reps == 1:
+            return bench_mod._server_startup_failure("cudaMalloc failed: out of memory", 1)
+        return ServerTrialResult(400, 60)
+
+    groups = ("batch", "threads", "moe_cache")
+    report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="auto",
+        baseline_settings={"cpu_moe": True, "ctx_size": 4096},
+        llama_server_bin="fake",
+        groups=groups,
+        runner=runner,
+    )
+    assert report.baseline_score > 0 and not report.verified
+    assert report.verification_failure is None
+    assert set(report.to_json_dict()["sweep_failures"]) == set(groups)
+    assert sum("out of memory" in note for note in report.notes) == 1
+    assert any("No requested sweep" in note for note in report.notes)
 
 
 def test_wait_for_idle_server_returns_immediately_when_not_running(

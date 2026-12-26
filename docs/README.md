@@ -5,6 +5,7 @@ drove starts each backend when a request needs it and releases resources after
 it goes idle.
 
 **New here?** [Install drove and send your first request](./getting-started.md).
+**Looking for a command?** [Find every command and subcommand](./cli.md).
 **Something failed?** [Find a fix in troubleshooting](./troubleshooting.md).
 
 ## Choose a task
@@ -23,11 +24,22 @@ it goes idle.
 | Keep drove running | [Running drove](./operations.md) | Set the bind address, install a user service, watch status and request logs |
 | Resolve an error | [Troubleshooting](./troubleshooting.md) | Check names, dependencies, startup failures, timeouts, and config |
 
+## Command guides
+
+| Task | Commands |
+| --- | --- |
+| Set up and maintain Drove | [`init`](./commands/init.md) · [`config`](./commands/config.md) · [`doctor`](./commands/doctor.md) · [`upgrade`](./commands/upgrade.md) |
+| Manage models and backends | [`models`](./commands/models.md) · [`tune`](./commands/tune.md) · [`runtime`](./commands/runtime.md) |
+| Serve models and inspect requests | [`server` / `serve`](./commands/server.md) · [`server status`](./commands/server.md#drove-server-status) · [`observe`](./commands/observe.md) |
+| Chat and export conversations | [`chat`](./commands/chat.md) · [Slash commands](./commands/chat.md#chat-controls) · [`sessions export`](./commands/sessions.md) |
+| Connect coding agents | [`integrate`](./commands/integrate.md) · [`acp`](./commands/acp.md) |
+| Customize the terminal | [`completions`](./commands/completions.md) · [`logo`](./commands/logo.md) |
+
 ## Look up a detail
 
 | Reference | Covers |
 | --- | --- |
-| [CLI](./cli.md) | Commands, flags, output conventions, agent integration |
+| [CLI reference](./cli.md) | All commands and subcommands, global options and output conventions |
 | [Configuration](./configuration.md) | Global defaults, precedence, timeouts, resource limits, model parameters |
 | [HTTP API](./api.md) | Base URL, model IDs, routes, request formats, errors |
 

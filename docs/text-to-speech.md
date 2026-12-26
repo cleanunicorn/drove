@@ -258,8 +258,8 @@ language of its default voice. Register a separate model for another language
 or prefix:
 
 ```bash
-drove models add-tts kokoro-british --voice british-male
-drove models add-tts kokoro-french --voice ff_siwis
+drove models add-tts kokoro-british --engine kokoro --voice british-male
+drove models add-tts kokoro-french --engine kokoro --voice ff_siwis
 ```
 
 Qwen supports `Ryan`, `Aiden`, `Eric`, `Dylan`, `Uncle_Fu`, `Vivian`, `Serena`,

@@ -25,7 +25,7 @@ bundled Go terminal client from source.
   [go.dev/dl](https://go.dev/dl/).
 - For non-interactive installs, pass `DROVE_INSTALL_GO=1` to install Go
   automatically or `DROVE_INSTALL_GO=0` to skip it.
-- [Headless chat](./cli.md#headless-chat) (`drove chat -p`), `drove serve`,
+- [Headless chat](./commands/chat.md#headless-chat) (`drove chat -p`), `drove serve`,
   `drove observe`, and `drove models download` do not require Go. Without it,
   `drove observe` and the download picker show their Python screens.
 
@@ -92,7 +92,7 @@ Go handles terminal input and rendering. In the [Linux streaming benchmark](./pr
 
 The [Python controller](./architecture.md#interactive-chat) still owns model
 requests, tools, permission checks, snapshots, and session storage.
-[Headless chat](./cli.md#headless-chat), the server and `drove observe web`
+[Headless chat](./commands/chat.md#headless-chat), the server and `drove observe web`
 need no Go client.
 
 ## Request browser and download picker

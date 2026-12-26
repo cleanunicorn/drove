@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Added [dedicated command guides](docs/cli.md) and linked them from the
+  [README](README.md#commands), with examples, options and subcommand behavior.
+- Added `make docs-update` and `make docs-check` to keep the
+  [CLI help page](docs/cli-help.md) and command guides in sync with Drove.
+  The checks catch outdated argument and option defaults in the guides
+  even after regenerating help.
+
 ## v0.59.0 (2026-12-25)
 
 ### Added

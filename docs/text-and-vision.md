@@ -74,14 +74,14 @@ model's `mmproj` setting and its [effective configuration](./models.md#set-runti
 To try it from the terminal, start `drove chat gemma-vision`, attach the file with
 `/image photo.jpg` (or paste or drop the file onto the composer), and ask about it.
 Chat refuses to send images to a model listed without the `vision` capability.
-See [Images in chat](./cli.md#images).
+See [Images in chat](./commands/chat-controls.md#images).
 
 ## Terminal chat
 
 ```bash
 drove chat                               # use the default model, or pick one
 drove chat qwen                          # use a specific local model
-drove chat --resume                      # resume the latest saved session
+drove chat --continue                    # resume this directory's latest session
 drove chat --resume 20261220-163954      # resume a specific saved session by ID or prefix
 drove chat -s "You are a terse assistant."
 ```
@@ -90,33 +90,27 @@ Without a model argument or configured default, the picker shows loaded state,
 disk size and inferred capabilities. Type to filter names, move with ↑/↓, and press Enter to select.
 Esc or Ctrl+C cancels. A loaded chat model is preselected when available;
 known speech models and models with unreadable configuration are excluded.
-Pass a model name or configure `default_model` if stdin or stdout is redirected.
+For scripts and pipelines, use [headless chat](./commands/chat.md#headless-chat)
+with `-p` and a model name or a configured default.
 
-Inside chat, `/model` opens the same picker with the current model selected.
-Choosing another saves the current conversation and starts a separate one,
-preserving its system prompt. Wait for the current reply to finish before switching.
-Cancel or select the current model to keep the conversation unchanged. Saved
-conversations can be reopened through `/sessions` when using their model.
-Type `/help` for all commands, including `/theme`.
+Inside chat, `/model` opens the picker. Once a reply finishes, select another
+model and press **Enter** to continue the conversation with it, or **Ctrl+N**
+to save the current session and start a new one. Use `/sessions` to
+[browse saved conversations](./commands/chat.md#saved-conversations).
+Type `/help` for [slash commands](./commands/chat.md#chat-controls).
 
 Set `default_model` to skip the picker when no model argument is supplied.
 An explicit model always wins, including with a remote endpoint. See
 [Default model](./configuration.md#default-model) for setup and clearing.
 
-Press **Esc** to stop a reply while retaining and saving the partial text; Esc
-while idle no longer quits. Use **Ctrl+C** or **Ctrl+Q** to quit. Prompts entered
-while a reply runs appear as removable queued messages; stopping pauses the
-queue until you choose **Resume queued**. Tool dialogs support **y**, **n/Esc**,
-**s**, and **a** for their four choices. Stopping kills a running shell command and
-the background tasks this turn started, except for a command the model is waiting
-for. Press **Esc** twice quickly to stop all background tasks. Other tools already
-running finish before a stop settles. Running tools show live progress, including streamed shell output;
-**Ctrl+O** shows or folds every tool's full output. A header meter shows how full
-the context is after each reply. See [Chat controls](./cli.md#chat-controls) for details.
+Press **Esc** to stop a reply and keep the partial text. Use **Ctrl+Q**
+to quit. You can [queue messages](./commands/chat-controls.md#messages-and-queues)
+during a reply and [review tool calls](./commands/chat-tools.md#tool-approvals)
+before approving them. **Ctrl+O** expands or folds tool output.
 
 Assistant replies show formatted Markdown and highlighted code. Tab to a message
 and use Ctrl+Y to copy its original text, or Ctrl+B to choose a code block. See
-[chat presentation and copying](./cli.md#chat-presentation-and-copying) for clipboard
+[chat presentation and copying](./commands/chat-controls.md#chat-presentation-and-copying) for clipboard
 support, error guidance and the meaning of the received-chunk speed display.
 The TUI can also use a remote OpenAI-compatible endpoint:
 
@@ -127,7 +121,7 @@ drove chat -e https://api.openai.com/v1 -k "$OPENAI_API_KEY"
 Remote chat uses that provider's models and credentials; it does not require a
 local drove server. Older servers and third-party endpoints may not supply model
 metadata; their entries remain selectable with unknown labels. drove cannot
-verify chat capability from a name alone. See [Chat model selection](./cli.md#chat-model-selection)
+verify chat capability from a name alone. See [Chat model selection](./commands/chat.md#chat-model-selection)
 for the complete CLI behavior.
 
 ## Connect a coding agent
@@ -135,7 +129,8 @@ for the complete CLI behavior.
 To run drove’s chat loop in bb, start `drove serve`, run `drove integrate bb`,
 and select **drove** in the provider picker. bb displays replies and tool
 requests as they arrive. Other ACP clients can launch `drove acp` directly.
-See [ACP agent](./cli.md#acp-agent) for permissions, sessions and removal.
+See [`drove acp`](./commands/acp.md) for permissions and sessions, and
+[`drove integrate bb`](./commands/integrate.md#drove-integrate-bb) for registration and removal.
 
 To use drove as a model provider for another agent, preview its configuration
 and then write it:
@@ -153,9 +148,9 @@ drove integrate pi qwen -d qwen
 ```
 
 drove infers usable context, output limits, vision, tools, and reasoning from
-model settings and GGUF metadata. Previous files are saved as `<file>.bak`.
+model settings and GGUF or MLX metadata. Previous files are saved as `<file>.bak`.
 Rerun integration after downloading, deleting, or reconfiguring models. See
-[the CLI reference](./cli.md#coding-agent-integration) for file paths, merge
+[`drove integrate`](./commands/integrate.md) for file paths, merge
 behavior, and removal options.
 
 [Docs](./README.md) · [HTTP API](./api.md) · [Troubleshooting](./troubleshooting.md)

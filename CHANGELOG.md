@@ -21,18 +21,34 @@
   already approved, `--accept-edits` and `--dangerously-skip-permissions`.
 - Said in `/permissions` that rules are not saved with the defaults.
 - Fixed the model getting around **Ask every time**. For **Shell commands** it now also
-  covers the interactive shell, and for a single read tool it covers `explore_codebase`.
-  Set **Interactive shell** or **Explore codebase** itself to choose otherwise. An
-  approved exploration no longer reads outside the directory you approved.
+  covers the interactive shell, for a single read tool it covers `explore_codebase`, and
+  for **Read file** it covers `search_files`. Set **Interactive shell**, **Explore
+  codebase** or **Search files** itself to choose otherwise. An approved exploration no
+  longer reads outside the directory you approved.
 - Fixed approval prompts on short terminals that offered **y** without showing the command.
-- Marked each further line of a command with `┆` in approval prompts, so that a second
-  command cannot look like part of the first.
+- Marked each further line of a command or argument with `┆` in approval prompts, so
+  that a second command cannot look like part of the first.
+- Indented wrapped rows in approval prompts and marked with `↳` where a row continues
+  without a space, so that you can tell `rm -rf old /home` from `rm -rf old/home`.
 - Spelled out more invisible characters in approval prompts, such as blank letters.
+- Stopped a wall of emoji, accents or rare symbols from pushing the command out of an
+  approval prompt in terminals that draw them wider than usual.
 - Fixed the model being told that the interactive shell is busy after you typed something
   at its prompt and erased it. This needs Bash 4 or newer, which macOS does not include.
-  Right after closing a pager with **q**, press **Enter** at the empty prompt instead.
+- Fixed the model erasing a line that you typed in the interactive shell while a command
+  was still running, with the Bash 3.2 that macOS includes.
+- Turned off command history in the interactive shell, as documented. **Up** no longer
+  recalls commands there.
+- Fixed the interactive shell dropping the rest of a very large paste if you left right
+  after it, and showing stray characters at the start of replayed output.
 - Rang the bell when the model needs the interactive shell while you are using it, as
   [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
+- Corrected `/permissions` for remote models, where rules never apply to reads.
+- Fixed replies ending with an error after the model used a NUL byte, broken Unicode or
+  the home directory of an unknown user in a path or URL, or listed a directory with a
+  file name that is not UTF-8.
+- Fixed chats that could not continue or be saved after the endpoint sent half of an
+  emoji or split one over two parts of a reply.
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
 - Kept the text of private config files unreadable to other users during a save.
 - Kept accented letters in `config.toml` intact when the system does not use UTF-8.

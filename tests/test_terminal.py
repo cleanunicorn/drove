@@ -185,6 +185,36 @@ def test_missed_output_replays_text_without_modes_or_queries():
     assert _replay(missed) == b"\x1b7\x1b[32mgreen\x1b[m\x1b[2K\rnext end\n"
 
 
+@pytest.mark.parametrize(
+    ("missed", "shown"),
+    [
+        # The program died before it finished a title or an image.
+        (b"\x1b]0;buil\r\nfailed\r\n\x1b]0;b\x07end", b"\nfailed\r\nend"),
+        (b"\x1b]1337;File=:QUJD\x1b[31mred\x1b\\", b"\x1b[31mred"),
+        (b"a\x1bPq#0;2\n#1~~\n\x1b\\b", b"ab"),  # A sixel image can have line breaks.
+        (b"a\x1bPtmux;\x1b\x1b]1337;File=:QUJD\x07\x1b\\b", b"ab"),
+        (b"a\x1bPtmux;\x1b\x1b]8;;x\x1b\x1b\\\x1b\\b", b"ab"),
+        (b"a\x1bPtmux;\x1b\x1b]1337;File=:QU\nJD\nRU\x07\x1b\\b", b"ab"),
+        (b"make: done\r\n\x1bk~/project\x1b\\$ ", b"make: done\r\n$ "),
+    ],
+    ids=[
+        *("title", "next-sequence", "sixel", "tmux-bell", "tmux-string", "tmux-lines"),
+        "screen-title",
+    ],
+)
+def test_replay_shows_what_follows_a_string(missed, shown):
+    assert _replay(missed) == shown
+
+
+@pytest.mark.parametrize(
+    "crafted", [b"\x1b]", b"\x1b\x1b]", b"\x1b]\n", b"\x1b]\n\x1b\x1b", b"\x1bPtmux;\n\x1b"]
+)
+def test_replay_is_fast_on_crafted_output(crafted):
+    start = time.process_time()
+    _replay(crafted * (524_288 // len(crafted)))
+    assert time.process_time() - start < 2
+
+
 def test_missed_output_leaves_out_full_screen_programs():
     missed = b"one\x1b[?1049hvim\x1b[?1049ltwo\x1b[?25;1049hless"
     assert _main_screen(missed, False) == b"onetwo"
@@ -232,7 +262,11 @@ class Visitor:
             await self.expect(greeting)
             if after:
                 await self.expect(after)
-            os.write(self.master, keys)
+            while keys:
+                with contextlib.suppress(BlockingIOError):
+                    keys = keys[os.write(self.master, keys) :]
+                self.pump()
+                await asyncio.sleep(0)
             await self.expect(until)
             os.write(self.master, leave)
             while not task.done():
@@ -337,7 +371,7 @@ async def test_model_request_leaves_unfinished_input_alone(
 @pytest.mark.parametrize(
     "typed",
     [
-        b"\x1b[A\x1b[A\x1bOB\x1b[B\x1b[B",
+        b"\x1b[A\x1bOB\x1b[A",
         b"\x01\x06\x05\x0b\x1bOD\x1b[C",
         b"ls\x7f\x7f",
         "é漢\x7f\x7f".encode(),
@@ -351,10 +385,62 @@ async def test_model_request_leaves_unfinished_input_alone(
 )
 @needs_bash_4
 async def test_model_can_use_a_prompt_that_the_user_emptied(visitor, typed):
-    await visitor.visit(b"echo fir''st\r", b"first\r\n")  # Bash keeps a history.
+    # A program that ends with a key, like a pager, leaves nothing on the line.
+    await visitor.visit(b"read -sn1; echo fir''st\rq", b"first\r\n")
     await visitor.visit(typed, b"", after=b"drove$ ")
     assert not visitor.shell.busy
     assert await visitor.reuse("echo mine") == "mine\n\nReturn code: 0"
+
+
+async def test_model_cannot_list_what_the_user_typed(visitor):
+    await visitor.visit(b"echo to''ken\r", b"token\r\n")
+    await visitor.idle()
+    listed = await visitor.reuse("history; fc -l; history -w /dev/stdout; echo listed")
+    assert listed == "listed\n\nReturn code: 0"
+    await visitor.visit(b"\x1b[A\r", b"", after=b"drove$ ")
+    assert b"to''ken" not in visitor.seen and b"token" not in visitor.seen
+
+
+async def test_nested_bash_keeps_the_users_history(visitor, monkeypatch):
+    (visitor.cwd / ".bash_history").write_text("true\n" * 3000)
+    monkeypatch.setenv("HOME", str(visitor.cwd))
+    monkeypatch.setenv("HISTSIZE", "100000")
+    monkeypatch.delenv("HISTFILESIZE", raising=False)
+    await visitor.visit(b"bash --norc\r", b"bash", after=b"$ ")
+    await visitor.visit(b"echo size $HISTSIZE\r", b"size 100000\r\n")
+    await visitor.visit(b"exit\r", b"drove$ ")
+    assert len((visitor.cwd / ".bash_history").read_text().splitlines()) >= 3000
+
+
+async def test_ctrl_c_while_the_prompt_waits_does_not_mix_up_answers(visitor, monkeypatch):
+    await visitor.visit(b"true\r", b"true\r\n", after=b"drove$ ")
+    session = visitor.shell._session
+    look = session._typed_ahead
+    prompts = 0
+
+    def typed_ahead() -> bool:
+        nonlocal prompts
+        prompts += 1
+        if prompts == 1:
+            os.write(session.master, b"\x03")
+        # A prompt that does not wait for its answer has read the line by now.
+        time.sleep(0.05)
+        return look()
+
+    monkeypatch.setattr(session, "_typed_ahead", typed_ahead)
+    await visitor.visit(b"true\r", b"^C", after=b"drove$ ")
+    await visitor.idle()
+    for _ in range(3):
+        seen = prompts
+        await visitor.visit(b"sleep 0.1\rtouch user-ran", b"")
+        async with asyncio.timeout(5):
+            while prompts == seen:
+                await asyncio.sleep(0.01)
+        assert visitor.shell.busy
+        assert "shell is busy" in await visitor.reuse("echo mine")
+        await visitor.visit(b"\x15true\r", b"", after=b"drove$ ")
+        await visitor.idle()
+    assert not (visitor.cwd / "user-ran").exists()
 
 
 @pytest.mark.parametrize(
@@ -366,21 +452,10 @@ async def test_model_can_use_a_prompt_that_the_user_emptied(visitor, typed):
         (b"echo half" + b"\x1b[D" * 9 + b"\x15\x17", b"\x05-typed > text\r"),
         (b"echo half -typed\x17\x7f", b"-typed > text\r"),
         (b"echo half\x15\x19", b"-typed > text\r"),
-        (b"echo half\r\x1b[A", b"-typed > text\r"),
-        (b"echo half\r\x1b[A\x1b[A\x1b[B\x05", b"-typed > text\r"),
-        (b"echo half\rx\x7f\x10", b"-typed > text\r"),
-        (b"echo halfx\r\x1b[A\x7f", b"-typed > text\r"),
     ],
-    ids=[
-        *("erased", "at-the-start", "moved", "word", "yanked"),
-        *("recalled", "recalled-back", "recalled-by-key", "recalled-and-erased"),
-    ],
+    ids=["erased", "at-the-start", "moved", "word", "yanked"],
 )
 async def test_model_leaves_a_partly_erased_command_alone(visitor, typed, finish):
-    if b"\r" in typed:  # Recall it from a prompt that Bash has reported.
-        first, _, typed = typed.partition(b"\r")
-        await visitor.visit(b"true\r" + first + b"\r", b"half", after=b"drove$ ")
-        await visitor.idle()
     await visitor.visit(typed, b"echo half", after=b"drove$ ")
     assert visitor.shell.busy
     assert "shell is busy" in await visitor.reuse("touch model-ran")
@@ -437,6 +512,97 @@ async def test_any_key_counts_where_drove_cannot_follow_the_line(visitor):
         await visitor.visit(keys, b"")
         assert visitor.shell.busy
         await visitor.visit(b"\x1bddi\r", b"drove$ ")
+
+
+async def test_input_that_a_program_has_not_read_survives_leaving(visitor):
+    slow = visitor.cwd / "slow"
+    slow.write_text(
+        f"#!{sys.executable}\n"
+        "import os, time, tty\n"
+        "tty.setraw(0)\n"
+        "os.write(1, b'RAW')\n"
+        "while not os.path.exists('go'): time.sleep(0.01)\n"
+        "data = b''\n"
+        "while not data.endswith(b'!'): data += os.read(0, 65536)\n"
+        "with open('new', 'w') as f: f.write(str(len(data)))\n"
+        "os.rename('new', 'read')\n"
+    )
+    slow.chmod(0o755)
+    await visitor.visit(b"./slow\r", b"RAW", after=b"drove$ ")
+    keys = b"x" * 300_000 + b"!"
+    await visitor.visit(keys, b"")
+    (visitor.cwd / "go").touch()
+    await visitor.wait_for("read")
+    assert (visitor.cwd / "read").read_text() == str(len(keys))
+    await visitor.idle()
+    assert await visitor.reuse("echo mine") == "mine\n\nReturn code: 0"
+
+
+async def test_input_is_dropped_when_the_terminal_hangs_up(visitor):
+    await visitor.visit(b"stty raw -echo; exec sleep 0.3\r", b"sleep 0.3\r\n", after=b"drove$ ")
+    await visitor.visit(b"x" * 300_000, b"")
+    session = visitor.shell._session
+    assert session._typed
+    # macOS hangs up when Bash exits, although Drove keeps the other end open.
+    with open(os.devnull) as null:
+        os.dup2(null.fileno(), session.slave)
+    async with asyncio.timeout(5):
+        while session._typed:
+            await asyncio.sleep(0.01)
+    assert not asyncio.get_running_loop().remove_writer(session.master)
+
+
+async def test_replay_skips_the_rest_of_a_long_image(visitor):
+    script = visitor.cwd / "image"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, time\n"
+        "image = b'QUJD' * 200_000\n"
+        "sys.stdout.buffer.write(b'\\x1b]1337;File=inline=1:' + image[:5000])\n"
+        "sys.stdout.flush()\n"
+        "while not os.path.exists('go'): time.sleep(0.01)\n"
+        "sys.stdout.buffer.write(image + b'\\x07\\nafter\\n')\n"
+        "sys.stdout.flush()\n"
+        "os.mkdir('done')\n"
+    )
+    script.chmod(0o755)
+    await visitor.visit(b"./image\r", b"QUJD" * 1000, after=b"drove$ ")
+    (visitor.cwd / "go").touch()
+    await visitor.wait_for("done")
+    await visitor.idle()
+    await visitor.visit(b"", b"drove$ ")
+    assert b"after\r\n" in visitor.seen and b"QUJD" not in visitor.seen
+
+
+@pytest.mark.parametrize(
+    ("first", "rest", "shown"),
+    [
+        (b"\x1b[38;5;", b"147mred", b"\x1b[38;5;147mred"),
+        (b"a\xe6\xbc", b"\xa2b", b"\xe6\xbc\xa2b"),
+        (b"\x1b]0;ti", b"tle\x07text", b"text"),
+        (b"\x1b(", b"Btext", b"text"),
+        (b"\x1b]8;;http://x/" + b"a" * 9000, b"aaa\x07text", b"text"),
+    ],
+    ids=["color", "character", "title", "character-set", "long-link"],
+)
+async def test_replay_starts_with_a_whole_sequence(visitor, first, rest, shown):
+    script = visitor.cwd / "script"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, time\n"
+        f"os.write(1, {first!r})\n"
+        "while not os.path.exists('go'): time.sleep(0.01)\n"
+        f"os.write(1, {rest!r})\n"
+        "os.mkdir('done')\n"
+    )
+    script.chmod(0o755)
+    await visitor.visit(b"./script\r", b"script\r\n" + first, after=b"drove$ ")
+    await visitor.visit(b"", b"")  # Nothing new. The sequence is still open.
+    (visitor.cwd / "go").touch()
+    await visitor.wait_for("done")
+    await visitor.idle()
+    await visitor.visit(b"", b"drove$ ")
+    assert b"returns to chat.\r\n" + shown in visitor.seen
 
 
 @needs_bash_4

@@ -43,6 +43,7 @@ type Setting struct {
 	ID, Label, Parent, Value, Standard string
 	AsksWith                           []string // settings that make this one ask too
 	Approved                           bool     // already allowed for as long as it lasts
+	NoRules                            bool     // asks even where a rule allows it
 	Choices                            []Choice
 }
 

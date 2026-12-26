@@ -17,9 +17,11 @@ including when you use a remote endpoint.
 Review the command, path or URL in the prompt above the composer. Scroll
 to see the full request. On a short terminal, the prompt opens at the command
 or diff. Scroll up for the directory and what a grant covers. A `┆` marks each
-further line of a command. Drove spells out characters that can hide or reorder
-text and labels long gaps, for example `⟨U+202E⟩`, `⟨900 × U+2800⟩` and
-`⟨500 spaces⟩`.
+further line of a command or argument. Rows that continue a long line are
+indented. A `↳` there means that nothing is left out at the break. Without it,
+the line has one more space there. Drove spells out characters that can hide,
+move or reorder text and labels long gaps, for example `⟨U+202E⟩`,
+`⟨900 × U+2800⟩` and `⟨500 spaces⟩`.
 
 For `write_file` and `edit_file`, the prompt shows the full unified diff
 against a regular UTF-8 file of up to 256 KiB in the workspace. If Drove
@@ -85,12 +87,11 @@ grant takes priority, followed by the tool setting, its category and finally
   remote endpoints. For web pages it includes private addresses.
 - **Ask every time** requests approval even with **Allow all** or for local
   workspace reads, unless a matching grant already permits the call.
-  For **Shell commands** it also covers the interactive shell, and for
-  **Read file**, **List files** or **Search files** it covers **Explore
-  codebase**, unless you change those settings themselves. Approving
+  For **Shell commands** it also covers the interactive shell. For **Read
+  file** it also covers **Search files**, which can show lines of a file.
+  For **Read file**, **List files** or **Search files** it covers **Explore
+  codebase**. Change those settings themselves to choose otherwise. Approving
   `explore_codebase` for a directory then keeps its reads inside it.
-  **Search files** can show the contents of files too. To cover every way of
-  reading a file, set the whole **Read files** category.
 - **Ask once per shell** grants access until that interactive shell closes.
 - Press **n** to add a rule or **Enter** on a rule to edit it. Use **Tab**
   or **Shift+Tab** to choose a tool. Type a directory, exact command in the
@@ -331,7 +332,7 @@ finish before `/new`, `/clear`, `/undo` or switching conversations.
 
 In interactive `drove chat` on Linux or macOS, press **Ctrl+]** or type
 `/shell` to open Bash in the chat's working directory. It starts without
-profile or rc files and with Bash history disabled.
+profile or rc files. Bash keeps no command history, so **Up** recalls nothing.
 
 **Ctrl+]** switches between Bash and chat even while a program runs or the
 model replies. Close any open chat prompt first. Programs keep running in
@@ -376,10 +377,9 @@ The model can request two modes of `shell_execute` in this shell.
 The model cannot use a shell with a running program or a partially typed
 command. Finish it yourself first. If Drove still says that the shell is busy
 at an empty prompt, press **Enter** there. This can happen after **Tab**
-completion, after you typed and erased something right after closing a pager
-with **q**, and after any key in vi mode or in the Bash 3.2 that macOS includes.
-Both modes use the shell's current
-directory. For an existing shell, the approval
+completion, after you erase text that you typed while a command was running, and
+after any key in vi mode or in the Bash 3.2 that macOS includes.
+Both modes use the shell's current directory. For an existing shell, the approval
 shows that directory locally. Both modes reject `workdir` and `"background": true`.
 When Bash or its replacement exits, Drove stops jobs in that terminal session,
 including jobs started with `&`. A program that starts a separate session can

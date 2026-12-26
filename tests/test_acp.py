@@ -210,6 +210,18 @@ async def test_permissions(tmp_path, endpoint, choice):
         assert ("allowed_tools" in (tmp_path / "config.toml").read_text()) == (choice == "always")
 
 
+async def test_paths_the_system_rejects(tmp_path, endpoint):
+    replies, requests = endpoint
+    paths = ["~\0", "~\ud83d", "~no-such-user/x"]
+    for path in paths:
+        replies.extend([call("read_file", path=path), {"content": "ok"}])
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        for path in paths:
+            assert await c.prompt(sid, "once") == {"stopReason": "end_turn"}
+            assert requests[-1]["messages"][-1]["content"].startswith("Error: ")
+
+
 async def test_cancel_shell(tmp_path, endpoint):
     replies, _ = endpoint
     replies.append(call("shell_execute", command="echo started; touch marker; sleep 60"))

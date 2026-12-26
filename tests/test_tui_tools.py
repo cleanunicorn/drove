@@ -500,6 +500,125 @@ async def test_reads_ask_only_outside_the_working_directory(tmp_path, monkeypatc
     assert all("outside the working directory" in modal._reason for modal in shown)
 
 
+def endpoint(monkeypatch, *replies: list[dict]) -> list[dict]:
+    """Answer each request with the next of *replies*, a list of deltas; return the requests."""
+    requests: list[dict] = []
+    waiting = iter(replies)
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        deltas = next(waiting)
+        chunks = [{"choices": [{"index": 0, "delta": delta}]} for delta in deltas]
+        chunks[-1]["choices"][0]["finish_reason"] = "stop"
+        body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx.Response(200, text=body + "data: [DONE]\n\n")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(reply), **kwargs),
+    )
+    return requests
+
+
+def call_delta(name: str, arguments: str) -> dict:
+    function = {"name": name, "arguments": arguments}
+    return {"tool_calls": [{"index": 0, "id": "c1", "function": function}]}
+
+
+FILE_TOOLS = [
+    ("read_file", {}),
+    ("list_files", {}),
+    ("search_files", {}),
+    ("explore_codebase", {"question": "q"}),
+    ("write_file", {"content": "c"}),
+    ("edit_file", {"old_string": "a", "new_string": "b"}),
+]
+
+
+@pytest.mark.parametrize("mode", ["standard", "ask", "allow all"])
+@pytest.mark.parametrize("path", ["a\0b", "a\ud800b", "~\0", "~\ud800"])
+@pytest.mark.parametrize(("name", "rest"), FILE_TOOLS)
+async def test_a_path_the_system_rejects_does_not_end_the_reply(
+    tmp_path, monkeypatch, name, rest, path, mode
+):
+    app, work, _ = policy_app(tmp_path, monkeypatch)
+    app._allow_all = mode == "allow all"
+    app._access = {name: "ask"} if mode == "ask" else {}
+    shown = answering(app, monkeypatch, "allow-once")
+    call = call_delta(name, json.dumps({"path": path, **rest}))
+    requests = endpoint(monkeypatch, [call], [{"content": "Done"}])
+    async with running(app):
+        await submit(app, "go")
+        [entry] = chat_tools(app)
+    assert entry.state == "failed"
+    assert len(requests) == 2, app._last_reply_outcome
+    assert requests[1]["messages"][-1]["content"].startswith("Error: path must ")
+    # Only a change to a file asks: the other calls fail before they do anything.
+    assert len(shown) == (name in ("write_file", "edit_file") and mode != "allow all")
+    assert list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize("allow_all", [False, True])
+@pytest.mark.parametrize(
+    ("name", "arguments", "error"),
+    [
+        *(
+            (name, {"path": "~no-such-user/x", **rest}, "no home directory for ~no-such-user/x")
+            for name, rest in FILE_TOOLS
+        ),
+        (
+            "shell_execute",
+            {"command": "ls", "workdir": "~no-such-user"},
+            "no home directory for ~no-such-user",
+        ),
+        ("fetch_url", {"url": "https://x.test/\ud83d"}, "arguments must be valid Unicode"),
+    ],
+)
+async def test_a_place_that_does_not_exist_does_not_end_the_reply(
+    tmp_path, monkeypatch, name, arguments, error, allow_all
+):
+    app, _, _ = policy_app(tmp_path, monkeypatch)
+    app._allow_all = allow_all
+    answering(app, monkeypatch, "allow-once")
+    call = call_delta(name, json.dumps(arguments))
+    requests = endpoint(monkeypatch, [call], [{"content": "Done"}])
+    async with running(app):
+        await submit(app, "go")
+    assert len(requests) == 2, app._last_reply_outcome
+    assert requests[1]["messages"][-1]["content"] == f"Error: {error}"
+
+
+@pytest.mark.parametrize(
+    ("deltas", "text", "path"),
+    [
+        ([{"content": "a\ud83d"}, {"content": "\ude42 b"}], "a🙂 b", None),
+        ([{"content": "a\ud83d"}, {"content": "b\udc00"}, {"content": "\ud83d"}], "a�b��", None),
+        ([call_delta("list_files", '{"path": "\ud83d"}')], "", "�"),
+        (
+            [call_delta("list_files", '{"path": "\ud83d'), call_delta("", '\ude42"}')],
+            "",
+            "🙂",
+        ),
+    ],
+    ids=["split-text", "half-text", "half-argument", "split-argument"],
+)
+async def test_broken_characters_from_the_endpoint_do_not_break_the_chat(
+    tmp_path, monkeypatch, deltas, text, path
+):
+    app, _, _ = policy_app(tmp_path, monkeypatch)
+    done = [{"content": "Done"}]
+    requests = endpoint(monkeypatch, deltas, *([done] if path else []), done)
+    async with running(app):
+        await submit(app, "go")
+        await submit(app, "again")
+        [saved] = map(load_session, (tmp_path / "sessions").rglob("*.json"))
+    reply = requests[-1]["messages"][1]
+    assert (reply["content"] or "") == text and saved.messages[-1]["content"] == "Done"
+    if path:
+        assert json.loads(reply["tool_calls"][0]["function"]["arguments"]) == {"path": path}
+
+
 async def test_loading_another_session_revokes_its_predecessors_temporary_grants(
     tmp_path, monkeypatch
 ):

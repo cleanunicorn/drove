@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
@@ -126,6 +127,39 @@ def _parse_timings(timings: dict[str, Any]) -> dict[str, int | float]:
     return parsed
 
 
+def _whole(text: str) -> str:
+    """*text* with pairs of surrogates joined and single ones replaced.
+
+    Half a character can neither be sent back to the endpoint nor be saved.
+    """
+    if not re.search("[\ud800-\udfff]", text):
+        return text
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+class _Halves:
+    """Joins characters that an endpoint split over two chunks of the same text."""
+
+    def __init__(self) -> None:
+        self._held: dict[str | int, str] = {}
+
+    def join(self, source: str | int, text: str) -> str:
+        text = self._held.pop(source, "") + text
+        if text and "\ud800" <= text[-1] <= "\udbff":
+            self._held[source] = text[-1]
+            text = text[:-1]
+        return _whole(text)
+
+    def rest(self) -> list[dict[str, Any]]:
+        """Events for the halves that nothing completed."""
+        return [
+            {"kind": "tool_call", "index": source, "id": "", "name": "", "arguments": _whole(half)}
+            if isinstance(source, int)
+            else {"kind": source, "chunk": _whole(half)}
+            for source, half in self._held.items()
+        ]
+
+
 async def stream_chat_events(
     *,
     base_url: str,
@@ -182,6 +216,7 @@ async def stream_chat_events(
             # Some providers send [DONE] even after reporting a failure.
             finished = failed = False
             ended = tool_called = False
+            halves = _Halves()
             async for line in resp.aiter_lines():
                 if report_completion and (
                     line.startswith("error:")
@@ -254,28 +289,31 @@ async def stream_chat_events(
                     if delta.get("refusal"):
                         failed = True
                         yield {"kind": "stop_reason", "reason": "refusal"}
-                        yield {"kind": "content", "chunk": delta["refusal"]}
+                        yield {"kind": "content", "chunk": halves.join("content", delta["refusal"])}
 
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
                     if isinstance(reasoning, str) and reasoning:
-                        yield {"kind": "thinking", "chunk": reasoning}
+                        yield {"kind": "thinking", "chunk": halves.join("thinking", reasoning)}
 
                     content = delta.get("content", "")
                     if content:
-                        yield {"kind": "content", "chunk": content}
+                        yield {"kind": "content", "chunk": halves.join("content", content)}
 
                     for tc in delta.get("tool_calls", []):
                         tool_called = True
+                        index, function = tc.get("index", 0), tc.get("function", {})
                         yield {
                             "kind": "tool_call",
-                            "index": tc.get("index", 0),
-                            "id": tc.get("id", ""),
-                            "name": tc.get("function", {}).get("name", ""),
-                            "arguments": tc.get("function", {}).get("arguments", ""),
+                            "index": index,
+                            "id": _whole(str(tc.get("id") or "")),
+                            "name": _whole(function.get("name") or ""),
+                            "arguments": halves.join(index, function.get("arguments") or ""),
                         }
                 except KeyError, json.JSONDecodeError:
                     failed = True
                     continue
+            for event in halves.rest():
+                yield event
             if tool_called and not ended:
                 # The arguments may be cut off, so the call must not run.
                 raise RuntimeError(

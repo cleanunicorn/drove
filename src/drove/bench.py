@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import socket
 import statistics
 import subprocess
@@ -26,7 +27,7 @@ from drove.model_config import (
     coerce_model_config_value,
 )
 from drove.project_context import CODING_GUIDELINES
-from drove.startup_errors import diagnose_startup_failure
+from drove.startup_errors import StartupDiagnosis, match_startup_failure
 from drove.tools import TOOL_DEFINITIONS
 
 _MIB = 1024**2
@@ -140,6 +141,7 @@ class ServerTrialResult:
     error: str | None = None
     prompt_n: int | None = None
     predicted_n: int | None = None
+    startup_failure: StartupDiagnosis | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +213,8 @@ class BenchReport:
     final_score: float
     stages: tuple[BenchStageSummary, ...] = ()
     notes: tuple[str, ...] = ()
+    verification_failure: StartupDiagnosis | None = None
+    sweep_failures: dict[str, str] = field(default_factory=dict)
 
     @property
     def speedup_pct(self) -> float:
@@ -565,23 +569,33 @@ def _with_port(cmd: list[str], port: int) -> list[str]:
     return updated
 
 
-def _read_log_tail(log_file: Any) -> str:
+def _read_log_tail(fd: int) -> str:
+    # On a timeout the child may still be writing. Read a bounded snapshot
+    # without moving the shared file offset.
     try:
-        log_file.flush()
-        log_file.seek(0)
-        return str(log_file.read())
+        limit = 256 * 1024
+        start = max(0, os.fstat(fd).st_size - limit)
+        return os.pread(fd, limit, start).decode("utf-8", errors="replace")
     except OSError:
         return ""
 
 
-def _summarize_server_failure(stderr: str, returncode: int | None) -> str:
-    diag = diagnose_startup_failure(stderr)
-    if diag is not None:
-        return diag.reason
-    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
-    if lines:
-        return lines[-1]
-    return f"llama-server exited with code {returncode}"
+def _server_startup_failure(stderr: str, returncode: int | None) -> ServerTrialResult:
+    # The benchmark log is temporary. Keep actionable advice in the report,
+    # but never copy arbitrary backend output into the CLI or JSON.
+    diagnosis = match_startup_failure(stderr, local=True)
+    if diagnosis is None:
+        if returncode is None:
+            diagnosis = StartupDiagnosis(
+                "llama-server startup timed out", "Increase --bench-timeout and retry."
+            )
+        else:
+            status = f"signal {-returncode}" if returncode < 0 else f"code {returncode}"
+            diagnosis = StartupDiagnosis(
+                f"llama-server exited during startup with {status}",
+                "Run 'drove doctor' and check that llama-server can load this model.",
+            )
+    return ServerTrialResult(0.0, 0.0, diagnosis.reason, startup_failure=diagnosis)
 
 
 ServerRunnerFn = Callable[[list[str], dict[str, Any], int, float], ServerTrialResult]
@@ -601,7 +615,7 @@ def _default_server_runner(
     deadline = time.monotonic() + max(10.0, timeout_seconds)
     proc: subprocess.Popen[str] | None = None
 
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log_file:
+    with tempfile.TemporaryFile() as log_file:
         try:
             proc = subprocess.Popen(
                 run_cmd,
@@ -613,13 +627,9 @@ def _default_server_runner(
                 # 1. Wait until llama-server finishes loading model, mmproj, KV, and MoE cache.
                 while True:
                     rc = proc.poll()
-                    if rc is not None:
-                        return ServerTrialResult(
-                            0.0, 0.0, _summarize_server_failure(_read_log_tail(log_file), rc)
-                        )
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return ServerTrialResult(0.0, 0.0, "llama-server startup timed out")
+                    if rc is not None or remaining <= 0:
+                        return _server_startup_failure(_read_log_tail(log_file.fileno()), rc)
                     try:
                         resp = client.get(f"{base_url}/health", timeout=min(2.0, remaining))
                         if resp.status_code == 200:
@@ -680,6 +690,14 @@ def _default_server_runner(
                     predicted_n=predicted_n,
                 )
         except OSError as exc:
+            if proc is None:
+                reason = os.strerror(exc.errno) if exc.errno is not None else type(exc).__name__
+                diagnosis = StartupDiagnosis(
+                    f"could not launch llama-server ({reason})",
+                    "Check the selected runtime's executable. For a managed build, run "
+                    "'drove runtime doctor'. For a system build, check llama_server_bin.",
+                )
+                return ServerTrialResult(0.0, 0.0, diagnosis.reason, startup_failure=diagnosis)
             return ServerTrialResult(0.0, 0.0, str(exc))
         finally:
             if proc is not None and proc.poll() is None:
@@ -891,8 +909,10 @@ class _BenchmarkRun:
     working: dict[str, Any]
     locked: set[str]
     notes: list[str] = field(default_factory=list)
+    sweep_failures: dict[str, str] = field(default_factory=dict)
     stages: list[BenchStageSummary] = field(default_factory=list)
     reasons: dict[str, str] = field(default_factory=dict)
+    verification_failure: StartupDiagnosis | None = None
     _cache: dict[tuple[str, ...], ServerTrialResult] = field(default_factory=dict)
 
     @property
@@ -936,6 +956,11 @@ class _BenchmarkRun:
     def notify(self, msg: str) -> None:
         if self.progress_cb is not None:
             self.progress_cb(msg)
+
+    def skip_sweep(self, baseline: BenchTrial) -> None:
+        """Record a failed baseline under the same group ID used by successful trials."""
+        assert baseline.error is not None
+        self.sweep_failures[baseline.stage] = baseline.error
 
     def server_point(
         self,
@@ -1026,7 +1051,7 @@ def _sweep_moe(run: _BenchmarkRun) -> None:
             )
         )
         if idx == 0 and res.error is not None:
-            run.notes.append(f"MoE cutoff sweep skipped ({res.error}).")
+            run.skip_sweep(trials[0])
             return
         if res.error is not None and cut < base_cut:
             # Fewer CPU-offloaded blocks require more VRAM; smaller cutoffs will also OOM.
@@ -1148,7 +1173,7 @@ def _sweep_load(run: _BenchmarkRun) -> None:
             )
         )
         if idx == 0 and res.error is not None:
-            run.notes.append(f"Load-mode sweep skipped ({res.error}).")
+            run.skip_sweep(trials[0])
             return
         if sc > trials[winner_idx].score * (1.0 + MIN_RELATIVE_GAIN):
             winner_idx = idx
@@ -1281,7 +1306,7 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
             )
         )
         if idx == 0 and res.error is not None:
-            run.notes.append(f"KV/Flash-Attention sweep skipped ({res.error}).")
+            run.skip_sweep(trials[0])
             return
         if sc > trials[winner_idx].score * (1.0 + MIN_RELATIVE_GAIN):
             winner_idx = idx
@@ -1413,7 +1438,7 @@ def _sweep_batch(run: _BenchmarkRun) -> None:
     sweep = _ScoredSweep(run, "batch", ("batch_size", "ubatch_size"))
     baseline = sweep.measure()
     if baseline.error:
-        run.notes.append(f"Batch-size sweep skipped ({baseline.error}).")
+        run.skip_sweep(baseline)
         return
     if "ubatch_size" not in run.locked:
         for ub in ub_pool:
@@ -1433,7 +1458,7 @@ def _sweep_threads(run: _BenchmarkRun) -> None:
     sweep = _ScoredSweep(run, "threads", keys)
     baseline = sweep.measure()
     if baseline.error:
-        run.notes.append(f"Thread sweep skipped ({baseline.error}).")
+        run.skip_sweep(baseline)
         return
 
     cur_t = int(run.working.get("threads") or run.hw.perf_cores or 4)
@@ -1539,9 +1564,7 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
         return res.error is None
 
     if not measure(best):
-        run.notes.append(
-            f"MoE cache baseline failed at ctx_size={run.effective_ctx} ({trials[0].error})."
-        )
+        run.skip_sweep(trials[0])
         return
 
     # Static partial offload and dynamic caching use mutually exclusive placement flags.
@@ -1632,6 +1655,7 @@ def _measure_end_to_end(run: _BenchmarkRun, cfg: Mapping[str, Any]) -> tuple[flo
     """Measure an independent sample, outside the exploration cache."""
     res = run.server_point(cfg, verify=True)
     if res.error or res.pp_tps <= 0 or res.tg_tps <= 0:
+        run.verification_failure = res.startup_failure
         run.notes.append(
             f"End-to-end llama-server verification failed: {res.error or 'incomplete timings'}"
         )
@@ -1702,6 +1726,7 @@ def benchmark_model_settings(
     available_ram_bytes: int | None = None,
     runner: ServerRunnerFn | None = None,
     progress_cb: Callable[[str], None] | None = None,
+    drove_command: str = "drove",
 ) -> BenchReport:
     """Empirically test parameter candidates directly on ``llama-server``.
 
@@ -1747,6 +1772,13 @@ def benchmark_model_settings(
         _SWEEPS[name](run)
         if len(run.stages) > before and not run.stages[-1].compared:
             run.notes.append(f"{name}: no successful alternative to compare with the baseline.")
+    # Several groups can share a cached baseline. Keep per-group failures in JSON,
+    # but report each cause once even if fresh verification succeeds.
+    failed_groups: dict[str, list[str]] = {}
+    for group, reason in run.sweep_failures.items():
+        failed_groups.setdefault(reason, []).append(group)
+    for reason, skipped in failed_groups.items():
+        run.notes.append(f"Skipped {', '.join(skipped)} ({reason}).")
     if not any(stage.compared for stage in run.stages):
         run.notes.append(
             "No requested sweep compared a baseline with a successful alternative. "
@@ -1785,4 +1817,10 @@ def benchmark_model_settings(
         final_score=final_sc_f,
         stages=tuple(run.stages),
         notes=tuple(run.notes),
+        sweep_failures=run.sweep_failures,
+        verification_failure=(
+            run.verification_failure.for_model(model_name, drove_command=drove_command)
+            if run.verification_failure
+            else None
+        ),
     )

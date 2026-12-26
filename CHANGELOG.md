@@ -11,6 +11,9 @@
 
 - Fixed CUDA runtime builds that failed to find `nvcc` when the toolkit was
   installed in `/usr/local/cuda` or a configured location outside `PATH`.
+- Drove now identifies unsupported vision projectors when a model fails to
+  start. `drove tune --bench` reports the startup cause and a suggested fix
+  when verification fails.
 
 ## v0.59.0 (2026-12-25)
 

@@ -261,6 +261,7 @@ func (c *Composer) vertical(older, selecting, queued bool) Action {
 		c.setDraft(c.history[len(c.history)-c.back])
 		c.layout(c.width)
 		c.move(c.points[c.pointAt(0, c.width)].offset, false)
+		return Action{tip: "recall"}
 	} else if c.back > 0 {
 		c.back--
 		if c.back == 0 {
@@ -268,6 +269,7 @@ func (c *Composer) vertical(older, selecting, queued bool) Action {
 			c.saved = ""
 		} else {
 			c.setDraft(c.history[len(c.history)-c.back])
+			return Action{tip: "recall"}
 		}
 	}
 	return Action{}
@@ -471,7 +473,10 @@ func (c *Composer) accept(tab bool) Action {
 	if c.Completing() {
 		item := c.items[c.highlight]
 		if c.mentioning {
-			return c.insertPath(item.Name)
+			if a := c.insertPath(item.Name); a.Kind != "" {
+				return a
+			}
+			return Action{tip: "mention"}
 		}
 		lower := strings.ToLower(c.text)
 		exact := item.Name == lower || (slices.Contains(item.Aliases, lower) &&

@@ -15,6 +15,8 @@ const protocolVersion = 2
 type Action struct {
 	Kind, Value, ID string
 	Values          []string
+	// Local only. An action can both use a feature and request data (e.g. files).
+	tip string
 }
 
 type Entry struct {
@@ -69,6 +71,8 @@ type Frame struct {
 	Model, Cwd, Theme, Reasoning            string
 	Status, Activity, Phase, Hint, Thinking string
 	Busy, ShowPane, Follow, Tools           bool
+	TrackTips                               bool
+	TipID                                   string
 	Elapsed, Quiet, Pulse, Start            int
 	Stream                                  *requestStream
 	Pane                                    PaneState

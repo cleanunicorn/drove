@@ -150,6 +150,12 @@ Markdown using Glamour. Python handles the endpoint, model requests, command
 dispatch, tools, grants, snapshots, history and session persistence.
 The Go client needs no listening port. Launch it through `drove chat`.
 
+The client acknowledges visible tips and reports local actions such as opening
+the palette by feature name over the same socket. Python tracks the three uses
+needed to retire each tip. With older standalone clients, Python skips tips
+for actions those clients cannot report. Run `make install-go-chat` to refresh
+a standalone build.
+
 An invalid override or incompatible client produces a CLI error. Rebuild
 the client with `make install-go-chat` or clear `DROVE_CHAT_BIN`. If the
 terminal disconnects, the controller ends the turn without replaying work.

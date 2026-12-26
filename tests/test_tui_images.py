@@ -300,6 +300,10 @@ async def test_queued_images_pause_the_queue_when_the_model_lacks_vision(
         assert frame["Activity"] == "Queue paused"
         assert "1 queued (paused)" in frame["Status"]
         assert notes(chat)[-1].startswith("Queue paused: m does not list the vision capability")
+        for _ in range(3):
+            await chat.handle({"Kind": "resume"})
+            assert chat._queue_paused
+        assert "resume" not in chat._tips.uses
     assert len(sent) == 1
 
 

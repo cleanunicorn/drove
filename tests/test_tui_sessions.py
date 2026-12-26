@@ -145,6 +145,8 @@ async def test_title_uses_active_model_and_saves_only_the_name(
         assert {"/tips", "/title"} <= command_names
         await submit(chat, "/title")
         assert "Conversation: Release plan" in chat._details_text()
+        assert chat._tips.uses["title"] == 1
+        assert "rename" not in chat._tips.uses
         assert chat._history == before
         assert chat._last_usage == {"total_tokens": 123}
         assert not chat.is_generating
@@ -458,6 +460,35 @@ async def test_picker_rename_of_the_open_conversation_survives_the_next_save(
     saved = latest_session(tmp_path, "m")
     assert saved is not None and saved.name == "Picked name"
     assert updated <= saved.updated_at
+
+
+async def test_rename_tip_counts_changes_across_commands_and_picker(tmp_path, project):
+    async with open_chat(tmp_path, seed="first question") as chat:
+        await submit(chat, "/rename Original")
+        await submit(chat, "/rename Original")
+        assert chat._tips.uses["rename"] == 1
+        await submit(chat, "/fork")
+        dialog = await open_dialog(chat, "/sessions", "sessions")
+        rows = {row["Disabled"]: row["ID"] for row in dialog["Rows"]}
+
+        async def rename(active, name):
+            await chat.handle(
+                {
+                    "Kind": "session-rename",
+                    "ID": dialog["ID"],
+                    "Value": rows[active],
+                    "Values": [name],
+                }
+            )
+
+        await rename(True, "Current")
+        await rename(True, "Current")
+        with patch("drove.tui.go_dialogs.save_session", side_effect=OSError):
+            await rename(False, "Previous")
+        assert chat._tips.uses["rename"] == 2
+        await rename(False, "Previous")
+        assert chat._tips.uses["rename"] == 3
+        await answer(chat, dialog, "")
 
 
 async def test_fork_continues_in_a_copy_and_leaves_the_original(

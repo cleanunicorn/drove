@@ -159,9 +159,14 @@ func batchBar(millis, longest int) string {
 	return strings.Repeat("█", filled) + strings.Repeat("░", batchBarWidth-filled)
 }
 
-func (t *Transcript) Follow() {
+func (t *Transcript) Follow() Action {
+	back := t.back
 	t.top = t.end()
 	t.back, t.unseen = false, false
+	if back {
+		return Action{tip: "follow"}
+	}
+	return Action{}
 }
 func (t *Transcript) end() int { return max(0, len(t.lines)-t.height) }
 func (t *Transcript) scroll(top int) {
@@ -347,9 +352,9 @@ func (t *Transcript) layout() {
 	if t.Focused() && t.target(t.focus) == nil {
 		t.focus = transcriptPart{}
 	}
-	if t.back {
-		t.scroll(t.top)
-	} else {
+	// Hiding a tip can expose the last line without the reader scrolling.
+	// Keep their position until they scroll or it no longer fits.
+	if !t.back || t.top > t.end() {
 		t.Follow()
 	}
 }
@@ -381,6 +386,9 @@ func (t *Transcript) toggle(i int) Action {
 	t.overrides[e.ID] = !t.expanded(e)
 	t.dirty = true
 	t.reveal(transcriptPart{e.ID, !isTool(e) && !isBatch(e)})
+	if isTool(e) {
+		return Action{tip: "tool-detail"}
+	}
 	return Action{}
 }
 
@@ -413,6 +421,7 @@ func (t *Transcript) move(direction int, failures bool) Action {
 		return Action{}
 	}
 	item := targets[index]
+	previous, top := t.focus, t.top
 	t.focus = item.transcriptPart
 	if failures {
 		t.unfold(t.entries[item.index])
@@ -422,10 +431,13 @@ func (t *Transcript) move(direction int, failures bool) Action {
 	if item.row < t.top || item.row >= t.top+t.height {
 		t.scroll(item.row)
 	}
+	if failures && (t.focus != previous || t.top != top) {
+		return Action{tip: "failure"}
+	}
 	return Action{}
 }
 
-func (t *Transcript) jump(older bool) {
+func (t *Transcript) jump(older bool) Action {
 	prev := -1
 	for _, item := range t.targets {
 		if t.entries[item.index].Role != "user" {
@@ -435,15 +447,20 @@ func (t *Transcript) jump(older bool) {
 			prev = item.row
 		}
 		if !older && item.row > t.top {
+			if t.top == t.end() {
+				break
+			}
 			t.scroll(item.row)
-			return
+			return Action{tip: "jump"}
 		}
 	}
 	if !older {
 		t.Follow()
 	} else if prev >= 0 {
 		t.scroll(prev)
+		return Action{tip: "jump"}
 	}
+	return Action{}
 }
 
 func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
@@ -455,9 +472,13 @@ func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
 		return true, t.pickerKey(k)
 	}
 	if k.Type == tea.KeyCtrlF {
+		open := t.find.open
 		t.focus = transcriptPart{}
 		t.find.start()
 		t.search(0, true)
+		if !open {
+			return true, Action{tip: "find"}
+		}
 		return true, Action{}
 	}
 	if t.find.open {
@@ -465,7 +486,7 @@ func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
 	}
 	switch {
 	case k.Type == tea.KeyCtrlEnd:
-		t.Follow()
+		return true, t.Follow()
 	case k.Type == tea.KeyCtrlHome:
 		t.scroll(0)
 	case k.Type == tea.KeyPgUp:
@@ -473,7 +494,7 @@ func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
 	case k.Type == tea.KeyPgDown:
 		t.scroll(t.top + max(1, t.height-1))
 	case k.Alt && (k.Type == tea.KeyUp || k.Type == tea.KeyDown):
-		t.jump(k.Type == tea.KeyUp)
+		return true, t.jump(k.Type == tea.KeyUp)
 	case k.Alt && (k.Type == tea.KeyLeft || k.Type == tea.KeyRight):
 		if k.Type == tea.KeyLeft {
 			return true, t.move(-1, true)
@@ -497,7 +518,7 @@ func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
 		case tea.KeyHome:
 			t.scroll(0)
 		case tea.KeyEnd:
-			t.Follow()
+			return true, t.Follow()
 		case tea.KeyEnter, tea.KeySpace:
 			if item.thinking || isTool(e) || isBatch(e) || e.Role == "queue" {
 				return true, t.toggle(item.index)
@@ -513,6 +534,7 @@ func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
 			if len(t.blocks) == 0 {
 				return true, Action{Kind: "toast", Value: "This message has no code blocks."}
 			}
+			return true, Action{tip: "code"}
 		default:
 			return false, Action{}
 		}

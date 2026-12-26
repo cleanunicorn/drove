@@ -134,7 +134,7 @@ func (t *Transcript) findKey(k tea.KeyMsg) Action {
 	case tea.KeyPgDown:
 		t.scroll(t.top + max(1, t.height-1))
 	case tea.KeyCtrlEnd:
-		t.Follow()
+		return t.Follow()
 	default:
 		if f.replace && (k.Type == tea.KeyRunes || k.Type == tea.KeySpace || k.Type == tea.KeyBackspace || k.Type == tea.KeyDelete) {
 			f.input.Reset()

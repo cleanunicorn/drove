@@ -62,6 +62,7 @@ type client struct {
 	hovered        hover
 	notice, copied string
 	toastID        int
+	tipShown       bool
 	quitting       bool
 }
 
@@ -132,6 +133,9 @@ func (m *client) apply(f Frame) tea.Cmd {
 	}
 	if !f.ShowPane {
 		m.resizing = false
+	}
+	if f.TipID != m.frame.TipID {
+		m.tipShown = false
 	}
 	m.frame = f
 	m.panel.Set(f.Dialog)
@@ -237,12 +241,25 @@ func (m *client) apply(f Frame) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// Only send the feature name, never a draft, search query or file path.
+func (m *client) tipUse(name string) tea.Cmd {
+	if name == "" || !m.frame.TrackTips {
+		return nil
+	}
+	return m.send(Action{Kind: "tip-use", Value: name})
+}
+
 func (m *client) dispatch(a Action) tea.Cmd {
+	if quit := m.tipUse(a.tip); quit != nil {
+		return quit
+	}
 	switch a.Kind {
 	case "":
 		return nil
 	case "palette":
-		m.openMenu()
+		if m.openMenu() {
+			return m.tipUse("palette")
+		}
 		return nil
 	case "prepare":
 		if m.paste.active() || m.frame.Dialog != nil || m.transcript.Capturing() {
@@ -251,14 +268,22 @@ func (m *client) dispatch(a Action) tea.Cmd {
 		return m.dispatch(m.chooseItem(a))
 	case "open-page":
 		// The side pane links straight to a palette page such as Checkpoints.
-		m.openMenu()
-		if m.menu.current() == nil {
+		if !m.openMenu() {
 			return nil
 		}
 		return m.dispatch(m.subMenu(a.Value))
 	case "palette-clipboard":
 		return m.menuClipboard()
-	case "timer-start", "timer-toggle", "timer-clear", "stopwatch-start", "stopwatch-toggle", "stopwatch-clear":
+	case "timer-start":
+		previous := m.clocks.timer.ID()
+		cmd := m.clocks.Action(a.Kind, a.Value)
+		if m.clocks.timer.ID() != previous {
+			return tea.Batch(cmd, m.tipUse("timer"))
+		}
+		return cmd
+	case "stopwatch-start":
+		return tea.Batch(m.clocks.Action(a.Kind, a.Value), m.tipUse("stopwatch"))
+	case "timer-toggle", "timer-clear", "stopwatch-toggle", "stopwatch-clear":
 		return m.clocks.Action(a.Kind, a.Value)
 	case "preview":
 		m.preview = a.Value
@@ -270,9 +295,8 @@ func (m *client) dispatch(a Action) tea.Cmd {
 		m.transcript.Blur()
 		return nil
 	case "follow":
-		m.transcript.Follow()
 		m.transcript.Blur()
-		return nil
+		return m.dispatch(m.transcript.Follow())
 	case "failure":
 		_, result := m.transcript.Key(tea.KeyMsg{Type: tea.KeyLeft, Alt: true})
 		return m.dispatch(result)
@@ -316,6 +340,10 @@ func (m *client) dispatch(a Action) tea.Cmd {
 		m.transcript.Blur()
 		m.notice = ""
 	}
+	return m.send(a)
+}
+
+func (m *client) send(a Action) tea.Cmd {
 	if m.writer != nil {
 		// All sends are serialized by Update so a fast Enter/Escape pair retains order.
 		if err := m.writer.Encode(a); err != nil {
@@ -424,48 +452,61 @@ func (m *client) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Discard any keys still queued while Bubble Tea processes the quit.
 		return m, nil
 	}
+	cmd := m.handle(msg)
+	// A local action can reveal an offered tip without a new frame. Only
+	// acknowledge it once, even if the palette opens and closes repeatedly.
+	if !m.tipShown && m.frame.TipID != "" && m.err == nil && m.tipVisible() {
+		if quit := m.send(Action{Kind: "tip-shown", Value: m.frame.TipID}); quit != nil {
+			return m, quit
+		}
+		m.tipShown = true
+	}
+	return m, cmd
+}
+
+func (m *client) handle(msg tea.Msg) tea.Cmd {
 	switch v := msg.(type) {
 	case Frame:
-		return m, m.apply(v)
+		return m.apply(v)
 	case failure:
 		m.err = v.err
-		return m, tea.Quit
+		return tea.Quit
 	case tea.WindowSizeMsg:
 		m.hovered = ""
 		m.resizing = false
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
-		return m, m.dispatch(Action{Kind: "resize", Value: fmt.Sprintf("%dx%d", m.width, m.height)})
+		return m.dispatch(Action{Kind: "resize", Value: fmt.Sprintf("%dx%d", m.width, m.height)})
 	case nextPose:
-		return m, m.advanceLogo(int(v))
+		return m.advanceLogo(int(v))
 	case spinnerTick:
-		return m, m.spinner.Tick(v, m.frame, m.quitting)
+		return m.spinner.Tick(v, m.frame, m.quitting)
 	case clockNotice:
 		m.refreshMenu()
-		return m, m.toast(string(v))
+		return m.toast(string(v))
 	case dismissToast:
 		if m.toastID == int(v) {
 			m.notice = ""
 		}
 	case pasted:
-		return m, m.clipboardResult(string(v))
+		return m.clipboardResult(string(v))
 	case menuPasted:
-		return m, m.menuClipboardResult(v)
+		return m.menuClipboardResult(v)
 	case tea.KeyMsg:
 		m.hovered = ""
 		if !m.quitting && m.frame.Version != 0 {
-			return m, m.dispatch(m.key(v))
+			return m.dispatch(m.key(v))
 		}
 	case hover:
 		m.hovered = v
 	case tea.MouseMsg:
 		m.hovered = ""
 		if !m.quitting && m.frame.Version != 0 {
-			return m, m.dispatch(m.mouse(v))
+			return m.dispatch(m.mouse(v))
 		}
 	default:
-		return m, m.clocks.Update(msg)
+		return m.clocks.Update(msg)
 	}
-	return m, nil
+	return nil
 }
 
 const (
@@ -539,7 +580,7 @@ func (o *mouseModeOutput) Write(p []byte) (int, error) {
 
 func run(conn io.ReadWriter) error {
 	m := &client{reader: json.NewDecoder(conn), writer: json.NewEncoder(conn)}
-	if err := m.writer.Encode(Action{Kind: "ready", Value: fmt.Sprint(protocolVersion), Values: []string{"terminal"}}); err != nil {
+	if err := m.writer.Encode(Action{Kind: "ready", Value: fmt.Sprint(protocolVersion), Values: []string{"terminal", "tip-use"}}); err != nil {
 		return err
 	}
 	for !m.quitting {

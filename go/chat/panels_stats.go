@@ -124,13 +124,16 @@ func (v *sidePane) Toggle(id string) {
 	v.collapsed[id] = !v.collapsed[id]
 }
 
-func (v *sidePane) SetAllCollapsed(collapsed bool) {
+func (v *sidePane) SetAllCollapsed(collapsed bool) bool {
+	changed := false
 	if v.collapsed == nil {
 		v.collapsed = map[string]bool{}
 	}
 	for _, section := range paneSections {
+		changed = changed || v.collapsed[section.id] != collapsed
 		v.collapsed[section.id] = collapsed
 	}
+	return changed
 }
 
 func (v *sidePane) Click(localY int) (bool, Action) {
@@ -145,7 +148,7 @@ func (v *sidePane) Click(localY int) (bool, Action) {
 		switch hit.kind {
 		case "section":
 			v.Toggle(hit.target)
-			return true, Action{}
+			return true, Action{tip: "sections"}
 		case "action":
 			return true, hit.action
 		}

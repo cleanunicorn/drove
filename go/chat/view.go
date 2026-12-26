@@ -113,7 +113,7 @@ func (m *client) tooltip(name string) string {
 	case "stop":
 		return "Stop reply · Esc"
 	case "dismiss":
-		return "Dismiss this tip"
+		return "Skip this tip · /tips off hides all tips"
 	case "diff":
 		return "Review changes in the workspace"
 	case "plan":
@@ -515,6 +515,19 @@ func (m *client) activity(y int, p Palette) string {
 	return status
 }
 
+func (m *client) tipVisible() bool {
+	return m.frame.Hint != "" && m.width >= 20 && m.height >= 8 && !m.compact &&
+		m.notice == "" && !m.composer.Completing() && !m.transcript.Capturing() &&
+		m.menu.current() == nil && m.frame.Dialog == nil && m.terminalID == "" && !m.quitting
+}
+
+func (m *client) tip(x, y, width int, p Palette) string {
+	label := tint(p.Accent, "Tip  ") + tint(p.Muted, m.frame.Hint)
+	room := max(0, width-2)
+	return fit(ansi.Truncate(label, room, "…"), room+1) +
+		m.button("dismiss", "×", x+room+1, y, Action{Kind: "dismiss", ID: m.frame.TipID}, p)
+}
+
 func (m *client) guidance(y int, p Palette) string {
 	if m.notice != "" {
 		return tint(p.Warn, " "+m.notice)
@@ -525,12 +538,9 @@ func (m *client) guidance(y int, p Palette) string {
 	if m.compact {
 		return ""
 	}
-	if hint := m.frame.Hint; hint != "" {
-		x := max(0, m.width-2)
-		return fit(tint(p.Muted, " "+hint), x) + m.button("dismiss", "×", x, y, Action{Kind: "dismiss"}, p)
-	}
+	row := ""
 	if m.frame.ShowPane && m.width >= 120 && m.height >= 24 && !m.frame.Busy && m.frame.Pane.Messages > 0 {
-		row := " "
+		row = " "
 		for _, b := range []struct {
 			name, label string
 			a           Action
@@ -546,21 +556,33 @@ func (m *client) guidance(y int, p Palette) string {
 				b.name == "failure" && m.frame.Pane.ToolStats.Failed == 0 {
 				continue
 			}
-			row += m.button(b.name, b.label, ansi.StringWidth(row), y, b.a, p) + "    "
+			spacing := "    "
+			if m.frame.Hint != "" {
+				// Keep room for the tip even when every shortcut is available.
+				b.label, _, _ = strings.Cut(b.label, "  ")
+				spacing = "  "
+			}
+			row += m.button(b.name, b.label, ansi.StringWidth(row), y, b.a, p) + spacing
 		}
-		return row
 	}
-	return ""
+	if m.tipVisible() {
+		x := max(1, ansi.StringWidth(row))
+		// The last column is outside Send and Stop if a second click
+		// arrives after skipping the final tip removes this row.
+		return fit(row, x) + m.tip(x, y, m.width-x, p)
+	}
+	return row
 }
 
-func (m *client) welcome(width, height, y int, p Palette) string {
+func (m *client) welcome(width, height, y int, p Palette, showTip bool) string {
 	lines := make([]string, height)
 	info := []string{tint(p.Accent, "drove chat"), panelLine(m.frame.Model + "  ·  " + m.frame.Cwd),
 		tint(p.Muted, "Ask a question, edit files, or run commands."), "", ""}
-	if height >= 15 && m.logo != nil {
+	if height >= 17 && m.logo != nil {
 		info = append(append(m.logoRows(width), ""), info...)
 	}
-	start := max(0, (height-len(info))/2)
+	// Keep the artwork and buttons still when a dialog hides the tip.
+	start := max(0, (height-len(info)-2)/2)
 	for i, s := range info {
 		if start+i >= height {
 			break
@@ -574,6 +596,11 @@ func (m *client) welcome(width, height, y int, p Palette) string {
 			s = strings.Repeat(" ", max(0, (width-ansi.StringWidth(s))/2)) + s
 		}
 		lines[start+i] = fit(s, width)
+	}
+	if i := start + len(info) + 1; showTip && i < height {
+		w := min(width, ansi.StringWidth(m.frame.Hint)+7)
+		x := (width - w) / 2
+		lines[i] = strings.Repeat(" ", x) + m.tip(x, y+i, w, p)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -640,7 +667,10 @@ func (m *client) View() string {
 			top++
 		}
 	}
-	if h >= 8 && (m.notice != "" || f.Dialog == nil || !f.Dialog.Inline) {
+	// Give the tip its own place on the welcome screen. Once a conversation
+	// starts, keep it under the composer, outside the scrolling transcript.
+	welcomeTip := len(m.entries) == 0 && h >= 24 && m.tipVisible()
+	if !welcomeTip && h >= 8 && (m.notice != "" || f.Dialog == nil || !f.Dialog.Inline) {
 		if line := m.guidance(bottom-1, p); line != "" {
 			bottom--
 			rows[bottom] = line
@@ -712,7 +742,7 @@ func (m *client) View() string {
 			body = m.transcript.View(width, height, p)
 		}
 		if len(m.entries) == 0 && !m.transcript.Capturing() {
-			body = m.welcome(width, height, top, p)
+			body = m.welcome(width, height, top, p, welcomeTip)
 		} else {
 			m.regions = append(m.regions, region{"transcript", 0, top, width, height, Action{}})
 		}

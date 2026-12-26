@@ -135,6 +135,7 @@ async def _drive(
             raise ClientError("Incompatible Go chat client. Rebuild with make install-go-chat.")
         capabilities = hello.get("Values")
         chat.shell.supported = isinstance(capabilities, list) and "terminal" in capabilities
+        chat.client_tips = isinstance(capabilities, list) and "tip-use" in capabilities
 
     result: str | None = None
 

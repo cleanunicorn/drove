@@ -1,9 +1,13 @@
 # Managed llama.cpp runtimes
 
+[Docs](./README.md) / Managed llama.cpp runtimes
+
 Drove can build its own llama-server when the system has none, or keep a
 specialized build for one model. It ships pinned build recipes and the
 [Clef-2](./clef.md) patch. The first install fetches source and compiles locally.
-Serving never downloads, compiles or updates a runtime.
+Serving never downloads, compiles or updates a runtime. See the
+[`drove runtime` reference](./commands/runtime.md) for all subcommands, build
+options and profile defaults.
 
 ## First install
 
@@ -17,7 +21,7 @@ fetching source and compiling. Prebuilt servers need no compiler. Use
 `drove runtime doctor` to verify already installed builds.
 
 ```bash
-drove runtime install --backend cpu --jobs 4
+drove runtime install default --backend cpu --jobs 4
 drove runtime list
 drove runtime doctor
 ```

@@ -7,6 +7,15 @@
 - Added llama.cpp build tool checks to `drove doctor` and managed source
   installs, with setup instructions for missing compilers.
 
+### Changed
+
+- Added [dedicated command guides](docs/cli.md) and linked them from the
+  [README](README.md#commands), with examples, options and subcommand behavior.
+- Added `make docs-update` and `make docs-check` to keep the
+  [CLI help page](docs/cli-help.md) and command guides in sync with Drove.
+  The checks catch outdated argument and option defaults in the guides
+  even after regenerating help.
+
 ### Fixed
 
 - Fixed CUDA runtime builds that failed to find `nvcc` when the toolkit was

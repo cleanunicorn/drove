@@ -7,15 +7,21 @@ The CLI and TUI use the same configuration and model store as the proxy.
 
 ## Request flow
 
+[`drove serve`](./commands/server.md) uses the Go streaming proxy by default.
+It asks the Python server manager to prepare the model over a private Unix
+socket, streams the request and response directly to and from the backend,
+then releases the model for idle eviction. With `--proxy python`, FastAPI
+and httpx handle the same flow in the manager's process.
+
 ```text
-Client → FastAPI proxy (drove port)
+Client → Drove proxy (Go or Python)
            → ServerManager.ensure_running(model)
                → if not running: spawn backend subprocess
                    (GGUF → llama-server, .mlx → python -m drove.workers.mlx_worker,
                     ONNX speech-to-text → python -m drove.workers.asr,
                     .tts text-to-speech → uv run --python 3.12 … workers/tts_runtime/worker.py)
                → wait for backend /health
-           → httpx reverse proxy → backend port
+           → forward request to backend and relay response
            → reset inactivity timer
 ```
 
@@ -71,8 +77,9 @@ client overrides, and recovery after a disconnect.
   runs under `uv run --no-project --python 3.12 --with-requirements <engine>.txt`. uv builds
   and caches one environment per engine on first start; drove's own environment is untouched.
   The worker runs in its own process group so the whole tree is stopped on idle shutdown.
-- Every backend shares the same health check, idle timeout, LRU eviction, and memory
-  budget. Only llama-server models use the prompt (KV) cache.
+- Every backend shares the same health check, idle timeout, LRU eviction and memory
+  budget. Drove can persist [prompt caches](./configuration.md#prompt-cache)
+  for llama-server and MLX models.
 - `drove` keeps request-path behavior transparent by forwarding requests directly.
 - After inactivity timeout, the backend process is terminated to release resources.
 - Backend stdout is discarded; stderr is drained continuously into a bounded 256 KB tail that

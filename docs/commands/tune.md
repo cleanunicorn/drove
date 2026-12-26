@@ -1,0 +1,214 @@
+# `drove tune`
+
+[Docs](../README.md) / [CLI reference](../cli.md) / Tune
+
+Preview settings for the current host or an installed model. The plan shows
+the current value, recommendation and reason for each change. **Add
+`--apply` to save the plan.** Use [`drove doctor`](./doctor.md) to check
+the detected hardware first.
+
+[Host defaults](#host-defaults) · [Model settings](#model-settings) ·
+[Hardware overrides](#plan-for-another-machine) · [Benchmarks](#benchmark-a-gguf-model)
+
+```text
+drove tune [OPTIONS] [MODEL]
+drove tune --all [OPTIONS]
+```
+
+| Invocation | What Drove plans | What `--apply` writes |
+| --- | --- | --- |
+| `drove tune` | Host defaults for Linux or Apple Silicon | The selected `config.toml` |
+| `drove tune MODEL` | Settings for one local model | The model's sidecar, a TOML file alongside its weights |
+| `drove tune --all` | A separate plan for each GGUF, Clef and MLX model, skipping speech models | Each affected model's sidecar |
+
+Replace `qwen` with a name from [`drove models list`](./models.md#drove-models-list).
+
+```bash
+drove tune
+drove tune --apply
+drove tune qwen --profile coding
+drove tune qwen --profile coding --apply
+drove models config qwen
+drove tune --all --profile throughput
+```
+
+## Host defaults
+
+With no `MODEL` or `--all`, the plan enables `auto_tune`, sets
+`[llama_server]` defaults such as threads and batch sizes, and recommends
+how many models to keep loaded. If several models can share a weight
+budget, Drove sets `max_loaded_models = 0` and uses `max_memory` to limit
+residency. Otherwise it restores the single-model defaults
+(`max_loaded_models = 1`, `max_memory = "0"`), replacing any earlier budget.
+See [resource limits](../operations.md#set-a-resource-budget).
+
+- `--keep-loaded` adds `idle_timeout_seconds = 0` to the host plan. Models
+  can still be evicted to meet resource limits. This option requires host
+  mode. Omitting it leaves the timeout unchanged.
+- `--kv-quant` requests 8-bit key and value caches. In host mode it sets
+  `llama_server.cache_type_k` and `llama_server.cache_type_v` to `q8_0`.
+  You can also use it with a model or `--all`.
+
+The host command writes settings one key at a time. Use the root
+[`--config PATH`](./config.md) option before `tune` to select a different
+file. If a write fails, check the list of keys already applied, fix the
+error and rerun the command.
+
+## Model settings
+
+Choose a single `MODEL` or `--all`. In batch mode Drove continues past
+individual model errors and exits with an error at the end if any failed.
+Successful writes remain in place.
+
+- **GGUF** — Drove checks architecture, shards, vision projectors (`mmproj`),
+  lookup tables (`ple`), draft models and the selected `llama-server`'s
+  capabilities. It estimates a context size when one is unset and can
+  recommend GPU placement, cache settings and speculative decoding.
+  With `--kv-quant`, it skips V-cache quantization if Flash Attention is off.
+- **MLX** — Drove uses weight size, context metadata and the Apple Silicon
+  memory budget. `--kv-quant` requests `mlx_kv_bits = 8`. A separate draft
+  model disables MLX cache quantization.
+- **Clef** — Drove checks free memory visible to the patched backbone and
+  recommends fitting GPU layers at launch or running on CPU. It preserves
+  the full-batch context. The `--profile`, `--fix` and `--kv-quant` options do not
+  affect [Clef placement](../clef.md#tune-gpu-and-cpu-placement).
+
+| Model option | How to use it |
+| --- | --- |
+| `--profile NAME` | Choose `coding` for one long session, `chat` for shorter exchanges, `throughput` for concurrent requests or `auto` for the general plan. Defaults to the saved [workload profile](../models.md#workload-profiles) or `auto`. |
+| `-F`, `--fix KEY[=VALUE]` | Hold a server parameter constant while tuning or benchmarking. `--fix ctx_size` keeps the current setting, even if unset. `--fix ctx_size=32768` supplies a value and saves it with `--apply`. Repeat the flag or list bare keys together, e.g. `-F ctx_size,flash_attn`. |
+
+### What changes in the sidecar
+
+Model plans show host defaults for context. Applying a model plan leaves
+`config.toml` and `_global.toml` alone. Host defaults marked as requiring
+`auto_tune` take effect only when it is enabled. The sidecar records the
+workload and settings Drove can refresh on a later run. Check rows marked
+`unset (cleared)` before applying. Switching back to `--profile auto` can
+remove previously generated profile settings.
+
+Drove accounts for explicit `[llama_server]`, `_global.toml` and `extra_args`
+settings. For example, an active host `cpu_moe`, `n_cpu_moe` or
+`override_tensor` setting can prevent automatic GPU fitting. Drove keeps
+existing non-MTP speculative decoding choices, but can clear a sidecar
+`spec_type = "draft-mtp"` that conflicts with a host draft model or n-gram
+setting. A fixed value conflicting with a recognized raw GGUF flag in
+`extra_args` produces an error.
+
+Inspect the result with `drove models config qwen`. Model arguments take
+effect at the [next backend start](../configuration.md#reload-behavior).
+See [automatic tuning](../models.md#tune-a-model-automatically) for the
+memory estimates and how Drove chooses individual settings.
+
+## Plan for another machine
+
+The default target is the current host. Hardware overrides change the plan
+locally. Adding `--apply` still writes to the selected local files.
+
+```bash
+drove tune qwen --vram 24GiB
+drove tune --platform macos --memory 128GiB --perf-cores 12
+```
+
+| Option | Target |
+| --- | --- |
+| `--platform OS` (default `auto`) | Use `auto` for detection, `macos` for Apple Silicon or `linux` for Linux. An explicit platform takes precedence. |
+| `--memory SIZE` | Positive system or unified RAM size. Keeps the current platform on supported hosts. |
+| `--vram SIZE` | Discrete GPU memory for Linux. Implies Linux in `auto` mode. Use `0` for CPU only. |
+| `--wired-limit-mb MB` | Simulated macOS `iogpu.wired_limit_mb`, with `0` for the default ceiling. Implies macOS in `auto` mode unless `--vram` selects Linux. No system setting changes. |
+| `--perf-cores N` | Override the detected physical or performance core count used to plan threads. Minimum `1`. |
+
+Size arguments accept bytes, decimal units such as `24GB` or binary units
+such as `24GiB`.
+
+## Benchmark a GGUF model
+
+Measure candidate settings on this machine with a working `llama-server`
+and an installed GGUF chat model. Drove launches its own server for each
+trial. Even a preview can use substantial CPU, RAM and GPU memory.
+Check for other GPU jobs first. Simulated hardware is incompatible with
+benchmarking. Use `--all` in place of the model name to benchmark eligible
+models sequentially. Clef, MLX and audio models are skipped.
+
+```bash
+# Test only thread and batch settings at the current context size
+drove tune qwen --bench-vars threads,batch --fix ctx_size
+
+# Test every applicable group, waiting up to five minutes for idle eviction
+drove tune qwen --bench --bench-wait 300 --fix ctx_size --bench-output results.json
+
+# Run a new benchmark with a specific context size, then save the verified plan
+drove tune qwen --bench --fix ctx_size=32768 --bench-reps 3 --apply
+```
+
+| Option | Effect |
+| --- | --- |
+| `--bench` | Enable measurement. Setting any option below also enables it, except `--bench-wait 0` alone. |
+| `--bench-wait SECONDS` (default `0`) | Wait before each model for the configured proxy to have no loaded models and no active requests. Use `0` to skip the check. |
+| `--bench-vars GROUPS` | Comma-separated groups or `all` (default). Drove tests them in order — `moe` (expert placement), `load` (weight loading), `kv` (cache and Flash Attention), `batch`, `threads`, `moe_cache` (GPU expert cache). |
+| `--bench-prompt N` | Target input tokens, default `512`, minimum `32`. |
+| `--bench-gen N` | Maximum output tokens, default `64`, minimum `16`. |
+| `--bench-reps N` | Requests per trial, default and minimum `1`. Verification uses at least three. |
+| `--bench-timeout SECONDS` | Time limit for each server invocation including startup and requests, default `600`, minimum `30`. |
+| `--bench-output PATH` | Write a JSON report, replacing any existing file at that path. With `--all`, reports are grouped in a `models` array. Works without `--apply`. |
+
+The wait option relies on normal idle eviction and cannot detect independent
+servers. With idle eviction disabled, release loaded models first. A timeout
+stops that model's benchmark.
+
+### How trials work
+
+The baseline includes the tuning profile, fixed values and serving settings
+for companion models, GPU placement, context and caches. Drove passes
+recognized tuning overrides from `extra_args` and omits arbitrary arguments
+such as credentials and listener settings. Each group starts with the
+previous winner. Identical server commands reuse results during the search.
+
+Memory, fixed parameters and runtime capabilities limit the candidates.
+For example, repacking is tested on CPU and quantized V cache requires
+Flash Attention. With partial expert offload, the MoE cache group can compare
+that placement with all experts on CPU plus a GPU cache. Use
+`--fix n_cpu_moe` to preserve partial placement.
+
+Each trial starts `llama-server` on a temporary localhost port and waits for
+`/health`. The server must support `/props` for per-slot context and
+`/apply-template` and `/tokenize` to size the rendered prompt. Drove reserves
+room for generation and includes coding guidelines and tool schemas when
+they fit. Try `--bench-prompt 3072` for a longer prompt with tools.
+Requests use `temperature=0` and `cache_prompt=false`. Only requests without
+tools use `ignore_eos=true` because tool grammars may require an end token.
+Trials that run out of memory or generate fewer than 16 tokens are rejected.
+
+### Read the results
+
+Drove combines prompt processing (PP) and text generation (TG) rates from
+`/v1/chat/completions` into an effective throughput score. For example,
+`auto` estimates time for 2,048 input tokens and 256 output tokens.
+Verification restarts the baseline and any changed configuration and takes
+the median rates over at least three fresh requests each. Drove keeps the
+baseline unless the combined change improves the score by more than 1.5%.
+
+The JSON trial fields `prompt_n` and `predicted_n` show actual token counts.
+`completed_groups` lists groups that measured a baseline and at least one
+usable alternative. Partial runs can still verify. If no group completed
+or final measurements failed, `verified` is false and Drove exits with an
+error without writing settings for that model. A verified plan can still
+have zero speedup. With `--apply`, the baseline recommendations can then
+be saved even if no tested alternative won.
+
+If `llama-server` fails to start during verification, `verification_failure`
+contains a reason and a suggested next step. The terminal shows each
+distinct cause once. The JSON report lists baseline errors in
+`sweep_failures`, keyed by the same group names as `completed_groups`
+(for example, `load` and `threads`).
+
+For an unsupported projector type, update the [llama.cpp runtime](../runtimes.md)
+to a build that supports the model's vision projector. If the managed
+`default` profile already supports it but `auto` picks an older system binary,
+run `drove models config MODEL runtime managed` to switch just that model.
+
+For text-only use, `drove models config MODEL --unset mmproj` removes the
+per-model setting and keeps the projector file. If the setting comes from
+`_global.toml` or `extra_args`, change it there. The recovery command printed
+by the benchmark preserves `--config`, `DROVE_CONFIG` and `DROVE_MODELS_DIR`
+overrides so it targets the same model store.

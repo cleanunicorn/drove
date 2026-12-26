@@ -1,0 +1,110 @@
+# `drove acp`
+
+[Docs](../README.md) / [CLI reference](../cli.md) / ACP
+
+Run Drove’s coding agent inside an [Agent Client Protocol](https://agentclientprotocol.com)
+client. The client starts the process, sends prompts and handles approvals.
+For a terminal interface, use [`drove chat`](./chat.md).
+
+```text
+drove acp [--plan] [--accept-edits] [--dangerously-skip-permissions]
+```
+
+## Connect a client
+
+Start [the server](./server.md) with at least one chat model available.
+
+```bash
+drove serve --host 127.0.0.1
+```
+
+In the client, set the executable to `drove` and the argument list to
+`["acp"]`. For a separate configuration, use
+`["--config", "/path/to/config.toml", "acp"]`. Drove reads and writes
+newline-delimited JSON-RPC on standard input and output. Diagnostics go to
+stderr. Running it directly in a shell waits for protocol messages.
+
+For **bb**, run [`drove integrate bb`](./integrate.md#drove-integrate-bb)
+in a second terminal and select **drove** (provider ID `acp-drove`).
+After upgrading an older registration, repeat registration and reconnect
+the thread to enable bb’s native compact action.
+
+## Approvals and planning
+
+By default, Drove applies its [tool policy](./chat-tools.md#tool-approvals)
+and asks the client to approve or deny calls that require permission.
+Eligible grants can last for the session or be saved in `allowed_tools`.
+
+| Flag | Effect |
+| --- | --- |
+| `--plan` | Start in read-only planning mode. Block file writes, edits, shell commands and MCP tool calls, even with other approvals. Use `/plan off` to leave this mode. |
+| `--accept-edits` | With a local endpoint, automatically approve `write_file` and `edit_file` inside the working directory. Other tools keep their normal checks. bb uses this flag for workspace writes. |
+| `--dangerously-skip-permissions` | Skip approval prompts for every tool. bb uses this for full permissions. Reserve it for an isolated environment. |
+
+**Only connect trusted clients.** The client can launch stdio MCP servers
+as your user. Outside planning mode, tools from the server named `bb-bridge`
+run automatically. Other MCP tools normally require permission each time,
+unless approved for the session.
+
+## Models and sessions
+
+A new session starts with `default_model` if it appears in the server's
+chat model list, otherwise the first available chat model in name order.
+Switch models in the client. Prompts can include text, images and embedded
+text resources. Drove streams replies, thinking and tool activity, plus
+context usage when token counts and the context limit are available.
+
+Sessions live under `sessions_dir`. To reopen one, the client supplies its
+full session ID and original working directory. The saved model must still
+be available on the configured endpoint. `session/resume` continues silently
+and `session/load` replays history. See [`drove sessions export`](./sessions.md)
+to read a saved session outside the client.
+
+**Verify the directory and endpoint before resuming an older session.** Drove
+checks each against the saved session only if it recorded that value. If the
+session lacks an endpoint, ACP can send prior messages to the configured
+endpoint without asking for confirmation.
+
+Stopping a running shell command preserves partial output. Background jobs
+can run between replies. `session/cancel` stops that session's jobs even
+while idle, as does closing the session.
+
+## Slash commands in ACP
+
+Type `/` in the client or send `/help` to list the commands available in
+that session.
+
+| Command | Effect |
+| --- | --- |
+| `/help` | List built-ins, enabled commands and skills. |
+| `/info` | Show the active model, session ID, directory, endpoint, context usage, planning mode and compaction setting. |
+| `/compact` | Ask the model for a summary. Drove archives the original messages and uses the summary for subsequent turns. |
+| `/compact tools` | Drop older tool output from context locally, keeping the two most recent results. |
+| `/autocompact` | Show the current setting. Pass `on`, `off` or a threshold such as `75%` to change it. |
+| `/effort` | Show reasoning effort. Pass `low`, `medium`, `high` or `off` to change it. |
+| `/thinking` | Pass `on` or `off` to control model thinking. Use `show` or `hide` to control future thought chunks sent to this client. |
+| `/skills` | List enabled skills. Use `/skills project` to enable project commands and skills for this session. Before the first turn this also loads project instructions. |
+| `/permissions` | Show the approval mode and the number of active grants when approvals are enabled. |
+| `/plan` | Show the current plan and planning mode. Pass `on` or `off` to toggle read-only planning. |
+| `/save` | Save the session to disk. |
+| `/rename NAME` | Rename the saved session. The client manages its own thread title. |
+
+The aliases `/status`, `/perms`, `/think`, `/name` and `/h` also work.
+`/?` reaches the model as text. Use a second slash to send a literal command,
+for example `//info`.
+
+Auto-compaction and per-model reasoning choices share the terminal chat
+configuration. Turning thinking off suppresses the effort setting until
+thinking is enabled again. The client controls how visible thoughts are folded.
+
+Drove discovers user commands in `commands/*.md` and skills in
+`skills/<name>/SKILL.md` beside the config file. Project commands under
+`.drove/commands` and skills under `.agents/skills` or `.drove/skills` are
+enabled automatically only for projects you’ve marked **Always** in terminal
+chat. Review the commands, skills and project instructions before enabling
+them. Before the first turn, `/skills project` adds instructions from
+`AGENTS.md` (or `CLAUDE.md` in directories without `AGENTS.md`) to the system
+message. Once the conversation has started, the system message stays unchanged.
+
+Built-ins take precedence, followed by user entries, then project entries.
+See [custom commands and skills](./chat-controls.md#custom-commands-and-skills).

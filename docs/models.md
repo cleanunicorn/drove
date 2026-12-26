@@ -4,7 +4,8 @@
 
 Download a model, find the name clients should use, and tune its runtime
 settings. Run [Getting started](./getting-started.md) first if drove is not
-installed.
+installed. See the [`drove models` reference](./commands/models.md) for all
+subcommands, options and recovery steps.
 
 ## Download and name a model
 
@@ -20,17 +21,16 @@ are kept together, and multimodal projectors are detected automatically.
 For [Clef-2 decisions](./clef.md), Drove downloads the GGUF and classification
 files together. Install the separate runtime before serving the model.
 
-drove downloads GGUF weights for `llama-server` (text and vision), native MLX
-safetensors on Apple Silicon (`mlx-community/*` or `--backend mlx`), and ONNX
-weights for speech-to-text; text-to-speech repositories keep their engine's own
-files. It never converts raw PyTorch checkpoints: a non-MLX repository that only
-holds safetensors, `.bin` or `.pt` files is refused before anything is
-downloaded. Look for a `-GGUF` or `mlx-community` build of the model instead.
-The MLX backend serves text-generation models only (via mlx-lm): an MLX repository
-tagged for another task, such as Whisper speech recognition or a vision-language
-model, is refused unless you pass `--backend mlx`, and one without `config.json`
-and a tokenizer is always refused. MLX models answer in plain text; they ignore
-a request's `tools`.
+Drove downloads GGUF weights for `llama-server` (text and vision), native MLX
+safetensors for Apple Silicon and ONNX weights for speech recognition.
+Speech synthesis repositories keep their engine's own files. For text models,
+choose a GGUF or MLX build. Drove cannot convert raw PyTorch checkpoints.
+
+The MLX worker serves text only. It can handle reasoning and tool calls
+when the chat template supports them. It rejects image and audio input.
+Drove recognizes `mlx-community/*` repositories for text generation.
+For another compatible repository, pass `--backend mlx` to override detection.
+The repository still needs `config.json` and a tokenizer.
 
 ```bash
 # Native Apple Silicon MLX model
@@ -41,7 +41,8 @@ An interrupted download is not listed, offered to agents or served until it
 finishes. Each download records its expected files in a hidden
 `.drove-download.json` and is marked complete only after the last file lands;
 a later missing or truncated file, or a split GGUF without all its shards,
-hides the model again. `drove models info <name>` explains what is missing.
+hides the model again. `drove models info <name>` can explain what's missing
+once the primary file exists. Before then it may report an unknown model.
 Rerun the download to finish it, or delete it. Models downloaded before this
 record existed are trusted as they are, except that split GGUFs still need
 every shard.
@@ -81,10 +82,11 @@ choose. The picker uses your `tui_theme` and shows each variant's full download
 size (weights plus companion files), whether it is fully or partly downloaded,
 and an advisory memory estimate. Unknown metadata is shown explicitly.
 
-The estimate compares weights and projector size with 80% of available host
-RAM. It is not a guarantee: context size, KV cache, runtime overhead and GPU
-placement affect actual requirements. A fitting `Q4_K_M` (GGUF) or `int8`
-(ONNX) is preferred; otherwise the smallest known fitting variant is selected.
+The picker reserves 20% of available host RAM when estimating whether the
+weights and projector fit. On Apple Silicon it first caps available RAM at the
+Metal memory budget. Context size, KV cache, runtime overhead and GPU placement
+affect actual requirements. The picker prefers a fitting `Q4_K_M` (GGUF) or
+`int8` (ONNX), then the smallest known fitting variant.
 Oversized variants remain selectable. With no memory information, the picker
 shows that limitation instead of claiming a fit.
 
@@ -95,10 +97,10 @@ moved or reused in a new quantization directory. Esc or Ctrl+C cancels without
 downloading. The usual download/resume confirmation follows selection.
 
 For scripts or redirected output, pass `org/repo:QUANT` to bypass the picker.
-`--yes` never downloads every GGUF quantization: on a repository with several,
-it stops and asks for `org/repo:QUANT` without downloading anything. For ONNX
-it selects the default variant. TTS and single-variant repositories skip the
-picker.
+With `--yes`, a multi-variant GGUF repository requires a tag. For ONNX,
+omitting the tag requires untagged weights. If all weights have tags,
+specify one such as `:int8` even for interactive use. Otherwise Drove stops
+before the picker opens. TTS and single-variant repositories skip the picker.
 
 ## Inspect what is installed
 
@@ -110,11 +112,12 @@ picker.
 | `drove models info qwen -V` | Include local files and paths |
 | `drove models config qwen` | See effective settings and the source of each value (`auto_tune`, `config.toml`, `_global.toml`, sidecar) |
 | `drove models config qwen --all` | Include unset model parameters |
-| `drove tune qwen` | Preview automatic hardware-aware tuning for one GGUF or MLX model |
-| `drove tune --all` | Preview automatic per-model tuning across all installed GGUF and MLX models |
+| [`drove tune qwen`](./commands/tune.md) | Preview hardware recommendations for one GGUF, Clef or MLX model |
+| `drove tune --all` | Preview tuning for every installed GGUF, Clef and MLX model |
 
-Capabilities include `vision`, `stt` (speech-to-text), and `tts`
-(text-to-speech). Listing or inspecting a model does not load it into memory.
+Capabilities include `text`, `vision`, `decision` (Clef-2), `stt` (speech-to-text)
+and `tts` (text-to-speech). Listing or inspecting a model does not load it into
+memory.
 
 ## Tune a model automatically
 
@@ -301,11 +304,12 @@ longer apply. Profiles leave sampling parameters unchanged.
 
 ## Set runtime parameters
 
-Set an override for one model:
+Set an override for one model. Use `--` to end option parsing before a
+negative number or a raw flag.
 
 ```bash
 drove models config qwen ctx_size 8192
-drove models config qwen n_gpu_layers -1
+drove models config qwen n_gpu_layers -- -1
 ```
 
 Set a default shared by all models, then remove an individual override to
@@ -372,7 +376,7 @@ Only declared model keys are recognized; unknown TOML keys are ignored.
 For a llama-server flag drove does not expose, use `extra_args`:
 
 ```bash
-drove models config qwen extra_args "--no-webui"
+drove models config qwen extra_args -- "--no-webui"
 ```
 
 See [Configuration](./configuration.md#per-model-config) for the supported keys

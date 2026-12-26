@@ -726,9 +726,9 @@ def download_model(
 
         drove models download unsloth/Qwen3-8B-GGUF:Q8_0 --name qwen3-8b-q8
 
-        drove models download istupakov/parakeet-tdt-0.6b-v3-onnx:int8  (speech-to-text)
+        drove models download istupakov/parakeet-tdt-0.6b-v3-onnx:int8  # speech-to-text
 
-        drove models download hexgrad/Kokoro-82M --name kokoro  (text-to-speech)
+        drove models download hexgrad/Kokoro-82M --name kokoro  # text-to-speech
     """
     from drove.download_state import read_state
     from drove.downloader import (

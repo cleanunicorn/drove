@@ -63,11 +63,11 @@ install for [development checks](./contributing.md).
 drove init
 ```
 
-This writes and displays `~/.config/drove/config.toml`. On Apple Silicon or
-Linux workstations, pass `drove init --auto-tune` (or run `drove tune --apply`
-later) to detect your GPU/Metal memory and CPU cores and enable automatic host
-and per-model tuning. If the config file already exists,
-keep your settings; `drove config` displays them. For a custom path, use
+[`drove init`](./commands/init.md) writes `~/.config/drove/config.toml`
+and prints a summary. For hardware-tuned defaults on Apple Silicon or Linux,
+use `drove init --auto-tune` on the first run. If the file already exists,
+inspect it with [`drove config`](./commands/config.md) and preview changes
+with [`drove tune`](./commands/tune.md). For a custom path, use
 `drove --config /path/to/config.toml init` and pass the same root option to
 subsequent commands, or set `DROVE_CONFIG`.
 
@@ -82,10 +82,11 @@ The list should contain `qwen`. `--name` sets the local name you will use in
 chat and API requests; `:Q4_K_M` selects a quantization without a picker.
 Without `:QUANT`, repositories with several variants open an arrow-key picker
 with sizes, local download status and advisory RAM estimates. Enter selects;
-Esc or Ctrl+C cancels. Scripts use `:QUANT` to skip it. drove only downloads
-GGUF (and ONNX speech) repositories; it does not convert other formats.
-For other models, use the exact name printed by `drove models list`.
-See [Managing models](./models.md) for naming, downloads, and tuning.
+Esc or Ctrl+C cancels. Use `:QUANT` and `--yes` for unattended downloads.
+[`drove models download`](./commands/models.md#drove-models-download) also
+supports MLX, ONNX speech and text-to-speech repositories. For other models,
+use the exact name printed by `drove models list`. See
+[Managing models](./models.md) for naming, downloads and tuning.
 
 ## 4. Run the server
 
@@ -95,7 +96,8 @@ In one terminal:
 drove serve --host 127.0.0.1
 ```
 
-Leave it running. In a second terminal, check the proxy and model inventory:
+Leave [`drove serve`](./commands/server.md) running. In a second terminal,
+check the proxy and model inventory.
 
 ```bash
 curl --fail http://127.0.0.1:8080/health
@@ -125,7 +127,8 @@ The first request waits for the backend to start and load the weights. Later
 requests reuse it until it goes idle or is evicted. The default idle timeout is
 30 minutes. If the request fails, use [Troubleshooting](./troubleshooting.md).
 
-For terminal chat, run `drove chat qwen`; type `/help` for chat commands.
+For terminal chat, run [`drove chat qwen`](./commands/chat.md) and type
+`/help` for [chat commands](./commands/chat.md#chat-controls).
 
 ### With the OpenAI Python SDK
 

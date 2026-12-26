@@ -1,6 +1,6 @@
 # Go chat frontend
 
-[Go chat guide](../../docs/go-migration.md) · [CLI reference](../../docs/cli.md#go-chat-frontend) · [Chat controls](../../docs/cli.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
+[Go chat guide](../../docs/go-migration.md) · [CLI reference](../../docs/commands/chat.md#go-chat-frontend) · [Chat controls](../../docs/commands/chat.md#chat-controls) · [Migration epic](https://github.com/cleanunicorn/drove/issues/301)
 
 The Go frontend powers interactive `drove chat` and its startup model picker on
 Linux and macOS, and requires **Go 1.25 or newer** locally. The same binary
@@ -17,7 +17,7 @@ drove chat
 Append a model name to skip the picker, or use `--continue` to reopen the
 last saved conversation for this directory. The standard endpoint, system
 prompt and tool policy options apply. Both stdin and stdout must be TTYs.
-For scripts, [headless chat](../../docs/cli.md#headless-chat) skips the Go
+For scripts, [headless chat](../../docs/commands/chat.md#headless-chat) skips the Go
 frontend and never requires or builds the client.
 
 ## Build and install
@@ -65,7 +65,7 @@ In an approval prompt, scroll to review the full arguments or diff.
 **y** allows once and **n** or **Esc** denies. Where offered, **s** grants
 the displayed scope for this session and **a** saves it. **g** allows
 ordinary tools for this chat, including file changes, commands and private
-URL fetches. [Interactive shell](../../docs/cli.md#interactive-shell) requests
+URL fetches. [Interactive shell](../../docs/commands/chat-tools.md#interactive-shell) requests
 always require separate approval. Bracketed paste cannot grant approval.
 If a request arrives while you're typing, a draft is restored during
 an approval prompt, or you press **Ctrl+P** during approval, keystrokes

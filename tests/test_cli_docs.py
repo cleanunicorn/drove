@@ -97,17 +97,24 @@ def test_command_guide(path: tuple[str, ...]) -> None:
                 documented[flag] = value
     assert documented == _cli_defaults(command), f"Update defaults for {title} in {page.name}"
 
+    flags = {"--help"}
     for param in command.params:
         if isinstance(param, TyperOption) and not param.hidden:
             for flag in param.opts + param.secondary_opts:
+                flags.add(flag)
                 # Negative forms such as --no-offline can share one explanation.
                 scope = guide if flag in param.secondary_opts else section
                 assert re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", scope), (
                     f"Document {title} {flag} in {page.name}"
                 )
 
+    # Check option rows in reverse too. Examples and prose can refer to other commands.
+    for column in re.findall(r"^\| (`-[^|]+) \|", section, re.MULTILINE):
+        for flag in re.findall(r"(?<![\w-])--?[\w-]+", column):
+            assert flag in flags, f"Remove or update {title} {flag} in {page.name}"
 
-def test_index_lists_current_commands() -> None:
+
+def test_index_and_guides_list_current_commands() -> None:
     root = COMMANDS[()]
     assert isinstance(root, TyperGroup)
     # The first column can link multiple commands, including a hidden alias like serve.
@@ -115,4 +122,14 @@ def test_index_lists_current_commands() -> None:
         for label in re.findall(r"\[`drove ([^`]+)`\]\(", column):
             assert tuple(label.split()) in COMMANDS or label in root.commands, (
                 f"Remove or update drove {label} in docs/cli.md"
+            )
+    for page in (DOCS / "commands").glob("*.md"):
+        guide = page.read_text(encoding="utf-8")
+        for label in re.findall(r"^#{1,2} `drove ([^`]+)`$", guide, re.MULTILINE):
+            path = tuple(label.split())
+            # A leaf command can have a section for an argument, e.g. drove integrate bb.
+            if len(path) > 1 and not isinstance(root.commands.get(path[0]), TyperGroup):
+                continue
+            assert path in COMMANDS or label in root.commands, (
+                f"Remove or update drove {label} in {page.name}"
             )

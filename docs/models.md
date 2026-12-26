@@ -28,8 +28,11 @@ choose a GGUF or MLX build. Drove cannot convert raw PyTorch checkpoints.
 
 The MLX worker serves text only. It can handle reasoning and tool calls
 when the chat template supports them. It rejects image and audio input.
-Drove recognizes `mlx-community/*` repositories for text generation.
-For another compatible repository, pass `--backend mlx` to override detection.
+Drove recognizes `mlx-community/*` and repository names with a standalone
+`mlx` token. If it finds no GGUF or ONNX files, it also checks the Hugging
+Face tags and library name for `mlx`. Automatic detection rejects MLX
+repositories tagged for non-text tasks such as speech or vision. If the
+tag is wrong, use `--backend mlx` to download a compatible text model.
 The repository still needs `config.json` and a tokenizer.
 
 ```bash

@@ -36,6 +36,9 @@ Queued messages go out in order. **↑** in an empty composer takes the last
 queued message back for editing. Choose **× cancel queued** to remove a
 message. A stop or error pauses the queue. New input joins the queue until
 you select **Resume queued**. Drafts and pending messages are temporary.
+Starting a conversation with `/new` or `/clear`, or opening one through
+`/sessions`, returns queued messages to the composer. With `/fork`, they
+stay queued in the new copy.
 
 ### Stop a reply
 

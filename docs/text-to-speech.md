@@ -210,7 +210,7 @@ from downloading the primary model weights.
 
 Drove starts the worker on the first request and applies its existing health
 checks, concurrent request claims, idle shutdown, model-count limit, and LRU
-eviction. Prompt/KV caches apply only to llama models. Memory budgeting uses
+eviction. Prompt/KV caches do not apply to speech models. Memory budgeting uses
 estimated reservations for loaded engines: 3 GiB for Kokoro, 4 GiB for
 Qwen/Chatterbox, 6 GiB for Kitten, and 8 GiB for Fish. Set `tts_memory_mb` for your hardware;
 these are estimates rather than hard allocation limits.

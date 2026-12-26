@@ -240,11 +240,12 @@ under `snapshots_dir` (`~/.local/share/drove/snapshots` by default). Creating
 a snapshot leaves your own Git history, index, branches and stash alone.
 Drove skips nested repositories, ignored files, files over 1 MB and common
 dependency or cache directories (`node_modules`, `.venv`, `venv`,
-`__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`). A snapshot
-can include up to 50,000 files. `/undo` leaves excluded files alone.
+`__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`). Git ignore rules
+also apply outside a repository. `/undo` leaves excluded files alone.
 
 Snapshots are disabled in your home directory or the filesystem root,
-without Git or with `snapshots = false`. When no matching snapshot exists,
+without Git or with `snapshots = false`. If more than 50,000 eligible files
+remain, Drove skips the entire snapshot. When no matching snapshot exists,
 `/undo` rewinds only the conversation and explains why. Saved snapshot IDs
 work after `--resume` or `/sessions` in the same directory.
 

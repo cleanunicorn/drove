@@ -128,8 +128,6 @@ inspect either one without starting it.
   color by default. Set `NO_COLOR=1` to disable terminal colors.
 - Confirmations go to stdout. Warnings, errors and Python logs go to stderr.
   Full-screen interfaces suppress Python logs to keep the display readable.
-  For the Python request browser or download picker, start `textual console`
-  in another terminal and launch with `TEXTUAL=devtools` to inspect logs.
 - For scripts, `drove config KEY` prints a single value and
   [`drove chat -p TASK --json`](./commands/chat.md#json-events) emits one
   JSON event per line. Use [`GET /status`](./api.md) for server metrics.

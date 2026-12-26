@@ -243,8 +243,8 @@ the meaning of an existing field increments the schema version.
 | Code | Meaning |
 | --- | --- |
 | `0` | Task finished. Tool denials alone do not fail a run. |
-| `1` | Run failed, including [repeated unchanged reads](./chat-tools.md#tool-progress-and-recovery) that paused the turn. |
-| `2` | Could not start, for example due to invalid options, a missing model, an empty task or no matching session. |
+| `1` | Run failed, for example because the server rejected an unknown model name or [repeated unchanged reads](./chat-tools.md#tool-progress-and-recovery) paused the turn. |
+| `2` | Could not start due to invalid options, an empty task, no matching session, or no model supplied and no default configured. |
 | `130`, `143`, `129` | Interrupted by Ctrl+C, SIGTERM or SIGHUP, respectively. |
 
 On interruption Drove stops a running shell command, waits for any other

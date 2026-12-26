@@ -20,6 +20,7 @@ from drove.tui.terminal import (
     ChatShell,
     TerminalRequest,
     TerminalSession,
+    _edit,
     _HandoffGuard,
     _main_screen,
     _read_until_return,
@@ -128,8 +129,11 @@ def test_escape_before_the_pause_does_not_swallow_later_input():
     guard = _HandoffGuard(0)
     assert guard.filter(b"\x1b", 0.1) == b""
     assert guard.filter(b"\r", 0.15) == b""  # Alt+Enter split across reads.
-    assert guard.filter(b"\x1b", 0.2) == b""
-    assert guard.filter(b"password\r", 3.0) == b"password\r"
+    for first in (b"p", b"[", b"]"):  # The last two could continue an escape sequence.
+        guard = _HandoffGuard(0)
+        assert guard.filter(b"\x1b", 0.2) == b""
+        assert guard.filter(first, 3.0) == first
+        assert guard.filter(b"assword\r", 3.1) == b"assword\r"
 
 
 def test_unasked_switch_filters_individual_replies_and_whole_pastes():
@@ -341,7 +345,7 @@ async def test_model_request_leaves_unfinished_input_alone(
         b"git log  \x17\x17",
         b"\x0c",
         b"\x7f\x08",
-        b"\x1b[200~ls\x1b[201~\x15",
+        "\x1b[200~ls é\x1b[201~\x15".encode(),
     ],
     ids=["history", "moves", "erased", "wide", "cleared", "words", "redrawn", "nothing", "pasted"],
 )
@@ -386,6 +390,27 @@ async def test_model_leaves_a_partly_erased_command_alone(visitor, typed, finish
         while (visitor.cwd / "text").read_text() != "half-typed\n":
             await asyncio.sleep(0.005)
     assert not (visitor.cwd / "model-ran").exists()
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        # Bash inserts a pasted Ctrl+U or Ctrl+W, and Bash 4 the end of an unknown key.
+        *(b"\x1b[200~make\x15\x1b[201~", b"\x1b[200~make\x17\x1b[201~", b"\x1b[200~\x7f"),
+        *(b"\x1b[1;5D", b"\x1b[3~", b"\x1b[201~"),
+    ],
+)
+def test_line_is_unknown_after_keys_that_can_insert_themselves(typed):
+    assert _edit(b"", typed) is None
+
+
+def test_paste_is_followed_across_reads():
+    start, end = b"\x1b[200~ls ", b"-la\x1b[201~"
+    assert (line := _edit(b"", start)) == b"xx ["  # The model must wait for the rest.
+    assert _edit(line, end) == b"xx xxx"
+    assert _edit(line, b"\x1b[201~\x15") == b""
+    assert _edit(line, b"\x15") is None
+    assert _edit(b"", start[:4]) is None  # The user has to press Enter.
 
 
 @pytest.mark.parametrize(

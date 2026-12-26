@@ -142,11 +142,13 @@ _INPUT_PARTIAL_LIMIT = 128
 # Keys that only edit the line at Bash's main prompt, by what they do to it.
 _LINE_KEY = re.compile(
     rb"(?P<text>[ -~\xc0-\xff])|(?P<erase>[\x08\x7f])|(?P<word>\x17)|(?P<all>\x15)"
-    # Ctrl+E, Ctrl+L, the rest of a character and the marks around a paste.
-    rb"|(?P<same>[\x05\x0c\x80-\xbf]|\x1b\[20[01]~)"
+    # The rest of a character, Ctrl+E and Ctrl+L.
+    rb"|(?P<rest>[\x80-\xbf])|(?P<same>[\x05\x0c])"
+    rb"|(?P<paste>\x1b\[200~)|(?P<pasted>\x1b\[201~)"
     rb"|(?P<up>\x1b[\[O]A)|(?P<down>\x1b[\[O]B)"
-    # Moving the cursor and deleting forwards. These do nothing to an empty line.
-    rb"|(?P<other>[\x01\x02\x06\x0b]|\x1b(?:[\[O][CDFH]|\[1;5[CD]|\[3~))"
+    # Moving the cursor and Ctrl+K. These do nothing to an empty line. Ctrl+Left and
+    # Delete are missing, as Bash 4 inserts a part of them.
+    rb"|(?P<other>[\x01\x02\x06\x0b]|\x1b[\[O][CDFH])"
 )
 
 # Until typing stops, accept only Ctrl+] and terminal replies, never a whole
@@ -240,7 +242,7 @@ def _edit(line: bytes, typed: bytes) -> bytes | None:
     """The line at Bash's prompt after *typed*, or None once that cannot be told.
 
     Words are kept as x's, so nothing the user types in the shell is stored. A ^ stands
-    for each step back in the history from an empty line.
+    for each step back in the history from an empty line, and a final [ for an open paste.
     """
     shape = bytearray(line)
     end = 0
@@ -251,6 +253,9 @@ def _edit(line: bytes, typed: bytes) -> bytes | None:
         end = key.end()
         if shape.startswith(b"^") and key.lastgroup not in ("up", "down"):
             return None  # This edits a recalled command.
+        pasting = shape.endswith(b"[")
+        if pasting and key.lastgroup not in ("text", "rest", "pasted"):
+            return None  # Bash inserts even a control character from a paste.
         match key.lastgroup:
             case "up" | "other" if shape.strip(b"^"):
                 return None
@@ -259,7 +264,13 @@ def _edit(line: bytes, typed: bytes) -> bytes | None:
             case "down" if not shape.strip(b"^"):
                 del shape[-1:]
             case "text":
-                shape += b" " if key[0] == b" " else b"x"
+                shape.insert(len(shape) - pasting, ord(" " if key[0] == b" " else "x"))
+            case "paste":
+                shape += b"["
+            case "pasted" if not pasting:
+                return None
+            case "pasted":
+                del shape[-1:]
             case "erase":
                 del shape[-1:]
             case "word":
@@ -290,7 +301,7 @@ class _HandoffGuard:
         held, self.partial = self.partial, b""
         if now >= self.until and not self.pasting:
             # An Escape from before the pause is not part of later text.
-            if not held or not _GUARDED_INPUT.match(held + data):
+            if held in (b"", b"\x1b") or not _GUARDED_INPUT.match(held + data):
                 return data
         data = held + data
         accepted = bytearray()

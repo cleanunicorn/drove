@@ -231,6 +231,7 @@ def _install_go_prompt_harness(
     *,
     answer: str,
     has_go: bool = False,
+    has_prebuilt: bool = False,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run `make install` with stub uv/python tools to verify Go prompt & install steps."""
@@ -260,10 +261,14 @@ esac
     (bin_dir / "llama-server").chmod(0o755)
 
     go_ready = "1" if has_go else "0"
+    prebuilt_ready = "1" if has_prebuilt else "0"
     (tool_dir / "drove" / "bin" / "python").write_text(
         f"""#!/bin/sh
 echo "python $*" >> '{events}'
 for arg in "$@"; do
+  if [ "$arg" = "--prebuilt-only" ]; then
+    [ "{prebuilt_ready}" = "1" ] && exit 0 || exit 1
+  fi
   if [ "$arg" = "--check" ]; then
     [ "{go_ready}" = "1" ] && exit 0 || exit 1
   fi
@@ -300,7 +305,7 @@ def test_make_install_prompts_and_installs_go_when_accepted(tmp_path: Path) -> N
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert "Install Go now?" in result.stderr
     assert any("scripts/install_go.py --install-dir" in line for line in events)
-    assert any("-m drove.chat_binary" in line for line in events)
+    assert any(line.endswith("-m drove.chat_binary") for line in events)
 
 
 def test_make_install_warns_when_go_prompt_declined_or_eof(tmp_path: Path) -> None:
@@ -312,7 +317,7 @@ def test_make_install_warns_when_go_prompt_declined_or_eof(tmp_path: Path) -> No
         assert "Install Go now?" in result.stderr
         assert "make install-go" in result.stderr
         assert not any("--install-dir" in line for line in events)
-        assert not any("-m drove.chat_binary" in line for line in events)
+        assert not any(line.endswith("-m drove.chat_binary") for line in events)
 
 
 def test_make_install_respects_drove_tty_none_and_env_override(tmp_path: Path) -> None:
@@ -336,7 +341,7 @@ def test_make_install_respects_drove_tty_none_and_env_override(tmp_path: Path) -
     assert res_yes.returncode == 0, (res_yes.stdout, res_yes.stderr)
     assert "Install Go now?" not in res_yes.stderr
     assert any("scripts/install_go.py --install-dir" in line for line in events_yes)
-    assert any("-m drove.chat_binary" in line for line in events_yes)
+    assert any(line.endswith("-m drove.chat_binary") for line in events_yes)
 
 
 def test_make_install_skips_prompt_when_go_already_ready(tmp_path: Path) -> None:
@@ -344,4 +349,15 @@ def test_make_install_skips_prompt_when_go_already_ready(tmp_path: Path) -> None
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert "Install Go now?" not in result.stderr
     assert not any("--install-dir" in line for line in events)
-    assert any("-m drove.chat_binary" in line for line in events)
+    assert any(line.endswith("-m drove.chat_binary") for line in events)
+
+
+def test_make_install_skips_go_prompt_when_prebuilt_binary_available(tmp_path: Path) -> None:
+    result, events = _install_go_prompt_harness(
+        tmp_path, answer="", has_go=False, has_prebuilt=True
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "Install Go now?" not in result.stderr
+    assert any("-m drove.chat_binary --prebuilt-only" in line for line in events)
+    assert not any("install_go.py" in line for line in events)
+    assert not any(line.endswith("-m drove.chat_binary") for line in events)

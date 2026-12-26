@@ -10,12 +10,7 @@ from pathlib import Path
 
 import psutil
 from rich.text import Text
-from textual.app import App, ComposeResult
-from textual.binding import Binding
-from textual.widgets import Footer, Header, OptionList, Static
-from textual.widgets.option_list import Option
 
-from drove.config import DEFAULT_TUI_THEME
 from drove.downloader import (
     DownloadPlan,
     FileStatus,
@@ -26,7 +21,6 @@ from drove.downloader import (
     infer_local_name,
     is_sharded,
 )
-from drove.theme import DROVE_THEME
 
 ALL_VARIANTS = "__all_variants__"
 
@@ -212,51 +206,31 @@ def picker_guidance(available: int | None) -> str:
     )
 
 
-class QuantPicker(App[str | None]):
-    """Choose a variant; None always means cancel, never all."""
+def prompt_quant_plain(candidates: list[QuantCandidate], available: int | None) -> str | None:
+    """Lightweight numbered fallback prompt when the Go picker is unavailable."""
+    from drove.cli.output import console
 
-    CSS = """
-    #guidance { height: auto; margin: 1 2; }
-    #variants { height: 1fr; margin: 0 2 1 2; border: round $accent; }
-    """
-    BINDINGS = [
-        Binding("escape", "cancel", "Cancel", priority=True),
-        Binding("ctrl+c", "cancel", "Cancel", show=False, priority=True),
-    ]
-
-    def __init__(
-        self,
-        candidates: list[QuantCandidate],
-        available: int | None,
-        theme: str = DEFAULT_TUI_THEME,
-    ) -> None:
-        super().__init__()
-        self.candidates = candidates
-        self.available = available
-        self.register_theme(DROVE_THEME)
-        self.theme = theme
-        self.title = PICKER_TITLE
-
-    def compose(self) -> ComposeResult:
-        yield Header()
-        yield Static(Text(picker_guidance(self.available)), id="guidance")
-        options: list[Option | None] = []
-        for candidate in self.candidates:
-            if candidate.tag == ALL_VARIANTS:
-                options.append(None)
-            options.append(Option(candidate.label(self.available), id=candidate.tag))
-        yield OptionList(*options, id="variants")
-        yield Footer()
-
-    def on_mount(self) -> None:
-        options = self.query_one("#variants", OptionList)
-        options.highlighted = options.get_option_index(
-            recommended_tag(self.candidates, self.available)
-        )
-        options.focus()
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self.exit(event.option.id)
-
-    def action_cancel(self) -> None:
-        self.exit(None)
+    if not candidates:
+        return None
+    out = console()
+    default_tag = recommended_tag(candidates, available)
+    default_index = next(
+        (idx for idx, candidate in enumerate(candidates, 1) if candidate.tag == default_tag),
+        1,
+    )
+    memory = _size(available) if available is not None else "unknown"
+    out.print(f"Choose a quantization · available RAM: {memory}")
+    for idx, candidate in enumerate(candidates, 1):
+        marker = " (recommended)" if idx == default_index else ""
+        out.print(f"  [{idx}] {candidate.label(available).plain}{marker}")
+    while True:
+        raw = input(f"Selection [{default_index}] (q to cancel): ").strip()
+        if not raw:
+            return candidates[default_index - 1].tag
+        if raw.lower() in {"q", "quit", "cancel"}:
+            return None
+        if raw.isdigit():
+            choice = int(raw)
+            if 1 <= choice <= len(candidates):
+                return candidates[choice - 1].tag
+        out.print(f"Enter a number between 1 and {len(candidates)}, or 'q' to cancel.")

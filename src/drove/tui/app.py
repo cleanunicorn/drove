@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, NamedTuple, Protocol, get_args
 
 import httpx
-from textual.theme import BUILTIN_THEMES, Theme
 
 from drove.chat_commands import (
     COMMANDS,
@@ -120,7 +119,7 @@ from drove.snapshots import (
     SnapshotStore,
     is_snapshot_id,
 )
-from drove.theme import DROVE_THEME
+from drove.theme import AVAILABLE_THEMES, Theme
 from drove.tool_policy import (
     TERMINAL,
     WRITE_TOOLS,
@@ -537,10 +536,7 @@ class ChatApp:
                 self._model_costs = dict(config.chat_model_costs)
                 self._thinking_display = config.tui_thinking_display
                 self._pane_wanted = config.tui_side_pane
-        self.available_themes: dict[str, Theme] = {
-            **BUILTIN_THEMES,
-            DROVE_THEME.name: DROVE_THEME,
-        }
+        self.available_themes: dict[str, Theme] = dict(AVAILABLE_THEMES)
         self._theme = theme if theme in self.available_themes else DEFAULT_TUI_THEME
         self._session_allowed_tools: set[str] = set()
         self._conversation_rules: frozenset[Grant] | None = None

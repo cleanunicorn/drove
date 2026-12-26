@@ -45,9 +45,12 @@ def main() -> None:
             .split("\0")
         )
         for name in filter(None, tracked):
+            src = source / name
+            if not src.exists():
+                continue
             target = repo / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source / name, target)
+            shutil.copy2(src, target)
         run("git", "init", "-b", "main", cwd=repo, env=env)
         run("git", "config", "user.name", "Release fixture", cwd=repo, env=env)
         run("git", "config", "user.email", "fixture@example.invalid", cwd=repo, env=env)

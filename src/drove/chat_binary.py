@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import platform
 import re
@@ -11,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from drove.go_release import chat_source_digest, download_prebuilt_binary
 
 MIN_GO_VERSION = (1, 25)
 _GO_VERSION_RE = re.compile(r"\bgo(\d+)\.(\d+)(?:\.(\d+)|(rc|beta|alpha)\d+)?")
@@ -42,16 +43,12 @@ def _sources() -> Path:
     return bundled
 
 
-def _cache_path(source: Path) -> Path:
+def _cache_path(source: Path, digest: str | None = None) -> Path:
     home = Path.home()
     if not home.is_absolute():
         raise BuildUnavailable("Go chat needs an absolute home directory for its cache.")
-    digest = hashlib.sha256()
-    files = [source / "go.mod", source / "go.sum", *sorted(source.glob("*.go"))]
-    for path in files:
-        if not path.name.endswith("_test.go"):
-            digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
-    key = f"{sys.platform}-{platform.machine()}-{digest.hexdigest()[:24]}"
+    source_digest = digest if digest is not None else chat_source_digest(source)
+    key = f"{sys.platform}-{platform.machine()}-{source_digest[:24]}"
     return home / ".cache/drove/chat" / key / "drove-chat"
 
 
@@ -213,12 +210,31 @@ def standalone_client() -> Path | None:
     return None
 
 
+def prebuilt_client() -> Path | None:
+    """Return a cached or freshly downloaded prebuilt client, or None if Go must build it."""
+    source = _sources()
+    try:
+        digest = chat_source_digest(source)
+        target = _cache_path(source, digest)
+    except BuildUnavailable, OSError:
+        return None
+    if target.is_file() and os.access(target, os.X_OK):
+        return target
+    return download_prebuilt_binary(binary_name="drove-chat", source_digest=digest, target=target)
+
+
 def bundled_client() -> Path:
     source = _sources()
     try:
-        target = _cache_path(source)
+        digest = chat_source_digest(source)
+        target = _cache_path(source, digest)
         if target.is_file() and os.access(target, os.X_OK):
             return target
+        downloaded = download_prebuilt_binary(
+            binary_name="drove-chat", source_digest=digest, target=target
+        )
+        if downloaded is not None:
+            return downloaded
         go = _select_go()
         print("Building the Go chat interface for this version…", file=sys.stderr)
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -257,6 +273,8 @@ def bundled_client() -> Path:
 
 
 if __name__ == "__main__":
+    if "--prebuilt-only" in sys.argv[1:]:
+        raise SystemExit(0 if prebuilt_client() is not None else 1)
     try:
         bundled_client()
     except BuildUnavailable as error:

@@ -38,9 +38,8 @@ def _config_in_tmp(
     from drove.config import Config
 
     config = tmp_path_factory.mktemp("config") / "config.toml"
-    # Tests that fake a terminal exercise the Textual screens unless they opt into Go.
-    monkeypatch.setenv("DROVE_OBSERVE_IMPL", "python")
-    monkeypatch.setenv("DROVE_PICKER_IMPL", "python")
+    # Keep unit tests off GitHub Releases unless a test explicitly opts in.
+    monkeypatch.setenv("DROVE_NO_PREBUILT_BINARIES", "1")
     monkeypatch.setenv("DROVE_CONFIG", str(config))
     monkeypatch.setitem(Config.model_config, "toml_file", str(config))
 

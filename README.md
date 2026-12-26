@@ -194,11 +194,15 @@ recording. See [retention and redaction](./docs/configuration.md#request-log-ret
 
 ## Installation
 
-Interactive `drove chat` uses the [Go chat interface](./go/chat/README.md) and
-requires **Go 1.25 or newer** locally. During `make install`, drove builds the
-client automatically when Go is present, or asks if you want to install Go now
-(you can also run `make install-go` later). The [Go chat guide](./docs/go-migration.md)
-explains upgrading, resuming sessions, and managing a standalone client.
+Interactive `drove chat` uses the [Go chat interface](./go/chat/README.md).
+Tagged releases ship SHA-256-verified prebuilt binaries for Linux and macOS;
+when no matching prebuilt binary is available (such as on an edited local
+checkout), drove compiles the bundled Go sources locally with **Go 1.25 or
+newer**. During `make install`, drove builds the client automatically when Go
+is present, or asks if you want to install Go now (you can also run
+`make install-go` later). The [Go chat guide](./docs/go-migration.md)
+explains prebuilt binaries, upgrading, resuming sessions, and managing a
+standalone client.
 
 ### Install llama-server
 

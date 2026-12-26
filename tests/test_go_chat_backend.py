@@ -125,11 +125,11 @@ async def test_first_frame_resolves_theme_defaults_and_text_colors(running):
         first = chat.frame()
         palettes = first["Palettes"]
         light = palettes[first["Theme"]]
-        light_colors = chat.available_themes["textual-light"].to_color_system().generate()
+        light_theme = chat.available_themes["textual-light"]
         assert light["Dark"] is False
         assert light["Text"] == "#1F1F1F" and light["Background"] == "#E0E0E0"
-        assert light["Primary"] == light_colors["text-primary"]
-        assert light["Accent"] == light_colors["text-accent"]
+        assert light["Primary"] == light_theme.primary
+        assert light["Accent"] == light_theme.accent
         dark = palettes["textual-dark"]
         assert dark["Dark"] is True
         assert dark["Background"] == "#121212" and dark["Surface"] == "#1E1E1E"

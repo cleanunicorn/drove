@@ -136,12 +136,16 @@ async def evaluate(
             ):
                 raise ValueError("Use source snapshots without symlinks")
             shutil.copytree(source, root, ignore=shutil.ignore_patterns(".git"))
-        tools = [
-            t
-            for t in TOOL_DEFINITIONS
-            if t["function"]["name"]
-            in {"read_file", "list_files", "search_files", "write_file", "edit_file", "todo_write"}
-        ]
+        allowed = {
+            "read_file",
+            "read_tool_output",
+            "list_files",
+            "search_files",
+            "write_file",
+            "edit_file",
+            "todo_write",
+        }
+        tools = [t for t in TOOL_DEFINITIONS if t["function"]["name"] in allowed]
         task = case["problem_statement"]
         if snapshots is not None:
             task = (

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from drove.compaction import outgoing_messages
 from drove.sessions import Session, new_session
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE
 from drove.tui import ToolCallEntry, ToolOutputTail
@@ -83,6 +84,8 @@ async def test_ctrl_o_toggles_tool_output_expansion_and_exposes_all_200_lines(
         for entry, row in zip(entries, rows, strict=True):
             assert entry.state == "finished"
             assert not entry.expanded
+            assert row["ToolName"] == "shell_execute"
+            assert "shell command" in row["ToolHelp"] and "OutputID" not in row
             assert row["Body"] == f"Arguments: {{}}\n\nResult:\n{LINES}"
 
         await chat.handle({"Kind": "tools"})
@@ -194,7 +197,7 @@ async def test_a_running_shell_streams_fully_while_expanded(
             await asyncio.gather(timer, return_exceptions=True)
 
 
-async def test_expanded_result_is_what_the_model_received_with_the_truncation_notice(
+async def test_expanded_result_keeps_the_capture_and_links_to_the_model_preview(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     requests: list[list[dict[str, Any]]] = []
@@ -209,13 +212,15 @@ async def test_expanded_result_is_what_the_model_received_with_the_truncation_no
         await chat.handle({"Kind": "tools"})
         frame = chat.frame()
         assert frame["Tools"] is True
-        sent = requests[1][-1]["content"]
-        assert TRUNCATION_NOTICE in sent
-        assert len(sent.encode()) <= TOOL_OUTPUT_LIMIT
-        assert entry.result == sent
-        assert entry._body_text() == f"$ make test\n{sent}"
+        captured = requests[1][-1]["content"]
+        assert TRUNCATION_NOTICE in captured
+        assert len(captured.encode()) <= TOOL_OUTPUT_LIMIT
+        assert entry.result == captured
+        assert entry._body_text() == f"$ make test\n{captured}"
         [row] = [e for e in done["Entries"] if e["Role"] == "tool"]
-        assert row["Body"].endswith(f"$ make test\n{sent}")
+        assert row["Body"].endswith(f"$ make test\n{captured}")
+        preview = outgoing_messages(requests[1])[-1]["content"]
+        assert len(preview) < len(captured) and f"output_id={row['OutputID']}" in preview
 
 
 def test_full_output_is_kept_from_the_start_up_to_the_cap() -> None:

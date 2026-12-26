@@ -49,6 +49,10 @@ instructions, attachments and tool results go to the server. Tools run on
 your machine. Remote endpoints require approval for each file read by default.
 Drove treats `localhost` and loopback IPs as local, including with `--endpoint`.
 
+Expand a [tool row](./chat-tools.md#inspect-tool-output) to see what the tool
+does, its arguments and its captured result. For large results the model gets
+a [preview and can select matching text](./chat-tools.md#what-the-model-receives).
+
 ## Chat model selection
 
 For a new chat, an explicit `MODEL` wins over [the configured default](../configuration.md#default-model),
@@ -205,7 +209,9 @@ drove chat qwen --plan -p "Review the code" --json | jq -c 'select(.type == "res
 ```
 
 The final successful reply goes to stdout. Progress, errors and denials go
-to stderr. `drove -v chat …` enables debug logging. Drove saves the session
+to stderr. Tool progress shows a short target such as a path or command.
+The model uses the same [result previews](./chat-tools.md#what-the-model-receives)
+as in interactive chat. `drove -v chat …` enables debug logging. Drove saves the session
 even after a failed or interrupted turn when possible. Resume it from a
 script or open it in `/sessions`. Headless chat uses the same [automatic
 compaction](./chat-controls.md#compacting-the-context) and loads project
@@ -257,7 +263,8 @@ jobs stay active even if it resumed the same session.
 
 From a source checkout with a running local server, run
 `uv run python scripts/bench_chat.py MODEL`. Each task starts with a fresh
-temporary directory. The two built-in checks compare Python syntax trees
+temporary directory. The model can [search large results](./chat-tools.md#what-the-model-receives)
+with `read_tool_output`. The two built-in checks compare Python syntax trees
 without executing generated code. Each JSON line reports the outcome, tool
 calls and endpoint-reported token usage. A failed check exits nonzero.
 A paused run, a token limit, an endpoint refusal, a truncated text stream

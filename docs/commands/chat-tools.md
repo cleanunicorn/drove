@@ -22,7 +22,7 @@ For `write_file` and `edit_file`, the prompt shows the full unified diff
 against a regular UTF-8 file of up to 256 KiB in the workspace. If Drove
 cannot preview the original, you see the proposed changes only. This
 includes paths outside the workspace or through symlinks. Completed tool
-entries show the literal arguments and up to 120 lines of the diff.
+entries show the arguments and up to 120 lines of the diff.
 
 If a prompt arrives while you're typing, the composer can keep focus. Press
 **Tab** to review the request before using the approval keys. Drove ignores
@@ -47,6 +47,7 @@ These are the defaults before you change [permissions](#edit-conversation-rules)
 | [Interactive shell](#interactive-shell) | Ask for each handoff or reuse request. Ordinary command grants never cover this shell. |
 | `fetch_url` | Ask for an HTTP(S) origin, including scheme, host and port. Up to five redirects are followed. A different origin needs its own approval. Private addresses need explicit approval. |
 | `check_background_task`, `todo_write` | Checking a job and updating the conversation's plan need no approval. |
+| [`read_tool_output`](#what-the-model-receives) | Selecting text from a captured result in this conversation needs no further approval, including on remote endpoints. |
 
 Drove resolves `~`, relative paths and symlinks before checking scope.
 Recursive reads stay within approved directories. An endpoint is local
@@ -170,24 +171,56 @@ A tool row appears as the model writes its arguments. It moves from
 The clock starts after approval. Denied and skipped calls have no execution
 time. A turn's total duration includes waits and approvals. Drove records
 outcomes and timings in saved chats. Older sessions can lack timing data.
+Folded file reads show the number of lines returned or a truncation notice.
+Searches of a saved result show the number of excerpts.
 
-- Click a row, or focus it with **Tab** and press **Enter**, to inspect its
-  arguments and output. **Ctrl+O** expands or folds all tool rows for the
-  current run. **Alt+←/→** moves between failed commands.
+- Click a row or its **[?]** marker, or focus it with **Tab** and press
+  **Enter**. The first line explains what the tool does. The marker may be
+  hidden on narrow screens. **Ctrl+O** expands or folds all tool rows for
+  the current run. **Alt+←/→** moves between failed commands.
+- Expanded calls show labeled arguments, with grouped lists and line breaks
+  preserved in values. A simple shell call shows the command after `$`.
+  Incomplete or malformed arguments stay literal. On color terminals, Drove
+  highlights recognized code, search matches, diffs, JSON and shell output
+  such as the exit status. Other text stays plain.
 - Calls run in order except adjacent read-only tools that need no approval.
   Those can run in parallel under a group row. Expand or fold the group
   with **Enter**. The grouping survives a session resume.
 - `shell_execute` streams recent lines while running. Expand it for output
   from the start. Drove sets `PYTHONUNBUFFERED=1` and uses `stdbuf` when
   available. Some programs still buffer output until exit. When a command finishes,
-  the row shows the result sent to the model, with stdout, stderr and the
+  the row shows the captured result, with stdout, stderr and the
   return code. Background jobs keep counting until completion, even after
   a reply. Quitting records unfinished commands as stopped.
 
-Tool results are capped at 20 KiB. Long shell output keeps the beginning and
-end of each stream so the model can see final errors. Truncated shell results
-include a private temporary log path for the interleaved output. Logs can
-contain secrets. Remove them when finished. Output beyond 64 MiB per command
+### What the model receives
+
+Drove sends results of up to 4,096 characters directly. For longer results,
+the model gets a preview with 512 characters from each end, the size and
+an `output_id`. Expand the row to see the captured text and the same ID.
+This works even with automatic compaction off.
+
+The model can use `read_tool_output` to select just what it needs. For
+example, after a long build, ask it to find `FAILED` in the previous output
+and show the surrounding lines. It can search with `query` (up to 512
+characters of literal, case-sensitive text on one line), then use
+`start_line` and `end_line` to read an inclusive range. Lines count from
+1 in the captured result, including headers. A match in a long line returns
+nearby text. To read further, the model can specify a 1-based
+`start_column` on the first selected line. Each reply fits within 4,096
+characters and gives continuation coordinates if more is available.
+
+An ID refers only to tool results in this conversation, including its
+archives after compaction and resume. After `/undo`, the model can no longer
+retrieve a result that belonged only to the discarded turns. Looking up an
+ID never reruns a tool or opens a file. Treat any captured text as shareable with the endpoint,
+since the model can ask for more of it without a new approval.
+
+The capture limit remains 20 KiB per result. Long shell output keeps the
+beginning and end of each stream. A lookup can only search the retained
+text. Truncated shell results include a private temporary log path for
+the interleaved output. Logs can contain secrets. Remove them when finished.
+Output beyond 64 MiB per command
 is omitted from the log and the path is labelled partial. Reading a log
 outside the workspace requires the usual read approval.
 
@@ -387,10 +420,10 @@ want the model to request access to its state.
 
 During a user turn, Drove remembers file reads across automatic compaction and
 shell commands. Each read still checks permissions and runs again. Drove keeps
-the full result in the session. Prompts and summaries can shorten a large
-repeat only when an earlier read of the same path, line range and numbering
-mode returned the same text and is still visible. If that copy disappears,
-the next matching read supplies the text again.
+the captured result in the session. When an earlier read of the same path,
+line range and numbering mode returned the same text and is still visible,
+prompts and summaries can replace a repeat with a short reference. If that
+copy disappears, the next matching read supplies the text or its preview again.
 
 Eight unchanged reads in the last 20 tool calls trigger a reminder. At 12,
 the model gets a recovery checkpoint with recent file ranges and the window

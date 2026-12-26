@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -254,6 +255,36 @@ async def test_background_commands_end_on_idle_cancel_or_exit(tmp_path, endpoint
                 assert await c.prompt(sid) == {"stopReason": "end_turn"}
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+async def test_tool_preview_survives_resume_and_keeps_captured_output_in_acp(tmp_path, endpoint):
+    replies, requests = endpoint
+    log = tmp_path / "build.log"
+    passing = "passed all checks for this build step\n" * 80
+    log.write_text(passing + "unrelated detail\nFAILED build step\n" + passing)
+    replies.extend([call("read_file", path=log.name), {"content": "checking"}])
+    async with agent(tmp_path, "--plan") as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        await c.prompt(sid)
+        assert any(t["function"]["name"] == "read_tool_output" for t in requests[0]["tools"])
+        captured = next(u["rawOutput"] for u in c.updates if "rawOutput" in u)
+        assert "FAILED build step" in captured and "unrelated detail" in captured
+        preview = requests[-1]["messages"][-1]["content"]
+        assert "FAILED" not in preview and "unrelated detail" not in preview
+        handle = re.search(r"output_id=([a-f0-9]+)", preview)[1]
+        await c.request("session/close", sessionId=sid)
+
+        # A query operates on the original capture, even if the underlying file changed.
+        log.write_text("new version")
+        await c.request("session/resume", sessionId=sid, cwd=str(tmp_path))
+        replies.extend(
+            [call("read_tool_output", output_id=handle, query="FAILED"), {"content": "done"}]
+        )
+        await c.prompt(sid)
+        assert not c.permissions
+        assert next(u["kind"] for u in c.updates if "kind" in u) == "read"
+        assert "FAILED build step" in requests[-1]["messages"][-1]["content"]
+        assert "unrelated detail" not in json.dumps(requests)
 
 
 async def test_mcp(tmp_path, endpoint):

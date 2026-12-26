@@ -30,8 +30,8 @@ from drove.compaction import (
 from drove.progress import TurnProgress, adaptive_options
 from drove.sessions import Session, new_session, read_asset, save_session, session_endpoint
 from drove.snapshots import SnapshotStore
+from drove.tool_output import read_tool_output
 from drove.tool_policy import (
-    READ_TOOLS,
     WRITE_TOOLS,
     Decision,
     Grant,
@@ -51,6 +51,7 @@ from drove.tools import (
     EXPLORE_TOOL_DEFINITIONS,
     PLAN_MODE_BLOCKED_TOOLS,
     PLAN_MODE_DENIED,
+    READ_ONLY_TOOLS,
     TOOL_DEFINITIONS,
     FileVersions,
     OriginApproval,
@@ -65,7 +66,7 @@ from drove.tools import (
     validate_explore_args,
     with_plan_mode_note,
 )
-from drove.tui.previews import _context_used
+from drove.tui.previews import _context_used, format_tool_target, visible
 from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
 from drove.verification import TurnVerification
 
@@ -149,8 +150,8 @@ class ExternalTools(Protocol):
     async def call(self, name: str, arguments: str) -> str: ...
 
 
-def _preview(arguments: str) -> str:
-    text = " ".join(arguments.split())
+def _preview(name: str, arguments: str) -> str:
+    text = " ".join(visible(format_tool_target(name, arguments)).split())
     return text if len(text) <= _PREVIEW_CHARS else text[: _PREVIEW_CHARS - 1] + "…"
 
 
@@ -449,6 +450,8 @@ class AgentLoop:
         name: str,
         arguments: str,
         *,
+        history: list[dict[str, Any]],
+        compactions: list[dict[str, Any]],
         policy: PolicyContext,
         grant: Grant | None,
         versions: FileVersions,
@@ -466,6 +469,8 @@ class AgentLoop:
         on_output: OutputCallback | None = None,
         track: Callable[[asyncio.Task[str] | None], None] | None = None,
     ) -> str:
+        if name == "read_tool_output":
+            return await asyncio.to_thread(read_tool_output, arguments, history, compactions)
         origins, internal = fetch_origins(policy, grant)
         context = ToolContext(
             cwd=policy.cwd,
@@ -544,7 +549,7 @@ class AgentLoop:
             if await self._allowed(call, decision):
                 return True
             why = f" ({decision.reason})" if decision.reason else ""
-            self.out.note(f"denied {name} {_preview(arguments)}: needs approval{why}")
+            self.out.note(f"denied {name} {_preview(name, arguments)}: needs approval{why}")
             return False
 
         def interrupted() -> None:
@@ -558,11 +563,13 @@ class AgentLoop:
             await self.out.event("tool_running", id=call["id"])
             if server is not None and self.external:
                 return await self.external.call(name, arguments)
-            self.out.progress(f"running {name} {_preview(arguments)}")
+            self.out.progress(f"running {name} {_preview(name, arguments)}")
             stop = threading.Event()
             return await self.execute_local(
                 name,
                 arguments,
+                history=self.history,
+                compactions=self.session.compactions,
                 policy=self.policy,
                 grant=grant,
                 versions=self.file_versions,
@@ -768,7 +775,7 @@ class AgentLoop:
 
     def _can_parallelize_read(self, call: Call) -> bool:
         """Only parallelize read-only calls that will not trigger an interactive approval prompt."""
-        if call["name"] not in READ_TOOLS:
+        if call["name"] not in READ_ONLY_TOOLS:
             return False
         if self.approve is None or self.run.skip_permissions or self.policy.allow_all:
             return True
@@ -853,7 +860,9 @@ class AgentLoop:
 
         def parallel_read(call: Call) -> bool:
             return (
-                can_parallelize is not None and call["name"] in READ_TOOLS and can_parallelize(call)
+                can_parallelize is not None
+                and call["name"] in READ_ONLY_TOOLS
+                and can_parallelize(call)
             )
 
         progress = TurnProgress()
@@ -923,7 +932,7 @@ class AgentLoop:
                 commit()
                 progress.begin_batch()
                 metrics["batch_size"] = len(ordered)
-                if all(call["name"] in READ_TOOLS for _, call in ordered):
+                if all(call["name"] in READ_ONLY_TOOLS for _, call in ordered):
                     metrics["next_effort"] = "low"
                 runs: list[dict[str, Any] | None] = []
                 batches = 0
@@ -1023,8 +1032,9 @@ class AgentLoop:
 _EXPLORE_MAX_STEPS = 8
 _EXPLORE_SYSTEM_PROMPT = (
     "You are a fast, read-only codebase exploration subagent. Answer the question using"
-    " search_files, list_files, and read_file. Be concise and cite exact file paths, line"
-    " numbers, and symbol names so the parent agent does not need to re-read whole files."
+    " search_files, list_files, and narrow read_file ranges. Use read_tool_output for"
+    " specific matches or lines missing from a preview. Be concise and cite exact file"
+    " paths, line numbers, and symbol names so the parent agent need not re-read whole files."
 )
 
 
@@ -1113,7 +1123,12 @@ class _ExploreLoop(AgentLoop):
             return f"Error: subagent is read-only and cannot call '{name}'", "failed"
         if loop_guard and (blocked := loop_guard.check(name, args)):
             return blocked, "failed"
-        result = await asyncio.to_thread(self.execute, name, args, context=self.context)
+        if name == "read_tool_output":
+            result = await asyncio.to_thread(
+                read_tool_output, args, self.history, self.session.compactions
+            )
+        else:
+            result = await asyncio.to_thread(self.execute, name, args, context=self.context)
         failed = isinstance(result, ToolFailure)
         if loop_guard:
             loop_guard.record(name, args, failed=failed)

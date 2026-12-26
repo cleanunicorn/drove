@@ -79,6 +79,13 @@ class Endpoint(BaseHTTPRequestHandler):
                     if not self.server.release.wait(timeout=20):
                         return
                 tool("write", "write_file", path="approval.txt", content="allowed")
+            elif msg["role"] == "user" and msg["content"] == "inspect log":
+                tool("read-log", "read_file", path="build.log")
+            elif msg.get("tool_call_id") == "read-log":
+                match = re.search(r"output_id=([a-f0-9]+)", msg["content"])
+                tool(
+                    "inspect", "read_tool_output", output_id=match[1] if match else "", query="FAIL"
+                )
             elif msg["role"] == "user" and msg["content"] in ("handoff", "reuse"):
                 mode = msg["content"]
                 if self.server.delayed:
@@ -943,6 +950,24 @@ def test_permissions_window_sets_a_tool_and_saves_the_default(chat, tmp_path):
     chat.send("n")
     chat.expect("ReplyNumber2")
     assert not (chat.cwd / "approval.txt").exists()
+
+
+def test_go_chat_inspects_only_requested_lines_of_a_large_result(chat):
+    passing = "all checks for this package passed\n" * 80
+    (chat.cwd / "build.log").write_text(passing + "red herring\nFAIL at upload\n" + passing)
+    chat.send("inspect log\r")
+    chat.expect("ReplyNumber3")
+    preview = chat.requests[1]["messages"][-1]["content"]
+    assert "read_tool_output" in preview and "FAIL" not in preview
+    assert "FAIL at upload" in chat.requests[2]["messages"][-1]["content"]
+    assert "red herring" not in json.dumps(chat.requests)
+    assert "[?]" in CSI.sub("", chat.raw_history)
+    chat.send("\x0f")  # Ctrl+O
+    chat.expect("Finds text or lines in a saved result")
+    chat.expect("Output ID")
+    chat.expect("Query")
+    chat.expect("FAIL at upload")
+    assert 'Arguments: {"output_id"' not in CSI.sub("", chat.raw_history)
 
 
 @pytest.mark.parametrize("decision", ["n", "\x1b", "y"], ids=["deny", "escape", "allow-once"])

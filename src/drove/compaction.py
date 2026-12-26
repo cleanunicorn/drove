@@ -8,8 +8,8 @@ instructions is a single leading system message.
 
 Between turns the whole conversation is summarised (:func:`summary_span`). Inside a
 turn that is still calling tools (:func:`turn_summary_span`) everything is
-summarised except the latest assistant tool call and its results, which the model
-needs verbatim to take its next step; the turn's user message is carried after the
+summarised except the latest assistant tool call and its results, which still use
+the usual previews. The turn's user message is carried after the
 summary as a copy marked ``restated``, because chat templates expect a user message
 before the assistant's. The cut always falls before an assistant or user message,
 so a tool call is never separated from its results.
@@ -20,7 +20,6 @@ results with a short stub, which keeps each call paired with its result.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -29,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from drove.chat_images import content_text
+from drove.tool_output import INLINE_CHARS, output_id, output_key, preview_output
 
 CompactionKind = Literal["summary", "tools"]
 
@@ -175,7 +175,7 @@ def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _prompt_result(
     message: dict[str, Any], visible: set[str], *, preview: int | None = None
 ) -> str:
-    """Only point to a full result that survived the latest compaction."""
+    """Only point to a visible result and use the same excerpts in summaries."""
     content = message.get("content", "")
     if not isinstance(content, str):
         return ""
@@ -187,6 +187,7 @@ def _prompt_result(
             content = "[Unchanged. See prior read_file result or request a narrower range.]"
         else:
             visible.add(key)
+    content = preview_output(content)
     if preview is not None:
         content = _clip(content, preview, tail=TOOL_RESULT_TAIL)
     return content + notice
@@ -240,13 +241,9 @@ def is_masked_tool_output(content: object) -> bool:
     )
 
 
-def _output_key(content: str) -> str:
-    return hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
-
-
 def _masked(message: dict[str, Any], stub: str) -> dict[str, Any]:
     """*message* with *stub* for its output, and a local key to find the original by."""
-    progress = {**message.get("progress", {}), "output_key": _output_key(message["content"])}
+    progress = {**message.get("progress", {}), "output_key": output_key(message["content"])}
     return {**message, "content": stub, "progress": progress}
 
 
@@ -274,8 +271,8 @@ def restore_tool_outputs(
     positions: dict[ResultKey, list[int]] = defaultdict(list)
     for i, message in enumerate(messages):
         if message.get("role") == "tool" and is_masked_tool_output(message.get("content")):
-            output_key = message.get("progress", {}).get("output_key")
-            positions[message["tool_call_id"], output_key].append(i)
+            key = message.get("progress", {}).get("output_key")
+            positions[message["tool_call_id"], key].append(i)
 
     originals: dict[ResultKey, list[str]] = defaultdict(list)
     ambiguous: set[ResultKey] = set()
@@ -286,7 +283,7 @@ def restore_tool_outputs(
         for tool in archive["messages"]:
             if tool.get("role") == "tool" and isinstance(tool.get("content"), str):
                 call_id, content = tool["tool_call_id"], tool["content"]
-                exact = (call_id, _output_key(content))
+                exact = (call_id, output_key(content))
                 batch[exact if exact in positions else (call_id, None)].append(content)
         for identity, contents in batch.items():
             if identity[1] is None and identity in originals:
@@ -344,9 +341,10 @@ def pending_tokens(history: list[dict[str, Any]]) -> int:
         start -= 1
     pending_messages = history[start:]
     if any(m.get("progress", {}).get("repeat_read") for m in pending_messages):
-        # Count references and checkpoint notices as the endpoint sees them.
-        pending_messages = outgoing_messages(history)[start:]
-    pending = sum(len(content_text(m.get("content"))) for m in pending_messages)
+        # This already applies previews, references and checkpoint notices.
+        pending = sum(len(m["content"]) for m in outgoing_messages(history)[start:])
+    else:
+        pending = sum(len(preview_output(content_text(m.get("content")))) for m in pending_messages)
     return pending // CHARS_PER_TOKEN
 
 
@@ -527,10 +525,12 @@ def _observation_breadcrumb(call_info: tuple[str, str] | None, content: str) -> 
             exit_code = code.strip().splitlines()[0].strip()
             if exit_code.removeprefix("-").isdigit():
                 exit_note = f"exit {exit_code}, "
-    return (
-        f"{TOOL_OUTPUT_MASKED_PREFIX} {label}{target} ({exit_note}{lines_label})."
-        " Re-read or re-run if needed.]"
+    hint = (
+        f"Use read_tool_output with output_id={output_id(content)} if needed."
+        if len(content) > INLINE_CHARS
+        else "Re-read or re-run if needed."
     )
+    return f"{TOOL_OUTPUT_MASKED_PREFIX} {label}{target} ({exit_note}{lines_label}). {hint}]"
 
 
 def mask_old_observations(
@@ -581,7 +581,7 @@ def mask_old_observations(
             continue
         archived.append(message)
         rewritten[index] = _masked(message, stub)
-        chars_saved += len(content) - len(stub)
+        chars_saved += len(preview_output(content)) - len(stub)
     if archived and any(history[i].get("progress", {}).get("repeat_read") for i in tools):
         # Masking the first copy may expand a later reference back to full text.
         def tool_chars(messages: list[dict[str, Any]]) -> int:

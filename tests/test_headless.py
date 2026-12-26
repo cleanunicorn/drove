@@ -154,7 +154,7 @@ def test_tool_needing_approval_is_denied_and_reported(env) -> None:
     assert result.exit_code == 0
     tool.assert_not_called()
     assert result.stdout == "Gave up\n"
-    assert "denied shell_execute" in result.stderr
+    assert "denied shell_execute $ rm -rf build" in result.stderr
     tool_message = stream.requests[1][-1]
     assert tool_message == {"role": "tool", "tool_call_id": "call_1", "content": HEADLESS_DENIED}
 
@@ -180,7 +180,7 @@ def test_saved_grant_allows_the_exact_command(env) -> None:
     assert result.exit_code == 0
     tool.assert_called_once()
     assert "denied" not in result.stderr
-    assert "running shell_execute" in result.stderr
+    assert "running shell_execute $ make test" in result.stderr
     assert stream.requests[1][-1]["content"] == "ok"
 
 

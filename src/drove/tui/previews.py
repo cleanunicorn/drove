@@ -13,19 +13,35 @@ from typing import Any
 
 from drove.compaction import is_masked_tool_output
 from drove.tool_policy import TOOL_OUTPUT_LIMIT, TRUNCATION_NOTICE, cap_prefix, join_tool_path
-from drove.tools import _clamp_timeout, _Refused, apply_edits_to_text, parse_edit_specs
+from drove.tools import _clamp_timeout, _Refused, _valid_wait, apply_edits_to_text, parse_edit_specs
 from drove.tui.pane import middle_truncate
 
 TOOL_DENIED = "Error: Tool execution denied by user."
 #: Recent warning toasts kept for the Info panel.
 WARNINGS_KEPT = 20
-#: Most recent tool output kept for the live preview; the model always gets all of it.
+#: Most recent tool output kept for the live preview.
 TOOL_OUTPUT_TAIL_CHARS = 4096
 #: Lines of that tail shown under a running tool.
 TOOL_OUTPUT_LINES = 6
 TOOL_ARGUMENTS_PREVIEW = 60
 DIFF_MAX_FILE_BYTES = 256 * 1024
 DIFF_MAX_LINES = 120
+
+# Short explanations for people inspecting a call. The model's tool descriptions
+# also contain usage instructions and option names that would crowd the row.
+TOOL_HELP = {
+    "read_file": "Reads a file or a range of lines and shows the line numbers.",
+    "read_tool_output": "Finds text or lines in a saved result without running the tool again.",
+    "write_file": "Creates a file or replaces all its contents, creating directories as needed.",
+    "edit_file": "Replaces matching text in an existing file and shows the changes.",
+    "list_files": "Lists files and folders, optionally including subfolders.",
+    "search_files": "Finds files by name or searches their contents for matching lines.",
+    "explore_codebase": "Asks a separate read-only agent to investigate the project.",
+    "shell_execute": "Runs a shell command, which can change files and start other programs.",
+    "check_background_task": "Checks a background command's status and latest output.",
+    "fetch_url": "Downloads a page or data from a web address, following redirects.",
+    "todo_write": "Updates the task checklist for this conversation.",
+}
 
 
 def _compact_tokens(count: int) -> str:
@@ -207,6 +223,20 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
             return f"{path}{span}"
         return path
 
+    if name == "read_tool_output" and isinstance(parsed.get("output_id"), str):
+        target = _truncate(parsed["output_id"], 24)
+        start, end = parsed.get("start_line", 1), parsed.get("end_line")
+        if type(start) is int and ("start_line" in parsed or type(end) is int):
+            target += f":L{start}-{end}" if type(end) is int else f":L{start}…"
+        if isinstance(query := parsed.get("query"), str):
+            target = f"“{_truncate(query, 32)}” in {target}"
+        return target
+
+    if name == "check_background_task" and isinstance(parsed.get("task_id"), str):
+        target = _truncate(parsed["task_id"], 40)
+        wait = parsed.get("wait")
+        return f"{target} · wait {wait}s" if _valid_wait(wait) and wait else target
+
     if name == "list_files":
         raw_path = parsed.get("path")
         if isinstance(raw_path, str) and raw_path.strip():
@@ -217,12 +247,12 @@ def format_tool_target(name: str, arguments: str, *, diff_stat: str | None = Non
         parts: list[str] = []
         if isinstance(parsed.get("content_query"), str) and parsed["content_query"]:
             parts.append(f"/{_truncate(parsed['content_query'], 28)}/")
-        if isinstance(parsed.get("pattern"), str) and parsed["pattern"]:
-            parts.append(_truncate(parsed["pattern"], 24))
+        pattern = parsed.get("name_pattern", parsed.get("pattern"))
+        if isinstance(pattern, str) and pattern:
+            parts.append(_truncate(pattern, 24))
         if isinstance(parsed.get("path"), str) and parsed["path"] not in {"", "."}:
             parts.append(f"in {_truncate(parsed['path'], 24)}")
-        if parts:
-            return " ".join(parts)
+        return " ".join(parts) or "."
 
     if name == "fetch_url" and isinstance(parsed.get("url"), str):
         return _truncate(parsed["url"], TOOL_ARGUMENTS_PREVIEW)
@@ -415,7 +445,8 @@ def read_outcome(result: str) -> str:
     if TRUNCATION_NOTICE in result:
         return "truncated"
     content = re.sub(r"(?:^|\n)\[(?:more|total) lines: [^\]]+\]\Z", "", result)
-    count = len(content.splitlines())
+    # read_file numbers LF-delimited lines, even in text containing U+2028.
+    count = content.count("\n") + int(bool(content) and not content.endswith("\n"))
     return f"{count} line{'s' if count != 1 else ''}"
 
 
@@ -423,6 +454,18 @@ def summarize_result(name: str, result: str, *, diff_stat: str | None = None) ->
     """Produce a compact single-line summary of a tool's result."""
     if not result:
         return "ok"
+    if name == "read_file" and (
+        is_masked_tool_output(result)
+        or TRUNCATION_NOTICE in result
+        or result.rpartition("\n")[2].startswith(("[total lines: ", "[more lines: "))
+    ):
+        return read_outcome(result)
+    if name == "read_tool_output" and re.match(r"\d+(?::\d+)?\| ", result):
+        excerpts, more, _ = result.partition("\n[Continue with ")
+        count = excerpts.count("\n") + 1
+        if more:
+            return f"{count} shown · more available"
+        return f"{count} excerpt{'s' if count != 1 else ''}"
     if name == "shell_execute":
         code_line = ""
         first_output = ""
@@ -472,7 +515,7 @@ class ToolOutputTail:
     """Thread-safe record of a running tool's output, read by the UI timer.
 
     Keeps a short tail for the folded preview and, for the expanded view, the output
-    from its start up to the tool output cap, as the model will receive it.
+    from its start up to the tool output cap.
     """
 
     def __init__(

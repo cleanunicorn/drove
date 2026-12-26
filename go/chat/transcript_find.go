@@ -84,7 +84,18 @@ func (t *Transcript) search(step int, reveal bool) {
 		}
 		source := e.Body
 		if isTool(e) {
-			source += "\n" + e.SearchText + "\n" + e.Title + "\n" + e.Tail
+			source += "\n" + e.SearchText + "\n" + e.Title + "\n" + e.Tail + "\n" + e.ToolHelp + "\n" + e.OutputID
+			// Find the displayed labels and unescaped strings even when the
+			// call is folded. Keep the original argument text searchable too.
+			_, body := splitToolTiming(e.Body)
+			if raw, ok := strings.CutPrefix(body, "Arguments: "); ok {
+				args, _, _ := parseToolArguments(raw)
+				var fields strings.Builder
+				for _, arg := range args {
+					fields.WriteString("\n" + arg.label() + " " + arg.value)
+				}
+				source += fields.String()
+			}
 		}
 		if strings.Contains(fold.String(source), query) {
 			f.matches = append(f.matches, transcriptPart{e.ID, false})

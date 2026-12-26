@@ -2879,7 +2879,8 @@ class ChatApp:
             self._conversation_rules is not None,
             skill_roots=self._skill_roots(),
             accept_edits=self._accept_edits,
-            # Nothing asks with that flag, so no approval limits what a call may read.
+            # Nothing asks with that flag, so an Ask must not narrow what a call may read.
+            # The usual limits stay, for example for links that lead out of the workspace.
             access={
                 key: access
                 for key, access in self._access.items()

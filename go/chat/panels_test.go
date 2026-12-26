@@ -395,6 +395,23 @@ func TestApprovalOpensAtTheRequest(t *testing.T) {
 	}
 }
 
+func TestLongTitleKeepsTheScrollMark(t *testing.T) {
+	var m Panel
+	title := "⚡ Write src/some/deep/package/that/is/long/previews.py (+60 new)?"
+	m.Set(&Dialog{ID: "a", Kind: "approval", Inline: true, Title: title, Body: strings.Repeat("+line\n", 60)})
+	for width := 20; width <= 100; width++ {
+		view := ansi.Strip(m.View(width, 12, Palette{}))
+		if !strings.Contains(view, "↑↓ 1/") || !strings.Contains(view, "⚡ W") {
+			t.Fatalf("width %d does not say that more follows:\n%s", width, view)
+		}
+		for _, line := range strings.Split(view, "\n") {
+			if ansi.StringWidth(line) > width {
+				t.Fatalf("width %d: %q", width, line)
+			}
+		}
+	}
+}
+
 func TestApprovalMarksEachLineOfACommand(t *testing.T) {
 	const long = "$ echo Compare the build output with the previous release and then run it"
 	for _, width := range []int{10, 12} { // A command can also contain the mark itself.

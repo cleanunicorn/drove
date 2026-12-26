@@ -130,6 +130,15 @@ def approval_title(name: str, arguments: str, *, diff_stat: str | None = None) -
     }.get(name, f"Allow {visible(name)}?")
 
 
+def _argument_name(key: str) -> str:
+    """*key* for a prompt, quoted if it could pass for another argument or a line of a diff."""
+    if key == "url":
+        return "URL"
+    if key.isidentifier():
+        return visible(key).replace("_", " ").capitalize()
+    return visible(json.dumps(key, ensure_ascii=False))
+
+
 def approval_body(name: str, arguments: str, *, diff: str | None = None) -> str:
     """Everything a tool call will use, as text a person can check instead of JSON."""
     try:
@@ -156,8 +165,7 @@ def approval_body(name: str, arguments: str, *, diff: str | None = None) -> str:
     elif diff is not None:
         shown = {"path", "content", "edits", "old_string", "new_string"}
     lines.extend(
-        f"{'URL' if key == 'url' else visible(key).replace('_', ' ').capitalize()}: "
-        f"{_readable(value)}"
+        f"{_argument_name(key)}: {_readable(value)}"
         for key, value in args.items()
         if key not in shown
     )

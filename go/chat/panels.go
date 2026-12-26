@@ -780,7 +780,9 @@ func (m *Panel) View(width, maxHeight int, p Palette) string {
 	}
 	m.offset = min(m.lastOffset, max(0, m.offset))
 	if m.lastOffset > 0 {
-		header[0] += fmt.Sprintf("  ↑↓ %d/%d", m.offset+1, m.lastOffset+1)
+		// A long title must not push out the only sign that there is more to read.
+		mark := fmt.Sprintf("  ↑↓ %d/%d", m.offset+1, m.lastOffset+1)
+		header[0] = ansi.Truncate(header[0], max(0, w-ansi.StringWidth(mark)), "…") + mark
 	}
 	if showBorder {
 		m.lines = append(m.lines, "")

@@ -14,8 +14,9 @@
   that it is still running.
 - Stopped crafted command output from freezing chat on the way back to the
   interactive shell, and restored two terminal modes that tmux leaves on.
-- Fixed approval prompts that hid the end of a command after a long word, or
-  showed a path with a line break as part of a diff.
+- Fixed approval prompts that hid the end of a command after a long word, showed a
+  path or argument name with a line break as part of a diff, or dropped the **↑↓**
+  mark next to a long title.
 - Corrected what `/permissions`, `/info` and the status line say about a shell you
   already approved, `--accept-edits` and `--dangerously-skip-permissions`.
 - Said in `/permissions` that rules are not saved with the defaults.

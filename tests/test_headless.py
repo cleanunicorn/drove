@@ -619,7 +619,9 @@ def _tool(call_id: str, usage: dict[str, int]) -> Script:
     ]
 
 
-def _compacting_run(tmp_path: Path, stream: FakeStream, *, auto: bool = True):
+def _compacting_run(
+    tmp_path: Path, stream: FakeStream, *, auto: bool = True, tool_output: str = "r" * 4000
+):
     stdout, stderr = io.StringIO(), io.StringIO()
     run = HeadlessRun(
         base_url="http://127.0.0.1:8080",
@@ -637,7 +639,7 @@ def _compacting_run(tmp_path: Path, stream: FakeStream, *, auto: bool = True):
         return 1000
 
     def tool(name: str, arguments: str, **kwargs: Any) -> str:
-        return "r" * 4000
+        return tool_output
 
     with (
         patch("drove.headless.stream_chat_events", stream),
@@ -744,6 +746,28 @@ def test_headless_overflow_fallback_retries_only_once(tmp_path: Path) -> None:
     assert code == 1 and "still too long" in stderr
     assert len(stream.requests) == 6
     assert [e["messages"] for e in events if e["type"] == "compaction"] == [1]
+
+
+def test_headless_overflow_falls_back_to_dropping_tool_outputs(tmp_path: Path) -> None:
+    from drove.compaction import TOOL_OUTPUT_DROPPED
+    from drove.tui.stream import ContextOverflowError
+
+    low = {"prompt_tokens": 90, "completion_tokens": 10}
+    stream = FakeStream(
+        _tool("c1", low),
+        _tool("c2", low),
+        _tool("c3", low),
+        ContextOverflowError("Request failed (HTTP 400): too long."),
+        _summary(""),  # The server confirms completion but returns an empty summary.
+        _text("done"),  # the retried reply succeeds after older tool outputs are dropped
+    )
+    code, events, stderr = _compacting_run(tmp_path, stream, tool_output="r" * 200)
+    assert code == 0
+    assert "Could not compact" not in stderr
+    assert [e["messages"] for e in events if e["type"] == "compaction"] == [1]
+    resent = [m["content"] for m in stream.requests[-1] if m["role"] == "tool"]
+    assert resent == [TOOL_OUTPUT_DROPPED, "r" * 200, "r" * 200]
+    assert events[-1]["reply"] == "done"
 
 
 def test_headless_overflow_without_auto_compaction_fails(tmp_path: Path) -> None:

@@ -86,7 +86,8 @@
   in terminal chat, headless chat and ACP when the server reported
   “Context size has been exceeded” in JSON or plain text. Drove now tries
   to shorten older tool results if a summary fails and discards the
-  unfinished draft before retrying once.
+  unfinished draft before retrying once. Successful recovery resumes
+  automatic threshold checks for the rest of the turn.
 - Prevented interrupted summaries from replacing the conversation.
 - Fixed `/undo` leaving tool results shortened after overflow recovery,
   including after resuming a saved chat.

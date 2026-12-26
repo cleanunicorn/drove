@@ -13,6 +13,66 @@ from drove.hardware import HardwareProfile
 from tests.hardware_helpers import GIB, mac_studio_128gb
 
 
+def test_doctor_checks_cuda_build_separately_from_installed_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hw = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=32 * GIB,
+        gpu_backend="cuda",
+        gpu_name="RTX 3080",
+        gpu_vram_bytes=10 * GIB,
+    )
+
+    def detect(binary: str) -> HardwareProfile:
+        assert binary == "/bin/sh"
+        return hw
+
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", detect)
+    monkeypatch.setattr("drove.cli.runtime.detect_hardware", detect)
+    monkeypatch.setenv("DROVE_LLAMA_SERVER_BIN", "/bin/sh")
+    monkeypatch.setenv("DROVE_RUNTIMES_DIR", str(tmp_path / "runtimes"))
+    compiler = tmp_path / "nvcc"
+    monkeypatch.setenv("CUDACXX", str(compiler))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    for name in ("CC", "CXX", "CMAKE_GENERATOR"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("cc", "c++", "cmake", "git", "make"):
+        tool = tmp_path / name
+        tool.write_text("#!/bin/sh\necho 'test tool'\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("CXX", "c++ -m64")
+    runner = CliRunner()
+    missing = runner.invoke(app, ["doctor"])
+    assert missing.exit_code == 0, missing.output
+    assert "/bin/sh" in missing.stdout
+    assert "llama.cpp build (CUDA)" in missing.stdout
+    assert "nvcc not found" in missing.stdout
+    assert "CUDACXX" in missing.stdout
+
+    compiler.write_text("#!/bin/sh\necho 'test CUDA compiler'\n")
+    compiler.chmod(0o755)
+    found = runner.invoke(app, ["doctor"])
+    assert found.exit_code == 0, found.output
+    assert "tools available" in found.stdout
+    assert f"nvcc {compiler}" in found.stdout
+
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text('#!/bin/sh\n[ "$1" != "--query-gpu=name,compute_cap" ]\n')
+    smi.chmod(0o755)
+    failed = runner.invoke(app, ["doctor"])
+    assert failed.exit_code == 0, failed.output
+    assert "tools available" not in failed.stdout
+    assert "nvidia-smi" in failed.stdout
+    assert f"nvcc {compiler}" in failed.stdout
+    install = runner.invoke(app, ["runtime", "install", "--offline"])
+    assert install.exit_code == 1
+    assert "nvidia-smi" in install.output
+    assert not (tmp_path / "runtimes").exists()
+
+
 def test_doctor_displays_metal_budget_and_sysctl_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

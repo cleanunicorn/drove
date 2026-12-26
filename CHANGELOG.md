@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added llama.cpp build tool checks to `drove doctor` and managed source
+  installs, with setup instructions for missing compilers.
+
+### Fixed
+
+- Fixed CUDA runtime builds that failed to find `nvcc` when the toolkit was
+  installed in `/usr/local/cuda` or a configured location outside `PATH`.
+
 ## v0.59.0 (2026-12-25)
 
 ### Added

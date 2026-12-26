@@ -87,6 +87,7 @@ from drove.model_store import (
     read_mlx_text_config,
     resolve_draft_model,
 )
+from drove.runtime_build import auto_backend, inspect_build_tools
 from drove.runtimes import diagnostic_binary, resolve_binary
 from drove.workload import recommend_workload, workload_context
 
@@ -246,7 +247,7 @@ def _cpu_cores_label(hw: HardwareProfile) -> str | None:
 
 
 def doctor(ctx: typer.Context) -> None:
-    """Inspect hardware, GPU/Metal limits, and backend acceleration."""
+    """Inspect hardware, backend acceleration and llama.cpp build tools."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
     banner()
@@ -300,6 +301,12 @@ def doctor(ctx: typer.Context) -> None:
     backend_rows: list[tuple[str, object]] = [
         ("llama-server", llama_path or f"missing ({conf.llama_server_bin!r} not on PATH)"),
     ]
+    build_backend = auto_backend(hw)
+    tools = inspect_build_tools(build_backend)
+    build_status = "\n".join(tools.problems) or "tools available"
+    if tools.nvcc and "nvcc" in tools.versions:
+        build_status = f"nvcc {tools.nvcc} · {build_status}"
+    backend_rows.append((f"llama.cpp build ({build_backend.upper()})", build_status))
     if hw.is_apple_silicon:
         mlx_status = (
             "installed (mlx-lm)"

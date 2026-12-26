@@ -177,6 +177,7 @@ class PermissionsModal:
                         "Standard": self._standard(category),
                         "AsksWith": list(ASKS_WITH.get(key, ())),
                         "Approved": key == TERMINAL and self._shell_trusted,
+                        "NoRules": key == TERMINAL or (self._remote and category == "read_files"),
                         "Choices": [
                             {"ID": access, "Label": label} for access, label in access_choices(key)
                         ],

@@ -21,9 +21,10 @@
   already approved, `--accept-edits` and `--dangerously-skip-permissions`.
 - Said in `/permissions` that rules are not saved with the defaults.
 - Fixed the model getting around **Ask every time**. For **Shell commands** it now also
-  covers the interactive shell, and for a single read tool it covers `explore_codebase`.
-  Set **Interactive shell** or **Explore codebase** itself to choose otherwise. An
-  approved exploration no longer reads outside the directory you approved.
+  covers the interactive shell, for a single read tool it covers `explore_codebase`, and
+  for **Read file** it covers `search_files`. Set **Interactive shell**, **Explore
+  codebase** or **Search files** itself to choose otherwise. An approved exploration no
+  longer reads outside the directory you approved.
 - Fixed approval prompts on short terminals that offered **y** without showing the command.
 - Marked each further line of a command with `┆` in approval prompts, so that a second
   command cannot look like part of the first.
@@ -33,6 +34,7 @@
   Right after closing a pager with **q**, press **Enter** at the empty prompt instead.
 - Rang the bell when the model needs the interactive shell while you are using it, as
   [`chat_notify`](docs/commands/chat-controls.md#notifications-and-tips) allows.
+- Corrected `/permissions` for remote models, where rules never apply to reads.
 - Kept `config.toml` intact when saving a setting fails, for example on a full disk.
 - Kept the text of private config files unreadable to other users during a save.
 - Kept accented letters in `config.toml` intact when the system does not use UTF-8.

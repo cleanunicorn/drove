@@ -51,6 +51,7 @@ TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
 #: about one of those covers them too. Otherwise the model could avoid a denied call.
 ASKS_WITH: dict[str, tuple[str, ...]] = {
     TERMINAL: ("shell_execute",),
+    "search_files": ("read_file",),  # Its results quote the files.
     "explore_codebase": ("read_file", "list_files", "search_files"),
 }
 _CATEGORY = {tool: category for category, tools in TOOL_CATEGORIES.items() for tool in tools}

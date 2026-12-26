@@ -184,7 +184,7 @@ func permissionDialog() *Dialog {
 			{ID: "edit_files", Label: "Edit files", Value: "default", Standard: "asks for changes", Choices: choices},
 			{ID: "write_file", Label: "Write file", Parent: "edit_files", Value: "default", Standard: "asks for changes", Choices: choices},
 			{ID: "edit_file", Label: "Edit file", Parent: "edit_files", Value: "default", Standard: "asks for changes", Choices: choices},
-			{ID: "terminal", Label: "Interactive shell", Value: "default", Standard: "asks each time",
+			{ID: "terminal", Label: "Interactive shell", Value: "default", Standard: "asks each time", NoRules: true,
 				Choices: append(choices, Choice{ID: "once", Label: "Ask once per shell"})},
 		},
 		Rows: []Choice{{ID: "0", Key: "read_file", Group: "/tmp", Label: "Read file · /tmp"}},
@@ -455,6 +455,12 @@ func TestPermissionSettingAsksLikeAnother(t *testing.T) {
 	shell.Value, terminal.Value, terminal.Approved, terminal.Standard = "default", "once", true, "allowed until this shell closes"
 	if got, _ := g.effect(*terminal); got != terminal.Standard {
 		t.Fatal(got)
+	}
+	// Rules never apply to what a remote model reads.
+	for noRules, want := range map[bool]string{true: "always asks", false: "always asks, except for your rules"} {
+		if got, _ := g.effect(Setting{ID: "read_file", Value: "ask", NoRules: noRules}); got != want {
+			t.Fatal(got)
+		}
 	}
 	// Reading has rules of its own, which still apply.
 	if got, _ := g.effect(Setting{ID: "explore_codebase", Value: "default", AsksWith: []string{"write_file"}}); got != "never asks" {

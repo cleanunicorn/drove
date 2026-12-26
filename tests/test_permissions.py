@@ -20,7 +20,15 @@ from drove.permissions import (
     make_rule,
 )
 from drove.sessions import new_session
-from drove.tool_policy import Grant, PolicyContext, decide, parse_grants, read_roots, tool_access
+from drove.tool_policy import (
+    READ_TOOLS,
+    Grant,
+    PolicyContext,
+    decide,
+    parse_grants,
+    read_roots,
+    tool_access,
+)
 from drove.tools import ToolContext, ToolFailure, execute_tool
 from drove.tui import ChatTurn, GoChat
 from tests.chat_helpers import answer, idle, notes, open_dialog, shutdown_chat, submit
@@ -422,6 +430,9 @@ async def test_remote_rules_are_labelled_inactive_and_editor_opens_during_genera
         ).prompt
         dialog = await open_dialog(chat, "/permissions", "permissions")
         assert "inactive: remote reads always ask" in dialog["Rows"][0]["Label"]
+        assert {row["ID"] for row in dialog["Settings"] if row["NoRules"]} == {
+            *("read_files", *READ_TOOLS, "terminal")
+        }
         await answer(chat, dialog, "")
         chat.is_generating = True
         await chat._dispatch_command("/permissions")
@@ -534,6 +545,10 @@ def test_the_closest_setting_wins(tmp_path, allow_all, access, asks):
         ("terminal", {"shell_execute": "ask", "terminal": "once"}, "once"),
         ("terminal", {"shell_execute": "allow"}, "default"),
         ("explore_codebase", {"read_file": "ask"}, "ask"),
+        ("search_files", {"read_file": "ask", "read_files": "allow"}, "ask"),
+        ("search_files", {"read_file": "ask", "search_files": "allow"}, "allow"),
+        ("list_files", {"read_file": "ask"}, "default"),
+        ("read_file", {"search_files": "ask"}, "default"),
         ("explore_codebase", {"search_files": "ask", "read_files": "allow"}, "ask"),
         ("explore_codebase", {"list_files": "ask", "explore_codebase": "allow"}, "allow"),
         ("read_file", {"explore_codebase": "ask"}, "default"),
@@ -650,6 +665,8 @@ async def test_window_sets_categories_and_tools_until_the_next_conversation(tmp_
         assert settings["terminal"]["AsksWith"] == ["shell_execute"]
         assert "read_file" in settings["explore_codebase"]["AsksWith"]
         assert settings["read_file"]["AsksWith"] == []
+        assert settings["search_files"]["AsksWith"] == ["read_file"]
+        assert [key for key, row in settings.items() if row["NoRules"]] == ["terminal"]
         assert [c["ID"] for c in settings["terminal"]["Choices"]] == [
             "default",
             "allow",

@@ -149,7 +149,7 @@ func (g *grantEditor) effect(s Setting) (text string, allowed bool) {
 	value := s.Value
 	for _, other := range g.settings {
 		if value == "default" && other.Value == "ask" && slices.Contains(s.AsksWith, other.ID) {
-			if s.ID == "terminal" {
+			if s.NoRules {
 				return "always asks, like " + panelLine(other.Label), false
 			}
 			return "asks like " + panelLine(other.Label), false
@@ -169,7 +169,7 @@ func (g *grantEditor) effect(s Setting) (text string, allowed bool) {
 		}
 		return "asks once, until that shell closes", false
 	case "ask":
-		if s.ID == "terminal" {
+		if s.NoRules {
 			return "always asks", false
 		}
 		return "always asks, except for your rules", false

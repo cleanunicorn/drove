@@ -85,12 +85,11 @@ grant takes priority, followed by the tool setting, its category and finally
   remote endpoints. For web pages it includes private addresses.
 - **Ask every time** requests approval even with **Allow all** or for local
   workspace reads, unless a matching grant already permits the call.
-  For **Shell commands** it also covers the interactive shell, and for
-  **Read file**, **List files** or **Search files** it covers **Explore
-  codebase**, unless you change those settings themselves. Approving
+  For **Shell commands** it also covers the interactive shell. For **Read
+  file** it also covers **Search files**, which can show lines of a file.
+  For **Read file**, **List files** or **Search files** it covers **Explore
+  codebase**. Change those settings themselves to choose otherwise. Approving
   `explore_codebase` for a directory then keeps its reads inside it.
-  **Search files** can show the contents of files too. To cover every way of
-  reading a file, set the whole **Read files** category.
 - **Ask once per shell** grants access until that interactive shell closes.
 - Press **n** to add a rule or **Enter** on a rule to edit it. Use **Tab**
   or **Shift+Tab** to choose a tool. Type a directory, exact command in the

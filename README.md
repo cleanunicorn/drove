@@ -271,6 +271,12 @@ or substitute `rocm`, `vulkan` or `cpu` for `cuda`. Add `LLAMA_FORCE=1` to
 replace a working binary. For private builds and rollback, see
 [managed runtimes](./docs/runtimes.md).
 
+`make install-llama` tries Drove's Python first, then `python3` on your
+`PATH`, then `uv` if neither interpreter is available. Extracting a release
+archive requires Python's `tarfile.data_filter`, included in Python 3.12
+and later. If your `python3` lacks it, run `make install` first to use
+Drove's Python 3.14.
+
 <details>
 <summary>Troubleshoot a missing binary or Linux runtime library</summary>
 

@@ -447,12 +447,11 @@ class GoChat(ChatApp):
             row["ToolHelp"] = TOOL_HELP.get(entry.tool_name, "")
             if entry.result and len(entry.result) > INLINE_CHARS:
                 row["OutputID"] = output_id(entry.result)
-        if entry.batch is not None:
-            # The client draws timing bars from this. Their scale is the batch's
-            # longest call, so a finished row stays valid while others still run.
-            # Half-second steps keep a running batch from redrawing on every tick.
-            elapsed = entry.elapsed_ms()
-            row["Millis"] = elapsed - elapsed % 500 if active else elapsed
+        if entry.batch is not None and seconds is not None:
+            # The client moves this time from the end of the title to a column
+            # once every call in a slow batch has finished.
+            row["Duration"] = format_duration(seconds)
+            row["Millis"] = round(seconds * 1000)
         if not active:
             self._finished_tools[entry] = (show_time, row)
         return row

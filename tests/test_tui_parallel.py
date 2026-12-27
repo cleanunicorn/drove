@@ -67,6 +67,8 @@ async def test_reads_overlap_under_one_group_and_keep_call_order(tmp_path, monke
             assert "⟳ 2 in parallel · 1 done, 1 running" in group["Title"]
             assert first["Group"] == second["Group"] == group["ID"]
             assert "Group" not in write and "Group" not in last
+            assert first["State"] == "running" and "Duration" not in first
+            assert second["Duration"]
             assert write["State"] == "pending"
             assert activity(app).startswith("Running read_file…")
         finally:
@@ -84,6 +86,9 @@ async def test_reads_overlap_under_one_group_and_keep_call_order(tmp_path, monke
         group, first, second, write, last = tool_rows(app)
         assert "✓ 2 in parallel" in group["Title"] and not group["Active"]
         assert first["Millis"] == runs[0]["duration_ms"]
+        # The client moves the time from the end of the title to a column.
+        for row in (first, second):
+            assert row["Duration"] and row["Title"].endswith(f" · {row['Duration']}")
         assert first["Group"] == second["Group"] == group["ID"]
 
 

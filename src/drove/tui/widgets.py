@@ -76,13 +76,6 @@ class ToolCallEntry:
             return self.duration_ms // 1000
         return max(0, int(_monotonic() - self.started)) if self.started is not None else 0
 
-    def elapsed_ms(self) -> int:
-        if self.duration_ms is not None:
-            return self.duration_ms
-        if self.started is None:
-            return 0
-        return max(0, round((_monotonic() - self.started) * 1000))
-
     def launched_task(self) -> str | None:
         """The ID of the background task this call started, if it started one."""
         return launched_task(self.result or "") if self.tool_name == "shell_execute" else None

@@ -1328,7 +1328,8 @@ class ChatApp:
                 "Enter send · Shift+Enter newline · Esc stop reply\n"
                 "Esc twice quickly also stops every background command\n"
                 "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
-                "Project instructions: y load · n/Esc skip · a always here · x never here\n"
+                "Project instructions: Tab to review · Esc to skip\n"
+                "After Tab: y load · n skip · a always here · x never here\n"
                 "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
                 "↑ in an empty composer takes back the last queued message\n"
                 "F1 this help · F2 side pane or stats · Ctrl+C / Ctrl+Q quit\n"
@@ -2106,7 +2107,7 @@ class ChatApp:
 
         if self._project_prompt is not None:
             # The first message must carry the answer, so hold it in the composer.
-            self.notify("Answer the project instructions question first: y load · n skip.")
+            self.notify("Press Tab to review project instructions or Esc to skip.")
             self._focus_default_target()
             return None
 

@@ -265,16 +265,15 @@ instruction budget is 65,536 characters. A truncation notice marks omitted
 content.
 
 When project instructions, commands or skills exist, an inline question
-lists them and estimates their token cost. **y** loads them once and **n**
-or **Esc** skips them. This choice lasts through `/new`, `/clear` and new
-chats from the model picker. **a** always loads and **x** always skips in
-this project. Drove remembers those choices in `chat_project_context` by
-project root. Remove the entry to be asked again.
+lists them and estimates their token cost. Typing goes into your draft,
+even at startup. Press **Tab** to review the choices before using a letter
+key, or click a choice directly. **Esc** skips without saving a preference.
 
-If the question appears while you're editing or pasting, the composer keeps
-focus. The same applies when the question opens after `/new`, `/clear` or
-**Ctrl+N** in the model picker. Press **Tab** before using a choice key,
-or click a choice directly. **Esc** still skips without saving a preference.
+After **Tab**, press **y** to load or **n** to skip for this run. The choice
+lasts through `/new`, `/clear` and new chats from the model picker. Press
+**a** to always load or **x** to always skip in this project. Drove remembers
+those choices in `chat_project_context` by project root. Remove the entry
+to be asked again.
 
 Only load projects you trust. **Always** covers future changes to those
 files and applies to headless runs. The environment and instructions go to

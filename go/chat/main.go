@@ -111,7 +111,10 @@ func (m *client) apply(f Frame) tea.Cmd {
 	dialogChanged := (f.Dialog == nil) != (m.frame.Dialog == nil) || (f.Dialog != nil && m.frame.Dialog.ID != f.Dialog.ID)
 	permission := f.Dialog.isPermissionPrompt()
 	if dialogChanged {
-		m.reviewRequired = permission && (m.composer.Text() != "" || time.Since(m.lastEdit) < 400*time.Millisecond ||
+		// Project prompts can arrive before the first keystroke at startup
+		// or after /new. An empty composer doesn't imply a deliberate choice.
+		m.reviewRequired = permission && (f.Dialog.Kind == "project" ||
+			m.composer.Text() != "" || time.Since(m.lastEdit) < 400*time.Millisecond ||
 			m.transcript.Capturing() || m.menu.current() != nil || m.frame.Dialog != nil || m.paste.active())
 		if f.Dialog != nil {
 			m.menu = launcher{}
@@ -210,11 +213,6 @@ func (m *client) apply(f Frame) tea.Cmd {
 				fmt.Fprint(os.Stdout, "\a")
 			}
 		case "reset":
-			// /new can be acknowledged before the project prompt arrives,
-			// while the first key of the next draft is still buffered.
-			if dialogChanged && f.Dialog != nil && f.Dialog.Kind == "project" {
-				m.reviewRequired = true
-			}
 			m.paste.interrupt()
 			m.composer.invalidateCheckpoint()
 			m.transcript = Transcript{}

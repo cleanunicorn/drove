@@ -727,7 +727,7 @@ func (m *client) View() string {
 			bottom--
 			hint := " Typing draft · Tab to review tool request · Esc to deny"
 			if f.Dialog.Kind == "project" {
-				hint = " Typing draft · Tab to review project instructions · Esc to skip"
+				hint = " Tab to review project instructions · Esc to skip · Type to edit draft"
 			}
 			rows[bottom] = tint(p.Warn, hint)
 		}

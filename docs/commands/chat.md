@@ -20,6 +20,11 @@ drove chat --continue                    # return to this directory's last sessi
 drove chat qwen -p "Summarize README.md" # print a reply and exit
 ```
 
+When chat asks whether to load [project instructions](./chat-controls.md#project-context),
+typing stays in your draft. Press **Tab** to review the choices, click
+a choice directly, or press **Esc** to skip without saving a preference.
+This also applies after `/new`, `/clear` or **Ctrl+N** in the model picker.
+
 [Options](#options) · [Models](#chat-model-selection) · [Sessions](#saved-conversations) ·
 [Slash commands](#chat-controls) · [Keyboard and settings](./chat-controls.md) ·
 [Tools and permissions](./chat-tools.md) · [Headless chat](#headless-chat) ·
@@ -116,10 +121,6 @@ Use only one of `--continue`, `--resume` and `--system`. A resumed chat
 keeps its saved system message. `/new` and `/clear` reuse the original
 system prompt with the current project context. Loading a conversation
 clears temporary approvals. Saved `allowed_tools` grants still apply.
-
-If `/new` or `/clear` asks whether to load [project instructions](./chat-controls.md#project-context),
-you can keep typing your draft. Press **Tab** to review the choices or
-**Esc** to skip the instructions without saving a preference.
 
 Session lookup is scoped to the endpoint's scheme, host, port and base path.
 Drove normalizes trailing slashes, the `/v1` suffix and default ports and

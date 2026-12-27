@@ -186,9 +186,10 @@ def chat(tmp_path, request):
                 argv.append("bench")
             if getattr(request, "param", None) == "skip-permissions":
                 argv.append("--dangerously-skip-permissions")
-            if getattr(request, "param", None) == "resume-project":
+            if getattr(request, "param", None) in {"start-project", "resume-project"}:
                 (cwd / ".git").mkdir()
                 (cwd / "AGENTS.md").write_text("Use make test.")
+            if getattr(request, "param", None) == "resume-project":
                 session = new_session("bench", endpoint=endpoint, cwd=cwd)
                 session.messages = [
                     {"role": "user", "content": "Earlier question"},
@@ -1061,11 +1062,37 @@ def test_approval_during_follow_up_typing(chat):
     assert chat.requests[-1]["messages"][-1]["content"] == "try again"
 
 
-@pytest.mark.parametrize("chat", ["resume-project"], indirect=True)
-@pytest.mark.parametrize("prefix", ["ple", ""])
-def test_project_prompt_after_new_keeps_typing_in_draft(chat, tmp_path, prefix):
+@pytest.mark.parametrize("chat", ["start-project"], indirect=True)
+def test_project_prompt_at_start_keeps_typing_in_draft(chat, tmp_path):
+    if "Load project instructions?" not in CSI.sub("", chat.raw_history):
+        chat.expect("Load project instructions?")
+    draft = ""
+    for key in "please":
+        chat.send(key)
+        draft += key
+        chat.expect("❯ " + draft)
+    assert chat.requests == []
+    chat.send("\ty")  # Deliberately load for this run only.
+    chat.expect("Loaded project instructions: AGENTS.md")
+    chat.send("\r")
+    chat.expect("ReplyNumber1")
+    messages = chat.requests[0]["messages"]
+    assert messages[-1]["content"] == "please"
+    assert "Use make test." in messages[0]["content"]
     config = tmp_path / "config.toml"
-    chat.send("/new\r" + prefix)
+    assert not config.exists() or "chat_project_context" not in tomllib.loads(config.read_text())
+
+
+@pytest.mark.parametrize("chat", ["resume-project"], indirect=True)
+@pytest.mark.parametrize(
+    ("command", "prefix"), [("/new", "ple"), ("/new", ""), ("/clear", "ple"), ("/model", "")]
+)
+def test_project_prompt_after_new_keeps_typing_in_draft(chat, tmp_path, command, prefix):
+    config = tmp_path / "config.toml"
+    chat.send(command + "\r" + prefix)
+    if command == "/model":
+        chat.expect("Ctrl+N new chat")
+        chat.send("\x0e")
     chat.expect("Load project instructions?")
     chat.send("a")
     chat.expect("❯ " + prefix + "a")

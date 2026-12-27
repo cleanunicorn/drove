@@ -390,9 +390,15 @@ func TestProjectPromptRequiresReview(t *testing.T) {
 func TestProjectPromptExplicitChoices(t *testing.T) {
 	f := projectFrame()
 	for _, row := range f.Dialog.Rows {
-		m := &client{}
+		m, out := editorClient()
 		m.apply(f)
-		if a := m.key(runeKey(row.Key)); a.ID != f.Dialog.ID || a.Value != row.ID {
+		m.Update(runeKey(row.Key))
+		if out.Len() != 0 || m.composer.Text() != row.Key {
+			t.Fatalf("startup key %q, draft %q, action %s", row.Key, m.composer.Text(), out)
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		m.Update(runeKey(row.Key))
+		if a := readAction(t, out, "answer"); a.ID != f.Dialog.ID || a.Value != row.ID {
 			t.Fatal(row, a)
 		}
 	}

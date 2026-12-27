@@ -34,9 +34,10 @@ drove chat
 ```
 
 If the project has an `AGENTS.md` or `CLAUDE.md`, its own commands or skills, chat
-asks whether to load them. Press **y** to load them this time or **n** to skip
-them; **a** and **x** remember always or never for this folder. Load them only
-from projects you trust.
+asks whether to load them. Press **Tab** to review the choices, then **y**
+to load them this time or **n** to skip them. **a** and **x** remember always
+or never for this folder. You can also click a choice or press **Esc** to skip.
+Load instructions only from projects you trust.
 
 Look for a tip on the welcome screen and below the message box as you work.
 Each tip stays in rotation until you use that feature three times. Click **×**

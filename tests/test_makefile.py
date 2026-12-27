@@ -51,6 +51,25 @@ def test_install_llama_runs_despite_same_named_file(tmp_path: Path) -> None:
     assert "scripts/install_llama.py" in result.stdout
 
 
+def test_install_llama_uses_system_python_before_drove_is_installed(tmp_path: Path) -> None:
+    # Provide only python3 on PATH. Request help to exercise the real script offline.
+    make = shutil.which("make")
+    assert make
+    python = tmp_path / "python3"
+    python.write_text('#!/bin/sh\nexec "$TEST_PYTHON" -I "$@" --help\n')
+    python.chmod(0o755)
+    result = subprocess.run(
+        [make, "install-llama"],
+        cwd=ROOT,
+        env={"HOME": str(tmp_path), "PATH": str(tmp_path), "TEST_PYTHON": sys.executable},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "install_llama.py" in result.stdout
+    assert "--backend" in result.stdout
+
+
 def test_setup_runs_despite_same_named_file(tmp_path: Path) -> None:
     (tmp_path / "setup").touch()
     result = subprocess.run(

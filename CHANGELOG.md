@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed [`make install-llama`](README.md#install-llama-server) on systems
+  using Python 3.12 or 3.13 and prevented archive extraction when Python's
+  standard data filter was unavailable. Reported truncated archive errors
+  without a traceback.
+
 ## v0.64.4 (2026-12-27)
 
 ### Security

@@ -4,6 +4,8 @@ Used by ``drove.chat_binary`` and ``drove.proxy_binary`` before falling back to
 compiling the bundled Go sources locally. Every archive is verified against both
 the package's exact Go source digest and the release manifest's SHA-256 checksum
 so an edited local checkout never silently runs a mismatched prebuilt binary.
+
+``scripts/release.py`` loads this file on Python 3.12, so avoid newer syntax here.
 """
 
 from __future__ import annotations
@@ -197,15 +199,15 @@ def _recently_timed_out(marker: Path, manifest_url: str) -> bool:
     """True if this exact URL timed out recently; a new version or mirror is tried at once."""
     try:
         age = time.time() - marker.stat().st_mtime
-        return 0 <= age < _TIMEOUT_RETRY_SECONDS and marker.read_text("utf-8") == manifest_url
-    except OSError, ValueError:
+        return 0 <= age < _TIMEOUT_RETRY_SECONDS and marker.read_bytes() == manifest_url.encode()
+    except OSError:
         return False
 
 
 def _remember_timeout(marker: Path, manifest_url: str) -> None:
     try:
         marker.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        marker.write_text(manifest_url, "utf-8")
+        marker.write_bytes(manifest_url.encode())
     except OSError as exc:
         logger.debug("Could not remember the release timeout: %s", exc)
 

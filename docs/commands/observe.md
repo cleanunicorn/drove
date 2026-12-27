@@ -12,6 +12,17 @@ drove observe [--model MODEL]
 drove observe [--model MODEL] web [--host HOST] [--port PORT]
 ```
 
+Both browsers show records for `org` and `org/model-a` together, even when
+`org/` also contains unrelated JSON files. Use `-m MODEL` or `--model MODEL`
+to browse and search one exact model. For example, `--model org` selects
+only the records directly in `org/`. Use `--model org/model-a` for the
+nested model.
+
+When browsing all models, both browsers skip subdirectories they cannot
+read or that disappear during a scan. Invalid or unreadable records
+are skipped but still count toward the total and page size unless you search.
+Search counts only matches.
+
 ## Record requests
 
 Logging is off by default. With a [config file](./init.md) in place,
@@ -37,9 +48,8 @@ for limits and retention settings.
 
 ## Terminal browser
 
-Run `drove observe` to browse all models. Use `-m MODEL` or `--model MODEL`
-to restrict browsing and search to one exact model name. If the browser
-opens before the first request, send one and press **r**.
+Run `drove observe` to browse all models. If the browser opens before the
+first request, send one and press **r**.
 
 ![Request log browser](../../assets/observe-tui.svg)
 
@@ -55,8 +65,7 @@ opens before the first request, send one and press **r**.
 
 Search scans the log in the background across record fields, including
 headers and bodies. New searches supersede older ones. Details reflect
-the page snapshot, so refresh to pick up changed files. Unreadable records
-are skipped but may still count toward the unfiltered total.
+the page snapshot, so refresh to pick up changed files.
 
 The terminal browser uses `tui_theme` and runs in the Go chat client
 (`drove-chat`). Use [`drove observe web`](#drove-observe-web) when running
@@ -70,7 +79,7 @@ Use Ctrl+C to stop the web server. The log directory must already exist.
 
 ```bash
 drove observe web
-drove observe --model qwen web --port 9090
+drove observe --model org/model-a web --port 9090
 ```
 
 The default URL is `http://127.0.0.1:8877`. Pass `--host` and `--port`

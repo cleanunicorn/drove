@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -134,107 +135,80 @@ func resolvePathWithLimit(p string, hops int) (string, error) {
 	}
 }
 
-// Path.match("*.json") on a name: any name ending in ".json", ".json" included.
-func jsonName(name string) bool { return strings.HasSuffix(name, ".json") }
-
 func isDir(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
 }
 
-func readDirNames(ctx context.Context, dir string) ([]string, error) {
+// A model directory can also be a namespace. Collect files and visit child
+// directories in one pass, stopping at root/org/repo.
+func appendRecordPaths(ctx context.Context, paths []string, root, dir string, depth int) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	f, err := os.Open(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return paths, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return f.Readdirnames(-1)
-}
-
-func recordDirs(ctx context.Context, root, model string) ([]string, error) {
-	if model != "" {
-		// A filter is a lookup key, never a path.
-		if !validModelName(model) {
-			return nil, nil
+	for {
+		// Read unsorted batches so cancellation needn't wait for a large log.
+		entries, err := f.ReadDir(256)
+		if err == io.EOF {
+			return paths, nil
 		}
-		dir := filepath.Join(root, filepath.FromSlash(model))
-		if !isWithin(root, dir) {
-			return nil, nil
-		}
-		return []string{dir}, nil
-	}
-	names, err := readDirNames(ctx, root)
-	if err != nil {
-		return nil, err
-	}
-	var dirs []string
-	for _, name := range names {
-		d := filepath.Join(root, name)
-		if !isDir(d) || !isWithin(root, d) {
-			continue
-		}
-		entries, err := readDirNames(ctx, d)
 		if err != nil {
 			return nil, err
 		}
-		hasRecords := false
-		for _, e := range entries {
-			if jsonName(e) {
-				hasRecords = true
-				break
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-		}
-		if hasRecords {
-			dirs = append(dirs, d)
-			continue
-		}
-		// A namespace (org/), so the model directories are one level down.
-		for _, e := range entries {
-			sub := filepath.Join(d, e)
-			if isDir(sub) && isWithin(root, sub) {
-				dirs = append(dirs, sub)
+			p := filepath.Join(dir, entry.Name())
+			link := entry.Type()&os.ModeSymlink != 0
+			if (entry.IsDir() || link) && !isWithin(root, p) {
+				continue
+			}
+			if entry.IsDir() || (link && isDir(p)) {
+				if depth >= 2 {
+					continue
+				}
+				// Skip unavailable children without losing earlier siblings.
+				updated, err := appendRecordPaths(ctx, paths, root, p, depth+1)
+				if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				paths = updated
+			} else if depth > 0 && strings.HasSuffix(entry.Name(), ".json") {
+				paths = append(paths, p)
 			}
 		}
 	}
-	return dirs, nil
 }
 
 // recordPaths lists record files newest first. Names start with the record
 // id's YYYYMMDD-HHMMSS prefix, so a name sort is a time sort.
 func recordPaths(ctx context.Context, root, model string) ([]string, error) {
-	if _, err := os.Stat(root); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	dir, depth := root, 0
+	if model != "" {
+		// A filter is an exact lookup key, never a path or a namespace prefix.
+		if !validModelName(model) {
 			return nil, ctx.Err()
 		}
-		return nil, err
+		dir, depth = filepath.Join(root, filepath.FromSlash(model)), 2
+		if !isWithin(root, dir) || !isDir(dir) {
+			return nil, ctx.Err()
+		}
 	}
-	dirs, err := recordDirs(ctx, root, model)
+	paths, err := appendRecordPaths(ctx, nil, root, dir, depth)
 	if err != nil {
 		return nil, err
-	}
-	var paths []string
-	for _, d := range dirs {
-		if _, err := os.Stat(d); err != nil {
-			continue
-		}
-		names, err := readDirNames(ctx, d)
-		if err != nil {
-			return nil, err
-		}
-		for _, name := range names {
-			if !jsonName(name) {
-				continue
-			}
-			p := filepath.Join(d, name)
-			// The directory is already contained; only a symlinked file can escape.
-			if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink != 0 && !isWithin(root, p) {
-				continue
-			}
-			paths = append(paths, p)
-		}
 	}
 	sort.SliceStable(paths, func(i, j int) bool {
 		a, b := filepath.Base(paths[i]), filepath.Base(paths[j])

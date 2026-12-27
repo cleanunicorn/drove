@@ -44,8 +44,8 @@ requires a GGUF `MODEL` or `--all` and uses this machine's hardware.
 | --- | --- |
 | [`drove server`](./commands/server.md) or [`drove serve`](./commands/server.md#drove-serve) | Start the OpenAI-compatible proxy. Use `--host 127.0.0.1` for local access. |
 | [`drove server status`](./commands/server.md#drove-server-status) | Check or watch loaded models, traffic, errors and idle timers. `drove serve status` also works. |
-| [`drove observe`](./commands/observe.md) | Search saved requests and responses in the terminal. Enable recording with `drove config observe true`. |
-| [`drove observe web`](./commands/observe.md#drove-observe-web) | Serve the same logs in a browser, optionally filtered by model. |
+| [`drove observe`](./commands/observe.md) | Search saved requests and responses in the terminal across readable flat and namespaced model directories. Enable recording with `drove config observe true`. |
+| [`drove observe web`](./commands/observe.md#drove-observe-web) | Browse the same records and open request details for all models or one exact model name. |
 
 ## Chat and agents
 

@@ -94,6 +94,10 @@ def _tree(root: Path) -> Path:
     save_record(root, _record(None, 3, request_body=None))
     for n in range(4, 9):
         save_record(root, _record("org/repo:Q4_K_M", n, request_headers={"B": "1", "a": "2"}))
+    save_record(root, _record("org", 9))
+    save_record(root, _record("other/model.json", 10))
+    (root / "other" / "stray.json").write_text("[]")
+    (root / "org" / "invalid.json").write_text(json.dumps(legacy_record(response_status=None)))
     legacy = root / "flat" / "20250101-000000-deadbeef.json"
     legacy.write_text(json.dumps(legacy_record()))
     (root / "flat" / "20990101-000000-corrupt.json").write_text("{not json")
@@ -110,6 +114,7 @@ CASES = [
     {},
     {"offset": 3, "limit": 4},
     {"offset": 50},
+    {"model": "org"},
     {"model": "org/repo:Q4_K_M"},
     {"model": "flat", "limit": 2},
     {"model": "../flat"},
@@ -138,13 +143,28 @@ def test_missing_and_empty_directories(tmp_path: Path) -> None:
         assert _go_page(root) == _python_page(root) == {"version": 1, "total": 0, "records": []}
 
 
+def test_unreadable_nested_record_still_takes_a_slot(tmp_path: Path) -> None:
+    flat = save_record(tmp_path, _record("org", 1))
+    private = save_record(tmp_path, _record("org/private", 2))
+    private.chmod(0)
+    if os.access(private, os.R_OK):
+        pytest.skip("user can read mode 000 files")
+
+    for query, total in [("", 2), ("reply", 1)]:
+        page = _go_page(tmp_path, query=query)
+        assert page == _python_page(tmp_path, query=query)
+        assert page["total"] == total
+        assert [row["path"] for row in page["records"]] == [str(flat)]
+
+
 def test_symlinks_out_of_the_tree_are_ignored(tmp_path: Path) -> None:
     root = _tree(tmp_path / "observe")
     outside = tmp_path / "outside"
-    escaped = save_record(outside, _record("leak", 9))
+    escaped = save_record(outside, _record("leak", 11))
     (root / "flat" / escaped.name).symlink_to(escaped)
     (root / "linked").symlink_to(outside / "leak")
-    inside = save_record(root, _record("inside", 10))
+    (root / "org" / "linked").symlink_to(outside / "leak")
+    inside = save_record(root, _record("inside", 12))
     (root / "flat" / "20990101-000000-alias.json").symlink_to(inside)
     # Dangling outside symlinks (absolute and relative) must also be excluded by both readers.
     (root / "flat" / "20990101-000001-dangling.json").symlink_to(outside / "missing.json")

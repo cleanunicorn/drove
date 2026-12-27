@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.5 (2026-12-27)
+
 ### Fixed
 
 - Fixed [`make install-llama`](README.md#install-llama-server) on systems

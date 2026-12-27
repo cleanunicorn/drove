@@ -97,6 +97,7 @@ def _tree(root: Path) -> Path:
     save_record(root, _record("org", 9))
     save_record(root, _record("other/model.json", 10))
     (root / "other" / "stray.json").write_text("[]")
+    (root / "org" / "invalid.json").write_text(json.dumps(legacy_record(response_status=None)))
     legacy = root / "flat" / "20250101-000000-deadbeef.json"
     legacy.write_text(json.dumps(legacy_record()))
     (root / "flat" / "20990101-000000-corrupt.json").write_text("{not json")

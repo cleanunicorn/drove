@@ -294,6 +294,33 @@ def test_readers_find_flat_and_namespaced_models_under_one_parent(tmp_path: Path
         assert find_record_path(tmp_path, other.stem, model) is None
 
 
+def test_unfiltered_reads_skip_unavailable_child_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flat = save_record(tmp_path, _make_record(model="org", record_id="flat"))
+    nested = save_record(tmp_path, _make_record(model="org/public", record_id="nested"))
+    private = tmp_path / "org" / "private"
+    private.mkdir()
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    real_scandir = os.scandir
+
+    def scandir(path):
+        if Path(path) == private:
+            raise PermissionError(path)
+        if Path(path) == gone:
+            raise FileNotFoundError(path)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert [p for p, _ in list_records(tmp_path)] == [nested, flat]
+    assert find_record_path(tmp_path, "missing") is None
+    with pytest.raises(PermissionError):
+        list_records(tmp_path, model="org/private")
+    with pytest.raises(PermissionError):
+        list_records(private)
+
+
 def test_list_records_empty_dir(tmp_path: Path) -> None:
     assert list_records(tmp_path) == []
 

@@ -69,7 +69,15 @@ def test_api_records_lists_records(tmp_path: Path) -> None:
     assert data["items"][0]["tokens_prompt"] == 10
 
 
-@pytest.mark.parametrize("stray", ["{}", "[]"])
+@pytest.mark.parametrize(
+    "stray",
+    [
+        "{}",
+        "[]",
+        pytest.param(json.dumps(legacy_record(response_status=None)), id="null-status"),
+        pytest.param(json.dumps(legacy_record(duration_seconds=10**400)), id="overflow"),
+    ],
+)
 def test_api_records_finds_namespaced_model_alongside_stray_json(
     tmp_path: Path, stray: str
 ) -> None:

@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -172,12 +173,18 @@ func appendRecordPaths(ctx context.Context, paths []string, root, dir string, de
 				continue
 			}
 			if entry.IsDir() || (link && isDir(p)) {
-				if depth < 2 {
-					paths, err = appendRecordPaths(ctx, paths, root, p, depth+1)
-					if err != nil {
-						return nil, err
-					}
+				if depth >= 2 {
+					continue
 				}
+				// Skip unavailable children without losing earlier siblings.
+				updated, err := appendRecordPaths(ctx, paths, root, p, depth+1)
+				if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				paths = updated
 			} else if depth > 0 && strings.HasSuffix(entry.Name(), ".json") {
 				paths = append(paths, p)
 			}

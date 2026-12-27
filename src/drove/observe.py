@@ -478,7 +478,10 @@ def load_record(path: Path) -> ObserveRecord:
     data = json.loads(path.read_text())
     if not isinstance(data, dict):
         raise ValueError("Observe record must be a JSON object")
-    return _record_from_dict(data)
+    try:
+        return _record_from_dict(data)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("Invalid observe record field") from exc
 
 
 def _check_cancelled(stop: Event | None) -> None:
@@ -495,6 +498,15 @@ def _iter_record_paths(
     directories such as ``org/repo:quant/``. A model filter selects only one.
     """
 
+    def entries(directory: Path) -> Iterator[os.DirEntry[str]]:
+        try:
+            with os.scandir(directory) as children:
+                yield from children
+        except FileNotFoundError, NotADirectoryError, PermissionError:
+            # Only discovered directories are optional. A filter selects this directory.
+            if model:
+                raise
+
     def scan(directory: Path, *, descend: bool) -> Iterator[Path]:
         _check_cancelled(stop)
         if filename is not None:
@@ -504,20 +516,19 @@ def _iter_record_paths(
             if not descend:
                 return
 
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                _check_cancelled(stop)
-                # Use directory entry types so ordinary records need no per-file stat.
-                if entry.is_dir(follow_symlinks=False) or entry.is_symlink():
-                    child = Path(entry)
-                    if not is_within(observe_dir, child):
-                        continue
-                    if child.is_dir():
-                        if descend:
-                            yield from scan(child, descend=False)
-                        continue
-                if filename is None and entry.name.endswith(".json"):
-                    yield Path(entry)
+        for entry in entries(directory):
+            _check_cancelled(stop)
+            # Use directory entry types so ordinary records need no per-file stat.
+            if entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+                child = Path(entry)
+                if not is_within(observe_dir, child):
+                    continue
+                if child.is_dir():
+                    if descend:
+                        yield from scan(child, descend=False)
+                    continue
+            if filename is None and entry.name.endswith(".json"):
+                yield Path(entry)
 
     _check_cancelled(stop)
     if model:

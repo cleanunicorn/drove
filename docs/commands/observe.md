@@ -18,8 +18,10 @@ to browse and search one exact model. For example, `--model org` selects
 only the records directly in `org/`. Use `--model org/model-a` for the
 nested model.
 
-Both browsers skip invalid records. Without a search query, those files
-still count toward the total and page size. Search counts only matches.
+When browsing all models, both browsers skip subdirectories they cannot
+read or that disappear during a scan. Invalid records in readable directories
+are skipped but still count toward the total and page size unless you search.
+Search counts only matches.
 
 ## Record requests
 

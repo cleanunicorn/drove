@@ -520,15 +520,16 @@ ID                 Session id, or a unique prefix of one.  [required]
 ```text
 Recommend or apply high-throughput Apple Silicon or Linux settings.
 
-[MODEL]                         Optional downloaded model name to tune per-model
-                                sidecar settings for.
---memory TEXT                   Target system/unified RAM size (e.g. '128GiB'). Keeps
-                                the detected OS; add --platform macos to plan an Apple
-                                Silicon profile from another host.
---vram TEXT                     Target discrete GPU VRAM size on Linux (e.g. '24GiB',
-                                '48GiB').
+[MODEL]                         Downloaded model name from 'drove models list'. Omit
+                                for host defaults.
+--memory TEXT                   Simulate system or unified RAM (e.g. '128GiB') for
+                                planning. Keeps the detected OS. Incompatible with
+                                --bench.
+--vram TEXT                     Simulate discrete GPU VRAM on Linux (e.g. '24GiB').
+                                Incompatible with --bench.
 --profile [auto|coding|chat|throughput]
-                                Model workload. Defaults to the saved profile or auto.
+                                Workload for MODEL or --all. Defaults to the saved
+                                profile or auto.
 --platform [auto|macos|linux]   Target OS profile: auto (current host), macos, or
                                 linux.  [default: auto]
 --wired-limit-mb INTEGER RANGE  Target macOS iogpu.wired_limit_mb value (0 = default
@@ -541,12 +542,12 @@ Recommend or apply high-throughput Apple Silicon or Linux settings.
                                 warm until evicted.
 --kv-quant                      Quantize KV caches to 8-bit (llama-server q8_0 or MLX
                                 --kv-bits 8; ~50% less KV memory & bandwidth).
--F, --fix TEXT                  Keep model parameter(s) fixed during tuning and
-                                benchmarking (e.g. --fix ctx_size or --fix
-                                ctx_size=65536; repeatable).
---bench                         Benchmark GGUF model parameters directly on llama-
-                                server using a harness-shaped prompt to find faster,
-                                VRAM-safe settings.
+-F, --fix TEXT                  Pin a parameter for MODEL or --all during tuning or
+                                benchmarking. Repeat for more keys (e.g. --fix
+                                ctx_size or --fix ctx_size=65536).
+--bench                         Benchmark a GGUF MODEL or --all with llama-server on
+                                this host. Omit simulated hardware options such as
+                                --memory.
 --bench-wait SECONDS            Wait for Drove to release loaded models before
                                 benchmarking.  [default: 0; x>=0]
 --bench-vars TEXT               Comma-separated variable groups to benchmark: moe,
@@ -578,7 +579,8 @@ Recommend or apply high-throughput Apple Silicon or Linux settings.
 Upgrade the installed drove tool to the latest main branch on GitHub.
 
 If drove is up to date, the command exits without reinstalling.
-After installation, drove restarts its background service if it is running.
+After installation, drove shows the changelog for new releases and
+restarts its background service if it is running.
 Upgrades keep the extras, Python version, and extra --with packages
 recorded in uv's tool receipt. Use --repo to install from a checkout.
 

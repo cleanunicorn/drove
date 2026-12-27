@@ -24,8 +24,9 @@ from rich.text import Text
 
 from drove import checkout
 from drove.cli.logo import banner
-from drove.cli.output import console, error, info, success, warning
+from drove.cli.output import console, error, info, section, success, warning
 from drove.launchd import LAUNCHD_LABEL, default_plist_path
+from drove.update_check import is_newer_version
 
 logger = logging.getLogger(__name__)
 
@@ -349,37 +350,33 @@ def _remote_head(source: str) -> str | None:
     return None
 
 
-def _up_to_date_version(receipt: ToolReceipt, source: str) -> str | None:
-    """Return the installed tool version only if it matches the remote default branch."""
-    metadata = checkout.tool_metadata(receipt.receipt_path.parent)
-    if metadata is None:
-        return None
+def _is_up_to_date(receipt: ToolReceipt, metadata: Path, source: str) -> bool:
+    """Check whether the installed tool matches the remote default branch."""
     try:
         if receipt.git_url:
             origin = json.loads((metadata / "direct_url.json").read_text(encoding="utf-8"))
             vcs = origin.get("vcs_info") if isinstance(origin, dict) else None
             if not isinstance(vcs, dict) or vcs.get("vcs") != "git":
-                return None
+                return False
             commit = vcs.get("commit_id")
         elif receipt.directory:
             commit = (metadata / checkout.REVISION_FILE).read_text(encoding="ascii").strip()
         else:
-            return None
+            return False
     except OSError, ValueError:
-        return None
+        return False
 
-    if (
-        not isinstance(commit, str)
-        or not checkout.COMMIT_RE.fullmatch(commit)
-        or commit != _remote_head(source)
-    ):
-        return None
-    return metadata.name.removeprefix("drove-").removesuffix(".dist-info")
+    return (
+        isinstance(commit, str)
+        and checkout.COMMIT_RE.fullmatch(commit) is not None
+        and commit == _remote_head(source)
+    )
 
 
-def _probe_installed_version(uv_bin: str, previous_receipt: ToolReceipt | None) -> str | None:
+def _probe_installed_version(
+    receipt_path: Path | None, previous_receipt: ToolReceipt | None
+) -> str | None:
     """Run ``drove --version`` on the newly installed tool binary."""
-    receipt_path = _find_receipt_path(uv_bin)
     candidates: list[Path] = []
     if receipt_path:
         candidates.append(receipt_path.parent / "bin" / "drove")
@@ -410,6 +407,52 @@ def _probe_installed_version(uv_bin: str, previous_receipt: ToolReceipt | None) 
         return None
     first = proc.stdout.strip().splitlines()[0]
     return first.removeprefix("drove ").strip() or None
+
+
+def _changelog_between(text: str, previous: str, current: str) -> str:
+    """Keep the released sections in (previous, current], in changelog order."""
+    entries = []
+    for entry in re.split(r"(?m)^## ", text)[1:]:
+        heading, _, body = entry.partition("\n")
+        match = re.fullmatch(r"v(\d+\.\d+\.\d+)(?: \(\d{4}-\d{2}-\d{2}\))?", heading.strip())
+        if not match or not body.strip():
+            continue
+        version = match[1]
+        if is_newer_version(previous, version) and not is_newer_version(current, version):
+            entries.append(f"## {entry.rstrip()}")
+    return "\n\n".join(entries)
+
+
+def _show_changelog(receipt_path: Path, previous: str, current: str) -> None:
+    """Read the new uv tool's bundled notes, even when running from a checkout."""
+    try:
+        if not is_newer_version(previous, current):
+            return
+        metadata = checkout.tool_metadata(receipt_path.parent)
+        if metadata is None:
+            return
+        path = metadata.parent / "drove" / "CHANGELOG.md"
+        notes = _changelog_between(path.read_text(encoding="utf-8"), previous, current)
+        if not notes:
+            return
+
+        from rich.markdown import Markdown
+
+        # A custom repository can include terminal controls in its changelog.
+        rendered = Markdown(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", notes))
+        # Terminals cannot resolve repository-relative links. Keep their labels.
+        for block in rendered.parsed:
+            for token in block.children or ():
+                href = token.attrs.get("href")
+                if isinstance(href, str) and not href.startswith(("https://", "http://")):
+                    del token.attrs["href"]
+        out = console()
+        section(out, "Changelog")
+        out.print(rendered)
+        out.print()
+    except Exception as exc:
+        # Missing or malformed notes must never prevent the service restart.
+        logger.debug("Could not display the upgrade changelog: %s", exc)
 
 
 def _extract_installed_revision(stderr: str) -> str | None:
@@ -539,7 +582,8 @@ def upgrade(
     """Upgrade the installed drove tool to the latest main branch on GitHub.
 
     If drove is up to date, the command exits without reinstalling.
-    After installation, drove restarts its background service if it is running.
+    After installation, drove shows the changelog for new releases and
+    restarts its background service if it is running.
     Upgrades keep the extras, Python version, and extra --with packages
     recorded in uv's tool receipt. Use --repo to install from a checkout.
 
@@ -602,9 +646,16 @@ def upgrade(
         )
         raise typer.Exit(1)
 
-    if receipt and not (dry_run or force or repo or ref) and extras is None:
-        if current := _up_to_date_version(receipt, display_source):
-            success(f"drove is already up to date ({current}).")
+    previous_version = None
+    if (
+        receipt
+        and not dry_run
+        and (metadata := checkout.tool_metadata(receipt.receipt_path.parent))
+    ):
+        previous_version = metadata.name.removeprefix("drove-").removesuffix(".dist-info")
+        check_head = not (force or repo or ref) and extras is None
+        if check_head and _is_up_to_date(receipt, metadata, display_source):
+            success(f"drove is already up to date ({previous_version}).")
             return
 
     if repo is None and receipt is not None and receipt.directory is not None:
@@ -643,7 +694,7 @@ def upgrade(
     local_dir = None if needs_git else Path(display_source)
     revision = checkout.clean_revision(local_dir) if local_dir else None
     banner()
-    previous_version = _current_version()
+    previous_version = previous_version or _current_version()
     info(f"Upgrading drove from {display_source} ...")
     logger.debug("Running upgrade command: %s", shlex.join(cmd))
 
@@ -664,24 +715,28 @@ def upgrade(
         )
         raise typer.Exit(1)
 
-    if local_dir and revision and (installed := _find_receipt_path(uv_bin)):
+    installed = _find_receipt_path(uv_bin)
+    if local_dir and revision and installed:
         checkout.record_checkout(installed.parent, local_dir, revision)
-    new_version = _probe_installed_version(uv_bin, receipt)
+    new_version = _probe_installed_version(installed, receipt)
     short_rev = _extract_installed_revision(output)
     rev_suffix = f" ({short_rev})" if short_rev else ""
 
-    if previous_version and new_version and previous_version != new_version:
-        message = f"Upgraded drove from {previous_version} to {new_version}{rev_suffix}."
-    elif new_version:
-        message = f"Updated drove to {new_version}{rev_suffix}."
-    else:
-        message = f"Updated drove from {display_source}{rev_suffix}."
-
-    success(message)
     if not new_version:
+        success(f"Updated drove from {display_source}{rev_suffix}.")
         warning(
             "Could not verify the updated drove executable. Skipped automatic restart.",
             next_step='Run "$(uv tool dir)/drove/bin/drove" --version before restarting.',
         )
         return
-    _restart_running_service()
+
+    try:
+        if previous_version and previous_version != new_version:
+            if installed:
+                _show_changelog(installed, previous_version, new_version)
+            success(f"Upgraded drove from {previous_version} to {new_version}{rev_suffix}.")
+        else:
+            success(f"Updated drove to {new_version}{rev_suffix}.")
+    finally:
+        # Rich exits if a downstream reader closes the pipe during the report.
+        _restart_running_service()

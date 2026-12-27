@@ -8,6 +8,22 @@
   API keys sent to [loopback endpoints](docs/commands/chat.md#endpoint-connections)
   or local model workers. Remote chat endpoints kept their proxy settings.
 
+## v0.64.1 (2026-12-27)
+
+### Fixed
+
+- Fixed misleading [`drove tune --bench`](docs/commands/tune.md#benchmark-a-gguf-model)
+  hints when a model name was missing or hardware was simulated. Drove now
+  shows separate commands for a live benchmark and a plan, keeping any
+  `--fix` values you supplied.
+
+## v0.64.0 (2026-12-27)
+
+### Added
+
+- Added release notes to [`drove upgrade`](docs/commands/upgrade.md#after-installation)
+  so you can see what changed since your previous version.
+
 ## v0.63.0 (2026-12-27)
 
 ### Added

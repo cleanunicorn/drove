@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.8 (2026-12-27)
+
 ### Security
 
 - Required **Tab** before keyboard choices in [chat project prompts](docs/commands/chat-controls.md#project-context)

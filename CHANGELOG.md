@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.3 (2026-12-27)
+
 ### Fixed
 
 - Fixed [`drove observe`](docs/commands/observe.md) and [`drove observe web`](docs/commands/observe.md#drove-observe-web)

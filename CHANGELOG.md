@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.1 (2026-12-27)
+
 ### Fixed
 
 - Fixed misleading [`drove tune --bench`](docs/commands/tune.md#benchmark-a-gguf-model)

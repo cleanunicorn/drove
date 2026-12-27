@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.7 (2026-12-27)
+
 ### Security
 
 - Restricted [`make install-llama`](README.md#install-llama-server) downloads

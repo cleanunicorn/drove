@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 from click import unstyle
+from rich.console import Console
 from typer.testing import CliRunner
 
 from drove import checkout
@@ -279,6 +280,111 @@ def test_upgrade_dry_run_does_not_query_remote(git_install: Path, env: dict[str,
     assert result.exit_code == 0, result.output
     assert "tool install" in result.output
     assert env["run"].calls == []
+
+
+@pytest.fixture
+def installed_changelog(
+    git_install: Path, env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Simulate uv replacing the installed tool while a checkout runs the upgrade."""
+    monkeypatch.setattr(upgrade_mod, "_current_version", lambda: "0.28.0")
+    env["run"].remote = f"{'a' * 40}\tHEAD\n"
+    tool = env["receipt"].parent
+    (tool / "bin").mkdir()
+    (tool / "bin/drove").touch()
+    packages = tool / "lib/python3.15/site-packages"
+    changelog = packages / "drove/CHANGELOG.md"
+    changelog.parent.mkdir(parents=True)
+
+    def install(cmd: list[str]) -> tuple[int, str]:
+        git_install.parent.rename(packages / "drove-0.28.0.dist-info")
+        return env["run"].stream(cmd)
+
+    monkeypatch.setattr(upgrade_mod, "_run_streaming", install)
+    return changelog
+
+
+def test_upgrade_shows_only_new_releases(
+    installed_changelog: Path, systemd_service: FakeRun
+) -> None:
+    installed_changelog.write_text("""\
+# CHANGELOG
+## [Unreleased]
+- Pending work
+## v0.29.0 (2026-12-10)
+- Future release
+## v0.28.0 (2026-12-09)
+### Added
+- Added [`drove example`](docs/example.md)
+  with more options.
+## v0.27.10 (2026-12-08)
+### Fixed
+- Fixed [red] text.\x1b[2J
+## v0.27.0 (2026-12-07)
+- Previously installed
+## v0.9.0 (2026-10-24)
+- Older release
+""")
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    output = _output(result)
+    assert "Changelog v0.28.0 (2026-12-09) Added" in output
+    assert "Added drove example with more options." in output
+    assert "v0.27.10 (2026-12-08) Fixed" in output
+    assert "Fixed [red] text." in output
+    assert "\x1b[2J" not in result.stdout
+    for excluded in ("Pending work", "Future release", "Previously installed", "Older release"):
+        assert excluded not in output
+    assert "Upgraded drove from 0.27.0 to 0.28.0" in output
+    assert "Requested a restart" in output
+
+
+def test_upgrade_does_not_emit_broken_terminal_links(installed_changelog: Path) -> None:
+    installed_changelog.write_text(
+        "## v0.28.0\n\n- See the [guide](docs/example.md) and [site](https://drove.dev).\n"
+    )
+    terminal = Console(force_terminal=True, color_system="standard", no_color=False)
+    with patch.object(upgrade_mod, "console", return_value=terminal):
+        result = CliRunner().invoke(app, ["upgrade"], color=True)
+    assert result.exit_code == 0, result.output
+    assert "guide" in result.stdout
+    assert "docs/example.md" not in result.stdout
+    assert "https://drove.dev" in result.stdout
+
+
+def test_upgrade_restarts_if_changelog_pipe_closes(
+    installed_changelog: Path, systemd_service: FakeRun
+) -> None:
+    installed_changelog.write_text("## v0.28.0\n\n- Changed a setting.\n")
+    with patch.object(upgrade_mod, "console") as terminal:
+        # Rich exits when the downstream reader closes stdout.
+        terminal.return_value.print.side_effect = SystemExit(1)
+        result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 1
+    assert ["systemctl", "--user", "try-restart", "drove.service"] in systemd_service.calls
+
+
+@pytest.mark.parametrize("version", ["0.27.0", "0.26.0", None])
+def test_upgrade_skips_changelog_without_a_verified_newer_version(
+    installed_changelog: Path, version: str | None
+) -> None:
+    installed_changelog.write_text("## v0.27.0 (2026-12-07)\n\n- Previously installed\n")
+    with patch.object(upgrade_mod, "_probe_installed_version", return_value=version):
+        result = CliRunner().invoke(app, ["upgrade", "--force"])
+    assert result.exit_code == 0, result.output
+    assert "Changelog" not in result.output
+
+
+@pytest.mark.parametrize("contents", [None, b"\xff", b"## [Unreleased]\n\n- Pending work\n"])
+def test_upgrade_restarts_even_without_release_notes(
+    installed_changelog: Path, systemd_service: FakeRun, contents: bytes | None
+) -> None:
+    if contents is not None:
+        installed_changelog.write_bytes(contents)
+    result = CliRunner().invoke(app, ["upgrade", "--ref", "v0.28.0"])
+    assert result.exit_code == 0, result.output
+    assert "Changelog" not in result.output
+    assert "Requested a restart" in result.output
 
 
 @pytest.fixture
@@ -639,10 +745,9 @@ def test_version_probe_survives_a_hanging_binary(
     def hang(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(cmd, 10)
 
-    monkeypatch.setattr(upgrade_mod, "_find_receipt_path", lambda _uv: None)
     monkeypatch.setattr(upgrade_mod.shutil, "which", lambda name: str(binary))
     monkeypatch.setattr(upgrade_mod.subprocess, "run", hang)
-    assert upgrade_mod._probe_installed_version(UV, None) is None
+    assert upgrade_mod._probe_installed_version(None, None) is None
 
 
 def test_run_streaming_echoes_output_live_and_returns_it(

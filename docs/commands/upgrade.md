@@ -61,9 +61,17 @@ Passing `--repo`, `--ref`, `--extras` or `--force` skips the comparison.
 
 ## After installation
 
-Drove runs the new executable with `--version`. If that succeeds, Drove
-requests a restart of a running user service on Linux or macOS. Stopped
-services stay stopped. Restart a manually launched server yourself.
+Drove runs the new executable with `--version`. If it verifies a newer release,
+Drove shows the [changelog](../../CHANGELOG.md) entries since your previous
+version, newest first. For example, upgrading from 0.62.0 to 0.62.2 shows
+the notes for 0.62.2 and 0.62.1. Drove reads the notes from the installed
+package without a separate download. Links to files in the repository appear
+as plain labels. Drove skips unreleased changes, same-version reinstalls and
+downgrades. Missing notes do not interrupt the upgrade.
+
+After verification, Drove requests a restart of a running user service on
+Linux or macOS, even if you close a pager while reading the changelog.
+Stopped services stay stopped. Restart a manually launched server yourself.
 
 An installation failure exits with an error. A failed version check or
 service restart produces a warning after installation. If verification

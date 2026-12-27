@@ -72,6 +72,7 @@ exclude = [
 
 [tool.hatch.build.targets.sdist.force-include]
 "go/go.mod" = "go/go.mod"
+"CHANGELOG.md" = "CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel.sources]
 "src/drove" = "drove"
@@ -81,6 +82,7 @@ exclude = [
 
 [tool.hatch.build.targets.wheel.force-include]
 "go/go.mod" = "drove/_go_proxy/go.mod"
+"CHANGELOG.md" = "drove/CHANGELOG.md"
 
 [dependency-groups]
 dev = [

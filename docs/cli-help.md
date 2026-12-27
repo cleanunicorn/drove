@@ -578,7 +578,8 @@ Recommend or apply high-throughput Apple Silicon or Linux settings.
 Upgrade the installed drove tool to the latest main branch on GitHub.
 
 If drove is up to date, the command exits without reinstalling.
-After installation, drove restarts its background service if it is running.
+After installation, drove shows the changelog for new releases and
+restarts its background service if it is running.
 Upgrades keep the extras, Python version, and extra --with packages
 recorded in uv's tool receipt. Use --repo to install from a checkout.
 

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Refreshed the [README](README.md) with clearer steps for starting a local
+  server, using existing models, trying the coding agent and applying saved
+  benchmark results.
+- Updated the chat, server status and request browser screenshots to show
+  the current terminal interfaces with sample data.
+
 ## v0.64.5 (2026-12-27)
 
 ### Fixed

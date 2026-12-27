@@ -199,6 +199,9 @@ _CALL = {
         ("", "cut off during a tool call"),
         ("data: [DONE]\n\n", None),
         ('data: {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}\n\n', None),
+        ("data:\n\ndata: [DONE]\n\n", None),  # an empty keep-alive loses nothing
+        ('data: {"cho\n\ndata: [DONE]\n\n', "cut off during a tool call"),
+        ("event: error\ndata:\n\ndata: [DONE]\n\n", "."),
     ],
 )
 async def test_chat_rejects_a_cut_off_tool_call(tail: str, expected: str | None) -> None:

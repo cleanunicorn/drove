@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.4 (2026-12-27)
+
 ### Security
 
 - Prevented other local users from briefly reading API keys while

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed [`drove observe`](docs/commands/observe.md) and [`drove observe web`](docs/commands/observe.md#drove-observe-web)
+  hiding requests for models like `org/model-a` when `org/` also held records
+  or stray JSON files, including arrays that broke the web list and search.
+
 ## v0.63.0 (2026-12-27)
 
 ### Added

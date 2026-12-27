@@ -94,6 +94,9 @@ def _tree(root: Path) -> Path:
     save_record(root, _record(None, 3, request_body=None))
     for n in range(4, 9):
         save_record(root, _record("org/repo:Q4_K_M", n, request_headers={"B": "1", "a": "2"}))
+    save_record(root, _record("org", 9))
+    save_record(root, _record("other/model.json", 10))
+    (root / "other" / "stray.json").write_text("[]")
     legacy = root / "flat" / "20250101-000000-deadbeef.json"
     legacy.write_text(json.dumps(legacy_record()))
     (root / "flat" / "20990101-000000-corrupt.json").write_text("{not json")
@@ -110,6 +113,7 @@ CASES = [
     {},
     {"offset": 3, "limit": 4},
     {"offset": 50},
+    {"model": "org"},
     {"model": "org/repo:Q4_K_M"},
     {"model": "flat", "limit": 2},
     {"model": "../flat"},
@@ -141,10 +145,11 @@ def test_missing_and_empty_directories(tmp_path: Path) -> None:
 def test_symlinks_out_of_the_tree_are_ignored(tmp_path: Path) -> None:
     root = _tree(tmp_path / "observe")
     outside = tmp_path / "outside"
-    escaped = save_record(outside, _record("leak", 9))
+    escaped = save_record(outside, _record("leak", 11))
     (root / "flat" / escaped.name).symlink_to(escaped)
     (root / "linked").symlink_to(outside / "leak")
-    inside = save_record(root, _record("inside", 10))
+    (root / "org" / "linked").symlink_to(outside / "leak")
+    inside = save_record(root, _record("inside", 12))
     (root / "flat" / "20990101-000000-alias.json").symlink_to(inside)
     # Dangling outside symlinks (absolute and relative) must also be excluded by both readers.
     (root / "flat" / "20990101-000001-dangling.json").symlink_to(outside / "missing.json")

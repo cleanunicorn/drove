@@ -51,7 +51,7 @@ func pageIDs(entries []observeEntry) []string {
 
 func TestRecordsNewestFirstAcrossFlatAndNamespacedModels(t *testing.T) {
 	dir := t.TempDir()
-	writeRecord(t, dir, "flat", "20260101-000001-aaaa", nil)
+	writeRecord(t, dir, "org", "20260101-000001-aaaa", nil)
 	writeRecord(t, dir, "org/repo:Q4_K_M", "20260101-000003-bbbb", nil)
 	writeRecord(t, dir, "org/other", "20260101-000002-cccc", nil)
 	page, total, err := listRecordsPage(context.Background(), dir, "", 0, 100)
@@ -62,9 +62,11 @@ func TestRecordsNewestFirstAcrossFlatAndNamespacedModels(t *testing.T) {
 	if total != 3 || got != "20260101-000003-bbbb,20260101-000002-cccc,20260101-000001-aaaa" {
 		t.Fatalf("total=%d ids=%s", total, got)
 	}
-	page, total, _ = listRecordsPage(context.Background(), dir, "org/other", 0, 100)
-	if total != 1 || page[0].Record.Model != "org/other" {
-		t.Fatalf("model filter: %d %v", total, pageIDs(page))
+	for _, model := range []string{"org", "org/other"} {
+		page, total, err = listRecordsPage(context.Background(), dir, model, 0, 100)
+		if err != nil || total != 1 || len(page) != 1 || page[0].Record.Model != model {
+			t.Fatalf("model filter %q: %d %v %v", model, total, pageIDs(page), err)
+		}
 	}
 }
 

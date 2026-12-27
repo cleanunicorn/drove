@@ -8,6 +8,7 @@ import os
 import stat
 import time
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -475,6 +476,8 @@ def _encode_record(record: ObserveRecord) -> bytes:
 def load_record(path: Path) -> ObserveRecord:
     """Load a single observe record from disk."""
     data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError("Observe record must be a JSON object")
     return _record_from_dict(data)
 
 
@@ -483,12 +486,39 @@ def _check_cancelled(stop: Event | None) -> None:
         raise CancelledError("Record scan stopped")
 
 
-def _record_dirs(observe_dir: Path, model: str | None, stop: Event | None = None) -> list[Path]:
-    """Resolve the directories that hold record JSON files.
+def _iter_record_paths(
+    observe_dir: Path, model: str | None, stop: Event | None = None, *, filename: str | None = None
+) -> Iterator[Path]:
+    """Scan each model directory once, or look up a single filename directly.
 
-    If model is None, walks two levels deep so namespaced models
-    (``org/repo:quant``) are found alongside legacy flat model dirs.
+    A directory such as ``org/`` can hold both its own records and model
+    directories such as ``org/repo:quant/``. A model filter selects only one.
     """
+
+    def scan(directory: Path, *, descend: bool) -> Iterator[Path]:
+        _check_cancelled(stop)
+        if filename is not None:
+            candidate = directory / filename
+            if candidate.is_file() and is_within(observe_dir, candidate):
+                yield candidate
+            if not descend:
+                return
+
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                _check_cancelled(stop)
+                # Use directory entry types so ordinary records need no per-file stat.
+                if entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+                    child = Path(entry)
+                    if not is_within(observe_dir, child):
+                        continue
+                    if child.is_dir():
+                        if descend:
+                            yield from scan(child, descend=False)
+                        continue
+                if filename is None and entry.name.endswith(".json"):
+                    yield Path(entry)
+
     _check_cancelled(stop)
     if model:
         # A filter is a lookup key, never a path: an unsafe or escaping one
@@ -496,29 +526,17 @@ def _record_dirs(observe_dir: Path, model: str | None, stop: Event | None = None
         try:
             model_dir = observe_dir / validate_model_name(model)
         except ValueError:
-            return []
-        return [model_dir] if is_within(observe_dir, model_dir) else []
+            return
+        if is_within(observe_dir, model_dir) and model_dir.is_dir():
+            yield from scan(model_dir, descend=False)
+        return
 
-    dirs: list[Path] = []
+    if not observe_dir.is_dir():
+        return
     for d in observe_dir.iterdir():
         _check_cancelled(stop)
-        if not d.is_dir() or not is_within(observe_dir, d):
-            continue
-        has_records = False
-        for entry in d.iterdir():
-            _check_cancelled(stop)
-            if entry.match("*.json"):
-                has_records = True
-                break
-        if has_records:
-            dirs.append(d)
-        else:
-            # Treat as namespace — scan one level deeper
-            for sub in d.iterdir():
-                _check_cancelled(stop)
-                if sub.is_dir() and is_within(observe_dir, sub):
-                    dirs.append(sub)
-    return dirs
+        if d.is_dir() and is_within(observe_dir, d):
+            yield from scan(d, descend=True)
 
 
 def _record_paths(observe_dir: Path, model: str | None, stop: Event | None = None) -> list[Path]:
@@ -528,22 +546,7 @@ def _record_paths(observe_dir: Path, model: str | None, stop: Event | None = Non
     (``YYYYMMDD-HHMMSS``), so the order matches a timestamp sort without
     reading any files.
     """
-    _check_cancelled(stop)
-    if not observe_dir.exists():
-        return []
-
-    paths: list[Path] = []
-    for d in _record_dirs(observe_dir, model, stop):
-        _check_cancelled(stop)
-        if not d.exists():
-            continue
-        for entry in d.iterdir():
-            _check_cancelled(stop)
-            # The directory is already contained; only a symlinked file can escape.
-            if entry.match("*.json") and not (
-                entry.is_symlink() and not is_within(observe_dir, entry)
-            ):
-                paths.append(entry)
+    paths = list(_iter_record_paths(observe_dir, model, stop))
     _check_cancelled(stop)
     paths.sort(key=lambda p: p.name, reverse=True)
     _check_cancelled(stop)
@@ -632,14 +635,7 @@ def find_record_path(observe_dir: Path, record_id: str, model: str | None = None
     Record ids double as filename stems, so the lookup is a direct filename
     match across the record directories.
     """
-    if not observe_dir.exists():
-        return None
-    name = f"{record_id}.json"
-    for d in _record_dirs(observe_dir, model):
-        candidate = d / name
-        if candidate.is_file() and is_within(observe_dir, candidate):
-            return candidate
-    return None
+    return next(_iter_record_paths(observe_dir, model, filename=f"{record_id}.json"), None)
 
 
 def prune_records(observe_dir: Path, max_age_days: int, now: float | None = None) -> int:

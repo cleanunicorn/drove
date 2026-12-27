@@ -277,6 +277,23 @@ def test_list_records_finds_namespaced_models(tmp_path: Path) -> None:
     assert filtered[0][1].model == "unsloth/Qwen3-8B-GGUF:Q8_0"
 
 
+def test_readers_find_flat_and_namespaced_models_under_one_parent(tmp_path: Path) -> None:
+    flat = save_record(tmp_path, _make_record(model="org", record_id="flat"))
+    nested = save_record(tmp_path, _make_record(model="org/repo:q4", record_id="nested"))
+    # Only the first two levels under the observe directory can hold records.
+    save_record(nested.parent, _make_record(model="deeper", record_id="hidden"))
+
+    assert [p for p, _ in list_records(tmp_path)] == [nested, flat]
+    assert find_record_path(tmp_path, "hidden") is None
+    page, total = search_records_page(tmp_path, "org", offset=1, limit=1)
+    assert total == 2
+    assert [p for p, _ in page] == [flat]
+    for model, path, other in [("org", flat, nested), ("org/repo:q4", nested, flat)]:
+        assert [p for p, _ in list_records(tmp_path, model)] == [path]
+        assert find_record_path(tmp_path, path.stem) == path
+        assert find_record_path(tmp_path, other.stem, model) is None
+
+
 def test_list_records_empty_dir(tmp_path: Path) -> None:
     assert list_records(tmp_path) == []
 
@@ -436,7 +453,7 @@ def test_unfiltered_scans_skip_outward_directories_and_files(tmp_path: Path) -> 
     (observe_dir / "linked").symlink_to(outside / "victim", target_is_directory=True)
     (observe_dir / "org").mkdir()
     (observe_dir / "org" / "ns").symlink_to(outside / "victim", target_is_directory=True)
-    kept = save_record(observe_dir, _make_record(model="local"))
+    kept = save_record(observe_dir, _make_record(model="org"))
     (kept.parent / "20260408-120000-out00002.json").symlink_to(
         outside / "victim" / "20260408-120000-out00001.json"
     )

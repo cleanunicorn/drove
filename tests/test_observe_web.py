@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from drove.observe import ObserveRecord, save_record
@@ -66,6 +67,27 @@ def test_api_records_lists_records(tmp_path: Path) -> None:
     assert data["items"][0]["id"] == record.id
     assert data["items"][0]["model"] == "testmodel"
     assert data["items"][0]["tokens_prompt"] == 10
+
+
+@pytest.mark.parametrize("stray", ["{}", "[]"])
+def test_api_records_finds_namespaced_model_alongside_stray_json(
+    tmp_path: Path, stray: str
+) -> None:
+    record = _make_record(model="org/model-a")
+    save_record(tmp_path, record)
+    (tmp_path / "org" / "stray.json").write_text(stray)
+
+    with TestClient(create_observe_app(tmp_path)) as client:
+        page = client.get("/api/records").json()
+        assert page["total"] == 2  # Unreadable records still take a slot.
+        assert [item["id"] for item in page["items"]] == [record.id]
+        assert client.get("/api/records?limit=1").json() == {"items": [], "total": 2}
+        assert client.get("/api/records?offset=1&limit=1").json() == page
+        assert client.get("/api/records?search=model-a").json() == {**page, "total": 1}
+        detail = client.get(f"/api/records/{record.id}")
+        assert detail.status_code == 200
+        assert detail.json()["response_body"] == record.response_body
+        assert client.get("/api/records/stray").status_code == 404
 
 
 def test_api_records_filters_by_model(tmp_path: Path) -> None:

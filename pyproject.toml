@@ -1,6 +1,6 @@
 [project]
 name = "drove"
-version = "0.64.5"
+version = "0.64.6"
 description = "llama.cpp server manager and proxy"
 readme = "README.md"
 authors = [
@@ -100,7 +100,8 @@ line-length = 100
 target-version = "py314"
 
 [tool.ruff.per-file-target-version]
-# make install-llama can use the system python3 before Drove is installed.
+# Standalone installers can use the system python3 before Drove is installed.
+"scripts/install_go.py" = "py312"
 "scripts/install_llama.py" = "py312"
 
 [tool.ruff.lint]

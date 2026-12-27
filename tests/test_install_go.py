@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import io
@@ -104,6 +105,11 @@ def _make_tarball(
     return path
 
 
+@pytest.mark.parametrize("minor", [12, 13])
+def test_standalone_installer_parses_on_system_python(minor: int) -> None:
+    ast.parse(SCRIPT_PATH.read_text("utf-8"), filename=str(SCRIPT_PATH), feature_version=(3, minor))
+
+
 def test_parse_go_version_and_minimum() -> None:
     assert install_go.parse_go_version("go version go1.27.5 linux/amd64") == (1, 27, 5)
     assert install_go.parse_go_version("go version go1.25 darwin/arm64") == (1, 25, 0)
@@ -192,9 +198,14 @@ def test_install_from_archive_extracts_and_symlinks(
     )
     monkeypatch.chdir(tmp_path)
     # Relative paths must normalize cleanly into working absolute symlinks.
-    symlink = install_go.install_from_archive(
-        archive, install_dir=Path("share/go"), bin_dir=Path("bin")
-    )
+    # Python 3.14 defaults to the data filter, but earlier versions need it explicitly.
+    with patch.object(
+        tarfile.TarFile, "extractall", autospec=True, side_effect=tarfile.TarFile.extractall
+    ) as extract:
+        symlink = install_go.install_from_archive(
+            archive, install_dir=Path("share/go"), bin_dir=Path("bin")
+        )
+    assert [call.kwargs["filter"] for call in extract.call_args_list] == ["data"]
     assert symlink == (tmp_path / "bin").resolve() / "go"
     assert symlink.is_symlink()
     assert symlink.resolve() == (tmp_path / "share" / "go" / "bin" / "go").resolve()
@@ -214,6 +225,34 @@ def test_install_from_archive_extracts_and_symlinks(
         archive, install_dir=tmp_path / "share2/go", bin_dir=foreign_bin, force=True
     )
     assert forced.is_symlink()
+
+
+def test_extract_tarball_refuses_missing_data_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _make_tarball(tmp_path / "go.tar.gz", {"go/bin/go": b"binary"})
+    monkeypatch.delattr(tarfile, "data_filter")
+    with patch.object(tarfile.TarFile, "extractall") as extract:
+        with pytest.raises(RuntimeError, match=r"tarfile\.data_filter"):
+            install_go.extract_tarball(archive, tmp_path / "stage")
+    extract.assert_not_called()
+
+
+def test_main_reports_unavailable_data_filter_before_download(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(tarfile, "data_filter", None)
+    with (
+        patch.object(install_go.platform, "system", return_value="Linux"),
+        patch.object(install_go.platform, "machine", return_value="x86_64"),
+        patch.object(install_go, "find_working_go", return_value=None),
+        patch.object(install_go, "fetch_releases") as fetch,
+    ):
+        assert install_go.main([]) == 1
+    fetch.assert_not_called()
+    error = capsys.readouterr().err
+    assert "tarfile.data_filter" in error
+    assert "Python 3.12" in error
 
 
 def test_extract_tarball_rejects_traversal_links_and_special_files(tmp_path: Path) -> None:
@@ -289,12 +328,15 @@ def test_macos_brew_upgrades_when_outdated_go_already_installed(
             )
         return install_go.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    # A successful Homebrew install needs no archive support.
+    monkeypatch.delattr(tarfile, "data_filter")
+    monkeypatch.setattr(install_go.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(install_go, "find_working_go", lambda bin_dir: None)
     monkeypatch.setattr(install_go, "_find_brew", lambda: str(brew))
     monkeypatch.setattr(install_go.subprocess, "run", fake_run)
-    ready = install_go._install_macos_brew(force=False)
-    assert ready is not None
-    assert ready[0] == go_bin
+    assert install_go.main([]) == 0
     assert [str(brew), "upgrade", "go"] in calls
+    assert [str(go_bin), "version"] in calls
 
 
 def test_check_mode_reports_working_and_old_go(
@@ -302,6 +344,7 @@ def test_check_mode_reports_working_and_old_go(
 ) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    monkeypatch.delattr(tarfile, "data_filter")
     monkeypatch.setattr(install_go, "_SYSTEM_GO_PATHS", ())
     monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -315,3 +358,4 @@ def test_check_mode_reports_working_and_old_go(
 
     fake_go.write_text("#!/bin/sh\necho 'go version go1.25.1 linux/amd64'\n")
     assert install_go.main(["--check", "--quiet", "--bin-dir", str(bin_dir)]) == 0
+    assert install_go.main([]) == 0

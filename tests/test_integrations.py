@@ -389,8 +389,9 @@ def test_write_configs_backs_up_previous_contents(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == ["c.json", "c.json.bak", "sub"]
 
 
+@pytest.mark.parametrize("mask", [0o000, 0o022])
 def test_write_configs_keeps_backup_private_from_creation_through_replace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mask: int
 ) -> None:
     path = tmp_path / "opencode.json"
     backup = tmp_path / "opencode.json.bak"
@@ -417,7 +418,7 @@ def test_write_configs_keeps_backup_private_from_creation_through_replace(
 
     monkeypatch.setattr(os, "open", record_open)
     monkeypatch.setattr(os, "replace", check_replace)
-    previous = os.umask(0o022)
+    previous = os.umask(mask)
     try:
         write_configs([(path, {"new": True})])
     finally:
@@ -476,7 +477,7 @@ def test_write_configs_rolls_back_a_read_only_config(
 ) -> None:
     models = tmp_path / "models.json"
     settings = tmp_path / "settings.json"
-    original = b'{"m": "old"}\r\n'
+    original = b'\xef\xbb\xbf{"m": "old"}\r\n'
     models.write_bytes(original)
     models.chmod(0o400)
     settings.write_text('{"s": "old"}')
@@ -494,6 +495,7 @@ def test_write_configs_rolls_back_a_read_only_config(
         write_configs([(models, {"m": "new"}), (settings, {"s": "new"})])
 
     assert models.read_bytes() == original
+    assert (tmp_path / "models.json.bak").read_bytes() == original
     assert stat.S_IMODE(models.stat().st_mode) == 0o400
     assert json.loads(settings.read_text()) == {"s": "old"}
     assert backup.read_text() == "previous backup"
@@ -552,6 +554,25 @@ def test_write_configs_ignores_planted_files_at_staging_names(tmp_path: Path) ->
     assert not backup.is_symlink()
     assert backup.read_bytes() == b"{}"
     assert json.loads(path.read_text()) == {"x": 1}
+
+
+def test_write_configs_replaces_public_backup_without_writing_through_hardlink(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "opencode.json"
+    config.write_text('{"apiKey": "private"}')
+    config.chmod(0o600)
+    public = tmp_path / "public"
+    public.write_text("unchanged")
+    public.chmod(0o644)
+    (tmp_path / "opencode.json.bak").hardlink_to(public)
+
+    [backup] = write_configs([(config, {"new": True})])
+
+    assert public.read_text() == "unchanged"
+    assert stat.S_IMODE(public.stat().st_mode) == 0o644
+    assert backup.read_text() == '{"apiKey": "private"}'
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
 
 
 def test_write_configs_bytes_are_unchanged(tmp_path: Path) -> None:

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.63.0 (2026-12-27)
+
 ### Added
 
 - Added [`drove tune MODEL --apply-last`](docs/commands/tune.md#apply-a-saved-result)

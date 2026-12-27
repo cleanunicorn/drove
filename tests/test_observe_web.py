@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from drove.observe import ObserveRecord, save_record
+from drove.observe import ObserveRecord, list_records, save_record
 from drove.observe_web import create_observe_app
 from tests.observe_helpers import legacy_record
 
@@ -96,6 +96,28 @@ def test_api_records_finds_namespaced_model_alongside_stray_json(
         assert detail.status_code == 200
         assert detail.json()["response_body"] == record.response_body
         assert client.get("/api/records/stray").status_code == 404
+
+
+def test_unreadable_nested_record_does_not_hide_flat_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flat = save_record(tmp_path, _make_record(model="org", record_id="flat"))
+    private = save_record(tmp_path, _make_record(model="org/private", record_id="private"))
+    read_text = Path.read_text
+
+    def read(path: Path, *args, **kwargs) -> str:
+        if path == private:
+            raise PermissionError(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    assert [path for path, _ in list_records(tmp_path)] == [flat]
+    with TestClient(create_observe_app(tmp_path)) as client:
+        page = client.get("/api/records").json()
+        assert page["total"] == 2
+        assert [item["id"] for item in page["items"]] == ["flat"]
+        assert client.get("/api/records?search=org").json() == {**page, "total": 1}
+        assert client.get("/api/records/private").status_code == 404
 
 
 def test_api_records_filters_by_model(tmp_path: Path) -> None:

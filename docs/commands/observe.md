@@ -19,7 +19,7 @@ only the records directly in `org/`. Use `--model org/model-a` for the
 nested model.
 
 When browsing all models, both browsers skip subdirectories they cannot
-read or that disappear during a scan. Invalid records in readable directories
+read or that disappear during a scan. Invalid or unreadable records
 are skipped but still count toward the total and page size unless you search.
 Search counts only matches.
 

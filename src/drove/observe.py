@@ -574,7 +574,7 @@ def list_records(observe_dir: Path, model: str | None = None) -> list[tuple[Path
     for p in _record_paths(observe_dir, model):
         try:
             results.append((p, load_record(p)))
-        except FileNotFoundError, json.JSONDecodeError, KeyError, ValueError:
+        except OSError, KeyError, ValueError:
             continue
     return results
 
@@ -603,7 +603,7 @@ def list_records_page(
         _check_cancelled(stop)
         try:
             page.append((p, load_record(p)))
-        except FileNotFoundError, json.JSONDecodeError, KeyError, ValueError:
+        except OSError, KeyError, ValueError:
             continue
     return page, total
 
@@ -630,7 +630,7 @@ def search_records_page(
         _check_cancelled(stop)
         try:
             record = load_record(p)
-        except FileNotFoundError, json.JSONDecodeError, KeyError, ValueError:
+        except OSError, KeyError, ValueError:
             continue
         if not record_matches(record, query):
             continue

@@ -143,6 +143,20 @@ def test_missing_and_empty_directories(tmp_path: Path) -> None:
         assert _go_page(root) == _python_page(root) == {"version": 1, "total": 0, "records": []}
 
 
+def test_unreadable_nested_record_still_takes_a_slot(tmp_path: Path) -> None:
+    flat = save_record(tmp_path, _record("org", 1))
+    private = save_record(tmp_path, _record("org/private", 2))
+    private.chmod(0)
+    if os.access(private, os.R_OK):
+        pytest.skip("user can read mode 000 files")
+
+    for query, total in [("", 2), ("reply", 1)]:
+        page = _go_page(tmp_path, query=query)
+        assert page == _python_page(tmp_path, query=query)
+        assert page["total"] == total
+        assert [row["path"] for row in page["records"]] == [str(flat)]
+
+
 def test_symlinks_out_of_the_tree_are_ignored(tmp_path: Path) -> None:
     root = _tree(tmp_path / "observe")
     outside = tmp_path / "outside"

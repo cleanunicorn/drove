@@ -104,20 +104,19 @@ class _RootGroup(TyperGroup):
     def resolve_command(
         self, ctx: click.Context, args: list[str]
     ) -> tuple[str | None, click.Command | None, list[str]]:
-        try:
-            # Typer's own hint only knows commands that are already loaded.
-            return super(TyperGroup, self).resolve_command(ctx, args)
-        except click.UsageError as exc:
+        # Typer's own hint only knows commands that are already loaded. ctx.fail raises
+        # the right error type whether Typer uses click or its own copy of it.
+        if args and not ctx.resilient_parsing and self.get_command(ctx, args[0]) is None:
             visible = [
                 name
                 for name in self.list_commands(ctx)
                 if name not in _HIDDEN_SUBCOMMANDS
                 and not (name in self.commands and self.commands[name].hidden)
             ]
-            if args and (matches := get_close_matches(args[0], visible)):
+            if matches := get_close_matches(args[0], visible):
                 hint = ", ".join(repr(name) for name in matches)
-                exc.message = f"{exc.message.rstrip('.')}. Did you mean {hint}?"
-            raise
+                ctx.fail(f"No such command {args[0]!r}. Did you mean {hint}?")
+        return super().resolve_command(ctx, args)
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         banner(help_text=True)

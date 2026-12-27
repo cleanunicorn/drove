@@ -26,6 +26,9 @@ development checkout with modified Go sources, or with
 `DROVE_NO_PREBUILT_BINARIES=1`), Drove falls back to compiling the bundled Go
 sources locally with **Go 1.25 or newer**:
 
+- If the release check times out, Drove skips it for an hour, so later starts do
+  not wait again. To retry sooner, delete `.release-timeout` from the version's
+  folder in `~/.cache/drove/chat/` or `~/.cache/drove/proxy/`.
 - If the chat client needs a local build, `make install` checks for Go 1.25+.
   If Go is missing or older,
   `make install` asks whether to install it now (via Homebrew on macOS when

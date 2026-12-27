@@ -9,6 +9,7 @@ import json
 import os
 import runpy
 import tarfile
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -153,8 +154,6 @@ def test_download_prebuilt_rejects_bad_checksum_and_unsafe_archive(
 
 
 def test_fetch_bytes_refuses_non_https() -> None:
-    import urllib.error
-
     with pytest.raises(urllib.error.URLError, match="non-HTTPS"):
         go_release._fetch_bytes("http://example.com/manifest.json", timeout=1.0, max_bytes=1024)
 
@@ -180,6 +179,58 @@ def test_download_prebuilt_handles_incomplete_http_read(
         is None
     )
     assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    ("failure", "remembered"),
+    [
+        (urllib.error.URLError(TimeoutError("timed out")), True),
+        (TimeoutError("read timed out"), True),
+        (urllib.error.URLError(ConnectionRefusedError()), False),
+    ],
+)
+def test_download_prebuilt_waits_for_an_unresponsive_host_only_once(
+    failure: OSError,
+    remembered: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv(go_release.DISABLE_PREBUILT_ENV, raising=False)
+    monkeypatch.delenv(go_release.RELEASE_BASE_URL_ENV, raising=False)
+    monkeypatch.setattr(go_release, "_package_version", lambda: "0.62.0")
+    monkeypatch.setattr(go_release, "current_go_platform", lambda: ("linux", "amd64"))
+    calls: list[str] = []
+
+    def fail(url: str, *, timeout: float, max_bytes: int) -> bytes:
+        calls.append(url)
+        raise failure
+
+    monkeypatch.setattr(go_release, "_fetch_bytes", fail)
+    target = tmp_path / "cache" / "drove-proxy"
+
+    def attempt() -> None:
+        result = go_release.download_prebuilt_binary(
+            binary_name="drove-proxy", source_digest="a" * 64, target=target
+        )
+        assert result is None
+
+    attempt()
+    assert "Checking for a prebuilt drove-proxy" in capsys.readouterr().err
+    attempt()
+    assert len(calls) == (1 if remembered else 2)
+    if not remembered:
+        return
+
+    # Another mirror, or the same one after an hour, is tried again.
+    marker = target.parent / go_release._TIMEOUT_MARKER
+    expired = marker.stat().st_mtime - go_release._TIMEOUT_RETRY_SECONDS - 1
+    os.utime(marker, (expired, expired))
+    attempt()
+    assert len(calls) == 2
+    monkeypatch.setenv(go_release.RELEASE_BASE_URL_ENV, "https://mirror.example")
+    attempt()
+    assert len(calls) == 3
 
 
 def test_bundled_client_and_proxy_prefer_prebuilt_over_local_go(

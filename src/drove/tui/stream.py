@@ -241,6 +241,8 @@ async def stream_chat_events(
                 if not explicit_error and data == "[DONE]":
                     finished = ended = True
                     break
+                if not data and not explicit_error:
+                    continue  # An empty keep-alive carries no delta to lose.
                 try:
                     obj = _error_payload(data) if explicit_error else json.loads(data)
                     # Check the envelope, never text inside an assistant delta.

@@ -30,6 +30,7 @@ background, see [Install a user service](../operations.md#install-a-background-u
 
 Drove prefers Go. It looks for `~/.local/bin/drove-proxy`, then a cached
 build, then a [matching prebuilt release](../go-migration.md#prebuilt-binaries-and-go-requirement).
+If that check times out, Drove skips it for an hour.
 It can build the bundled sources with Go 1.25+. Set `DROVE_PROXY_BIN`
 to an absolute executable path to take precedence over both. If the default
 Go proxy is unavailable, Drove warns and falls back to Python. Explicitly

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.62.1 (2026-12-27)
+
 ### Fixed
 
 - Fixed complete tool calls being rejected as cut off when an endpoint sent an

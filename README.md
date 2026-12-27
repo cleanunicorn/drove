@@ -2,216 +2,262 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg">
-  <img alt="drove" src="./assets/logo.svg" width="360">
+  <img alt="Drove" src="./assets/logo.svg" width="360">
 </picture>
 
-### Local models, batteries and harness included.
+# One local API for text, vision and speech
 
-**Stop letting idle models pin your VRAM and stop juggling ports across backends.**  
-drove puts one OpenAI-compatible endpoint in front of `llama.cpp`, Apple Silicon `MLX`, ONNX speech-to-text, and local text-to-speech — waking models on the first request, keeping KV caches warm across swaps, and putting them back to sleep when idle.
+Use Drove's built-in terminal coding agent or connect an OpenAI-compatible
+client. Drove routes each request to llama.cpp, MLX or a local speech
+engine based on the model name.
 
-<br>
-
-![Python](https://img.shields.io/badge/python-3.14+-3776AB?logo=python&logoColor=white)
-![OpenAI-compatible](https://img.shields.io/badge/API-OpenAI--compatible-412991?logo=openai&logoColor=white)
-![Backends](https://img.shields.io/badge/backends-llama.cpp%20%C2%B7%20MLX%20%C2%B7%20ONNX%20%C2%B7%20TTS-C45A3A)
-
-[Quickstart](#quickstart) · [Commands](#commands) · [Full CLI reference](./docs/cli.md) · [Installation](#installation) · [Documentation](#documentation)
+[Quickstart](#quickstart) · [API](#use-the-api) · [Coding agent](#chat-and-work-on-code) · [Commands](#commands) · [Installation](#installation) · [Docs](./docs/README.md)
 
 </div>
 
+Drove loads each model on its first request and frees memory after
+**30 minutes of inactivity** by default. When another model needs room,
+Drove unloads the least recently used idle model first. You can
+[set a memory budget](./docs/operations.md#set-a-resource-budget) and
+[reuse cached prompts](./docs/configuration.md#prompt-cache) across model swaps.
+
 ## Quickstart
 
-On **Linux or macOS**, start with Git, Make and `curl`. Setup installs
-Python 3.14 and uv. It offers to install **Go 1.25+** if the chat client
-needs a local build. If it can't find a working `llama-server`, **press Enter
-to install it** for the starter GGUF model. Already have Drove?
-[Install just llama-server](#install-llama-server).
+On **Linux or macOS** with Git, Make and `curl`, run the installer in a
+terminal or follow the [manual installation](#installation) steps.
 
 ```bash
-# 1. Install drove + llama.cpp and download a starter model (press Enter to accept the defaults)
 curl -LsSf https://raw.githubusercontent.com/cleanunicorn/drove/main/install.sh | bash
+```
 
-# 2. Start the server (skip this if you enabled the background service in step 1)
+Accept the wizard's defaults to install [`llama-server`](#install-llama-server),
+tune Drove for your hardware and download **Qwen3-8B** as `qwen`. Allow
+about 5 GB for the download and at least 8 GB of RAM or VRAM.
+
+- **Smaller download** — Choose Qwen3-0.6B (`qwen-tiny`, about 0.5 GB).
+- **Apple Silicon** — Choose Qwen3-8B MLX (`qwen-mlx`) for native MLX text generation.
+- **Existing GGUF files** — Enter their directory at the **Models folder**
+  prompt and skip the starter download.
+
+### Start the server and chat
+
+If your shell can't find `drove`, follow the installer's `PATH` instructions
+and open a new terminal.
+
+If you enable the [background service](./docs/operations.md#install-a-background-user-service),
+choose **`127.0.0.1`** for access from this machine only. The wizard starts
+the server for you.
+
+If you skip the service, start the server in a separate terminal and
+leave it running.
+
+```bash
 drove serve --host 127.0.0.1
+```
 
-# 3. In a second terminal, start chatting
+> **The API has no authentication.** Without a saved setting or `--host`,
+> Drove listens on all interfaces (`0.0.0.0`). To keep future runs local,
+> run [`drove config listen_host 127.0.0.1`](./docs/operations.md#choose-a-bind-address).
+
+Once the server is running, check its status and open a chat.
+
+```bash
+drove server status
 drove chat
 ```
 
-The wizard tunes the config to your hardware and offers **Qwen3-8B** as
-`qwen` (~5 GB download, 8+ GB RAM/VRAM). For a smaller test, choose
-**Qwen3-0.6B** as `qwen-tiny` (~0.5 GB). Set your download as the default
-when prompted. [`drove chat`](./docs/commands/chat.md) then opens it by name.
-The first message waits for the weights to load. After 30 minutes idle,
-Drove unloads the model by default.
+Seeing **Loaded models · 0** is normal. Chat selects your default model or
+asks you to pick one. Send a message to load it. Type [`/help`](./docs/commands/chat.md#chat-controls)
+for controls or press **Ctrl+Q** to leave chat while the server keeps running.
 
-> **Local access** — [`drove serve`](./docs/commands/server.md) listens on
-> `0.0.0.0` (all interfaces) by default and has no API authentication. Use
-> `--host 127.0.0.1` as above or save `drove config listen_host 127.0.0.1`
-> before installing a [background service](./docs/operations.md#install-a-background-user-service).
+### Use the API
 
-To use an OpenAI client, set its base URL to `http://127.0.0.1:8080/v1`.
-Use the exact model name from [`drove models list`](./docs/commands/models.md#drove-models-list).
+Set your client's base URL to `http://127.0.0.1:8080/v1`. If it requires an
+API key, use any nonempty string, such as `drove`. If you chose another
+model, replace `qwen` with its exact name from [`drove models list`](./docs/commands/models.md#drove-models-list).
 
 ```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
+curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen","messages":[{"role":"user","content":"Write a haiku about lazy servers."}]}'
 ```
 
-See [Getting started](./docs/getting-started.md) for a step-by-step install,
-a first request with the Python SDK and help verifying the server.
-
-## Commands
-
-The examples use the wizard's `qwen` model. Browse the
-[CLI reference](./docs/cli.md) for every subcommand and global option,
-or run `drove COMMAND --help` in your terminal.
-
-### Download and inspect models
-
-[`drove models`](./docs/commands/models.md) manages local weights and their
-settings. For a GGUF [download](./docs/commands/models.md#drove-models-download),
-choose a quantization interactively with memory estimates, or add `:QUANT`
-to the repository name. `--name` sets the ID for chat and API calls.
-
-```bash
-drove models download unsloth/Qwen3-8B-GGUF:Q8_0 --name qwen-q8
-drove models list
-drove models info qwen-q8
-```
-
-[`drove models info`](./docs/commands/models.md#drove-models-info) shows
-the model's capabilities, size and settings without loading it. If a
-download stops, [rerun the same command](./docs/commands/models.md#download-progress-and-recovery)
-to reuse completed files.
-
-### Serve models and check status
-
-[`drove serve`](./docs/commands/server.md) (also `drove server`) starts one
-OpenAI-compatible endpoint for your local models. It loads a backend on the
-first request and evicts the least recently used idle models to stay within
-your [resource limits](./docs/operations.md#set-a-resource-budget).
-[Prompt caching](./docs/configuration.md#prompt-cache) can speed up repeat
-requests after a model wakes up.
-
-```bash
-drove serve --host 127.0.0.1
-# In another terminal
-drove server status --watch
-```
-
-[`drove server status`](./docs/commands/server.md#drove-server-status)
-shows loaded models, active requests and idle timers. Add `-V` for memory,
-token counts and speed. Ctrl+C stops the watcher.
-
-### Chat and work on code
-
-[`drove chat`](./docs/commands/chat.md) opens a terminal chat with the
-default model or a model picker. Run it from a project directory to work
-with files and shell tools. Use `/model` to switch models, `/image` to
-[attach an image to a vision model](./docs/commands/chat-controls.md#images)
-and `/help` to see [slash commands](./docs/commands/chat.md#chat-controls).
-
-```bash
-drove chat qwen
-drove chat --continue
-drove chat qwen -p "Summarize README.md"
-```
-
-`--continue` reopens the latest conversation for this directory and endpoint.
-[`-p`](./docs/commands/chat.md#headless-chat) runs one task and exits. Add
-`--json` for streaming events. For a guided coding task, see
-[the harness guide](./docs/harness.md) and [tool approvals](./docs/commands/chat-tools.md#tool-approvals).
-
-Press **F2** to see remaining context, token counts and generation speed
-in the [side pane](./docs/commands/chat-controls.md#side-pane).
-
-![Drove Chat showing a failed upload test, a successful rerun, command times and the session pane](./assets/chat-tui.png)
-
-### Tune and configure a model
-
-[`drove tune`](./docs/commands/tune.md) previews hardware recommendations.
-With no model name it targets the host. With a name, `--apply` saves the
-settings in a TOML file beside that model. Use `--all` to tune all installed
-GGUF, Clef and MLX models. You can also
-[benchmark a GGUF model](./docs/commands/tune.md#benchmark-a-gguf-model)
-on your own hardware.
-
-```bash
-drove tune qwen --profile coding
-drove tune qwen --profile coding --apply
-drove models config qwen ctx_size 32768
-drove config default_model qwen
-```
-
-Use [`drove models config`](./docs/commands/models.md#drove-models-config)
-for backend parameters such as context size. Add `--global` in place of
-the model name for shared defaults. Startup parameters take effect the
-next time the model loads. [`drove config`](./docs/commands/config.md)
-controls application settings such as the default model and idle timeout.
-
-### Inspect requests
-
-[`drove observe`](./docs/commands/observe.md) searches recorded traffic.
-Logging is off by default. Enable it, send a request through the server,
-then browse the log in the terminal or in a browser with
-[`drove observe web`](./docs/commands/observe.md#drove-observe-web).
-
-```bash
-drove config observe true
-drove chat qwen -p "Hello"
-drove observe -m qwen
-```
-
-Logs can contain prompts and replies. `drove config observe false` stops
-recording. See [retention and redaction](./docs/configuration.md#request-log-retention).
-
-### More commands
-
-| Command | Use it to |
-| --- | --- |
-| [`drove init`](./docs/commands/init.md) | Create a config file, optionally tuned to your hardware. |
-| [`drove doctor`](./docs/commands/doctor.md) | Check hardware, backend installations and memory budgets. |
-| [`drove runtime`](./docs/commands/runtime.md) | Install, verify, update or roll back private llama.cpp builds. |
-| [`drove integrate`](./docs/commands/integrate.md) | Register models in pi, opencode or Kilo Code, or connect bb. |
-| [`drove acp`](./docs/commands/acp.md) | Let an Agent Client Protocol client launch Drove's coding agent. |
-| [`drove sessions export`](./docs/commands/sessions.md) | Write a saved chat to Markdown or HTML. |
-| [`drove upgrade`](./docs/commands/upgrade.md) | Preview or install an update to Drove. |
-| [`drove completions`](./docs/commands/completions.md) | Generate or install shell completions. |
-| [`drove logo`](./docs/commands/logo.md) | Preview the terminal logos and customize the startup banner. |
+Look for the reply in `choices[0].message.content`. See the
+[Python SDK example](./docs/getting-started.md#with-the-openai-python-sdk),
+[streaming and image examples](./docs/text-and-vision.md) or
+[troubleshooting guide](./docs/troubleshooting.md).
 
 ## Supported workloads
 
-| Workload | Backend | Guide |
+| Workload | Local backend | API route |
 | --- | --- | --- |
-| Text & vision | `llama-server` for GGUF text and vision models. On Apple Silicon, `mlx-lm` also serves text-only models. | [Text and vision](./docs/text-and-vision.md) |
-| Managed llama.cpp | Build, upgrade and roll back CPU and GPU profiles | [Runtimes](./docs/runtimes.md) |
-| Clef-2 | Score typed questions with a GGUF decision model (`/v1/systemone`) | [Clef-2](./docs/clef.md) |
-| Speech-to-text | Built-in ONNX worker (`/v1/audio/transcriptions`) | [Speech-to-text](./docs/speech-to-text.md) |
-| Text-to-speech | Kokoro, Qwen3-TTS, Chatterbox, Fish, KittenTTS 2 (`/v1/audio/speech`) | [Text-to-speech](./docs/text-to-speech.md) |
+| [Text and vision](./docs/text-and-vision.md) | GGUF models with llama.cpp | `/v1/chat/completions` |
+| [Text on Apple Silicon](./docs/models.md#download-and-name-a-model) | MLX models with `mlx-lm` | `/v1/chat/completions` |
+| [Speech-to-text](./docs/speech-to-text.md) | ONNX models such as Parakeet | `/v1/audio/transcriptions` |
+| [Text-to-speech](./docs/text-to-speech.md) | Kokoro, Qwen3-TTS, Chatterbox-Nano, Fish S1-mini or KittenTTS 2 | `/v1/audio/speech` |
+| [Clef-2 decisions](./docs/clef.md) | Patched `llama-server` and a classification head | `/v1/systemone` |
+
+## Commands
+
+See the [CLI reference](./docs/cli.md) for all subcommands and options,
+or run `drove COMMAND --help`.
+
+### Chat and work on code
+
+Start [`drove chat`](./docs/commands/chat.md) in your project directory with a
+model that supports tool calls. In plan mode the model can read and search
+files but can't edit them or run shell commands.
+
+```bash
+drove chat qwen --plan
+```
+
+Ask the model to trace a failing test. When you're ready, type `/plan off`
+and ask it to fix the failure. Review [tool approvals](./docs/commands/chat-tools.md#tool-approvals)
+and inspect changes with `/diff`. Press **F2** to see context usage and
+generation speed.
+
+![Example Drove chat showing a failed upload test, a fix to honor Retry-After and all 18 tests passing. The side pane shows context usage and tool timings.](./assets/chat-tui.png)
+
+Follow the [coding walkthrough](./docs/harness.md) to review and undo edits.
+Use `--continue` to reopen the latest chat for this directory and endpoint.
+For scripts, [`-p`](./docs/commands/chat.md#headless-chat) prints one reply
+and exits. Add `--json` to stream events.
+
+```bash
+drove chat --continue
+drove chat qwen -p "Summarize README.md in three bullets"
+```
+
+### Download and inspect models
+
+Use [`drove models`](./docs/commands/models.md) to add a model from
+Hugging Face. Review the download size and type **y** to confirm.
+The name you give it works in both chat and API requests.
+
+```bash
+drove models download unsloth/Qwen3-0.6B-GGUF:Q4_K_M --name qwen-tiny
+drove models list
+drove models info qwen-tiny
+```
+
+Omit `:Q4_K_M` to compare variants by download size and estimated memory.
+Rerun the same command to [resume an interrupted download](./docs/commands/models.md#download-progress-and-recovery).
+Use `/model` in chat to switch to the new model.
+
+### Tune and benchmark
+
+Use [`drove tune`](./docs/commands/tune.md) to preview settings for your
+hardware. The `coding` profile favors a single long session.
+
+```bash
+drove tune qwen --profile coding
+```
+
+Add `--apply` to save the settings beside the model's weights. They take
+effect the next time it loads. Inspect them with
+[`drove models config qwen`](./docs/commands/models.md#drove-models-config).
+
+For GGUF chat models, [benchmark settings](./docs/commands/tune.md#benchmark-a-gguf-model)
+on your machine with `drove tune qwen --bench`. Each trial starts its own
+`llama-server`, so free up memory first. Review the results, then run
+[`drove tune qwen --apply-last`](./docs/commands/tune.md#apply-a-saved-result)
+to apply the last verified settings without repeating the benchmark.
+
+### Watch the server and inspect requests
+
+While [`drove serve`](./docs/commands/server.md) (also `drove server`) is
+running, [watch active requests](./docs/commands/server.md#drove-server-status),
+idle timers, memory and token rates in another terminal. **Ctrl+C** stops
+the watcher.
+
+```bash
+drove server status -V --watch
+```
+
+Request logging is off by default. **Logs can contain prompts and replies.**
+Run `drove config observe true` and wait for the server to reload its config
+before sending a test request. Browse the result with
+[`drove observe`](./docs/commands/observe.md) or
+[`drove observe web`](./docs/commands/observe.md#drove-observe-web).
+
+To stop recording, run `drove config observe false`. The server checks its
+config file every five seconds. Before sending sensitive requests, look for
+`observe: True → False` in the [server logs](./docs/operations.md#install-a-background-user-service).
+[Existing logs](./docs/configuration.md#request-log-retention) remain on disk.
+
+<details>
+<summary>Preview server status and the request browser with sample data</summary>
+
+The [standard report](./assets/cli-status.svg) shows which models are busy
+and when idle models will unload. Add `-V` to see memory use and token rates.
+
+![Verbose server status showing two active requests on qwen and an idle qwen-tiny model](./assets/cli-status-verbose.svg)
+
+In `drove observe`, select a request on the left to inspect its prompt and
+reply on the right.
+
+![Drove's terminal request browser showing a chat request about HTTP 429 and the model's reply](./assets/observe-tui.svg)
+
+</details>
+
+### More commands
+
+| Task | Command guides |
+| --- | --- |
+| Create a config, change defaults or check hardware | [`init`](./docs/commands/init.md) · [`config`](./docs/commands/config.md) · [`doctor`](./docs/commands/doctor.md) |
+| Install, verify or roll back private llama.cpp builds | [`runtime`](./docs/commands/runtime.md) |
+| Register models in pi, opencode or Kilo Code, or connect Drove to bb | [`integrate`](./docs/commands/integrate.md) |
+| Run the coding agent over the Agent Client Protocol | [`acp`](./docs/commands/acp.md) |
+| Export a saved chat to Markdown or HTML | [`sessions export`](./docs/commands/sessions.md) |
+| Set up shell completions or change the startup banner | [`completions`](./docs/commands/completions.md) · [`logo`](./docs/commands/logo.md) |
+| Preview or install a Drove update | [`upgrade`](./docs/commands/upgrade.md) |
 
 ## Installation
 
-Interactive `drove chat` uses the [Go chat interface](./go/chat/README.md).
-Tagged releases ship prebuilt binaries for Linux and macOS. Drove checks
-the source digest and SHA-256 checksum before caching a download. If no
-matching binary is available, Drove can compile the bundled sources locally
-with **Go 1.25 or newer**. The [Go chat guide](./docs/go-migration.md)
-explains prebuilt binaries, upgrading, resuming sessions, and managing a
-standalone client.
+Both the wizard and `make install` set up uv and Python 3.14 as needed.
+Drove checks for [prebuilt chat and proxy binaries](./docs/go-migration.md#prebuilt-binaries-and-go-requirement)
+before building locally. Setup offers to install **Go 1.25+** if the chat
+client needs a local build.
+
+To install Drove and the starter GGUF model manually, run the following
+on Linux or macOS. If you have a checkout, start at `make install`.
+The `--yes` flag confirms the roughly 5 GB download.
+
+```bash
+git clone https://github.com/cleanunicorn/drove.git
+cd drove
+make install
+export PATH="$HOME/.local/bin:$PATH"
+make install-llama
+drove init --auto-tune
+drove models download unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen --yes
+drove config default_model qwen
+drove serve --host 127.0.0.1
+```
+
+Open another terminal and run `drove chat`. If the command is missing,
+repeat the `export PATH` line in that terminal. See
+[Getting started](./docs/getting-started.md) for verification steps.
+
+<details>
+<summary>Install options and existing models</summary>
+
+- Run `./install.sh --no-wizard` for a noninteractive install or
+  `./install.sh --wizard-only` to repeat setup without reinstalling Drove.
+- Use `make install DROVE_EXTRAS=` to omit the speech recognition and
+  Apple Silicon MLX dependencies.
+- After initialization, point Drove at existing weights with
+  `drove config models_dir /path/to/models`. Run `drove models list` to
+  find the names to use in chat and API calls.
+
+</details>
 
 ### Install llama-server
 
-GGUF text and vision models need `llama-server`. Skip this step for MLX or
-audio-only setups. [Clef-2 needs a patched build](./docs/clef.md#install-the-runtime).
-
-Run `drove doctor` and look for **llama-server** under **Backends**. If it
-shows a path, run that executable with `--version` to confirm it starts.
-If it's missing, run the following from the
-[Drove checkout](https://github.com/cleanunicorn/drove). If you don't have
-a checkout yet, first run `git clone https://github.com/cleanunicorn/drove.git && cd drove`.
+GGUF text and vision models need `llama-server`. MLX and audio models
+can run without it. To install it separately, run these commands from
+the Drove checkout (`~/.local/share/drove/repo` by default for the quickstart).
 
 ```bash
 make install-llama
@@ -219,15 +265,20 @@ llama-server --version
 drove doctor
 ```
 
-The installer uses Homebrew on macOS when available. On Linux it selects
-a CUDA, ROCm, Vulkan or CPU build. If your shell can't find the installed
-binary, run `export PATH="$HOME/.local/bin:$PATH"` and repeat the checks.
-If you installed it elsewhere, run `drove config llama_server_bin /path/to/llama-server`.
+The installer uses Homebrew when available on macOS and detects the backend
+on Linux. To choose a Linux build, run `make install-llama LLAMA_BACKEND=cuda`
+or substitute `rocm`, `vulkan` or `cpu` for `cuda`. Add `LLAMA_FORCE=1` to
+replace a working binary. For private builds and rollback, see
+[managed runtimes](./docs/runtimes.md).
 
-**Ubuntu or Debian, including WSL2** — If the installer reports missing
-`libgomp.so.1`, install the OpenMP runtime in the same Linux terminal.
-The installer already extracted the files, so skip the download and test
-the installed binary directly.
+<details>
+<summary>Troubleshoot a missing binary or Linux runtime library</summary>
+
+If your shell can't find `llama-server`, try `export PATH="$HOME/.local/bin:$PATH"`.
+For a custom location, set `drove config llama_server_bin /path/to/llama-server`.
+
+On Ubuntu or Debian, including WSL2, a missing `libgomp.so.1` means you need
+the OpenMP runtime. Install it and check the binary the installer extracted.
 
 ```bash
 sudo apt-get update && sudo apt-get install -y libgomp1
@@ -235,58 +286,16 @@ sudo apt-get update && sudo apt-get install -y libgomp1
 "$HOME/.local/bin/llama-server" --list-devices
 ```
 
-For CUDA, check that the device list includes your NVIDIA GPU.
-
-Prefer a private build? With Git, CMake, a C/C++ toolchain and Make or Ninja,
-run `drove runtime install` from any directory, then `drove runtime doctor`.
-See [managed runtimes](./docs/runtimes.md) for GPU options and upgrades.
-
-<details>
-<summary><b>Install manually instead of using the wizard</b></summary>
-
-```bash
-git clone https://github.com/cleanunicorn/drove.git && cd drove
-make install                 # drove + Python 3.14 in an isolated uv tool env
-make install-llama           # llama-server (optional on Apple Silicon MLX / audio-only)
-drove init --auto-tune       # detect GPU/CPU, write tuned defaults
-drove models download -y unsloth/Qwen3-8B-GGUF:Q4_K_M --name qwen
-drove config default_model qwen
-drove serve --host 127.0.0.1 # then, in a second terminal: drove chat
-```
-
-- `make install` bootstraps `uv` if missing, installs `drove` into an isolated
-  `uv` tool environment (your system Python is untouched) with speech-to-text and
-  Apple Silicon MLX extras (`make install DROVE_EXTRAS=` for a minimal text-only install),
-  and downloads or builds the chat client. Use `make install-go` to install or
-  upgrade the compiler separately.
-- `make install-llama` keeps a working installation. Use `LLAMA_FORCE=1` to
-  upgrade or `LLAMA_BACKEND=cuda|rocm|vulkan|cpu` to select a Linux build.
-- Already have `.gguf` files? Run `drove config models_dir /path/to/models`
-  to use that directory, then `drove models list` to see their names.
-- Omit `:QUANT` on a download to pick a quantization interactively with RAM estimates.
-- From a checkout, `./install.sh` (or `make setup`) runs the same wizard;
-  `--no-wizard` installs non-interactively and `--wizard-only` re-runs setup later.
-
 </details>
 
 ## Documentation
 
-The [documentation hub](./docs/README.md) lists all guides and references.
-
-| I want to… | Read |
-| --- | --- |
-| Install drove and verify my first request | [Getting started](./docs/getting-started.md) |
-| Download, name, inspect, or tune models | [Managing models](./docs/models.md) |
-| Edit code with `drove chat` | [The coding harness](./docs/harness.md) |
-| Stream text, send images, or connect a coding agent | [Text and vision](./docs/text-and-vision.md) |
-| Transcribe audio or generate speech | [Speech-to-text](./docs/speech-to-text.md) · [Text-to-speech](./docs/text-to-speech.md) |
-| Run a background service or inspect traffic | [Running drove](./docs/operations.md) |
-| Look up commands, settings, or HTTP routes | [CLI](./docs/cli.md) · [Configuration](./docs/configuration.md) · [HTTP API](./docs/api.md) |
-| Understand the internals or diagnose an error | [Architecture](./docs/architecture.md) · [Troubleshooting](./docs/troubleshooting.md) |
+[All guides](./docs/README.md) · [Managing models](./docs/models.md) · [Running Drove](./docs/operations.md) · [Configuration](./docs/configuration.md) · [HTTP API](./docs/api.md) · [Troubleshooting](./docs/troubleshooting.md)
 
 ## Development
 
-From a checkout with `uv` and Go 1.25+ installed (targets sync the dev environment automatically):
+From a checkout with uv and Go 1.25+ installed, run the project checks.
+The tests use fake backends, so you can run them without downloading models.
 
 ```bash
 make lint
@@ -295,8 +304,4 @@ make test
 make build-go-chat
 ```
 
-See [Contributing](./docs/contributing.md) for the branch and PR workflow, and
-[Release process](./docs/deploy.md) for publishing.
-
-[Report a bug](./.github/ISSUE_TEMPLATE/bug_report.md) ·
-[Request a feature](./.github/ISSUE_TEMPLATE/feature_request.md)
+[Contributing](./docs/contributing.md) · [Architecture](./docs/architecture.md) · [Release process](./docs/deploy.md) · [Changelog](./CHANGELOG.md) · [Report a bug](./.github/ISSUE_TEMPLATE/bug_report.md) · [Request a feature](./.github/ISSUE_TEMPLATE/feature_request.md)

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.6 (2026-12-27)
+
 ### Changed
 
 - Refreshed the [README](README.md) with clearer steps for starting a local

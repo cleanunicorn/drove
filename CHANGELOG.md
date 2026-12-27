@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.62.2 (2026-12-27)
+
 ### Changed
 
 - Replaced the timing bars on [parallel tool calls](docs/commands/chat-tools.md#inspect-tool-output)

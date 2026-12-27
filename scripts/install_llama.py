@@ -502,7 +502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bin_dir=args.bin_dir,
                 cudart_archive=cudart_path,
             )
-    except (urllib.error.URLError, TimeoutError, OSError, tarfile.TarError, RuntimeError) as exc:
+    except (OSError, EOFError, tarfile.TarError, RuntimeError) as exc:
         _err(f"[drove] error: llama.cpp installation failed: {exc}")
         return 1
 

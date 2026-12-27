@@ -246,6 +246,28 @@ def test_main_reports_missing_filter_before_downloading(
     assert "tarfile.data_filter" in capsys.readouterr().err
 
 
+def test_main_reports_truncated_download(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    existing = tmp_path / "llama.cpp" / "llama-server"
+    existing.parent.mkdir()
+    existing.write_bytes(b"installed")
+
+    def download(url: str, destination: Path) -> None:
+        destination.write_bytes(b"\x1f\x8b")  # Only the gzip magic bytes arrived.
+
+    with (
+        patch.object(install_llama.platform, "system", return_value="Linux"),
+        patch.object(install_llama.platform, "machine", return_value="x86_64"),
+        patch.object(install_llama, "fetch_releases", return_value=_sample_releases()),
+        patch.object(install_llama, "download_file", download),
+    ):
+        args = ["--backend", "cpu", "--force", "--install-dir", str(existing.parent)]
+        assert install_llama.main([*args, "--bin-dir", str(tmp_path / "bin")]) == 1
+    assert "llama.cpp installation failed" in capsys.readouterr().err
+    assert existing.read_bytes() == b"installed"
+
+
 def test_main_skips_when_already_installed(capsys: pytest.CaptureFixture[str]) -> None:
     with (
         patch.object(install_llama.platform, "system", return_value="Linux"),

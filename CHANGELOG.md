@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.2 (2026-12-27)
+
 ### Security
 
 - Prevented environment proxies from receiving chat history, tool results and

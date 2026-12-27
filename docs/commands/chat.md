@@ -117,6 +117,10 @@ keeps its saved system message. `/new` and `/clear` reuse the original
 system prompt with the current project context. Loading a conversation
 clears temporary approvals. Saved `allowed_tools` grants still apply.
 
+If `/new` or `/clear` asks whether to load [project instructions](./chat-controls.md#project-context),
+you can keep typing your draft. Press **Tab** to review the choices or
+**Esc** to skip the instructions without saving a preference.
+
 Session lookup is scoped to the endpoint's scheme, host, port and base path.
 Drove normalizes trailing slashes, the `/v1` suffix and default ports and
 rejects query strings and fragments. Session metadata and the printed resume

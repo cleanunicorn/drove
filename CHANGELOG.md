@@ -10,6 +10,11 @@
 - Updated the chat, server status and request browser screenshots to show
   the current terminal interfaces with sample data.
 
+### Security
+
+- Prevented typing in [chat](docs/commands/chat-controls.md#project-context)
+  from accidentally loading project instructions or saving a folder preference.
+
 ## v0.64.5 (2026-12-27)
 
 ### Fixed

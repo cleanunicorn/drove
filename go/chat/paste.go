@@ -61,7 +61,7 @@ func (m *client) finishPaste(ok bool) tea.Cmd {
 		return nil
 	}
 	m.lastEdit = time.Now()
-	if m.frame.Dialog != nil && m.frame.Dialog.Kind == "approval" {
+	if m.frame.Dialog.isPermissionPrompt() {
 		m.reviewRequired = true
 	}
 	var cmds []tea.Cmd

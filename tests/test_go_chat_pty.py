@@ -186,6 +186,16 @@ def chat(tmp_path, request):
                 argv.append("bench")
             if getattr(request, "param", None) == "skip-permissions":
                 argv.append("--dangerously-skip-permissions")
+            if getattr(request, "param", None) == "resume-project":
+                (cwd / ".git").mkdir()
+                (cwd / "AGENTS.md").write_text("Use make test.")
+                session = new_session("bench", endpoint=endpoint, cwd=cwd)
+                session.messages = [
+                    {"role": "user", "content": "Earlier question"},
+                    {"role": "assistant", "content": "Earlier reply"},
+                ]
+                save_session(tmp_path / "sessions", session)
+                argv.extend(["--resume", session.id])
             with subprocess.Popen(
                 argv,
                 stdin=slave,
@@ -1049,6 +1059,23 @@ def test_approval_during_follow_up_typing(chat):
     chat.send("\r")
     chat.expect("ReplyNumber3")
     assert chat.requests[-1]["messages"][-1]["content"] == "try again"
+
+
+@pytest.mark.parametrize("chat", ["resume-project"], indirect=True)
+@pytest.mark.parametrize("prefix", ["ple", ""])
+def test_project_prompt_after_new_keeps_typing_in_draft(chat, tmp_path, prefix):
+    config = tmp_path / "config.toml"
+    chat.send("/new\r" + prefix)
+    chat.expect("Load project instructions?")
+    chat.send("a")
+    chat.expect("❯ " + prefix + "a")
+    assert not config.exists() or "chat_project_context" not in tomllib.loads(config.read_text())
+    chat.send("\ta")
+    chat.expect("Loaded project instructions: AGENTS.md")
+    assert tomllib.loads(config.read_text())["chat_project_context"] == {
+        str(chat.cwd.resolve()): "always"
+    }
+    assert chat.requests == []
 
 
 def _kill_renderer(chat):

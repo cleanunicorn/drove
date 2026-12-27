@@ -271,6 +271,11 @@ chats from the model picker. **a** always loads and **x** always skips in
 this project. Drove remembers those choices in `chat_project_context` by
 project root. Remove the entry to be asked again.
 
+If the question appears while you're editing or pasting, the composer keeps
+focus. The same applies when the question opens after `/new`, `/clear` or
+**Ctrl+N** in the model picker. Press **Tab** before using a choice key,
+or click a choice directly. **Esc** still skips without saving a preference.
+
 Only load projects you trust. **Always** covers future changes to those
 files and applies to headless runs. The environment and instructions go to
 the model, including on remote servers. A resumed conversation retains its

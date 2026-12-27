@@ -725,7 +725,11 @@ func (m *client) View() string {
 	if f.Dialog != nil && f.Dialog.Inline {
 		if m.reviewRequired && bottom-top > 1 {
 			bottom--
-			rows[bottom] = tint(p.Warn, " Typing draft · Tab to review tool request · Esc to deny")
+			hint := " Typing draft · Tab to review tool request · Esc to deny"
+			if f.Dialog.Kind == "project" {
+				hint = " Typing draft · Tab to review project instructions · Esc to skip"
+			}
+			rows[bottom] = tint(p.Warn, hint)
 		}
 		block := strings.Split(m.panel.View(w, max(1, min(bottom-top-1, h/2)), p), "\n")
 		bottom = max(0, bottom-len(block))

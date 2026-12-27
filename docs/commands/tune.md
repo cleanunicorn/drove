@@ -21,6 +21,7 @@ drove tune --all [OPTIONS]
 | `drove tune MODEL` | Settings for one local model | The model's sidecar, a TOML file alongside its weights |
 | `drove tune --all` | A separate plan for each GGUF, Clef and MLX model, skipping speech models | Each affected model's sidecar |
 
+The `--profile`, `--fix` and `--bench` options each require a `MODEL` or `--all`.
 Replace `qwen` with a name from [`drove models list`](./models.md#drove-models-list).
 
 ```bash
@@ -102,8 +103,9 @@ memory estimates and how Drove chooses individual settings.
 
 ## Plan for another machine
 
-The default target is the current host. Hardware overrides change the plan
-locally. Adding `--apply` still writes to the selected local files.
+The default target is the current host. `--memory` and `--vram` simulate
+hardware for the plan. They do not limit how much memory a running server
+can use. Adding `--apply` still writes to the selected local files.
 
 ```bash
 drove tune qwen --vram 24GiB
@@ -123,14 +125,26 @@ such as `24GiB`.
 
 ## Benchmark a GGUF model
 
-Measure candidate settings on this machine with a working `llama-server`
-and an installed GGUF chat model. Drove launches its own server for each
-trial. Even a preview can use substantial CPU, RAM and GPU memory.
-Check for other GPU jobs first. Simulated hardware is incompatible with
-benchmarking. Use `--all` in place of the model name to benchmark eligible
-models sequentially. Clef, MLX and audio models are skipped.
+Choose an installed GGUF chat model or use `--all` to benchmark eligible
+models sequentially. Drove skips Clef, MLX and audio models. Each trial
+starts its own `llama-server` on this machine. Even a preview can use
+substantial CPU, RAM and GPU memory. Check for other GPU jobs first.
+
+Benchmarks use the host's actual hardware. Omit `--memory`, `--vram`,
+`--wired-limit-mb` and any `--platform` that selects a different OS.
+If you mix simulation and benchmarking, Drove checks sizes, fixed parameters
+and benchmark groups before suggesting separate commands. Both commands keep
+valid `--fix` values and omit `--apply` and `--bench-output`. A `--platform`
+that matches this host can stay in both. Use `--keep-loaded` only with a
+[host plan](#host-defaults).
 
 ```bash
+# Preview a plan for 48 GB of RAM with a fixed context
+drove tune qwen --memory 48GB --fix ctx_size=98000
+
+# Measure that context size on this machine
+drove tune qwen --bench --fix ctx_size=98000
+
 # Test only thread and batch settings at the current context size
 drove tune qwen --bench-vars threads,batch --fix ctx_size
 

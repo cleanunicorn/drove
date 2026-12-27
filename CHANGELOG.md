@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed misleading [`drove tune --bench`](docs/commands/tune.md#benchmark-a-gguf-model)
+  hints when a model name was missing or hardware was simulated. Drove now
+  shows separate commands for a live benchmark and a plan, keeping any
+  `--fix` values you supplied.
+
 ## v0.64.0 (2026-12-27)
 
 ### Added

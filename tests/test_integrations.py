@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 from pathlib import Path
 from typing import Any
@@ -390,6 +389,45 @@ def test_write_configs_backs_up_previous_contents(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == ["c.json", "c.json.bak", "sub"]
 
 
+def test_write_configs_keeps_backup_private_from_creation_through_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "opencode.json"
+    backup = tmp_path / "opencode.json.bak"
+    original = b'{\r\n  "apiKey": "secret"\r\n}\r\n'
+    path.write_bytes(original)
+    path.chmod(0o600)
+    real_open, real_replace = os.open, os.replace
+    created: dict[Path, int] = {}
+    replaced: list[Path] = []
+
+    def record_open(name: Path, flags: int, mode: int) -> int:
+        fd = real_open(name, flags, mode)
+        created[name] = stat.S_IMODE(os.fstat(fd).st_mode)
+        return fd
+
+    def check_replace(src: Path, dst: Path) -> None:
+        if dst == backup:
+            assert not backup.exists()
+            assert created[src] == 0o600
+            assert stat.S_IMODE(src.stat().st_mode) == 0o600
+            assert src.read_bytes() == original
+        replaced.append(dst)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "open", record_open)
+    monkeypatch.setattr(os, "replace", check_replace)
+    previous = os.umask(0o022)
+    try:
+        write_configs([(path, {"new": True})])
+    finally:
+        os.umask(previous)
+
+    assert replaced == [backup, path]
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    assert backup.read_bytes() == original
+
+
 def test_write_configs_rolls_back_when_a_later_file_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -438,23 +476,28 @@ def test_write_configs_rolls_back_a_read_only_config(
 ) -> None:
     models = tmp_path / "models.json"
     settings = tmp_path / "settings.json"
-    models.write_text('{"m": "old"}')
+    original = b'{"m": "old"}\r\n'
+    models.write_bytes(original)
     models.chmod(0o400)
     settings.write_text('{"s": "old"}')
-    real_copy = shutil.copy2
+    backup = tmp_path / "settings.json.bak"
+    backup.write_text("previous backup")
+    real_replace = os.replace
 
-    def failing_copy(src: Any, dst: Any) -> Any:
-        if Path(dst) == settings.with_name("settings.json.bak"):
+    def failing_replace(src: Path, dst: Path) -> None:
+        if dst == backup:
             raise PermissionError("read-only backup")
-        return real_copy(src, dst)
+        real_replace(src, dst)
 
-    monkeypatch.setattr("drove.integrations.shutil.copy2", failing_copy)
-    with pytest.raises(PermissionError):
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with pytest.raises(PermissionError, match="read-only backup"):
         write_configs([(models, {"m": "new"}), (settings, {"s": "new"})])
 
-    assert json.loads(models.read_text()) == {"m": "old"}
+    assert models.read_bytes() == original
     assert stat.S_IMODE(models.stat().st_mode) == 0o400
     assert json.loads(settings.read_text()) == {"s": "old"}
+    assert backup.read_text() == "previous backup"
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_write_configs_reports_a_rollback_it_could_not_finish(
@@ -503,9 +546,11 @@ def test_write_configs_ignores_planted_files_at_staging_names(tmp_path: Path) ->
     path = tmp_path / "c.json"
     path.write_text("{}")
 
-    write_configs([(path, {"x": 1})])
+    [backup] = write_configs([(path, {"x": 1})])
 
     assert victim.read_text() == "keep me"
+    assert not backup.is_symlink()
+    assert backup.read_bytes() == b"{}"
     assert json.loads(path.read_text()) == {"x": 1}
 
 
@@ -529,10 +574,11 @@ def test_write_configs_keeps_a_shared_config_mode_and_makes_new_ones_private(
     new = tmp_path / "new.json"
     previous = os.umask(0o022)
     try:
-        write_configs([(shared, {"a": 1}), (new, {"b": 2})])
+        [backup] = write_configs([(shared, {"a": 1}), (new, {"b": 2})])
     finally:
         os.umask(previous)
     assert stat.S_IMODE(shared.stat().st_mode) == 0o644
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
     assert stat.S_IMODE(new.stat().st_mode) == 0o600
 
 
@@ -545,7 +591,7 @@ def test_write_configs_skips_a_planted_link_at_a_random_temp_name(
     planted.symlink_to(victim)
     path = tmp_path / "c.json"
     path.write_text("{}")
-    tokens = iter(["aaaaaaaaaaaa", "bbbbbbbbbbbb"])
+    tokens = iter(["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"])
     monkeypatch.setattr("drove.atomic_write.secrets.token_hex", lambda _n: next(tokens))
     write_configs([(path, {"x": 1})])
     assert next(tokens, None) is None  # the shared writer tried the planted name first

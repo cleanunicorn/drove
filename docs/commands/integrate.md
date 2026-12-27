@@ -59,10 +59,16 @@ providers and custom keys in retained model entries. Removing a model also
 clears references to it in `model` and `small_model` for opencode and Kilo
 Code, or `defaultModel` and `enabledModels` for pi.
 
-Only changed files are written. Drove stages the edits, saves previous files
-as `<file>.bak` and attempts to roll back all changes on failure. **JSONC
-comments are lost** when a file is rewritten. Restart the agent to read the
-updated configuration.
+Drove writes only changed files and lists the config and backup paths.
+Before updating an existing config, Drove saves its exact bytes as
+`<file>.bak`. The backup is private (mode `0600`) from creation, even for
+a shared config. Drove atomically replaces any previous backup, including
+a symlink, without writing through the link.
+
+Drove keeps the config's permissions. If the config is a symlink, Drove
+updates its target and saves the backup beside the link. If a write fails,
+Drove attempts to roll back all changes. **JSONC comments are lost** when
+a file is rewritten. Restart the agent to read the updated configuration.
 
 ### How Drove infers capabilities
 

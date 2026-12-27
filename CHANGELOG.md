@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Replaced the timing bars on [parallel tool calls](docs/commands/chat-tools.md#inspect-tool-output)
+  in `drove chat`, which looked like stuck progress bars, with a column of run
+  times. It appears once the group finishes, if any call took a second or longer.
+
 ## v0.62.1 (2026-12-27)
 
 ### Fixed

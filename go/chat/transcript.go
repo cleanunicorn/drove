@@ -28,8 +28,8 @@ type renderedEntry struct {
 	expanded bool
 	lines    []string
 	headers  []codeHeader
-	toggle   int    // thinking, tool or cancel-queued control, -1 if absent
-	bar      string // timing bar of a call in a batch
+	toggle   int // thinking, tool or cancel-queued control, -1 if absent
+	column   int // width of the run time column, 0 without one
 }
 
 type Transcript struct {
@@ -147,17 +147,8 @@ func (t *Transcript) unfold(e Entry) {
 	}
 }
 
-const batchBarWidth = 8
-
-// batchBar compares one call's run time with the longest in its batch. The
-// calls start together, so every bar starts at the left edge.
-func batchBar(millis, longest int) string {
-	filled := 0
-	if millis > 0 && longest > 0 {
-		filled = max(1, min(batchBarWidth, (millis*batchBarWidth+longest/2)/longest))
-	}
-	return strings.Repeat("█", filled) + strings.Repeat("░", batchBarWidth-filled)
-}
+// Batches quicker than this keep their run times at the end of each row.
+const batchColumnMillis = 1000
 
 func (t *Transcript) Follow() Action {
 	back := t.back
@@ -233,10 +224,10 @@ func toolTitle(label string, width int) string {
 	return ansi.Truncate(label, width-ansi.StringWidth(end), "…") + end
 }
 
-func (t *Transcript) render(e Entry, expanded bool, bar string) renderedEntry {
+func (t *Transcript) render(e Entry, expanded bool, column int) renderedEntry {
 	p := t.palette
 	width := max(1, t.width-2)
-	r := renderedEntry{entry: e, expanded: expanded, toggle: -1, bar: bar}
+	r := renderedEntry{entry: e, expanded: expanded, toggle: -1, column: column}
 	indent := ""
 	if e.Group != "" && width > 10 {
 		indent = "  "
@@ -264,17 +255,23 @@ func (t *Transcript) render(e Entry, expanded bool, bar string) renderedEntry {
 	}
 	if isTool(e) {
 		r.toggle = 0
+		fit := toolTitle
 		// Narrow terminals need the room for the call itself.
-		if bar != "" && width >= 48 {
-			sign += bar + " "
+		if column > 0 && width >= 48 {
+			sign += fmt.Sprintf("%*s  ", column, e.Duration)
+			if e.Duration != "" {
+				heading = strings.TrimSuffix(heading, " · "+e.Duration)
+				// The time no longer needs saving at the end of the row.
+				fit = func(label string, width int) string { return ansi.Truncate(label, width, "…") }
+			}
 		}
 		help := panelLine(e.ToolHelp)
 		if !expanded && help != "" && width >= 36 {
 			// The whole row, including the hint, opens the details.
-			title(toolTitle(sign+heading, width-4), color)
+			title(fit(sign+heading, width-4), color)
 			r.lines[0] += tint(p.Accent, " [?]")
 		} else {
-			title(toolTitle(sign+heading, width), color)
+			title(fit(sign+heading, width), color)
 		}
 		if expanded {
 			if help != "" {
@@ -330,26 +327,31 @@ func (t *Transcript) layout() {
 	t.lines = nil
 	t.targets = nil
 	cache := make(map[string]renderedEntry, len(t.entries))
-	longest := make(map[string]int)
+	columns := make(map[string]int) // width of each batch's run time column
+	slow := make(map[string]bool)
+	running := make(map[string]bool)
 	folded := make(map[string]bool)
 	for _, e := range t.entries {
 		if isBatch(e) {
 			folded[e.ID] = !t.expanded(e)
+			running[e.ID] = e.Active
 		} else if e.Group != "" {
-			longest[e.Group] = max(longest[e.Group], e.Millis)
+			slow[e.Group] = slow[e.Group] || e.Millis >= batchColumnMillis
+			columns[e.Group] = max(5, columns[e.Group], len(e.Duration))
 		}
 	}
 	for i, e := range t.entries {
 		if e.Group != "" && folded[e.Group] {
 			continue
 		}
-		expanded, bar := t.expanded(e), ""
-		if longest[e.Group] > 0 {
-			bar = batchBar(e.Millis, longest[e.Group])
+		expanded, column := t.expanded(e), 0
+		// Wait for the whole batch, so finished rows move at most once.
+		if slow[e.Group] && !running[e.Group] {
+			column = columns[e.Group]
 		}
 		r, ok := t.cache[e.ID]
-		if !ok || r.entry != e || r.expanded != expanded || r.bar != bar {
-			r = t.render(e, expanded, bar)
+		if !ok || r.entry != e || r.expanded != expanded || r.column != column {
+			r = t.render(e, expanded, column)
 		}
 		cache[e.ID] = r
 		if len(t.lines) > 0 && !e.Continuation && !isTool(e) && !isBatch(e) && e.Role != "summary" {

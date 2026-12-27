@@ -196,7 +196,10 @@ Searches of a saved result show the number of excerpts.
   such as the exit status. Other text stays plain.
 - Calls run in order except adjacent read-only tools that need no approval.
   Those can run in parallel under a group row. Expand or fold the group
-  with **Enter**. The grouping survives a session resume.
+  with **Enter**. The grouping survives a session resume. When the whole
+  group has finished and any call took a second or longer, the time each call
+  took moves to a column on the left so you can compare them. Quicker groups
+  and narrow terminals keep it at the end of the row.
 - `shell_execute` streams recent lines while running. Expand it for output
   from the start. Drove sets `PYTHONUNBUFFERED=1` and uses `stdbuf` when
   available. Some programs still buffer output until exit. When a command finishes,

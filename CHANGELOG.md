@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Security
+
+- Prevented other local users from briefly reading API keys while
+  [`drove integrate`](docs/commands/integrate.md#files-drove-changes) backed up
+  agent configs.
+
 ## v0.64.3 (2026-12-27)
 
 ### Fixed

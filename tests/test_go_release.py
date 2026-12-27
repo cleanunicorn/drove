@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import gzip
 import hashlib
 import io
@@ -43,6 +44,12 @@ def test_release_script_source_digests_match_runtime_digests() -> None:
     assert release["proxy_source_digest"](ROOT / "go") == go_release.proxy_source_digest(
         ROOT / "go"
     )
+
+
+@pytest.mark.parametrize("path", ["scripts/release.py", "src/drove/go_release.py"])
+def test_release_preparation_parses_on_python_312(path: str) -> None:
+    """Semantic-release runs these on 3.12, while the rest of Drove needs 3.14."""
+    ast.parse((ROOT / path).read_text("utf-8"), feature_version=(3, 12))
 
 
 def test_download_prebuilt_binary_verifies_manifest_and_sha256(

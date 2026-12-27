@@ -10,6 +10,7 @@
   respond. Drove now says when it checks for a prebuilt binary, and after a
   timeout it [skips the check for an hour](docs/go-migration.md#prebuilt-binaries-and-go-requirement).
 - Restored "Did you mean" suggestions for mistyped commands such as `drove modls`.
+- Restored release preparation on Python 3.12, which had stopped v0.62.1 from being published.
 
 ## v0.62.0 (2026-12-26)
 

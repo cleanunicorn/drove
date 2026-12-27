@@ -39,6 +39,25 @@ def test_install_go_runs_despite_same_named_file(tmp_path: Path) -> None:
     assert "scripts/install_go.py" in result.stdout
 
 
+def test_install_go_uses_system_python_before_drove_is_installed(tmp_path: Path) -> None:
+    # Only python3 is on PATH. Run the real installer with --help to stay offline.
+    make = shutil.which("make")
+    assert make
+    python = tmp_path / "python3"
+    python.write_text('#!/bin/sh\nexec "$TEST_PYTHON" -I "$@" --help\n')
+    python.chmod(0o755)
+    result = subprocess.run(
+        [make, "install-go"],
+        cwd=ROOT,
+        env={"HOME": str(tmp_path), "PATH": str(tmp_path), "TEST_PYTHON": sys.executable},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "install_go.py" in result.stdout
+    assert "tarfile.data_filter" in result.stdout
+
+
 def test_install_llama_runs_despite_same_named_file(tmp_path: Path) -> None:
     (tmp_path / "install-llama").touch()
     result = subprocess.run(

@@ -302,20 +302,23 @@ def _validate_tar_members(members: list[tarfile.TarInfo], resolved_dest: Path) -
                 raise RuntimeError(f"Refusing escaping hardlink in archive: {member.name}")
 
 
+def _require_data_filter() -> None:
+    if not callable(getattr(tarfile, "data_filter", None)):
+        raise RuntimeError(
+            "Extracting Go archives requires tarfile.data_filter. "
+            "Use Python 3.12 or newer, or run 'make install' first."
+        )
+
+
 def extract_tarball(archive_path: Path, destination: Path) -> None:
+    _require_data_filter()
     resolved_dest = destination.resolve()
     with tarfile.open(archive_path, "r:gz") as tar:
-        members = tar.getmembers()
-        _validate_tar_members(members, resolved_dest)
-        if hasattr(tarfile, "data_filter"):
-            try:
-                tar.extractall(path=destination, filter="data")
-            except tarfile.FilterError as exc:
-                raise RuntimeError(f"Refusing unsafe archive member: {exc}") from exc
-        else:
-            for member in members:
-                member.mode &= 0o755
-            tar.extractall(path=destination, members=members)
+        _validate_tar_members(tar.getmembers(), resolved_dest)
+        try:
+            tar.extractall(path=destination, filter="data")
+        except tarfile.FilterError as exc:
+            raise RuntimeError(f"Refusing unsafe archive member: {exc}") from exc
 
 
 def _is_drove_managed_link(link: Path, install_dir: Path) -> bool:
@@ -429,7 +432,7 @@ def _brew_go_path(brew: str) -> Path:
             timeout=10,
             check=False,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         res = None
     if res and res.returncode == 0 and res.stdout.strip():
         return Path(res.stdout.strip()) / "bin" / "go"
@@ -495,7 +498,10 @@ def _warn_if_not_on_path(bin_dir: Path, installed_go: Path) -> None:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Install Go 1.25+ for drove.")
+    parser = argparse.ArgumentParser(
+        description="Install Go 1.25+ for drove.",
+        epilog="Archive installs require tarfile.data_filter (included in Python 3.12+).",
+    )
     parser.add_argument(
         "--install-dir",
         type=Path,
@@ -561,6 +567,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"[drove] error: unsupported architecture {platform.machine()}. "
             f"Install Go 1.25+ manually from {GO_DL_PAGE_URL}"
         )
+        return 1
+
+    try:
+        _require_data_filter()
+    except RuntimeError as exc:
+        _err(f"[drove] error: {exc}")
         return 1
 
     try:

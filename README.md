@@ -220,8 +220,16 @@ drove doctor
 ```
 
 The installer uses Homebrew on macOS when available. On Linux it selects
-a CUDA, ROCm, Vulkan or CPU build. If your shell can't find the installed
-binary, run `export PATH="$HOME/.local/bin:$PATH"` and repeat the checks.
+a CUDA, ROCm, Vulkan or CPU build.
+
+`make install-llama` tries Drove's Python first, then `python3` on your
+`PATH`, then `uv` if neither interpreter is available. Extracting a release
+archive requires Python's `tarfile.data_filter`, included in Python 3.12
+and later. If your `python3` lacks it, run `make install` first to use
+Drove's Python 3.14.
+
+If your shell can't find the installed binary, run
+`export PATH="$HOME/.local/bin:$PATH"` and repeat the checks.
 If you installed it elsewhere, run `drove config llama_server_bin /path/to/llama-server`.
 
 **Ubuntu or Debian, including WSL2** — If the installer reports missing

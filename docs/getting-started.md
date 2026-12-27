@@ -16,10 +16,11 @@ and the first load depend on your connection and hardware.
   source. Drove checks for [prebuilt binaries](./go-migration.md#prebuilt-binaries-and-go-requirement)
   first. Headless chat (`drove chat -p`) needs no terminal client.
 - **`llama-server`** from [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
-  on your `PATH` for text and vision models. Run `make install-llama` in step 1
-  to install it automatically (uses `brew install llama.cpp` on macOS, or downloads
-  the matching CUDA/ROCm/Vulkan/CPU [release binary](https://github.com/ggml-org/llama.cpp/releases)
-  on Linux).
+  on your `PATH` for GGUF text and vision models. Run `make install-llama` in step 1.
+  It uses Homebrew on macOS when available and otherwise downloads a matching
+  [release binary](https://github.com/ggml-org/llama.cpp/releases). If you're
+  installing it before Drove, see [Install llama-server](../README.md#install-llama-server)
+  for the standalone Python requirements.
 - Enough disk space and RAM/VRAM for your chosen model. The example downloads an
   8B model at Q4_K_M quantization; choose a smaller model if needed.
 

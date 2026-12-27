@@ -99,6 +99,10 @@ dev = [
 line-length = 100
 target-version = "py314"
 
+[tool.ruff.per-file-target-version]
+# make install-llama can use the system python3 before Drove is installed.
+"scripts/install_llama.py" = "py312"
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
 

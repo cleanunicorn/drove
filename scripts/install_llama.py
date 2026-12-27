@@ -74,7 +74,7 @@ def detect_nvidia_cuda_version() -> tuple[int, int] | None:
             timeout=5,
             check=False,
         )
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         return (0, 0)
     if result.returncode != 0:
         return None
@@ -239,17 +239,18 @@ def download_file(url: str, destination: Path) -> None:
         shutil.copyfileobj(response, out)
 
 
+def _require_data_filter() -> None:
+    if not callable(getattr(tarfile, "data_filter", None)):
+        raise RuntimeError(
+            "Extracting llama.cpp archives requires tarfile.data_filter. "
+            "Use Python 3.12 or newer, or run 'make install' first."
+        )
+
+
 def extract_tarball(archive_path: Path, destination: Path) -> None:
-    resolved_dest = destination.resolve()
+    _require_data_filter()
     with tarfile.open(archive_path, "r:gz") as tar:
-        if hasattr(tarfile, "data_filter"):
-            tar.extractall(path=destination, filter="data")
-            return
-        for member in tar.getmembers():
-            target = (resolved_dest / member.name).resolve()
-            if resolved_dest not in target.parents and target != resolved_dest:
-                raise RuntimeError(f"Refusing to extract unsafe path: {member.name}")
-        tar.extractall(path=destination)
+        tar.extractall(path=destination, filter="data")
 
 
 def find_llama_server(root: Path) -> Path | None:
@@ -378,7 +379,10 @@ def _warn_if_not_on_path(bin_dir: Path) -> None:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Install llama-server (llama.cpp) for drove.")
+    parser = argparse.ArgumentParser(
+        description="Install llama-server (llama.cpp) for drove.",
+        epilog="Archive installs require tarfile.data_filter (included in Python 3.12+).",
+    )
     parser.add_argument(
         "--install-dir",
         type=Path,
@@ -430,6 +434,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"[drove] error: unsupported architecture {platform.machine()}. "
             f"Build llama.cpp from source: {BUILD_GUIDE_URL}"
         )
+        return 1
+
+    try:
+        _require_data_filter()
+    except RuntimeError as exc:
+        _err(f"[drove] error: {exc}")
         return 1
 
     backend = args.backend

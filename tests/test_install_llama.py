@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import io
 import sys
@@ -71,6 +72,12 @@ def _make_tarball(path: Path, files: dict[str, bytes]) -> Path:
             info.mode = 0o755 if name.endswith("llama-server") else 0o644
             tar.addfile(info, io.BytesIO(data))
     return path
+
+
+@pytest.mark.parametrize("minor", [12, 13])
+def test_standalone_installer_parses_on_system_python(minor: int) -> None:
+    """Make can run this script before Drove's Python 3.14 is installed."""
+    ast.parse(SCRIPT_PATH.read_text("utf-8"), filename=str(SCRIPT_PATH), feature_version=(3, minor))
 
 
 def test_normalize_arch() -> None:
@@ -151,12 +158,17 @@ def test_install_from_archives_extracts_merges_cudart_and_symlinks(tmp_path: Pat
     install_dir = tmp_path / "share" / "llama.cpp"
     bin_dir = tmp_path / "bin"
 
-    symlink = install_llama.install_from_archives(
-        primary,
-        install_dir=install_dir,
-        bin_dir=bin_dir,
-        cudart_archive=cudart,
-    )
+    # Python 3.14's default would hide a missing filter on older interpreters.
+    with patch.object(
+        tarfile.TarFile, "extractall", autospec=True, side_effect=tarfile.TarFile.extractall
+    ) as extract:
+        symlink = install_llama.install_from_archives(
+            primary,
+            install_dir=install_dir,
+            bin_dir=bin_dir,
+            cudart_archive=cudart,
+        )
+    assert [call.kwargs["filter"] for call in extract.call_args_list] == ["data", "data"]
 
     assert symlink == bin_dir / "llama-server"
     assert symlink.is_symlink()
@@ -164,6 +176,49 @@ def test_install_from_archives_extracts_merges_cudart_and_symlinks(tmp_path: Pat
     assert resolved == (install_dir / "llama-b13101" / "llama-server").resolve()
     assert (resolved.parent / "libllama.so").read_bytes() == b"so-bytes"
     assert (resolved.parent / "libcudart.so.12").read_bytes() == b"cuda-bytes"
+
+
+def test_extract_tarball_refuses_missing_data_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _make_tarball(tmp_path / "primary.tar.gz", {"llama-server": b"binary"})
+    monkeypatch.delattr(tarfile, "data_filter")
+    with patch.object(tarfile.TarFile, "extractall") as extract:
+        with pytest.raises(RuntimeError, match=r"tarfile\.data_filter"):
+            install_llama.extract_tarball(archive, tmp_path / "stage")
+    extract.assert_not_called()
+
+
+@pytest.mark.parametrize("unsafe", ["primary", "cudart"])
+def test_unsafe_archive_preserves_existing_installation(tmp_path: Path, unsafe: str) -> None:
+    install_dir = tmp_path / "share" / "llama.cpp"
+    install_dir.mkdir(parents=True)
+    existing = install_dir / "llama-server"
+    existing.write_bytes(b"installed")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    link = bin_dir / "llama-server"
+    link.symlink_to(existing)
+
+    primary = tmp_path / "primary.tar.gz"
+    cudart = None
+    if unsafe == "primary":
+        _make_tarball(primary, {"../../llama.cpp/llama-server": b"bad"})
+    else:
+        _make_tarball(primary, {"new/llama-server": b"new"})
+        cudart = tmp_path / "cudart.tar.gz"
+        with tarfile.open(cudart, "w:gz") as tar:
+            member = tarfile.TarInfo("libcudart.so")
+            member.type = tarfile.SYMTYPE
+            member.linkname = "../../llama.cpp/llama-server"
+            tar.addfile(member)
+
+    with pytest.raises(tarfile.FilterError):
+        install_llama.install_from_archives(
+            primary, install_dir=install_dir, bin_dir=bin_dir, cudart_archive=cudart
+        )
+    assert link.readlink() == existing
+    assert existing.read_bytes() == b"installed"
 
 
 def test_install_from_archives_raises_when_binary_missing(tmp_path: Path) -> None:
@@ -174,6 +229,21 @@ def test_install_from_archives_raises_when_binary_missing(tmp_path: Path) -> Non
             install_dir=tmp_path / "share" / "llama.cpp",
             bin_dir=tmp_path / "bin",
         )
+
+
+def test_main_reports_missing_filter_before_downloading(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delattr(tarfile, "data_filter")
+    with (
+        patch.object(install_llama.platform, "system", return_value="Linux"),
+        patch.object(install_llama.platform, "machine", return_value="x86_64"),
+        patch.object(install_llama.shutil, "which", return_value=None),
+        patch.object(install_llama, "fetch_releases") as fetch,
+    ):
+        assert install_llama.main(["--backend", "cpu"]) == 1
+    fetch.assert_not_called()
+    assert "tarfile.data_filter" in capsys.readouterr().err
 
 
 def test_main_skips_when_already_installed(capsys: pytest.CaptureFixture[str]) -> None:

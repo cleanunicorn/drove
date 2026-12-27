@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed complete tool calls being rejected as cut off when an endpoint sent an
+  empty `data:` line in the stream.
+- Shortened the wait for `drove serve` and `drove chat` when the release host does not
+  respond. Drove now says when it checks for a prebuilt binary, and after a
+  timeout it [skips the check for an hour](docs/go-migration.md#prebuilt-binaries-and-go-requirement).
+- Restored "Did you mean" suggestions for mistyped commands such as `drove modls`.
+
 ## v0.62.0 (2026-12-26)
 
 ### Added

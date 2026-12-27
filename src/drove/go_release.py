@@ -20,6 +20,7 @@ import re
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,7 +46,10 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-_MANIFEST_TIMEOUT_SECONDS = 15.0
+_MANIFEST_TIMEOUT_SECONDS = 5.0
+# After a timeout, later starts skip the check for this long instead of waiting again.
+_TIMEOUT_RETRY_SECONDS = 3600.0
+_TIMEOUT_MARKER = ".release-timeout"
 _ARCHIVE_TIMEOUT_SECONDS = 120.0
 _MAX_MANIFEST_BYTES = 256 * 1024
 _MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
@@ -183,6 +187,29 @@ def _extract_verified_binary(archive_path: Path, *, binary_name: str, output_pat
     output_path.chmod(0o755)
 
 
+def _timed_out(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or (
+        isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+    )
+
+
+def _recently_timed_out(marker: Path, manifest_url: str) -> bool:
+    """True if this exact URL timed out recently; a new version or mirror is tried at once."""
+    try:
+        age = time.time() - marker.stat().st_mtime
+        return 0 <= age < _TIMEOUT_RETRY_SECONDS and marker.read_text("utf-8") == manifest_url
+    except OSError, ValueError:
+        return False
+
+
+def _remember_timeout(marker: Path, manifest_url: str) -> None:
+    try:
+        marker.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        marker.write_text(manifest_url, "utf-8")
+    except OSError as exc:
+        logger.debug("Could not remember the release timeout: %s", exc)
+
+
 def download_prebuilt_binary(
     *,
     binary_name: str,
@@ -209,10 +236,21 @@ def download_prebuilt_binary(
     manifest_url = f"{base_url}/v{version}/{MANIFEST_FILENAME}"
     asset_url = f"{base_url}/v{version}/{asset}"
 
+    marker = target.parent / _TIMEOUT_MARKER
+    if _recently_timed_out(marker, manifest_url):
+        logger.debug("Skipping prebuilt %s: %s timed out recently", binary_name, manifest_url)
+        return None
+
+    print(f"Checking for a prebuilt {binary_name} v{version}…", file=sys.stderr)
     try:
-        manifest_raw = _fetch_bytes(
-            manifest_url, timeout=_MANIFEST_TIMEOUT_SECONDS, max_bytes=_MAX_MANIFEST_BYTES
-        )
+        try:
+            manifest_raw = _fetch_bytes(
+                manifest_url, timeout=_MANIFEST_TIMEOUT_SECONDS, max_bytes=_MAX_MANIFEST_BYTES
+            )
+        except OSError as exc:
+            if _timed_out(exc):
+                _remember_timeout(marker, manifest_url)
+            raise
         manifest = json.loads(manifest_raw)
         if not isinstance(manifest, dict) or manifest.get("version") != version:
             logger.debug("Prebuilt manifest version mismatch for %s v%s", binary_name, version)

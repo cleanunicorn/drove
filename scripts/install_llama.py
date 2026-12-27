@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Install llama-server (llama.cpp) on Linux or macOS for drove.
 
-Uses Homebrew on macOS when available, and otherwise downloads a prebuilt
-ggml-org/llama.cpp release archive matching the host OS, CPU architecture, and
-GPU backend into ~/.local/share/drove/llama.cpp with a symlink in ~/.local/bin.
+Uses Homebrew on macOS when available. Otherwise verifies the latest stable
+ggml-org/llama.cpp build against GitHub's SHA-256 digests and installs it
+into ~/.local/share/drove/llama.cpp with a symlink in ~/.local/bin.
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes.util
+import hashlib
+import http.client
+import io
 import json
 import os
 import platform
@@ -19,16 +22,18 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import BinaryIO
 
-RELEASES_API_URL = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
+RELEASES_API_URL = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
 RELEASES_PAGE_URL = "https://github.com/ggml-org/llama.cpp/releases"
 BUILD_GUIDE_URL = "https://github.com/ggml-org/llama.cpp#build"
+_NIGHTLY_TAG = "nightly-tag.txt"
+_MAX_TAG_BYTES = 64
 
 VALID_BACKENDS = ("auto", "cuda", "rocm", "vulkan", "cpu")
 
@@ -44,6 +49,22 @@ _CUDA_DRIVER_RE = re.compile(r"CUDA Version:\s*(\d+)\.(\d+)")
 class ReleaseAsset:
     name: str
     url: str
+    digest: str | None
+
+    def validate(self, tag: str) -> None:
+        base = f"{RELEASES_PAGE_URL}/download/{urllib.parse.quote(tag, safe='')}"
+        if self.url != f"{base}/{urllib.parse.quote(self.name, safe='')}":
+            raise RuntimeError(f"Missing or invalid GitHub download URL for {self.name}")
+        if not isinstance(self.digest, str) or not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", self.digest
+        ):
+            raise RuntimeError(f"Missing or invalid GitHub SHA-256 digest for {self.name}")
+
+
+@dataclass(frozen=True)
+class Release:
+    tag: str
+    assets: list[ReleaseAsset]
 
 
 @dataclass(frozen=True)
@@ -52,6 +73,12 @@ class SelectedRelease:
     backend: str
     primary: ReleaseAsset
     cudart: ReleaseAsset | None = None
+
+    def __post_init__(self) -> None:
+        # Reject invalid metadata for either archive before downloading the first.
+        self.primary.validate(self.tag)
+        if self.cudart is not None:
+            self.cudart.validate(self.tag)
 
 
 def normalize_arch(machine: str) -> str | None:
@@ -96,14 +123,32 @@ def detect_linux_backend() -> tuple[str, tuple[int, int] | None]:
     return ("cpu", None)
 
 
-def _parse_assets(raw_assets: list[dict[str, Any]]) -> list[ReleaseAsset]:
+def _parse_release(payload: object, *, build_tag: str | None = None) -> Release:
+    if not isinstance(payload, dict) or not isinstance(payload.get("assets"), list):
+        raise RuntimeError("Unexpected response from GitHub releases API")
+    tag = payload.get("tag_name")
+    if not isinstance(tag, str) or not tag.strip():
+        raise RuntimeError("Missing or invalid llama.cpp release tag")
+    if payload.get("draft") is not False:
+        raise RuntimeError(f"Refusing draft or unpublished llama.cpp release {tag}")
+    if build_tag is None:
+        if payload.get("prerelease") is not False:
+            raise RuntimeError(f"Expected a stable llama.cpp release, got {tag}")
+    elif tag != build_tag:
+        raise RuntimeError(f"Expected llama.cpp build {build_tag}, got {tag}")
+
     assets: list[ReleaseAsset] = []
-    for item in raw_assets:
-        name = item.get("name")
-        url = item.get("browser_download_url")
-        if isinstance(name, str) and isinstance(url, str):
-            assets.append(ReleaseAsset(name=name, url=url))
-    return assets
+    for item in payload["assets"]:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise RuntimeError(f"Invalid asset metadata for llama.cpp {tag}")
+        assets.append(
+            ReleaseAsset(
+                name=item["name"],
+                url=item.get("browser_download_url", ""),
+                digest=item.get("digest"),
+            )
+        )
+    return Release(tag=tag, assets=assets)
 
 
 def _pick_cuda_asset(
@@ -156,24 +201,18 @@ def _pick_simple_asset(
 
 
 def select_release_asset(
-    releases: list[dict[str, Any]],
+    releases: Iterable[Release],
     *,
     system: str,
     arch: str,
     backend: str,
     driver_cuda: tuple[int, int] | None = None,
+    fallback_to_cpu: bool = False,
 ) -> SelectedRelease | None:
-    """Pick the first release containing a matching binary asset."""
+    """Try both sources for the detected GPU before falling back to CPU."""
+    cpu_fallback: tuple[str, ReleaseAsset] | None = None
     for release in releases:
-        if release.get("draft"):
-            continue
-        tag = release.get("tag_name")
-        raw_assets = release.get("assets")
-        if not isinstance(tag, str) or not isinstance(raw_assets, list):
-            continue
-        assets = _parse_assets(raw_assets)
-        if not assets:
-            continue
+        tag, assets = release.tag, release.assets
 
         if system == "Darwin":
             mac = _pick_simple_asset(assets, _MACOS_ASSET_RE, arch)
@@ -184,9 +223,11 @@ def select_release_asset(
         if system != "Linux":
             return None
 
-        order: tuple[str, ...] = (
-            ("cuda", "rocm", "vulkan", "cpu") if backend == "auto" else (backend,)
-        )
+        order: tuple[str, ...] = (backend,)
+        if backend == "auto":
+            order = ("cuda", "rocm", "vulkan", "cpu")
+        elif fallback_to_cpu and backend != "cpu":
+            order = (backend, "cpu")
 
         for candidate in order:
             if candidate == "cuda":
@@ -206,37 +247,64 @@ def select_release_asset(
                 vulkan = _pick_simple_asset(assets, _VULKAN_ASSET_RE, arch)
                 if vulkan:
                     return SelectedRelease(tag=tag, backend="vulkan", primary=vulkan)
-            elif candidate == "cpu":
+            elif candidate == "cpu" and cpu_fallback is None:
                 cpu = _pick_simple_asset(assets, _CPU_ASSET_RE, arch)
                 if cpu:
-                    return SelectedRelease(tag=tag, backend="cpu", primary=cpu)
+                    if backend == "cpu":
+                        return SelectedRelease(tag=tag, backend="cpu", primary=cpu)
+                    # The stable release may point to a matching GPU build.
+                    cpu_fallback = tag, cpu
+    if cpu_fallback is not None:
+        tag, cpu = cpu_fallback
+        return SelectedRelease(tag=tag, backend="cpu", primary=cpu)
     return None
 
 
-def _github_headers() -> dict[str, str]:
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "drove-llama-installer",
-    }
+def _fetch_release(build_tag: str | None = None) -> Release:
+    endpoint = "latest" if build_tag is None else f"tags/{build_tag}"
+    request = urllib.request.Request(
+        f"{RELEASES_API_URL}/{endpoint}",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "drove-llama-installer"},
+    )
     token = os.environ.get("GITHUB_TOKEN")
     if token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
-
-
-def fetch_releases(api_url: str = RELEASES_API_URL) -> list[dict[str, Any]]:
-    request = urllib.request.Request(api_url, headers=_github_headers())
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(request, timeout=30) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    if not isinstance(payload, list):
-        raise RuntimeError("Unexpected response from GitHub releases API")
-    return [item for item in payload if isinstance(item, dict)]
+        return _parse_release(json.load(response), build_tag=build_tag)
 
 
-def download_file(url: str, destination: Path) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "drove-llama-installer"})
-    with urllib.request.urlopen(request, timeout=300) as response, destination.open("wb") as out:
-        shutil.copyfileobj(response, out)
+def download_verified(
+    asset: ReleaseAsset, destination: BinaryIO, *, max_bytes: int | None = None
+) -> None:
+    """Stream a validated asset, checking the digest before the caller can use it."""
+    request = urllib.request.Request(asset.url, headers={"User-Agent": "drove-llama-installer"})
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(request, timeout=300) as response:
+        while chunk := response.read(256 * 1024 if max_bytes is None else max_bytes + 1):
+            if max_bytes is not None:
+                max_bytes -= len(chunk)
+                if max_bytes < 0:
+                    raise RuntimeError(f"Download too large for {asset.name}")
+            digest.update(chunk)
+            destination.write(chunk)
+    if f"sha256:{digest.hexdigest()}" != asset.digest:
+        raise RuntimeError(f"SHA-256 mismatch for {asset.name}")
+
+
+def fetch_releases() -> Iterator[Release]:
+    """Only the stable release can authorize a specific prerelease build."""
+    stable = _fetch_release()
+    yield stable
+    pointer = next((asset for asset in stable.assets if asset.name == _NIGHTLY_TAG), None)
+    if pointer is None:
+        return
+    pointer.validate(stable.tag)
+    data = io.BytesIO()
+    download_verified(pointer, data, max_bytes=_MAX_TAG_BYTES)
+    match = re.fullmatch(rb"(b[0-9]+)\n?", data.getvalue())
+    if not match:
+        raise RuntimeError(f"Invalid {_NIGHTLY_TAG}: expected a build tag such as b12345")
+    yield _fetch_release(match.group(1).decode("ascii"))
 
 
 def _require_data_filter() -> None:
@@ -381,7 +449,10 @@ def _warn_if_not_on_path(bin_dir: Path) -> None:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Install llama-server (llama.cpp) for drove.",
-        epilog="Archive installs require tarfile.data_filter (included in Python 3.12+).",
+        epilog=(
+            "Archive installs verify the stable build against GitHub's SHA-256 digests "
+            "and require tarfile.data_filter (included in Python 3.12+)."
+        ),
     )
     parser.add_argument(
         "--install-dir",
@@ -451,32 +522,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         driver_cuda = detect_nvidia_cuda_version()
 
     try:
-        releases = fetch_releases()
-    except (urllib.error.URLError, TimeoutError, RuntimeError, json.JSONDecodeError) as exc:
+        selected = select_release_asset(
+            fetch_releases(),
+            system=system,
+            arch=arch,
+            backend=backend,
+            driver_cuda=driver_cuda,
+            fallback_to_cpu=args.backend == "auto",
+        )
+    except (OSError, EOFError, http.client.HTTPException, RuntimeError, ValueError) as exc:
         _err(
-            f"[drove] error: could not fetch llama.cpp releases ({exc}). "
+            f"[drove] error: could not resolve the stable llama.cpp release ({exc}). "
             f"Download manually from {RELEASES_PAGE_URL}"
         )
         return 1
 
-    selected = select_release_asset(
-        releases,
-        system=system,
-        arch=arch,
-        backend=backend,
-        driver_cuda=driver_cuda,
-    )
-    if selected is None and system == "Linux" and args.backend == "auto" and backend != "cpu":
-        # Fall back to CPU if the detected GPU backend has no prebuilt asset for this arch.
-        selected = select_release_asset(
-            releases,
-            system=system,
-            arch=arch,
-            backend="cpu",
-        )
     if selected is None:
         _err(
-            f"[drove] error: no prebuilt llama.cpp archive found for {system}/{arch} "
+            f"[drove] error: no stable llama.cpp archive found for {system}/{arch} "
             f"(backend={backend}). Download manually from {RELEASES_PAGE_URL} or build: "
             f"{BUILD_GUIDE_URL}"
         )
@@ -489,20 +552,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="llama-download-") as tmp:
             tmp_dir = Path(tmp)
-            primary_path = tmp_dir / selected.primary.name
-            download_file(selected.primary.url, primary_path)
+            primary_path = tmp_dir / "llama.tar.gz"
+            with primary_path.open("wb") as out:
+                download_verified(selected.primary, out)
             cudart_path: Path | None = None
             if selected.cudart is not None:
                 _log(f"[drove] downloading CUDA runtime: {selected.cudart.name}")
-                cudart_path = tmp_dir / selected.cudart.name
-                download_file(selected.cudart.url, cudart_path)
+                cudart_path = tmp_dir / "cudart.tar.gz"
+                with cudart_path.open("wb") as out:
+                    download_verified(selected.cudart, out)
             symlink_path = install_from_archives(
                 primary_path,
                 install_dir=args.install_dir,
                 bin_dir=args.bin_dir,
                 cudart_archive=cudart_path,
             )
-    except (OSError, EOFError, tarfile.TarError, RuntimeError) as exc:
+    except (OSError, EOFError, http.client.HTTPException, tarfile.TarError, RuntimeError) as exc:
         _err(f"[drove] error: llama.cpp installation failed: {exc}")
         return 1
 

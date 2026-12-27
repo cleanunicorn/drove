@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Security
+
+- Restricted [`make install-llama`](README.md#install-llama-server) downloads
+  to the build selected by the latest stable llama.cpp release and verified
+  GitHub's SHA-256 digests for all selected archives before extraction.
+
 ## v0.64.6 (2026-12-27)
 
 ### Changed

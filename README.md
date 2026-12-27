@@ -265,11 +265,26 @@ llama-server --version
 drove doctor
 ```
 
-The installer uses Homebrew when available on macOS and detects the backend
-on Linux. To choose a Linux build, run `make install-llama LLAMA_BACKEND=cuda`
+The installer uses Homebrew when available on macOS. On Linux it detects
+the backend and falls back to CPU if no matching GPU archive is available.
+To require a specific backend, run `make install-llama LLAMA_BACKEND=cuda`
 or substitute `rocm`, `vulkan` or `cpu` for `cuda`. Add `LLAMA_FORCE=1` to
 replace a working binary. For private builds and rollback, see
 [managed runtimes](./docs/runtimes.md).
+
+For archive installs, Drove looks for a matching binary on the
+[latest stable llama.cpp release](https://github.com/ggml-org/llama.cpp/releases/latest).
+If the release lacks a match but provides `nightly-tag.txt`, Drove verifies
+that file and checks only the build it names, even if GitHub labels it a
+prerelease. Automatic selection checks both sources for the detected GPU
+before falling back to CPU. The file must contain `b` followed by digits
+and an optional newline, within 64 bytes.
+
+Drove checks the pointer and all selected archives, including the CUDA
+runtime, against GitHub's SHA-256 digests. A missing, malformed or mismatched
+digest stops the install before Drove extracts anything, replaces an existing
+install or runs the new binary. These checks rely on GitHub and the upstream
+release account for integrity. They provide no independent signature verification.
 
 `make install-llama` tries Drove's Python first, then `python3` on your
 `PATH`, then `uv` if neither interpreter is available. Extracting a release

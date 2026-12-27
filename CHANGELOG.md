@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Security
+
+- Prevented environment proxies from receiving chat history, tool results and
+  API keys sent to [loopback endpoints](docs/commands/chat.md#endpoint-connections)
+  or local model workers. Remote chat endpoints kept their proxy settings.
+
 ## v0.63.0 (2026-12-27)
 
 ### Added

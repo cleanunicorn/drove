@@ -44,10 +44,17 @@ drove chat qwen -p "Summarize README.md" # print a reply and exit
 | `--json` | With `-p`, emit [one JSON event per line](#json-events) on stdout. |
 | `--help` | Show the command's usage and options, then exit. |
 
+## Endpoint connections
+
+Interactive chat and `-p` connect directly to `localhost` and loopback IPs,
+including when you use `--endpoint`. These are the same endpoints that
+[tool approvals](./chat-tools.md#tool-approvals) treat as local. Remote
+endpoints honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`.
+These rules apply to model discovery, replies, titles and summaries.
+
 Use only endpoints you trust. Your messages, system prompt, enabled project
 instructions, attachments and tool results go to the server. Tools run on
 your machine. Remote endpoints require approval for each file read by default.
-Drove treats `localhost` and loopback IPs as local, including with `--endpoint`.
 
 Expand a [tool row](./chat-tools.md#inspect-tool-output) to see what the tool
 does, its arguments and its captured result. For large results the model gets

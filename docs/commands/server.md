@@ -44,6 +44,10 @@ its backend. An empty loaded-model list is normal before that request.
 determine when Drove unloads models. See [request flow](../architecture.md#request-flow)
 for how the proxy and server manager work together.
 
+Both proxy implementations connect directly to the workers Drove starts.
+Forwarded requests, health checks and prompt-cache operations bypass
+environment proxies.
+
 To change the default bind address persistently, run
 [`drove config listen_host 127.0.0.1`](./config.md) and restart the server.
 If the config file exists at startup, Drove watches it for

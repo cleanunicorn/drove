@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,7 +52,7 @@ func pageIDs(entries []observeEntry) []string {
 
 func TestRecordsNewestFirstAcrossFlatAndNamespacedModels(t *testing.T) {
 	dir := t.TempDir()
-	writeRecord(t, dir, "flat", "20260101-000001-aaaa", nil)
+	writeRecord(t, dir, "org", "20260101-000001-aaaa", nil)
 	writeRecord(t, dir, "org/repo:Q4_K_M", "20260101-000003-bbbb", nil)
 	writeRecord(t, dir, "org/other", "20260101-000002-cccc", nil)
 	page, total, err := listRecordsPage(context.Background(), dir, "", 0, 100)
@@ -62,9 +63,36 @@ func TestRecordsNewestFirstAcrossFlatAndNamespacedModels(t *testing.T) {
 	if total != 3 || got != "20260101-000003-bbbb,20260101-000002-cccc,20260101-000001-aaaa" {
 		t.Fatalf("total=%d ids=%s", total, got)
 	}
-	page, total, _ = listRecordsPage(context.Background(), dir, "org/other", 0, 100)
-	if total != 1 || page[0].Record.Model != "org/other" {
-		t.Fatalf("model filter: %d %v", total, pageIDs(page))
+	for _, model := range []string{"org", "org/other"} {
+		page, total, err = listRecordsPage(context.Background(), dir, model, 0, 100)
+		if err != nil || total != 1 || len(page) != 1 || page[0].Record.Model != model {
+			t.Fatalf("model filter %q: %d %v %v", model, total, pageIDs(page), err)
+		}
+	}
+}
+
+func TestUnfilteredRecordsSkipUnreadableChildDirectories(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read directories with mode 000")
+	}
+	dir := t.TempDir()
+	writeRecord(t, dir, "org", "flat", nil)
+	writeRecord(t, dir, "org/public", "nested", nil)
+	private := filepath.Join(dir, "org", "private")
+	if err := os.Mkdir(private, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(private, 0o700) })
+
+	page, total, err := listRecordsPage(t.Context(), dir, "", 0, 100)
+	if err != nil || total != 2 || strings.Join(pageIDs(page), ",") != "nested,flat" {
+		t.Fatalf("total=%d ids=%v err=%v", total, pageIDs(page), err)
+	}
+	if _, err := recordPaths(t.Context(), dir, "org/private"); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("explicit filter: got %v, want permission error", err)
+	}
+	if _, err := recordPaths(t.Context(), private, ""); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("root: got %v, want permission error", err)
 	}
 }
 

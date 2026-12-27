@@ -8,6 +8,15 @@
   using Python 3.12 or 3.13 and prevented archive extraction when Python's
   standard data filter was unavailable.
 
+## v0.64.3 (2026-12-27)
+
+### Fixed
+
+- Fixed [`drove observe`](docs/commands/observe.md) and [`drove observe web`](docs/commands/observe.md#drove-observe-web)
+  hiding requests for models like `org/model-a` when `org/` also held records
+  or stray JSON files. Kept inaccessible subdirectories and unreadable
+  or malformed records from interrupting browsing and search.
+
 ## v0.64.2 (2026-12-27)
 
 ### Security

@@ -310,7 +310,9 @@ def _run_install(tmp_path: Path, backend: str = "auto") -> int:
         return install_llama.main([*args, "--bin-dir", str(tmp_path / "bin")])
 
 
-def _assert_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str], message: str) -> None:
+def _assert_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], message: str, *, backend: str = "auto"
+) -> None:
     existing = tmp_path / "llama.cpp" / "llama-server"
     existing.parent.mkdir()
     existing.write_bytes(b"installed")
@@ -321,7 +323,7 @@ def _assert_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str], message
         patch.object(install_llama, "extract_tarball") as extract,
         patch.object(install_llama, "verify_llama_server") as verify,
     ):
-        assert _run_install(tmp_path) == 1
+        assert _run_install(tmp_path, backend) == 1
     assert message in capsys.readouterr().err
     extract.assert_not_called()
     verify.assert_not_called()
@@ -370,14 +372,33 @@ def test_main_auto_falls_back_to_verified_stable_cpu(
     assert "no stable llama.cpp archive" in capsys.readouterr().err
 
 
-def test_main_rejects_corrupt_cpu_fallback_without_following_an_unused_pointer(
+def test_main_rejects_corrupt_explicit_cpu_without_following_an_unused_pointer(
     github: GitHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     release = github.publish("v1.2.0", {CPU: b"primary", POINTER: b"b13368\n"})
     release["assets"][1]["digest"] = None
     github.responses[f"{DOWNLOAD}/v1.2.0/{CPU}"] = b"corrupt"
-    _assert_rejected(tmp_path, capsys, f"SHA-256 mismatch for {CPU}")
+    _assert_rejected(tmp_path, capsys, f"SHA-256 mismatch for {CPU}", backend="cpu")
     assert github.requests == [f"{API}/latest", f"{DOWNLOAD}/v1.2.0/{CPU}"]
+
+
+@pytest.mark.parametrize("has_gpu", [True, False])
+def test_auto_checks_pointed_build_for_gpu_before_stable_cpu_fallback(
+    github: GitHub, tmp_path: Path, has_gpu: bool
+) -> None:
+    script = b"#!/bin/sh\necho fixture-server\n"
+    archive = _make_tarball(tmp_path / "server.tar.gz", {"bin/llama-server": script}).read_bytes()
+    github.publish("v1.2.0", {CPU: archive, POINTER: b"b13368\n"})
+    github.publish(
+        "b13368", {CUDA if has_gpu else CPU: archive}, endpoint="tags/b13368", prerelease=True
+    )
+    assert _run_install(tmp_path) == 0
+    assert github.requests == [
+        f"{API}/latest",
+        f"{DOWNLOAD}/v1.2.0/{POINTER}",
+        f"{API}/tags/b13368",
+        f"{DOWNLOAD}/b13368/{CUDA}" if has_gpu else f"{DOWNLOAD}/v1.2.0/{CPU}",
+    ]
 
 
 @pytest.mark.parametrize("pointer", [b"b13368\n", b"b13368"])

@@ -274,10 +274,11 @@ replace a working binary. For private builds and rollback, see
 
 For archive installs, Drove looks for a matching binary on the
 [latest stable llama.cpp release](https://github.com/ggml-org/llama.cpp/releases/latest).
-If the release points to a build through `nightly-tag.txt` instead, Drove
-verifies that file and accepts only the build it names, even if GitHub
-labels it a prerelease. The file must contain `b` followed by digits and
-an optional newline, within 64 bytes.
+If the release lacks a match but provides `nightly-tag.txt`, Drove verifies
+that file and checks only the build it names, even if GitHub labels it a
+prerelease. Automatic selection checks both sources for the detected GPU
+before falling back to CPU. The file must contain `b` followed by digits
+and an optional newline, within 64 bytes.
 
 Drove checks the pointer and all selected archives, including the CUDA
 runtime, against GitHub's SHA-256 digests. A missing, malformed or mismatched

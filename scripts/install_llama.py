@@ -209,7 +209,8 @@ def select_release_asset(
     driver_cuda: tuple[int, int] | None = None,
     fallback_to_cpu: bool = False,
 ) -> SelectedRelease | None:
-    """Prefer a direct stable asset, then the build named by that release."""
+    """Try both sources for the detected GPU before falling back to CPU."""
+    cpu_fallback: tuple[str, ReleaseAsset] | None = None
     for release in releases:
         tag, assets = release.tag, release.assets
 
@@ -246,10 +247,16 @@ def select_release_asset(
                 vulkan = _pick_simple_asset(assets, _VULKAN_ASSET_RE, arch)
                 if vulkan:
                     return SelectedRelease(tag=tag, backend="vulkan", primary=vulkan)
-            elif candidate == "cpu":
+            elif candidate == "cpu" and cpu_fallback is None:
                 cpu = _pick_simple_asset(assets, _CPU_ASSET_RE, arch)
                 if cpu:
-                    return SelectedRelease(tag=tag, backend="cpu", primary=cpu)
+                    if backend == "cpu":
+                        return SelectedRelease(tag=tag, backend="cpu", primary=cpu)
+                    # The stable release may point to a matching GPU build.
+                    cpu_fallback = tag, cpu
+    if cpu_fallback is not None:
+        tag, cpu = cpu_fallback
+        return SelectedRelease(tag=tag, backend="cpu", primary=cpu)
     return None
 
 

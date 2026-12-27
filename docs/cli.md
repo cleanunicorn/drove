@@ -24,6 +24,9 @@ Choose a command for its arguments, options, examples and effects, or
 
 [`drove models`](./commands/models.md) manages the local model store.
 Use model names from `list` in chat and API requests.
+For `drove tune`, [`--memory` and `--vram`](./commands/tune.md#plan-for-another-machine)
+simulate hardware for planning. [`--bench`](./commands/tune.md#benchmark-a-gguf-model)
+requires a GGUF `MODEL` or `--all` and uses this machine's hardware.
 
 | Command | What it does |
 | --- | --- |

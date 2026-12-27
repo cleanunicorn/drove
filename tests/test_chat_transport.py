@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from drove.chat_http import chat_http_options
-from drove.chat_models import ChatModel, fetch_models, fetch_models_async
+from drove.chat_models import CatalogError, ChatModel, fetch_models, fetch_models_async
 from drove.config import Config
 from drove.headless import HeadlessRun, run_headless
 from drove.proxy import create_app
@@ -32,6 +32,11 @@ def recording_server():
 
         def do_GET(self):
             self.reply(b'[{"id":0}]' if self.path.endswith("/slots") else b'{"data":[{"id":"m"}]}')
+
+        def do_CONNECT(self):
+            # Record the tunnel request without connecting to any remote host.
+            requests.append((self.path, self.headers.get("Authorization")))
+            self.send_error(403)
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
@@ -56,6 +61,7 @@ def proxy_requests(monkeypatch):
             monkeypatch.delenv(key.upper(), raising=False)
             monkeypatch.delenv(key, raising=False)
         monkeypatch.setenv("http_proxy", proxy)
+        monkeypatch.setenv("https_proxy", proxy)
         yield requests
 
 
@@ -85,6 +91,13 @@ async def test_chat_and_model_discovery_route_by_endpoint(tmp_path, proxy_reques
     ]
     assert direct == ([] if remote else expected)
     assert proxy_requests == (expected if remote else [])
+
+
+def test_remote_https_uses_proxy_without_sending_the_api_key_to_it(proxy_requests):
+    with pytest.raises(CatalogError) as error:
+        fetch_models("https://chat.test", "key")
+    assert isinstance(error.value.__cause__, httpx.ProxyError)
+    assert proxy_requests == [("chat.test:443", None)]
 
 
 @pytest.mark.parametrize("host", ["LOCALHOST.", "127.5.5.5", "[::1]"])

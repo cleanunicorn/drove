@@ -17,10 +17,10 @@ and the first load depend on your connection and hardware.
   first. Headless chat (`drove chat -p`) needs no terminal client.
 - **`llama-server`** from [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)
   on your `PATH` for GGUF text and vision models. Run `make install-llama` in step 1.
-  It uses Homebrew on macOS when available and otherwise downloads a matching
-  [release binary](https://github.com/ggml-org/llama.cpp/releases). If you're
-  installing it before Drove, see [Install llama-server](../README.md#install-llama-server)
-  for the standalone Python requirements.
+  It uses Homebrew on macOS when available and otherwise checks the stable
+  build's downloads against GitHub's SHA-256 digests. See
+  [Install llama-server](../README.md#install-llama-server) for release
+  selection, verification and standalone Python requirements.
 - Enough disk space and RAM/VRAM for your chosen model. The example downloads an
   8B model at Q4_K_M quantization; choose a smaller model if needed.
 
@@ -48,9 +48,11 @@ drove --version
 
 `make install` bootstraps uv if needed, installs the CLI as a uv tool, and
 downloads or builds the chat client. If the build needs a compiler, setup
-offers to install Go. Run `make install-go` to install or upgrade Go separately.
-It includes speech-to-text dependencies by default;
-`make install DROVE_EXTRAS=` omits them. The version command should print
+offers to install Go. To install or upgrade Go separately, run
+[`make install-go`](./go-migration.md#install-go-separately).
+
+`make install` includes speech-to-text dependencies by default. Use
+`make install DROVE_EXTRAS=` to omit them. The version command should print
 `drove` and a version number. If your shell cannot find `drove`, follow the
 installer's instructions to add the tool directory to your `PATH`, then open
 a new terminal. You do not need a global

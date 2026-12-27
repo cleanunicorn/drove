@@ -60,7 +60,7 @@ def _mock_client(
             calls.append(url)
             return handler(url, kwargs)
 
-    monkeypatch.setattr("drove.update_check.httpx.AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
     return calls
 
 

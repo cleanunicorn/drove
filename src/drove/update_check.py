@@ -16,8 +16,6 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from pathlib import Path
 
-import httpx
-
 from drove.atomic_write import write_text_atomic
 
 logger = logging.getLogger(__name__)
@@ -143,6 +141,8 @@ async def check_for_update(
     last_checked = _read_last_checked(cache_path)
     if last_checked is not None and 0 <= (timestamp - last_checked) < interval_seconds:
         return None
+
+    import httpx
 
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:

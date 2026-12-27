@@ -148,7 +148,9 @@ drove integrate pi qwen -d qwen
 ```
 
 drove infers usable context, output limits, vision, tools, and reasoning from
-model settings and GGUF or MLX metadata. Previous files are saved as `<file>.bak`.
+model settings and GGUF or MLX metadata. Drove saves a
+[private `<file>.bak` backup](./commands/integrate.md#files-drove-changes)
+before changing an existing config.
 Rerun integration after downloading, deleting, or reconfiguring models. See
 [`drove integrate`](./commands/integrate.md) for file paths, merge
 behavior, and removal options.

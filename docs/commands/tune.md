@@ -138,7 +138,10 @@ drove tune qwen --bench-vars threads,batch --fix ctx_size
 drove tune qwen --bench --bench-wait 300 --fix ctx_size --bench-output results.json
 
 # Run a new benchmark with a specific context size, then save the verified plan
-drove tune qwen --bench --fix ctx_size=32768 --bench-reps 3 --apply
+drove tune qwen --bench --fix ctx_size=32768 --bench-reps 5 --apply
+
+# Ran without --apply? Write the last verified result without measuring again
+drove tune qwen --apply-last
 ```
 
 | Option | Effect |
@@ -148,9 +151,11 @@ drove tune qwen --bench --fix ctx_size=32768 --bench-reps 3 --apply
 | `--bench-vars GROUPS` | Comma-separated groups or `all` (default). Drove tests them in order — `moe` (expert placement), `load` (weight loading), `kv` (cache and Flash Attention), `batch`, `threads`, `moe_cache` (GPU expert cache). |
 | `--bench-prompt N` | Target input tokens, default `512`, minimum `32`. |
 | `--bench-gen N` | Maximum output tokens, default `64`, minimum `16`. |
-| `--bench-reps N` | Requests per trial, default and minimum `1`. Verification uses at least three. |
+| `--bench-reps N` | Requests per trial, minimum `1`. By default Drove sends three when they are quick next to loading the model, otherwise one. Verification uses at least three. |
 | `--bench-timeout SECONDS` | Time limit for each server invocation including startup and requests, default `600`, minimum `30`. |
-| `--bench-output PATH` | Write a JSON report, replacing any existing file at that path. With `--all`, reports are grouped in a `models` array. Works without `--apply`. |
+| `--bench-output PATH` | Write a JSON report, replacing any existing file at that path. With `--all`, reports are grouped in a `models` array. Works without `--apply`. Drove also [saves verified results](#apply-a-saved-result) on its own. |
+| `--apply-last` | Write the [saved result](#apply-a-saved-result) of `MODEL`, or of every model with `--all`. Starts no trials. |
+| `--apply-full` | Like `--apply-last`, but use the last run that tested every group, even if a partial run came later. |
 
 The wait option relies on normal idle eviction and cannot detect independent
 servers. With idle eviction disabled, release loaded models first. A timeout
@@ -163,6 +168,25 @@ for companion models, GPU placement, context and caches. Drove passes
 recognized tuning overrides from `extra_args` and omits arbitrary arguments
 such as credentials and listener settings. Each group starts with the
 previous winner. Identical server commands reuse results during the search.
+
+Each trial reloads the model, so loading dominates the run time for large
+models. To save launches, Drove tries thread counts, polling, batch sizes,
+MoE cache sizes and CPU shares outward from the current value. It leaves a
+direction once the result drops by more than 1.5%. An unlucky measurement
+can end a direction early, so each trial takes the median of several requests
+when they cost little next to loading. Raise `--bench-reps` for steadier
+results.
+
+Drove also stops a trial when a request runs clearly longer than the best
+trial's slowest one. The limit adds 25% and the measured request overhead, at
+least one second, so close contenders finish. Thread count trials always
+finish because Drove uses their separate prompt and generation rates. On
+hosts with one NVIDIA GPU, cache sizes that need more VRAM than the last
+trial left free are skipped. Verification always runs in full.
+
+To shorten a run further, limit it to the groups you need with `--bench-vars`
+and store large models on a fast drive. With `load_mode = "dio"`, every trial
+reads the weights from disk again.
 
 Memory, fixed parameters and runtime capabilities limit the candidates.
 For example, repacking is tested on CPU and quantized V cache requires
@@ -179,6 +203,47 @@ Requests use `temperature=0` and `cache_prompt=false`. Only requests without
 tools use `ignore_eos=true` because tool grammars may require an end token.
 Trials that run out of memory or generate fewer than 16 tokens are rejected.
 
+### Apply a saved result
+
+Drove saves every verified benchmark, with or without `--apply`, and keeps
+the latest one per model in [`benchmarks_dir`](../configuration.md)
+(`~/.local/share/drove/benchmarks/MODEL.json` by default). If it cannot save
+the file, it warns and continues. A run without `--apply` that found changes
+ends with the command that applies them.
+
+```bash
+drove tune qwen --apply-last
+drove tune --all --apply-last
+```
+
+`--apply-last` writes the sidecar straight away, as `--bench --apply` would
+have, including cleared settings and the workload profile. It reuses the
+`--profile`, `--fix`, `--kv-quant` and `--perf-cores` values of the saved run
+and rejects those options, `--bench` options and hardware overrides.
+`--apply` is implied. With `--all`, Drove skips models without a saved result
+and applies every other one, including results from earlier runs.
+
+Drove refuses a saved result and prints the command to rerun it when any of
+these changed since the benchmark:
+
+- the names or content of the model, projector, lookup table or draft files
+- the selected `llama-server` executable
+- the CPU, GPU or memory
+- the model's effective settings, from any configuration file or
+  recognized flags in `extra_args`
+
+Settings that already have the winning value do not count as changes.
+
+Moving `models_dir` to another disk keeps saved results valid. Other
+`extra_args` are neither saved nor compared because they can contain
+credentials. Files are compared by size and by samples of their content.
+
+A run limited with `--bench-vars` becomes the latest result but keeps the last
+full one. Choose between them before applying: `--apply-last` writes the
+partial result and `--apply-full` the full one. Once the partial settings are
+written, the full result no longer matches until you restore the previous
+settings.
+
 ### Read the results
 
 Drove combines prompt processing (PP) and text generation (TG) rates from
@@ -190,11 +255,14 @@ baseline unless the combined change improves the score by more than 1.5%.
 
 The JSON trial fields `prompt_n` and `predicted_n` show actual token counts.
 `completed_groups` lists groups that measured a baseline and at least one
-usable alternative. Partial runs can still verify. If no group completed
-or final measurements failed, `verified` is false and Drove exits with an
-error without writing settings for that model. A verified plan can still
-have zero speedup. With `--apply`, the baseline recommendations can then
-be saved even if no tested alternative won.
+usable alternative. A trial with `stopped_early` set to true lost to the
+best trial before a request finished and has no rates. Otherwise `samples`
+lists the prompt and generation rates of each request. Partial runs can
+still verify. If no group completed or final measurements failed, `verified`
+is false and Drove exits with an error without writing settings for that
+model. A verified plan can still have zero speedup. With `--apply`, the
+baseline recommendations can then be saved even if no tested alternative
+won.
 
 If `llama-server` fails to start during verification, `verification_failure`
 contains a reason and a suggested next step. The terminal shows each

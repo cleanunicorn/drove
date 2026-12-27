@@ -330,6 +330,7 @@ def test_write_default_config_ignores_env(tmp_path: Path, monkeypatch: pytest.Mo
     assert "default_model" not in data
     monkeypatch.delenv("DROVE_LISTEN_PORT")
     monkeypatch.delenv("DROVE_LLAMA_N_GPU_LAYERS")
+    monkeypatch.delenv("DROVE_BENCHMARKS_DIR")  # set for every test by conftest
     assert load_config(cfg_file).model_dump() == cfg.model_dump()
 
 

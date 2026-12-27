@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import httpx
 import typer
@@ -14,8 +16,18 @@ from rich.text import Text
 
 from drove.atomic_write import write_text_atomic
 from drove.bench import BENCH_GROUPS, BenchReport
-from drove.cli.output import error, fields, info, section, success, table
+from drove.bench_results import (
+    Evidence,
+    SavedBenchmark,
+    load_result,
+    local_model_name,
+    portable_report,
+    result_path,
+    save_result,
+)
+from drove.cli.output import error, fields, info, section, success, table, warning
 from drove.config import Config
+from drove.model_config import ModelConfig
 
 
 @dataclass(frozen=True)
@@ -27,9 +39,21 @@ class BenchOptions:
     groups: tuple[str, ...] = BENCH_GROUPS
     n_prompt: int = 512
     n_gen: int = 64
-    repetitions: int = 1
+    repetitions: int | None = None
     timeout_seconds: float = 600.0
     drove_command: str = "drove"
+    #: Apply saved results instead of measuring.
+    apply_last: bool = False
+    #: With *apply_last*, use the last run over every group instead of the latest run.
+    apply_full: bool = False
+    #: Options to record with each result, so its plan can be rebuilt later.
+    fix: tuple[str, ...] = ()
+    perf_cores: int | None = None
+    arguments: tuple[str, ...] = ()
+    #: Models with a saved result that still has to be applied.
+    pending: list[str] = field(default_factory=list)
+    #: The subset whose saved file also holds an earlier full result.
+    pending_full: list[str] = field(default_factory=list)
 
 
 def print_bench_summary(out: Any, report: BenchReport) -> None:
@@ -103,6 +127,122 @@ def wait_for_idle_server(conf: Config, seconds: int) -> None:
             )
             raise typer.Exit(1)
         time.sleep(min(5.0, remaining))
+
+
+def load_saved_result(conf: Config, model_name: str, opts: BenchOptions) -> SavedBenchmark:
+    """Return the model's saved benchmark, or exit with the command that creates one."""
+    name = local_model_name(conf.models_dir, model_name)
+    rerun = f"Run the benchmark first:\n  {opts.drove_command} {shlex.join(['tune', name])} --bench"
+    try:
+        saved = load_result(conf.benchmarks_dir, name)
+    except (OSError, ValueError) as exc:
+        detail = str(exc) if isinstance(exc, OSError) else "not a valid benchmark result"
+        path = result_path(conf.benchmarks_dir, name)
+        error(f"Could not use the saved benchmark in {path}: {detail}.", next_step=rerun)
+        raise typer.Exit(1) from None
+    if saved is None:
+        error(f"No saved benchmark for '{model_name}'.", next_step=rerun)
+        raise typer.Exit(1)
+    if opts.apply_full and not saved.is_full:
+        if saved.full is None:
+            error(
+                f"No full benchmark saved for '{model_name}', only one of "
+                f"{', '.join(saved.groups)}.",
+                next_step=rerun,
+            )
+            raise typer.Exit(1)
+        return saved.full
+    return saved
+
+
+def note_full_result(saved: SavedBenchmark, current: ModelConfig) -> None:
+    """Before a partial result is written, mention an unapplied full one."""
+    if saved.full is not None and not saved.full.winners_in(current):
+        info(
+            f"This result only covers {', '.join(saved.groups)}. The full benchmark from "
+            f"{local_time(saved.full)} stays saved, but it was measured with your previous "
+            "settings. To use it instead, restore them and run --apply-full."
+        )
+
+
+def refuse_stale_result(saved: SavedBenchmark, reasons: list[str], drove_command: str) -> NoReturn:
+    error(
+        f"The benchmark saved for '{saved.model}' on {local_time(saved)} is out of date: "
+        f"{'; '.join(reasons)}. No settings written.",
+        next_step=f"Run the benchmark again:\n  {saved.rerun_command(drove_command)}",
+    )
+    raise typer.Exit(1)
+
+
+def local_time(saved: SavedBenchmark) -> str:
+    return saved.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def save_verified_result(
+    conf: Config,
+    model_name: str,
+    primary: Path,
+    opts: BenchOptions,
+    report: BenchReport,
+    evidence: Evidence | OSError,
+    *,
+    current: ModelConfig,
+    kv_quant: bool,
+    lock_weights: bool,
+) -> str | None:
+    """Keep a verified result for ``--apply-last`` and return the name it is saved under.
+
+    A failure only costs the reuse, so it warns and returns None.
+    """
+    try:
+        if isinstance(evidence, OSError):
+            raise evidence
+        name = local_model_name(conf.models_dir, model_name)
+        saved = save_result(
+            conf.benchmarks_dir,
+            SavedBenchmark(
+                created_at=datetime.now(UTC),
+                model=name,
+                kv_quant=kv_quant,
+                perf_cores=opts.perf_cores,
+                fix=list(opts.fix),
+                bench_arguments=list(opts.arguments),
+                lock_weights=lock_weights,
+                groups=list(opts.groups),
+                evidence=evidence,
+                report=portable_report(report, primary, conf.models_dir),
+            ),
+        )
+    except (OSError, ValueError) as exc:
+        warning(f"Could not save the benchmark result for later use: {exc}")
+        return None
+    info(f"Saved the benchmark result to {result_path(conf.benchmarks_dir, name)}.")
+    if saved.full is not None and not saved.full.winners_in(current):
+        opts.pending_full.append(name)
+    return name
+
+
+def finish_bench(
+    opts: BenchOptions, output_path: Path | None, reports: list[BenchReport], *, multi: bool
+) -> None:
+    """Write the requested report, then end with the command that applies saved results."""
+    try:
+        if reports:
+            write_bench_output(output_path, reports, multi=multi)
+    finally:
+        if opts.pending:
+            target = "--all" if multi else shlex.quote(opts.pending[0])
+            command = f"{opts.drove_command} tune {target}"
+            earlier = (
+                f"\nOr apply the earlier full benchmark instead:\n  {command} --apply-full"
+                if opts.pending_full
+                else ""
+            )
+            info(
+                "Nothing was applied, but the benchmark result is saved.",
+                next_step="Apply it without running the benchmark again:\n"
+                f"  {command} --apply-last{earlier}",
+            )
 
 
 def write_bench_output(

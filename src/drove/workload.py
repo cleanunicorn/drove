@@ -54,8 +54,12 @@ def recommend_workload(
     devices_mib: tuple[int, ...] = (),
     draft: GGUFModelProfile | None = None,
     simulated: bool = False,
+    lock_weights: bool | None = None,
 ) -> ModelTuningRecommendation:
-    """Fill unset fields only. Explicit values also constrain related recommendations."""
+    """Fill unset fields only. Explicit values also constrain related recommendations.
+
+    *lock_weights* replays an earlier decision that depended on free memory.
+    """
     settings: dict[str, Any] = {}
     reasons: dict[str, str] = {}
 
@@ -164,7 +168,7 @@ def recommend_workload(
         and not model.has_ple
         and (not gpu or explicit.get("cpu_moe") or positive("n_cpu_moe"))
         and 0 < model.total_bytes <= hw.total_memory_bytes // 4
-        and can_lock_weights(model.total_bytes)
+        and (can_lock_weights(model.total_bytes) if lock_weights is None else lock_weights)
     ):
         reason = "Keep CPU weights resident within the OS memory lock limit"
         if caps.mmap_mlock:

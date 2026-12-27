@@ -181,6 +181,27 @@ def _detect_linux_cpu(
     return brand, physical, eff, logical, ()
 
 
+def nvidia_free_vram_mib() -> int | None:
+    """Return free VRAM on a single-GPU NVIDIA host, or None when unknown."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [nvidia_smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+    lines = proc.stdout.split()
+    if proc.returncode != 0 or len(lines) != 1 or not lines[0].isdigit():
+        return None
+    return int(lines[0])
+
+
 def _detect_nvidia_gpus() -> tuple[str | None, int, int, str | None]:
     """Query ``nvidia-smi`` for CUDA GPUs, returning (name, vram_bytes, count, warning)."""
     nvidia_smi = shutil.which("nvidia-smi")

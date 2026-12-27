@@ -556,12 +556,18 @@ Recommend or apply high-throughput Apple Silicon or Linux settings.
                                 measurement (default: 512).  [x>=32]
 --bench-gen INTEGER RANGE       Maximum output tokens for decode throughput
                                 measurement (default: 64).  [x>=16]
---bench-reps INTEGER RANGE      Requests per trial (default: 1, at least 3 during
-                                verification).  [x>=1]
+--bench-reps INTEGER RANGE      Requests per trial (default: 3 when they are quick
+                                next to loading the model, otherwise 1; at least 3
+                                during verification).  [x>=1]
 --bench-timeout SECONDS         Timeout per benchmark subprocess invocation in seconds
                                 (default: 600).  [x>=30]
 --bench-output PATH             Optional path to write a JSON report of all empirical
                                 benchmark trials.
+--apply-last                    Write the settings from the last verified --bench run
+                                of MODEL (or of every model with --all) without
+                                running the benchmark again.
+--apply-full                    Like --apply-last, but use the last --bench run that
+                                tested every group, even if a partial run came later.
 --apply                         Write recommended settings into config.toml, or into
                                 model sidecar TOML(s) when MODEL or --all is given.
 ```

@@ -37,6 +37,7 @@ DEFAULT_SESSIONS_DIR = Path.home() / ".local" / "share" / "drove" / "sessions"
 DEFAULT_CHAT_HISTORY_FILE = Path.home() / ".local" / "share" / "drove" / "chat-history.json"
 DEFAULT_OBSERVE_DIR = Path.home() / ".local" / "share" / "drove" / "observe"
 DEFAULT_PROMPT_CACHE_DIR = Path.home() / ".local" / "share" / "drove" / "prompt-cache"
+DEFAULT_BENCHMARKS_DIR = Path.home() / ".local" / "share" / "drove" / "benchmarks"
 DEFAULT_SNAPSHOTS_DIR = Path.home() / ".local" / "share" / "drove" / "snapshots"
 DEFAULT_UPDATE_CHECK_FILE = Path.home() / ".local" / "share" / "drove" / "update-check.json"
 
@@ -192,6 +193,8 @@ class Config(BaseSettings):
     prompt_cache_dir: Path = DEFAULT_PROMPT_CACHE_DIR
     prompt_cache_ttl_seconds: int = 3600  # discard cache files older than this; 0 = never expire
     prompt_cache_timeout_seconds: int = 60  # max wait for a single save/restore call
+    # Latest verified `drove tune --bench` result per model, reused by --apply-last.
+    benchmarks_dir: Path = DEFAULT_BENCHMARKS_DIR
     llama_server_host: str = "127.0.0.1"
     tui_theme: str = DEFAULT_TUI_THEME
     tui_completed_hints: list[ChatHint] = []
@@ -259,6 +262,7 @@ class Config(BaseSettings):
         "chat_history_file",
         "observe_dir",
         "prompt_cache_dir",
+        "benchmarks_dir",
         "snapshots_dir",
         "update_check_file",
         mode="before",
@@ -556,6 +560,7 @@ def write_default_config(
         "prompt_cache_dir": str(defaults.prompt_cache_dir),
         "prompt_cache_ttl_seconds": defaults.prompt_cache_ttl_seconds,
         "prompt_cache_timeout_seconds": defaults.prompt_cache_timeout_seconds,
+        "benchmarks_dir": str(defaults.benchmarks_dir),
         "llama_server_host": defaults.llama_server_host,
         "tui_theme": defaults.tui_theme,
         "tui_completed_hints": defaults.tui_completed_hints,

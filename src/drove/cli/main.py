@@ -7,6 +7,7 @@ import logging
 import select
 import shlex
 import sys
+from difflib import get_close_matches
 from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, NoReturn
@@ -99,6 +100,24 @@ class _RootGroup(TyperGroup):
         loaded = group.commands[cmd_name]
         self.commands[cmd_name] = loaded
         return loaded
+
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[str | None, click.Command | None, list[str]]:
+        try:
+            # Typer's own hint only knows commands that are already loaded.
+            return super(TyperGroup, self).resolve_command(ctx, args)
+        except click.UsageError as exc:
+            visible = [
+                name
+                for name in self.list_commands(ctx)
+                if name not in _HIDDEN_SUBCOMMANDS
+                and not (name in self.commands and self.commands[name].hidden)
+            ]
+            if args and (matches := get_close_matches(args[0], visible)):
+                hint = ", ".join(repr(name) for name in matches)
+                exc.message = f"{exc.message.rstrip('.')}. Did you mean {hint}?"
+            raise
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         banner(help_text=True)

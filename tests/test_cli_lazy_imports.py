@@ -6,6 +6,9 @@ import json
 import subprocess
 import sys
 
+import pytest
+from typer.testing import CliRunner
+
 _EAGER_FORBIDDEN = (
     "drove.bench",
     "drove.cli.doctor",
@@ -38,3 +41,24 @@ def test_cli_main_import_stays_lazy() -> None:
         timeout=15,
     )
     assert json.loads(result.stdout) == []
+
+
+@pytest.mark.parametrize(
+    ("typo", "expected"),
+    [("modls", "models"), ("docter", "doctor"), ("sesions", "sessions"), ("confg", "config")],
+)
+def test_mistyped_command_suggests_lazy_and_eager_commands(typo: str, expected: str) -> None:
+    from drove.cli.main import app
+
+    result = CliRunner().invoke(app, [typo], env={"COLUMNS": "200"})
+    assert result.exit_code == 2
+    assert result.output.count("Did you mean") == 1
+    assert f"'{expected}'" in result.output
+
+
+def test_mistyped_command_does_not_suggest_hidden_commands() -> None:
+    from drove.cli.main import app
+
+    result = CliRunner().invoke(app, ["serv"], env={"COLUMNS": "200"})
+    assert "'server'" in result.output
+    assert "'serve'" not in result.output

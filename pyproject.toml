@@ -1,6 +1,6 @@
 [project]
 name = "drove"
-version = "0.63.0"
+version = "0.64.0"
 description = "llama.cpp server manager and proxy"
 readme = "README.md"
 authors = [

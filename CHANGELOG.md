@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.64.0 (2026-12-27)
+
 ### Added
 
 - Added release notes to [`drove upgrade`](docs/commands/upgrade.md#after-installation)

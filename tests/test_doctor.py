@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -1075,6 +1076,141 @@ def test_host_tune_rejects_workload_without_model(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["-c", str(path), "tune", "--profile", "coding", "--apply"])
     assert result.exit_code == 1
     assert "--profile requires" in result.output and not path.exists()
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_tune_explains_missing_benchmark_target_and_simulated_memory_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned: bool
+) -> None:
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _: pytest.fail("probed host"))
+    cfg = tmp_path / "config.toml"
+    args = ["-c", str(cfg), "tune", "--memory", "48gb", "--bench"]
+    if pinned:
+        args.extend(["--fix", "ctx_size=98000"])
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    message, hint = result.stderr.split("Next: ")
+    message = " ".join(message.split())
+    assert "--bench requires a MODEL or --all" in message
+    assert "--memory" in message and "live hardware" in message
+    assert "models list" in hint
+    if pinned:
+        assert "tune MODEL --bench --fix ctx_size=98000" in hint
+        assert "tune MODEL --memory 48gb --fix ctx_size=98000" in hint
+    else:
+        assert "tune MODEL --bench" in hint
+        assert "tune --memory 48gb" in hint
+        assert "--fix" not in hint
+    assert not cfg.exists()
+
+
+@pytest.mark.parametrize("target", ["org/qwen:Q4_K_M", "--all"])
+def test_tune_implicit_benchmark_rejects_simulation_without_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _: pytest.fail("probed host"))
+    cfg = tmp_path / "test config.toml"
+    report = tmp_path / "bench.json"
+    result = CliRunner().invoke(
+        app,
+        [
+            "-c",
+            str(cfg),
+            "tune",
+            target,
+            "--vram",
+            "0",
+            "--bench-output",
+            str(report),
+            "--fix",
+            "ctx_size=98000",
+            "--apply",
+        ],
+        env={"DROVE_MODELS_DIR": None, "DROVE_BENCHMARKS_DIR": None},
+    )
+    assert result.exit_code == 1
+    message, hint = result.stderr.split("Next: ")
+    assert "live hardware" in " ".join(message.split()) and "--vram" in message
+    assert "requires a MODEL" not in message
+    prefix = ["drove", "--config", str(cfg), "tune", target]
+    assert [shlex.split(line) for line in hint.splitlines() if line.startswith("  ")] == [
+        [*prefix, "--bench", "--fix", "ctx_size=98000"],
+        [*prefix, "--vram", "0", "--fix", "ctx_size=98000"],
+    ]
+    assert not cfg.exists() and not report.exists()
+
+
+def test_tune_missing_model_keeps_benchmark_options_and_pins() -> None:
+    result = CliRunner().invoke(
+        app,
+        ["tune", "--bench-vars", "threads", "--bench-wait", "30", "-F", "ctx_size", "-F", "poll=0"],
+        env={"COLUMNS": "40"},
+    )
+    assert result.exit_code == 1
+    assert "--bench requires a MODEL or --all" in " ".join(result.stderr.split())
+    assert (
+        "tune MODEL --bench --fix ctx_size --fix poll=0 --bench-wait 30 --bench-vars threads"
+        in result.stderr
+    )
+    assert "Preview settings" not in result.stderr
+
+
+def test_tune_fix_without_benchmark_still_needs_a_model(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.toml"
+    result = CliRunner().invoke(
+        app, ["-c", str(cfg), "tune", "--bench-wait", "0", "-F", "ctx_size=98000"]
+    )
+    assert result.exit_code == 1
+    assert "--fix" in result.stderr and "MODEL or --all" in result.stderr
+    assert "tune MODEL --fix ctx_size=98000" in result.stderr
+    assert "--bench" not in result.stderr
+    assert not cfg.exists()
+
+
+@pytest.mark.parametrize("name", ["--apply", "--all", "--bench-output=report.json"])
+def test_tune_retry_never_turns_a_model_name_into_an_option(name: str) -> None:
+    result = CliRunner().invoke(app, ["tune", "--memory", "48gb", "--bench", "--", name])
+    assert result.exit_code == 1
+    message, hint = result.stderr.split("Next: ")
+    assert "Invalid model name" in message
+    assert "models list" in hint and name not in hint
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "expected"),
+    [
+        ("--fix", "ctx_size=", "Missing value"),
+        ("--bench-vars", "unknown", "Unknown benchmark"),
+        ("--memory", "0", "greater than zero"),
+        ("--vram", "1abc", "Invalid size"),
+    ],
+)
+def test_tune_missing_model_does_not_repeat_invalid_options(
+    flag: str, value: str, expected: str
+) -> None:
+    result = CliRunner().invoke(app, ["tune", "--bench", flag, value])
+    assert result.exit_code == 1
+    message, hint = result.stderr.split("Next: ")
+    assert expected in message
+    assert value not in hint.split()
+
+
+def test_tune_benchmark_hint_separates_host_settings_and_keeps_native_platform(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    result = CliRunner().invoke(
+        app, ["tune", "--bench", "--platform", "linux", "--keep-loaded", "--memory", "48gb"]
+    )
+    assert result.exit_code == 1
+    message, hint = result.stderr.split("Next: ")
+    assert "--memory" in message and "--keep-loaded" in message
+    assert "--platform" not in message
+    benchmark, preview = [line for line in hint.splitlines() if " tune " in line]
+    assert "--platform linux" in benchmark and "--keep-loaded" not in benchmark
+    assert "--memory 48gb" in preview and "--keep-loaded" in preview
+    assert "--bench" not in preview and "MODEL" not in preview
 
 
 def test_tune_all_previews_and_applies_across_gguf_and_mlx_models(

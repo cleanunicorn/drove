@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from drove.chat_http import chat_http_options
 from drove.config import Config
 from drove.integrations import describe_model
 from drove.model_store import ModelStore
@@ -134,7 +135,12 @@ def _read_response(response: httpx.Response) -> list[ChatModel]:
 def fetch_models(base_url: str, api_key: str | None) -> list[ChatModel]:
     try:
         return _read_response(
-            httpx.get(f"{base_url}/v1/models", headers=_headers(api_key), timeout=5.0)
+            httpx.get(
+                f"{base_url}/v1/models",
+                headers=_headers(api_key),
+                timeout=5.0,
+                **chat_http_options(base_url),
+            )
         )
     except httpx.HTTPError as exc:
         raise CatalogError(
@@ -144,7 +150,7 @@ def fetch_models(base_url: str, api_key: str | None) -> list[ChatModel]:
 
 async def fetch_models_async(base_url: str, api_key: str | None) -> list[ChatModel]:
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=5.0, **chat_http_options(base_url)) as client:
             response = await client.get(f"{base_url}/v1/models", headers=_headers(api_key))
             return _read_response(response)
     except httpx.HTTPError as exc:

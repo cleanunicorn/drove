@@ -5,19 +5,20 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import platform
 import shlex
 import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
 import typer
 from rich.text import Text
 
 from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
 from drove.cli.logo import banner
-from drove.cli.models import _drove_command, complete_model_name
+from drove.cli.models import _drove_command, _valid_name, complete_model_name
 from drove.cli.output import (
     console,
     error,
@@ -1637,12 +1638,74 @@ def _benchmark_command(ctx: typer.Context) -> str:
     return command
 
 
+def _tune_usage_error(ctx: typer.Context, *, benchmark: bool, host_os: str) -> NoReturn:
+    """Suggest a benchmark and a plan without --apply or --bench-output."""
+    opts = ctx.params
+    # A positional name supplied after '--' could become a flag in the example.
+    if opts["model"] is not None:
+        _valid_name(opts["model"])
+    target = "--all" if opts["all_models"] else opts["model"]
+    command = _benchmark_command(ctx)
+    problems = []
+    steps = []
+    if target is None:
+        option = "--bench" if benchmark else "--fix" if opts["fix"] else "--profile"
+        problems.append(f"{option} requires a MODEL or --all.")
+        kind = "GGUF model" if benchmark else "model"
+        steps.append(f"Replace MODEL with a {kind} name or use --all.\n  {command} models list")
+    if opts["keep_loaded"]:
+        problems.append("Use --keep-loaded separately for host settings.")
+
+    common = []
+    hardware: dict[str, str] = {}
+    target_platform = opts["target_platform"]
+    if target_platform == {"Darwin": "macos", "Linux": "linux"}.get(host_os):
+        common.extend(["--platform", target_platform])
+    elif target_platform != "auto":
+        hardware["--platform"] = target_platform
+    for key in ("memory", "vram"):
+        if opts[key] is not None:
+            hardware[f"--{key}"] = opts[key]
+    if opts["wired_limit_mb"] is not None and (
+        target_platform == "macos" or (target_platform == "auto" and opts["vram"] is None)
+    ):
+        hardware["--wired-limit-mb"] = str(opts["wired_limit_mb"])
+
+    if opts["workload"]:
+        common.extend(["--profile", opts["workload"]])
+    for pin in opts["fix"]:
+        common.extend(["--fix", pin])
+    if opts["kv_quant"]:
+        common.append("--kv-quant")
+    if opts["perf_cores"] is not None:
+        common.extend(["--perf-cores", str(opts["perf_cores"])])
+
+    if benchmark:
+        if hardware:
+            problems.append(f"Omit {', '.join(hardware)} because --bench measures live hardware.")
+        args = [target or "MODEL", "--bench", *common]
+        for key in ("wait", "vars", "prompt", "gen", "reps", "timeout"):
+            if value := opts[f"bench_{key}"]:
+                args.extend([f"--bench-{key}", str(value)])
+        steps.append(f"Benchmark on this host\n  {command} tune {shlex.join(args)}")
+    if not benchmark or hardware or opts["keep_loaded"]:
+        plan = [target or "MODEL"] if target or opts["fix"] or opts["workload"] else []
+        if not plan and opts["keep_loaded"]:
+            plan.append("--keep-loaded")
+        for flag, value in hardware.items():
+            plan.extend([flag, value])
+        plan.extend(common)
+        steps.append(f"Preview settings\n  {command} tune {shlex.join(plan)}")
+    error(" ".join(problems), next_step="\n".join(steps))
+    raise typer.Exit(1)
+
+
 def tune(
     ctx: typer.Context,
     model: Annotated[
         str | None,
         typer.Argument(
-            help="Optional downloaded model name to tune per-model sidecar settings for.",
+            help="Downloaded model name from 'drove models list'. Omit for host defaults.",
             autocompletion=complete_model_name,
         ),
     ] = None,
@@ -1651,8 +1714,8 @@ def tune(
         typer.Option(
             "--memory",
             help=(
-                "Target system/unified RAM size (e.g. '128GiB'). Keeps the detected OS; "
-                "add --platform macos to plan an Apple Silicon profile from another host."
+                "Simulate system or unified RAM (e.g. '128GiB') for planning. "
+                "Keeps the detected OS. Incompatible with --bench."
             ),
         ),
     ] = None,
@@ -1660,12 +1723,14 @@ def tune(
         str | None,
         typer.Option(
             "--vram",
-            help="Target discrete GPU VRAM size on Linux (e.g. '24GiB', '48GiB').",
+            help="Simulate discrete GPU VRAM on Linux (e.g. '24GiB'). Incompatible with --bench.",
         ),
     ] = None,
     workload: Annotated[
         Workload | None,
-        typer.Option("--profile", help="Model workload. Defaults to the saved profile or auto."),
+        typer.Option(
+            "--profile", help="Workload for MODEL or --all. Defaults to the saved profile or auto."
+        ),
     ] = None,
     target_platform: Annotated[
         Literal["auto", "macos", "linux"],
@@ -1718,8 +1783,8 @@ def tune(
             "--fix",
             "-F",
             help=(
-                "Keep model parameter(s) fixed during tuning and benchmarking "
-                "(e.g. --fix ctx_size or --fix ctx_size=65536; repeatable)."
+                "Pin a parameter for MODEL or --all during tuning or benchmarking. "
+                "Repeat for more keys (e.g. --fix ctx_size or --fix ctx_size=65536)."
             ),
         ),
     ] = None,
@@ -1728,8 +1793,8 @@ def tune(
         typer.Option(
             "--bench",
             help=(
-                "Benchmark GGUF model parameters directly on llama-server using a "
-                "harness-shaped prompt to find faster, VRAM-safe settings."
+                "Benchmark a GGUF MODEL or --all with llama-server on this host. "
+                "Omit simulated hardware options such as --memory."
             ),
         ),
     ] = False,
@@ -1829,9 +1894,6 @@ def tune(
     """Recommend or apply high-throughput Apple Silicon or Linux settings."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
-    if workload is not None and model is None and not all_models:
-        error("--profile requires a MODEL or --all.", next_step="drove tune --all --profile coding")
-        raise typer.Exit(1)
     if model is not None and all_models:
         error(
             "Pass either a single MODEL or --all, not both.",
@@ -1845,12 +1907,6 @@ def tune(
             next_step="Run it separately: drove tune --keep-loaded --apply",
         )
         raise typer.Exit(1)
-    if fix and model is None and not all_models:
-        error(
-            "--fix pins per-model parameters and requires a MODEL or --all.",
-            next_step="Example: drove tune <model> --fix ctx_size=65536",
-        )
-        raise typer.Exit(1)
     bench_enabled = (
         bench
         or bench_wait > 0
@@ -1861,12 +1917,6 @@ def tune(
         or bench_reps is not None
         or bench_timeout is not None
     )
-    if bench_enabled and model is None and not all_models:
-        error(
-            "--bench requires a MODEL or --all.",
-            next_step="Example: drove tune <model> --bench --fix ctx_size=65536",
-        )
-        raise typer.Exit(1)
 
     if apply_last or apply_full:
         flag_name = "--apply-full" if apply_full else "--apply-last"
@@ -1948,10 +1998,8 @@ def tune(
                 for arg in (flag, str(value))
             ),
         )
-    banner()
-    detected = detect_hardware(diagnostic_binary(conf))
 
-    target_bytes = detected.total_memory_bytes
+    target_bytes = None
     if memory is not None:
         try:
             target_bytes = parse_size(memory)
@@ -1962,13 +2010,26 @@ def tune(
             error("--memory must be greater than zero.", next_step="Example: --memory 128GiB")
             raise typer.Exit(1)
 
-    target_vram = detected.gpu_vram_bytes
+    target_vram = None
     if vram is not None:
         try:
             target_vram = parse_size(vram)
         except ValueError as exc:
             error(str(exc), next_step="Example: drove tune --vram 24GiB")
             raise typer.Exit(1) from None
+
+    # Validate retry arguments before probing GPUs or starting llama-server.
+    needs_model = bench_enabled or bool(fix) or workload is not None
+    simulated_memory = memory is not None or vram is not None
+    if (needs_model and model is None and not all_models) or (bench_enabled and simulated_memory):
+        _tune_usage_error(ctx, benchmark=bench_enabled, host_os=platform.system())
+
+    banner()
+    detected = detect_hardware(diagnostic_binary(conf))
+    if target_bytes is None:
+        target_bytes = detected.total_memory_bytes
+    if target_vram is None:
+        target_vram = detected.gpu_vram_bytes
 
     # Pick OS/arch profile:
     # - explicit --platform wins
@@ -1991,19 +2052,9 @@ def tune(
         warning("--wired-limit-mb only applies to macOS profiles; ignoring it.")
         wired_limit_mb = None
 
-    simulated = (
-        os_name != detected.os_name
-        or memory is not None
-        or vram is not None
-        or wired_limit_mb is not None
-    )
-    if bench_opts is not None and bench_opts.enabled and simulated:
-        error(
-            "--bench measures live hardware and cannot be combined with simulated "
-            "--memory, --vram, --platform, or --wired-limit-mb overrides.",
-            next_step="Remove simulated hardware flags to benchmark this host.",
-        )
-        raise typer.Exit(1)
+    simulated = os_name != detected.os_name or simulated_memory or wired_limit_mb is not None
+    if bench_enabled and simulated:
+        _tune_usage_error(ctx, benchmark=True, host_os=detected.os_name)
     gpu_backend: GpuBackend | None
     if os_name == "Darwin" and arch == "arm64":
         gpu_backend = "metal"

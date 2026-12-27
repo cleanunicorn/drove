@@ -305,6 +305,117 @@ func TestApprovalDoesNotInterceptDraft(t *testing.T) {
 	}
 }
 
+func projectFrame() Frame {
+	f := chatFrame()
+	f.Entries = []Entry{}
+	f.Dialog = &Dialog{Kind: "project", ID: "project-1", Inline: true, Title: "Load project instructions?", Rows: []Choice{
+		{Key: "y", ID: "load-once", Label: "y·load"}, {Key: "n", ID: "skip-once", Label: "n·skip"},
+		{Key: "a", ID: "load-always", Label: "a·always here"}, {Key: "x", ID: "skip-always", Label: "x·never here"},
+	}}
+	return f
+}
+
+func TestProjectPromptDoesNotInterceptDraft(t *testing.T) {
+	m, out := editorClient()
+	m.composer.SetText("ple")
+	f := projectFrame()
+	m.apply(f)
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Tab to review project instructions") || !strings.Contains(view, "Esc to skip") {
+		t.Fatal(view)
+	}
+	m.Update(runeKey("a"))
+	m.Update(pasteText("se "))
+	for _, r := range "explain why" {
+		m.Update(runeKey(string(r)))
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if out.Len() != 0 || m.composer.Text() != "please explain why" {
+		t.Fatalf("draft %q, action %s", m.composer.Text(), out)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.apply(f) // A status update must preserve deliberate focus.
+	m.Update(runeKey("a"))
+	if a := readAction(t, out, "answer"); a.ID != f.Dialog.ID || a.Value != "load-always" {
+		t.Fatal(a)
+	}
+}
+
+func TestProjectPromptRequiresReview(t *testing.T) {
+	for _, timing := range []string{"recent edit", "pending submit", "after submit", "pending paste", "restored draft", "palette shortcut"} {
+		t.Run(timing, func(t *testing.T) {
+			m, out := editorClient()
+			f := projectFrame()
+			want := "xa"
+			switch timing {
+			case "recent edit":
+				m.Update(runeKey("z"))
+				m.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+			case "pending submit", "after submit":
+				m.Update(runeKey("/new"))
+				m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+				submit := readAction(t, out, "submit")
+				if timing == "after submit" {
+					m.apply(Frame{Version: protocolVersion, Events: []Action{{Kind: "submitted", ID: submit.ID}}})
+					f.Events = []Action{{Kind: "reset"}}
+				}
+			case "pending paste":
+				m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
+				m.Update(tea.KeyMsg{Type: tea.KeyTab})
+				want = "exa"
+			case "restored draft":
+				m.apply(f)
+				f.Events = []Action{{Kind: "draft", Value: "e"}}
+				want = "exa"
+			case "palette shortcut":
+				m.apply(f)
+				m.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+			}
+			m.apply(f)
+			m.Update(runeKey("x"))
+			if timing == "pending paste" {
+				m.Update(pasted("e"))
+			}
+			m.Update(runeKey("a"))
+			if out.Len() != 0 || m.composer.Text() != want {
+				t.Fatalf("draft %q, action %s", m.composer.Text(), out)
+			}
+			m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			if a := readAction(t, out, "answer"); a.ID != f.Dialog.ID || a.Value != "" {
+				t.Fatal(a)
+			}
+		})
+	}
+}
+
+func TestProjectPromptExplicitChoices(t *testing.T) {
+	f := projectFrame()
+	for _, row := range f.Dialog.Rows {
+		m, out := editorClient()
+		m.apply(f)
+		m.Update(runeKey(row.Key))
+		if out.Len() != 0 || m.composer.Text() != row.Key {
+			t.Fatalf("startup key %q, draft %q, action %s", row.Key, m.composer.Text(), out)
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		m.Update(runeKey(row.Key))
+		if a := readAction(t, out, "answer"); a.ID != f.Dialog.ID || a.Value != row.ID {
+			t.Fatal(row, a)
+		}
+	}
+	m, out := editorClient()
+	m.composer.SetText("draft")
+	m.apply(f)
+	for y, line := range strings.Split(ansi.Strip(m.View()), "\n") {
+		if before, _, ok := strings.Cut(line, "y·load"); ok {
+			m.Update(tea.MouseMsg{X: ansi.StringWidth(before), Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+			break
+		}
+	}
+	if a := readAction(t, out, "answer"); a.Value != "load-once" || m.composer.Text() != "draft" {
+		t.Fatal(a, m.composer.Text())
+	}
+}
+
 func TestNarrowAndShortScreen(t *testing.T) {
 	m := &client{width: 48, height: 20}
 	f := chatFrame()

@@ -64,6 +64,7 @@ and honor environment proxy settings for remote endpoints.
 
 Inside chat, see [slash commands](./commands/chat.md#chat-controls),
 [keyboard controls and settings](./commands/chat-controls.md),
+[project instruction prompts](./commands/chat-controls.md#project-context),
 [automatic compaction and overflow recovery](./commands/chat-controls.md#automatic-compaction),
 [rewinding turns](./commands/chat-tools.md#undo-file-changes-undo-and-diff),
 [tool approvals](./commands/chat-tools.md#tool-approvals),

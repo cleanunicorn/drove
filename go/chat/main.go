@@ -91,6 +91,10 @@ func (m *client) toast(s string) tea.Cmd {
 	return tea.Tick(4*time.Second, func(time.Time) tea.Msg { return dismissToast(id) })
 }
 
+func (d *Dialog) isPermissionPrompt() bool {
+	return d != nil && (d.Kind == "approval" || d.Kind == "project")
+}
+
 func (m *client) apply(f Frame) tea.Cmd {
 	if f.Version != protocolVersion || f.Start < 0 || f.Start > len(m.entries) {
 		m.err = errors.New("incompatible terminal protocol")
@@ -105,9 +109,12 @@ func (m *client) apply(f Frame) tea.Cmd {
 	}
 	away := m.terminalID != ""
 	dialogChanged := (f.Dialog == nil) != (m.frame.Dialog == nil) || (f.Dialog != nil && m.frame.Dialog.ID != f.Dialog.ID)
-	approval := f.Dialog != nil && f.Dialog.Kind == "approval"
+	permission := f.Dialog.isPermissionPrompt()
 	if dialogChanged {
-		m.reviewRequired = approval && (m.composer.Text() != "" || time.Since(m.lastEdit) < 400*time.Millisecond ||
+		// Project prompts can arrive before the first keystroke at startup
+		// or after /new. An empty composer doesn't imply a deliberate choice.
+		m.reviewRequired = permission && (f.Dialog.Kind == "project" ||
+			m.composer.Text() != "" || time.Since(m.lastEdit) < 400*time.Millisecond ||
 			m.transcript.Capturing() || m.menu.current() != nil || m.frame.Dialog != nil || m.paste.active())
 		if f.Dialog != nil {
 			m.menu = launcher{}
@@ -192,7 +199,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 				e.Value += "\n" + draft
 			}
 			m.composer.SetText(e.Value)
-			m.reviewRequired = approval
+			m.reviewRequired = permission
 			m.transcript.Blur()
 		case "focus":
 			if !m.transcript.Capturing() {
@@ -219,7 +226,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 	}
 	// Enter clears the editor before Python accepts or restores the draft.
 	// A prompt arriving in that gap must not capture the next typed letter.
-	if dialogChanged && approval && m.submitting != "" {
+	if dialogChanged && permission && m.submitting != "" {
 		m.reviewRequired = true
 	}
 	m.dashboard.Observe(f)
@@ -227,7 +234,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 	if f.Follow {
 		m.transcript.Follow()
 	}
-	if approval && (away || m.terminalID != "") {
+	if permission && (away || m.terminalID != "") {
 		// The user has not seen this prompt. Do not let the first letter they
 		// type after returning answer it.
 		m.reviewRequired = true
@@ -367,9 +374,9 @@ func (m *client) key(k tea.KeyMsg) Action {
 	if k.Type == tea.KeyCtrlQ || (k.Type == tea.KeyCtrlC && (m.frame.Dialog == nil || m.frame.Dialog.Inline)) {
 		return Action{Kind: "quit"}
 	}
-	// An approval can arrive just before the palette shortcut. Keep the
-	// search keystrokes out of the approval until the user tabs to it.
-	if k.Type == tea.KeyCtrlP && m.frame.Dialog != nil && m.frame.Dialog.Kind == "approval" {
+	// A prompt can arrive just before the palette shortcut. Keep search
+	// keystrokes in the composer until the user tabs to the prompt.
+	if k.Type == tea.KeyCtrlP && m.frame.Dialog.isPermissionPrompt() {
 		m.reviewRequired = true
 		return Action{}
 	}

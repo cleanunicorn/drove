@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Security
+
+- Required **Tab** before keyboard choices in [chat project prompts](docs/commands/chat-controls.md#project-context)
+  so typing a draft cannot accidentally save a folder preference.
+
 ## v0.64.7 (2026-12-27)
 
 ### Security

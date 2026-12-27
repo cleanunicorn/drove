@@ -10,6 +10,14 @@
 - Updated the chat, server status and request browser screenshots to show
   the current terminal interfaces with sample data.
 
+## v0.64.4 (2026-12-27)
+
+### Security
+
+- Prevented other local users from briefly reading API keys while
+  [`drove integrate`](docs/commands/integrate.md#files-drove-changes) backed up
+  agent configs.
+
 ## v0.64.3 (2026-12-27)
 
 ### Fixed

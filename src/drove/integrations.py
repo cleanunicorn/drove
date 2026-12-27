@@ -15,13 +15,12 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from drove.atomic_write import stage_text
+from drove.atomic_write import stage_text, write_bytes_atomic
 from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, BACKEND_TTS, detect_backend
 from drove.config import Config
 from drove.gguf import read_model_metadata
@@ -374,9 +373,7 @@ def _stage(target: Path, text: str) -> Path:
 
 def _backup(path: Path, target: Path) -> Path:
     backup = path.with_name(path.name + ".bak")
-    if backup.is_symlink():
-        backup.unlink()  # never write through a link at the backup name
-    shutil.copy2(target, backup)
+    write_bytes_atomic(backup, target.read_bytes())
     return backup
 
 
@@ -386,8 +383,8 @@ def write_configs(changes: list[tuple[Path, dict[str, Any]]]) -> list[Path]:
     Each file is staged beside its target first, so a failure while writing
     (say, pi's ``settings.json`` after its ``models.json``) leaves every
     original in place. A config that is a symlink (into a dotfiles repo, say)
-    stays a symlink: its target is updated. Previous contents are kept as
-    ``<file>.bak``. Returns the backup paths.
+    stays a symlink and its target is updated. Previous contents are kept in
+    a private ``<file>.bak`` beside the config path. Returns the backup paths.
     """
     staged: list[tuple[Path, Path, Path]] = []  # (path, real target, temp file)
     replaced: list[tuple[Path, Path | None]] = []  # (real target, backup)
@@ -429,7 +426,7 @@ def _roll_back(replaced: list[tuple[Path, Path | None]], temps: list[Path]) -> l
             if backup is None:
                 target.unlink(missing_ok=True)
             else:
-                restore = _stage(target, backup.read_text(encoding="utf-8"))
+                restore = _stage(target, backup.read_text(encoding="utf-8", newline=""))
                 temps.append(restore)
                 os.replace(restore, target)
         except OSError:

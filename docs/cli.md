@@ -57,7 +57,7 @@ and honor environment proxy settings for remote endpoints.
 | --- | --- |
 | [`drove chat`](./commands/chat.md) | Start or resume a terminal conversation or [run a single task with `-p`](./commands/chat.md#headless-chat). |
 | [`drove sessions export`](./commands/sessions.md#drove-sessions-export) | Write a saved chat, including compacted turns, to Markdown or HTML. |
-| [`drove integrate`](./commands/integrate.md) | Register models in pi, opencode or Kilo Code, or [register the ACP agent in bb](./commands/integrate.md#drove-integrate-bb). |
+| [`drove integrate`](./commands/integrate.md) | Register models in pi, opencode or Kilo Code with [private config backups](./commands/integrate.md#files-drove-changes), or [register the ACP agent in bb](./commands/integrate.md#drove-integrate-bb). |
 | [`drove acp`](./commands/acp.md) | Run Drove as an Agent Client Protocol agent over standard input and output. |
 
 <a name="interactive-shell"></a>

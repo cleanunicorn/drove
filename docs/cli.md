@@ -50,6 +50,8 @@ requires a GGUF `MODEL` or `--all` and uses this machine's hardware.
 ## Chat and agents
 
 Use [`drove sessions`](./commands/sessions.md) to work with saved chats.
+Chat and ACP [connect directly to loopback endpoints](./commands/chat.md#endpoint-connections)
+and honor environment proxy settings for remote endpoints.
 
 | Command | What it does |
 | --- | --- |

@@ -1143,7 +1143,7 @@ class ServerManager:
         base = f"http://{self._config.llama_server_host}:{inst.port}"
         timeout = self._config.startup_timeout_seconds
         deadline = time.monotonic() + timeout
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             while time.monotonic() < deadline:
                 if not inst.is_running:
                     # Give the stderr reader a moment to finish draining
@@ -1723,7 +1723,7 @@ class ServerManager:
         base = f"http://{self._config.llama_server_host}:{inst.port}"
         try:
             async with httpx.AsyncClient(
-                timeout=self._config.prompt_cache_timeout_seconds
+                timeout=self._config.prompt_cache_timeout_seconds, trust_env=False
             ) as client:
                 resp = await client.get(f"{base}/slots")
                 resp.raise_for_status()
@@ -1779,7 +1779,7 @@ class ServerManager:
         base = f"http://{self._config.llama_server_host}:{inst.port}"
         try:
             async with httpx.AsyncClient(
-                timeout=self._config.prompt_cache_timeout_seconds
+                timeout=self._config.prompt_cache_timeout_seconds, trust_env=False
             ) as client:
                 for path in files:
                     match = _PROMPT_CACHE_FILE_RE.match(path.name)

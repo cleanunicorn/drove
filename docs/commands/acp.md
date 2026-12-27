@@ -13,6 +13,8 @@ drove acp [--plan] [--accept-edits] [--dangerously-skip-permissions]
 ## Connect a client
 
 Start [the server](./server.md) with at least one chat model available.
+ACP uses [chat's connection rules](./chat.md#endpoint-connections) for model
+discovery and replies, connecting directly to loopback endpoints.
 
 ```bash
 drove serve --host 127.0.0.1

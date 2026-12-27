@@ -148,7 +148,8 @@ def create_app(
     app.state.stats = stats
     app.state.observe_writer = observe_writer
 
-    client = httpx.AsyncClient(timeout=300.0)
+    # This client only forwards to workers started by ServerManager on this machine.
+    client = httpx.AsyncClient(timeout=300.0, trust_env=False)
     app.state.client = client  # kept here so lifespan can close it
 
     @app.get("/health")

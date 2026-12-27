@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from drove.chat_http import chat_http_options
 from drove.compaction import RESTATED, outgoing_messages
 from drove.tools import TOOL_DEFINITIONS
 
@@ -202,7 +203,7 @@ async def stream_chat_events(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     factory = client_factory or httpx.AsyncClient
-    async with factory(timeout=300.0) as client:
+    async with factory(timeout=300.0, **chat_http_options(base_url)) as client:
         async with client.stream(
             "POST",
             f"{base_url}/v1/chat/completions",

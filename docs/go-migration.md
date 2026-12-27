@@ -35,14 +35,23 @@ sources locally with **Go 1.25 or newer**:
   available, or an official SHA-256-verified archive from `go.dev` installed
   under `~/.local/share/drove/go` with symlinks in `~/.local/bin`) and then
   builds the chat client.
-- To install or upgrade Go separately at any time, run `make install-go` (use
-  `GO_FORCE=1` to upgrade an existing Go 1.25+ install) or install from
-  [go.dev/dl](https://go.dev/dl/).
 - For non-interactive installs, pass `DROVE_INSTALL_GO=1` to install Go
   automatically or `DROVE_INSTALL_GO=0` to skip it.
 - [Headless chat](./commands/chat.md#headless-chat) (`drove chat -p`), `drove serve`,
   `drove observe web`, and `drove models download` do not require a local Go
   compiler.
+
+### Install Go separately
+
+Run `make install-go` from the checkout or install Go from
+[go.dev/dl](https://go.dev/dl/). If Go 1.25+ is already available, the
+installer leaves it in place. Use `make install-go GO_FORCE=1` to upgrade it.
+
+`make install-go` tries Drove's Python first, then `python3` on your `PATH`,
+then `uv` if neither interpreter is available. Only archive installs require
+Python's `tarfile.data_filter`, included in Python 3.12 and later. If the
+filter is missing, the installer stops before downloading from go.dev.
+Run `make install` first to use Drove's Python 3.14.
 
 ## Upgrade an existing installation
 

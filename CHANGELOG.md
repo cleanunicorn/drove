@@ -10,6 +10,12 @@
 - Updated the chat, server status and request browser screenshots to show
   the current terminal interfaces with sample data.
 
+### Fixed
+
+- Fixed [`make install-go`](docs/go-migration.md#install-go-separately) on
+  Python 3.12 and 3.13 and prevented archive downloads when Python's standard
+  tar data filter was unavailable.
+
 ## v0.64.5 (2026-12-27)
 
 ### Fixed

@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import sys
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -669,6 +671,7 @@ def test_cli_tune_bench_aborts_without_writing_when_unverified(
     monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: _moe_profile())
     monkeypatch.setattr("drove.cli.doctor.uses_sliding_window_attention", lambda *_a, **_kw: False)
 
+    monkeypatch.delenv("DROVE_BENCHMARKS_DIR")  # nothing verified, so nothing is saved
     monkeypatch.setenv("COLUMNS", "80")
     report = tmp_path / "report.json"
     result = _RUNNER.invoke(
@@ -943,3 +946,229 @@ def test_live_server_tool_grammar_and_parallel_slots() -> None:
         assert not result.error, result.error
         assert result.prompt_n == pytest.approx(target, abs=4)
         assert result.predicted_n and result.predicted_n >= 16
+
+
+def test_losing_request_budget_never_cuts_a_winning_trial() -> None:
+    for workload in ("auto", "chat", "coding", "throughput"):
+        for n_prompt, n_gen in ((512, 64), (4096, 16), (32, 512)):
+            for best_pp, best_tg in ((100.0, 50.0), (5000.0, 10.0), (50.0, 200.0)):
+                best = score_throughput(best_pp, best_tg, workload)
+                budget = bench_mod.losing_request_seconds(best, workload, n_prompt, n_gen)
+                assert budget is not None
+                for pp, tg in ((20.0, 400.0), (9000.0, 5.0), (120.0, 60.0), (100.0, 49.0)):
+                    # Tool grammars can end generation before the requested tokens.
+                    for generated in (16, n_gen):
+                        if n_prompt / pp + generated / tg >= budget:
+                            assert score_throughput(pp, tg, workload) < best
+    assert bench_mod.losing_request_seconds(0.0, "auto", 512, 64) is None
+
+
+def test_server_runner_stops_a_request_that_already_lost(tmp_path: Path) -> None:
+    server = tmp_path / "slow_server.py"
+    server.write_text(
+        """
+import json, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def reply(self, result):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(result).encode())
+    def do_GET(self):
+        self.reply({"default_generation_settings": {"n_ctx": 1024}})
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/apply-template":
+            self.reply({"prompt": data["messages"][1]["content"]})
+        elif self.path == "/tokenize":
+            self.reply({"tokens": [0] * len(data["content"])})
+        else:
+            time.sleep(60)
+
+HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+"""
+    )
+    start = time.monotonic()
+    result = _default_server_runner(
+        [sys.executable, str(server), "--port", "0"], 512, 16, 1, 30.0, request_budget=0.3
+    )
+    assert result.stopped_early
+    assert result.error and "slower than the best trial" in result.error
+    assert time.monotonic() - start < 15
+
+
+def test_early_stops_are_losses_and_never_apply_to_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budgets: list[tuple[str | None, int | None, float | None]] = []
+
+    def runner(
+        cmd: list[str],
+        n_prompt: int,
+        n_gen: int,
+        reps: int | None,
+        timeout: float,
+        *,
+        request_budget: float | None = None,
+    ) -> ServerTrialResult:
+        size = _flag_value(cmd, "--moe-cache-mib")
+        budgets.append((size, reps, request_budget))
+        if size != "4096":
+            assert request_budget is not None
+            return ServerTrialResult(0, 0, "stopped", stopped_early=True)
+        return ServerTrialResult(200, 40)
+
+    monkeypatch.setattr(bench_mod, "_default_server_runner", runner)
+    report = benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
+        profile=_moe_profile(has_ple=False),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"cpu_moe": True, "moe_cache_mib": 4096, "ctx_size": 8192},
+        llama_server_bin="server",
+        groups=("moe_cache",),
+        fixed_keys={"moe_cache_cpu_share", "n_cpu_moe"},
+        runner=None,
+    )
+    assert report.verified and report.changed_settings == {}
+    assert report.completed_groups == ("moe_cache",)
+    assert budgets[0] == ("4096", None, None)  # Nothing to beat yet.
+    assert budgets[-1] == ("4096", 3, None)  # Verification always runs in full.
+    # One step up and one step down, instead of every size.
+    assert len(budgets) == 4
+
+
+def test_climb_walks_outward_until_each_direction_drops() -> None:
+    tried: list[int] = []
+
+    def improves(value: int) -> bool:
+        tried.append(value)
+        return value == 4
+
+    bench_mod._climb([1, 2, 3, 4, 5, 6], 3, improves)
+    assert tried == [4, 5, 2]
+
+
+@pytest.mark.parametrize(
+    ("free", "backend", "largest"),
+    [(700, "cuda", 4608), (None, "cuda", 5120), (700, "rocm", 5120)],
+)
+def test_cache_sizes_beyond_free_vram_are_not_launched(
+    tmp_path: Path, free: int | None, backend: Any, largest: int
+) -> None:
+    sizes: list[int] = []
+
+    def runner(cmd: list[str], *_: Any) -> ServerTrialResult:
+        size = int(_flag_value(cmd, "--moe-cache-mib") or 0)
+        sizes.append(size)
+        if size > 4608:
+            return ServerTrialResult(0, 0, "it ran out of memory while loading")
+        left = None if free is None else free - (size - 4096)
+        return ServerTrialResult(200, size / 100, free_vram_mib=left)
+
+    report = benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
+        profile=_moe_profile(has_ple=False),
+        # nvidia-smi says nothing about the VRAM of another vendor's GPU.
+        hw=replace(_linux_rtx_hw(vram_gib=12.0), gpu_backend=backend),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"cpu_moe": True, "moe_cache_mib": 4096, "ctx_size": 8192},
+        llama_server_bin="server",
+        groups=("moe_cache",),
+        fixed_keys={"moe_cache_cpu_share", "n_cpu_moe"},
+        runner=runner,
+    )
+    assert report.changed_settings == {"moe_cache_mib": 4608}
+    assert max(sizes) == largest
+    assert any("moe_cache_mib=5120 and larger" in n for n in report.notes) == (largest == 4608)
+
+
+def _timed_server(tmp_path: Path, delay: float, rates: list[float]) -> list[str]:
+    """A server whose Nth request takes *delay* seconds and reports the Nth rate."""
+    server = tmp_path / "timed_server.py"
+    server.write_text(
+        f"""
+import json, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+rates = {rates!r}
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def reply(self, result):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(result).encode())
+    def do_GET(self):
+        self.reply({{"default_generation_settings": {{"n_ctx": 1024}}}})
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/apply-template":
+            self.reply({{"prompt": data["messages"][1]["content"]}})
+        elif self.path == "/tokenize":
+            self.reply({{"tokens": [0] * len(data["content"])}})
+        else:
+            time.sleep({delay})
+            self.reply({{"timings": {{"prompt_per_second": rates.pop(0) * 1e4,
+                "predicted_per_second": 1e4, "prompt_n": 100, "predicted_n": 16}}}})
+
+HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+"""
+    )
+    return [sys.executable, str(server), "--port", "0"]
+
+
+@pytest.mark.parametrize(("delay", "requests"), [(0.05, 3), (3.1, 1)])
+def test_runner_repeats_requests_only_while_they_are_cheap(
+    tmp_path: Path, delay: float, requests: int
+) -> None:
+    result = _default_server_runner(
+        _timed_server(tmp_path, delay, [1.0, 9.0, 2.0]), 512, 16, None, 30.0
+    )
+    assert result.error is None
+    assert len(result.samples) == requests
+    # The outlier does not decide the result.
+    assert result.pp_tps == (2e4 if requests == 3 else 1e4)
+    assert delay * 0.9 < result.overhead_seconds < delay + 2
+
+
+def test_later_trials_reuse_the_request_count_and_compare_the_slowest_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[int | None, float | None]] = []
+
+    def runner(
+        cmd: list[str],
+        n_prompt: int,
+        n_gen: int,
+        reps: int | None,
+        timeout: float,
+        *,
+        request_budget: float | None = None,
+    ) -> ServerTrialResult:
+        calls.append((reps, request_budget))
+        samples = ((100.0, 20.0), (200.0, 40.0), (200.0, 40.0))
+        return ServerTrialResult(200, 40, samples=samples, overhead_seconds=2.0)
+
+    monkeypatch.setattr(bench_mod, "_default_server_runner", runner)
+    benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
+        profile=_moe_profile(),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"batch_size": 2048, "ubatch_size": 512, "ctx_size": 8192},
+        llama_server_bin="server",
+        groups=("batch",),
+    )
+    assert calls[0] == (None, None)
+    assert calls[1][0] == 3
+    slowest = score_throughput(100, 20, "coding")
+    assert calls[1][1] == bench_mod.losing_request_seconds(slowest, "coding", 512, 64, 2.0)

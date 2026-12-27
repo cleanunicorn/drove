@@ -219,6 +219,9 @@ drove tune qwen4 --platform macos --memory 128GiB
 
 # Benchmark candidate parameters empirically while keeping ctx_size fixed
 drove tune qwen4 --bench --fix ctx_size=65536 --apply
+
+# Apply the last benchmark if you ran it without --apply
+drove tune qwen4 --apply-last
 ```
 
 For GGUF and Apple Silicon MLX models, the plan includes `ctx_size` when the

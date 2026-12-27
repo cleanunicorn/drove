@@ -75,6 +75,7 @@ from drove.workload import recommend_workload, workload_context
 
 if TYPE_CHECKING:
     from drove.bench import BenchReport
+    from drove.bench_results import SavedBenchmark
     from drove.cli.bench import BenchOptions as _BenchOptions
 
 
@@ -698,6 +699,21 @@ def _selected_device_sizes(totals: dict[str, int], device: str | None) -> tuple[
     return tuple(totals[name] for name in names)
 
 
+def _draft_model_path(
+    conf: Config, primary: Path, effective: dict[str, Any], raw_overrides: dict[str, Any]
+) -> Path | None:
+    """Locate the configured draft model, or None when it cannot be resolved."""
+    ref = effective.get("model_draft")
+    # Raw flags go straight to llama-server. Relative raw paths are
+    # process-relative and cannot be resolved as model store names.
+    if not ref or ("model_draft" in raw_overrides and not Path(ref).is_absolute()):
+        return None
+    try:
+        return resolve_draft_model(conf.models_dir, primary, ref)
+    except OSError, ValueError:
+        return None
+
+
 def _tune_model(
     conf: Config,
     hw: HardwareProfile,
@@ -737,10 +753,28 @@ def _tune_model(
             )
             raise typer.Exit(1) from None
 
+    bench_enabled = bench_opts is not None and bench_opts.enabled
+    saved: SavedBenchmark | None = None
+    if bench_opts is not None and bench_opts.apply_last:
+        from drove.bench import parse_fixed_params
+        from drove.cli.bench import load_saved_result, local_time
+
+        saved = load_saved_result(conf, model_name, bench_opts)
+        info(f"Using the benchmark of '{saved.model}' saved on {local_time(saved)}.")
+        # Rebuild the plan the benchmark started from, then overlay its results.
+        kv_quant = saved.kv_quant
+        workload = saved.report.workload
+        fixed_keys, fixed_values = parse_fixed_params(saved.fix)
+        if saved.perf_cores is not None:
+            hw = replace(hw, perf_cores=saved.perf_cores)
+    host_hw = hw
+    if saved is not None and not saved.evidence.hardware_changes(hw):
+        # Small drifts in reported memory must not change the recommendations.
+        hw = saved.evidence.hardware
+
     locked = set(fixed_keys or ())
     pinned = dict(fixed_values or {})
     locked.update(pinned.keys())
-    bench_enabled = bench_opts is not None and bench_opts.enabled
 
     if backend == BACKEND_CLEF:
         if bench_enabled:
@@ -1098,13 +1132,11 @@ def _tune_model(
     if size_context and vram is None and device != "none" and effective.get("n_gpu_layers") != 0:
         notes.append("Skipping ctx_size because GPU placement could not be determined.")
     draft = None
-    if size_context and (ref := effective.get("model_draft")):
+    draft_path = _draft_model_path(conf, primary, effective, raw_overrides)
+    if size_context and effective.get("model_draft"):
         try:
-            # Raw flags go straight to llama-server. Relative raw paths are
-            # process-relative and cannot be resolved as model store names.
-            if "model_draft" not in raw_overrides or Path(ref).is_absolute():
-                path = resolve_draft_model(conf.models_dir, primary, ref)
-                draft = inspect_gguf_model(path, models_dir=conf.models_dir)
+            if draft_path is not None:
+                draft = inspect_gguf_model(draft_path, models_dir=conf.models_dir)
         except OSError, ValueError:
             pass
         if draft is None:
@@ -1120,6 +1152,7 @@ def _tune_model(
         simulated=simulated,
         devices_mib=devices,
         draft=draft,
+        lock_weights=saved.lock_weights if saved is not None else None,
     )
     # When the model fits on a later target, release a tuner-selected --fit
     # along with its margins so the fixed context can take over again.
@@ -1144,8 +1177,10 @@ def _tune_model(
         cleared_reasons[key] = "Remove previous tuning so inherited or runtime settings apply"
 
     bench_report: BenchReport | None = None
-    if bench_enabled:
-        assert bench_opts is not None
+    saved_name: str | None = None
+    if bench_opts is not None and (bench_enabled or saved is not None):
+        from drove.bench_results import Evidence
+
         b_opts = bench_opts
         resolved_server = shutil.which(selected) or (
             selected if Path(selected).expanduser().is_file() else None
@@ -1156,7 +1191,7 @@ def _tune_model(
                 next_step="Install llama.cpp (make install-llama) or configure llama_server_bin.",
             )
             raise typer.Exit(1)
-        if b_opts.wait_seconds:
+        if bench_enabled and b_opts.wait_seconds:
             from drove.cli.bench import wait_for_idle_server as _wait_for_idle_server
 
             _wait_for_idle_server(conf, b_opts.wait_seconds)
@@ -1186,6 +1221,41 @@ def _tune_model(
         # can include credentials and are never forwarded to the benchmark runner.
         bench_baseline.pop("extra_args", None)
         bench_locked = locked | raw_overrides.keys() | (host_explicit.keys() - sidecar_dict.keys())
+        # Captured before measuring, so files replaced during the run count as changed.
+        evidence: Evidence | OSError
+        try:
+            evidence = Evidence.capture(
+                primary,
+                [p for p in (mmproj_path, *ple_paths, draft_path) if p is not None],
+                resolved_server,
+                host_hw,
+            )
+        except OSError as exc:
+            evidence = exc
+    if bench_opts is not None and saved is not None:
+        from drove.bench_results import portable_settings
+        from drove.cli.bench import note_full_result, refuse_stale_result
+
+        if isinstance(evidence, OSError):
+            stale = [f"its files cannot be read ({evidence})"]
+        else:
+            stale = saved.evidence.changes(evidence)
+        if not stale:
+            if saved.winners_in(current_cfg):
+                hint(
+                    console(),
+                    f"Already applied; {config_path_for_model(primary)} has the settings "
+                    "this benchmark selected.",
+                )
+                return False
+            portable = portable_settings(bench_baseline, primary, conf.models_dir)
+            if keys := saved.changed_baseline(portable, bench_locked):
+                stale = [f"the model's effective settings changed ({', '.join(keys)})"]
+        if stale:
+            refuse_stale_result(saved, stale, bench_opts.drove_command)
+        note_full_result(saved, current_cfg)
+        bench_report = saved.report
+    elif bench_opts is not None and bench_enabled:
         # Tokenizing each rendered prompt can generate many HTTP requests per trial.
         http_logger = logging.getLogger("httpx")
         saved_level = http_logger.level
@@ -1240,6 +1310,20 @@ def _tune_model(
                 next_step=next_step,
             )
             raise typer.Exit(1)
+        from drove.cli.bench import save_verified_result
+
+        saved_name = save_verified_result(
+            conf,
+            model_name,
+            primary,
+            b_opts,
+            bench_report,
+            evidence,
+            current=current_cfg,
+            kv_quant=kv_quant,
+            lock_weights=bool({"mlock", "load_mode"} & plan.settings.keys()),
+        )
+    if bench_report is not None:
         notes.extend(bench_report.notes)
         for bkey, bval in bench_report.changed_settings.items():
             rec_settings[bkey] = bval
@@ -1404,7 +1488,10 @@ def _tune_model(
             hint(out, "No model-specific changes needed for this hardware profile.")
         return False
     if not apply:
-        hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
+        if bench_opts is not None and saved_name is not None:
+            bench_opts.pending.append(saved_name)
+        else:
+            hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
         return True
 
     updates: dict[str, Any] = {key: None for key in cleared_reasons}
@@ -1428,6 +1515,16 @@ def _tune_model(
         next_step=f"Inspect with drove models config {model_name}.",
     )
     return True
+
+
+def _has_saved_benchmark(conf: Config, name: str, *, full: bool) -> bool:
+    from drove.bench_results import load_result
+
+    try:
+        saved = load_result(conf.benchmarks_dir, name)
+    except OSError, ValueError:
+        return True  # Let the model's own turn explain what is wrong with it.
+    return saved is not None and (not full or saved.is_full or saved.full is not None)
 
 
 def _tune_all_models(
@@ -1456,6 +1553,8 @@ def _tune_all_models(
     changed = 0
     skipped_audio = 0
     failures = 0
+    unsaved = 0
+    apply_last = bench_opts is not None and bench_opts.apply_last
     device_cache: dict[str, dict[str, int]] = {}
     for entry in entries:
         try:
@@ -1468,6 +1567,13 @@ def _tune_all_models(
             continue
         if backend not in (BACKEND_LLAMA, BACKEND_MLX, BACKEND_CLEF):
             skipped_audio += 1
+            continue
+        if (
+            bench_opts is not None
+            and apply_last
+            and not _has_saved_benchmark(conf, entry.name, full=bench_opts.apply_full)
+        ):
+            unsaved += 1
             continue
         tunable += 1
         try:
@@ -1490,6 +1596,12 @@ def _tune_all_models(
         except typer.Exit:
             failures += 1
 
+    if bench_opts is not None and apply_last and tunable == 0 and failures == 0:
+        error(
+            "No saved benchmarks for the installed models.",
+            next_step=f"Run one first:\n  {bench_opts.drove_command} tune --all --bench",
+        )
+        raise typer.Exit(1)
     if tunable == 0 and failures == 0:
         warning("No GGUF or MLX models found to tune.")
         return
@@ -1497,7 +1609,9 @@ def _tune_all_models(
     verb = "Updated" if apply else "Recommended updates for"
     extra = f" ({skipped_audio} speech model(s) skipped)" if skipped_audio else ""
     hint(out, f"{verb} {changed} of {tunable} tunable model(s){extra}.")
-    if changed and not apply:
+    if unsaved:
+        hint(out, f"Skipped {unsaved} model(s) without a saved benchmark.")
+    if changed and not apply and not (bench_opts is not None and bench_opts.pending):
         hint(out, "Repeat the command with --apply to write all model settings.")
     if failures:
         error(
@@ -1512,9 +1626,14 @@ def _benchmark_command(ctx: typer.Context) -> str:
     config_path: Path = ctx.obj["config_path"]
     explicit_config = ctx.obj.get("config_file") is not None or os.environ.get("DROVE_CONFIG")
     command = _drove_command(config_path.absolute() if explicit_config else None)
-    models_dir: Path = ctx.obj["config"].models_dir
-    if not models_dir.is_absolute() or any(key.upper() == "DROVE_MODELS_DIR" for key in os.environ):
-        command = f"DROVE_MODELS_DIR={shlex.quote(str(models_dir.absolute()))} {command}"
+    conf: Config = ctx.obj["config"]
+    environment = {key.upper() for key in os.environ}
+    for variable, path in (
+        ("DROVE_BENCHMARKS_DIR", conf.benchmarks_dir),
+        ("DROVE_MODELS_DIR", conf.models_dir),
+    ):
+        if not path.is_absolute() or variable in environment:
+            command = f"{variable}={shlex.quote(str(path.absolute()))} {command}"
     return command
 
 
@@ -1654,7 +1773,10 @@ def tune(
         typer.Option(
             "--bench-reps",
             min=1,
-            help="Requests per trial (default: 1, at least 3 during verification).",
+            help=(
+                "Requests per trial (default: 3 when they are quick next to loading the "
+                "model, otherwise 1; at least 3 during verification)."
+            ),
         ),
     ] = None,
     bench_timeout: Annotated[
@@ -1673,6 +1795,26 @@ def tune(
             help="Optional path to write a JSON report of all empirical benchmark trials.",
         ),
     ] = None,
+    apply_last: Annotated[
+        bool,
+        typer.Option(
+            "--apply-last",
+            help=(
+                "Write the settings from the last verified --bench run of MODEL (or of every "
+                "model with --all) without running the benchmark again."
+            ),
+        ),
+    ] = False,
+    apply_full: Annotated[
+        bool,
+        typer.Option(
+            "--apply-full",
+            help=(
+                "Like --apply-last, but use the last --bench run that tested every group, "
+                "even if a partial run came later."
+            ),
+        ),
+    ] = False,
     apply: Annotated[
         bool,
         typer.Option(
@@ -1726,10 +1868,45 @@ def tune(
         )
         raise typer.Exit(1)
 
+    if apply_last or apply_full:
+        flag_name = "--apply-full" if apply_full else "--apply-last"
+        if model is None and not all_models:
+            error(
+                f"{flag_name} requires a MODEL or --all.",
+                next_step=f"Example: drove tune <model> {flag_name}",
+            )
+            raise typer.Exit(1)
+        conflicts = {
+            "--apply-last": apply_last and apply_full,
+            "--bench and its options": bench_enabled,
+            "--profile": workload is not None,
+            "--fix": bool(fix),
+            "--kv-quant": kv_quant,
+            "--perf-cores": perf_cores is not None,
+            "--memory": memory is not None,
+            "--vram": vram is not None,
+            "--platform": target_platform != "auto",
+            "--wired-limit-mb": wired_limit_mb is not None,
+        }
+        if given := [flag for flag, used in conflicts.items() if used]:
+            error(
+                f"{flag_name} reuses the options and hardware of the saved benchmark and "
+                f"cannot be combined with {', '.join(given)}.",
+                next_step=f"Use {flag_name} alone, or run --bench again with the new options.",
+            )
+            raise typer.Exit(1)
+        apply = True
+
     bench_opts: _BenchOptions | None = None
     fixed_keys: set[str] = set()
     fixed_values: dict[str, Any] = {}
-    if bench_enabled or fix or bench_vars is not None:
+    if apply_last or apply_full:
+        from drove.cli.bench import BenchOptions as _BenchOptions
+
+        bench_opts = _BenchOptions(
+            apply_last=True, apply_full=apply_full, drove_command=_benchmark_command(ctx)
+        )
+    elif bench_enabled or fix or bench_vars is not None:
         from drove.bench import BENCH_GROUPS, parse_bench_groups, parse_fixed_params
         from drove.cli.bench import BenchOptions as _BenchOptions
 
@@ -1752,9 +1929,24 @@ def tune(
             groups=parsed_groups,
             n_prompt=512 if bench_prompt is None else bench_prompt,
             n_gen=64 if bench_gen is None else bench_gen,
-            repetitions=1 if bench_reps is None else bench_reps,
+            repetitions=bench_reps,
             timeout_seconds=600.0 if bench_timeout is None else float(bench_timeout),
             drove_command=_benchmark_command(ctx),
+            fix=tuple(fix or ()),
+            perf_cores=perf_cores,
+            arguments=tuple(
+                arg
+                for flag, value in (
+                    ("--bench-wait", bench_wait or None),
+                    ("--bench-vars", bench_vars),
+                    ("--bench-prompt", bench_prompt),
+                    ("--bench-gen", bench_gen),
+                    ("--bench-reps", bench_reps),
+                    ("--bench-timeout", bench_timeout),
+                )
+                if value is not None
+                for arg in (flag, str(value))
+            ),
         )
     banner()
     detected = detect_hardware(diagnostic_binary(conf))
@@ -1856,10 +2048,10 @@ def tune(
                 bench_reports=bench_reports,
             )
         finally:
-            if bench_reports:
-                from drove.cli.bench import write_bench_output as _write_bench_output
+            if bench_opts is not None:
+                from drove.cli.bench import finish_bench
 
-                _write_bench_output(bench_output, bench_reports, multi=True)
+                finish_bench(bench_opts, bench_output, bench_reports, multi=True)
         return
 
     if model is not None:
@@ -1880,10 +2072,10 @@ def tune(
                 bench_reports=bench_reports,
             )
         finally:
-            if bench_reports:
-                from drove.cli.bench import write_bench_output as _write_bench_output
+            if bench_opts is not None:
+                from drove.cli.bench import finish_bench
 
-                _write_bench_output(bench_output, bench_reports, multi=False)
+                finish_bench(bench_opts, bench_output, bench_reports, multi=False)
         return
 
     if not hw.is_tunable:

@@ -82,6 +82,7 @@ not the example budget in the next section.
 | `prompt_cache_dir` | `~/.local/share/drove/prompt-cache` | KV cache storage |
 | `prompt_cache_ttl_seconds` | `3600` | Cache expiry (`0` = never) |
 | `prompt_cache_timeout_seconds` | `60` | Timeout per cache save/restore |
+| `benchmarks_dir` | `~/.local/share/drove/benchmarks` | Latest verified [benchmark result](commands/tune.md#apply-a-saved-result) per model |
 | `allowed_tools` | `[]` | Chat tool grants saved by "Allow Always" (one directory, fetch origin, or exact shell command and working directory each; bare tool names are ignored) — see [Tool approvals](commands/chat-tools.md#tool-approvals) |
 | `tui_theme` | `drove` | Theme for chat, pickers and the observer |
 | `snapshots` | `true` | Detect shell edits across chat clients and save a pre-turn snapshot in the TUI for `/undo` and `/diff` — see [Undo file changes](commands/chat-tools.md#undo-file-changes-undo-and-diff) |

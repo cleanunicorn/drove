@@ -33,7 +33,7 @@ Use model names from `list` in chat and API requests.
 | [`drove models info`](./commands/models.md#drove-models-info) | Inspect one model's source, files, capabilities and overrides. |
 | [`drove models config`](./commands/models.md#drove-models-config) | Trace, change or remove per-model and shared backend settings. |
 | [`drove models delete`](./commands/models.md#drove-models-delete) | Review the files and estimated space, then remove a local model. |
-| [`drove tune`](./commands/tune.md) | Preview or apply settings for the host, one model or all eligible models. Use [`--bench`](./commands/tune.md#benchmark-a-gguf-model) to measure GGUF performance. |
+| [`drove tune`](./commands/tune.md) | Preview or apply settings for the host, one model or all eligible models. Use [`--bench`](./commands/tune.md#benchmark-a-gguf-model) to measure GGUF performance and [`--apply-last`](./commands/tune.md#apply-a-saved-result) to apply the saved result. |
 
 ## Server and request logs
 

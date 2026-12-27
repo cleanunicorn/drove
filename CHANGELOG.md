@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added [`drove tune MODEL --apply-last`](docs/commands/tune.md#apply-a-saved-result)
+  to write the last benchmark's settings without running it again. Every verified
+  `--bench` run is now saved per model in the new `benchmarks_dir`. Results that no
+  longer match the model, `llama-server` build, hardware or settings are refused.
+  A partial run keeps the last full result, which `--apply-full` writes.
+
+### Changed
+
+- Made [`drove tune --bench`](docs/commands/tune.md#how-trials-work) faster. It stops
+  requests that are clearly slower than the best trial, and skips values beyond a
+  clear drop in speed and MoE cache sizes that cannot fit in the free VRAM.
+  Final verification still runs in full.
+- Trials now take the median of three requests by default when those are quick next
+  to loading the model.
+
 ## v0.62.2 (2026-12-27)
 
 ### Changed

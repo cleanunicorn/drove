@@ -18,7 +18,12 @@ import httpx
 import psutil
 
 from drove.gguf import GGUFModelProfile
-from drove.hardware import HardwareProfile, LlamaServerCapabilities, _gguf_kv_bits
+from drove.hardware import (
+    HardwareProfile,
+    LlamaServerCapabilities,
+    _gguf_kv_bits,
+    nvidia_free_vram_mib,
+)
 from drove.llama_args import llama_server_args
 from drove.model_config import (
     _DROVE_ONLY_FIELDS,
@@ -64,6 +69,19 @@ _GROUP_ALIASES: dict[str, str] = {
 
 #: Minimum relative gain required to replace a baseline setting (avoids jitter churn).
 MIN_RELATIVE_GAIN = 0.015
+
+#: Least request time assumed outside the server's own timings (HTTP, templating).
+#: Trials raise it when they measure more.
+_REQUEST_OVERHEAD_SECONDS = 1.0
+
+#: How much slower than the best trial a request must be before it is stopped.
+_STOP_MARGIN = 1.25
+
+#: Requests per trial when repeating them costs little next to loading the model.
+_AUTO_REPETITIONS = 3
+
+#: How often to check whether ``llama-server`` finished loading.
+_HEALTH_POLL_SECONDS = 0.05
 
 #: Realistic coding prompt excerpt used for harness-shaped ``llama-server`` benchmarks.
 _HARNESS_CODE_CONTEXT = """\
@@ -142,6 +160,14 @@ class ServerTrialResult:
     prompt_n: int | None = None
     predicted_n: int | None = None
     startup_failure: StartupDiagnosis | None = None
+    #: The request was abandoned because it could no longer beat the best trial.
+    stopped_early: bool = False
+    #: ``(pp_tps, tg_tps)`` of each request behind the medians above.
+    samples: tuple[tuple[float, float], ...] = ()
+    #: Longest request time the server's own timings did not account for.
+    overhead_seconds: float = 0.0
+    #: VRAM left while the server was still loaded, on single-GPU NVIDIA hosts.
+    free_vram_mib: int | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +186,8 @@ class BenchTrial:
     error: str | None = None
     prompt_n: int | None = None
     predicted_n: int | None = None
+    stopped_early: bool = False
+    samples: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -181,7 +209,12 @@ class BenchStageSummary:
 
     @property
     def compared(self) -> bool:
-        valid = [trial for trial in self.trials if trial.error is None and trial.score > 0]
+        # A trial stopped for being too slow ran, and lost: that is a comparison.
+        valid = [
+            trial
+            for trial in self.trials
+            if trial.stopped_early or (trial.error is None and trial.score > 0)
+        ]
         return any(t.is_baseline for t in valid) and any(not t.is_baseline for t in valid)
 
     @property
@@ -324,6 +357,25 @@ def score_throughput(pp_tps: float, tg_tps: float, workload: Workload = "auto") 
     if turn_seconds <= 0 or not math.isfinite(turn_seconds):
         return 0.0
     return (w_pp + w_tg) / turn_seconds
+
+
+def losing_request_seconds(
+    best_score: float, workload: Workload, n_prompt: int, n_gen: int, overhead: float = 0.0
+) -> float | None:
+    """Return the time after which a request is clearly slower than *best_score*.
+
+    The score divides the workload's tokens by ``w_pp / pp_tps + w_tg / tg_tps``.
+    Each term is the measured phase time scaled by ``weight / measured tokens``,
+    so the elapsed time times the smaller scale never exceeds the scored time.
+    Fewer tokens than requested only raise the scales, which keeps the bound valid.
+    The margin on top keeps noise and *overhead* from stopping a close contender.
+    """
+    if best_score <= 0:
+        return None
+    w_pp, w_tg = workload_turn_weights(workload)
+    scale = min(w_pp / max(1, n_prompt), w_tg / max(16, n_gen))
+    slowest = (w_pp + w_tg) / best_score / scale
+    return slowest * _STOP_MARGIN + max(_REQUEST_OVERHEAD_SECONDS, 2 * overhead)
 
 
 def _all_moe_block_cutoff(profile: GGUFModelProfile) -> int:
@@ -605,15 +657,24 @@ def _default_server_runner(
     cmd: list[str],
     n_prompt: int,
     n_gen: int,
-    repetitions: int,
+    repetitions: int | None,
     timeout_seconds: float,
+    *,
+    request_budget: float | None = None,
 ) -> ServerTrialResult:
-    """Launch ``llama-server``, wait for ``/health``, run harness request(s), and stop."""
+    """Launch ``llama-server``, wait for ``/health``, run harness request(s), and stop.
+
+    With *repetitions* unset, send several requests if the first one is quick
+    next to loading the model. With *request_budget*, a request still running
+    after that many seconds has lost to the best trial, so the server is stopped.
+    """
     port = _allocate_free_port()
     run_cmd = _with_port(cmd, port)
     base_url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + max(10.0, timeout_seconds)
+    started = time.monotonic()
+    deadline = started + max(10.0, timeout_seconds)
     proc: subprocess.Popen[str] | None = None
+    abandoned = False
 
     with tempfile.TemporaryFile() as log_file:
         try:
@@ -636,17 +697,19 @@ def _default_server_runner(
                             break
                     except httpx.HTTPError:
                         pass
-                    time.sleep(0.25)
+                    time.sleep(_HEALTH_POLL_SECONDS)
 
+                load_seconds = time.monotonic() - started
                 # 2. Measure harness-shaped /v1/chat/completions request(s).
                 try:
                     payload = _server_payload(client, deadline, n_prompt, n_gen)
                 except (httpx.HTTPError, ValueError) as exc:
                     return ServerTrialResult(0.0, 0.0, f"Cannot size benchmark prompt: {exc}")
-                pp_samples: list[float] = []
-                tg_samples: list[float] = []
-                reps = max(1, repetitions)
-                for _ in range(reps):
+                samples: list[tuple[float, float]] = []
+                overhead = 0.0
+                reps = repetitions
+                while reps is None or len(samples) < reps:
+                    sent = time.monotonic()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return ServerTrialResult(0.0, 0.0, "llama-server request timed out")
@@ -654,7 +717,21 @@ def _default_server_runner(
                         resp = client.post(
                             f"{base_url}/v1/chat/completions",
                             json=payload,
-                            timeout=remaining,
+                            timeout=min(remaining, request_budget or remaining),
+                        )
+                    except httpx.ReadTimeout as exc:
+                        # The response is not streamed, so the read timeout
+                        # covers the whole request.
+                        if request_budget is None or request_budget >= remaining:
+                            return ServerTrialResult(
+                                0.0, 0.0, f"llama-server request failed: {exc}"
+                            )
+                        abandoned = True
+                        return ServerTrialResult(
+                            0.0,
+                            0.0,
+                            f"stopped after {request_budget:.1f}s: slower than the best trial",
+                            stopped_early=True,
                         )
                     except httpx.HTTPError as exc:
                         return ServerTrialResult(0.0, 0.0, f"llama-server request failed: {exc}")
@@ -680,14 +757,22 @@ def _default_server_runner(
                         return ServerTrialResult(0.0, 0.0, "missing prompt token count")
                     if type(predicted_n) is not int or predicted_n < 16:
                         return ServerTrialResult(0.0, 0.0, "fewer than 16 generated tokens")
-                    pp_samples.append(parsed[0])
-                    tg_samples.append(parsed[1])
+                    samples.append(parsed)
+                    elapsed = time.monotonic() - sent
+                    timed = prompt_n / parsed[0] + predicted_n / parsed[1]
+                    overhead = max(overhead, elapsed - timed)
+                    if reps is None:
+                        cheap = elapsed <= max(3.0, load_seconds / 3)
+                        reps = _AUTO_REPETITIONS if cheap else 1
 
                 return ServerTrialResult(
-                    statistics.median(pp_samples),
-                    statistics.median(tg_samples),
+                    statistics.median(pp for pp, _ in samples),
+                    statistics.median(tg for _, tg in samples),
                     prompt_n=prompt_n,
                     predicted_n=predicted_n,
+                    samples=tuple(samples),
+                    overhead_seconds=overhead,
+                    free_vram_mib=nvidia_free_vram_mib(),
                 )
         except OSError as exc:
             if proc is None:
@@ -701,7 +786,8 @@ def _default_server_runner(
             return ServerTrialResult(0.0, 0.0, str(exc))
         finally:
             if proc is not None and proc.poll() is None:
-                proc.terminate()
+                # An abandoned request can hold up a polite stop, so skip the wait.
+                proc.kill() if abandoned else proc.terminate()
                 try:
                     proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
@@ -872,6 +958,21 @@ def _can_pin_host_weights(
     return can_none, can_dio
 
 
+def _climb[T: (int, float)](values: Iterable[T], current: T, holds_up: Callable[[T], bool]) -> None:
+    """Try ordered *values* outward from *current* until each direction gets worse.
+
+    Every trial reloads the model, and these settings have a single peak in
+    practice, so values beyond a clear drop are not worth a launch.
+    """
+    ordered = sorted(values)
+    above = [v for v in ordered if v > current]
+    below = [v for v in reversed(ordered) if v < current]
+    for direction in (above, below):
+        for value in direction:
+            if not holds_up(value):
+                break
+
+
 def _format_params_label(params: Mapping[str, Any]) -> str:
     if not params:
         return "baseline"
@@ -901,7 +1002,8 @@ class _BenchmarkRun:
     enabled_groups: tuple[str, ...]
     n_prompt: int
     n_gen: int
-    repetitions: int
+    #: Requests per trial; None until the first trial shows how many are cheap.
+    repetitions: int | None
     timeout_seconds: float
     available_ram_bytes: int | None
     runner: ServerRunnerFn | None
@@ -914,6 +1016,8 @@ class _BenchmarkRun:
     reasons: dict[str, str] = field(default_factory=dict)
     verification_failure: StartupDiagnosis | None = None
     _cache: dict[tuple[str, ...], ServerTrialResult] = field(default_factory=dict)
+    _overhead: float = 0.0
+    _budgets: dict[tuple[str, ...], float] = field(default_factory=dict)
 
     @property
     def effective_ctx(self) -> int:
@@ -967,8 +1071,13 @@ class _BenchmarkRun:
         cfg: Mapping[str, Any],
         *,
         verify: bool = False,
+        beat: BenchTrial | None = None,
     ) -> ServerTrialResult:
-        """Reuse identical commands within the sweep, then remeasure finalists."""
+        """Reuse identical commands within the sweep, then remeasure finalists.
+
+        *beat* is the trial a candidate must outperform to matter. Leave it unset
+        when the caller needs the rates of losing trials too.
+        """
         cmd = build_llama_server_command(
             self.llama_server_bin,
             self.model_path,
@@ -981,21 +1090,45 @@ class _BenchmarkRun:
             uses_swa=self.uses_swa,
         )
         cache_key = tuple(cmd)
+        repetitions = max(3, self.repetitions or 0) if verify else self.repetitions
+        budget = None
+        if beat is not None:
+            # First requests are often slower, so compare with the slowest one.
+            rates = beat.samples or ((beat.pp_tps, beat.tg_tps),)
+            slowest = min(score_throughput(pp, tg, self.workload) for pp, tg in rates)
+            budget = losing_request_seconds(
+                slowest, self.workload, self.n_prompt, self.n_gen, self._overhead
+            )
         if not verify and cache_key in self._cache:
-            return self._cache[cache_key]
+            cached = self._cache[cache_key]
+            # A stopped trial only proves it loses to an equal or better score.
+            if not cached.stopped_early or (
+                budget is not None and budget <= self._budgets[cache_key]
+            ):
+                return cached
 
-        repetitions = max(3, self.repetitions) if verify else self.repetitions
         if self.runner is None:
             result = _default_server_runner(
-                cmd, self.n_prompt, self.n_gen, repetitions, self.timeout_seconds
+                cmd,
+                self.n_prompt,
+                self.n_gen,
+                repetitions,
+                self.timeout_seconds,
+                request_budget=budget,
             )
         else:
             payload = build_harness_benchmark_payload(
                 n_prompt=self.n_prompt, n_gen=self.n_gen, ctx_size=self.effective_ctx
             )
-            result = self.runner(cmd, payload, repetitions, self.timeout_seconds)
+            result = self.runner(cmd, payload, repetitions or 1, self.timeout_seconds)
+        self._overhead = max(self._overhead, result.overhead_seconds)
+        if self.repetitions is None and result.samples:
+            # Medians are only comparable over the same number of requests.
+            self.repetitions = len(result.samples)
         if not verify:
             self._cache[cache_key] = result
+            if budget is not None:
+                self._budgets[cache_key] = budget
         return result
 
 
@@ -1033,7 +1166,7 @@ def _sweep_moe(run: _BenchmarkRun) -> None:
     best_cut = base_cut
 
     for idx, cut in enumerate(ordered):
-        res = run.server_point(_cfg_for_cut(cut))
+        res = run.server_point(_cfg_for_cut(cut), beat=trials[winner_idx] if trials else None)
         sc = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
         trials.append(
             BenchTrial(
@@ -1048,12 +1181,14 @@ def _sweep_moe(run: _BenchmarkRun) -> None:
                 error=res.error,
                 prompt_n=res.prompt_n,
                 predicted_n=res.predicted_n,
+                stopped_early=res.stopped_early,
+                samples=res.samples,
             )
         )
         if idx == 0 and res.error is not None:
             run.skip_sweep(trials[0])
             return
-        if res.error is not None and cut < base_cut:
+        if res.error is not None and not res.stopped_early and cut < base_cut:
             # Fewer CPU-offloaded blocks require more VRAM; smaller cutoffs will also OOM.
             break
         if sc > trials[winner_idx].score * (1.0 + MIN_RELATIVE_GAIN):
@@ -1155,7 +1290,7 @@ def _sweep_load(run: _BenchmarkRun) -> None:
             cand["lazy_mode"] = combo[1]
         if combo[2] is False or "repack" in run.working:
             cand["repack"] = combo[2]
-        res = run.server_point(cand)
+        res = run.server_point(cand, beat=trials[winner_idx] if trials else None)
         sc = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
         trials.append(
             BenchTrial(
@@ -1170,6 +1305,8 @@ def _sweep_load(run: _BenchmarkRun) -> None:
                 error=res.error,
                 prompt_n=res.prompt_n,
                 predicted_n=res.predicted_n,
+                stopped_early=res.stopped_early,
+                samples=res.samples,
             )
         )
         if idx == 0 and res.error is not None:
@@ -1288,7 +1425,7 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
             "cache_type_v": kv[1],
             "flash_attn": kv[2],
         }
-        res = run.server_point(cand)
+        res = run.server_point(cand, beat=trials[winner_idx] if trials else None)
         sc = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
         trials.append(
             BenchTrial(
@@ -1303,6 +1440,8 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
                 error=res.error,
                 prompt_n=res.prompt_n,
                 predicted_n=res.predicted_n,
+                stopped_early=res.stopped_early,
+                samples=res.samples,
             )
         )
         if idx == 0 and res.error is not None:
@@ -1361,13 +1500,15 @@ class _ScoredSweep:
     trials: list[BenchTrial] = field(default_factory=list)
     winner: int = 0
 
-    def measure(self, **changes: Any) -> BenchTrial:
+    def measure(self, *, full: bool = False, **changes: Any) -> BenchTrial:
+        """Run one candidate. *full* keeps the rates of trials that cannot win."""
         params = {k: self.run.working[k] for k in self.keys if k in self.run.working}
         params.update({k: v for k, v in changes.items() if k not in self.run.locked})
         for trial in self.trials:
             if trial.params == params:
                 return trial
-        res = self.run.server_point({**self.run.working, **params})
+        beat = self.best if self.trials and not full else None
+        res = self.run.server_point({**self.run.working, **params}, beat=beat)
         score = (
             score_throughput(res.pp_tps, res.tg_tps, self.run.workload) if not res.error else 0.0
         )
@@ -1383,6 +1524,8 @@ class _ScoredSweep:
             error=res.error,
             prompt_n=res.prompt_n,
             predicted_n=res.predicted_n,
+            stopped_early=res.stopped_early,
+            samples=res.samples,
         )
         self.trials.append(trial)
         # Apply the noise threshold once against the baseline. After that, rank
@@ -1390,6 +1533,11 @@ class _ScoredSweep:
         if score > self.trials[0].score * (1 + MIN_RELATIVE_GAIN) and score > self.best.score:
             self.winner = len(self.trials) - 1
         return trial
+
+    def holds_up(self, **changes: Any) -> bool:
+        """Measure one candidate and tell whether it stays within noise of the best."""
+        best = self.best.score
+        return self.measure(**changes).score >= best * (1 - MIN_RELATIVE_GAIN)
 
     @property
     def best(self) -> BenchTrial:
@@ -1441,13 +1589,17 @@ def _sweep_batch(run: _BenchmarkRun) -> None:
         run.skip_sweep(baseline)
         return
     if "ubatch_size" not in run.locked:
-        for ub in ub_pool:
-            if ub <= cur_b and ub != cur_ub:
-                sweep.measure(ubatch_size=ub)
+        _climb(
+            [ub for ub in ub_pool if ub <= cur_b],
+            cur_ub,
+            lambda ub: sweep.holds_up(ubatch_size=ub),
+        )
     if "batch_size" not in run.locked:
-        for b in b_pool:
-            if cur_ub <= b <= max_b and b != cur_b:
-                sweep.measure(batch_size=b)
+        _climb(
+            [b for b in b_pool if cur_ub <= b <= max_b],
+            cur_b,
+            lambda b: sweep.holds_up(batch_size=b),
+        )
     sweep.finish()
 
 
@@ -1466,8 +1618,21 @@ def _sweep_threads(run: _BenchmarkRun) -> None:
     if not {"threads", "threads_batch"} <= run.locked:
         counts = sorted({cur_tb, *_candidate_thread_counts(run.hw, cur_t)})
         run.notify(f"Benchmarking thread counts ({', '.join(map(str, counts))}) ...")
-        for nt in counts:
-            sweep.measure(threads=nt, threads_batch=nt)
+        # Prefill and decode can peak at different counts, so keep going while
+        # either rate holds up. *full* because the split below needs both rates.
+        peak = {"pp": baseline.pp_tps, "tg": baseline.tg_tps}
+
+        def try_count(nt: int) -> bool:
+            trial = sweep.measure(full=True, threads=nt, threads_batch=nt)
+            floor = 1 - MIN_RELATIVE_GAIN
+            useful = trial.pp_tps >= peak["pp"] * floor or trial.tg_tps >= peak["tg"] * floor
+            peak["pp"] = max(peak["pp"], trial.pp_tps)
+            peak["tg"] = max(peak["tg"], trial.tg_tps)
+            return useful
+
+        if cur_tb != cur_t:
+            try_count(cur_t)
+        _climb(counts, cur_t, try_count)
         # Separate prefill and decode peaks suggest a split to try. Only a
         # measured pair can win, including when one of the counts is fixed.
         if not {"threads", "threads_batch"} & run.locked:
@@ -1484,9 +1649,11 @@ def _sweep_threads(run: _BenchmarkRun) -> None:
     if "poll" not in run.locked:
         run.notify("Benchmarking thread polling ...")
         counts_best = sweep.best.params
-        for poll in (0, 50, 100):
-            if poll != counts_best.get("poll", 50):
-                sweep.measure(**{**counts_best, "poll": poll})
+        _climb(
+            (0, 50, 100),
+            int(counts_best.get("poll", 50)),
+            lambda poll: sweep.holds_up(**{**counts_best, "poll": poll}),
+        )
 
     if not {"cpu_mask", "cpu_strict"} & run.locked:
         best = sweep.best.params
@@ -1537,11 +1704,13 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
     trials: list[BenchTrial] = []
     best = dict(run.working)
     winner = 0
+    # Cache size and free VRAM of the latest trial that ran with a cache.
+    room: tuple[int, int] | None = None
 
     def measure(cfg: dict[str, Any]) -> bool:
-        nonlocal best, winner
+        nonlocal best, winner, room
         params = {k: cfg[k] for k in _CACHE_KEYS if k in cfg}
-        res = run.server_point(cfg)
+        res = run.server_point(cfg, beat=trials[winner] if trials else None)
         score = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
         trials.append(
             BenchTrial(
@@ -1555,13 +1724,26 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
                 error=res.error,
                 prompt_n=res.prompt_n,
                 predicted_n=res.predicted_n,
+                stopped_early=res.stopped_early,
+                samples=res.samples,
                 is_baseline=len(trials) == 0,
             )
         )
+        if (
+            res.free_vram_mib is not None
+            and run.hw.gpu_backend == "cuda"
+            and cfg.get("moe_cache_mib")
+        ):
+            room = (int(cfg["moe_cache_mib"]), res.free_vram_mib)
         if score > trials[winner].score * (1 + MIN_RELATIVE_GAIN):
             winner = len(trials) - 1
             best = cfg
-        return res.error is None
+        return res.error is None or res.stopped_early
+
+    def holds_up(cfg: dict[str, Any]) -> bool:
+        previous = trials[winner].score
+        measure(cfg)
+        return trials[-1].score >= previous * (1 - MIN_RELATIVE_GAIN)
 
     if not measure(best):
         run.skip_sweep(trials[0])
@@ -1573,12 +1755,29 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
     current = int(cache_cfg.get("moe_cache_mib") or 0)
     if "moe_cache_mib" not in run.locked:
         sizes = _candidate_moe_cache_mibs(run.hw, run.profile, cache_cfg, run.effective_ctx)
-        for size in sizes:
-            if size > current and not measure({**cache_cfg, "moe_cache_mib": size}):
+        for size in (s for s in sizes if s > current):
+            if room is not None and size - room[0] > room[1]:
+                run.notes.append(
+                    f"Skipped moe_cache_mib={size} and larger: only {room[1]} MiB of VRAM "
+                    f"was free at moe_cache_mib={room[0]}."
+                )
+                break
+            previous = trials[winner].score
+            if not measure({**cache_cfg, "moe_cache_mib": size}):
                 break  # Larger allocations will also exceed VRAM.
-        for size in reversed(sizes):
-            if size < current:
-                measure({**cache_cfg, "moe_cache_mib": size})
+            # A drop only says something about the size when the best trial also
+            # uses a cache: a small cache can lose where a large one wins.
+            if current and not partial and trials[-1].score < previous * (1 - MIN_RELATIVE_GAIN):
+                break
+        # A smaller cache only helps when a larger one does not.
+        if int(best.get("moe_cache_mib") or 0) <= current:
+            for size in reversed(sizes):
+                if (
+                    size < current
+                    and not holds_up({**cache_cfg, "moe_cache_mib": size})
+                    and not partial
+                ):
+                    break
     if partial and current:
         measure(cache_cfg)
 
@@ -1589,10 +1788,10 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
         and best.get("moe_cache_mib")
     ):
         current_share = float(best.get("moe_cache_cpu_share") or 0)
-        for share in (0.0, 0.25, 0.5, 0.75):
-            if math.isclose(share, current_share, abs_tol=1e-3):
-                continue
-            candidate = {**best, "moe_cache_cpu_share": share}
+        share_cfg = dict(best)
+
+        def try_share(share: float) -> bool:
+            candidate = {**share_cfg, "moe_cache_cpu_share": share}
             limit = (run.hw.logical_cpus or 0) - 2
             if (
                 share > 0
@@ -1601,7 +1800,9 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
                 and 0 < limit < int(candidate.get("threads") or 0)
             ):
                 candidate["threads"] = limit
-            measure(candidate)
+            return holds_up(candidate)
+
+        _climb((0.0, 0.25, 0.5, 0.75), current_share, try_share)
 
     if not partial and run.defer_moe_to_cache and run.can_change_offload:
         cuts = _candidate_ncmoe_cutoffs(run.hw, run.profile, best, run.effective_ctx)
@@ -1721,7 +1922,7 @@ def benchmark_model_settings(
     groups: Iterable[str] = BENCH_GROUPS,
     n_prompt: int = 512,
     n_gen: int = 64,
-    repetitions: int = 1,
+    repetitions: int | None = None,
     timeout_seconds: float = 600.0,
     available_ram_bytes: int | None = None,
     runner: ServerRunnerFn | None = None,

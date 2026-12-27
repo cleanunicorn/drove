@@ -42,6 +42,8 @@ def _config_in_tmp(
     monkeypatch.setenv("DROVE_NO_PREBUILT_BINARIES", "1")
     monkeypatch.setenv("DROVE_CONFIG", str(config))
     monkeypatch.setitem(Config.model_config, "toml_file", str(config))
+    # Tests pass their own config files, so only the environment keeps results out of $HOME.
+    monkeypatch.setenv("DROVE_BENCHMARKS_DIR", str(config.parent / "benchmarks"))
 
 
 @pytest.fixture(autouse=True)

@@ -16,6 +16,9 @@ import struct
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
+
+from drove.gguf_blood import HEADER_CACHE_SIZE, GGUFHeader, read_header
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +159,17 @@ class _Cursor:
         raise _MalformedGGUF(f"unsupported value type {value_type}")
 
 
+def _read_header(
+    source: BinaryIO, buf: mmap.mmap, *, window_only: bool = False, cache_header: bool = True
+) -> GGUFHeader:
+    cur, tensors = _open_header(buf)
+    count = cur.u64()
+    header = read_header(source, tensor_count=tensors, kv_count=count, cache_result=cache_header)
+    if header is not None:
+        return header
+    return _python_header(cur, tensors, count, window_only=window_only)
+
+
 def uses_sliding_window_attention(model_path: Path) -> bool | None:
     """Return whether a GGUF model uses sliding-window attention.
 
@@ -166,7 +180,7 @@ def uses_sliding_window_attention(model_path: Path) -> bool | None:
     try:
         with model_path.open("rb") as f:
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
-                return _scan_for_sliding_window(buf)
+                return _read_header(f, buf, window_only=True).sliding_window
     except (OSError, ValueError, _MalformedGGUF) as e:
         logger.debug("Could not read GGUF metadata from %s: %s", model_path, e)
         return None
@@ -185,20 +199,34 @@ def _open_header(buf: mmap.mmap | bytes) -> tuple[_Cursor, int]:
     return cur, tensor_count
 
 
-def _scan_for_sliding_window(buf: mmap.mmap | bytes) -> bool | None:
-    cur, _ = _open_header(buf)
-    kv_count = cur.u64()
-
-    for _ in range(kv_count):
-        key = cur.string()
-        value_type = cur.u32()
-        if key.endswith(_SLIDING_WINDOW_SUFFIX):
-            window = cur.read_int(value_type)
-            # A declared window of 0 means the architecture has the key but
-            # keeps full attention.
-            return bool(window)
-        cur.skip_value(value_type)
-    return False
+def _python_header(cur: _Cursor, tensors: int, count: int, *, window_only: bool) -> GGUFHeader:
+    """Compatibility path for unavailable helpers and unsupported metadata."""
+    strings: dict[str, str] = {}
+    integers: dict[str, int] = {}
+    window = None
+    for _ in range(count):
+        key, kind = cur.string(), cur.u32()
+        if window is None and key.endswith(_SLIDING_WINDOW_SUFFIX):
+            window = bool(cur.read_int(kind))
+            if window_only:
+                # The answer is usable even if a later record is truncated.
+                break
+        elif not window_only and key in _METADATA_STRING_KEYS and kind == _TYPE_STRING:
+            strings[key] = cur.string()
+        elif not window_only and (key.endswith(_ARCH_INT_SUFFIXES) or key == "general.alignment"):
+            value = cur.read_int(kind)
+            if value and value > 0:
+                integers[key] = value
+        else:
+            cur.skip_value(kind)
+    return GGUFHeader(
+        protocol=1,
+        tensor_count=tensors,
+        tensor_offset=cur.pos,
+        strings=strings,
+        integers=integers,
+        sliding_window=bool(window),
+    )
 
 
 def _scan_tensors(
@@ -282,7 +310,7 @@ class ModelMetadata:
         return bool(self.nextn_predict_layers and self.nextn_predict_layers > 0)
 
 
-def read_model_metadata(model_path: Path) -> ModelMetadata | None:
+def read_model_metadata(model_path: Path, *, cache_header: bool = True) -> ModelMetadata | None:
     """Return the architecture, display name, context, MoE, and PLE metadata.
 
     Returns None when the file cannot be inspected, like
@@ -291,7 +319,12 @@ def read_model_metadata(model_path: Path) -> ModelMetadata | None:
     try:
         with model_path.open("rb") as f:
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
-                return _scan_model_metadata(buf)
+                header = _read_header(f, buf, cache_header=cache_header)
+                cur = _Cursor(buf)
+                cur.skip(header.tensor_offset)
+                return _metadata_from_header(
+                    cur, header.tensor_count, header.strings, header.integers
+                )
     except (OSError, ValueError, _MalformedGGUF) as e:
         logger.debug("Could not read GGUF metadata from %s: %s", model_path, e)
         return None
@@ -304,29 +337,16 @@ def _pick_arch_int(values: dict[str, int], arch: str | None) -> int | None:
     return val
 
 
-def _scan_model_metadata(buf: mmap.mmap | bytes) -> ModelMetadata:
-    cur, tensor_count = _open_header(buf)
-    kv_count = cur.u64()
-
-    strings: dict[str, str] = {}
+def _metadata_from_header(
+    cur: _Cursor, tensor_count: int, strings: dict[str, str], values: dict[str, int]
+) -> ModelMetadata:
+    """Resolve architecture-specific fields and size tensors identically for both readers."""
     integers: dict[str, dict[str, int]] = {suffix: {} for suffix in _ARCH_INT_SUFFIXES}
-    alignment = _DEFAULT_ALIGNMENT
-    for _ in range(kv_count):
-        key = cur.string()
-        value_type = cur.u32()
-        if key in _METADATA_STRING_KEYS and value_type == _TYPE_STRING:
-            strings[key] = cur.string()
-        elif key.endswith(_ARCH_INT_SUFFIXES):
-            value = cur.read_int(value_type)
-            if value and value > 0:
-                suffix = next(s for s in _ARCH_INT_SUFFIXES if key.endswith(s))
-                integers[suffix][key.removesuffix(suffix)] = value
-        elif key == "general.alignment":
-            value = cur.read_int(value_type)
-            if value and value > 0:
-                alignment = value
-        else:
-            cur.skip_value(value_type)
+    for key, value in values.items():
+        if key.endswith(_ARCH_INT_SUFFIXES):
+            suffix = next(s for s in _ARCH_INT_SUFFIXES if key.endswith(s))
+            integers[suffix][key.removesuffix(suffix)] = value
+    alignment = values.get("general.alignment", _DEFAULT_ALIGNMENT)
 
     has_ple, ple_bytes, expert_bytes = False, 0, 0
     expert_block_bytes: tuple[tuple[int, int], ...] = ()
@@ -465,6 +485,9 @@ def inspect_gguf_model(
         return None
 
     shards = gguf_shard_paths(model_path, models_dir=models_dir)
+    # Keep smaller models warm in full. Larger sets would evict the primary
+    # header before the follow-up sliding-window check.
+    cache_shards = len(shards) <= HEADER_CACHE_SIZE
     total_bytes = 0
     ple_bytes = 0
     expert_bytes = 0
@@ -479,7 +502,9 @@ def inspect_gguf_model(
         except OSError:
             continue
         total_bytes += size
-        shard_meta = meta if shard == model_path else read_model_metadata(shard)
+        shard_meta = (
+            meta if shard == model_path else read_model_metadata(shard, cache_header=cache_shards)
+        )
         if shard_meta is None:
             # A partial per-block table could under-offload; use the uniform estimate.
             blocks_complete = False

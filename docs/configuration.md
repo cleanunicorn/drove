@@ -8,7 +8,8 @@ for [per-model parameters](#per-model-config) and shared backend defaults.
 
 [Sources](#sources-and-precedence) · [Defaults](#global-settings) ·
 [Reload](#reload-behavior) · [Timeouts](#speech-request-timeout) ·
-[Eviction](#model-eviction) · [Prompt cache](#prompt-cache) · [Model keys](#per-model-config)
+[Eviction](#model-eviction) · [Prompt cache](#prompt-cache) · [Model keys](#per-model-config) ·
+[Blood GGUF reader](#blood-gguf-reader)
 
 ## Sources and precedence
 
@@ -51,6 +52,46 @@ edited here stay in the conversation. A `/fork` inherits these choices.
 
 `allowed_tools` is a list, so set it in the file (or with "allow always" in
 `drove chat`), not with `drove config`.
+
+## Blood GGUF reader
+
+Blood reads GGUF metadata by default. One scan supplies model settings and
+the sliding-window flag. Python sizes tensors and combines shards. Each
+process keeps up to eight successful scans in memory and checks for changes
+to the file and executable before reuse. For models with more than eight
+shards, Drove caches only the primary shard's header so the sliding-window
+check can reuse it. The reader does not run during token generation.
+
+`make install` prepares the reader, reusing a matching checkout build if
+available. After a direct `uv` install or upgrade, the first GGUF inspection
+does this on demand. Drove looks for a cached reader in `~/.cache/drove/gguf/`
+and then a matching GitHub release for Linux or macOS on x86-64 or ARM64.
+It checks the source digest and archive SHA-256 before caching the executable.
+After a failed lookup, Drove skips the same release check for an hour.
+It still checks for a local reader at the next GGUF inspection, even in a
+running server.
+Set `DROVE_NO_PREBUILT_BINARIES=1` to skip release downloads for all helpers.
+
+If a matching binary is missing or cannot start, Drove can compile the
+bundled source with `blood` on your PATH. It retries the scan once with
+a replacement. Each process waits at least a minute between build attempts
+for the same reader. An editable checkout uses its own build or the local
+cache and skips release downloads. See [building the reader](./contributing.md#gguf-reader).
+
+To confirm which reader ran, replace `qwen` with an installed GGUF model.
+Look for `Read GGUF metadata with Blood` in the debug log.
+
+```bash
+DROVE_AUTO_TUNE=true DROVE_PROMPT_CACHE=true drove -v models config qwen
+```
+
+Python handles unavailable readers and unsupported metadata automatically.
+If a scan fails, exceeds five seconds or returns an invalid reply, Drove
+warns and retries in Python. To troubleshoot, set `DROVE_GGUF_BLOOD_BIN` to
+the absolute path of a trusted reader or set it to an empty string to force
+Python. Drove never rebuilds an explicit override. Unset the variable to
+restore automatic selection. This is an environment-only
+setting. Restart a running server to change its environment.
 
 ## Global settings
 

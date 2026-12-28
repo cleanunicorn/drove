@@ -59,6 +59,16 @@ def test_existing_release_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
     assert run.call_count == 1
 
 
+def test_publish_rejects_ignored_gguf_builds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="--gguf-dir requires --build-binaries"):
+        release.publish("0.1.0", gguf_dir=tmp_path)
+    run.assert_not_called()
+
+
 def test_retry_publishes_exact_tagged_notes(monkeypatch: pytest.MonkeyPatch) -> None:
     promoted = release.prepare(TEXT, "0.1.1", "2026-11-04")
     show = Mock(return_value=promoted)
@@ -98,11 +108,12 @@ def test_publish_cli_uses_psr_version_even_from_older_checkout(
     monkeypatch.setitem(release.main.__globals__, "publish", publish)
     monkeypatch.setattr("sys.argv", ["release.py", "publish", "--version", "0.1.1"])
     release.main()
-    publish.assert_called_once_with("0.1.1", assets_dir=None, build_assets=False)
+    publish.assert_called_once_with("0.1.1", assets_dir=None, build_assets=False, gguf_dir=None)
 
 
+@pytest.mark.parametrize("with_gguf", [False, True])
 def test_build_binaries_writes_archives_manifest_and_checksums(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_gguf: bool
 ) -> None:
     import hashlib
     import json
@@ -127,18 +138,36 @@ def test_build_binaries_writes_archives_manifest_and_checksums(
 
     monkeypatch.setattr(subprocess, "run", fake_go_build)
     out_dir = tmp_path / "dist"
-    release.build_binaries(
-        "0.62.0", out_dir, targets=["linux/amd64", "darwin/arm64"], repo_root=repo
-    )
+    targets = ["linux/amd64", "darwin/arm64"]
+    gguf_dir = None
+    expected_sources = {"drove-chat", "drove-proxy"}
+    if with_gguf:
+        source = repo / "src/drove/_gguf"
+        source.mkdir(parents=True)
+        (source / "package.blood").write_text("package")
+        (source / "main.blood").write_text("reader")
+        gguf_dir = tmp_path / "staged"
+        digest = release.gguf_source_digest(source)
+        (gguf_dir / digest).mkdir(parents=True)
+        for target in targets:
+            (gguf_dir / digest / f"gguf-blood-{target.replace('/', '-')}").write_bytes(b"native")
+        (source / "main.blood").write_text("changed")
+        with pytest.raises(ValueError, match="Missing matching Blood"):
+            release.build_binaries(
+                "0.62.0", out_dir, targets=targets, repo_root=repo, gguf_dir=gguf_dir
+            )
+        (source / "main.blood").write_text("reader")
+        expected_sources.add("gguf-blood")
+
+    release.build_binaries("0.62.0", out_dir, targets=targets, repo_root=repo, gguf_dir=gguf_dir)
 
     manifest = json.loads((out_dir / "drove-binaries-manifest.json").read_text())
     assert manifest["version"] == "0.62.0"
-    assert set(manifest["sources"]) == {"drove-chat", "drove-proxy"}
+    assert set(manifest["sources"]) == expected_sources
     expected_assets = {
-        "drove-chat-v0.62.0-linux-amd64.tar.gz",
-        "drove-chat-v0.62.0-darwin-arm64.tar.gz",
-        "drove-proxy-v0.62.0-linux-amd64.tar.gz",
-        "drove-proxy-v0.62.0-darwin-arm64.tar.gz",
+        f"{name}-v0.62.0-{target.replace('/', '-')}.tar.gz"
+        for name in expected_sources
+        for target in targets
     }
     assert set(manifest["assets"]) == expected_assets
 
@@ -148,9 +177,7 @@ def test_build_binaries_writes_archives_manifest_and_checksums(
         with tarfile.open(archive, "r:gz") as tar:
             members = tar.getmembers()
             assert len(members) == 1
-            assert members[0].name == (
-                "drove-chat" if name.startswith("drove-chat") else "drove-proxy"
-            )
+            assert members[0].name == name.split("-v")[0]
             assert members[0].mode == 0o755
 
     checksums = (out_dir / "SHA256SUMS.txt").read_text().splitlines()
@@ -199,14 +226,17 @@ def test_publish_attaches_assets_and_leaves_existing_release_immutable(
     # New release with build_assets=True builds from tag v0.1.1 and attaches assets.
     calls.clear()
 
-    def fake_build(version: str, out_dir: Path, *, ref: str | None = None) -> Path:
+    def fake_build(
+        version: str, out_dir: Path, *, ref: str | None = None, gguf_dir: Path | None = None
+    ) -> Path:
         assert version == "0.1.1" and ref == "v0.1.1"
+        assert gguf_dir == tmp_path / "blood"
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "drove-binaries-manifest.json").write_text("{}")
         return out_dir
 
     monkeypatch.setitem(release.publish.__globals__, "build_binaries", fake_build)
     monkeypatch.setattr(subprocess, "run", run_create)
-    release.publish("0.1.1", build_assets=True)
+    release.publish("0.1.1", build_assets=True, gguf_dir=tmp_path / "blood")
     assert calls[1][:4] == ["gh", "release", "create", "v0.1.1"]
     assert any(arg.endswith("drove-binaries-manifest.json") for arg in calls[1])

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Switched GGUF metadata and sliding-window checks to the
+  [Blood reader](docs/configuration.md#blood-gguf-reader) by default.
+  Reused the primary shard's scan for
+  [faster model configuration](docs/proposals/2026-12-27-blood-gguf.md).
+  Kept Python as a fallback and let running servers pick up a working
+  reader without a restart.
+
 ## v0.64.8 (2026-12-27)
 
 ### Security

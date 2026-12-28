@@ -41,10 +41,13 @@ jobs:
           import sys
           from pathlib import Path
           from drove.chat_binary import _cache_path, _sources
+          from drove.gguf_binary import SOURCE
 
           source = _sources()
           assert source.is_relative_to(Path(sys.prefix))
           assert os.access(_cache_path(source), os.X_OK)
+          assert SOURCE.is_relative_to(Path(sys.prefix))
+          assert (SOURCE / "package.blood").is_file() and (SOURCE / "main.blood").is_file()
           PY
           "${DROVE_BIN}" --help
           "${DROVE_BIN}" config

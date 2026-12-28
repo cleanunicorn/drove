@@ -80,6 +80,8 @@ before restarting. For a service manager error, follow the printed retry
 command. Check [`drove server status`](./server.md#drove-server-status)
 after the restart.
 
+The first GGUF inspection after an upgrade can download or build a matching
+[Blood reader](../configuration.md#blood-gguf-reader).
 The next interactive chat downloads or builds a matching client if needed. See
 [updating a standalone client](../go-migration.md#updating-a-standalone-client)
 if you installed one separately. To update managed llama.cpp builds, use

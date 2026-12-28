@@ -1,0 +1,142 @@
+namespace gguf
+
+// Keep positive integer settings under their original keys. The architecture
+// can appear after the settings, and several architectures can share a file.
+@derive(std.Json)
+priv struct Header {
+    protocol: u32 = 1,
+    tensor_count: u64,
+    tensor_offset: u64 = 0,
+    strings: Map<str, str> = Map.new(),
+    integers: Map<str, u64> = Map.new(),
+    sliding_window: bool = false,
+}
+
+priv fn width(kind: u32) -> Option<u64> {
+    match kind {
+        0 | 1 | 7 => .Some(1),
+        2 | 3 => .Some(2),
+        4 | 5 | 6 => .Some(4),
+        10 | 11 | 12 => .Some(8),
+        _ => .None,
+    }
+}
+
+priv fn text(mut r: std.bytes.Reader) -> Option<str> {
+    let size = r.u64_le()?
+    // Let Drove handle text larger than the helper's entire reply budget.
+    if size > 1_048_576 { return .None }
+    .Some(std.text.from_utf8_lossy(r.take(size)?))
+}
+
+priv fn skip_array(mut r: std.bytes.Reader) -> Option<()> {
+    let kind = r.u32_le()?
+    let count = r.u64_le()?
+    if kind == 8 {
+        // Tokenizer strings are length-prefixed. Never decode their contents.
+        for _ in 0..count {
+            let size = r.u64_le()?
+            r.skip(size)?
+        }
+        return .Some(())
+    }
+    let size = width(kind)?
+    if count > r.remaining() / size { return .None }
+    r.skip(count * size)
+}
+
+priv fn integer(mut r: std.bytes.Reader, kind: u32) -> Option<u64> {
+    match kind {
+        0 | 1 => .Some(r.u8()?.to_u64()),
+        2 | 3 => .Some(r.u16_le()?.to_u64()),
+        4 | 5 => .Some(r.u32_le()?.to_u64()),
+        10 | 11 => r.u64_le(),
+        _ => .None,
+    }
+}
+
+priv fn scan(data: [u8]) -> Option<Header> {
+    let r = std.bytes.Reader.new(data)
+    if !std.bytes.eq(r.take(4)?, "GGUF") || r.u32_le()? < 2 { return .None }
+    let h = Header { tensor_count: r.u64_le()? }
+    let count = r.u64_le()?
+    let saw_window = false
+    // Bound the map before encoding even for files with many large scalar keys.
+    let remaining = 1_048_576u64
+    for _ in 0..count {
+        let key = text(mut r)?
+        let kind = r.u32_le()?
+        let window = !saw_window && key.ends_with(".attention.sliding_window")
+        saw_window = saw_window || window
+        match kind {
+            8 => {
+                if key == "general.architecture" || key == "general.name" || key == "tokenizer.chat_template" {
+                    h.strings.insert(move key, text(mut r)?)
+                } else {
+                    let size = r.u64_le()?
+                    r.skip(size)?
+                }
+            }
+            9 => skip_array(mut r)?,
+            6 | 7 | 12 => r.skip(width(kind)?)?,
+            _ => {
+                let raw = integer(mut r, kind)?
+                if window { h.sliding_window = raw != 0 }
+                // Odd integer tags are signed. Test the original width's sign bit.
+                if raw != 0 && (kind % 2 == 0 || !raw.bit(width(kind)? * 8 - 1)) {
+                    let cost = key.len() + 24
+                    if cost > remaining { return .None }
+                    remaining -= cost
+                    h.integers.insert(move key, raw)
+                }
+            }
+        }
+    }
+    h.tensor_offset = r.pos()
+    .Some(move h)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: gguf-blood FILE")
+        return 2
+    }
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+    defer file.close()?
+    let reply = std.json.encode(scan(file.view_of()))
+    if reply.len() > 1_048_576 {
+        std.sys.Stdio.write_out("null")?
+    } else {
+        std.sys.Stdio.write_out(reply)?
+    }
+    0
+}
+
+test "a vocabulary string may end exactly at EOF, never past it" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(1)
+    b.push_u64_le(6)
+    b.push_str("tokens")
+    b.push_u32_le(9)
+    b.push_u32_le(8)
+    b.push_u64_le(1)
+    b.push_u64_le(3)
+    b.push_str("abc")
+    let data = b.view_of()
+    for i in 0..data.len() {
+        assert scan(data[..i]).is_none()
+    }
+    assert scan(data) is .Some(header) && header.tensor_offset == data.len()
+}
+
+test "reject array byte counts that would overflow" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(10)
+    b.push_u64_le(std.u64.MAX)
+    let r = std.bytes.Reader.new(b)
+    assert skip_array(mut r).is_none()
+}

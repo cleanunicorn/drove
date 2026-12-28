@@ -11,11 +11,11 @@ release notes. Commit messages determine only whether to bump and by how much.
 
 | Component | Purpose |
 | --- | --- |
-| `.github/workflows/release.yml` | Gates releases on Check, runs pinned python-semantic-release 9.21.2, cross-compiles prebuilt Go binaries, then publishes saved notes and assets. |
-| `.github/workflows/check.yml` | Checks the lock, lint, types, tests, and the Go chat frontend (`go-chat`). |
+| `.github/workflows/release.yml` | Gates releases on Check, runs pinned python-semantic-release 9.21.2, collects Blood readers, cross-compiles Go binaries and publishes saved notes and assets. |
+| `.github/workflows/check.yml` | Checks the lock, lint, types, tests, Go chat frontend (`go-chat`) and GGUF reader (`blood-gguf`). |
 | `.github/workflows/pr-title.yml` | Checks Conventional Commit PR titles. |
 | `pyproject.toml`, `[tool.semantic_release]` | Sets version rules, release commit assets and build command. |
-| `scripts/release.py` | Promotes handwritten notes, builds cross-compiled Go release archives + SHA-256 manifest, and publishes the tagged release. |
+| `scripts/release.py` | Promotes handwritten notes, packages native archives with a SHA-256 manifest and publishes the tagged release. |
 | `scripts/check_release.py`, `make release-check` | Rehearses two releases in a disposable local repository, without pushing. |
 
 ## Step 1 — Write the PR
@@ -84,7 +84,10 @@ Expected: `true`, `false`, `false`, respectively.
 
 1. Calls Check on the pushed commit: `uv lock --check`, `make lint`,
    `make typecheck`, `make test`, and the `go-chat` job (Go checks, build, and
-   the tests that need the chat binary). A failed check prevents release work.
+   the tests that need the chat binary). The `blood-gguf` jobs verify the
+   pinned Blood compiler, run [reader tests](./contributing.md#gguf-reader)
+   on Linux x86-64, Linux ARM64 and Apple Silicon, and cross-compile the Intel
+   Mac reader on Apple Silicon. A failed check prevents release work.
 2. Installs uv and Python 3.14 on the host. Runs PSR 9.21.2 via `uvx` on
    Python 3.12, with `version --no-changelog --no-vcs-release`.
 3. PSR examines commits since the latest version tag. A bumping commit stamps
@@ -99,15 +102,18 @@ Expected: `true`, `false`, `false`, respectively.
    `chore(release): vX.Y.Z` with `[skip ci]`, and pushes the commit and tag.
 6. The workflow sets up Go and runs publication through
    `uv run --no-project --python 3.14`, selecting the interpreter explicitly.
-   `scripts/release.py publish --version "$RELEASE_VERSION" --build-binaries`
+   `scripts/release.py publish --version "$RELEASE_VERSION" --build-binaries --gguf-dir build/gguf`
    checks for a GitHub Release for PSR's computed version (the step's `version`
    output). A rerun checks out the original push SHA; its project version is
    stale, so publication must use PSR's output rather than the working copy.
    An existing release is left completely untouched (so no-bump pushes do not
    recompile Go or overwrite published checksums). Otherwise it cross-compiles
    `drove-chat` and `drove-proxy` from the tagged commit (`v$RELEASE_VERSION`)
-   for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` along
-   with `drove-binaries-manifest.json` and `SHA256SUMS.txt`, reads that tag's
+   for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64`.
+   For publication, `--gguf-dir` requires `--build-binaries` and a staged
+   `gguf-blood` build for each target under the digest of the tag's Blood
+   sources. The script creates `drove-binaries-manifest.json` and
+   `SHA256SUMS.txt` for all three binaries, reads that tag's
    changelog section, and passes notes and assets together to
    `gh release create --verify-tag --notes-file`. A missing tag fails rather
    than creating one. This reconciliation also runs when PSR makes no new bump,

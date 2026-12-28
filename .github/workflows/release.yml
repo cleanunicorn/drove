@@ -48,14 +48,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: uvx --python 3.12 --from python-semantic-release==9.21.2 semantic-release version --no-changelog --no-vcs-release
 
-      # Also runs on a retry with no new bump: leaves an existing release
-      # untouched, and otherwise builds prebuilt Go binaries from the tag
-      # and publishes notes + archives together.
-      - name: Publish tagged release notes and Go binaries
+      - name: Collect Blood readers built by Check
+        uses: actions/download-artifact@v4
+        with:
+          pattern: gguf-*
+          merge-multiple: true
+          path: build/gguf
+
+      # On retries an existing release stays untouched. For new releases the
+      # tag must match the source digest of the staged Blood readers.
+      - name: Publish tagged release notes and native binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: >
           uv run --no-project --python 3.14 python scripts/release.py publish
           --version "$RELEASE_VERSION"
-          --build-binaries
+          --build-binaries --gguf-dir build/gguf

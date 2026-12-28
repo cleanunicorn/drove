@@ -182,6 +182,11 @@ Use [`drove config`](./config.md) for application settings such as
 | `KEY VALUE` | Validate and save the value. Place `--` before a value beginning with a dash, including negative numbers and raw flags. |
 | `--unset KEY` | Remove the override so the next applicable setting takes effect. Without a model name, this removes a shared default. |
 
+When showing effective GGUF settings, auto-tuning reads model metadata and
+prompt caching checks for sliding-window attention. The default
+[Blood reader](../configuration.md#blood-gguf-reader) shares the primary
+shard's scan between both checks, even for large split models.
+
 For example, set a shared context size, try a larger one for `qwen`, then
 restore inheritance.
 

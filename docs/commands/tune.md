@@ -65,6 +65,7 @@ Successful writes remain in place.
   lookup tables (`ple`), draft models and the selected `llama-server`'s
   capabilities. It estimates a context size when one is unset and can
   recommend GPU placement, cache settings and speculative decoding.
+  [Blood](../configuration.md#blood-gguf-reader) reads GGUF metadata by default.
   With `--kv-quant`, it skips V-cache quantization if Flash Attention is off.
 - **MLX** — Drove uses weight size, context metadata and the Apple Silicon
   memory budget. `--kv-quant` requests `mlx_kv_bits = 8`. A separate draft

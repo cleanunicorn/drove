@@ -38,6 +38,11 @@ RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
     ("darwin", "amd64"),
     ("darwin", "arm64"),
 )
+# Check builds and tests each Blood reader on its own platform, on Linux runners only.
+GGUF_RELEASE_TARGETS: tuple[tuple[str, str], ...] = (
+    ("linux", "amd64"),
+    ("linux", "arm64"),
+)
 DEFAULT_RELEASE_BASE_URL = "https://github.com/cleanunicorn/drove/releases/download"
 RELEASE_BASE_URL_ENV = "DROVE_RELEASE_BASE_URL"
 DISABLE_PREBUILT_ENV = "DROVE_NO_PREBUILT_BINARIES"

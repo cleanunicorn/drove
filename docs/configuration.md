@@ -65,11 +65,13 @@ check can reuse it. The reader does not run during token generation.
 `make install` prepares the reader, reusing a matching checkout build if
 available. After a direct `uv` install or upgrade, the first GGUF inspection
 does this on demand. Drove looks for a cached reader in `~/.cache/drove/gguf/`
-and then a matching GitHub release for Linux or macOS on x86-64 or ARM64.
+and then a matching GitHub release for Linux on x86-64 or ARM64.
 It checks the source digest and archive SHA-256 before caching the executable.
 After a failed lookup, Drove skips the same release check for an hour.
 It still checks for a local reader at the next GGUF inspection, even in a
 running server.
+Releases have no macOS reader. Apple Silicon Macs can build one with `blood`,
+and Intel Macs use Python.
 Set `DROVE_NO_PREBUILT_BINARIES=1` to skip release downloads for all helpers.
 
 If a matching binary is missing or cannot start, Drove can compile the

@@ -41,6 +41,7 @@ def _load_go_release() -> ModuleType:
 
 _GO_RELEASE = _load_go_release()
 RELEASE_TARGETS: tuple[tuple[str, str], ...] = _GO_RELEASE.RELEASE_TARGETS
+GGUF_RELEASE_TARGETS: tuple[tuple[str, str], ...] = _GO_RELEASE.GGUF_RELEASE_TARGETS
 MANIFEST_FILENAME: str = _GO_RELEASE.MANIFEST_FILENAME
 CHECKSUMS_FILENAME: str = _GO_RELEASE.CHECKSUMS_FILENAME
 chat_source_digest = _GO_RELEASE.chat_source_digest
@@ -167,6 +168,8 @@ def build_binaries(
             digest = gguf_source_digest(root / "src/drove/_gguf")
             sources["gguf-blood"] = digest
             for goos, goarch in selected_targets:
+                if (goos, goarch) not in GGUF_RELEASE_TARGETS:
+                    continue
                 reader = gguf_dir / digest / f"gguf-blood-{goos}-{goarch}"
                 if reader.is_symlink() or not reader.is_file() or not reader.stat().st_size:
                     raise ValueError(f"Missing matching Blood GGUF build: {reader}")
@@ -298,7 +301,7 @@ def main() -> None:
     parser.add_argument(
         "--gguf-dir",
         type=Path,
-        help="Blood reader builds keyed by source digest (publish requires --build-binaries)",
+        help="Linux Blood readers keyed by source digest (publish requires --build-binaries)",
     )
     parser.add_argument(
         "--target",

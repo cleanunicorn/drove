@@ -49,9 +49,6 @@ jobs:
           - runner: ubuntu-24.04-arm
             host: linux-arm64
             sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
-          - runner: macos-15
-            host: macos-arm64
-            sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -72,10 +69,6 @@ jobs:
 
       - name: Exercise default reader and Python compatibility
         run: make test-blood-gguf
-
-      - name: Cross-compile the Intel Mac reader
-        if: runner.os == 'macOS'
-        run: uv run --locked python -m scripts.gguf.build --intel-mac
 
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'

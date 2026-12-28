@@ -360,6 +360,23 @@ def test_prebuilt_is_cached_and_invalidated_by_source(tmp_path, monkeypatch, ins
     assert len(downloads) == 2
 
 
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+def test_macos_builds_locally_without_a_release_lookup(tmp_path, monkeypatch, installed, arch):
+    monkeypatch.setattr(gguf_binary, "current_go_platform", lambda: ("darwin", arch))
+    monkeypatch.setattr(
+        gguf_binary, "download_prebuilt_binary", lambda **_: pytest.fail("unexpected download")
+    )
+    monkeypatch.setenv("PATH", "")
+    assert gguf_binary.resolve_reader() is None
+    (tmp_path / "blood").touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(gguf_binary, "build_reader", lambda target: target.touch(mode=0o755))
+    digest = gguf_binary.gguf_source_digest(installed)
+    target = Path.home() / ".cache/drove/gguf" / f"darwin-{arch}-{digest[:24]}" / "gguf-blood"
+    target.parent.mkdir(parents=True)
+    assert gguf_binary.resolve_reader() == str(target)
+
+
 def test_concurrent_model_loads_share_reader_preparation(monkeypatch, installed):
     start = Barrier(2)
     duplicate = Event()

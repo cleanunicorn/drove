@@ -10,6 +10,8 @@ from typing import Any
 
 import yaml
 
+from drove.go_release import GGUF_RELEASE_TARGETS
+
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 # Order matters: `uv lock --check` must run before any `uv run` (behind every
@@ -127,11 +129,12 @@ def test_release_prepares_notes_and_lock_before_publishing() -> None:
 def test_release_collects_readers_tested_by_check() -> None:
     job = load("check.yml")["jobs"]["blood-gguf"]
     hosts = job["strategy"]["matrix"]["include"]
-    assert {h["host"] for h in hosts} == {"linux-x86_64", "linux-arm64", "macos-arm64"}
+    # Publication fails after tagging if a release target has no build from Check.
+    built = {h["host"].replace("x86_64", "amd64") for h in hosts}
+    assert built == {"-".join(target) for target in GGUF_RELEASE_TARGETS}
     assert all(len(h["sha256"]) == 64 for h in hosts)
     runs = [step["run"] for step in job["steps"] if "run" in step]
     assert "make test-blood-gguf" in runs
-    assert any("--intel-mac" in run for run in runs)
     upload = next(s for s in job["steps"] if "upload-artifact" in s.get("uses", ""))
     assert upload["with"]["path"] == "build/gguf/"
     steps = load("release.yml")["jobs"]["release"]["steps"]

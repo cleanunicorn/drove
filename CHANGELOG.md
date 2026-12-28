@@ -10,6 +10,10 @@
   [faster model configuration](docs/proposals/2026-12-27-blood-gguf.md).
   Kept Python as a fallback and let running servers pick up a working
   reader without a restart.
+- Removed the macOS CI job, which blocked releases when GitHub had no runner
+  available. Releases include prebuilt Blood readers for Linux only. Apple
+  Silicon Macs can [build the reader locally](docs/configuration.md#blood-gguf-reader)
+  with Blood. Other Macs use Python.
 
 ## v0.64.8 (2026-12-27)
 

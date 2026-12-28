@@ -149,8 +149,8 @@ def test_build_binaries_writes_archives_manifest_and_checksums(
         gguf_dir = tmp_path / "staged"
         digest = release.gguf_source_digest(source)
         (gguf_dir / digest).mkdir(parents=True)
-        for target in targets:
-            (gguf_dir / digest / f"gguf-blood-{target.replace('/', '-')}").write_bytes(b"native")
+        # Check stages no macOS reader, and packaging must not require one.
+        (gguf_dir / digest / "gguf-blood-linux-amd64").write_bytes(b"native")
         (source / "main.blood").write_text("changed")
         with pytest.raises(ValueError, match="Missing matching Blood"):
             release.build_binaries(
@@ -168,6 +168,7 @@ def test_build_binaries_writes_archives_manifest_and_checksums(
         f"{name}-v0.62.0-{target.replace('/', '-')}.tar.gz"
         for name in expected_sources
         for target in targets
+        if name != "gguf-blood" or target.startswith("linux/")
     }
     assert set(manifest["assets"]) == expected_assets
 

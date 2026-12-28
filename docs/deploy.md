@@ -85,9 +85,9 @@ Expected: `true`, `false`, `false`, respectively.
 1. Calls Check on the pushed commit: `uv lock --check`, `make lint`,
    `make typecheck`, `make test`, and the `go-chat` job (Go checks, build, and
    the tests that need the chat binary). The `blood-gguf` jobs verify the
-   pinned Blood compiler, run [reader tests](./contributing.md#gguf-reader)
-   on Linux x86-64, Linux ARM64 and Apple Silicon, and cross-compile the Intel
-   Mac reader on Apple Silicon. A failed check prevents release work.
+   pinned Blood compiler and run [reader tests](./contributing.md#gguf-reader)
+   on Linux x86-64 and Linux ARM64. No job runs on macOS. A failed check
+   prevents release work.
 2. Installs uv and Python 3.14 on the host. Runs PSR 9.21.2 via `uvx` on
    Python 3.12, with `version --no-changelog --no-vcs-release`.
 3. PSR examines commits since the latest version tag. A bumping commit stamps
@@ -111,7 +111,7 @@ Expected: `true`, `false`, `false`, respectively.
    `drove-chat` and `drove-proxy` from the tagged commit (`v$RELEASE_VERSION`)
    for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64`.
    For publication, `--gguf-dir` requires `--build-binaries` and a staged
-   `gguf-blood` build for each target under the digest of the tag's Blood
+   `gguf-blood` build for each Linux target under the digest of the tag's Blood
    sources. The script creates `drove-binaries-manifest.json` and
    `SHA256SUMS.txt` for all three binaries, reads that tag's
    changelog section, and passes notes and assets together to

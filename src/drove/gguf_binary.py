@@ -12,7 +12,12 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from drove.go_release import current_go_platform, download_prebuilt_binary, gguf_source_digest
+from drove.go_release import (
+    GGUF_RELEASE_TARGETS,
+    current_go_platform,
+    download_prebuilt_binary,
+    gguf_source_digest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +37,7 @@ def file_revision(st: os.stat_result) -> FileRevision:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def build_reader(target: Path, *, intel_mac: bool = False) -> None:
+def build_reader(target: Path) -> None:
     """Build beside the target so another process cannot see a partial executable."""
     compiler = shutil.which("blood")
     if not compiler or not os.path.isabs(compiler):
@@ -40,11 +45,8 @@ def build_reader(target: Path, *, intel_mac: bool = False) -> None:
     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         output = Path(tmp).resolve() / BINARY
-        command = [compiler, "build", "--release", "-o", str(output)]
-        if intel_mac:
-            command.extend(["--target", "macos-x64"])
         subprocess.run(
-            command,
+            [compiler, "build", "--release", "-o", str(output)],
             cwd=SOURCE,
             env=dict(os.environ, BLOOD_CPU="generic"),
             stdin=subprocess.DEVNULL,
@@ -121,7 +123,7 @@ def _prepare(source: Path, home: Path, build_dir: Path | None) -> str | None:
         if not _rejected(target):
             return str(target)
         # Skip downloading the same incompatible release and try a local build.
-    elif not editable:
+    elif not editable and host in GGUF_RELEASE_TARGETS:
         downloaded = download_prebuilt_binary(
             binary_name=BINARY, source_digest=digest, target=target, remember_misses=True
         )

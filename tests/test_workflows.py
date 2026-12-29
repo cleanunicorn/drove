@@ -112,7 +112,7 @@ def test_release_prepares_notes_and_lock_before_publishing() -> None:
         ),
         (
             "uv run --no-project --python 3.14 python scripts/release.py publish "
-            '--version "$RELEASE_VERSION" --build-binaries --gguf-dir build/gguf'
+            '--version "$RELEASE_VERSION" --build-binaries'
         ),
     ]
     # Publication must also reconcile a tag left by a partially successful run.
@@ -122,22 +122,6 @@ def test_release_prepares_notes_and_lock_before_publishing() -> None:
     version = next(s for s in steps if s.get("id") == "version")
     assert "--no-vcs-release" in version["run"]
     assert publish["env"]["RELEASE_VERSION"] == "${{ steps.version.outputs.version }}"
-
-
-def test_release_collects_readers_tested_by_check() -> None:
-    job = load("check.yml")["jobs"]["blood-gguf"]
-    hosts = job["strategy"]["matrix"]["include"]
-    assert {h["host"] for h in hosts} == {"linux-x86_64", "linux-arm64", "macos-arm64"}
-    assert all(len(h["sha256"]) == 64 for h in hosts)
-    runs = [step["run"] for step in job["steps"] if "run" in step]
-    assert "make test-blood-gguf" in runs
-    assert any("--intel-mac" in run for run in runs)
-    upload = next(s for s in job["steps"] if "upload-artifact" in s.get("uses", ""))
-    assert upload["with"]["path"] == "build/gguf/"
-    steps = load("release.yml")["jobs"]["release"]["steps"]
-    download = next(s for s in steps if "download-artifact" in s.get("uses", ""))
-    assert download["with"]["path"] == "build/gguf"
-    assert download["with"]["merge-multiple"] is True
 
 
 def test_pr_title_check_runs_on_pull_request_and_rereads_edited_titles() -> None:

@@ -27,15 +27,17 @@ def test_benchmark_checks_even_the_last_sample(tmp_path, monkeypatch):
     good = asdict(bench.read_header(path, None))
     # Header check, metadata check, warmup, sample one, broken sample two.
     responses = iter([good] * 4 + [{**good, "sliding_window": True}])
-    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: json.dumps(next(responses)))
-    with pytest.raises(ValueError, match="blood disagrees"):
-        bench.benchmark(path, {"blood": Path("blood")}, 2, None)
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *a, **kw: json.dumps({"protocol": 1, **next(responses)})
+    )
+    with pytest.raises(ValueError, match="go disagrees"):
+        bench.benchmark(path, {"go": Path("go")}, 2, None)
 
 
 def test_benchmark_never_falls_back_on_helper_failure(tmp_path):
     path = bench.fixtures(tmp_path, tokens=1)[0]
     with pytest.raises(FileNotFoundError):
-        bench.benchmark(path, {"blood": tmp_path / "missing"}, 1, None)
+        bench.benchmark(path, {"go": tmp_path / "missing"}, 1, None)
 
 
 def test_cli_benchmark_isolated_home_and_sparse_weights(tmp_path, monkeypatch):
@@ -43,7 +45,7 @@ def test_cli_benchmark_isolated_home_and_sparse_weights(tmp_path, monkeypatch):
     path = bench.fixtures(tmp_path, tokens=3)[-1]
     root = tmp_path / "home"
     readers = bench.cli_readers(root, path, bench.read_header(path, None), {})
-    env = readers["python"].keywords["env"]
+    env = readers["drove"].args[0]
     assert env["HOME"] == str(root)
     assert "DROVE_MODELS_DIR" not in env
     copy = root / ".local/share/drove/models/benchmark.gguf"

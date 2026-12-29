@@ -117,7 +117,6 @@ install:
 		case "$$GO_BIN_DIR" in /*) go_path="$$GO_BIN_DIR:$$PATH" ;; esac; \
 		PATH="$$go_path" "$$tool_python" -I -m drove.proxy_binary; \
 	fi; \
-	"$$tool_python" -I -m drove.gguf_binary "$(CURDIR)/build/gguf"; \
 	uv_bin="$$(uv tool dir --bin 2>/dev/null || echo "$$HOME/.local/bin")"; \
 	case ":$$PATH:" in \
 		*":$$uv_bin:"*) echo "[drove] drove installed: $$($$uv_bin/drove --version 2>/dev/null || echo ok)" ;; \
@@ -202,15 +201,7 @@ build-release-binaries:
 completions: install
 	drove completions install
 
-.PHONY: docs-update docs-check build-blood-gguf test-blood-gguf
-build-blood-gguf:
-	uv run --locked python -m scripts.gguf.build
-
-test-blood-gguf: build-blood-gguf
-	cd src/drove/_gguf && blood check && blood lint && blood test --release
-	env -u DROVE_GGUF_BLOOD_BIN uv run --locked pytest -q \
-		tests/test_gguf.py tests/test_gguf_blood.py tests/test_gguf_bench.py
-
+.PHONY: docs-update docs-check
 docs-update:
 	uv run --locked python scripts/cli_docs.py
 	$(MAKE) docs-check

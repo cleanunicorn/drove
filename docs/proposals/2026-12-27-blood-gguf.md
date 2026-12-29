@@ -1,12 +1,18 @@
 # Blood GGUF reader
 
+**Outcome on 2026-12-29** — Not shipped. Drove keeps one GGUF reader, in
+[Python](../../src/drove/gguf.py), and adopted the single-pass scan and shared
+header cache measured here. Blood saved another 42 ms on a large model, which
+did not justify a second implementation with its own compiler, CI jobs and
+release assets. The Blood sources and build commands below are no longer in
+the repository. They remain in Git at `1edcf9a`.
+
 [Design proposals](./README.md) · [Benchmark](../../scripts/gguf/bench.py) · [Raw samples](./2026-12-27-blood-gguf.json)
 
-The [Blood reader](../../src/drove/_gguf/main.blood) cut the median time
+The Blood reader cut the median time
 to display Qwen4's configuration by 42% on Linux. Large tokenizer tables
 account for most of the savings. On a tiny header, Python finished before
-either native helper could start. Drove now uses
-[Blood by default](../configuration.md#blood-gguf-reader).
+either native helper could start.
 
 ## Integrated reader
 
@@ -32,7 +38,7 @@ This tests correctness during model loading. It does not measure token speed.
 
 With auto-tuning and prompt caching enabled, [model configuration](../../src/drove/cli/models.py)
 reads the model metadata and checks for sliding-window attention. The
-[Python fallback](../../src/drove/gguf.py) can walk a large vocabulary twice
+original [Python reader](../../src/drove/gguf.py) could walk a large vocabulary twice
 if the window key is absent or comes after the vocabulary.
 
 The three candidates collect both answers in one pass. Each skips token
@@ -79,12 +85,11 @@ The benchmark rotates the starting reader after a warmup and records 24
 samples per cell in this run. The p95 is the second slowest sample.
 The measurements exclude compilation, model loading and inference.
 
-## Reproduce from a checkout
+## Compare the remaining readers
 
-Use the [development setup](../contributing.md#set-up-a-checkout) and
-[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-with its platform compiler prerequisites. Run from the repository root.
-The default is 20 repetitions. Both commands work without downloaded models.
+The [benchmark](../../scripts/gguf/bench.py) still times Drove's Python
+reader against the Go prototype. It needs Go and works without downloaded
+models.
 
 ```sh
 mkdir -p build
@@ -92,32 +97,7 @@ uv run --locked python -m scripts.gguf.bench --repeats 24 > build/gguf.json
 uv run --locked python -m scripts.gguf.bench --cli --repeats 24 > build/gguf-cli.json
 ```
 
-Append paths to local GGUF files to include them in the first command.
-With `--cli`, supplied files replace the default synthetic no-window case.
-The benchmark runs the Drove entry point directly with the Python fallback
-(`drove`) and a fresh Blood build (`blood`). The single-pass Python and Go
-prototypes use the test adapter.
-Each file is measured separately. The CLI uses a temporary home and copies
-only the header and tensor table into a sparse file of the same size, with
-auto-tuning and prompt caching enabled. It ignores user sidecars and
-disables update checks. Use complete files that will stay unchanged during
-the run.
-
-The harness builds both helpers in a temporary directory, checks malformed
-inputs and compares the parsed metadata and sliding-window flag against
-Drove. It also checks each timed result, including byte-for-byte CLI stdout
-in command mode. A mismatch or failed process stops the run. Progress goes
-to stderr. The JSON report on stdout includes file names and timings, so
-check the names before sharing.
-
-To run the Blood reader independently, build it once from the checkout.
-
-```sh
-make build-blood-gguf
-build/gguf-blood /path/to/model.gguf
-```
-
-It prints one JSON object with the selected strings, integer settings,
-sliding-window flag, tensor count and byte offset of the tensor table.
-The strings can include a model's chat template. An unsupported or truncated
-metadata section produces `null`. File access errors exit with a nonzero status.
+Append paths to local GGUF files to include them. The harness checks both
+readers against malformed inputs and compares every timed result. A mismatch
+stops the run. The JSON report includes file names, so check them before
+sharing.

@@ -1,8 +1,8 @@
-"""Download and verify native binaries attached to GitHub Releases.
+"""Download and verify prebuilt Go binaries attached to GitHub Releases.
 
-Used by the chat, proxy and GGUF readers before compiling local sources.
-Every archive is verified against both
-the package's exact source digest and the release manifest's SHA-256 checksum
+Used by ``drove.chat_binary`` and ``drove.proxy_binary`` before falling back to
+compiling the bundled Go sources locally. Every archive is verified against both
+the package's exact Go source digest and the release manifest's SHA-256 checksum
 so an edited local checkout never silently runs a mismatched prebuilt binary.
 
 ``scripts/release.py`` loads this file on Python 3.12, so avoid newer syntax here.
@@ -84,14 +84,6 @@ def chat_source_digest(source: Path) -> str:
     return digest.hexdigest()
 
 
-def gguf_source_digest(source: Path) -> str:
-    """Identify the reader shipped in a wheel, checkout or release tag."""
-    digest = hashlib.sha256()
-    for path in (source / "package.blood", source / "main.blood"):
-        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
-    return digest.hexdigest()
-
-
 def proxy_source_digest(go_root: Path) -> str:
     """Return the full SHA-256 hex digest of the non-test Go proxy sources."""
     digest = hashlib.sha256()
@@ -129,7 +121,7 @@ def current_go_platform() -> tuple[str, str] | None:
 
 
 def archive_name(binary_name: str, version: str, goos: str, goarch: str) -> str:
-    """Canonical GitHub Release asset name for a native binary."""
+    """Canonical GitHub Release asset name for a prebuilt Go binary."""
     return f"{binary_name}-v{version}-{goos}-{goarch}.tar.gz"
 
 
@@ -203,8 +195,8 @@ def _timed_out(exc: BaseException) -> bool:
     )
 
 
-def _recent_failure(marker: Path, manifest_url: str) -> bool:
-    """Retry immediately for a different version or mirror."""
+def _recently_timed_out(marker: Path, manifest_url: str) -> bool:
+    """True if this exact URL timed out recently; a new version or mirror is tried at once."""
     try:
         age = time.time() - marker.stat().st_mtime
         return 0 <= age < _TIMEOUT_RETRY_SECONDS and marker.read_bytes() == manifest_url.encode()
@@ -212,12 +204,12 @@ def _recent_failure(marker: Path, manifest_url: str) -> bool:
         return False
 
 
-def _remember_failure(marker: Path, manifest_url: str) -> None:
+def _remember_timeout(marker: Path, manifest_url: str) -> None:
     try:
         marker.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         marker.write_bytes(manifest_url.encode())
     except OSError as exc:
-        logger.debug("Could not remember the failed release lookup: %s", exc)
+        logger.debug("Could not remember the release timeout: %s", exc)
 
 
 def download_prebuilt_binary(
@@ -225,13 +217,12 @@ def download_prebuilt_binary(
     binary_name: str,
     source_digest: str,
     target: Path,
-    remember_misses: bool = False,
 ) -> Path | None:
     """Download, verify and atomically cache a prebuilt release binary.
 
     Returns *target* on success, or ``None`` if prebuilt downloads are disabled,
     the platform is unsupported, the release manifest does not match the local
-    sources, or the network/verification fails.
+    Go sources, or the network/verification fails (caller falls back to local Go).
     """
     if _prebuilt_disabled():
         return None
@@ -248,8 +239,8 @@ def download_prebuilt_binary(
     asset_url = f"{base_url}/v{version}/{asset}"
 
     marker = target.parent / _TIMEOUT_MARKER
-    if _recent_failure(marker, manifest_url):
-        logger.debug("Skipping prebuilt %s after a recent lookup failure", binary_name)
+    if _recently_timed_out(marker, manifest_url):
+        logger.debug("Skipping prebuilt %s: %s timed out recently", binary_name, manifest_url)
         return None
 
     print(f"Checking for a prebuilt {binary_name} v{version}…", file=sys.stderr)
@@ -259,8 +250,8 @@ def download_prebuilt_binary(
                 manifest_url, timeout=_MANIFEST_TIMEOUT_SECONDS, max_bytes=_MAX_MANIFEST_BYTES
             )
         except OSError as exc:
-            if not remember_misses and _timed_out(exc):
-                _remember_failure(marker, manifest_url)
+            if _timed_out(exc):
+                _remember_timeout(marker, manifest_url)
             raise
         manifest = json.loads(manifest_raw)
         if not isinstance(manifest, dict) or manifest.get("version") != version:
@@ -284,7 +275,7 @@ def download_prebuilt_binary(
         )
         actual_sha = hashlib.sha256(archive_bytes).hexdigest()
         if not hmac.compare_digest(actual_sha, expected_sha):
-            logger.warning("Prebuilt %s checksum mismatch. Ignoring the archive.", asset)
+            logger.warning("Prebuilt %s checksum mismatch; falling back to local Go build", asset)
             return None
 
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -309,8 +300,3 @@ def download_prebuilt_binary(
     ) as exc:
         logger.debug("Prebuilt %s download unavailable: %s", binary_name, exc)
         return None
-    finally:
-        # A local metadata query should not check GitHub on every invocation
-        # when this revision has no published reader or the host is offline.
-        if remember_misses and not target.is_file():
-            _remember_failure(marker, manifest_url)

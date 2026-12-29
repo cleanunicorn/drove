@@ -23,8 +23,6 @@ Choose a command for its arguments, options, examples and effects, or
 ## Models and tuning
 
 [`drove models`](./commands/models.md) manages the local model store.
-The [Blood GGUF reader](./configuration.md#blood-gguf-reader) handles metadata
-checks by default. Drove falls back to Python while the reader is unavailable.
 Use model names from `list` in chat and API requests.
 For `drove tune`, [`--memory` and `--vram`](./commands/tune.md#plan-for-another-machine)
 simulate hardware for planning. [`--bench`](./commands/tune.md#benchmark-a-gguf-model)

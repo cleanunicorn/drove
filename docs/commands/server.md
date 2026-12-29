@@ -37,11 +37,6 @@ Go proxy is unavailable, Drove warns and falls back to Python. Explicitly
 selecting Go requires a working binary. An invalid `DROVE_PROXY_BIN` stops
 Go startup even when the selection was implicit.
 
-Both proxies use the [Blood GGUF reader](../configuration.md#blood-gguf-reader)
-by default for metadata checks at model load. If the reader was unavailable
-at first, a running server can pick it up on the next GGUF inspection.
-Set reader overrides in the server environment before startup.
-
 At startup Drove creates the model directory if needed and reports the
 endpoint, selected config and proxy. The first request for a model starts
 its backend. An empty loaded-model list is normal before that request.

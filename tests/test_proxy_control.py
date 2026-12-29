@@ -1,4 +1,4 @@
-"""Tests for the private Python control plane used by the opt-in Go proxy."""
+"""Tests for the private Python control plane used by the Go proxy."""
 
 from __future__ import annotations
 
@@ -43,19 +43,6 @@ def _mock_manager(
     mgr.stop = AsyncMock()
     app.state.manager = mgr  # type: ignore[attr-defined]
     return mgr
-
-
-@pytest.mark.asyncio
-async def test_control_routes_not_exposed_by_default(tmp_path: Path) -> None:
-    app = create_app(_make_config(tmp_path))
-    mgr = _mock_manager(app)
-    mgr.is_running = False
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post("/internal/v1/claim", json={"version": 1, "claim_id": "c1"})
-    # Without control_token, hits the catch-all proxy which rejects missing model with 400.
-    assert resp.status_code == 400
-    assert not hasattr(app.state, "proxy_control")
 
 
 @pytest.mark.asyncio

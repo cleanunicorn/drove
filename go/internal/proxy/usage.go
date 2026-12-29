@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// UsageTailBytes matches proxy.py's _USAGE_TAIL_BYTES (1 MiB).
+// UsageTailBytes is how much of a response is kept to read token usage, which sits at the end.
 const UsageTailBytes = 1024 * 1024
 
 // TokenUsage holds best-effort token counts and speed extracted from a response tail.
@@ -16,8 +16,8 @@ type TokenUsage struct {
 	Speed      *float64
 }
 
-// TailBuffer keeps at most the last limit bytes written to it, matching proxy.py's
-// amortized compaction (compact when len > 2*limit).
+// TailBuffer keeps at most the last limit bytes written to it. It compacts only when
+// it exceeds 2*limit, so the copying cost is amortized.
 type TailBuffer struct {
 	buf   []byte
 	limit int
@@ -55,7 +55,7 @@ func (t *TailBuffer) Bytes() []byte {
 	return t.buf
 }
 
-// ExtractUsage mirrors proxy.py's _record_usage token extraction logic.
+// ExtractUsage reads token counts and speed from the end of a response, best effort.
 func ExtractUsage(body []byte) TokenUsage {
 	var out TokenUsage
 	if len(body) == 0 {

@@ -112,7 +112,7 @@ install:
 	elif [ -z "$${DROVE_CHAT_BIN:-}" ] && [ -x "$$HOME/.local/bin/drove-chat" ]; then \
 		echo "[drove] note: standalone $$HOME/.local/bin/drove-chat overrides bundled builds; refresh with 'make install-go-chat' or remove it." >&2; \
 	fi; \
-	if [ "$${DROVE_PROXY_IMPL:-go}" = go ] && [ -z "$${DROVE_PROXY_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-proxy" ]; then \
+	if [ -z "$${DROVE_PROXY_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-proxy" ]; then \
 		go_path="$$PATH"; \
 		case "$$GO_BIN_DIR" in /*) go_path="$$GO_BIN_DIR:$$PATH" ;; esac; \
 		PATH="$$go_path" "$$tool_python" -I -m drove.proxy_binary; \

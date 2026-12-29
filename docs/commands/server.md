@@ -8,7 +8,7 @@ Run the OpenAI-compatible proxy or [check a running server](#drove-server-status
 ## `drove serve`
 
 ```text
-drove server [--host HOST] [--port PORT] [--proxy go|python]
+drove server [--host HOST] [--port PORT]
 ```
 
 Start the server in the foreground. For local access, bind to loopback.
@@ -26,25 +26,24 @@ background, see [Install a user service](../operations.md#install-a-background-u
 | --- | --- |
 | `--host HOST` | Override `listen_host`. The default `0.0.0.0` listens on **all interfaces** and the API has **no authentication**. |
 | `--port PORT` | Override `listen_port` (default `8080`). Use the same port for clients and status checks. |
-| `--proxy go` or `--proxy python` | Select the Go streaming proxy or the Python FastAPI/Uvicorn implementation. This overrides `DROVE_PROXY_IMPL`. |
 
-Drove prefers Go. It looks for `~/.local/bin/drove-proxy`, then a cached
-build, then a [matching prebuilt release](../go-migration.md#prebuilt-binaries-and-go-requirement).
-If that check times out, Drove skips it for an hour.
-It can build the bundled sources with Go 1.25+. Set `DROVE_PROXY_BIN`
-to an absolute executable path to take precedence over both. If the default
-Go proxy is unavailable, Drove warns and falls back to Python. Explicitly
-selecting Go requires a working binary. An invalid `DROVE_PROXY_BIN` stops
-Go startup even when the selection was implicit.
+The server forwards requests through a Go proxy, `drove-proxy`. Drove looks
+for it at `~/.local/bin/drove-proxy`, then for a cached build, then for a
+[matching prebuilt release](../go-migration.md#prebuilt-binaries-and-go-requirement).
+If there is no match, it builds the bundled sources with Go 1.25+. If the
+release check times out and Go is available, Drove skips the check for an
+hour and builds locally. Set `DROVE_PROXY_BIN` to an absolute executable
+path to take precedence over all of these. If no proxy can be prepared or
+`DROVE_PROXY_BIN` is invalid, the server exits with an explanation.
 
 At startup Drove creates the model directory if needed and reports the
-endpoint, selected config and proxy. The first request for a model starts
+endpoint and selected config. The first request for a model starts
 its backend. An empty loaded-model list is normal before that request.
 [Resource limits](../configuration.md#model-eviction) and the idle timer
 determine when Drove unloads models. See [request flow](../architecture.md#request-flow)
 for how the proxy and server manager work together.
 
-Both proxy implementations connect directly to the workers Drove starts.
+The proxy connects directly to the workers Drove starts.
 Forwarded requests, health checks and prompt-cache operations bypass
 environment proxies.
 

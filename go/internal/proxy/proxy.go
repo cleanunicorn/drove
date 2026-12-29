@@ -21,7 +21,7 @@ const (
 	// pathological upload cannot exhaust proxy memory.
 	DefaultMaxRequestBodyBytes int64 = 256 * 1024 * 1024
 
-	// DefaultUpstreamTimeout matches proxy.py's httpx.AsyncClient(timeout=300.0).
+	// DefaultUpstreamTimeout bounds the wait for a worker's response headers.
 	DefaultUpstreamTimeout = 300 * time.Second
 )
 

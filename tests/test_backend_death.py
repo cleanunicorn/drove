@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -160,29 +159,6 @@ async def test_failed_release_returns_the_reason(tmp_path: Path) -> None:
         released = await client.post("/internal/v1/release", json={**common, "error": True})
     assert released.json() == {"released": True, "message": "why"}
     manager.request_finished.assert_called_once_with("demo", "slot")
-
-
-async def test_python_proxy_ends_an_event_stream_with_the_reason() -> None:
-    from drove.proxy import _counting_stream
-    from drove.stats import ProxyStats
-
-    async def dying() -> AsyncIterator[bytes]:
-        yield b'data: {"cho'
-        raise httpx.ReadError("gone")
-
-    manager = MagicMock()
-    manager.lost_backend_message = AsyncMock(return_value="why")
-    stats = ProxyStats()
-    chunks = [c async for c in _counting_stream(dying(), stats, manager, "demo", event_stream=True)]
-    assert (
-        json.loads(chunks[-1].decode().strip().removeprefix("data: "))["error"]["message"] == "why"
-    )
-    assert chunks[-1].startswith(b"\n\n")
-    manager.request_finished.assert_called_once()
-
-    with pytest.raises(httpx.ReadError):  # any other body must look cut off
-        async for _ in _counting_stream(dying(), stats, manager, "demo"):
-            pass
 
 
 _CALL = {

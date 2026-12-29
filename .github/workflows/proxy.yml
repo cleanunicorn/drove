@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Python proxy and control-plane baseline
+      - name: Python control plane
         run: uv run --locked pytest tests/test_proxy.py tests/test_proxy_observe.py tests/test_proxy_control.py
 
       - uses: actions/setup-go@v6
@@ -65,7 +65,7 @@ jobs:
           uv run --no-project --python 3.14 python -c "import glob, zipfile; z = zipfile.ZipFile(glob.glob('$RUNNER_TEMP/dist/*.whl')[0]); names = set(z.namelist()); assert 'drove/_go_chat/main.go' in names and 'drove/_go_proxy/cmd/drove-proxy/main.go' in names and 'go/go.mod' not in names; z.extractall('$RUNNER_TEMP/unpacked')"
           GOMODCACHE="$RUNNER_TEMP/empty-modcache" GOPROXY=off GOWORK=off CGO_ENABLED=0 go -C "$RUNNER_TEMP/unpacked/drove/_go_proxy" build -mod=readonly -buildvcs=false -trimpath -o "$RUNNER_TEMP/drove-proxy-wheel" ./cmd/drove-proxy
 
-      - name: Benchmark Python vs Go streaming proxy on demand
+      - name: Benchmark streaming proxy overhead on demand
         if: github.event_name == 'workflow_dispatch'
         env:
           DROVE_PROXY_BIN: ${{ github.workspace }}/build/drove-proxy

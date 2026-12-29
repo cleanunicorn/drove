@@ -217,12 +217,15 @@ def download_prebuilt_binary(
     binary_name: str,
     source_digest: str,
     target: Path,
+    skip_after_timeout: bool = True,
 ) -> Path | None:
     """Download, verify and atomically cache a prebuilt release binary.
 
     Returns *target* on success, or ``None`` if prebuilt downloads are disabled,
     the platform is unsupported, the release manifest does not match the local
     Go sources, or the network/verification fails (caller falls back to local Go).
+    A caller with no such fallback passes ``skip_after_timeout=False`` to retry
+    even if the last check timed out.
     """
     if _prebuilt_disabled():
         return None
@@ -239,7 +242,7 @@ def download_prebuilt_binary(
     asset_url = f"{base_url}/v{version}/{asset}"
 
     marker = target.parent / _TIMEOUT_MARKER
-    if _recently_timed_out(marker, manifest_url):
+    if skip_after_timeout and _recently_timed_out(marker, manifest_url):
         logger.debug("Skipping prebuilt %s: %s timed out recently", binary_name, manifest_url)
         return None
 

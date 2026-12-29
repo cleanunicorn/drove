@@ -27,7 +27,8 @@ development checkout with modified Go sources, or with
 sources locally with **Go 1.25 or newer**:
 
 - If the release check times out, Drove skips it for an hour, so later starts do
-  not wait again. To retry sooner, delete `.release-timeout` from the version's
+  not wait again. The server keeps checking if Go is missing, because it cannot
+  start without `drove-proxy`. To retry sooner, delete `.release-timeout` from the version's
   folder in `~/.cache/drove/chat/` or `~/.cache/drove/proxy/`.
 - If the chat client needs a local build, `make install` checks for Go 1.25+.
   If Go is missing or older,
@@ -37,7 +38,8 @@ sources locally with **Go 1.25 or newer**:
   builds the chat client.
 - For non-interactive installs, pass `DROVE_INSTALL_GO=1` to install Go
   automatically or `DROVE_INSTALL_GO=0` to skip it.
-- [Headless chat](./commands/chat.md#headless-chat) (`drove chat -p`), `drove serve`,
+- `drove serve` needs `drove-proxy`, from a release or a local build.
+- [Headless chat](./commands/chat.md#headless-chat) (`drove chat -p`),
   `drove observe web`, and `drove models download` do not require a local Go
   compiler.
 
@@ -118,7 +120,7 @@ Go handles terminal input and rendering. In the [Linux streaming benchmark](./pr
 The [Python controller](./architecture.md#interactive-chat) still owns model
 requests, tools, permission checks, snapshots, and session storage.
 [Headless chat](./commands/chat.md#headless-chat), the server and `drove observe web`
-need no Go client.
+need no Go chat client.
 
 ## Request browser and download picker
 

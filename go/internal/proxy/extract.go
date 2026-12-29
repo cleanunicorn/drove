@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// hopByHop matches proxy.py's _HOP_BY_HOP header set.
+// hopByHop lists headers that apply to one connection and are never forwarded.
 var hopByHop = map[string]struct{}{
 	"connection":          {},
 	"keep-alive":          {},
@@ -60,6 +60,11 @@ func ExtractModel(contentTypeHeader string, body []byte) (value any, present boo
 				return nil, false
 			}
 			if part.FormName() == "model" {
+				if part.FileName() != "" {
+					// An uploaded file is not a model name; the control plane rejects null.
+					_ = part.Close()
+					return nil, true
+				}
 				raw, err := io.ReadAll(io.LimitReader(part, 4096))
 				_ = part.Close()
 				if err != nil {
@@ -73,7 +78,8 @@ func ExtractModel(contentTypeHeader string, body []byte) (value any, present boo
 	return nil, false
 }
 
-// InjectSpeechDefaultModel mirrors proxy.py's default-model injection for v1/audio/speech.
+// InjectSpeechDefaultModel names the default model in a v1/audio/speech body, which the
+// speech worker requires.
 // Returns the (possibly updated) body and whether the body was rewritten.
 func InjectSpeechDefaultModel(contentTypeHeader string, body []byte, model string) ([]byte, bool) {
 	if !strings.Contains(contentTypeHeader, "application/json") {

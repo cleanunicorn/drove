@@ -1,4 +1,4 @@
-"""Run the opt-in Go streaming proxy in front of the Python control plane."""
+"""Run the Go streaming proxy in front of the Python control plane."""
 
 from __future__ import annotations
 
@@ -162,9 +162,7 @@ async def serve_with_go_proxy(
                     wait_proc.cancel()
                 await asyncio.gather(wait_stop, wait_proc, return_exceptions=True)
         finally:
-            proxy_control = getattr(app.state, "proxy_control", None)
-            if proxy_control is not None:
-                proxy_control.release_all(app.state.manager, app.state.stats)
+            app.state.proxy_control.release_all(app.state.manager, app.state.stats)
             uv_server.should_exit = True
             if not uv_task.done():
                 await uv_task
@@ -201,7 +199,7 @@ def run_go_proxy_server(
     proxy_bin: Path | None = None,
     on_ready: Callable[[str], None] | None = None,
 ) -> None:
-    """Synchronous entry point used by ``drove server`` when Go proxy is selected."""
+    """Synchronous entry point used by ``drove server``."""
     asyncio.run(
         serve_with_go_proxy(
             config,

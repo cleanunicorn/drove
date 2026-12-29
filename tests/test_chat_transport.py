@@ -4,17 +4,15 @@ import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from drove.chat_http import chat_http_options
 from drove.chat_models import CatalogError, ChatModel, fetch_models, fetch_models_async
 from drove.config import Config
 from drove.headless import HeadlessRun, run_headless
-from drove.proxy import create_app
 from drove.server_manager import ServerManager, _ModelInstance
 from drove.tui import GoChat
 
@@ -106,24 +104,6 @@ def test_local_https_bypasses_proxies_and_keeps_certificate_settings(host):
         options = chat_http_options(f"https://{host}:8443/api")
     create_context.assert_called_once_with()
     assert options == {"trust_env": False, "verify": create_context.return_value}
-
-
-def test_python_proxy_forwards_directly_to_worker(tmp_path, proxy_requests):
-    app = create_app(Config(models_dir=tmp_path, prompt_cache=False))
-    with (
-        recording_server() as (worker, direct),
-        patch.object(app.state.manager, "ensure_running", new_callable=AsyncMock),
-        patch.object(app.state.manager, "base_url_for", return_value=worker),
-        TestClient(app) as client,
-    ):
-        response = client.post(
-            "/v1/chat/completions",
-            json={"model": "m", "messages": []},
-            headers={"Authorization": "Bearer key"},
-        )
-        assert response.status_code == 200
-    assert direct == [("/v1/chat/completions", "Bearer key")]
-    assert proxy_requests == []
 
 
 async def test_worker_health_and_prompt_cache_bypass_proxies(tmp_path, proxy_requests):

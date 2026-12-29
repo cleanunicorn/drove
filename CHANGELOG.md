@@ -4,9 +4,23 @@
 
 ### Changed
 
+- Made the Go proxy the only one behind [`drove server`](docs/commands/server.md).
+  The server now exits with instructions if it cannot download or build
+  `drove-proxy`, where it used to switch to a slower Python proxy.
 - Sped up GGUF inspection on models with large vocabularies by reading
   metadata and the sliding-window setting in
   [one pass](docs/proposals/2026-12-27-blood-gguf.md).
+
+### Removed
+
+- Removed the Python proxy with `drove server --proxy` and `DROVE_PROXY_IMPL`.
+  Drop the option from scripts and service files, since the server rejects it.
+  The environment variable no longer has any effect.
+
+### Fixed
+
+- Rejected audio requests that upload a file as the `model` field instead of
+  treating the file's contents as a model name.
 
 ## v0.64.8 (2026-12-27)
 

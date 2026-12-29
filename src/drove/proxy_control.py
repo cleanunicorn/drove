@@ -1,4 +1,4 @@
-"""Private control-plane endpoints for the opt-in Go streaming proxy.
+"""Private control-plane endpoints for the Go streaming proxy.
 
 Python remains the sole owner of ServerManager (backend subprocesses, LRU
 eviction, idle unload, prompt cache), ProxyStats, config hot-reload, and

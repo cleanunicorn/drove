@@ -467,8 +467,6 @@ Manage the drove server.
 
 --host TEXT     Listen host.
 --port INTEGER  Listen port.
---proxy TEXT    Proxy implementation. Go is the default. Use 'python' for
-                FastAPI/Uvicorn.
 ```
 
 ## [`drove server status`](./commands/server.md#drove-server-status)

@@ -21,8 +21,8 @@ release archive, verifies both its SHA-256 checksum and that its bundled Go
 source digest matches your installed version, and caches it under
 `~/.cache/drove/`.
 
-If a matching prebuilt binary is unavailable (for example, offline, on a local
-development checkout with modified Go sources, or with
+If a matching prebuilt binary is unavailable (for example, offline, on a
+commit whose Go sources differ from the latest release, or with
 `DROVE_NO_PREBUILT_BINARIES=1`), Drove falls back to compiling the bundled Go
 sources locally with **Go 1.25 or newer**:
 
@@ -61,10 +61,10 @@ Run `make install` first to use Drove's Python 3.14.
    elsewhere and quit with **Ctrl+Q**. Drafts and pending messages are
    temporary.
 2. Use your usual [upgrade method](./operations.md#upgrade-drove).
-   `drove upgrade` tracks GitHub's default branch. To stay on a particular
+   `drove upgrade` installs the latest GitHub release. To stay on a particular
    checkout, run `drove upgrade --repo "$PWD"` or `make install` from its
    root. If you installed a standalone client earlier,
-   [check for overrides](#updating-a-standalone-client) before launching chat.
+   [check for overrides](#updating-standalone-binaries) before launching chat.
 3. Return to the directory where you started your conversation and run:
 
    ```sh
@@ -95,7 +95,7 @@ If no client binary exists and Go 1.25+ is missing or the build fails,
 launch or session without replaying work. Check saved messages and workspace
 changes before resending an interrupted request.
 
-## Updating a standalone client
+## Updating standalone binaries
 
 If you installed a standalone Go build earlier, upgrading Drove can leave
 that copy in use. Drove checks these locations in order:
@@ -110,6 +110,11 @@ For automatic updates, clear the override and remove any standalone copy at
 `make install-go-chat` from the checkout matching the installed Python
 package. The client displays conversation contents and handles tool approval
 prompts, so use only a build you trust.
+
+The server looks for `drove-proxy` the same way, using `DROVE_PROXY_BIN` and
+`~/.local/bin/drove-proxy`. It warns if the copy in `~/.local/bin` was built from
+other sources than the installed version. Remove that copy, or update it with
+`make install-go-proxy`. Copies built before this check existed always warn.
 
 ## What moved and why
 

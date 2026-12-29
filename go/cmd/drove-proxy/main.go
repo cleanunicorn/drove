@@ -17,6 +17,10 @@ import (
 
 const controlTokenEnv = "DROVE_PROXY_CONTROL_TOKEN"
 
+// sourceDigest identifies the sources this binary was built from, so drove can
+// spot an outdated copy. Builds set it with -ldflags "-X main.sourceDigest=...".
+var sourceDigest string
+
 func main() {
 	var (
 		listen        = flag.String("listen", "127.0.0.1:8080", "Address to listen on (host:port)")
@@ -24,8 +28,14 @@ func main() {
 		controlURL    = flag.String("control-url", "", "HTTP URL of control plane (for tests)")
 		tokenFlag     = flag.String("token", "", "Shared secret token for control plane requests (prefer "+controlTokenEnv+" env var)")
 		readyFD       = flag.Int("ready-fd", -1, "Optional file descriptor to write the bound listen address once ready")
+		showDigest    = flag.Bool("source-digest", false, "Print the digest of the sources this binary was built from and exit")
 	)
 	flag.Parse()
+
+	if *showDigest {
+		fmt.Println(sourceDigest)
+		return
+	}
 
 	token := *tokenFlag
 	if token == "" {

@@ -33,7 +33,9 @@ for it at `~/.local/bin/drove-proxy`, then for a cached build, then for a
 If there is no match, it builds the bundled sources with Go 1.25+. If the
 release check times out and Go is available, Drove skips the check for an
 hour and builds locally. Set `DROVE_PROXY_BIN` to an absolute executable
-path to take precedence over all of these. If no proxy can be prepared or
+path to take precedence over all of these. A copy in `~/.local/bin` that does
+not match the installed version still runs, with a
+[warning to update it](../go-migration.md#updating-standalone-binaries). If no proxy can be prepared or
 `DROVE_PROXY_BIN` is invalid, the server exits with an explanation.
 
 At startup Drove creates the model directory if needed and reports the

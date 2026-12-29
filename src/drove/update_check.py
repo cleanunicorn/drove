@@ -20,7 +20,8 @@ from drove.atomic_write import write_text_atomic
 
 logger = logging.getLogger(__name__)
 
-RELEASES_API_URL = "https://api.github.com/repos/cleanunicorn/drove/releases/latest"
+_RELEASES_API_TEMPLATE = "https://api.github.com/repos/{repo}/releases/latest"
+RELEASES_API_URL = _RELEASES_API_TEMPLATE.format(repo="cleanunicorn/drove")
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 REQUEST_TIMEOUT_SECONDS = 3.0
 _CACHE_VERSION = 1
@@ -119,6 +120,46 @@ def _installed_version() -> str | None:
         return None
 
 
+def _request_headers(version: str | None) -> dict[str, str]:
+    return {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"drove/{version}" if version else "drove",
+    }
+
+
+def _stable_tag(data: object) -> str | None:
+    """Return the tag of a published, stable release from a GitHub API response."""
+    if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+        return None
+    raw_tag = data.get("tag_name")
+    if not isinstance(raw_tag, str) or _parse_release_tuple(raw_tag) is None:
+        return None
+    return raw_tag.strip()
+
+
+def latest_release_tag(repo: str, *, timeout: float = 10.0) -> str | None:
+    """Return the latest published release tag of a GitHub ``owner/name`` repository.
+
+    Returns None if the repository has no stable release. Raises OSError if
+    GitHub cannot be reached or gives an unusable answer.
+    """
+    import httpx
+
+    try:
+        response = httpx.get(
+            _RELEASES_API_TEMPLATE.format(repo=repo),
+            headers=_request_headers(_installed_version()),
+            timeout=timeout,
+            follow_redirects=True,
+        )
+        if response.status_code == httpx.codes.NOT_FOUND:
+            return None
+        response.raise_for_status()
+        return _stable_tag(response.json())
+    except (httpx.HTTPError, ValueError) as exc:
+        raise OSError(f"Could not look up the latest release of {repo}: {exc}") from exc
+
+
 async def check_for_update(
     cache_path: Path,
     *,
@@ -146,31 +187,17 @@ async def check_for_update(
 
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            response = await client.get(
-                api_url,
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": f"drove/{current}",
-                },
-            )
+            response = await client.get(api_url, headers=_request_headers(current))
             response.raise_for_status()
             data = response.json()
     except (httpx.HTTPError, OSError, ValueError) as exc:
         logger.debug("Update check failed: %s", exc)
         return None
 
-    if not isinstance(data, dict):
+    tag = _stable_tag(data)
+    if tag is None:
         return None
-    if data.get("draft") or data.get("prerelease"):
-        return None
-
-    raw_tag = data.get("tag_name")
-    if not isinstance(raw_tag, str) or not raw_tag.strip():
-        return None
-
-    latest = raw_tag.strip().removeprefix("v")
-    if _parse_release_tuple(latest) is None:
-        return None
+    latest = tag.removeprefix("v")
 
     raw_url = data.get("html_url")
     release_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None

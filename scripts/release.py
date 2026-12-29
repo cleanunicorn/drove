@@ -174,6 +174,9 @@ def build_binaries(
                 )
                 if offline:
                     env["GOPROXY"] = "off"
+                ldflags = "-s -w"
+                if binary_name == "drove-proxy":
+                    ldflags += f" -X main.sourceDigest={sources[binary_name]}"
                 subprocess.run(
                     [
                         "go",
@@ -181,7 +184,7 @@ def build_binaries(
                         "-mod=readonly",
                         "-buildvcs=false",
                         "-trimpath",
-                        "-ldflags=-s -w",
+                        f"-ldflags={ldflags}",
                         "-o",
                         str(built_path),
                         pkg,

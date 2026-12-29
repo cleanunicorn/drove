@@ -122,6 +122,9 @@ def test_build_binaries_writes_archives_manifest_and_checksums(
         assert args[:2] == ["go", "build"]
         assert env["CGO_ENABLED"] == "0"
         out = Path(args[args.index("-o") + 1])
+        # drove reads this back to recognize an outdated standalone proxy.
+        stamp = f"-X main.sourceDigest={release.proxy_source_digest(repo / 'go')}"
+        assert (stamp in " ".join(args)) == out.name.startswith("drove-proxy")
         out.write_bytes(f"{out.name}:{env['GOOS']}/{env['GOARCH']}".encode())
         out.chmod(0o755)
 

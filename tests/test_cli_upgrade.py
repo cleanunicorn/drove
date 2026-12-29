@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 from drove import checkout
 from drove.cli import upgrade as upgrade_mod
 from drove.cli.main import app
+from drove.proxy_binary import NO_PROXY_EXIT_CODE
 
 UV = "/fake/bin/uv"
 COMMIT = "745f0c1e0c4cceb1a2ee42a3edc659d9f563488a"
@@ -54,6 +55,8 @@ class FakeRun:
         self.broken_binary: str | None = None
         self.service_status = (0, "")
         self.restart_code = 0
+        self.proxy_code = 0
+        self.proxy_env: dict[str, str] = {}
 
     def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(cmd))
@@ -63,6 +66,9 @@ class FakeRun:
             if cmd[0] == self.broken_binary:
                 return subprocess.CompletedProcess(cmd, 1, "", "ImportError")
             return subprocess.CompletedProcess(cmd, 0, "drove 0.28.0\n", "")
+        if cmd[1:] == ["-I", "-m", "drove.proxy_binary"]:
+            self.proxy_env = kwargs["env"]
+            return subprocess.CompletedProcess(cmd, self.proxy_code)
         if "is-active" in cmd or "print" in cmd:
             code, output = self.service_status
             return subprocess.CompletedProcess(cmd, code, output, "")
@@ -85,13 +91,19 @@ class FakeRun:
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Hermetic upgrade environment: fake uv, git, receipt lookup, and subprocesses."""
-    state: dict[str, Any] = {"receipt": None, "run": FakeRun(), "home": tmp_path / "home"}
+    state: dict[str, Any] = {
+        "receipt": None,
+        "run": FakeRun(),
+        "home": tmp_path / "home",
+        "release": "v0.28.0",
+    }
     state["home"].mkdir()
     binary = tmp_path / "drove"
     binary.touch()
     monkeypatch.setattr(upgrade_mod, "_find_uv", lambda: UV)
     monkeypatch.setattr(upgrade_mod, "_find_receipt_path", lambda _uv: state["receipt"])
     monkeypatch.setattr(upgrade_mod, "_current_version", lambda: "0.27.0")
+    monkeypatch.setattr(upgrade_mod, "latest_release_tag", lambda _repo: state["release"])
     monkeypatch.setattr(
         upgrade_mod.shutil,
         "which",
@@ -146,7 +158,7 @@ def test_parse_receipt_returns_none_for_unusable_receipts(tmp_path: Path, body: 
 # ── package specs ───────────────────────────────────────────────────────────────
 
 
-def test_spec_defaults_to_github_main_and_drops_a_pinned_receipt_rev(tmp_path: Path) -> None:
+def test_spec_without_a_ref_drops_a_pinned_receipt_rev(tmp_path: Path) -> None:
     receipt = upgrade_mod.ToolReceipt(
         receipt_path=tmp_path / "r.toml", git_url="https://github.com/me/drove.git?rev=v0.1.0"
     )
@@ -235,6 +247,77 @@ def test_upgrade_skips_current_git_install(git_install: Path, env: dict[str, Any
     assert env["run"].calls == [
         ["git", "ls-remote", "--", "https://example.test/drove.git", "HEAD"]
     ]
+
+
+@pytest.fixture
+def github_install(git_install: Path, env: dict[str, Any]) -> Path:
+    env["receipt"].write_text(
+        f'[tool]\nrequirements = [{{ name = "drove", git = "{upgrade_mod.DEFAULT_REPO_URL}" }}]\n'
+    )
+    return git_install
+
+
+def test_upgrade_installs_the_latest_release(github_install: Path, env: dict[str, Any]) -> None:
+    env["run"].remote = f"{'a' * 40}\trefs/tags/v0.28.0\n"
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    [install] = env["run"].installs
+    assert install[-1] == f"drove @ git+{upgrade_mod.DEFAULT_REPO_URL}@v0.28.0"
+
+
+def test_upgrade_compares_the_commit_an_annotated_release_tag_points_to(
+    github_install: Path, env: dict[str, Any]
+) -> None:
+    env["run"].remote = f"{'a' * 40}\trefs/tags/v0.28.0\n{COMMIT}\trefs/tags/v0.28.0^{{}}\n"
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert "already up to date" in _output(result)
+    assert env["run"].installs == []
+
+
+def test_upgrade_never_downgrades_a_newer_install(
+    github_install: Path, env: dict[str, Any]
+) -> None:
+    env["release"] = "v0.26.0"
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert "0.27.0 is newer than the latest release (v0.26.0)" in _output(result)
+    assert env["run"].calls == []
+
+
+@pytest.mark.parametrize("args", [[], ["--dry-run"], ["--force"]])
+def test_upgrade_does_not_install_main_when_the_release_lookup_fails(
+    github_install: Path,
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+) -> None:
+    def fail(_repo: str) -> str:
+        raise OSError("Could not look up the latest release: offline")
+
+    monkeypatch.setattr(upgrade_mod, "latest_release_tag", fail)
+    result = CliRunner().invoke(app, ["upgrade", *args])
+    assert result.exit_code == 1
+    assert "offline" in _output(result)
+    assert "--ref main" in _output(result)
+    assert env["run"].calls == []
+    # Naming a version needs no lookup.
+    assert CliRunner().invoke(app, ["upgrade", "--ref", "main"]).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("url", "repo"),
+    [
+        ("https://github.com/me/drove.git", "me/drove"),
+        ("ssh://git@github.com/me/drove", "me/drove"),
+        ("https://gitlab.com/me/drove.git", None),
+        ("file:///src/drove", None),
+    ],
+)
+def test_only_github_repositories_are_asked_for_releases(
+    monkeypatch: pytest.MonkeyPatch, url: str, repo: str | None
+) -> None:
+    monkeypatch.setattr(upgrade_mod, "latest_release_tag", lambda asked: f"asked {asked}")
+    assert upgrade_mod._latest_release(url) == (f"asked {repo}" if repo else None)
 
 
 @pytest.mark.parametrize("remote", ["", "invalid\tHEAD\n", f"{COMMIT[:-1]}b\tHEAD\n"])
@@ -402,11 +485,13 @@ def test_checkout_upgrade_skips_matching_untagged_commit(
     checkout_install: Path, env: dict[str, Any]
 ) -> None:
     checkout_install.write_text(COMMIT + "\n")
+    env["run"].remote = f"{COMMIT}\trefs/tags/v0.28.0\n"
     result = CliRunner().invoke(app, ["upgrade"])
     assert result.exit_code == 0, result.output
     assert "already up to date" in _output(result)
     assert "installing from GitHub" not in _output(result)
-    assert env["run"].calls == [["git", "ls-remote", "--", upgrade_mod.DEFAULT_REPO_URL, "HEAD"]]
+    refs = ["refs/tags/v0.28.0^{}", "refs/tags/v0.28.0"]
+    assert env["run"].calls == [["git", "ls-remote", "--", upgrade_mod.DEFAULT_REPO_URL, *refs]]
 
 
 @pytest.mark.parametrize("recorded", [None, "invalid", "a" * 40])
@@ -415,7 +500,8 @@ def test_checkout_upgrade_never_infers_installed_commit_from_release_tag(
 ) -> None:
     if recorded:
         checkout_install.write_text(recorded)
-    env["run"].remote += f"{COMMIT}\trefs/tags/v0.27.0\n"
+    env["release"] = "v0.27.0"
+    env["run"].remote = f"{COMMIT}\trefs/tags/v0.27.0\n"
     result = CliRunner().invoke(app, ["upgrade"])
     assert result.exit_code == 0, result.output
     assert "installing from GitHub" in _output(result)
@@ -429,6 +515,7 @@ def test_local_repo_install_records_commit_for_next_upgrade(
         result = CliRunner().invoke(app, ["upgrade", "--repo", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert checkout_install.read_text().strip() == COMMIT
+    env["run"].remote = f"{COMMIT}\trefs/tags/v0.28.0\n"
     current = CliRunner().invoke(app, ["upgrade"])
     assert current.exit_code == 0, current.output
     assert "already up to date" in _output(current)
@@ -515,7 +602,7 @@ entrypoints = [{{ name = "drove", install-path = "{binary}", from = "drove" }}]
             "rich>=13",
             "--with-editable",
             "/src/local",
-            "drove[asr] @ git+https://github.com/cleanunicorn/drove.git",
+            "drove[asr] @ git+https://github.com/cleanunicorn/drove.git@v0.28.0",
         ]
     ]
     output = _output(result)
@@ -529,14 +616,14 @@ def test_upgrade_without_a_receipt_uses_default_extras_and_python(env: dict[str,
     assert result.exit_code == 0, result.output
     assert env["run"].calls == []
     assert result.output.strip().endswith(
-        f"--python 3.14 'drove[asr,mlx] @ git+{upgrade_mod.DEFAULT_REPO_URL}'"
+        f"--python 3.14 'drove[asr,mlx] @ git+{upgrade_mod.DEFAULT_REPO_URL}@v0.28.0'"
     )
 
 
 def test_upgrade_extras_option_overrides_and_empty_means_none(env: dict[str, Any]) -> None:
     result = CliRunner().invoke(app, ["upgrade", "--dry-run", "--extras", ""])
     assert result.exit_code == 0, result.output
-    assert f"'drove @ git+{upgrade_mod.DEFAULT_REPO_URL}'" in result.output
+    assert f"'drove @ git+{upgrade_mod.DEFAULT_REPO_URL}@v0.28.0'" in result.output
 
 
 def test_upgrade_notes_that_a_checkout_install_switches_to_github(
@@ -549,7 +636,7 @@ def test_upgrade_notes_that_a_checkout_install_switches_to_github(
     result = CliRunner().invoke(app, ["upgrade", "--dry-run"])
     assert result.exit_code == 0, result.output
     assert "installed from the local checkout /src/drove" in _output(result)
-    assert f"'drove @ git+{upgrade_mod.DEFAULT_REPO_URL}'" in result.output
+    assert f"'drove @ git+{upgrade_mod.DEFAULT_REPO_URL}@v0.28.0'" in result.output
 
 
 def test_upgrade_refuses_an_editable_install_unless_forced(
@@ -633,6 +720,34 @@ def test_upgrade_restarts_running_systemd_service_after_install(systemd_service:
     assert systemd_service.calls[0] == systemd_service.installs[0]
     assert "Requested a restart" in result.output
     assert "Restart any running" not in result.output
+
+
+# 1 is a version without this module: it needs no Go proxy, so restart it.
+@pytest.mark.parametrize(("code", "restarts"), [(0, True), (1, True), (NO_PROXY_EXIT_CODE, False)])
+def test_upgrade_keeps_the_old_server_running_if_the_new_one_has_no_proxy(
+    git_install: Path,
+    systemd_service: FakeRun,
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    restarts: bool,
+) -> None:
+    monkeypatch.setenv("DROVE_PROXY_BIN", "/only/in/this/shell")
+    systemd_service.proxy_code = code
+    binary = env["receipt"].parent / "bin" / "drove"
+    binary.parent.mkdir(exist_ok=True)
+    binary.touch()
+    result = CliRunner().invoke(app, ["upgrade", "--force"])
+    assert result.exit_code == 0, result.output
+    python = env["receipt"].parent / "bin" / "python"
+    assert [str(python), "-I", "-m", "drove.proxy_binary"] in systemd_service.calls
+    assert "DROVE_PROXY_BIN" not in systemd_service.proxy_env
+    restart = ["systemctl", "--user", "try-restart", "drove.service"]
+    assert (restart in systemd_service.calls) is restarts
+    if not restarts:
+        output = _output(result)
+        assert "still runs the previous version" in output
+        assert "systemctl --user restart drove.service" in output
 
 
 def test_working_path_copy_cannot_mask_a_broken_service_binary(

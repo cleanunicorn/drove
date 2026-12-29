@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,10 +17,13 @@ import httpx
 import pytest
 
 from drove.config import Config
+from drove.go_release import proxy_source_digest
 from drove.proxy_binary import (
+    NO_PROXY_EXIT_CODE,
     PROXY_BIN_ENV,
     ProxyBinaryError,
     _go_module_root,
+    local_proxy_binary,
     resolve_proxy_binary,
 )
 from drove.proxy_runner import format_listen_addr, serve_with_go_proxy
@@ -351,3 +356,61 @@ async def test_proxy_crash_fails_the_server_but_a_signalled_exit_does_not(
             await asyncio.wait_for(run, timeout=10.0)
     else:
         await asyncio.wait_for(run, timeout=10.0)
+
+
+@pytest.mark.parametrize(
+    ("script", "stale"),
+    [
+        ("echo {digest}", False),
+        ("echo " + "0" * 64, True),
+        # Builds from before --source-digest existed.
+        ("echo 'flag provided but not defined' >&2; exit 2", True),
+    ],
+)
+def test_outdated_standalone_proxy_is_used_with_a_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: str,
+    stale: bool,
+) -> None:
+    monkeypatch.delenv(PROXY_BIN_ENV, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    standalone = tmp_path / ".local/bin/drove-proxy"
+    standalone.parent.mkdir(parents=True)
+    digest = proxy_source_digest(_go_module_root())
+    standalone.write_text("#!/bin/sh\n" + script.format(digest=digest) + "\n")
+    standalone.chmod(0o755)
+
+    assert resolve_proxy_binary() == standalone
+    assert ("make install-go-proxy" in capsys.readouterr().err) is stale
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not installed")
+def test_local_build_reports_the_sources_it_came_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(PROXY_BIN_ENV, raising=False)
+    # Keep Go's build cache while moving drove's.
+    monkeypatch.setattr("drove.proxy_binary.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("DROVE_NO_PREBUILT_BINARIES", "1")
+    built = resolve_proxy_binary()
+    standalone = tmp_path / ".local/bin/drove-proxy"
+    standalone.parent.mkdir(parents=True)
+    shutil.copy2(built, standalone)
+    local = local_proxy_binary()
+    assert local is not None
+    assert local.path == standalone
+    assert local.problem is None
+
+
+def test_module_reports_a_missing_proxy_to_upgrade(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "drove.proxy_binary"],
+        env={**os.environ, PROXY_BIN_ENV: str(tmp_path / "missing")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == NO_PROXY_EXIT_CODE
+    assert "cannot start yet" in result.stderr

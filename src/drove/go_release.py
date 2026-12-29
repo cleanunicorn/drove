@@ -278,7 +278,7 @@ def download_prebuilt_binary(
         )
         actual_sha = hashlib.sha256(archive_bytes).hexdigest()
         if not hmac.compare_digest(actual_sha, expected_sha):
-            logger.warning("Prebuilt %s checksum mismatch; falling back to local Go build", asset)
+            logger.warning("Prebuilt %s checksum mismatch; ignoring the download", asset)
             return None
 
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)

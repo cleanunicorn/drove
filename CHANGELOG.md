@@ -11,6 +11,16 @@
   metadata and the sliding-window setting in
   [one pass](docs/proposals/2026-12-27-blood-gguf.md).
 
+- Made [`drove upgrade`](docs/commands/upgrade.md) install the latest release,
+  which includes prebuilt binaries, instead of the newest commit on `main`. Use
+  `--ref main` for unreleased changes.
+- Made [`drove upgrade`](docs/commands/upgrade.md) prepare the new server's proxy
+  before restarting the background service. If that fails, the previous version
+  keeps running.
+- Added the server proxy to [`drove doctor`](docs/commands/doctor.md).
+- Added a warning when a standalone `drove-proxy` does not match the
+  [installed version](docs/go-migration.md#updating-standalone-binaries).
+
 ### Removed
 
 - Removed the Python proxy with `drove server --proxy` and `DROVE_PROXY_IMPL`.

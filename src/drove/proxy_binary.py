@@ -8,11 +8,19 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 from drove.chat_binary import INSTALL_GO_HINT, find_go_toolchain
 from drove.go_release import download_prebuilt_binary, proxy_source_digest
 
 PROXY_BIN_ENV = "DROVE_PROXY_BIN"
+#: ``python -m drove.proxy_binary`` exits with this when no proxy can be prepared.
+#: ``drove upgrade`` runs the module from another version, so keep the value stable.
+NO_PROXY_EXIT_CODE = 3
+STALE_PROXY = (
+    "does not match this drove version. "
+    "Update it with `make install-go-proxy` from a matching checkout, or remove it."
+)
 
 
 class ProxyBinaryError(Exception):
@@ -43,28 +51,79 @@ def _cache_path(go_root: Path, digest: str | None = None) -> Path:
     return home / ".cache/drove/proxy" / key / "drove-proxy"
 
 
+def _is_executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _override_binary() -> Path | None:
+    """The binary ``DROVE_PROXY_BIN`` names, or None if it is unset."""
+    override = os.environ.get(PROXY_BIN_ENV)
+    if override is None:
+        return None
+    if not override.strip():
+        raise ProxyBinaryError(f"{PROXY_BIN_ENV} is set but empty.")
+    candidate = Path(override)
+    if not candidate.is_absolute():
+        raise ProxyBinaryError(f"{PROXY_BIN_ENV} must be an absolute path: {override!r}")
+    if not _is_executable(candidate):
+        raise ProxyBinaryError(f"{PROXY_BIN_ENV} is not an executable file: {override!r}")
+    return candidate
+
+
+def _matches_sources(binary: Path) -> bool:
+    """Whether *binary* was built from this version's proxy sources.
+
+    Builds from before ``--source-digest`` existed reject the flag, so they
+    count as a mismatch.
+    """
+    try:
+        digest = proxy_source_digest(_go_module_root())
+        proc = subprocess.run(
+            [str(binary), "--source-digest"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except ProxyBinaryError, OSError, subprocess.SubprocessError, UnicodeError:
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == digest
+
+
+class LocalProxy(NamedTuple):
+    path: Path
+    #: How it was found, for display.
+    label: str
+    #: Set if it was built from other sources than this drove version ships.
+    problem: str | None = None
+
+
+def local_proxy_binary() -> LocalProxy | None:
+    """The proxy already on this machine, in launch order.
+
+    Never downloads or builds. Raises ProxyBinaryError for an invalid override.
+    """
+    if override := _override_binary():
+        return LocalProxy(override, f"{PROXY_BIN_ENV}={override}")
+    standalone = Path.home() / ".local/bin/drove-proxy"
+    if _is_executable(standalone):
+        problem = None if _matches_sources(standalone) else STALE_PROXY
+        return LocalProxy(standalone, f"standalone {standalone}", problem)
+    cached = _cache_path(_go_module_root())
+    return LocalProxy(cached, f"cached {cached}") if _is_executable(cached) else None
+
+
 def resolve_proxy_binary() -> Path:
     """Locate an explicit, installed, cached, prebuilt, or locally built drove-proxy."""
-    override = os.environ.get(PROXY_BIN_ENV)
-    if override is not None:
-        if not override.strip():
-            raise ProxyBinaryError(f"{PROXY_BIN_ENV} is set but empty.")
-        candidate = Path(override)
-        if not candidate.is_absolute():
-            raise ProxyBinaryError(f"{PROXY_BIN_ENV} must be an absolute path: {override!r}")
-        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
-            raise ProxyBinaryError(f"{PROXY_BIN_ENV} is not an executable file: {override!r}")
-        return candidate
-
-    installed = Path.home() / ".local/bin/drove-proxy"
-    if installed.is_file() and os.access(installed, os.X_OK):
-        return installed
+    if local := local_proxy_binary():
+        if local.problem:
+            print(f"[drove] warning: {local.label} {local.problem}", file=sys.stderr)
+        return local.path
 
     go_root = _go_module_root()
     digest = proxy_source_digest(go_root)
     target = _cache_path(go_root, digest)
-    if target.is_file() and os.access(target, os.X_OK):
-        return target
 
     toolchain = find_go_toolchain()
     downloaded = download_prebuilt_binary(
@@ -99,6 +158,7 @@ def resolve_proxy_binary() -> Path:
                     "-mod=readonly",
                     "-buildvcs=false",
                     "-trimpath",
+                    f"-ldflags=-X main.sourceDigest={digest}",
                     "-o",
                     str(output),
                     "./cmd/drove-proxy",
@@ -111,7 +171,10 @@ def resolve_proxy_binary() -> Path:
                 timeout=300,
             )
             if not os.access(output, os.X_OK):
-                raise ProxyBinaryError("The Go proxy cache does not allow executable files.")
+                raise ProxyBinaryError(
+                    "The Go proxy cache (~/.cache/drove/proxy) does not allow executable files. "
+                    "Set DROVE_PROXY_BIN to a built drove-proxy on another filesystem."
+                )
             output.replace(target)
         return target
     except (OSError, subprocess.SubprocessError) as exc:
@@ -126,3 +189,4 @@ if __name__ == "__main__":
         resolve_proxy_binary()
     except ProxyBinaryError as err:
         print(f"[drove] warning: `drove server` cannot start yet. {err}", file=sys.stderr)
+        sys.exit(NO_PROXY_EXIT_CODE)

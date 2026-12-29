@@ -26,7 +26,7 @@ from drove import checkout
 from drove.cli.logo import banner
 from drove.cli.output import console, error, info, section, success, warning
 from drove.launchd import LAUNCHD_LABEL, default_plist_path
-from drove.update_check import is_newer_version
+from drove.update_check import is_newer_version, latest_release_tag
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,9 @@ DEFAULT_REPO_URL = "https://github.com/cleanunicorn/drove.git"
 # receipt installs what `make install` would; tests/test_cli_upgrade.py checks they match.
 DEFAULT_PYTHON = "3.14"
 DEFAULT_EXTRAS: tuple[str, ...] = ("asr", "mlx")
+
+# Long enough for a slow download, then a local build.
+_PROXY_PREPARE_TIMEOUT_SECONDS = 600
 
 _URL_PREFIXES = ("git+", "https://", "http://", "ssh://", "file://", "git@")
 # uv lists the removed (``- drove==…``) and installed (``+ drove==…``) packages;
@@ -269,6 +272,28 @@ def _file_url_exists(url: str) -> bool:
     return local_path.exists()
 
 
+def _recorded_repo(receipt: ToolReceipt | None) -> str:
+    """The Git repository drove was installed from, or the official one."""
+    if receipt is not None and receipt.git_url:
+        candidate = urlsplit(receipt.git_url)._replace(query="", fragment="").geturl()
+        if not candidate.startswith("file://") or _file_url_exists(candidate):
+            return candidate
+    return DEFAULT_REPO_URL
+
+
+def _latest_release(url: str) -> str | None:
+    """The latest published release tag, or None if *url* has no GitHub releases.
+
+    Asks for the release, not the newest tag: a tag exists for a few minutes
+    before the prebuilt binaries that people without Go depend on.
+    """
+    parsed = urlsplit(url)
+    repo = parsed.path.strip("/").removesuffix(".git")
+    if parsed.hostname != "github.com" or repo.count("/") != 1:
+        return None
+    return latest_release_tag(repo)
+
+
 def _build_package_spec(
     repo: str | None,
     *,
@@ -310,12 +335,7 @@ def _build_package_spec(
         spec = f"{resolved}[{','.join(extras)}]" if extras else str(resolved)
         return spec, str(resolved), False
 
-    base_url = DEFAULT_REPO_URL
-    if receipt is not None and receipt.git_url:
-        candidate = urlsplit(receipt.git_url)._replace(query="", fragment="").geturl()
-        if not candidate.startswith("file://") or _file_url_exists(candidate):
-            base_url = candidate
-
+    base_url = _recorded_repo(receipt)
     target_url = f"{base_url}@{cleaned_ref}" if cleaned_ref else base_url
     return f"{pkg_name} @ git+{target_url}", target_url, True
 
@@ -327,11 +347,16 @@ def _current_version() -> str | None:
         return None
 
 
-def _remote_head(source: str) -> str | None:
-    """Best-effort lookup. Let uv handle any connection or authentication failures."""
+def _remote_commit(source: str, tag: str | None) -> str | None:
+    """Best-effort lookup of *tag*, or of the default branch without one.
+
+    Let uv handle any connection or authentication failures.
+    """
+    # An annotated tag lists its commit under the peeled name.
+    refs = [f"refs/tags/{tag}^{{}}", f"refs/tags/{tag}"] if tag else ["HEAD"]
     try:
         result = subprocess.run(
-            ["git", "ls-remote", "--", source, "HEAD"],
+            ["git", "ls-remote", "--", source, *refs],
             capture_output=True,
             text=True,
             timeout=10,
@@ -343,15 +368,16 @@ def _remote_head(source: str) -> str | None:
     if result.returncode:
         return None
 
+    found = {}
     for line in result.stdout.splitlines():
         sha, _, name = line.partition("\t")
-        if name == "HEAD" and checkout.COMMIT_RE.fullmatch(sha):
-            return sha
-    return None
+        if checkout.COMMIT_RE.fullmatch(sha):
+            found[name] = sha
+    return next((found[name] for name in refs if name in found), None)
 
 
-def _is_up_to_date(receipt: ToolReceipt, metadata: Path, source: str) -> bool:
-    """Check whether the installed tool matches the remote default branch."""
+def _is_up_to_date(receipt: ToolReceipt, metadata: Path, source: str, tag: str | None) -> bool:
+    """Check whether the installed tool matches *tag*, or the default branch without one."""
     try:
         if receipt.git_url:
             origin = json.loads((metadata / "direct_url.json").read_text(encoding="utf-8"))
@@ -369,7 +395,7 @@ def _is_up_to_date(receipt: ToolReceipt, metadata: Path, source: str) -> bool:
     return (
         isinstance(commit, str)
         and checkout.COMMIT_RE.fullmatch(commit) is not None
-        and commit == _remote_head(source)
+        and commit == _remote_commit(source, tag)
     )
 
 
@@ -491,8 +517,33 @@ def _summarize_uv_failure(output: str) -> str:
     return " ".join(chosen)
 
 
-def _restart_running_service() -> None:
-    """Restart a running user service installed by ``make service-install``."""
+def _proxy_ready(python: Path) -> bool:
+    """Have the updated install fetch or build the proxy its server cannot start without."""
+    from drove.proxy_binary import NO_PROXY_EXIT_CODE, PROXY_BIN_ENV
+
+    # The service does not inherit an override set in this shell.
+    env = {name: value for name, value in os.environ.items() if name != PROXY_BIN_ENV}
+    try:
+        # Progress and the reason for a failure go straight to the terminal.
+        proc = subprocess.run(
+            [str(python), "-I", "-m", "drove.proxy_binary"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=_PROXY_PREPARE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("Could not prepare the server proxy: %s", exc)
+        return False
+    # Other codes come from versions that do not report this, or have no Go proxy.
+    return proc.returncode != NO_PROXY_EXIT_CODE
+
+
+def _restart_running_service(python: Path | None) -> None:
+    """Restart a running user service installed by ``make service-install``.
+
+    *python* is the updated install's interpreter, if known.
+    """
     if sys.platform == "linux" and (Path.home() / ".config/systemd/user/drove.service").is_file():
         probe = ["systemctl", "--user", "is-active", "--quiet", "drove.service"]
         stopped_codes = {3, 4}  # inactive or unknown unit
@@ -521,6 +572,14 @@ def _restart_running_service() -> None:
             if not state or state[1].strip() != "running":
                 return
 
+        if python and not _proxy_ready(python):
+            warning(
+                "The updated server has no usable proxy, so the drove background service "
+                "was not restarted. It still runs the previous version.",
+                next_step=f"Fix the problem above, then run {manual}",
+            )
+            return
+
         action = "restart"
         subprocess.run(restart, capture_output=True, text=True, timeout=30, check=True)
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
@@ -542,7 +601,7 @@ def upgrade(
         str | None,
         typer.Option(
             "--ref",
-            help="Git branch, tag, or commit to install (default: latest main).",
+            help="Git branch, tag, or commit to install (default: latest release).",
         ),
     ] = None,
     repo: Annotated[
@@ -579,7 +638,7 @@ def upgrade(
         ),
     ] = False,
 ) -> None:
-    """Upgrade the installed drove tool to the latest main branch on GitHub.
+    """Upgrade the installed drove tool to the latest release on GitHub.
 
     If drove is up to date, the command exits without reinstalling.
     After installation, drove shows the changelog for new releases and
@@ -592,6 +651,8 @@ def upgrade(
         drove upgrade
 
         drove upgrade --ref v0.28.0
+
+        drove upgrade --ref main
 
         drove upgrade --dry-run
     """
@@ -625,12 +686,30 @@ def upgrade(
 
     python_version = (receipt.python if receipt and receipt.python else None) or DEFAULT_PYTHON
 
+    release = None
+    if repo is None and ref is None:
+        # httpx logs every request at INFO, which drove shows.
+        httpx_logger = logging.getLogger("httpx")
+        previous_level = httpx_logger.level
+        if not logger.isEnabledFor(logging.DEBUG):
+            httpx_logger.setLevel(logging.WARNING)
+        try:
+            release = _latest_release(_recorded_repo(receipt))
+        except OSError as exc:
+            error(
+                str(exc),
+                next_step="Retry later, or choose a version with --ref (for example: --ref main).",
+            )
+            raise typer.Exit(1) from exc
+        finally:
+            httpx_logger.setLevel(previous_level)
+
     try:
         package_spec, display_source, needs_git = _build_package_spec(
             repo,
             receipt=receipt,
             extras=selected_extras,
-            ref=ref,
+            ref=release or ref,
         )
     except ValueError as exc:
         error(
@@ -653,10 +732,13 @@ def upgrade(
         and (metadata := checkout.tool_metadata(receipt.receipt_path.parent))
     ):
         previous_version = metadata.name.removeprefix("drove-").removesuffix(".dist-info")
-        check_head = not (force or repo or ref) and extras is None
-        if check_head and _is_up_to_date(receipt, metadata, display_source):
-            success(f"drove is already up to date ({previous_version}).")
-            return
+        if not (force or repo or ref) and extras is None:
+            if release and is_newer_version(release, previous_version):
+                success(f"drove {previous_version} is newer than the latest release ({release}).")
+                return
+            if _is_up_to_date(receipt, metadata, _recorded_repo(receipt), release):
+                success(f"drove is already up to date ({previous_version}).")
+                return
 
     if repo is None and receipt is not None and receipt.directory is not None:
         warning(
@@ -739,4 +821,4 @@ def upgrade(
             success(f"Updated drove to {new_version}{rev_suffix}.")
     finally:
         # Rich exits if a downstream reader closes the pipe during the report.
-        _restart_running_service()
+        _restart_running_service(installed.parent / "bin" / "python" if installed else None)

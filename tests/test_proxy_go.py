@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -325,3 +326,28 @@ async def test_go_proxy_midstream_disconnect_releases_without_error(tmp_path: Pa
     finally:
         backend.shutdown()
         backend.server_close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [0, 3])
+async def test_proxy_crash_fails_the_server_but_a_signalled_exit_does_not(
+    tmp_path: Path, code: int
+) -> None:
+    """Service managers restart drove only after a failed exit."""
+    fake = tmp_path / "drove-proxy"
+    # Arguments: --listen ADDR --control-socket PATH --ready-fd FD
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "os.write(int(sys.argv[6]), b'127.0.0.1:1\\n')\n"
+        f"sys.exit({code})\n"
+    )
+    fake.chmod(0o755)
+    config = Config(models_dir=tmp_path / "models", observe=False)
+    run = serve_with_go_proxy(config, proxy_bin=fake, stop_event=asyncio.Event())
+
+    if code:
+        with pytest.raises(RuntimeError, match=rf"exited unexpectedly \(exit code {code}\)"):
+            await asyncio.wait_for(run, timeout=10.0)
+    else:
+        await asyncio.wait_for(run, timeout=10.0)

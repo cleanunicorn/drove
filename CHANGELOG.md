@@ -19,6 +19,8 @@
 
 ### Fixed
 
+- Made [`drove server`](docs/commands/server.md) exit with an error if its proxy
+  crashes, so background services restart it instead of staying stopped.
 - Rejected audio requests that upload a file as the `model` field instead of
   treating the file's contents as a model name.
 

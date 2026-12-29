@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import secrets
 import signal
@@ -16,8 +15,6 @@ import uvicorn
 from drove.config import Config
 from drove.proxy import create_app
 from drove.proxy_binary import resolve_proxy_binary
-
-logger = logging.getLogger(__name__)
 
 CONTROL_TOKEN_ENV = "DROVE_PROXY_CONTROL_TOKEN"
 
@@ -145,8 +142,9 @@ async def serve_with_go_proxy(
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if wait_proc in done and not shutdown_ev.is_set():
-                    rc = wait_proc.result()
-                    logger.error("drove-proxy exited unexpectedly (code=%s)", rc)
+                    # The proxy exits 0 only when signalled to stop, as Ctrl+C does.
+                    if rc := wait_proc.result():
+                        raise RuntimeError(f"drove-proxy exited unexpectedly (exit code {rc}).")
             finally:
                 for sig in installed_signals:
                     loop.remove_signal_handler(sig)

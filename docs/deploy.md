@@ -12,7 +12,7 @@ release notes. Commit messages determine only whether to bump and by how much.
 | Component | Purpose |
 | --- | --- |
 | `.github/workflows/release.yml` | Gates releases on Check, runs pinned python-semantic-release 9.21.2, cross-compiles prebuilt Go binaries, then publishes saved notes and assets. |
-| `.github/workflows/check.yml` | Checks the lock, lint, types, tests, and the Go chat frontend (`go-chat`). |
+| `.github/workflows/check.yml` | Checks the lock, lint, types, tests, the Go chat frontend (`go-chat`), and the server proxy (`go-proxy`). |
 | `.github/workflows/pr-title.yml` | Checks Conventional Commit PR titles. |
 | `pyproject.toml`, `[tool.semantic_release]` | Sets version rules, release commit assets and build command. |
 | `scripts/release.py` | Promotes handwritten notes, builds cross-compiled Go release archives + SHA-256 manifest, and publishes the tagged release. |
@@ -84,7 +84,8 @@ Expected: `true`, `false`, `false`, respectively.
 
 1. Calls Check on the pushed commit: `uv lock --check`, `make lint`,
    `make typecheck`, `make test`, and the `go-chat` job (Go checks, build, and
-   the tests that need the chat binary). A failed check prevents release work.
+   the tests that need the chat binary) and `go-proxy` job (the same for the
+   server proxy). A failed check prevents release work.
 2. Installs uv and Python 3.14 on the host. Runs PSR 9.21.2 via `uvx` on
    Python 3.12, with `version --no-changelog --no-vcs-release`.
 3. PSR examines commits since the latest version tag. A bumping commit stamps

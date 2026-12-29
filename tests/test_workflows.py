@@ -44,7 +44,7 @@ def test_check_job_runs_every_quality_command_in_order() -> None:
 
 def test_check_job_steps_are_blocking() -> None:
     jobs = load("check.yml")["jobs"]
-    for job_name in ("check", "go-chat"):
+    for job_name in ("check", "go-chat", "go-proxy"):
         job = jobs[job_name]
         assert not job.get("continue-on-error", False), job_name
         # A job-level condition would skip the whole check, leaving no red status.
@@ -63,6 +63,15 @@ def test_go_chat_job_builds_and_tests_go_frontend() -> None:
     # Every test file that skips without DROVE_CHAT_BIN must run here: `make test` skips them.
     for name in ("test_go_chat_pty", "test_go_screens_pty", "test_go_observe_parity"):
         assert f"tests/{name}.py" in runs
+
+
+def test_go_proxy_job_builds_and_tests_the_server_proxy() -> None:
+    job = load("check.yml")["jobs"]["go-proxy"]
+    runs = "\n".join(step["run"] for step in job["steps"] if "run" in step)
+    assert "go vet ./cmd/drove-proxy/... ./internal/proxy/..." in runs
+    assert "go test -race ./internal/proxy/... ./cmd/drove-proxy/..." in runs
+    assert "make build-go-proxy" in runs
+    assert "tests/test_proxy_go.py" in runs
 
 
 def test_check_job_uses_project_python() -> None:

@@ -76,3 +76,46 @@ jobs:
           tests/test_go_chat_pty.py
           tests/test_go_screens_pty.py
           tests/test_go_observe_parity.py
+
+  go-proxy:
+    name: go-proxy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+          enable-cache: true
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.mod
+
+      - name: Check and test Go streaming proxy
+        working-directory: go
+        run: |
+          test -z "$(gofmt -l ./cmd/drove-proxy ./internal/proxy)"
+          go vet ./cmd/drove-proxy/... ./internal/proxy/...
+          go test -race ./internal/proxy/... ./cmd/drove-proxy/...
+
+      - name: Build Go proxy binary
+        run: make build-go-proxy
+
+      - name: Exercise Go proxy end-to-end with Python control plane
+        env:
+          DROVE_PROXY_BIN: ${{ github.workspace }}/build/drove-proxy
+        run: uv run --locked pytest tests/test_proxy_go.py
+
+      - name: Verify sdist -> wheel bundles Go proxy sources and builds offline
+        run: |
+          uv build --sdist --out-dir "$RUNNER_TEMP/sdist"
+          mkdir -p "$RUNNER_TEMP/sdist-src"
+          tar -xzf "$RUNNER_TEMP/sdist"/*.tar.gz -C "$RUNNER_TEMP/sdist-src"
+          uv build --wheel --out-dir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/sdist-src"/drove-*
+          uv run --no-project --python 3.14 python -c "import glob, zipfile; z = zipfile.ZipFile(glob.glob('$RUNNER_TEMP/dist/*.whl')[0]); names = set(z.namelist()); assert 'drove/_go_chat/main.go' in names and 'drove/_go_proxy/cmd/drove-proxy/main.go' in names and 'go/go.mod' not in names; z.extractall('$RUNNER_TEMP/unpacked')"
+          GOMODCACHE="$RUNNER_TEMP/empty-modcache" GOPROXY=off GOWORK=off CGO_ENABLED=0 go -C "$RUNNER_TEMP/unpacked/drove/_go_proxy" build -mod=readonly -buildvcs=false -trimpath -o "$RUNNER_TEMP/drove-proxy-wheel" ./cmd/drove-proxy

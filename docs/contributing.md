@@ -93,7 +93,9 @@ Breaking-change commit subjects or footers trigger a major release. See [Release
 The PR Title, Check, and Install CI checks must pass. Check runs
 `uv lock --check`, `make lint`, `make typecheck`, and `make test`, plus the
 `go-chat` job (`gofmt`, `go vet`, `go test -race`, `make build-go-chat`, and
-the PTY and parity tests that need the chat binary); run them locally first. Releases wait for
+the PTY and parity tests that need the chat binary) and the `go-proxy` job
+(the same Go checks, `make build-go-proxy`, `tests/test_proxy_go.py`, and a
+build from the wheel); run them locally first. Releases wait for
 the same check on `main`. Maintainers merge PRs with a merge
 commit, keeping the branch's commits. Never push directly to `main`, edit the project
 version, or create release tags by hand.

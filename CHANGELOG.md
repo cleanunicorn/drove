@@ -14,6 +14,9 @@
 - Made [`drove upgrade`](docs/commands/upgrade.md) install the latest release,
   which includes prebuilt binaries, instead of the newest commit on `main`. Use
   `--ref main` for unreleased changes.
+- Made the [one-line installer](docs/getting-started.md) install the latest
+  release instead of `main`. Pass `--ref main` for unreleased changes. Running
+  `./install.sh` from a clone still installs that clone.
 - Made [`drove upgrade`](docs/commands/upgrade.md) prepare the new server's proxy
   before restarting the background service. If that fails, the previous version
   keeps running.

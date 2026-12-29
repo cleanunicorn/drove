@@ -36,7 +36,16 @@ config, `drove doctor`, a starter model, and optional background service):
 curl -LsSf https://raw.githubusercontent.com/cleanunicorn/drove/main/install.sh | bash
 ```
 
-Or run `./install.sh` (`make setup`) from a git clone. To run each step manually instead:
+This installs the [latest release](https://github.com/cleanunicorn/drove/releases/latest),
+which includes prebuilt binaries, so you do not need Go. For unreleased changes,
+replace `bash` with `bash -s -- --ref main`. Running the installer again updates
+its checkout in `~/.local/share/drove/repo`, unless you have changed files or
+made commits there.
+
+Or run `./install.sh` (`make setup`) from a git clone, which installs that clone
+as it is. A clone of `main` can be ahead of the latest release and then
+[needs Go](./go-migration.md#prebuilt-binaries-and-go-requirement). To run each
+step manually instead:
 
 ```bash
 git clone https://github.com/cleanunicorn/drove.git

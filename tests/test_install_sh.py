@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = ROOT / "install.sh"
 
@@ -492,7 +494,7 @@ def test_install_sh_refuses_a_repo_dir_that_is_not_a_checkout(tmp_path: Path) ->
     assert (target / "notes.txt").read_text() == "keep me\n"
 
 
-def test_install_sh_warns_when_existing_checkout_cannot_fast_forward(tmp_path: Path) -> None:
+def test_install_sh_leaves_a_checkout_with_local_commits_alone(tmp_path: Path) -> None:
     repo, events, env = _setup_sandbox(tmp_path)
     git_env = _git_repo(repo, env)
     target = tmp_path / "clone"
@@ -505,8 +507,107 @@ def test_install_sh_warns_when_existing_checkout_cannot_fast_forward(tmp_path: P
     env.update(DROVE_REPO_URL=str(repo), DROVE_TTY="none")
     result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
     assert result.returncode == 0, (result.stdout, result.stderr)
-    assert "could not be fast-forwarded" in result.stderr
+    assert "could not be updated" in result.stderr
     assert events.read_text().splitlines() == [f"make -C {target} install"]
+
+
+GITHUB_URL = "https://github.com/me/drove.git"
+
+
+def _released_repo(tmp_path: Path) -> tuple[Path, dict[str, str], dict[str, str]]:
+    """A fake GitHub repository whose main is one commit ahead of release v1.0.0.
+
+    Returns the upstream path, the installer environment, and the commits by ref.
+    """
+    repo, _events, env = _setup_sandbox(tmp_path)
+    git_env = _git_repo(repo, env)
+    commits = {}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=repo, env=git_env, text=True).strip()
+
+    git("tag", "-a", "v1.0.0", "-m", "release")
+    commits["v1.0.0"] = git("rev-parse", "HEAD")
+    (repo / "Makefile").write_text((repo / "Makefile").read_text() + "# unreleased\n")
+    git("commit", "-qam", "unreleased")
+    commits["main"] = git("rev-parse", "HEAD")
+
+    curl = tmp_path / "home/.local/bin/curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        '[ -z "${FAKE_CURL_FAIL:-}" ] || exit 6\n'
+        '[ "${@: -1}" = https://github.com/me/drove/releases/latest ] || exit 22\n'
+        'printf "%s" "https://github.com/me/drove/releases${FAKE_RELEASE-/tag/v1.0.0}"\n'
+    )
+    curl.chmod(0o755)
+    env.update(
+        PATH=f"{curl.parent}:{env['PATH']}",
+        DROVE_REPO_URL=GITHUB_URL,
+        DROVE_TTY="none",
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
+        GIT_CONFIG_VALUE_0=GITHUB_URL,
+    )
+    return repo, env, commits
+
+
+def _head(target: Path) -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "args", "expected"),
+    [
+        ({}, [], "v1.0.0"),
+        ({}, ["--ref", "main"], "main"),
+        ({"FAKE_CURL_FAIL": "1"}, ["--ref", "main"], "main"),
+        # A fork without releases redirects to its empty list.
+        ({"FAKE_RELEASE": ""}, [], "main"),
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_install_sh_installs_the_latest_release_unless_told_otherwise(
+    tmp_path: Path, extra_env: dict[str, str], args: list[str], expected: str, existing: bool
+) -> None:
+    _repo, env, commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    if existing:
+        # Earlier installers left the checkout on main, ahead of the release.
+        subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    env.update(extra_env)
+    result = _piped(
+        env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target), *args
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert _head(target) == commits[expected]
+    # Still on main, so a plain `git pull` keeps working.
+    branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=target, text=True)
+    assert branch.strip() == "main"
+    subprocess.run(["git", "pull", "-q", "--ff-only"], cwd=target, env=env, check=True)
+    assert _head(target) == commits["main"]
+
+
+def test_install_sh_keeps_uncommitted_changes_in_an_existing_checkout(tmp_path: Path) -> None:
+    _repo, env, commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    edited = (target / "Makefile").read_text() + "# mine\n"
+    (target / "Makefile").write_text(edited)
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "could not be updated" in result.stderr
+    assert (target / "Makefile").read_text() == edited
+    assert _head(target) == commits["main"]
+
+
+def test_install_sh_stops_when_the_release_lookup_fails(tmp_path: Path) -> None:
+    _repo, env, _commits = _released_repo(tmp_path)
+    env["FAKE_CURL_FAIL"] = "1"
+    target = tmp_path / "clone"
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 1
+    assert "--ref main" in result.stderr
+    assert not target.exists()
 
 
 def test_install_sh_reuses_uv_from_a_previous_run(tmp_path: Path) -> None:

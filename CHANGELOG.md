@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.65.0 (2026-12-30)
+
 ### Changed
 
 - Made the Go proxy the only one behind [`drove server`](docs/commands/server.md).

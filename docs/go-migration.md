@@ -112,9 +112,11 @@ package. The client displays conversation contents and handles tool approval
 prompts, so use only a build you trust.
 
 The server looks for `drove-proxy` the same way, using `DROVE_PROXY_BIN` and
-`~/.local/bin/drove-proxy`. It warns if the copy in `~/.local/bin` was built from
-other sources than the installed version. Remove that copy, or update it with
-`make install-go-proxy`. Copies built before this check existed always warn.
+`~/.local/bin/drove-proxy`. It checks the standalone copy with `--source-digest`.
+Different sources or an older build that rejects this flag produce a warning.
+If the check fails for another reason or takes longer than five seconds,
+the server cannot start and `drove upgrade` leaves a running service alone.
+Remove that copy or run `make install-go-proxy` from a matching checkout.
 
 ## What moved and why
 

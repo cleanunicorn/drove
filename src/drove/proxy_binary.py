@@ -17,10 +17,10 @@ PROXY_BIN_ENV = "DROVE_PROXY_BIN"
 #: ``python -m drove.proxy_binary`` exits with this when no proxy can be prepared.
 #: ``drove upgrade`` runs the module from another version, so keep the value stable.
 NO_PROXY_EXIT_CODE = 3
-STALE_PROXY = (
-    "does not match this drove version. "
+_UPDATE_PROXY_HINT = (
     "Update it with `make install-go-proxy` from a matching checkout, or remove it."
 )
+STALE_PROXY = f"does not match this drove version. {_UPDATE_PROXY_HINT}"
 
 
 class ProxyBinaryError(Exception):
@@ -71,13 +71,8 @@ def _override_binary() -> Path | None:
 
 
 def _matches_sources(binary: Path) -> bool:
-    """Whether *binary* was built from this version's proxy sources.
-
-    Builds from before ``--source-digest`` existed reject the flag, so they
-    count as a mismatch.
-    """
+    """Compare a standalone proxy's sources. Raise if the proxy cannot run."""
     try:
-        digest = proxy_source_digest(_go_module_root())
         proc = subprocess.run(
             [str(binary), "--source-digest"],
             stdin=subprocess.DEVNULL,
@@ -86,9 +81,19 @@ def _matches_sources(binary: Path) -> bool:
             timeout=5,
             check=False,
         )
-    except ProxyBinaryError, OSError, subprocess.SubprocessError, UnicodeError:
+        # Older Go builds run but reject the unknown --source-digest flag.
+        if proc.returncode == 2 and proc.stderr.startswith("flag provided but not defined"):
+            return False
+        proc.check_returncode()
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ProxyBinaryError(
+            f"Could not run standalone proxy {binary}: {exc}. {_UPDATE_PROXY_HINT}"
+        ) from exc
+
+    try:
+        return proc.stdout.strip() == proxy_source_digest(_go_module_root())
+    except ProxyBinaryError, OSError:
         return False
-    return proc.returncode == 0 and proc.stdout.strip() == digest
 
 
 class LocalProxy(NamedTuple):
@@ -102,7 +107,8 @@ class LocalProxy(NamedTuple):
 def local_proxy_binary() -> LocalProxy | None:
     """The proxy already on this machine, in launch order.
 
-    Never downloads or builds. Raises ProxyBinaryError for an invalid override.
+    Never downloads or builds. Raises ProxyBinaryError for an invalid override
+    or an unusable standalone executable.
     """
     if override := _override_binary():
         return LocalProxy(override, f"{PROXY_BIN_ENV}={override}")

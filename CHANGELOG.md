@@ -24,6 +24,7 @@
 - Added the server proxy to [`drove doctor`](docs/commands/doctor.md).
 - Added a warning when a standalone `drove-proxy` does not match the
   [installed version](docs/go-migration.md#updating-standalone-binaries).
+  Drove now reports an unusable or unresponsive standalone proxy as unavailable.
 
 ### Removed
 

@@ -180,10 +180,14 @@ def test_doctor_checks_local_server_proxies_in_launch_order_without_downloading(
     assert _server_proxy_status() == f"cached {cached}"
     standalone = tmp_path / ".local/bin/drove-proxy"
     standalone.parent.mkdir(parents=True)
-    standalone.write_text("#!/bin/sh\nexit 2\n")
+    standalone.write_text("#!/bin/sh\necho old-digest\n")
     standalone.chmod(0o700)
     status = _server_proxy_status()
     assert status.startswith(f"standalone {standalone} does not match")
+    standalone.write_text("#!/missing/interpreter\n")
+    status = _server_proxy_status()
+    assert status.startswith("unavailable")
+    assert str(standalone) in status
     monkeypatch.setenv("DROVE_PROXY_BIN", str(cached))
     assert _server_proxy_status() == f"DROVE_PROXY_BIN={cached}"
     monkeypatch.setenv("DROVE_PROXY_BIN", "")

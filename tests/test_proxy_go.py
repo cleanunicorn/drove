@@ -386,6 +386,50 @@ def test_outdated_standalone_proxy_is_used_with_a_warning(
     assert ("make install-go-proxy" in capsys.readouterr().err) is stale
 
 
+@pytest.mark.parametrize(
+    "script",
+    ["#!/missing/interpreter\n", "#!/bin/sh\nexit 1\n", "#!/bin/sh\nkill -TERM $$\n"],
+)
+def test_module_reports_an_unusable_standalone_proxy_to_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    monkeypatch.delenv(PROXY_BIN_ENV, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    standalone = tmp_path / ".local/bin/drove-proxy"
+    standalone.parent.mkdir(parents=True)
+    standalone.write_text(script)
+    standalone.chmod(0o755)
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-m", "drove.proxy_binary"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == NO_PROXY_EXIT_CODE
+    assert "cannot start yet" in result.stderr
+    assert str(standalone) in result.stderr
+    assert "make install-go-proxy" in result.stderr
+
+
+def test_standalone_proxy_timeout_blocks_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(PROXY_BIN_ENV, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    standalone = tmp_path / ".local/bin/drove-proxy"
+    standalone.parent.mkdir(parents=True)
+    standalone.touch(mode=0o755)
+    with (
+        patch(
+            "drove.proxy_binary.subprocess.run", side_effect=subprocess.TimeoutExpired("proxy", 5)
+        ),
+        pytest.raises(ProxyBinaryError, match="timed out"),
+    ):
+        resolve_proxy_binary()
+
+
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not installed")
 def test_local_build_reports_the_sources_it_came_from(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

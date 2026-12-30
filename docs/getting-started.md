@@ -39,8 +39,10 @@ curl -LsSf https://raw.githubusercontent.com/cleanunicorn/drove/main/install.sh 
 This installs the [latest release](https://github.com/cleanunicorn/drove/releases/latest),
 which includes prebuilt binaries, so you do not need Go. For unreleased changes,
 replace `bash` with `bash -s -- --ref main`. Running the installer again updates
-its checkout in `~/.local/share/drove/repo`, unless you have changed files or
-made commits there.
+its checkout in `~/.local/share/drove/repo`. If it finds staged edits, other
+uncommitted changes or local commits, it warns and installs that checkout
+as it is. If the GitHub release lookup fails, the installer stops. Retry
+later or choose a revision with `--ref`.
 
 Or run `./install.sh` (`make setup`) from a git clone, which installs that clone
 as it is. A clone of `main` can be ahead of the latest release and then

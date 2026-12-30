@@ -60,7 +60,9 @@ func ExtractModel(contentTypeHeader string, body []byte) (value any, present boo
 				return nil, false
 			}
 			if part.FormName() == "model" {
-				if part.FileName() != "" {
+				// FileName returns "" both for text fields and for uploads with filename="".
+				_, disposition, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+				if _, isFile := disposition["filename"]; isFile {
 					// An uploaded file is not a model name; the control plane rejects null.
 					_ = part.Close()
 					return nil, true

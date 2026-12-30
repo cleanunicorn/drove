@@ -47,9 +47,9 @@ a usable receipt, Drove installs a new uv tool with Python 3.14 and the
 have a pip or pipx installation.
 
 Git sources require `git`. A plain upgrade asks GitHub for the latest published
-release. If the lookup fails, Drove exits without changing anything. A
-repository without GitHub releases uses its default branch instead, as does
-`--repo URL` without `--ref`.
+release. If the lookup fails or the release has no tag, Drove exits without
+changing anything. A repository without GitHub releases uses its default
+branch, as does `--repo URL` without `--ref`.
 
 Drove then compares the recorded installation commit with that release. A match,
 or a newer installed version, exits successfully without reinstalling. An
@@ -91,10 +91,11 @@ before restarting. For a service manager error, follow the printed retry
 command. Check [`drove server status`](./server.md#drove-server-status)
 after the restart.
 
-Before restarting a running service, Drove downloads or builds the
-[proxy the new server needs](./server.md). If it cannot, it says why and
-leaves the service running the previous version. This can take a few minutes
-on a slow connection.
+Before restarting a running service, Drove uses the newly installed version
+to prepare [its proxy](./server.md). If that version reports that it cannot
+prepare the proxy, Drove leaves the previous server running. The check can
+take a few minutes on a slow connection. Older releases without a Go proxy
+can restart without this step.
 
 The next interactive chat downloads or builds a matching client if needed. See
 [updating standalone binaries](../go-migration.md#updating-standalone-binaries)

@@ -17,8 +17,8 @@ Choose a command for its arguments, options, examples and effects, or
 | --- | --- |
 | [`drove init`](./commands/init.md) | Create a configuration file with built-in or hardware-tuned defaults. |
 | [`drove config`](./commands/config.md) | Show effective settings, read one key or [save a value in the selected file](./commands/config.md#how-drove-saves-the-file). |
-| [`drove doctor`](./commands/doctor.md) | Check hardware, backends, memory limits, the local chat client and build tools. |
-| [`drove upgrade`](./commands/upgrade.md) | Preview or install a Drove update, see what changed and restart a running user service. |
+| [`drove doctor`](./commands/doctor.md) | Check hardware, backends, memory limits, the local server proxy, the chat client and build tools. |
+| [`drove upgrade`](./commands/upgrade.md) | Preview or install the latest release or a chosen revision, see what changed and restart a running user service. |
 
 ## Models and tuning
 
@@ -42,7 +42,7 @@ requires a GGUF `MODEL` or `--all` and uses this machine's hardware.
 
 | Command | What it does |
 | --- | --- |
-| [`drove server`](./commands/server.md) or [`drove serve`](./commands/server.md#drove-serve) | Start the OpenAI-compatible proxy. Use `--host 127.0.0.1` for local access. |
+| [`drove server`](./commands/server.md) or [`drove serve`](./commands/server.md#drove-serve) | Start the OpenAI-compatible Go proxy. Use `--host 127.0.0.1` for local access. |
 | [`drove server status`](./commands/server.md#drove-server-status) | Check or watch loaded models, traffic, errors and idle timers. `drove serve status` also works. |
 | [`drove observe`](./commands/observe.md) | Search saved requests and responses in the terminal across readable flat and namespaced model directories. Enable recording with `drove config observe true`. |
 | [`drove observe web`](./commands/observe.md#drove-observe-web) | Browse the same records and open request details for all models or one exact model name. |

@@ -82,16 +82,16 @@ See [ASR setup](./speech-to-text.md#install) or
 ## A request times out or returns HTTP 502
 
 Separate model startup from inference. `startup_timeout_seconds` controls
-backend readiness. `speech_timeout_seconds` controls reading buffered TTS
-responses and defaults to 600 seconds:
+backend readiness. `speech_timeout_seconds` defaults to 600 seconds and limits
+the wait for TTS response headers. To allow up to an hour, run
 
 ```bash
 drove config speech_timeout_seconds 3600
 ```
 
-Increase the client's timeout too. Other backend endpoints use a 300-second
-proxy read timeout. For long CPU speech jobs, try a shorter input or a faster
-device. Check backend logs if the process exited during a request.
+Increase the client's timeout too. For other inference endpoints, the proxy
+waits up to 300 seconds for headers. For long CPU speech jobs, try a shorter
+input or a faster device. Check backend logs if the process exited during a request.
 
 ## A model download pauses or retries
 

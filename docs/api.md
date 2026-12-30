@@ -58,7 +58,9 @@ The inventory still includes speech models; the chat picker filters them using
 this metadata. Listing does not start any backend. Older drove servers and
 third-party endpoints may omit the `drove` object.
 
-An explicit `model` takes precedence. It must be a string that follows the
+An explicit `model` takes precedence. For multipart requests, send it as a
+text field. A file upload, even one with an empty filename, returns HTTP 400.
+The model must be a string that follows the
 [model naming rule](./models.md#download-and-name-a-model); any other value,
 including an empty string, is rejected with HTTP 400 before drove looks for the
 model; that includes JSON `null`. When the field is omitted, drove lazily starts the
@@ -83,11 +85,12 @@ incremental synthesis or speech SSE support.
 | Stage | Setting | Default |
 | --- | --- | --- |
 | Waiting for a backend to become healthy | `startup_timeout_seconds` | 300 seconds |
-| Reading a speech synthesis response | `speech_timeout_seconds` | 600 seconds |
-| Reading other backend responses | Proxy HTTP client timeout | 300 seconds |
+| Waiting for speech synthesis response headers | `speech_timeout_seconds` | 600 seconds |
+| Waiting for other backend response headers | Proxy header timeout | 300 seconds |
 
-The speech timeout is a read timeout. Configure your client to allow enough
-time for both a cold start and inference. See
+After the backend sends headers, the proxy sets no deadline for reading
+the response body. Set a client timeout that allows time for both a cold
+start and inference. See
 [Speech request timeout](./configuration.md#speech-request-timeout).
 
 ## Errors
@@ -96,6 +99,7 @@ time for both a cold start and inference. See
 | --- | --- | --- |
 | `400` | Invalid `model` value, no model specified with no default configured and none loaded, or invalid backend input | Send a model ID from `/v1/models` and validate the request fields |
 | `404` | Requested model is not installed | Compare with `/v1/models` |
+| `413` | Request body exceeds the proxy's 256 MiB limit or a lower backend limit | Reduce the request size and check the backend's upload limit |
 | `500` | Invalid model config (`invalid model config for '<name>'`) or an unexpected startup error | Fix the model's `.toml` sidecar; details are in the server log |
 | `502` | Proxy could not complete the backend connection or request | Inspect server logs and timeouts |
 | `503` | Backend missing or not launchable, or it failed to start or become healthy (`Model '<name>' failed to start: <cause>. <next step>`) | Follow the next step in the message; unrecognized causes point to `drove doctor` and the server log |

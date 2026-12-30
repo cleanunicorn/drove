@@ -494,7 +494,10 @@ def test_install_sh_refuses_a_repo_dir_that_is_not_a_checkout(tmp_path: Path) ->
     assert (target / "notes.txt").read_text() == "keep me\n"
 
 
-def test_install_sh_leaves_a_checkout_with_local_commits_alone(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tagged", [False, True])
+def test_install_sh_leaves_a_checkout_with_local_commits_alone(
+    tmp_path: Path, tagged: bool
+) -> None:
     repo, events, env = _setup_sandbox(tmp_path)
     git_env = _git_repo(repo, env)
     target = tmp_path / "clone"
@@ -504,10 +507,14 @@ def test_install_sh_leaves_a_checkout_with_local_commits_alone(tmp_path: Path) -
         (where / f"{where.name}.txt").write_text("x\n")
         subprocess.run(["git", "add", "."], cwd=where, env=git_env, check=True)
         subprocess.run(["git", "commit", "-qm", where.name], cwd=where, env=git_env, check=True)
+    if tagged:
+        subprocess.run(["git", "tag", "local"], cwd=target, env=git_env, check=True)
+    before = _head(target)
     env.update(DROVE_REPO_URL=str(repo), DROVE_TTY="none")
     result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert "could not be updated" in result.stderr
+    assert _head(target) == before
     assert events.read_text().splitlines() == [f"make -C {target} install"]
 
 
@@ -600,9 +607,33 @@ def test_install_sh_keeps_uncommitted_changes_in_an_existing_checkout(tmp_path: 
     assert _head(target) == commits["main"]
 
 
-def test_install_sh_stops_when_the_release_lookup_fails(tmp_path: Path) -> None:
+def test_install_sh_preserves_staged_edits_unrelated_to_the_release(tmp_path: Path) -> None:
+    _repo, env, commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    # Only the Makefile differs between main and the release. The index has a
+    # version of pyproject.toml that exists in neither HEAD nor the working tree.
+    path = target / "pyproject.toml"
+    staged = path.read_text() + "# staged\n"
+    path.write_text(staged)
+    subprocess.run(["git", "add", path.name], cwd=target, env=env, check=True)
+    path.write_text("# draft\n")
+
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert path.read_text() == "# draft\n"
+    assert (
+        subprocess.check_output(["git", "show", f":{path.name}"], cwd=target, text=True) == staged
+    )
+    assert _head(target) == commits["main"]
+
+
+@pytest.mark.parametrize("failure", [{"FAKE_CURL_FAIL": "1"}, {"FAKE_RELEASE": "/latest"}])
+def test_install_sh_stops_when_the_release_lookup_fails(
+    tmp_path: Path, failure: dict[str, str]
+) -> None:
     _repo, env, _commits = _released_repo(tmp_path)
-    env["FAKE_CURL_FAIL"] = "1"
+    env.update(failure)
     target = tmp_path / "clone"
     result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
     assert result.returncode == 1

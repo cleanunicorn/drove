@@ -175,14 +175,16 @@ func TestExtractModel(t *testing.T) {
 		}
 	})
 	t.Run("multipart file is not a model name", func(t *testing.T) {
-		var buf bytes.Buffer
-		mw := multipart.NewWriter(&buf)
-		part, _ := mw.CreateFormFile("model", "model.txt")
-		_, _ = part.Write([]byte("preferred"))
-		_ = mw.Close()
-		val, present := ExtractModel(mw.FormDataContentType(), buf.Bytes())
-		if !present || val != nil {
-			t.Fatalf("got (%v, %v), want (nil, true)", val, present)
+		for _, name := range []string{"model.txt", ""} {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			part, _ := mw.CreateFormFile("model", name)
+			_, _ = part.Write([]byte("preferred"))
+			_ = mw.Close()
+			val, present := ExtractModel(mw.FormDataContentType(), buf.Bytes())
+			if !present || val != nil {
+				t.Fatalf("filename %q: got (%v, %v), want (nil, true)", name, val, present)
+			}
 		}
 	})
 }

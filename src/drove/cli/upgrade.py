@@ -26,6 +26,7 @@ from drove import checkout
 from drove.cli.logo import banner
 from drove.cli.output import console, error, info, section, success, warning
 from drove.launchd import LAUNCHD_LABEL, default_plist_path
+from drove.proxy_binary import NO_PROXY_EXIT_CODE, PROXY_BIN_ENV
 from drove.update_check import is_newer_version, latest_release_tag
 
 logger = logging.getLogger(__name__)
@@ -519,8 +520,7 @@ def _summarize_uv_failure(output: str) -> str:
 
 def _proxy_ready(python: Path) -> bool:
     """Have the updated install fetch or build the proxy its server cannot start without."""
-    from drove.proxy_binary import NO_PROXY_EXIT_CODE, PROXY_BIN_ENV
-
+    # Keep the proxy constants imported at module load. uv has replaced our package by now.
     # The service does not inherit an override set in this shell.
     env = {name: value for name, value in os.environ.items() if name != PROXY_BIN_ENV}
     try:

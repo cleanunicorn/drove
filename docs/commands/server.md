@@ -47,7 +47,8 @@ for how the proxy and server manager work together.
 
 The proxy connects directly to the workers Drove starts.
 Forwarded requests, health checks and prompt-cache operations bypass
-environment proxies.
+environment proxies. The proxy accepts request bodies up to 256 MiB.
+See [HTTP timeouts](../api.md#timeouts) for how long it waits for a response.
 
 To change the default bind address persistently, run
 [`drove config listen_host 127.0.0.1`](./config.md) and restart the server.

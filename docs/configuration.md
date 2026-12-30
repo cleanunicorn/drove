@@ -70,7 +70,7 @@ not the example budget in the next section.
 | `llama_server_bin` | `llama-server` | Binary name or path |
 | `llama_server_host` | `127.0.0.1` | Backend bind address |
 | `startup_timeout_seconds` | `300` | Wait for backend health |
-| `speech_timeout_seconds` | `600` | Read timeout for speech synthesis |
+| `speech_timeout_seconds` | `600` | Wait for speech synthesis response headers |
 | `idle_timeout_seconds` | `1800` | Idle duration before backend shutdown (`0` = never unload on idle) |
 | `max_loaded_models` | `1` | Concurrent model count (`0` = unlimited) |
 | `max_memory` | `"0"` | Estimated combined model memory budget (`"0"` = unlimited) |
@@ -197,10 +197,10 @@ configure a default before downloading it; startup does not preload it.
 
 ## Speech request timeout
 
-`speech_timeout_seconds` controls how long the proxy waits for a response from
+`speech_timeout_seconds` controls how long the proxy waits for response headers from
 `/v1/audio/speech` (default `600`, a positive number of seconds). Speech workers
 buffer the complete audio before responding, so long inputs on CPU can take
-more than five minutes. Increase the read timeout for longer jobs:
+more than five minutes. For longer jobs, increase the timeout with
 
 ```bash
 drove config speech_timeout_seconds 3600
@@ -209,8 +209,9 @@ drove config speech_timeout_seconds 3600
 The setting also accepts `DROVE_SPEECH_TIMEOUT_SECONDS` and applies to new
 requests after config reload. Clients need their own timeout long enough to
 wait for synthesis. `startup_timeout_seconds` separately controls waiting for
-the worker to become healthy. Other endpoints retain their 300-second read
-timeout; connection, write, and pool timeouts also remain 300 seconds.
+the worker to become healthy. For other inference endpoints the proxy waits
+up to 300 seconds for response headers. Neither timeout limits how long the
+proxy spends reading the response body.
 
 ## Model eviction
 

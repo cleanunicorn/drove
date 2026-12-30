@@ -155,7 +155,11 @@ def latest_release_tag(repo: str, *, timeout: float = 10.0) -> str | None:
         if response.status_code == httpx.codes.NOT_FOUND:
             return None
         response.raise_for_status()
-        return _stable_tag(response.json())
+        data = response.json()
+        tag = data.get("tag_name") if isinstance(data, dict) else None
+        if not isinstance(tag, str) or not tag.strip():
+            raise ValueError("the response did not contain a release tag")
+        return _stable_tag(data)
     except (httpx.HTTPError, ValueError) as exc:
         raise OSError(f"Could not look up the latest release of {repo}: {exc}") from exc
 

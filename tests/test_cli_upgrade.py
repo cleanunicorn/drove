@@ -733,6 +733,9 @@ def test_upgrade_keeps_the_old_server_running_if_the_new_one_has_no_proxy(
     restarts: bool,
 ) -> None:
     monkeypatch.setenv("DROVE_PROXY_BIN", "/only/in/this/shell")
+    if code == 1:
+        # uv replaced the running tool with a version predating the proxy module.
+        monkeypatch.setitem(sys.modules, "drove.proxy_binary", None)
     systemd_service.proxy_code = code
     binary = env["receipt"].parent / "bin" / "drove"
     binary.parent.mkdir(exist_ok=True)

@@ -194,7 +194,15 @@ def test_latest_release_tag(
     assert latest_release_tag("me/drove") == tag
 
 
-@pytest.mark.parametrize("response", [httpx.Response(403), httpx.Response(200, text="<html>")])
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(403),
+        httpx.Response(200, text="<html>"),
+        httpx.Response(200, json={"message": "unexpected response"}),
+        httpx.Response(200, json={"tag_name": ""}),
+    ],
+)
 def test_latest_release_tag_reports_a_failed_lookup(
     monkeypatch: pytest.MonkeyPatch, response: httpx.Response
 ) -> None:

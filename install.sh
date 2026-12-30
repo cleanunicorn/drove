@@ -222,7 +222,8 @@ latest_release() {
         "https://github.com/$slug/releases/latest")" || return 1
     case "$page" in
         */releases/tag/*) tag="${page##*/releases/tag/}" ;;
-        *) return 0 ;;
+        */releases|*/releases/) return 0 ;;
+        *) return 1 ;;
     esac
     case "$tag" in
         ''|-*|*[!A-Za-z0-9._-]*) return 1 ;;
@@ -245,7 +246,7 @@ select_ref() {
 # Move the checkout to REPO_REF, or to origin/main without one. Leaves it alone if
 # that would drop commits or changes that exist only here.
 move_checkout() {
-    local target="refs/remotes/origin/main"
+    local target="refs/remotes/origin/main" changes local_commit
     if [ -n "$REPO_REF" ]; then
         if ! git -C "$REPO_DIR" fetch --quiet origin "$REPO_REF"; then
             err "Could not fetch $REPO_REF from the drove repository."
@@ -254,7 +255,12 @@ move_checkout() {
         target="FETCH_HEAD"
     fi
     target="$(git -C "$REPO_DIR" rev-parse --verify --quiet "$target^{commit}")" || return 1
-    [ -z "$(git -C "$REPO_DIR" rev-list -n 1 HEAD --not "$target" --remotes --tags)" ] || return 1
+    # reset --keep still resets the index, even for files unchanged by the release.
+    changes="$(git -C "$REPO_DIR" status --porcelain --untracked-files=normal)" || return 1
+    [ -z "$changes" ] || return 1
+    # A local tag does not mean a commit has been pushed.
+    local_commit="$(git -C "$REPO_DIR" rev-list -n 1 HEAD --not "$target" --remotes)" || return 1
+    [ -z "$local_commit" ] || return 1
     # Moving the branch, not detaching from it, keeps a later "git pull" working.
     git -C "$REPO_DIR" reset --keep --quiet "$target" 2>/dev/null
 }

@@ -10,12 +10,12 @@
 - Sped up GGUF inspection on models with large vocabularies by reading
   metadata and the sliding-window setting in
   [one pass](docs/proposals/2026-12-27-blood-gguf.md).
-
 - Made [`drove upgrade`](docs/commands/upgrade.md) install the latest release,
   which includes prebuilt binaries, instead of the newest commit on `main`. Use
   `--ref main` for unreleased changes.
 - Made the [one-line installer](docs/getting-started.md) install the latest
-  release instead of `main`. Pass `--ref main` for unreleased changes. Running
+  release instead of `main` and preserve staged edits and local commits on
+  subsequent runs. Pass `--ref main` for unreleased changes. Running
   `./install.sh` from a clone still installs that clone.
 - Made [`drove upgrade`](docs/commands/upgrade.md) prepare the new server's proxy
   before restarting the background service. If that fails, the previous version
@@ -34,8 +34,8 @@
 
 - Made [`drove server`](docs/commands/server.md) exit with an error if its proxy
   crashes, so background services restart it instead of staying stopped.
-- Rejected audio requests that upload a file as the `model` field instead of
-  treating the file's contents as a model name.
+- Rejected audio requests that upload a file as the `model` field, including
+  uploads with an empty filename.
 
 ## v0.64.8 (2026-12-27)
 

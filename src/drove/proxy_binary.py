@@ -42,11 +42,21 @@ def _go_module_root() -> Path:
     )
 
 
+def _source_digest(go_root: Path) -> str:
+    try:
+        return proxy_source_digest(go_root)
+    except OSError as exc:
+        raise ProxyBinaryError(
+            f"Could not read the bundled Go proxy sources: {exc}. "
+            "Check file permissions or reinstall drove."
+        ) from exc
+
+
 def _cache_path(go_root: Path, digest: str | None = None) -> Path:
     home = Path.home()
     if not home.is_absolute():
         raise ProxyBinaryError("Go proxy needs an absolute home directory for its cache.")
-    source_digest = digest if digest is not None else proxy_source_digest(go_root)
+    source_digest = digest if digest is not None else _source_digest(go_root)
     key = f"{sys.platform}-{platform.machine()}-{source_digest[:24]}"
     return home / ".cache/drove/proxy" / key / "drove-proxy"
 
@@ -71,7 +81,7 @@ def _override_binary() -> Path | None:
 
 
 def _matches_sources(binary: Path) -> bool:
-    """Compare a standalone proxy's sources. Raise if the proxy cannot run."""
+    """Compare a standalone proxy's sources. Raise if the check cannot run."""
     try:
         proc = subprocess.run(
             [str(binary), "--source-digest"],
@@ -90,10 +100,7 @@ def _matches_sources(binary: Path) -> bool:
             f"Could not run standalone proxy {binary}: {exc}. {_UPDATE_PROXY_HINT}"
         ) from exc
 
-    try:
-        return proc.stdout.strip() == proxy_source_digest(_go_module_root())
-    except ProxyBinaryError, OSError:
-        return False
+    return proc.stdout.strip() == _source_digest(_go_module_root())
 
 
 class LocalProxy(NamedTuple):
@@ -107,8 +114,8 @@ class LocalProxy(NamedTuple):
 def local_proxy_binary() -> LocalProxy | None:
     """The proxy already on this machine, in launch order.
 
-    Never downloads or builds. Raises ProxyBinaryError for an invalid override
-    or an unusable standalone executable.
+    Never downloads or builds. Raises ProxyBinaryError for an invalid override,
+    an unusable standalone executable or unreadable bundled sources.
     """
     if override := _override_binary():
         return LocalProxy(override, f"{PROXY_BIN_ENV}={override}")
@@ -128,7 +135,7 @@ def resolve_proxy_binary() -> Path:
         return local.path
 
     go_root = _go_module_root()
-    digest = proxy_source_digest(go_root)
+    digest = _source_digest(go_root)
     target = _cache_path(go_root, digest)
 
     toolchain = find_go_toolchain()

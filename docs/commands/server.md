@@ -39,8 +39,8 @@ A runnable copy in `~/.local/bin` built from different sources gets a
 [warning to update it](../go-migration.md#updating-standalone-binaries).
 If the standalone proxy cannot run or its check times out, the server stops
 even if a cached build exists. Update or remove the standalone copy before
-retrying. The server also exits with an explanation if it cannot prepare a
-proxy or `DROVE_PROXY_BIN` is invalid.
+retrying. The server also exits with an explanation if it cannot read the
+bundled sources for the check, prepare a proxy or use `DROVE_PROXY_BIN`.
 
 At startup Drove creates the model directory if needed and reports the
 endpoint and selected config. The first request for a model starts

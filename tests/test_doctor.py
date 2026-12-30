@@ -194,6 +194,30 @@ def test_doctor_checks_local_server_proxies_in_launch_order_without_downloading(
     assert "set but empty" in _server_proxy_status()
 
 
+@pytest.mark.parametrize("standalone", [False, True])
+def test_doctor_reports_unreadable_proxy_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, standalone: bool
+) -> None:
+    from drove import proxy_binary
+    from drove.cli.doctor import _server_proxy_status
+
+    def unreadable(_root: Path) -> str:
+        raise PermissionError("cannot read go.mod")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DROVE_PROXY_BIN", raising=False)
+    monkeypatch.setattr(proxy_binary, "proxy_source_digest", unreadable)
+    if standalone:
+        proxy = tmp_path / ".local/bin/drove-proxy"
+        proxy.parent.mkdir(parents=True)
+        proxy.write_text("#!/bin/sh\necho digest\n")
+        proxy.chmod(0o700)
+    status = _server_proxy_status()
+    assert status.startswith("unavailable")
+    assert "cannot read go.mod" in status
+    assert "permissions" in status
+
+
 def test_tune_previews_and_applies_mac_studio_settings(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.toml"
     write_default_config(cfg_path)

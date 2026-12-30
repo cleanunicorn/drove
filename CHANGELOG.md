@@ -21,7 +21,8 @@
 - Made [`drove upgrade`](docs/commands/upgrade.md) prepare the new server's proxy
   before restarting the background service. The previous version keeps running
   if the check fails, times out or cannot run.
-- Added the server proxy to [`drove doctor`](docs/commands/doctor.md).
+- Added the server proxy to [`drove doctor`](docs/commands/doctor.md),
+  including a diagnostic for unreadable proxy sources.
 - Added a warning when a standalone `drove-proxy` does not match the
   [installed version](docs/go-migration.md#updating-standalone-binaries).
   Drove now reports an unusable or unresponsive standalone proxy as unavailable.

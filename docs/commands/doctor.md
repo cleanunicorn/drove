@@ -61,8 +61,10 @@ rows for the workload you plan to run.
   [same locations as `drove server`](./server.md), without downloading or
   building. If none is found, the server tries both when it starts. An invalid
   `DROVE_PROXY_BIN` stops the server. Drove runs a standalone proxy with
-  `--source-digest`. If it cannot run or the check times out, the row shows
-  `unavailable`. A runnable copy built from other sources gets a
+  `--source-digest`. If it cannot run, the check times out or Drove cannot
+  read the bundled sources, the row shows `unavailable`. Check file permissions
+  or reinstall Drove if the sources are unreadable. A runnable copy built
+  from other sources gets a
   [warning to update it](../go-migration.md#updating-standalone-binaries).
 - **Interactive chat** — **Chat client** checks `DROVE_CHAT_BIN`, then
   `~/.local/bin/drove-chat`, then the cache for the installed sources.

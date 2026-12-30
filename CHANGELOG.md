@@ -15,8 +15,9 @@
   `--ref main` for unreleased changes.
 - Made the [one-line installer](docs/getting-started.md) install the latest
   release instead of `main` and preserve staged edits and local commits on
-  subsequent runs. Pass `--ref main` for unreleased changes. Running
-  `./install.sh` from a clone still installs that clone.
+  subsequent runs. Pass `--ref main` for unreleased changes. The installer
+  now stops if it cannot select an explicit `--ref` safely. Running
+  `./install.sh` from a clone installs that clone and rejects `--ref`.
 - Made [`drove upgrade`](docs/commands/upgrade.md) prepare the new server's proxy
   before restarting the background service. If that fails, the previous version
   keeps running.

@@ -36,7 +36,8 @@ Options:
   --repo-dir <dir>                 Checkout path when run outside a git clone
                                    (default: ~/.local/share/drove/repo)
   --ref <ref>                      Branch, tag or commit to install when run outside
-                                   a git clone (default: latest release)
+                                   a git clone (default: latest release). Stop if
+                                   the requested revision cannot be installed.
   -h, --help                       Show this help message
 EOF
 }
@@ -234,6 +235,11 @@ latest_release() {
 # Choose what to install from the repository at $1, unless --ref already did.
 select_ref() {
     if [ -n "$REPO_REF" ]; then
+        # A fetch option or refspec could select other commits or write local refs.
+        if [[ "$REPO_REF" == +* ]] || ! git check-ref-format --allow-onelevel "$REPO_REF"; then
+            err "Invalid --ref '$REPO_REF'. Provide a branch, tag or commit."
+            exit 1
+        fi
         return 0
     fi
     if ! REPO_REF="$(latest_release "$1")"; then
@@ -266,12 +272,16 @@ move_checkout() {
 }
 
 locate_repo() {
-    local script_dir=""
+    local script_dir="" requested_ref="$REPO_REF"
     if [ -n "${BASH_SOURCE[0]:-}" ] && [ -e "${BASH_SOURCE[0]}" ]; then
         script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     fi
 
     if [ -n "$script_dir" ] && [ -f "$script_dir/Makefile" ] && [ -f "$script_dir/pyproject.toml" ]; then
+        if [ -n "$requested_ref" ]; then
+            err "This script installs its own checkout. Check out $requested_ref first and run without --ref."
+            exit 1
+        fi
         WORK_REPO="$script_dir"
         return 0
     fi
@@ -286,12 +296,16 @@ locate_repo() {
     fi
     if [ -d "$REPO_DIR/.git" ] && [ -f "$REPO_DIR/Makefile" ]; then
         info "Updating existing drove checkout in $REPO_DIR ..."
-        if ! git -C "$REPO_DIR" fetch --quiet origin main; then
+        if [ -z "$requested_ref" ] && ! git -C "$REPO_DIR" fetch --quiet origin main; then
             warn "git fetch failed; installing the existing checkout in $REPO_DIR."
         else
             select_ref "$(git -C "$REPO_DIR" config --get remote.origin.url || true)"
             if move_checkout; then
                 info "Installing drove ${REPO_REF:-main}."
+            elif [ -n "$requested_ref" ]; then
+                err "Could not safely check out $requested_ref in $REPO_DIR."
+                err "Check for local changes or commits, or choose another location with --repo-dir <dir>."
+                exit 1
             else
                 warn "$REPO_DIR has local changes or commits and could not be updated;"
                 warn "installing it as-is. Remove the directory to start from a fresh clone."

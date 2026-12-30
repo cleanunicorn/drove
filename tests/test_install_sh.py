@@ -547,7 +547,7 @@ def _released_repo(tmp_path: Path) -> tuple[Path, dict[str, str], dict[str, str]
         'printf "%s" "https://github.com/me/drove/releases${FAKE_RELEASE-/tag/v1.0.0}"\n'
     )
     curl.chmod(0o755)
-    env.update(
+    git_env.update(
         PATH=f"{curl.parent}:{env['PATH']}",
         DROVE_REPO_URL=GITHUB_URL,
         DROVE_TTY="none",
@@ -555,7 +555,7 @@ def _released_repo(tmp_path: Path) -> tuple[Path, dict[str, str], dict[str, str]
         GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
         GIT_CONFIG_VALUE_0=GITHUB_URL,
     )
-    return repo, env, commits
+    return repo, git_env, commits
 
 
 def _head(target: Path) -> str:
@@ -592,6 +592,67 @@ def test_install_sh_installs_the_latest_release_unless_told_otherwise(
     assert branch.strip() == "main"
     subprocess.run(["git", "pull", "-q", "--ff-only"], cwd=target, env=env, check=True)
     assert _head(target) == commits["main"]
+
+
+def test_install_sh_fetches_an_explicit_tag_without_main(tmp_path: Path) -> None:
+    repo, env, commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    env["DROVE_REPO_DIR"] = str(target)
+    subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    subprocess.run(["git", "branch", "-m", "trunk"], cwd=repo, env=env, check=True)
+
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--ref", "v1.0.0")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert _head(target) == commits["v1.0.0"]
+    assert (tmp_path / "events.log").read_text().splitlines() == [f"make -C {target} install"]
+
+
+@pytest.mark.parametrize(
+    ("ref", "checkout"),
+    [
+        ("v1.0.0", "dirty"),
+        ("v1.0.0", "local commit"),
+        ("missing", "clean"),
+        ("main:other", "clean"),
+    ],
+)
+def test_install_sh_stops_before_make_if_it_cannot_install_the_named_ref(
+    tmp_path: Path, ref: str, checkout: str
+) -> None:
+    _repo, env, _commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    env["DROVE_REPO_DIR"] = str(target)
+    subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    if checkout == "dirty":
+        (target / "Makefile").write_text("# local changes\n")
+    elif checkout == "local commit":
+        subprocess.run(
+            ["git", "commit", "-q", "--allow-empty", "-m", "local"], cwd=target, env=env, check=True
+        )
+    before = _head(target)
+    makefile = (target / "Makefile").read_text()
+
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--ref", ref)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert ref in result.stderr
+    assert not (tmp_path / "events.log").exists()
+    assert _head(target) == before
+    assert (target / "Makefile").read_text() == makefile
+
+
+def test_install_sh_rejects_ref_when_running_the_script_in_a_checkout(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path)
+    result = subprocess.run(
+        [str(repo / "install.sh"), "--no-wizard", "--ref", "v1.0.0"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "--ref" in result.stderr
+    assert not events.exists()
 
 
 def test_install_sh_keeps_uncommitted_changes_in_an_existing_checkout(tmp_path: Path) -> None:

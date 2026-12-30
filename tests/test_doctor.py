@@ -162,6 +162,62 @@ def test_doctor_checks_local_chat_clients_in_launch_order_without_downloading(
     assert "invalid override" in _chat_client_status()
 
 
+def test_doctor_checks_local_server_proxies_in_launch_order_without_downloading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove import proxy_binary
+    from drove.cli.doctor import _server_proxy_status
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DROVE_PROXY_BIN", raising=False)
+    monkeypatch.setattr(
+        proxy_binary, "download_prebuilt_binary", lambda **kw: pytest.fail("download")
+    )
+    assert "no local proxy" in _server_proxy_status()
+    cached = proxy_binary._cache_path(proxy_binary._go_module_root())
+    cached.parent.mkdir(parents=True)
+    cached.touch(mode=0o700)
+    assert _server_proxy_status() == f"cached {cached}"
+    standalone = tmp_path / ".local/bin/drove-proxy"
+    standalone.parent.mkdir(parents=True)
+    standalone.write_text("#!/bin/sh\necho old-digest\n")
+    standalone.chmod(0o700)
+    status = _server_proxy_status()
+    assert status.startswith(f"standalone {standalone} does not match")
+    standalone.write_text("#!/missing/interpreter\n")
+    status = _server_proxy_status()
+    assert status.startswith("unavailable")
+    assert str(standalone) in status
+    monkeypatch.setenv("DROVE_PROXY_BIN", str(cached))
+    assert _server_proxy_status() == f"DROVE_PROXY_BIN={cached}"
+    monkeypatch.setenv("DROVE_PROXY_BIN", "")
+    assert "set but empty" in _server_proxy_status()
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_doctor_reports_unreadable_proxy_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, standalone: bool
+) -> None:
+    from drove import proxy_binary
+    from drove.cli.doctor import _server_proxy_status
+
+    def unreadable(_root: Path) -> str:
+        raise PermissionError("cannot read go.mod")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("DROVE_PROXY_BIN", raising=False)
+    monkeypatch.setattr(proxy_binary, "proxy_source_digest", unreadable)
+    if standalone:
+        proxy = tmp_path / ".local/bin/drove-proxy"
+        proxy.parent.mkdir(parents=True)
+        proxy.write_text("#!/bin/sh\necho digest\n")
+        proxy.chmod(0o700)
+    status = _server_proxy_status()
+    assert status.startswith("unavailable")
+    assert "cannot read go.mod" in status
+    assert "permissions" in status
+
+
 def test_tune_previews_and_applies_mac_studio_settings(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.toml"
     write_default_config(cfg_path)

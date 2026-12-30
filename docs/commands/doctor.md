@@ -25,7 +25,7 @@ service. For live requests and loaded models, use
 | Section | What to check |
 | --- | --- |
 | Hardware | OS and architecture, total RAM, CPU core counts, GPU memory and the recommended weight budget when available. |
-| Backends | The selected `llama-server` path, llama.cpp build tools, MLX availability, ONNX speech recognition providers, `uv` for speech synthesis and MLX, the local chat client, the Go compiler, and `ffmpeg` for audio codecs. |
+| Backends | The selected `llama-server` path, llama.cpp build tools, MLX availability, ONNX speech recognition providers, `uv` for speech synthesis and MLX, the local server proxy and chat client, the Go compiler, and `ffmpeg` for audio codecs. |
 | Active configuration | The selected file or built-in defaults, `auto_tune`, effective `max_loaded_models` and `max_memory`, idle timeout and prompt caching. |
 
 On **Linux**, Drove checks `nvidia-smi`, AMD device information in sysfs,
@@ -57,6 +57,15 @@ rows for the workload you plan to run.
 - **GGUF** — If the binary is missing, [install llama-server](../../README.md#install-llama-server)
   or use [`drove runtime doctor`](./runtime.md#drove-runtime-doctor) to verify
   managed builds. A path alone does not establish that the binary starts.
+- **Server** — **Server proxy** checks the
+  [same locations as `drove server`](./server.md), without downloading or
+  building. If none is found, the server tries both when it starts. An invalid
+  `DROVE_PROXY_BIN` stops the server. Drove runs a standalone proxy with
+  `--source-digest`. If it cannot run, the check times out or Drove cannot
+  read the bundled sources, the row shows `unavailable`. Check file permissions
+  or reinstall Drove if the sources are unreadable. A runnable copy built
+  from other sources gets a
+  [warning to update it](../go-migration.md#updating-standalone-binaries).
 - **Interactive chat** — **Chat client** checks `DROVE_CHAT_BIN`, then
   `~/.local/bin/drove-chat`, then the cache for the installed sources.
   An invalid override blocks launch. The check never downloads, builds or

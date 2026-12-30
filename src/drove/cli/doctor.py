@@ -260,8 +260,21 @@ def _chat_client_status() -> str:
     return "no local client (needs a prebuilt binary or a source build)"
 
 
+def _server_proxy_status() -> str:
+    """Follow the server's lookup order without downloading or building a proxy."""
+    from drove.proxy_binary import ProxyBinaryError, local_proxy_binary
+
+    try:
+        proxy = local_proxy_binary()
+    except ProxyBinaryError as exc:
+        return f"unavailable. {exc}"
+    if proxy is None:
+        return "no local proxy (the server needs a prebuilt binary or a source build)"
+    return f"{proxy.label} {proxy.problem}" if proxy.problem else proxy.label
+
+
 def doctor(ctx: typer.Context) -> None:
-    """Inspect hardware, backends, the chat client and build tools."""
+    """Inspect hardware, backends, the server proxy, the chat client and build tools."""
     conf: Config = ctx.obj["config"]
     cfg_path: Path = ctx.obj["config_path"]
     banner()
@@ -349,6 +362,7 @@ def doctor(ctx: typer.Context) -> None:
                 f"installed · {', '.join(ort_providers)}" if onnx_installed else "not installed",
             ),
             ("uv (TTS / MLX runtime)", uv_path or "missing"),
+            ("Server proxy", _server_proxy_status()),
             ("Chat client", _chat_client_status()),
             ("Go compiler", go_status),
             ("ffmpeg (audio codecs)", shutil.which("ffmpeg") or "missing (WAV only)"),

@@ -216,9 +216,9 @@ def test_download_prebuilt_waits_for_an_unresponsive_host_only_once(
     monkeypatch.setattr(go_release, "_fetch_bytes", fail)
     target = tmp_path / "cache" / "drove-proxy"
 
-    def attempt() -> None:
+    def attempt(**kwargs: bool) -> None:
         result = go_release.download_prebuilt_binary(
-            binary_name="drove-proxy", source_digest="a" * 64, target=target
+            binary_name="drove-proxy", source_digest="a" * 64, target=target, **kwargs
         )
         assert result is None
 
@@ -238,6 +238,10 @@ def test_download_prebuilt_waits_for_an_unresponsive_host_only_once(
     monkeypatch.setenv(go_release.RELEASE_BASE_URL_ENV, "https://mirror.example")
     attempt()
     assert len(calls) == 3
+
+    # So is a caller that has nothing else to fall back on.
+    attempt(skip_after_timeout=False)
+    assert len(calls) == 4
 
 
 def test_bundled_client_and_proxy_prefer_prebuilt_over_local_go(
@@ -260,7 +264,9 @@ def test_bundled_client_and_proxy_prefer_prebuilt_over_local_go(
     (proxy_src / "cmd/drove-proxy/main.go").write_text("package main\n")
     monkeypatch.setattr(proxy_binary, "__file__", str(proxy_src.parent / "proxy_binary.py"))
 
-    def fake_download(*, binary_name: str, source_digest: str, target: Path) -> Path:
+    def fake_download(
+        *, binary_name: str, source_digest: str, target: Path, **kwargs: bool
+    ) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"#!/bin/sh\nexit 0\n")
         target.chmod(0o755)

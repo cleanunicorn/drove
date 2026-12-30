@@ -7,14 +7,12 @@ The CLI and TUI use the same configuration and model store as the proxy.
 
 ## Request flow
 
-[`drove serve`](./commands/server.md) uses the Go streaming proxy by default.
-It asks the Python server manager to prepare the model over a private Unix
+[`drove serve`](./commands/server.md) runs the Go streaming proxy. It asks the Python server manager to prepare the model over a private Unix
 socket, streams the request and response directly to and from the backend,
-then releases the model for idle eviction. With `--proxy python`, FastAPI
-and httpx handle the same flow in the manager's process.
+then releases the model for idle eviction.
 
 ```text
-Client → Drove proxy (Go or Python)
+Client → Drove proxy (Go)
            → ServerManager.ensure_running(model)
                → if not running: spawn backend subprocess
                    (GGUF → llama-server, .mlx → python -m drove.workers.mlx_worker,
@@ -27,13 +25,12 @@ Client → Drove proxy (Go or Python)
 
 ## Core modules
 
-- [`go/cmd/drove-proxy/`](../go/cmd/drove-proxy/) and [`go/internal/proxy/`](../go/internal/proxy/) — default Go streaming HTTP/SSE data plane (talks to Python's private UDS control plane in [`proxy_control.py`](../src/drove/proxy_control.py); falls back to Python if Go is unavailable)
-- [`proxy.py`](../src/drove/proxy.py) — FastAPI reverse proxy (fallback and `--proxy python` implementation) and control plane host
+- [`go/cmd/drove-proxy/`](../go/cmd/drove-proxy/) and [`go/internal/proxy/`](../go/internal/proxy/) — Go streaming HTTP/SSE data plane (talks to Python's private UDS control plane in [`proxy_control.py`](../src/drove/proxy_control.py))
+- [`proxy.py`](../src/drove/proxy.py) — FastAPI control plane behind the Go proxy: health, status and model listing, config reload, and observe records
 - [`server_manager.py`](../src/drove/server_manager.py) — lifecycle management for backend subprocesses
 - [`backend.py`](../src/drove/backend.py) — picks the backend for a model (llama-server, MLX worker, ASR worker, or TTS worker)
 - [`hardware.py`](../src/drove/hardware.py) — host RAM, CPU topology, Metal wired-memory and CUDA/ROCm VRAM detection (`nvidia-smi`, sysfs, then `llama-server --list-devices`), the Apple Silicon and Linux auto-tuning heuristics, llama-server capability probing (`--help`), and per-model GGUF/MLX recommendations (MoE cache or partial `--n-cpu-moe` offload, lazy PLE/Engram, `--fit`, KV quantization, embedded `draft-mtp`)
 - [`gguf.py`](../src/drove/gguf.py) — minimal GGUF reader: sliding-window detection, model metadata (including embedded MTP layers), and routed-expert / PLE-Engram / vision-projector sizing behind per-model tuning
-- [`gguf_blood.py`](../src/drove/gguf_blood.py) — default [Blood reader](./configuration.md#blood-gguf-reader) for GGUF metadata. [`gguf_binary.py`](../src/drove/gguf_binary.py) locates the [helper](../src/drove/_gguf/main.blood), which maps the same open file through `/dev/fd/0` and returns a versioned JSON header. Python validates the reply, reads the tensor table and handles fallback.
 - [`launchd.py`](../src/drove/launchd.py) — the macOS launchd user-agent plist behind `make service-install`
 - [`workers/mlx_worker.py`](../src/drove/workers/mlx_worker.py) — Apple Silicon MLX text worker with prefix KV reuse, disk cache persistence, and draft-model speculative decoding
 - [`workers/asr.py`](../src/drove/workers/asr.py) — built-in ONNX speech-to-text worker (CoreML / CUDA / CPU)

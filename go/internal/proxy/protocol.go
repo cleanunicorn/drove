@@ -25,7 +25,7 @@ const (
 	// MaxObserveBodyBytes matches drove.observe.MAX_BODY_BYTES (256 KiB).
 	MaxObserveBodyBytes = 256 * 1024
 
-	// ClientClosedRequest matches proxy.py's _CLIENT_CLOSED_REQUEST (499).
+	// ClientClosedRequest is nginx's status for a client that left before the response.
 	ClientClosedRequest = 499
 )
 

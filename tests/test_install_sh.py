@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = ROOT / "install.sh"
 
@@ -492,7 +494,10 @@ def test_install_sh_refuses_a_repo_dir_that_is_not_a_checkout(tmp_path: Path) ->
     assert (target / "notes.txt").read_text() == "keep me\n"
 
 
-def test_install_sh_warns_when_existing_checkout_cannot_fast_forward(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tagged", [False, True])
+def test_install_sh_leaves_a_checkout_with_local_commits_alone(
+    tmp_path: Path, tagged: bool
+) -> None:
     repo, events, env = _setup_sandbox(tmp_path)
     git_env = _git_repo(repo, env)
     target = tmp_path / "clone"
@@ -502,11 +507,199 @@ def test_install_sh_warns_when_existing_checkout_cannot_fast_forward(tmp_path: P
         (where / f"{where.name}.txt").write_text("x\n")
         subprocess.run(["git", "add", "."], cwd=where, env=git_env, check=True)
         subprocess.run(["git", "commit", "-qm", where.name], cwd=where, env=git_env, check=True)
+    if tagged:
+        subprocess.run(["git", "tag", "local"], cwd=target, env=git_env, check=True)
+    before = _head(target)
     env.update(DROVE_REPO_URL=str(repo), DROVE_TTY="none")
     result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
     assert result.returncode == 0, (result.stdout, result.stderr)
-    assert "could not be fast-forwarded" in result.stderr
+    assert "could not be updated" in result.stderr
+    assert _head(target) == before
     assert events.read_text().splitlines() == [f"make -C {target} install"]
+
+
+GITHUB_URL = "https://github.com/me/drove.git"
+
+
+def _released_repo(tmp_path: Path) -> tuple[Path, dict[str, str], dict[str, str]]:
+    """A fake GitHub repository whose main is one commit ahead of release v1.0.0.
+
+    Returns the upstream path, the installer environment, and the commits by ref.
+    """
+    repo, _events, env = _setup_sandbox(tmp_path)
+    git_env = _git_repo(repo, env)
+    commits = {}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=repo, env=git_env, text=True).strip()
+
+    git("tag", "-a", "v1.0.0", "-m", "release")
+    commits["v1.0.0"] = git("rev-parse", "HEAD")
+    (repo / "Makefile").write_text((repo / "Makefile").read_text() + "# unreleased\n")
+    git("commit", "-qam", "unreleased")
+    commits["main"] = git("rev-parse", "HEAD")
+
+    curl = tmp_path / "home/.local/bin/curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        '[ -z "${FAKE_CURL_FAIL:-}" ] || exit 6\n'
+        '[ "${@: -1}" = https://github.com/me/drove/releases/latest ] || exit 22\n'
+        'printf "%s" "https://github.com/me/drove/releases${FAKE_RELEASE-/tag/v1.0.0}"\n'
+    )
+    curl.chmod(0o755)
+    git_env.update(
+        PATH=f"{curl.parent}:{env['PATH']}",
+        DROVE_REPO_URL=GITHUB_URL,
+        DROVE_TTY="none",
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0=f"url.{repo}.insteadOf",
+        GIT_CONFIG_VALUE_0=GITHUB_URL,
+    )
+    return repo, git_env, commits
+
+
+def _head(target: Path) -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "args", "expected"),
+    [
+        ({}, [], "v1.0.0"),
+        ({}, ["--ref", "main"], "main"),
+        ({"FAKE_CURL_FAIL": "1"}, ["--ref", "main"], "main"),
+        # A fork without releases redirects to its empty list.
+        ({"FAKE_RELEASE": ""}, [], "main"),
+    ],
+)
+@pytest.mark.parametrize("existing", [False, True])
+def test_install_sh_installs_the_latest_release_unless_told_otherwise(
+    tmp_path: Path, extra_env: dict[str, str], args: list[str], expected: str, existing: bool
+) -> None:
+    _repo, env, commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    if existing:
+        # Earlier installers left the checkout on main, ahead of the release.
+        subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    env.update(extra_env)
+    result = _piped(
+        env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target), *args
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert _head(target) == commits[expected]
+    # Still on main, so a plain `git pull` keeps working.
+    branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=target, text=True)
+    assert branch.strip() == "main"
+    subprocess.run(["git", "pull", "-q", "--ff-only"], cwd=target, env=env, check=True)
+    assert _head(target) == commits["main"]
+
+
+def test_install_sh_fetches_an_explicit_tag_without_main(tmp_path: Path) -> None:
+    repo, env, commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    env["DROVE_REPO_DIR"] = str(target)
+    subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    subprocess.run(["git", "branch", "-m", "trunk"], cwd=repo, env=env, check=True)
+
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--ref", "v1.0.0")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert _head(target) == commits["v1.0.0"]
+    assert (tmp_path / "events.log").read_text().splitlines() == [f"make -C {target} install"]
+
+
+@pytest.mark.parametrize(
+    ("ref", "checkout"),
+    [
+        ("v1.0.0", "dirty"),
+        ("v1.0.0", "local commit"),
+        ("missing", "clean"),
+        ("main:other", "clean"),
+    ],
+)
+def test_install_sh_stops_before_make_if_it_cannot_install_the_named_ref(
+    tmp_path: Path, ref: str, checkout: str
+) -> None:
+    _repo, env, _commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    env["DROVE_REPO_DIR"] = str(target)
+    subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    if checkout == "dirty":
+        (target / "Makefile").write_text("# local changes\n")
+    elif checkout == "local commit":
+        subprocess.run(
+            ["git", "commit", "-q", "--allow-empty", "-m", "local"], cwd=target, env=env, check=True
+        )
+    before = _head(target)
+    makefile = (target / "Makefile").read_text()
+
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--ref", ref)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert ref in result.stderr
+    assert not (tmp_path / "events.log").exists()
+    assert _head(target) == before
+    assert (target / "Makefile").read_text() == makefile
+
+
+def test_install_sh_rejects_ref_when_running_the_script_in_a_checkout(tmp_path: Path) -> None:
+    repo, events, env = _setup_sandbox(tmp_path)
+    result = subprocess.run(
+        [str(repo / "install.sh"), "--no-wizard", "--ref", "v1.0.0"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "--ref" in result.stderr
+    assert not events.exists()
+
+
+def test_install_sh_keeps_uncommitted_changes_in_an_existing_checkout(tmp_path: Path) -> None:
+    _repo, env, commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    edited = (target / "Makefile").read_text() + "# mine\n"
+    (target / "Makefile").write_text(edited)
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "could not be updated" in result.stderr
+    assert (target / "Makefile").read_text() == edited
+    assert _head(target) == commits["main"]
+
+
+def test_install_sh_preserves_staged_edits_unrelated_to_the_release(tmp_path: Path) -> None:
+    _repo, env, commits = _released_repo(tmp_path)
+    target = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", GITHUB_URL, str(target)], env=env, check=True)
+    # Only the Makefile differs between main and the release. The index has a
+    # version of pyproject.toml that exists in neither HEAD nor the working tree.
+    path = target / "pyproject.toml"
+    staged = path.read_text() + "# staged\n"
+    path.write_text(staged)
+    subprocess.run(["git", "add", path.name], cwd=target, env=env, check=True)
+    path.write_text("# draft\n")
+
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert path.read_text() == "# draft\n"
+    assert (
+        subprocess.check_output(["git", "show", f":{path.name}"], cwd=target, text=True) == staged
+    )
+    assert _head(target) == commits["main"]
+
+
+@pytest.mark.parametrize("failure", [{"FAKE_CURL_FAIL": "1"}, {"FAKE_RELEASE": "/latest"}])
+def test_install_sh_stops_when_the_release_lookup_fails(
+    tmp_path: Path, failure: dict[str, str]
+) -> None:
+    _repo, env, _commits = _released_repo(tmp_path)
+    env.update(failure)
+    target = tmp_path / "clone"
+    result = _piped(env, tmp_path, INSTALL_SH.read_text(), "--no-wizard", "--repo-dir", str(target))
+    assert result.returncode == 1
+    assert "--ref main" in result.stderr
+    assert not target.exists()
 
 
 def test_install_sh_reuses_uv_from_a_previous_run(tmp_path: Path) -> None:

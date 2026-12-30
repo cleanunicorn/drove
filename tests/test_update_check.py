@@ -14,6 +14,7 @@ from drove.update_check import (
     UpdateInfo,
     check_for_update,
     is_newer_version,
+    latest_release_tag,
 )
 
 
@@ -172,3 +173,40 @@ async def test_corrupt_cache_is_ignored_and_rechecked(
     assert result is not None
     assert result.latest_version == "0.35.0"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "tag"),
+    [
+        (200, {"tag_name": "v0.65.0"}, "v0.65.0"),
+        (200, {"tag_name": "v0.65.0-rc1"}, None),
+        (404, {"message": "Not Found"}, None),
+    ],
+)
+def test_latest_release_tag(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: dict[str, str], tag: str | None
+) -> None:
+    def get(url: str, **_kwargs: Any) -> httpx.Response:
+        assert url == "https://api.github.com/repos/me/drove/releases/latest"
+        return httpx.Response(status, json=body, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", get)
+    assert latest_release_tag("me/drove") == tag
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(403),
+        httpx.Response(200, text="<html>"),
+        httpx.Response(200, json={"message": "unexpected response"}),
+        httpx.Response(200, json={"tag_name": ""}),
+    ],
+)
+def test_latest_release_tag_reports_a_failed_lookup(
+    monkeypatch: pytest.MonkeyPatch, response: httpx.Response
+) -> None:
+    response.request = httpx.Request("GET", "https://api.github.com")
+    monkeypatch.setattr(httpx, "get", lambda *_args, **_kwargs: response)
+    with pytest.raises(OSError, match="latest release of me/drove"):
+        latest_release_tag("me/drove")

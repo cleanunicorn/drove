@@ -23,23 +23,6 @@ Python 3.14 if needed. `make install` installs a global CLI and is optional for
 development. Tests fake backend processes, so they need no model downloads,
 GPU, llama-server, or speech engine setup.
 
-## GGUF reader
-
-The [Blood reader](./configuration.md#blood-gguf-reader) lives in
-[`src/drove/_gguf/`](../src/drove/_gguf/). To build and test it, put
-[Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-and Clang on your PATH. Run the following from the repository root.
-
-```bash
-make test-blood-gguf
-```
-
-This builds the native binary, checks the Blood source and tests the default
-CLI against Python using synthetic models. Use `make build-blood-gguf` for
-just the build. Both targets expose the result at `build/gguf-blood`.
-`uv run drove` automatically uses a matching build. Without a local compiler
-or matching build, the rest of the test suite runs with the Python fallback.
-
 ## Make and verify a change
 
 Keep each PR focused and add an entry under `## [Unreleased]` in
@@ -110,7 +93,9 @@ Breaking-change commit subjects or footers trigger a major release. See [Release
 The PR Title, Check, and Install CI checks must pass. Check runs
 `uv lock --check`, `make lint`, `make typecheck`, and `make test`, plus the
 `go-chat` job (`gofmt`, `go vet`, `go test -race`, `make build-go-chat`, and
-the PTY and parity tests that need the chat binary); run them locally first. Releases wait for
+the PTY and parity tests that need the chat binary) and the `go-proxy` job
+(the same Go checks, `make build-go-proxy`, `tests/test_proxy_go.py`, and a
+build from the wheel); run them locally first. Releases wait for
 the same check on `main`. Maintainers merge PRs with a merge
 commit, keeping the branch's commits. Never push directly to `main`, edit the project
 version, or create release tags by hand.

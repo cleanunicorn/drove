@@ -8,8 +8,8 @@ the current design.
 
 | Proposal | Topic |
 | --- | --- |
-| [Blood GGUF reader](./2026-12-27-blood-gguf.md) | Compare Blood, Go and Python on GGUF metadata and `drove models config` |
-| [Go streaming proxy pilot](./2026-12-20-go-proxy.md) | Opt-in Go HTTP/SSE data plane over a private Python control plane |
+| [Blood GGUF reader](./2026-12-27-blood-gguf.md) | Compare Blood, Go and Python on GGUF metadata and `drove models config` (not shipped) |
+| [Go streaming proxy pilot](./2026-12-20-go-proxy.md) | Go HTTP/SSE data plane over a private Python control plane (now the only proxy) |
 | [Chat terminal benchmark](./2026-12-19-tui-benchmark.md) | Compare Drove Chat, minimal Textual and Go with Bubble Tea |
 | [Go inventory pilot](./2026-12-19-go-inventory.md) | Compare a reversible Go reader with single-scan Python (removed) |
 | [ACP agent](./2026-12-12-acp-agent.md) | Run drove chat in bb and other ACP clients |

@@ -112,12 +112,11 @@ install:
 	elif [ -z "$${DROVE_CHAT_BIN:-}" ] && [ -x "$$HOME/.local/bin/drove-chat" ]; then \
 		echo "[drove] note: standalone $$HOME/.local/bin/drove-chat overrides bundled builds; refresh with 'make install-go-chat' or remove it." >&2; \
 	fi; \
-	if [ "$${DROVE_PROXY_IMPL:-go}" = go ] && [ -z "$${DROVE_PROXY_BIN:-}" ] && [ ! -x "$$HOME/.local/bin/drove-proxy" ]; then \
+	if [ -z "$${DROVE_PROXY_BIN:-}" ]; then \
 		go_path="$$PATH"; \
 		case "$$GO_BIN_DIR" in /*) go_path="$$GO_BIN_DIR:$$PATH" ;; esac; \
-		PATH="$$go_path" "$$tool_python" -I -m drove.proxy_binary; \
+		PATH="$$go_path" "$$tool_python" -I -m drove.proxy_binary || true; \
 	fi; \
-	"$$tool_python" -I -m drove.gguf_binary "$(CURDIR)/build/gguf"; \
 	uv_bin="$$(uv tool dir --bin 2>/dev/null || echo "$$HOME/.local/bin")"; \
 	case ":$$PATH:" in \
 		*":$$uv_bin:"*) echo "[drove] drove installed: $$($$uv_bin/drove --version 2>/dev/null || echo ok)" ;; \
@@ -188,7 +187,8 @@ install-go-chat: build-go-chat
 
 build-go-proxy:
 	mkdir -p build
-	go -C go build -o ../build/drove-proxy ./cmd/drove-proxy
+	digest="$$(uv run python -c 'from pathlib import Path; from drove.go_release import proxy_source_digest; print(proxy_source_digest(Path("go")))')" && \
+	go -C go build -ldflags "-X main.sourceDigest=$$digest" -o ../build/drove-proxy ./cmd/drove-proxy
 
 install-go-proxy: build-go-proxy
 	mkdir -p "$(HOME)/.local/bin"
@@ -202,15 +202,7 @@ build-release-binaries:
 completions: install
 	drove completions install
 
-.PHONY: docs-update docs-check build-blood-gguf test-blood-gguf
-build-blood-gguf:
-	uv run --locked python -m scripts.gguf.build
-
-test-blood-gguf: build-blood-gguf
-	cd src/drove/_gguf && blood check && blood lint && blood test --release
-	env -u DROVE_GGUF_BLOOD_BIN uv run --locked pytest -q \
-		tests/test_gguf.py tests/test_gguf_blood.py tests/test_gguf_bench.py
-
+.PHONY: docs-update docs-check
 docs-update:
 	uv run --locked python scripts/cli_docs.py
 	$(MAKE) docs-check

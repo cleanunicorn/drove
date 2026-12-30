@@ -39,7 +39,7 @@ to keep a custom URL. Use a separate `--provider-id` for a second endpoint.
 
 | Option | Effect |
 | --- | --- |
-| `-n`, `--dry-run` | Preview model details, paths and proposed JSON without changing agent files. The transcript can contain private settings from other providers. |
+| `-n`, `--dry-run` | Preview model details, paths and proposed JSON without writing. The transcript can contain private settings from other providers. |
 | `-d`, `--default MODEL` | Set the agent's default to a model included in this sync. Cannot be combined with `--remove`. |
 | `--remove` | Remove entries and clear affected model selections. |
 | `--base-url URL` | Override the configured server URL, including `/v1`. Wildcard binds default to `127.0.0.1` for the client. |
@@ -71,11 +71,6 @@ Drove attempts to roll back all changes. **JSONC comments are lost** when
 a file is rewritten. Restart the agent to read the updated configuration.
 
 ### How Drove infers capabilities
-
-For GGUF models the [Blood reader](../configuration.md#blood-gguf-reader)
-reads the training context and embedded chat template. Even a `--dry-run`
-can download or build the reader and write to Drove's cache. Set
-`DROVE_GGUF_BLOOD_BIN=""` to use Python and skip reader setup.
 
 - **Context** comes from the model's settings, shared defaults or training
   metadata, with a fallback of 4,096 tokens. On GGUF, `-c` in `extra_args`

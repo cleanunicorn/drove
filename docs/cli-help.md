@@ -131,7 +131,7 @@ Examples:
 ## [`drove doctor`](./commands/doctor.md)
 
 ```text
-Inspect hardware, backends, the chat client and build tools.
+Inspect hardware, backends, the server proxy, the chat client and build tools.
 ```
 
 ## [`drove init`](./commands/init.md)
@@ -467,8 +467,6 @@ Manage the drove server.
 
 --host TEXT     Listen host.
 --port INTEGER  Listen port.
---proxy TEXT    Proxy implementation. Go is the default. Use 'python' for
-                FastAPI/Uvicorn.
 ```
 
 ## [`drove server status`](./commands/server.md#drove-server-status)
@@ -576,11 +574,11 @@ Recommend or apply high-throughput Apple Silicon or Linux settings.
 ## [`drove upgrade`](./commands/upgrade.md)
 
 ```text
-Upgrade the installed drove tool to the latest main branch on GitHub.
+Upgrade the installed drove tool to the latest release on GitHub.
 
 If drove is up to date, the command exits without reinstalling.
 After installation, drove shows the changelog for new releases and
-restarts its background service if it is running.
+checks the server proxy before restarting a running background service.
 Upgrades keep the extras, Python version, and extra --with packages
 recorded in uv's tool receipt. Use --repo to install from a checkout.
 
@@ -590,9 +588,11 @@ Examples:
 
     drove upgrade --ref v0.28.0
 
+    drove upgrade --ref main
+
     drove upgrade --dry-run
 
---ref TEXT     Git branch, tag, or commit to install (default: latest main).
+--ref TEXT     Git branch, tag, or commit to install (default: latest release).
 --repo TEXT    Git repository URL or local checkout directory to install from.
 --extras TEXT  Comma-separated package extras to install (default: preserve installed
                extras, or 'asr,mlx'; pass '' for none).

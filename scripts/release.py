@@ -1,8 +1,8 @@
-"""Preserve reviewed changelog bullets and publish native binaries on release.
+"""Preserve reviewed changelog bullets and publish prebuilt Go binaries on release.
 
 PSR invokes prepare after updating pyproject.toml and before its release commit.
-Publication reads the tagged changelog, builds Go from the tag and checks
-the staged Blood readers against the same tag's sources.
+Publication reads the tagged changelog and builds Go binaries from the tagged
+commit, so a retry uses exactly the saved notes and sources.
 """
 
 from __future__ import annotations
@@ -45,7 +45,6 @@ MANIFEST_FILENAME: str = _GO_RELEASE.MANIFEST_FILENAME
 CHECKSUMS_FILENAME: str = _GO_RELEASE.CHECKSUMS_FILENAME
 chat_source_digest = _GO_RELEASE.chat_source_digest
 proxy_source_digest = _GO_RELEASE.proxy_source_digest
-gguf_source_digest = _GO_RELEASE.gguf_source_digest
 
 
 def section(text: str, heading: str) -> tuple[str, str, str]:
@@ -120,15 +119,12 @@ def _write_deterministic_tar_gz(binary_path: Path, binary_name: str, archive_pat
     return hashlib.sha256(payload).hexdigest()
 
 
-def _extract_sources(ref: str, dest: Path, *, include_gguf: bool) -> Path:
-    """Always use the tag for source digests, including on a release retry."""
-    paths = ["go"]
-    if include_gguf:
-        paths.append("src/drove/_gguf")
-    archive = subprocess.check_output(["git", "archive", ref, "--", *paths])
+def _extract_go_tree(ref: str, dest: Path) -> Path:
+    """Extract ``go/`` from a git ref so retries build the exact tagged sources."""
+    archive = subprocess.check_output(["git", "archive", ref, "--", "go"])
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
         tar.extractall(dest, filter="data")
-    return dest
+    return dest / "go"
 
 
 def build_binaries(
@@ -138,9 +134,8 @@ def build_binaries(
     ref: str | None = None,
     targets: Sequence[str] | None = None,
     repo_root: Path | None = None,
-    gguf_dir: Path | None = None,
 ) -> Path:
-    """Package Go builds and any staged Blood readers with one verified manifest."""
+    """Cross-compile drove-chat and drove-proxy archives + manifest + SHA256SUMS."""
     if not VERSION.fullmatch(version):
         raise ValueError("Expected a stable semantic version")
     selected_targets = _parse_targets(targets)
@@ -149,10 +144,10 @@ def build_binaries(
     with tempfile.TemporaryDirectory(prefix="drove-release-build-") as tmp:
         tmp_path = Path(tmp)
         if ref is not None:
-            root = _extract_sources(ref, tmp_path / "src", include_gguf=gguf_dir is not None)
+            go_root = _extract_go_tree(ref, tmp_path / "src")
         else:
             root = repo_root if repo_root is not None else Path.cwd()
-        go_root = root / "go"
+            go_root = root / "go"
         chat_dir = go_root / "chat"
         if not (chat_dir / "go.mod").is_file() or not (go_root / "go.mod").is_file():
             raise ValueError(f"Missing Go modules under {go_root}")
@@ -162,18 +157,6 @@ def build_binaries(
             "drove-proxy": proxy_source_digest(go_root),
         }
         assets: dict[str, str] = {}
-
-        if gguf_dir is not None:
-            digest = gguf_source_digest(root / "src/drove/_gguf")
-            sources["gguf-blood"] = digest
-            for goos, goarch in selected_targets:
-                reader = gguf_dir / digest / f"gguf-blood-{goos}-{goarch}"
-                if reader.is_symlink() or not reader.is_file() or not reader.stat().st_size:
-                    raise ValueError(f"Missing matching Blood GGUF build: {reader}")
-                archive = _GO_RELEASE.archive_name("gguf-blood", version, goos, goarch)
-                assets[archive] = _write_deterministic_tar_gz(
-                    reader, "gguf-blood", out_dir / archive
-                )
 
         builds = (
             ("drove-chat", chat_dir, ".", False),
@@ -191,6 +174,9 @@ def build_binaries(
                 )
                 if offline:
                     env["GOPROXY"] = "off"
+                ldflags = "-s -w"
+                if binary_name == "drove-proxy":
+                    ldflags += f" -X main.sourceDigest={sources[binary_name]}"
                 subprocess.run(
                     [
                         "go",
@@ -198,7 +184,7 @@ def build_binaries(
                         "-mod=readonly",
                         "-buildvcs=false",
                         "-trimpath",
-                        "-ldflags=-s -w",
+                        f"-ldflags={ldflags}",
                         "-o",
                         str(built_path),
                         pkg,
@@ -246,14 +232,11 @@ def publish(
     *,
     assets_dir: Path | None = None,
     build_assets: bool = False,
-    gguf_dir: Path | None = None,
 ) -> None:
     if not VERSION.fullmatch(version):
         raise ValueError("Expected a stable semantic version")
     if assets_dir is not None and build_assets:
         raise ValueError("Specify either assets_dir or build_assets, not both")
-    if gguf_dir is not None and not build_assets:
-        raise ValueError("--gguf-dir requires --build-binaries when publishing")
     tag = f"v{version}"
     # No-bump pushes and retries leave an already-published release untouched so
     # published notes, binaries, and checksums remain immutable.
@@ -268,7 +251,7 @@ def publish(
         path = tmp_dir / "notes.md"
         path.write_text(body)
         if build_assets:
-            built_dir = build_binaries(version, tmp_dir / "assets", ref=tag, gguf_dir=gguf_dir)
+            built_dir = build_binaries(version, tmp_dir / "assets", ref=tag)
             asset_paths = _release_asset_paths(built_dir)
         else:
             asset_paths = _release_asset_paths(assets_dir)
@@ -294,12 +277,7 @@ def main() -> None:
     parser.add_argument("command", choices=["prepare", "notes", "publish", "build-binaries"])
     parser.add_argument("--version", help="PSR computed version, required for publication")
     parser.add_argument("--out-dir", type=Path, help="Output directory for build-binaries")
-    parser.add_argument("--ref", help="Optional git ref (e.g. v0.62.0) to read sources from")
-    parser.add_argument(
-        "--gguf-dir",
-        type=Path,
-        help="Blood reader builds keyed by source digest (publish requires --build-binaries)",
-    )
+    parser.add_argument("--ref", help="Optional git ref (e.g. v0.62.0) to archive Go sources from")
     parser.add_argument(
         "--target",
         action="append",
@@ -310,30 +288,25 @@ def main() -> None:
     parser.add_argument(
         "--assets-dir",
         type=Path,
-        help="Directory of native archives and checksums to attach to the release",
+        help="Optional directory of prebuilt Go archives and checksums to attach to the release",
     )
     parser.add_argument(
         "--build-binaries",
         action="store_true",
-        help="Package Go binaries from the tag and any staged Blood readers before publication",
+        help="Build cross-compiled Go release archives from the tag before creating the release",
     )
     args = parser.parse_args()
     if args.command == "publish":
         if not args.version:
             parser.error("publish requires --version from PSR, including on retries")
-        publish(
-            args.version,
-            assets_dir=args.assets_dir,
-            build_assets=args.build_binaries,
-            gguf_dir=args.gguf_dir,
-        )
+        publish(args.version, assets_dir=args.assets_dir, build_assets=args.build_binaries)
         return
     if args.command == "build-binaries":
         version = (
             args.version or tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
         )
         out_dir = args.out_dir or Path("build/release-binaries")
-        build_binaries(version, out_dir, ref=args.ref, targets=args.target, gguf_dir=args.gguf_dir)
+        build_binaries(version, out_dir, ref=args.ref, targets=args.target)
         return
     version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
     path = Path("CHANGELOG.md")

@@ -174,6 +174,19 @@ func TestExtractModel(t *testing.T) {
 			t.Fatalf("got (%v, %v), want (whisper-tiny, true)", val, present)
 		}
 	})
+	t.Run("multipart file is not a model name", func(t *testing.T) {
+		for _, name := range []string{"model.txt", ""} {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			part, _ := mw.CreateFormFile("model", name)
+			_, _ = part.Write([]byte("preferred"))
+			_ = mw.Close()
+			val, present := ExtractModel(mw.FormDataContentType(), buf.Bytes())
+			if !present || val != nil {
+				t.Fatalf("filename %q: got (%v, %v), want (nil, true)", name, val, present)
+			}
+		}
+	})
 }
 
 func TestExtractUsage(t *testing.T) {
@@ -733,5 +746,195 @@ func TestInvalidUpstreamURLRejected(t *testing.T) {
 	releases := waitForReleases(t, ctrl, 1)
 	if !releases[0].Abandoned {
 		t.Fatalf("expected abandoned release on invalid upstream_url, got %+v", releases[0])
+	}
+}
+
+// startProxy serves a handler wired to ctrl and closes both with the test.
+func startProxy(t *testing.T, ctrl *fakeControl, opts Options) *httptest.Server {
+	t.Helper()
+	ctrlSrv := ctrl.server(t, "")
+	t.Cleanup(ctrlSrv.Close)
+	opts.Control = NewHTTPControlClient(ctrlSrv.URL, "")
+	proxySrv := httptest.NewServer(NewHandler(opts))
+	t.Cleanup(proxySrv.Close)
+	return proxySrv
+}
+
+func TestBodiesAreForwardedByteForByte(t *testing.T) {
+	var form bytes.Buffer
+	mw := multipart.NewWriter(&form)
+	part, _ := mw.CreateFormFile("file", "audio.wav")
+	_, _ = part.Write([]byte("RIFF\x00\xff\x80WAVE"))
+	_ = mw.Close()
+
+	cases := []struct {
+		name, path, contentType string
+		body                    []byte
+		usedDefault             bool
+	}{
+		{"explicit speech model", "/v1/audio/speech", "application/json", []byte(`{ "model":"kokoro",  "input":"hi" }`), false},
+		{"multipart with default model", "/v1/audio/transcriptions", mw.FormDataContentType(), form.Bytes(), true},
+		{"plain text", "/v1/completions", "text/plain", []byte("plain text body"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := []byte("RIFF\x00\xff\x80WAVE\x00\x01")
+			seen := make(chan []byte, 1)
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				seen <- body
+				w.Header().Set("Content-Type", "audio/wav")
+				_, _ = w.Write(reply)
+			}))
+			defer backend.Close()
+			ctrl := newFakeControl(backend.URL)
+			ctrl.usedDefault = tc.usedDefault
+			proxySrv := startProxy(t, ctrl, Options{})
+
+			resp, err := http.Post(proxySrv.URL+tc.path, tc.contentType, bytes.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			got, _ := io.ReadAll(resp.Body)
+			if !bytes.Equal(got, reply) || resp.Header.Get("Content-Type") != "audio/wav" {
+				t.Fatalf("reply changed: %q (%s)", got, resp.Header.Get("Content-Type"))
+			}
+			if body := <-seen; !bytes.Equal(body, tc.body) {
+				t.Fatalf("backend saw %q, want %q", body, tc.body)
+			}
+		})
+	}
+}
+
+func TestSpeechCanOutlastTheRegularTimeout(t *testing.T) {
+	// Speech workers buffer synthesis before sending any headers.
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	defer backend.Close()
+
+	for path, want := range map[string]int{
+		"/v1/audio/speech":         http.StatusOK,
+		"/v1/audio/transcriptions": http.StatusBadGateway,
+		"/v1/chat/completions":     http.StatusBadGateway,
+	} {
+		ctrl := newFakeControl(backend.URL) // allows 30 seconds for speech
+		proxySrv := startProxy(t, ctrl, Options{UpstreamTimeout: 50 * time.Millisecond})
+		resp, err := http.Post(proxySrv.URL+path, "application/json", strings.NewReader(`{"model":"m"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%s: status = %d, want %d", path, resp.StatusCode, want)
+		}
+		if rel := waitForReleases(t, ctrl, 1)[0]; rel.Error != (want != http.StatusOK) {
+			t.Errorf("%s: release error = %v", path, rel.Error)
+		}
+	}
+}
+
+func TestInvalidAudioDurationIsNotReported(t *testing.T) {
+	for _, raw := range []string{"nan", "inf", "-1", "invalid", ""} {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Drove-Audio-Seconds", raw)
+			_, _ = w.Write([]byte("{}"))
+		}))
+		ctrl := newFakeControl(backend.URL)
+		proxySrv := startProxy(t, ctrl, Options{})
+		resp, err := http.Post(proxySrv.URL+"/v1/audio/transcriptions", "application/json", strings.NewReader(`{"model":"m"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if rel := waitForReleases(t, ctrl, 1)[0]; rel.AudioSeconds != nil {
+			t.Errorf("%q: audio_seconds = %v, want none", raw, *rel.AudioSeconds)
+		}
+		backend.Close()
+	}
+}
+
+func TestDisconnectDuringColdStartIsNeverForwarded(t *testing.T) {
+	var forwarded atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		forwarded.Add(1)
+	}))
+	defer backend.Close()
+	ctrl := newFakeControl(backend.URL)
+	ctrl.claimDelay = 10 * time.Second // the model is still starting
+	proxySrv := startProxy(t, ctrl, Options{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+		ctrl.mu.Lock()
+		claimed := len(ctrl.claims) == 1
+		ctrl.mu.Unlock()
+		if claimed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the proxy never claimed a model")
+		}
+	}
+	cancel()
+	<-done
+	if rel := waitForReleases(t, ctrl, 1)[0]; !rel.Abandoned || rel.Error {
+		t.Fatalf("release = %+v, want abandoned without an error", rel)
+	}
+	if n := forwarded.Load(); n != 0 {
+		t.Fatalf("forwarded %d requests for a client that left", n)
+	}
+}
+
+func TestLargeJSONReplyKeepsUsage(t *testing.T) {
+	// The reply exceeds the usage tail, so its front is gone when usage is read.
+	reply := `{"choices":[{"message":{"content":"` + strings.Repeat("z", UsageTailBytes+500_000) +
+		`"}}],"usage":{"prompt_tokens":7,"completion_tokens":3},"timings":{"predicted_per_second":30.0}}`
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}))
+	defer backend.Close()
+	ctrl := newFakeControl(backend.URL)
+	ctrl.observe = true
+	proxySrv := startProxy(t, ctrl, Options{})
+	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got, _ := io.ReadAll(resp.Body); string(got) != reply {
+		t.Fatalf("reply changed: got %d bytes, want %d", len(got), len(reply))
+	}
+	rel := waitForReleases(t, ctrl, 1)[0]
+	if rel.PromptTokens != 7 || rel.CompletionTokens != 3 || rel.TokensPerSecond == nil || *rel.TokensPerSecond != 30 {
+		t.Fatalf("usage = %d/%d %v", rel.PromptTokens, rel.CompletionTokens, rel.TokensPerSecond)
+	}
+	captured, _ := base64.StdEncoding.DecodeString(rel.Observe.ResponseBodyB64)
+	if len(captured) != MaxObserveBodyBytes || rel.Observe.ResponseBodySize != len(reply) {
+		t.Fatalf("captured %d of %d bytes", len(captured), rel.Observe.ResponseBodySize)
+	}
+}
+
+func TestWorkersAreReachedWithoutEnvironmentProxies(t *testing.T) {
+	// net/http never proxies loopback addresses, so check the setting itself.
+	if NewHandler(Options{}).baseTransport.Proxy != nil {
+		t.Fatal("requests to local workers must not use HTTP_PROXY")
 	}
 }

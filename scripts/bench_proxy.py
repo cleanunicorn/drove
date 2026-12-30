@@ -1,4 +1,4 @@
-"""Benchmark Python proxy.py vs opt-in Go drove-proxy on synthetic SSE streams."""
+"""Measure what drove-proxy adds to synthetic SSE streams, against calling the backend directly."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from starlette.responses import StreamingResponse
 from starlette.routing import Route
 
 from drove.config import Config
-from drove.proxy import create_app
 from drove.proxy_binary import resolve_proxy_binary
 from drove.proxy_runner import serve_with_go_proxy
 
@@ -117,61 +116,39 @@ async def _run_workload(
     }
 
 
-async def _bench_one(
-    impl: str, backend_url: str, *, concurrency: int, requests_per_worker: int
+async def _bench_proxy(
+    backend_url: str, *, concurrency: int, requests_per_worker: int
 ) -> dict[str, float]:
     with tempfile.TemporaryDirectory(prefix="drove-bench-") as tmp:
-        port = _free_port()
         cfg = Config(
             listen_host="127.0.0.1",
-            listen_port=port,
+            listen_port=0,
             models_dir=Path(tmp) / "models",
             observe=False,
         )
-        mgr = _mock_manager(backend_url)
-        with patch("drove.proxy.ServerManager", return_value=mgr):
-            if impl == "python":
-                app = create_app(cfg)
-                uv = uvicorn.Server(
-                    uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        with patch("drove.proxy.ServerManager", return_value=_mock_manager(backend_url)):
+            ready = asyncio.Event()
+            stop = asyncio.Event()
+            bound: list[str] = []
+            task = asyncio.create_task(
+                serve_with_go_proxy(
+                    cfg,
+                    proxy_bin=resolve_proxy_binary(),
+                    ready_event=ready,
+                    bound_addr_out=bound,
+                    stop_event=stop,
                 )
-                uv.install_signal_handlers = lambda: None  # type: ignore[method-assign]
-                task = asyncio.create_task(uv.serve())
-                while not uv.started:
-                    await asyncio.sleep(0.01)
-                try:
-                    return await _run_workload(
-                        f"http://127.0.0.1:{port}",
-                        concurrency=concurrency,
-                        requests_per_worker=requests_per_worker,
-                    )
-                finally:
-                    uv.should_exit = True
-                    await task
-            else:
-                proxy_bin = resolve_proxy_binary()
-                ready = asyncio.Event()
-                stop = asyncio.Event()
-                bound: list[str] = []
-                task = asyncio.create_task(
-                    serve_with_go_proxy(
-                        cfg,
-                        proxy_bin=proxy_bin,
-                        ready_event=ready,
-                        bound_addr_out=bound,
-                        stop_event=stop,
-                    )
+            )
+            await asyncio.wait_for(ready.wait(), timeout=10.0)
+            try:
+                return await _run_workload(
+                    f"http://{bound[0]}",
+                    concurrency=concurrency,
+                    requests_per_worker=requests_per_worker,
                 )
-                await asyncio.wait_for(ready.wait(), timeout=10.0)
-                try:
-                    return await _run_workload(
-                        f"http://{bound[0]}",
-                        concurrency=concurrency,
-                        requests_per_worker=requests_per_worker,
-                    )
-                finally:
-                    stop.set()
-                    await task
+            finally:
+                stop.set()
+                await task
 
 
 async def main() -> None:
@@ -187,10 +164,10 @@ async def main() -> None:
 
     backend_url = f"http://127.0.0.1:{backend_port}"
     try:
-        py_single = await _bench_one("python", backend_url, concurrency=1, requests_per_worker=20)
-        go_single = await _bench_one("go", backend_url, concurrency=1, requests_per_worker=20)
-        py_conc = await _bench_one("python", backend_url, concurrency=16, requests_per_worker=5)
-        go_conc = await _bench_one("go", backend_url, concurrency=16, requests_per_worker=5)
+        direct_single = await _run_workload(backend_url, concurrency=1, requests_per_worker=20)
+        proxy_single = await _bench_proxy(backend_url, concurrency=1, requests_per_worker=20)
+        direct_conc = await _run_workload(backend_url, concurrency=16, requests_per_worker=5)
+        proxy_conc = await _bench_proxy(backend_url, concurrency=16, requests_per_worker=5)
     finally:
         backend_uv.should_exit = True
         await backend_task
@@ -198,32 +175,32 @@ async def main() -> None:
     results = [
         {
             "name": "Single SSE (200 chunks) median",
-            "before": py_single["median_ms"],
-            "after": go_single["median_ms"],
+            "before": direct_single["median_ms"],
+            "after": proxy_single["median_ms"],
             "better": "lower",
         },
         {
             "name": "Single SSE (200 chunks) p95",
-            "before": py_single["p95_ms"],
-            "after": go_single["p95_ms"],
+            "before": direct_single["p95_ms"],
+            "after": proxy_single["p95_ms"],
             "better": "lower",
         },
         {
             "name": "16x Concurrent SSE median",
-            "before": py_conc["median_ms"],
-            "after": go_conc["median_ms"],
+            "before": direct_conc["median_ms"],
+            "after": proxy_conc["median_ms"],
             "better": "lower",
         },
         {
             "name": "16x Concurrent SSE p95",
-            "before": py_conc["p95_ms"],
-            "after": go_conc["p95_ms"],
+            "before": direct_conc["p95_ms"],
+            "after": proxy_conc["p95_ms"],
             "better": "lower",
         },
         {
             "name": "16x Concurrent SSE total wall",
-            "before": py_conc["wall_ms"],
-            "after": go_conc["wall_ms"],
+            "before": direct_conc["wall_ms"],
+            "after": proxy_conc["wall_ms"],
             "better": "lower",
         },
     ]
@@ -233,8 +210,8 @@ async def main() -> None:
     print(
         json.dumps(
             {
-                "python": {"single": py_single, "concurrent": py_conc},
-                "go": {"single": go_single, "concurrent": go_conc},
+                "direct": {"single": direct_single, "concurrent": direct_conc},
+                "proxy": {"single": proxy_single, "concurrent": proxy_conc},
             },
             indent=2,
         )

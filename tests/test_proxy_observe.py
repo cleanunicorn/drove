@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import stat
 import threading
 import time
-from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import drove.proxy as proxy_module
@@ -26,9 +26,8 @@ from drove.observe import (
     ObserveRecord,
     list_records,
 )
-from drove.proxy import create_app
-from drove.stats import ProxyStats
 from tests.observe_helpers import make_ctx
+from tests.proxy_helpers import claim, control_app, release
 
 
 def make_config(tmp_path: Path, observe: bool = False) -> Config:
@@ -43,177 +42,87 @@ def make_config(tmp_path: Path, observe: bool = False) -> Config:
     )
 
 
-async def aiter(items: list[bytes]):  # type: ignore[return]
-    for item in items:
-        yield item
+# ── #122: redaction, caps, off-loop writes, retention ────────────────────────
+
+
+def _setup(tmp_path: Path, observe: bool = True, **overrides: object) -> tuple[Config, FastAPI]:
+    config = make_config(tmp_path, observe=observe).model_copy(update=overrides)
+    return config, control_app(config)
+
+
+def _serve_one(
+    app: FastAPI,
+    *,
+    endpoint: str = "v1/chat/completions",
+    request_headers: dict[str, str] | None = None,
+    request_body: bytes = b"{}",
+    response_headers: dict[str, str] | None = None,
+    response_body: bytes = b"{}",
+    **result: object,
+) -> None:
+    """Settle one request, reporting it the way drove-proxy does."""
+    with (
+        patch.object(app.state.manager, "ensure_running", new_callable=AsyncMock),
+        TestClient(app) as client,
+    ):
+        assert claim(client, {"model": "testmodel"}).status_code == 200
+        release(
+            client,
+            endpoint=endpoint,
+            response_status=200,
+            observe={
+                "timestamp": "2026-04-08T12:00:00",
+                "request_headers": request_headers or {"content-type": "application/json"},
+                "request_body_b64": base64.b64encode(request_body[:MAX_BODY_BYTES]).decode(),
+                "request_body_size": len(request_body),
+                "response_headers": response_headers or {"content-type": "application/json"},
+                "response_body_b64": base64.b64encode(response_body).decode(),
+                "response_body_size": len(response_body),
+            },
+            **result,
+        )
 
 
 def test_observe_enabled_writes_log(tmp_path: Path) -> None:
-    config = make_config(tmp_path, observe=True)
-    (config.models_dir / "testmodel").mkdir(parents=True, exist_ok=True)
-    (config.models_dir / "testmodel" / "testmodel.gguf").write_bytes(b"")
-
-    app = create_app(config)
-    manager = app.state.manager
-
-    fake_response = MagicMock(spec=httpx.Response)
-    fake_response.status_code = 200
-    fake_response.headers = httpx.Headers({"content-type": "application/json"})
-    fake_response.aiter_raw = lambda: aiter(
-        [b'{"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}']
+    config, app = _setup(tmp_path)
+    request = {"model": "testmodel", "messages": [{"role": "user", "content": "hello"}]}
+    _serve_one(
+        app, request_body=json.dumps(request).encode(), prompt_tokens=10, completion_tokens=5
     )
 
-    async def fake_ensure_running(model_name: str, *, claim: bool = False) -> None:
-        pass
-
-    with (
-        patch.object(manager, "ensure_running", side_effect=fake_ensure_running),
-        patch("httpx.AsyncClient.send", new_callable=AsyncMock, return_value=fake_response),
-    ):
-        with TestClient(app, raise_server_exceptions=False) as client:
-            resp = client.post(
-                "/v1/chat/completions",
-                json={"model": "testmodel", "messages": []},
-            )
-
-    assert resp.status_code == 200
-
-    # The fire-and-forget task needs a moment to complete in the test environment.
-    # Since TestClient runs the event loop, the task should already be done,
-    # but let's check with a small sleep via asyncio just in case.
-    records = list_records(config.observe_dir)
-    assert len(records) == 1
-
-    _path, record = records[0]
+    [(_path, record)] = list_records(config.observe_dir)
     assert record.model == "testmodel"
     assert record.endpoint == "v1/chat/completions"
     assert record.response_status == 200
     assert record.tokens_prompt == 10
     assert record.tokens_completion == 5
+    assert record.request_body is not None
+    assert json.loads(record.request_body) == request
 
 
 def test_observe_disabled_writes_nothing(tmp_path: Path) -> None:
-    config = make_config(tmp_path, observe=False)
-    (config.models_dir / "testmodel").mkdir(parents=True, exist_ok=True)
-    (config.models_dir / "testmodel" / "testmodel.gguf").write_bytes(b"")
-
-    app = create_app(config)
-    manager = app.state.manager
-
-    fake_response = MagicMock(spec=httpx.Response)
-    fake_response.status_code = 200
-    fake_response.headers = httpx.Headers({"content-type": "application/json"})
-    fake_response.aiter_raw = lambda: aiter([b'{"choices": []}'])
-
-    async def fake_ensure_running(model_name: str, *, claim: bool = False) -> None:
-        pass
-
-    with (
-        patch.object(manager, "ensure_running", side_effect=fake_ensure_running),
-        patch("httpx.AsyncClient.send", new_callable=AsyncMock, return_value=fake_response),
-    ):
-        with TestClient(app, raise_server_exceptions=False) as client:
-            client.post(
-                "/v1/chat/completions",
-                json={"model": "testmodel", "messages": []},
-            )
-
+    config, app = _setup(tmp_path, observe=False)
+    _serve_one(app)
     assert not config.observe_dir.exists() or list_records(config.observe_dir) == []
 
 
-def test_observe_record_contains_request_body(tmp_path: Path) -> None:
-    config = make_config(tmp_path, observe=True)
-    (config.models_dir / "testmodel").mkdir(parents=True, exist_ok=True)
-    (config.models_dir / "testmodel" / "testmodel.gguf").write_bytes(b"")
-
-    app = create_app(config)
-    manager = app.state.manager
-
-    fake_response = MagicMock(spec=httpx.Response)
-    fake_response.status_code = 200
-    fake_response.headers = httpx.Headers({"content-type": "application/json"})
-    fake_response.aiter_raw = lambda: aiter([b'{"choices": []}'])
-
-    async def fake_ensure_running(model_name: str, *, claim: bool = False) -> None:
-        pass
-
-    request_body = {"model": "testmodel", "messages": [{"role": "user", "content": "hello"}]}
-
-    with (
-        patch.object(manager, "ensure_running", side_effect=fake_ensure_running),
-        patch("httpx.AsyncClient.send", new_callable=AsyncMock, return_value=fake_response),
-    ):
-        with TestClient(app, raise_server_exceptions=False) as client:
-            client.post("/v1/chat/completions", json=request_body)
-
-    records = list_records(config.observe_dir)
-    assert len(records) == 1
-    _path, record = records[0]
-
-    # The request body should contain the sent JSON
-    assert record.request_body is not None
-    parsed = json.loads(record.request_body)
-    assert parsed["model"] == "testmodel"
-    assert parsed["messages"][0]["content"] == "hello"
-
-
-# ── #122: redaction, caps, off-loop writes, retention, bounded buffering ─────
-
-
-def _setup(tmp_path: Path, observe: bool = True, **overrides: object):  # type: ignore[no-untyped-def]
-    config = make_config(tmp_path, observe=observe)
-    if overrides:
-        config = config.model_copy(update=overrides)
-    (config.models_dir / "testmodel").mkdir(parents=True, exist_ok=True)
-    (config.models_dir / "testmodel" / "testmodel.gguf").write_bytes(b"")
-    app = create_app(config)
-
-    async def fake_ensure_running(model_name: str, *, claim: bool = False) -> None:
-        pass
-
-    return config, app, fake_ensure_running
-
-
-def _fake_response(chunks: list[bytes], headers: dict[str, str] | None = None) -> MagicMock:
-    fake = MagicMock(spec=httpx.Response)
-    fake.status_code = 200
-    fake.headers = httpx.Headers(headers or {"content-type": "application/json"})
-    fake.aiter_raw = lambda: aiter(chunks)
-    return fake
-
-
 def test_credential_headers_are_redacted_in_saved_record(tmp_path: Path) -> None:
-    config, app, fake_ensure_running = _setup(tmp_path)
+    config, app = _setup(tmp_path)
     secrets = {
         "AUTHORIZATION": "Bearer sk-request-secret",
         "Cookie": "session=cookie-secret",
         "x-API-key": "api-key-secret",
     }
-    fake = _fake_response(
-        [b'{"choices": []}'],
-        {
+    _serve_one(
+        app,
+        request_headers=secrets,
+        response_headers={
             "content-type": "application/json",
             "Set-Cookie": "session=set-cookie-secret",
             "X-Api-Key": "response-key-secret",
             "x-request-id": "req-1",
         },
     )
-    send = AsyncMock(return_value=fake)
-    with (
-        patch.object(app.state.manager, "ensure_running", side_effect=fake_ensure_running),
-        patch("httpx.AsyncClient.send", send),
-    ):
-        with TestClient(app, raise_server_exceptions=False) as client:
-            resp = client.post(
-                "/v1/chat/completions",
-                json={"model": "testmodel", "messages": []},
-                headers=secrets,
-            )
-
-    assert resp.status_code == 200
-    # Forwarding is untouched: the backend still receives the real credential.
-    forwarded = send.call_args.args[0]
-    assert forwarded.headers["authorization"] == "Bearer sk-request-secret"
 
     [(path, record)] = list_records(config.observe_dir)
     text = path.read_text()
@@ -230,23 +139,16 @@ def test_credential_headers_are_redacted_in_saved_record(tmp_path: Path) -> None
 
 
 def test_binary_multipart_upload_is_stored_as_placeholder(tmp_path: Path) -> None:
-    config, app, fake_ensure_running = _setup(tmp_path)
+    config, app = _setup(tmp_path)
     audio = bytes(range(256)) * 8192  # 2 MiB of binary
-    fake = _fake_response([b'{"text": "hi"}'])
-    send = AsyncMock(return_value=fake)
-    with (
-        patch.object(app.state.manager, "ensure_running", side_effect=fake_ensure_running),
-        patch("httpx.AsyncClient.send", send),
-    ):
-        with TestClient(app, raise_server_exceptions=False) as client:
-            resp = client.post(
-                "/v1/audio/transcriptions",
-                data={"model": "testmodel"},
-                files={"file": ("a.wav", audio, "audio/wav")},
-            )
+    _serve_one(
+        app,
+        endpoint="v1/audio/transcriptions",
+        request_headers={"content-type": "multipart/form-data; boundary=x"},
+        request_body=audio,
+        response_body=b'{"text": "hi"}',
+    )
 
-    assert resp.status_code == 200
-    assert audio in send.call_args.args[0].content  # forwarded byte-for-byte
     [(path, record)] = list_records(config.observe_dir)
     assert path.stat().st_size < MAX_RECORD_BYTES
     assert record.request_body is not None
@@ -257,14 +159,15 @@ def test_binary_multipart_upload_is_stored_as_placeholder(tmp_path: Path) -> Non
 
 
 def test_record_is_built_and_written_off_the_event_loop(tmp_path: Path) -> None:
-    config, app, _ = _setup(tmp_path)
+    config, app = _setup(tmp_path)
     threads: dict[str, int] = {}
-
-    async def fake_ensure_running(model_name: str, *, claim: bool = False) -> None:
-        threads["loop"] = threading.get_ident()
-
     real_to_record = ObserveContext.to_record
     real_save = proxy_module.save_record
+    real_submit = proxy_module._ObserveWriter.submit
+
+    def spy_submit(self: object, obs_ctx: ObserveContext, observe_dir: Path) -> None:
+        threads["loop"] = threading.get_ident()
+        real_submit(self, obs_ctx, observe_dir)  # type: ignore[arg-type]
 
     def spy_to_record(self: ObserveContext) -> ObserveRecord:
         threads["to_record"] = threading.get_ident()
@@ -275,13 +178,11 @@ def test_record_is_built_and_written_off_the_event_loop(tmp_path: Path) -> None:
         return real_save(observe_dir, record)
 
     with (
-        patch.object(app.state.manager, "ensure_running", side_effect=fake_ensure_running),
-        patch("httpx.AsyncClient.send", AsyncMock(return_value=_fake_response([b"{}"]))),
+        patch.object(proxy_module._ObserveWriter, "submit", spy_submit),
         patch.object(ObserveContext, "to_record", spy_to_record),
         patch.object(proxy_module, "save_record", spy_save),
     ):
-        with TestClient(app, raise_server_exceptions=False) as client:
-            client.post("/v1/chat/completions", json={"model": "testmodel", "messages": []})
+        _serve_one(app)
 
     assert set(threads) == {"loop", "to_record", "save"}
     assert threads["to_record"] != threads["loop"]
@@ -300,7 +201,7 @@ def _aged_record(observe_dir: Path, name: str, age_days: float) -> Path:
 
 
 def test_startup_prunes_expired_records_with_default_30_days(tmp_path: Path) -> None:
-    config, app, _ = _setup(tmp_path)
+    config, app = _setup(tmp_path)
     assert config.observe_max_age_days == 30
     old = _aged_record(config.observe_dir, "old", 31)
     new = _aged_record(config.observe_dir, "new", 29)
@@ -314,7 +215,7 @@ def test_startup_keeps_records_when_disabled(tmp_path: Path) -> None:
     for observe, days in ((True, 0), (False, 30)):
         root = tmp_path / f"{observe}-{days}"
         root.mkdir()
-        config, app, _ = _setup(root, observe=observe, observe_max_age_days=days)
+        config, app = _setup(root, observe=observe, observe_max_age_days=days)
         old = _aged_record(config.observe_dir, "old", 365)
         with TestClient(app):
             pass
@@ -324,7 +225,7 @@ def test_startup_keeps_records_when_disabled(tmp_path: Path) -> None:
 def test_failing_retention_pass_leaves_the_proxy_serving(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _, app, _ = _setup(tmp_path)
+    _, app = _setup(tmp_path)
     boom = MagicMock(side_effect=PermissionError("observe dir unreadable"))
 
     with (
@@ -340,7 +241,7 @@ def test_failing_retention_pass_leaves_the_proxy_serving(
 
 
 async def test_periodic_pass_uses_current_config(tmp_path: Path) -> None:
-    config, app, _ = _setup(tmp_path, observe_max_age_days=0)
+    config, app = _setup(tmp_path, observe_max_age_days=0)
     old = _aged_record(config.observe_dir, "old", 10)
 
     await proxy_module._prune_observe_once(app)
@@ -352,7 +253,7 @@ async def test_periodic_pass_uses_current_config(tmp_path: Path) -> None:
 
 
 async def test_retention_loop_runs_passes_on_its_interval(tmp_path: Path) -> None:
-    _, app, _ = _setup(tmp_path)
+    _, app = _setup(tmp_path)
     passes = 0
     done = asyncio.Event()
 
@@ -374,96 +275,6 @@ async def test_retention_loop_runs_passes_on_its_interval(tmp_path: Path) -> Non
     assert passes >= 3
 
 
-def _usage_sse(n_chunks: int, chunk_text: str) -> list[bytes]:
-    delta = json.dumps({"choices": [{"delta": {"content": chunk_text}}]})
-    chunks = [f"data: {delta}\n\n".encode() for _ in range(n_chunks)]
-    usage = json.dumps({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 3}})
-    chunks.append(f"data: {usage}\n\ndata: [DONE]\n\n".encode())
-    return chunks
-
-
-async def _drain(stream: AsyncIterator[bytes]) -> bytes:
-    out = bytearray()
-    async for chunk in stream:
-        out += chunk
-    return bytes(out)
-
-
-async def test_observe_off_keeps_only_a_bounded_usage_tail(tmp_path: Path) -> None:
-    chunks = _usage_sse(5000, "x" * 1000)  # ~5 MiB of SSE
-    seen: list[int] = []
-    real_record_usage = proxy_module._record_usage
-
-    def spy(body: bytes, stats: ProxyStats, duration: float = 0.0):  # type: ignore[no-untyped-def]
-        seen.append(len(body))
-        return real_record_usage(body, stats, duration)
-
-    stats = ProxyStats()
-    manager = MagicMock()
-    with patch.object(proxy_module, "_record_usage", spy):
-        forwarded = await _drain(
-            proxy_module._counting_stream(aiter(chunks), stats, manager, "testmodel")
-        )
-
-    assert forwarded == b"".join(chunks)
-    assert seen and seen[0] <= proxy_module._USAGE_TAIL_BYTES
-    assert stats.tokens_prompt == 7
-    assert stats.tokens_completion == 3
-
-
-async def test_observe_on_captures_bounded_prefix(tmp_path: Path) -> None:
-    chunks = _usage_sse(5000, "y" * 1000)
-    total = sum(len(c) for c in chunks)
-    stats = ProxyStats()
-    ctx = make_ctx(response_headers={"content-type": "text/event-stream"})
-    writer = MagicMock()
-    await _drain(
-        proxy_module._counting_stream(
-            aiter(chunks),
-            stats,
-            MagicMock(),
-            "testmodel",
-            ctx,
-            tmp_path,
-            endpoint="v1/chat/completions",
-            observe_writer=writer,
-        )
-    )
-
-    assert len(ctx.response_body) <= MAX_BODY_BYTES
-    assert ctx.response_body_size == total
-    assert ctx.tokens_completion == 3
-    writer.submit.assert_called_once_with(ctx, tmp_path)
-
-
-async def test_audio_responses_are_not_buffered(tmp_path: Path) -> None:
-    chunks = [b"\x00\x01" * 32768 for _ in range(64)]  # 4 MiB of audio
-    stats = ProxyStats()
-    ctx = make_ctx(endpoint="v1/audio/speech", response_headers={"content-type": "audio/wav"})
-    with patch.object(proxy_module, "_record_usage") as record_usage:
-        forwarded = await _drain(
-            proxy_module._counting_stream(
-                aiter(chunks),
-                stats,
-                MagicMock(),
-                "testmodel",
-                ctx,
-                tmp_path,
-                endpoint="v1/audio/speech",
-                audio_duration="1.5",
-                observe_writer=MagicMock(),
-            )
-        )
-
-    assert forwarded == b"".join(chunks)
-    record_usage.assert_not_called()
-    assert ctx.response_body == b""
-    assert ctx.response_body_size == len(forwarded)
-    assert stats.speech.requests == 1
-    assert stats.speech.audio_seconds == 1.5
-    assert "audio/wav" in ctx.to_record().response_body
-
-
 async def test_observe_writer_drops_when_full_and_drains(tmp_path: Path) -> None:
     release = threading.Event()
     written: list[str] = []
@@ -483,46 +294,3 @@ async def test_observe_writer_drops_when_full_and_drains(tmp_path: Path) -> None
 
     assert heartbeat == "alive"
     assert sorted(written) == ["e0", "e1"]
-
-
-@pytest.mark.parametrize("observe", [False, True])
-async def test_large_non_streaming_json_keeps_usage(tmp_path: Path, observe: bool) -> None:
-    body = json.dumps(
-        {
-            "choices": [{"message": {"content": "z" * (proxy_module._USAGE_TAIL_BYTES + 500_000)}}],
-            "usage": {"prompt_tokens": 7, "completion_tokens": 3},
-            "timings": {"prompt_n": 7, "predicted_n": 3, "predicted_per_second": 30.0},
-        }
-    ).encode()
-    # Chunk boundaries fall inside the usage and timings objects.
-    cuts = sorted({body.index(b'"usage"') + 9, body.index(b'"timings"') + 12, len(body)})
-    chunks, start = [], 0
-    for offset in range(65536, cuts[0], 65536):
-        chunks.append(body[start:offset])
-        start = offset
-    for cut in cuts:
-        chunks.append(body[start:cut])
-        start = cut
-    assert b"".join(chunks) == body
-
-    stats = ProxyStats()
-    ctx = make_ctx(response_headers={"content-type": "application/json"}) if observe else None
-    forwarded = await _drain(
-        proxy_module._counting_stream(
-            aiter(chunks),
-            stats,
-            MagicMock(),
-            "testmodel",
-            ctx,
-            tmp_path,
-            endpoint="v1/chat/completions",
-            observe_writer=MagicMock(),
-        )
-    )
-
-    assert forwarded == body
-    assert stats.tokens_prompt == 7
-    assert stats.tokens_completion == 3
-    assert stats.avg_tokens_per_second == pytest.approx(30.0)
-    if ctx is not None:
-        assert ctx.tokens_completion == 3

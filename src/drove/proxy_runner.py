@@ -1,9 +1,8 @@
-"""Run the opt-in Go streaming proxy in front of the Python control plane."""
+"""Run the Go streaming proxy in front of the Python control plane."""
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import secrets
 import signal
@@ -16,8 +15,6 @@ import uvicorn
 from drove.config import Config
 from drove.proxy import create_app
 from drove.proxy_binary import resolve_proxy_binary
-
-logger = logging.getLogger(__name__)
 
 CONTROL_TOKEN_ENV = "DROVE_PROXY_CONTROL_TOKEN"
 
@@ -145,8 +142,9 @@ async def serve_with_go_proxy(
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if wait_proc in done and not shutdown_ev.is_set():
-                    rc = wait_proc.result()
-                    logger.error("drove-proxy exited unexpectedly (code=%s)", rc)
+                    # The proxy exits 0 only when signalled to stop, as Ctrl+C does.
+                    if rc := wait_proc.result():
+                        raise RuntimeError(f"drove-proxy exited unexpectedly (exit code {rc}).")
             finally:
                 for sig in installed_signals:
                     loop.remove_signal_handler(sig)
@@ -162,9 +160,7 @@ async def serve_with_go_proxy(
                     wait_proc.cancel()
                 await asyncio.gather(wait_stop, wait_proc, return_exceptions=True)
         finally:
-            proxy_control = getattr(app.state, "proxy_control", None)
-            if proxy_control is not None:
-                proxy_control.release_all(app.state.manager, app.state.stats)
+            app.state.proxy_control.release_all(app.state.manager, app.state.stats)
             uv_server.should_exit = True
             if not uv_task.done():
                 await uv_task
@@ -201,7 +197,7 @@ def run_go_proxy_server(
     proxy_bin: Path | None = None,
     on_ready: Callable[[str], None] | None = None,
 ) -> None:
-    """Synchronous entry point used by ``drove server`` when Go proxy is selected."""
+    """Synchronous entry point used by ``drove server``."""
     asyncio.run(
         serve_with_go_proxy(
             config,

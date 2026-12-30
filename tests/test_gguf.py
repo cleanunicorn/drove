@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
+import pytest
+
+from drove import gguf
 from drove.gguf import (
     GGUFModelProfile,
     ModelMetadata,
@@ -340,8 +344,6 @@ def test_reads_routed_expert_bytes_and_nextn_mtp_layers(tmp_path: Path) -> None:
 def test_gguf_inspection_enforces_models_dir_containment_for_shards_mmproj_and_ple(
     tmp_path: Path,
 ) -> None:
-    import pytest
-
     from drove.gguf import gguf_shard_paths
 
     models_dir = tmp_path / "models"
@@ -409,3 +411,84 @@ def test_inspect_gguf_model_drops_per_block_plan_when_a_shard_is_unreadable(
     assert profile.expert_block_bytes == ()
     assert profile.expert_bytes == 0
     assert profile.routed_expert_bytes == int(profile.active_weight_bytes * 0.80)
+
+
+# ── Shared header scans ──────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def scans(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Record each header scan, starting from an empty cache."""
+    gguf._headers.clear()
+    calls: list[bool] = []
+    scan = gguf._scan_header
+
+    def spy(buf, *, window_only=False):  # type: ignore[no-untyped-def]
+        calls.append(window_only)
+        return scan(buf, window_only=window_only)
+
+    monkeypatch.setattr(gguf, "_scan_header", spy)
+    return calls
+
+
+def _named(path: Path, name: str, window: int = 512) -> Path:
+    return write_gguf(
+        path, [_kv_string("general.name", name), _kv_uint32("a.attention.sliding_window", window)]
+    )
+
+
+def test_metadata_and_window_checks_share_a_scan_until_the_file_changes(
+    tmp_path: Path, scans: list[bool]
+) -> None:
+    model = _named(tmp_path / "m.gguf", "old")
+    assert uses_sliding_window_attention(model) is True
+    meta = read_model_metadata(model)
+    assert meta is not None and meta.name == "old"
+    assert len(scans) == 1
+
+    # A same-size replacement can preserve the timestamp.
+    st = model.stat()
+    other = _named(tmp_path / "other", "new", window=0)
+    os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
+    other.replace(model)
+    meta = read_model_metadata(model)
+    assert meta is not None and meta.name == "new"
+    assert uses_sliding_window_attention(model) is False
+    assert len(scans) == 2
+
+
+@pytest.mark.parametrize("count", [8, 9, 12])
+def test_split_model_keeps_the_first_header(tmp_path: Path, scans: list[bool], count: int) -> None:
+    shards = [
+        _named(tmp_path / f"model-{i:05}-of-{count:05}.gguf", "m", window=512 if i == 1 else 0)
+        for i in range(1, count + 1)
+    ]
+    profile = inspect_gguf_model(shards[0])
+    assert profile is not None
+    assert profile.total_bytes == sum(p.stat().st_size for p in shards)
+    assert uses_sliding_window_attention(shards[0]) is True
+    if count == 8:
+        # A model that fits in the cache can reuse every shard on a second lookup.
+        assert inspect_gguf_model(shards[0]) == profile
+    assert len(scans) == count
+
+
+def test_early_window_survives_a_truncated_header_and_is_not_cached(
+    tmp_path: Path, scans: list[bool]
+) -> None:
+    model = write_gguf(tmp_path / "m.gguf", [_kv_uint32("a.attention.sliding_window", 128), b""])
+    model.write_bytes(model.read_bytes()[:-32])
+    assert read_model_metadata(model) is None
+    assert uses_sliding_window_attention(model) is True
+    assert not gguf._headers
+
+
+@pytest.mark.parametrize("lengths", [[3], [2**64 - 1, 0], [2**63]])
+def test_string_array_past_the_end_is_malformed(tmp_path: Path, lengths: list[int]) -> None:
+    body = struct.pack("<IIQ", T_ARRAY, T_STRING, 4) + b"".join(
+        struct.pack("<Q", n) for n in lengths
+    )
+    path = tmp_path / "m.gguf"
+    path.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 0, 1) + _key("tokens") + body)
+    assert read_model_metadata(path) is None
+    assert uses_sliding_window_attention(path) is None

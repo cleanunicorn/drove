@@ -1,4 +1,4 @@
-"""One disposable 'models config' process for the experimental Python and Go baselines."""
+"""One disposable 'models config' process for the experimental Go reader."""
 
 import sys
 from functools import cache
@@ -9,10 +9,10 @@ from drove.cli import app, models
 from scripts.gguf.bench import read
 
 
-def main(reader: str) -> None:
+def main(reader: Path) -> None:
     @cache
     def scan(path: Path) -> tuple[gguf.ModelMetadata, bool]:
-        result = read(path, None if reader == "python" else Path(reader))
+        result = read(path, reader)
         if result is None:
             raise ValueError(f"{reader} could not read {path}")
         return result
@@ -25,4 +25,4 @@ def main(reader: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(Path(sys.argv[1]))

@@ -253,10 +253,6 @@ repeat the `export PATH` line in that terminal. See
 
 </details>
 
-Drove uses [Blood for GGUF metadata](./docs/configuration.md#blood-gguf-reader)
-by default. The installer looks for a matching binary and can build it locally.
-Python handles these checks if the reader is unavailable.
-
 ### Install llama-server
 
 GGUF text and vision models need `llama-server`. MLX and audio models

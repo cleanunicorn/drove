@@ -4,12 +4,41 @@
 
 ### Changed
 
-- Switched GGUF metadata and sliding-window checks to the
-  [Blood reader](docs/configuration.md#blood-gguf-reader) by default.
-  Reused the primary shard's scan for
-  [faster model configuration](docs/proposals/2026-12-27-blood-gguf.md).
-  Kept Python as a fallback and let running servers pick up a working
-  reader without a restart.
+- Made the Go proxy the only one behind [`drove server`](docs/commands/server.md).
+  The server now exits with instructions if it cannot download or build
+  `drove-proxy`, where it used to switch to a slower Python proxy.
+- Sped up GGUF inspection on models with large vocabularies by reading
+  metadata and the sliding-window setting in
+  [one pass](docs/proposals/2026-12-27-blood-gguf.md).
+- Made [`drove upgrade`](docs/commands/upgrade.md) install the latest release,
+  which includes prebuilt binaries, instead of the newest commit on `main`. Use
+  `--ref main` for unreleased changes.
+- Made the [one-line installer](docs/getting-started.md) install the latest
+  release instead of `main` and preserve staged edits and local commits on
+  subsequent runs. Pass `--ref main` for unreleased changes. The installer
+  now stops if it cannot select an explicit `--ref` safely. Running
+  `./install.sh` from a clone installs that clone and rejects `--ref`.
+- Made [`drove upgrade`](docs/commands/upgrade.md) prepare the new server's proxy
+  before restarting the background service. The previous version keeps running
+  if the check fails, times out or cannot run.
+- Added the server proxy to [`drove doctor`](docs/commands/doctor.md),
+  including a diagnostic for unreadable proxy sources.
+- Added a warning when a standalone `drove-proxy` does not match the
+  [installed version](docs/go-migration.md#updating-standalone-binaries).
+  Drove now reports an unusable or unresponsive standalone proxy as unavailable.
+
+### Removed
+
+- Removed the Python proxy with `drove server --proxy` and `DROVE_PROXY_IMPL`.
+  Drop the option from scripts and service files, since the server rejects it.
+  The environment variable no longer has any effect.
+
+### Fixed
+
+- Made [`drove server`](docs/commands/server.md) exit with an error if its proxy
+  crashes, so background services restart it instead of staying stopped.
+- Rejected audio requests that upload a file as the `model` field, including
+  uploads with an empty filename.
 
 ## v0.64.8 (2026-12-27)
 

@@ -14,12 +14,10 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
 from drove import gguf
-from drove.gguf_binary import OVERRIDE, build_reader
 from tests.test_gguf import (
     _key,
     _kv_string,
@@ -33,58 +31,25 @@ from tests.test_gguf import (
 HERE = Path(__file__).resolve().parent
 
 
-@dataclass
-class Header:
-    tensor_count: int
-    tensor_offset: int
-    strings: dict[str, str]
-    integers: dict[str, int]
-    sliding_window: bool
-    protocol: int
-
-
-def python_header(buf: mmap.mmap) -> Header:
-    """Scan once and keep the tokenizer loop local, avoiding two cursor calls per token."""
-    cur, tensors = gguf._open_header(buf)
-    strings, integers = {}, {}
-    window = None
-    for _ in range(cur.u64()):
-        key, kind = cur.string(), cur.u32()
-        value = None
-        if kind == gguf._TYPE_ARRAY:
-            item, count = cur.u32(), cur.u64()
-            if item == gguf._TYPE_STRING:
-                pos = cur.pos
-                unpack = struct.Struct("<Q").unpack_from
-                for _ in range(count):
-                    pos += 8 + unpack(buf, pos)[0]
-                cur.skip(pos - cur.pos)
-            elif item in gguf._FIXED_WIDTHS:
-                cur.skip(gguf._FIXED_WIDTHS[item] * count)
-            else:
-                raise gguf._MalformedGGUF("unsupported array element")
-        elif kind == gguf._TYPE_STRING and key in gguf._METADATA_STRING_KEYS:
-            strings[key] = cur.string()
-        else:
-            value = cur.read_int(kind)
-            if value and value > 0:
-                integers[key] = value
-        if window is None and key.endswith(gguf._SLIDING_WINDOW_SUFFIX):
-            window = bool(value)
-    return Header(tensors, cur.pos, strings, integers, bool(window), protocol=1)
-
-
-def read_header(path: Path, binary: Path | None) -> Header | None:
+def read_header(path: Path, binary: Path | None) -> gguf._Header | None:
     if binary is not None:
-        raw = subprocess.check_output([binary, path], timeout=30)
-        data = json.loads(raw)
-        return Header(**data) if data is not None else None
+        data = json.loads(subprocess.check_output([binary, path], timeout=30))
+        if data is None:
+            return None
+        data.pop("protocol")
+        # The prototype reports every positive integer; Drove keeps the ones it uses.
+        data["integers"] = {
+            k: v
+            for k, v in data["integers"].items()
+            if k.endswith(gguf._ARCH_INT_SUFFIXES) or k == "general.alignment"
+        }
+        return gguf._Header(**data)
     if not path.stat().st_size:
         return None
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
         try:
-            return python_header(buf)
-        except gguf._MalformedGGUF, struct.error, OverflowError:
+            return gguf._scan_header(buf)
+        except gguf._MalformedGGUF:
             return None
 
 
@@ -96,11 +61,13 @@ def read(path: Path, binary: Path | None = None) -> tuple[gguf.ModelMetadata, bo
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
         cur = gguf._Cursor(buf)
         cur.skip(h.tensor_offset)
-        meta = gguf._metadata_from_header(cur, h.tensor_count, h.strings, h.integers)
+        meta = gguf._metadata_from_header(cur, h)
     return meta, h.sliding_window
 
 
 def reference(path: Path) -> tuple[gguf.ModelMetadata, bool] | None:
+    """What Drove answers from a cold cache."""
+    gguf._headers.clear()
     meta = gguf.read_model_metadata(path)
     if meta is None:
         return None
@@ -166,37 +133,27 @@ def check_readers(root: Path, binaries: dict[str, Path]) -> None:
         path.write_bytes(data)
         expected = reference(path)
         header = read_header(path, None)
-        for name, binary in {"python": None, **binaries}.items():
+        for name, binary in binaries.items():
             if read_header(path, binary) != header or read(path, binary) != expected:
                 raise ValueError(f"{name} disagrees with Drove on {label}")
 
 
 def build(root: Path) -> dict[str, Path]:
-    binaries = {"go": root / "gguf-go", "blood": root / "gguf-blood"}
-    subprocess.run(["go", "build", "-o", binaries["go"], HERE / "reader.go"], check=True)
-    build_reader(binaries["blood"])
-    return binaries
+    binary = root / "gguf-go"
+    subprocess.run(["go", "build", "-o", binary, HERE / "reader.go"], check=True)
+    return {"go": binary}
 
 
 def run_drove(env: dict[str, str]) -> bytes:
-    """Run the real entry point. Reject a fallback even if the output matches."""
-    result = subprocess.run(
-        [Path(sys.executable).with_name("drove"), "-v", "models", "config", "benchmark"],
-        capture_output=True,
+    """Run the real entry point."""
+    return subprocess.check_output(
+        [Path(sys.executable).with_name("drove"), "models", "config", "benchmark"],
         env=env,
         timeout=60,
-        check=True,
     )
-    if (
-        result.stderr.count(b"Read GGUF metadata with Blood") != int(env.get(OVERRIDE) != "")
-        or b"Blood GGUF reader failed" in result.stderr
-        or b"Blood could not parse" in result.stderr
-    ):
-        raise RuntimeError("The CLI did not use the requested GGUF reader")
-    return result.stdout
 
 
-def cli_readers(root: Path, path: Path, header: Header, binaries: dict[str, Path]) -> dict:
+def cli_readers(root: Path, path: Path, header: gguf._Header, binaries: dict[str, Path]) -> dict:
     """Keep sidecars, downloads and weights out of the temporary model store."""
     store = root / ".local/share/drove/models"
     store.mkdir(parents=True, exist_ok=True)
@@ -220,18 +177,13 @@ def cli_readers(root: Path, path: Path, header: Header, binaries: dict[str, Path
     readers = {
         name: partial(
             subprocess.check_output,
-            [sys.executable, "-m", "scripts.gguf.cli", reader],
+            [sys.executable, "-m", "scripts.gguf.cli", binary],
             env=env,
             timeout=60,
         )
-        for name, reader in {"python": "python", **binaries}.items()
-        if name != "blood"
+        for name, binary in binaries.items()
     }
-    readers["drove"] = partial(run_drove, dict(env, DROVE_GGUF_BLOOD_BIN=""))
-    if "blood" in binaries:
-        readers["blood"] = partial(
-            run_drove, dict(env, DROVE_GGUF_BLOOD_BIN=str(binaries["blood"]))
-        )
+    readers["drove"] = partial(run_drove, env)
     return readers
 
 
@@ -241,7 +193,7 @@ def benchmark(path: Path, binaries: dict[str, Path], repeats: int, cli_root: Pat
         raise ValueError(f"unreadable GGUF metadata in {path}")
     expected = reference(path)
     readers: dict[str, Callable[[], object]] = {"drove": partial(reference, path)}
-    for name, binary in {"python": None, **binaries}.items():
+    for name, binary in binaries.items():
         if read_header(path, binary) != header or read(path, binary) != expected:
             raise ValueError(f"{name} disagrees with Drove for {path}")
         readers[name] = partial(read, path, binary)
@@ -278,14 +230,11 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    for tool in ("blood", "go"):
-        if not shutil.which(tool):
-            parser.error(f"{tool} is required for this benchmark. See docs/proposals/README.md")
+    if not shutil.which("go"):
+        parser.error("Go is required for this benchmark")
     for path in args.files:
         if not path.is_file():
             parser.error(f"not a regular file: {path}")
-    # Keep the reference independent even when the caller uses Blood by default.
-    os.environ[OVERRIDE] = ""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         binaries = build(root)
@@ -303,7 +252,6 @@ def main() -> None:
             "platform": platform.platform(),
             "python": platform.python_version(),
             "go": subprocess.check_output(["go", "version"], text=True).strip(),
-            "blood": subprocess.check_output(["blood", "--version"], text=True).strip(),
             "binary_bytes": {k: v.stat().st_size for k, v in binaries.items()},
             "repeats": args.repeats,
             "cases": cases,

@@ -12,9 +12,9 @@ from fastapi.testclient import TestClient
 
 from drove.config import Config
 from drove.integrations import collect_model_specs
-from drove.proxy import create_app
 from drove.server_manager import ServerManager
 from drove.workers.clef import validate_files
+from tests.proxy_helpers import control_app, forward
 
 _SERVER = """
 import json, os, sys
@@ -102,10 +102,10 @@ def test_systemone(config: Config) -> None:
     payload = {"model": "decision", "state": {"text": "Hi"}, "questions": {"a": {"type": "noul"}}}
     with pytest.raises(ValueError, match="decision model"):
         collect_model_specs(config, ["decision"])
-    with TestClient(create_app(config)) as client:
+    with TestClient(control_app(config)) as client:
         assert client.get("/v1/models").json()["data"][0]["drove"]["chat"] is False
         for _ in range(2):
-            response = client.post("/v1/systemone", json=payload)
+            response = forward(client, "v1/systemone", payload)
             assert response.status_code == 200, response.text
             assert response.json() == payload
     for role in ("patched", "clef2"):
@@ -115,8 +115,8 @@ def test_systemone(config: Config) -> None:
 @pytest.mark.parametrize("role", ["patched", "clef2"])
 def test_failed_start(config: Config, monkeypatch: pytest.MonkeyPatch, role: str) -> None:
     monkeypatch.setenv("FAIL_ROLE", role)
-    with TestClient(create_app(config)) as client:
-        response = client.post("/v1/systemone", json={"model": "decision"})
+    with TestClient(control_app(config)) as client:
+        response = forward(client, "v1/systemone", {"model": "decision"})
         assert response.status_code == 503, response.text
         assert_stopped(config.models_dir, "patched")
         if role == "patched":
@@ -125,8 +125,8 @@ def test_failed_start(config: Config, monkeypatch: pytest.MonkeyPatch, role: str
 
 def test_missing_runtime(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", "")
-    with TestClient(create_app(config)) as client:
-        response = client.post("/v1/systemone", json={"model": "decision"})
+    with TestClient(control_app(config)) as client:
+        response = forward(client, "v1/systemone", {"model": "decision"})
         assert response.status_code == 503
         assert "clef2" in response.text
 
@@ -146,10 +146,10 @@ def test_invalid_assets(config: Config) -> None:
 
 @pytest.mark.parametrize("role", ["patched", "clef2"])
 def test_restart_after_child_exit(config: Config, role: str) -> None:
-    app = create_app(config)
+    app = control_app(config)
     with TestClient(app) as client:
         payload = {"model": "decision"}
-        assert client.post("/v1/systemone", json=payload).status_code == 200
+        assert forward(client, "v1/systemone", payload).status_code == 200
         pid = int((config.models_dir / (role + ".pid")).read_text())
         psutil.Process(pid).terminate()
         deadline = time.monotonic() + 5
@@ -158,7 +158,7 @@ def test_restart_after_child_exit(config: Config, role: str) -> None:
         assert not app.state.manager.is_running
         for child in ("patched", "clef2"):
             assert_stopped(config.models_dir, child)
-        assert client.post("/v1/systemone", json=payload).status_code == 200
+        assert forward(client, "v1/systemone", payload).status_code == 200
 
 
 def test_unhealthy_backbone_never_starts_head(
@@ -166,8 +166,8 @@ def test_unhealthy_backbone_never_starts_head(
 ) -> None:
     monkeypatch.setenv("UNHEALTHY", "patched")
     config.startup_timeout_seconds = 2
-    with TestClient(create_app(config)) as client:
-        response = client.post("/v1/systemone", json={"model": "decision"})
+    with TestClient(control_app(config)) as client:
+        response = forward(client, "v1/systemone", {"model": "decision"})
         assert response.status_code == 503
         assert_stopped(config.models_dir, "patched")
         assert not (config.models_dir / "clef2.pid").exists()
@@ -205,8 +205,8 @@ def test_clef_fit_startup(config: Config, monkeypatch: pytest.MonkeyPatch, failu
         'backend = "clef"\nctx_size = 1024\nfit = "on"\nfit_target = "1536"\n'
     )
     monkeypatch.setenv("GPU_ERROR", failure)
-    with TestClient(create_app(config)) as client:
-        response = client.post("/v1/systemone", json={"model": "decision"})
+    with TestClient(control_app(config)) as client:
+        response = forward(client, "v1/systemone", {"model": "decision"})
         assert response.status_code == (503 if failure == "bad tensor" else 200)
     assert (root / "fit.attempt").exists()
     assert (root / "cpu.attempt").exists() == (failure == "CUDA out of memory")

@@ -6,6 +6,7 @@
 #   ./install.sh --no-wizard         # install drove only (non-interactive)
 #   ./install.sh --wizard-only       # run the setup wizard using an existing install
 #   curl -LsSf https://raw.githubusercontent.com/cleanunicorn/drove/main/install.sh | bash
+#                                    # clone and install the latest release
 #
 # Everything runs from main(), called on the last line: with `curl ... | bash`
 # the shell has then read the whole script before running any of it, so a
@@ -16,6 +17,7 @@ set -euo pipefail
 
 REPO_URL="${DROVE_REPO_URL:-https://github.com/cleanunicorn/drove.git}"
 REPO_DIR="${DROVE_REPO_DIR:-$HOME/.local/share/drove/repo}"
+REPO_REF=""
 MAKE_BIN="${MAKE_BIN:-make}"
 
 RUN_INSTALL=1
@@ -33,6 +35,9 @@ Options:
   --wizard-only                    Skip installation and run only the setup wizard
   --repo-dir <dir>                 Checkout path when run outside a git clone
                                    (default: ~/.local/share/drove/repo)
+  --ref <ref>                      Branch, tag or commit to install when run outside
+                                   a git clone (default: latest release). Stop if
+                                   the requested revision cannot be installed.
   -h, --help                       Show this help message
 EOF
 }
@@ -54,6 +59,14 @@ parse_args() {
                     exit 1
                 fi
                 REPO_DIR="$2"
+                shift 2
+                ;;
+            --ref)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "[drove] error: --ref requires a branch, tag or commit" >&2
+                    exit 1
+                fi
+                REPO_REF="$2"
                 shift 2
                 ;;
             -h|--help)
@@ -192,13 +205,83 @@ prompt_choice() {
 
 WORK_REPO=""
 
+# Print the latest published release tag of a GitHub repository URL, or nothing if
+# it has no releases or is hosted elsewhere. Fails if GitHub cannot be reached.
+# A tag alone is not enough: it exists before its prebuilt binaries do.
+latest_release() {
+    local slug="" page tag
+    case "$1" in
+        https://github.com/*) slug="${1#https://github.com/}" ;;
+        ssh://git@github.com/*) slug="${1#ssh://git@github.com/}" ;;
+        git@github.com:*) slug="${1#git@github.com:}" ;;
+        *) return 0 ;;
+    esac
+    slug="${slug%/}"
+    slug="${slug%.git}"
+    # GitHub redirects this page to the release, without the API's rate limit.
+    page="$(curl -LsSf --max-time 20 -o /dev/null -w '%{url_effective}' \
+        "https://github.com/$slug/releases/latest")" || return 1
+    case "$page" in
+        */releases/tag/*) tag="${page##*/releases/tag/}" ;;
+        */releases|*/releases/) return 0 ;;
+        *) return 1 ;;
+    esac
+    case "$tag" in
+        ''|-*|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    printf "%s" "$tag"
+}
+
+# Choose what to install from the repository at $1, unless --ref already did.
+select_ref() {
+    if [ -n "$REPO_REF" ]; then
+        # A fetch option or refspec could select other commits or write local refs.
+        if [[ "$REPO_REF" == +* ]] || ! git check-ref-format --allow-onelevel "$REPO_REF"; then
+            err "Invalid --ref '$REPO_REF'. Provide a branch, tag or commit."
+            exit 1
+        fi
+        return 0
+    fi
+    if ! REPO_REF="$(latest_release "$1")"; then
+        err "Could not look up the latest drove release."
+        err "Check your connection and re-run, or pass --ref main for unreleased code."
+        exit 1
+    fi
+}
+
+# Move the checkout to REPO_REF, or to origin/main without one. Leaves it alone if
+# that would drop commits or changes that exist only here.
+move_checkout() {
+    local target="refs/remotes/origin/main" changes local_commit
+    if [ -n "$REPO_REF" ]; then
+        if ! git -C "$REPO_DIR" fetch --quiet origin "$REPO_REF"; then
+            err "Could not fetch $REPO_REF from the drove repository."
+            exit 1
+        fi
+        target="FETCH_HEAD"
+    fi
+    target="$(git -C "$REPO_DIR" rev-parse --verify --quiet "$target^{commit}")" || return 1
+    # reset --keep still resets the index, even for files unchanged by the release.
+    changes="$(git -C "$REPO_DIR" status --porcelain --untracked-files=normal)" || return 1
+    [ -z "$changes" ] || return 1
+    # A local tag does not mean a commit has been pushed.
+    local_commit="$(git -C "$REPO_DIR" rev-list -n 1 HEAD --not "$target" --remotes)" || return 1
+    [ -z "$local_commit" ] || return 1
+    # Moving the branch, not detaching from it, keeps a later "git pull" working.
+    git -C "$REPO_DIR" reset --keep --quiet "$target" 2>/dev/null
+}
+
 locate_repo() {
-    local script_dir=""
+    local script_dir="" requested_ref="$REPO_REF"
     if [ -n "${BASH_SOURCE[0]:-}" ] && [ -e "${BASH_SOURCE[0]}" ]; then
         script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     fi
 
     if [ -n "$script_dir" ] && [ -f "$script_dir/Makefile" ] && [ -f "$script_dir/pyproject.toml" ]; then
+        if [ -n "$requested_ref" ]; then
+            err "This script installs its own checkout. Check out $requested_ref first and run without --ref."
+            exit 1
+        fi
         WORK_REPO="$script_dir"
         return 0
     fi
@@ -213,20 +296,34 @@ locate_repo() {
     fi
     if [ -d "$REPO_DIR/.git" ] && [ -f "$REPO_DIR/Makefile" ]; then
         info "Updating existing drove checkout in $REPO_DIR ..."
-        if ! git -C "$REPO_DIR" fetch --quiet origin main; then
+        if [ -z "$requested_ref" ] && ! git -C "$REPO_DIR" fetch --quiet origin main; then
             warn "git fetch failed; installing the existing checkout in $REPO_DIR."
-        elif ! git -C "$REPO_DIR" merge --ff-only --quiet origin/main 2>/dev/null; then
-            warn "$REPO_DIR has local changes or commits and could not be fast-forwarded;"
-            warn "installing it as-is. Remove the directory to start from a fresh clone."
+        else
+            select_ref "$(git -C "$REPO_DIR" config --get remote.origin.url || true)"
+            if move_checkout; then
+                info "Installing drove ${REPO_REF:-main}."
+            elif [ -n "$requested_ref" ]; then
+                err "Could not safely check out $requested_ref in $REPO_DIR."
+                err "Check for local changes or commits, or choose another location with --repo-dir <dir>."
+                exit 1
+            else
+                warn "$REPO_DIR has local changes or commits and could not be updated;"
+                warn "installing it as-is. Remove the directory to start from a fresh clone."
+            fi
         fi
     elif [ -e "$REPO_DIR" ] && [ -n "$(ls -A "$REPO_DIR" 2>/dev/null)" ]; then
         err "$REPO_DIR exists but is not a drove checkout."
         err "Remove it, or choose another location with --repo-dir <dir>."
         exit 1
     else
-        info "Cloning drove into $REPO_DIR ..."
+        select_ref "$REPO_URL"
+        info "Cloning drove ${REPO_REF:+$REPO_REF }into $REPO_DIR ..."
         mkdir -p "$(dirname "$REPO_DIR")"
         git clone "$REPO_URL" "$REPO_DIR"
+        if [ -n "$REPO_REF" ] && ! move_checkout; then
+            err "Could not check out $REPO_REF in $REPO_DIR."
+            exit 1
+        fi
     fi
     WORK_REPO="$REPO_DIR"
 }

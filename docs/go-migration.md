@@ -21,13 +21,14 @@ release archive, verifies both its SHA-256 checksum and that its bundled Go
 source digest matches your installed version, and caches it under
 `~/.cache/drove/`.
 
-If a matching prebuilt binary is unavailable (for example, offline, on a local
-development checkout with modified Go sources, or with
+If a matching prebuilt binary is unavailable (for example, offline, on a
+commit whose Go sources differ from the latest release, or with
 `DROVE_NO_PREBUILT_BINARIES=1`), Drove falls back to compiling the bundled Go
 sources locally with **Go 1.25 or newer**:
 
 - If the release check times out, Drove skips it for an hour, so later starts do
-  not wait again. To retry sooner, delete `.release-timeout` from the version's
+  not wait again. The server keeps checking if Go is missing, because it cannot
+  start without `drove-proxy`. To retry sooner, delete `.release-timeout` from the version's
   folder in `~/.cache/drove/chat/` or `~/.cache/drove/proxy/`.
 - If the chat client needs a local build, `make install` checks for Go 1.25+.
   If Go is missing or older,
@@ -37,7 +38,8 @@ sources locally with **Go 1.25 or newer**:
   builds the chat client.
 - For non-interactive installs, pass `DROVE_INSTALL_GO=1` to install Go
   automatically or `DROVE_INSTALL_GO=0` to skip it.
-- [Headless chat](./commands/chat.md#headless-chat) (`drove chat -p`), `drove serve`,
+- `drove serve` needs `drove-proxy`, from a release or a local build.
+- [Headless chat](./commands/chat.md#headless-chat) (`drove chat -p`),
   `drove observe web`, and `drove models download` do not require a local Go
   compiler.
 
@@ -59,10 +61,10 @@ Run `make install` first to use Drove's Python 3.14.
    elsewhere and quit with **Ctrl+Q**. Drafts and pending messages are
    temporary.
 2. Use your usual [upgrade method](./operations.md#upgrade-drove).
-   `drove upgrade` tracks GitHub's default branch. To stay on a particular
+   `drove upgrade` installs the latest GitHub release. To stay on a particular
    checkout, run `drove upgrade --repo "$PWD"` or `make install` from its
    root. If you installed a standalone client earlier,
-   [check for overrides](#updating-a-standalone-client) before launching chat.
+   [check for overrides](#updating-standalone-binaries) before launching chat.
 3. Return to the directory where you started your conversation and run:
 
    ```sh
@@ -93,7 +95,7 @@ If no client binary exists and Go 1.25+ is missing or the build fails,
 launch or session without replaying work. Check saved messages and workspace
 changes before resending an interrupted request.
 
-## Updating a standalone client
+## Updating standalone binaries
 
 If you installed a standalone Go build earlier, upgrading Drove can leave
 that copy in use. Drove checks these locations in order:
@@ -109,6 +111,13 @@ For automatic updates, clear the override and remove any standalone copy at
 package. The client displays conversation contents and handles tool approval
 prompts, so use only a build you trust.
 
+The server looks for `drove-proxy` the same way, using `DROVE_PROXY_BIN` and
+`~/.local/bin/drove-proxy`. It checks the standalone copy with `--source-digest`.
+Different sources or an older build that rejects this flag produce a warning.
+If the check fails for another reason or takes longer than five seconds,
+the server cannot start and `drove upgrade` leaves a running service alone.
+Remove that copy or run `make install-go-proxy` from a matching checkout.
+
 ## What moved and why
 
 Go handles terminal input and rendering. In the [Linux streaming benchmark](./proposals/2026-12-19-tui-benchmark.md#integrated-go-client),
@@ -118,7 +127,7 @@ Go handles terminal input and rendering. In the [Linux streaming benchmark](./pr
 The [Python controller](./architecture.md#interactive-chat) still owns model
 requests, tools, permission checks, snapshots, and session storage.
 [Headless chat](./commands/chat.md#headless-chat), the server and `drove observe web`
-need no Go client.
+need no Go chat client.
 
 ## Request browser and download picker
 

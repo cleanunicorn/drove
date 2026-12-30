@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import os
@@ -26,7 +27,7 @@ from drove import checkout
 from drove.cli.logo import banner
 from drove.cli.output import console, error, info, section, success, warning
 from drove.launchd import LAUNCHD_LABEL, default_plist_path
-from drove.proxy_binary import NO_PROXY_EXIT_CODE, PROXY_BIN_ENV
+from drove.proxy_binary import PROXY_BIN_ENV
 from drove.update_check import is_newer_version, latest_release_tag
 
 logger = logging.getLogger(__name__)
@@ -518,9 +519,27 @@ def _summarize_uv_failure(output: str) -> str:
     return " ".join(chosen)
 
 
+def _predates_proxy(python: Path) -> bool:
+    """Only skip the check if the installed wheel shipped without a proxy helper."""
+    metadata = checkout.tool_metadata(python.parent.parent)
+    helper = "drove/proxy_binary.py"
+    if metadata is None or (metadata.parent / helper).is_file():
+        return False
+    # A missing file alone could mean a damaged install. Check the original
+    # manifest directly because importlib.metadata.files filters out missing files.
+    try:
+        with (metadata / "RECORD").open(encoding="utf-8", newline="") as record:
+            files = {row[0] for row in csv.reader(record) if row}
+    except OSError, UnicodeError, csv.Error:
+        return False
+    return "drove/__init__.py" in files and helper not in files
+
+
 def _proxy_ready(python: Path) -> bool:
     """Have the updated install fetch or build the proxy its server cannot start without."""
-    # Keep the proxy constants imported at module load. uv has replaced our package by now.
+    if _predates_proxy(python):
+        return True
+    # Import PROXY_BIN_ENV at module load. uv has replaced our package by now.
     # The service does not inherit an override set in this shell.
     env = {name: value for name, value in os.environ.items() if name != PROXY_BIN_ENV}
     try:
@@ -535,8 +554,7 @@ def _proxy_ready(python: Path) -> bool:
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("Could not prepare the server proxy: %s", exc)
         return False
-    # Other codes come from versions that do not report this, or have no Go proxy.
-    return proc.returncode != NO_PROXY_EXIT_CODE
+    return proc.returncode == 0
 
 
 def _restart_running_service(python: Path | None) -> None:
@@ -572,11 +590,11 @@ def _restart_running_service(python: Path | None) -> None:
             if not state or state[1].strip() != "running":
                 return
 
-        if python and not _proxy_ready(python):
+        if python is None or not _proxy_ready(python):
             warning(
-                "The updated server has no usable proxy, so the drove background service "
+                "Could not verify the updated server's proxy. The drove background service "
                 "was not restarted. It still runs the previous version.",
-                next_step=f"Fix the problem above, then run {manual}",
+                next_step=f"Check the server proxy with drove doctor, then run {manual}",
             )
             return
 
@@ -642,7 +660,7 @@ def upgrade(
 
     If drove is up to date, the command exits without reinstalling.
     After installation, drove shows the changelog for new releases and
-    restarts its background service if it is running.
+    checks the server proxy before restarting a running background service.
     Upgrades keep the extras, Python version, and extra --with packages
     recorded in uv's tool receipt. Use --repo to install from a checkout.
 

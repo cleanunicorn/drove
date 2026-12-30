@@ -18,7 +18,7 @@ Choose a command for its arguments, options, examples and effects, or
 | [`drove init`](./commands/init.md) | Create a configuration file with built-in or hardware-tuned defaults. |
 | [`drove config`](./commands/config.md) | Show effective settings, read one key or [save a value in the selected file](./commands/config.md#how-drove-saves-the-file). |
 | [`drove doctor`](./commands/doctor.md) | Check hardware, backends, memory limits, the local server proxy, the chat client and build tools. |
-| [`drove upgrade`](./commands/upgrade.md) | Preview or install the latest release or a chosen revision, see what changed and restart a running user service. |
+| [`drove upgrade`](./commands/upgrade.md) | Preview or install a release or revision, see what changed and check the server proxy before restarting a running user service. |
 
 ## Models and tuning
 

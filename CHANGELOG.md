@@ -19,8 +19,8 @@
   now stops if it cannot select an explicit `--ref` safely. Running
   `./install.sh` from a clone installs that clone and rejects `--ref`.
 - Made [`drove upgrade`](docs/commands/upgrade.md) prepare the new server's proxy
-  before restarting the background service. If that fails, the previous version
-  keeps running.
+  before restarting the background service. The previous version keeps running
+  if the check fails, times out or cannot run.
 - Added the server proxy to [`drove doctor`](docs/commands/doctor.md).
 - Added a warning when a standalone `drove-proxy` does not match the
   [installed version](docs/go-migration.md#updating-standalone-binaries).

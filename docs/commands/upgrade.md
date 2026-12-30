@@ -92,10 +92,13 @@ command. Check [`drove server status`](./server.md#drove-server-status)
 after the restart.
 
 Before restarting a running service, Drove uses the newly installed version
-to prepare [its proxy](./server.md). If that version reports that it cannot
-prepare the proxy, Drove leaves the previous server running. The check can
-take a few minutes on a slow connection. Older releases without a Go proxy
-can restart without this step.
+to prepare [its proxy](./server.md). The check ignores a `DROVE_PROXY_BIN`
+override in your shell and may take a few minutes on a slow connection.
+If Drove cannot locate the installed interpreter or the check fails, times
+out or stops unexpectedly, the previous server keeps running. Check
+[`drove doctor`](./doctor.md), fix the problem and use the restart command
+in the warning. Older releases that shipped without a proxy helper can
+restart without this step.
 
 The next interactive chat downloads or builds a matching client if needed. See
 [updating standalone binaries](../go-migration.md#updating-standalone-binaries)

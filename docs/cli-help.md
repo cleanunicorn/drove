@@ -578,7 +578,7 @@ Upgrade the installed drove tool to the latest release on GitHub.
 
 If drove is up to date, the command exits without reinstalling.
 After installation, drove shows the changelog for new releases and
-restarts its background service if it is running.
+checks the server proxy before restarting a running background service.
 Upgrades keep the extras, Python version, and extra --with packages
 recorded in uv's tool receipt. Use --repo to install from a checkout.
 

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import signal
 import subprocess
 import sys
+import venv
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -710,47 +712,95 @@ def systemd_service(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Fak
     return env["run"]
 
 
-def test_upgrade_restarts_running_systemd_service_after_install(systemd_service: FakeRun) -> None:
+@pytest.fixture
+def installed_tool(git_install: Path, env: dict[str, Any]) -> Path:
+    env["run"].remote = f"{'a' * 40}\tHEAD\n"
+    bin_dir = env["receipt"].parent / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "drove").touch()
+    return bin_dir
+
+
+def test_upgrade_restarts_running_systemd_service_after_install(
+    installed_tool: Path, systemd_service: FakeRun
+) -> None:
     result = CliRunner().invoke(app, ["upgrade"])
     assert result.exit_code == 0, result.output
-    assert systemd_service.calls[-2:] == [
+    assert systemd_service.calls[-5:] == [
+        systemd_service.installs[0],
+        [str(installed_tool / "drove"), "--version"],
         ["systemctl", "--user", "is-active", "--quiet", "drove.service"],
+        [str(installed_tool / "python"), "-I", "-m", "drove.proxy_binary"],
         ["systemctl", "--user", "try-restart", "drove.service"],
     ]
-    assert systemd_service.calls[0] == systemd_service.installs[0]
     assert "Requested a restart" in result.output
     assert "Restart any running" not in result.output
 
 
-# 1 is a version without this module: it needs no Go proxy, so restart it.
-@pytest.mark.parametrize(("code", "restarts"), [(0, True), (1, True), (NO_PROXY_EXIT_CODE, False)])
-def test_upgrade_keeps_the_old_server_running_if_the_new_one_has_no_proxy(
-    git_install: Path,
+@pytest.mark.parametrize("code", [1, NO_PROXY_EXIT_CODE, -signal.SIGKILL])
+def test_upgrade_keeps_the_old_server_running_if_the_proxy_check_fails(
+    installed_tool: Path,
     systemd_service: FakeRun,
-    env: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     code: int,
-    restarts: bool,
 ) -> None:
     monkeypatch.setenv("DROVE_PROXY_BIN", "/only/in/this/shell")
-    if code == 1:
-        # uv replaced the running tool with a version predating the proxy module.
-        monkeypatch.setitem(sys.modules, "drove.proxy_binary", None)
+    # uv has already replaced the package used by the running command.
+    monkeypatch.setitem(sys.modules, "drove.proxy_binary", None)
     systemd_service.proxy_code = code
-    binary = env["receipt"].parent / "bin" / "drove"
-    binary.parent.mkdir(exist_ok=True)
-    binary.touch()
-    result = CliRunner().invoke(app, ["upgrade", "--force"])
+    result = CliRunner().invoke(app, ["upgrade"])
     assert result.exit_code == 0, result.output
-    python = env["receipt"].parent / "bin" / "python"
-    assert [str(python), "-I", "-m", "drove.proxy_binary"] in systemd_service.calls
+    assert [
+        str(installed_tool / "python"),
+        "-I",
+        "-m",
+        "drove.proxy_binary",
+    ] in systemd_service.calls
     assert "DROVE_PROXY_BIN" not in systemd_service.proxy_env
-    restart = ["systemctl", "--user", "try-restart", "drove.service"]
-    assert (restart in systemd_service.calls) is restarts
-    if not restarts:
-        output = _output(result)
-        assert "still runs the previous version" in output
-        assert "systemctl --user restart drove.service" in output
+    assert not any("try-restart" in cmd for cmd in systemd_service.calls)
+    output = _output(result)
+    assert "still runs the previous version" in output
+    assert "systemctl --user restart drove.service" in output
+
+
+def test_upgrade_does_not_restart_without_the_installed_interpreter(
+    systemd_service: FakeRun,
+) -> None:
+    result = CliRunner().invoke(app, ["upgrade"])
+    assert result.exit_code == 0, result.output
+    assert not any("try-restart" in cmd for cmd in systemd_service.calls)
+    assert "still runs the previous version" in _output(result)
+
+
+@pytest.mark.parametrize("failure", [OSError(), subprocess.TimeoutExpired("python", 600)])
+def test_proxy_check_requires_the_helper_to_finish(tmp_path: Path, failure: Exception) -> None:
+    with patch.object(upgrade_mod.subprocess, "run", side_effect=failure):
+        assert not upgrade_mod._proxy_ready(tmp_path / "bin/python")
+
+
+def test_proxy_check_distinguishes_legacy_installs_from_broken_helpers(tmp_path: Path) -> None:
+    venv.EnvBuilder(symlinks=True).create(tmp_path)
+    python = tmp_path / "bin/python"
+    packages = next(tmp_path.glob("lib/python*/site-packages"))
+    package = packages / "drove"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    metadata = packages / "drove-0.49.0.dist-info"
+    metadata.mkdir()
+    record = metadata / "RECORD"
+    assert not upgrade_mod._proxy_ready(python)  # cannot confirm this is an older install
+    record.write_text("drove/__init__.py,,\n")
+    assert upgrade_mod._proxy_ready(python)
+
+    record.write_text("drove/__init__.py,,\ndrove/proxy_binary.py,,\n")
+    assert not upgrade_mod._proxy_ready(python)  # missing file
+    helper = package / "proxy_binary.py"
+    helper.write_text("raise PermissionError('unreadable sources')\n")
+    assert not upgrade_mod._proxy_ready(python)
+    helper.write_text("if __name__ == '__main__': raise SystemExit(3)\n")
+    assert not upgrade_mod._proxy_ready(python)
+    helper.write_text("assert __name__ == '__main__'\n")
+    assert upgrade_mod._proxy_ready(python)
 
 
 def test_working_path_copy_cannot_mask_a_broken_service_binary(
@@ -787,6 +837,7 @@ def test_upgrade_leaves_stopped_systemd_service_alone(systemd_service: FakeRun) 
     ],
 )
 def test_upgrade_only_restarts_running_launchd_agent(
+    installed_tool: Path,
     env: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     status: tuple[int, str],
@@ -810,7 +861,9 @@ def test_upgrade_only_restarts_running_launchd_agent(
     assert ("Could not check" in _output(result)) == warn
 
 
-def test_upgrade_warns_if_service_restart_fails(systemd_service: FakeRun) -> None:
+def test_upgrade_warns_if_service_restart_fails(
+    installed_tool: Path, systemd_service: FakeRun
+) -> None:
     systemd_service.restart_code = 1
     result = CliRunner().invoke(app, ["upgrade"])
     assert result.exit_code == 0, result.output

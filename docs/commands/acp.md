@@ -59,6 +59,9 @@ context usage when token counts and the context limit are available.
 The client receives the captured tool output in the tool update. For large
 results the model receives a [preview and an output ID](./chat-tools.md#what-the-model-receives).
 It can query the saved text with `read_tool_output`, including in plan mode.
+After edits, a final message chunk reports any
+[unresolved checks](./chat-tools.md#file-reads-and-verification). A failed
+check remains unresolved when a different check passes.
 
 Sessions live under `sessions_dir`. To reopen one, the client supplies its
 full session ID and original working directory. The saved model must still

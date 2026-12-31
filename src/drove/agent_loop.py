@@ -423,6 +423,7 @@ class AgentLoop:
         cwd: Path,
         snapshots: SnapshotStore | None,
         external: bool = False,
+        terminal_directory: Callable[[], str | None] | None = None,
         denied: str,
     ) -> tuple[str, str]:
         """Apply the same guard, plan restrictions and outcome accounting in every client."""
@@ -434,6 +435,8 @@ class AgentLoop:
         elif not await authorize():
             result, status = denied, "denied"
         else:
+            if terminal_directory and (directory := terminal_directory()):
+                cwd = Path(directory)
             result = cap_output(await verification.execute(call, run, cwd, snapshots))
             status = (
                 "interrupted"
@@ -906,6 +909,8 @@ class AgentLoop:
             if calls or progress.calls:
                 metrics.update(progress.totals())
                 metrics["verification"] = state.verification.outcome
+                if not calls and (unresolved := state.verification.unresolved()):
+                    metrics["unresolved_checks"] = unresolved
             if metrics:
                 metrics["request_ms"] = round((time.monotonic() - started) * 1000)
                 state.record["progress"] = metrics
@@ -1051,6 +1056,7 @@ class AgentLoop:
                     state.record["progress"] = {
                         **progress.totals(),
                         "paused": True,
+                        "unresolved_checks": state.verification.unresolved(),
                         "verification": state.verification.outcome,
                     }
                     commit()

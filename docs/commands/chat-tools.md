@@ -255,10 +255,16 @@ Both edit tools check Python, JSON and TOML syntax. When the model tries to
 finish, Drove checks edited files again.
 It sends at most one follow-up per turn, prioritizing syntax errors. If edits
 have no subsequent recognized check, it asks the model to run a focused check
-or explain what remains unverified. If the last check covering those edits failed or
-was inconclusive, it asks the model to diagnose it or report what is unresolved.
-Checks in a turn without detected edits send no reminder.
-This reminder does not grant permission to execute commands.
+or explain what remains unverified. After edits, Drove warns about unresolved
+checks even if another check passed. For example, a passing `ruff check .`
+leaves a failed `pytest -q` unresolved. Rerun the same command in the same
+resolved directory to clear it on success. Interactive shell reuse is tracked
+separately. A new edit makes earlier results stale. The terminal shows
+remaining failures and inconclusive checks after the reply.
+
+Checks in a turn without detected edits send no reminder. Drove skips the
+shell reminder when shell access is unavailable. A reminder grants no
+permissions and never reruns a command itself.
 
 With snapshots enabled, the TUI, ACP and headless chat also compare file
 metadata before and after foreground shell commands to detect edits. This uses

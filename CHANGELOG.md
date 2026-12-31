@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept failed and inconclusive checks visible after an unrelated check
+  passed. Added verification results to headless JSON output.
+
 ## v0.65.0 (2026-12-30)
 
 ### Changed

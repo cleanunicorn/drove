@@ -285,3 +285,79 @@ async def test_naming_a_check_does_not_run_it(tmp_path: Path, command: str) -> N
     await _run(verification, command, tmp_path)
     assert verification.outcome == "unverified"
     assert verification.needs_check
+
+
+@pytest.mark.parametrize("lint_first", [False, True])
+async def test_failure_survives_unrelated_checks_and_edits(tmp_path, lint_first):
+    verification = TurnVerification(needs_check=True)
+    if lint_first:
+        await _run(verification, "ruff check .", tmp_path)
+    await _run(verification, "pytest -q", tmp_path, 1)
+    if not lint_first:
+        await _run(verification, "ruff check .", tmp_path)
+    assert verification.outcome == "failed"
+    assert "1 failed" in await verification.reminder()
+    assert await verification.reminder(can_run_shell=False) is None
+    assert verification.warning()
+
+    async def success():
+        return "ok"
+
+    await verification.execute(
+        {"name": "edit_file", "arguments": '{"path":"app.py"}'}, success, tmp_path, None
+    )
+    assert verification.outcome == "unverified"
+    await _run(verification, "pytest -q", tmp_path / "other")
+    assert verification.outcome == "failed"
+    assert verification.unresolved() == [{"id": "", "outcome": "failed", "stale": True}]
+    await _run(verification, "  pytest -q\n", tmp_path)
+    assert verification.outcome == "passed"
+    assert not verification.unresolved()
+    assert not verification.warning()
+
+
+async def test_check_key_resolves_workdir_and_retains_inconclusive_results(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "pkg", target_is_directory=True)
+    verification = TurnVerification(needs_check=True)
+
+    async def timeout():
+        return ToolFailure("Error: command timed out after 5 seconds")
+
+    async def success():
+        return "ok"
+
+    def check(directory):
+        return {
+            "name": "shell_execute",
+            "id": "test1",
+            "arguments": json.dumps({"command": "pytest", "workdir": directory}),
+        }
+
+    await verification.execute(check("pkg"), timeout, tmp_path, None)
+    await verification.execute(check("."), success, tmp_path, None)
+    assert verification.outcome == "inconclusive"
+    assert verification.unresolved() == [{"id": "test1", "outcome": "inconclusive", "stale": False}]
+    await verification.execute(check("alias"), success, tmp_path, None)
+    assert verification.outcome == "passed"
+
+
+async def test_terminal_check_needs_a_matching_known_terminal_directory(tmp_path):
+    verification = TurnVerification(needs_check=True)
+    call = {"name": "shell_execute", "arguments": '{"command":"pytest","terminal":"reuse"}'}
+
+    async def fail():
+        return ToolFailure("error\nReturn code: 1")
+
+    async def success():
+        return "ok"
+
+    await verification.execute(call, fail, tmp_path, None)
+    await _run(verification, "pytest", tmp_path)
+    assert verification.outcome == "failed"
+    await verification.execute(call, success, tmp_path, None)
+    assert verification.outcome == "passed"
+    unavailable = Path("(unavailable)")
+    await verification.execute(call, fail, unavailable, None)
+    await verification.execute(call, success, unavailable, None)
+    assert verification.outcome == "failed"

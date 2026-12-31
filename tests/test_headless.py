@@ -1450,3 +1450,31 @@ def test_leading_cd_is_recorded_as_workdir(env) -> None:
     assert json.loads(recorded) == {"command": "pwd", "workdir": "pkg"}
     tool_out = next(m["content"] for m in saved.messages if m["role"] == "tool")
     assert str((env["work"] / "pkg").resolve()) in tool_out
+
+
+def test_headless_result_keeps_unresolved_checks_after_lint(env):
+    stream = FakeStream(
+        _call("write_file", {"path": "app.py", "content": "x = 1"}, "edit"),
+        _call("shell_execute", {"command": "pytest -q"}, "tests"),
+        _call("shell_execute", {"command": "ruff check ."}, "lint"),
+        _text("Finished"),
+        _text("Still failing"),
+    )
+    with patch(
+        "drove.headless.execute_tool",
+        side_effect=[
+            "ok",
+            tools.ToolFailure("failed\nReturn code: 1"),
+            "ok\nReturn code: 0",
+        ],
+    ):
+        result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "--json", "-p", "fix")
+    assert result.exit_code == 0
+    assert "1 failed" in result.stderr
+    event = _events(result.stdout)[-1]
+    assert event["verification"] == "failed"
+    assert event["unresolved_checks"] == [{"id": "tests", "outcome": "failed", "stale": False}]
+    assert "1 failed" in stream.requests[-1][-1]["content"]
+    assert len(stream.requests) == 5
+    session = load_session(next(env["sessions"].rglob("*.json")))
+    assert session.messages[-1]["progress"]["unresolved_checks"] == event["unresolved_checks"]

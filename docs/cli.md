@@ -76,7 +76,8 @@ ACP clients have a [separate command list](./commands/acp.md#slash-commands-in-a
 Interactive chat, headless chat, ACP and the
 [coding benchmark](./commands/chat.md#coding-benchmark) all use
 [previews and selective retrieval](./commands/chat-tools.md#what-the-model-receives)
-for large tool results. They [discard pending calls after stream failures](./commands/chat-tools.md#tool-progress-and-recovery).
+for large tool results. See [check results](./commands/chat-tools.md#file-reads-and-verification).
+They [discard pending calls after stream failures](./commands/chat-tools.md#tool-progress-and-recovery).
 
 ## Managed runtimes
 

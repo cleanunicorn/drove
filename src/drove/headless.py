@@ -164,6 +164,8 @@ async def run_headless(
     if message is not None:
         out.note(message)
     if code == EXIT_OK:
+        if warning := agent.verification.warning():
+            out.note(warning)
         out.reply(agent.reply)
     await out.event(
         "result",
@@ -171,6 +173,8 @@ async def run_headless(
         reply=agent.reply,
         session_id=agent.session.id,
         usage=agent.usage,
+        verification=agent.verification.outcome,
+        unresolved_checks=agent.verification.unresolved(),
         error=message if status == "error" else None,
         exit_code=code,
     )

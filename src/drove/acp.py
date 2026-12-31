@@ -253,6 +253,8 @@ class Conversation:
             content = self.content(request.model_copy(update={"prompt": blocks}))
             self.pending_instructions = ""
             await self.agent.prompt(content)
+            if warning := self.agent.verification.warning():
+                await self.event("text", delta=f"\n\n{warning}")
             run = self.agent.run
             if (
                 self.agent.stop_reason == "end_turn"

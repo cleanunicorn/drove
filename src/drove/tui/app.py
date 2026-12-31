@@ -2730,6 +2730,9 @@ class ChatApp:
                 run,
                 denied=TOOL_DENIED,
                 verification=turn.verification,
+                terminal_directory=lambda: (
+                    self.shell.existing_directory if isinstance(terminal, TerminalRequest) else None
+                ),
                 snapshots=self._snapshots,
                 cwd=self._cwd,
             )
@@ -3281,6 +3284,8 @@ class ChatApp:
                     can_parallelize=can_parallelize,
                     batched=batched,
                 )
+                if warning := turn.verification.warning():
+                    await self._show_note(warning)
                 successful = True
             finally:
                 self._drop_preparing(turn)

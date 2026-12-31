@@ -110,6 +110,10 @@ captured text without running the build again.
 
 ### 5. Check the result
 
+After a code change, look for an [unresolved checks notice](./commands/chat-tools.md#file-reads-and-verification)
+below the reply. A passing lint check leaves failed tests visible. If Drove
+edited the code again, the notice counts results from before that edit.
+
 ```text
 /diff
 !make test

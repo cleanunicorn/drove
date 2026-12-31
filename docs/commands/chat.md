@@ -239,6 +239,8 @@ writes. Headless chat ignores `chat_permissions` and `chat_tool_permissions`. Th
 `--dangerously-skip-permissions` flag applies for this run. Interactive Bash
 is unavailable. Plan mode still blocks shell and write tools.
 
+After edits, unresolved check counts go to stderr, leaving the final reply on stdout unchanged.
+
 ### JSON events
 
 With `--json`, stdout carries a stream of JSON objects, one per line. Each
@@ -253,7 +255,7 @@ occur before any events, so always check the exit code.
 | `tool_end` | Tool `id`, `name` and `status` (`done`, `failed`, `denied` or `interrupted`). Plan mode reports blocked calls as `failed`. Tool output stays in session history. |
 | `compaction` | `messages` counts items summarized or masked. |
 | `usage` | Token counts for a request, when reported by the endpoint. |
-| `result` | Final `status` (`success`, `error` or `interrupted`), `reply`, `session_id`, total `usage`, `error` and `exit_code`. |
+| `result` | Final `status` (`success`, `error` or `interrupted`), `reply`, `session_id`, total `usage`, [`verification` and `unresolved_checks`](./chat-tools.md#file-reads-and-verification), `error` and `exit_code`. |
 
 New event types and fields can appear without a schema change. A change to
 the meaning of an existing field increments the schema version.
@@ -262,7 +264,7 @@ the meaning of an existing field increments the schema version.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Task finished. Tool denials alone do not fail a run. |
+| `0` | Task finished. Tool denials or unresolved checks alone do not fail a run. |
 | `1` | Run failed, for example because the server rejected an unknown model name or [repeated unchanged reads](./chat-tools.md#tool-progress-and-recovery) paused the turn. |
 | `2` | Could not start due to invalid options, an empty task, no matching session, or no model supplied and no default configured. |
 | `130`, `143`, `129` | Interrupted by Ctrl+C, SIGTERM or SIGHUP, respectively. |

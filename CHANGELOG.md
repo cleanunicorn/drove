@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.65.1 (2026-12-31)
+
 ### Added
 
 - Added six [coding benchmark tasks](docs/commands/chat.md#coding-benchmark)

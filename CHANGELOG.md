@@ -4,8 +4,15 @@
 
 ### Added
 
+- Added six [coding benchmark tasks](docs/commands/chat.md#coding-benchmark)
+  covering multi-file fixes, similar search matches, diagnosis and verification
+  after a failure, with separate results for cold and warm prompt caches.
 - Added [optional Python function ranges](docs/commands/chat-tools.md#file-reads-and-verification)
-  to search results.
+  to search results and [coding benchmark reports](docs/commands/chat.md#coding-benchmark)
+  for solve rate, time per solve and model usage.
+- Added a [coding harness proposal](docs/proposals/2026-12-31-coding-harness.md)
+  with measurements of file reads, redundant context and tools that could
+  be omitted, plus a way to compare task success and speed on local models.
 
 ### Changed
 

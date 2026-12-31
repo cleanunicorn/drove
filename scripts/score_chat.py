@@ -19,7 +19,9 @@ def summarize(rows, report):
     scores = []
     for row in rows:
         instance = row["instance_id"]
-        if row.get("error") or instance in errors:
+        if row.get("timed_out"):
+            outcome = "timeout"
+        elif row.get("error") or instance in errors:
             outcome = "error"
         elif instance in empty:
             outcome = "empty"
@@ -36,6 +38,8 @@ def summarize(rows, report):
                 "outcome": outcome,
                 "usage": row.get("usage", {}),
                 "tool_calls": row.get("tool_calls"),
+                "metrics": row.get("metrics", {}),
+                "compactions": row.get("compactions", []),
             }
         )
     return scores

@@ -1,15 +1,13 @@
 """One verification decision at the end of each tool-using turn."""
 
 import asyncio
-import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
 
+from drove.checks import Check, CheckScript, read_check_script, wider_run_covers
 from drove.snapshots import SnapshotError, SnapshotStore
-from drove.tool_policy import normalize_command, resolve_path
 from drove.tools import ToolFailure, check_file_syntax, resolve_edited_path
 
 _NON_CODE_NAMES = frozenset(
@@ -21,25 +19,11 @@ _NON_CODE_NAMES = frozenset(
     }
 )
 _NON_CODE_SUFFIXES = frozenset({".md", ".txt", ".rst"})
-
-
-_CHECK = re.compile(
-    r"(?:uv run |poetry run |npx |bunx |python[0-9.]* -m )?"
-    r"(?:pytest|unittest|ruff check|mypy|pyright|flake8|vitest|jest|tsc|eslint"
-    r"|go test|cargo (?:test|check)|make (?:test|check|lint)"
-    r"|(?:npm|pnpm|yarn) (?:run )?(?:test|lint|build)|git diff --check"
-    r"|python[0-9.]* [^\s]*test[^\s]*)(?=[\s<>&)]|$)"
+_NO_TESTS = re.compile(
+    r"^=*\s*(?:no tests ran|\d+ deselected) in |\nReturn code: 5\Z", re.MULTILINE
 )
-_HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n).*?^\t*\3$", re.DOTALL | re.MULTILINE)
-_SHELL_TOKEN = re.compile(
-    r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"   # escapes and quoted text
-    |(?<![^\s;&|])\#[^\n]*               # comments
-    |&>>?|[<>]+[&|]?                     # redirections such as 2>&1
-    |(?P<operator>&&(?:\s|\\\n)*|\|\||\|&|[;&|\n])
-    |(?P<unbalanced>['"])
-    """,
-    re.DOTALL | re.VERBOSE,
-)
+#: How many unresolved checks a reminder names.
+_NAMED_CHECKS = 5
 
 
 def _needs_verification(path: Path) -> bool:
@@ -56,84 +40,14 @@ def _needs_verification(path: Path) -> bool:
     return True
 
 
-def _shell_commands(script: str) -> tuple[list[str], set[str]] | None:
-    """Split *script* into its commands and the operators between them.
-
-    Quoted text, comments, here-document bodies and redirections are not operators.
-    Returns None for unbalanced quotes.
-    """
-    script = _HEREDOC.sub(r"\1", script).strip()
-    commands: list[str] = []
-    operators: set[str] = set()
-    start = 0
-    for token in _SHELL_TOKEN.finditer(script):
-        if token["unbalanced"]:
-            return None
-        if token["operator"]:
-            commands.append(script[start : token.start()].strip())
-            operators.add(token["operator"].strip("\\\n\t\r "))
-            start = token.end()
-    commands.append(script[start:].strip())
-    return commands, operators
-
-
-@dataclass(frozen=True)
-class _Check:
-    command: str
-    directory: Path | None
-    interactive: bool
-    kind: Literal["direct", "chain", "compound"]
-
-
-def _verification_command(call: dict[str, str], cwd: Path) -> _Check | None:
-    """How far the exit status of a shell call that runs a check can be trusted.
-
-    ``direct`` is the check's own status. A ``chain`` joined only by ``&&`` proves the
-    check passed when it succeeds, but a failure may come from another command.
-    ``compound`` proves nothing.
-    """
-    if call["name"] != "shell_execute":
-        return None
-    try:
-        args = json.loads(call["arguments"])
-    except ValueError:
-        return None
-    # A handoff returns the initial command's status even if the user then edits files.
-    if not isinstance(args, dict) or args.get("background") or args.get("terminal") == "handoff":
-        return None
-    command = args.get("command")
-    if not isinstance(command, str):
-        return None
-    command = normalize_command(command)
-    parsed = _shell_commands(command)
-    if parsed is None:
-        return None
-    commands, operators = parsed
-    if not any(_CHECK.match(command) for command in commands):
-        return None
-    workdir = args.get("workdir") or "."
-    if not isinstance(workdir, str):
-        return None
-    interactive = args.get("terminal") == "reuse"
-    try:
-        # A live terminal can report an unavailable cwd. Never resolve its
-        # placeholder against Drove's own directory and clear an unrelated failure.
-        directory = None if interactive and not cwd.is_absolute() else resolve_path(workdir, cwd)
-    except OSError, RuntimeError, ValueError:
-        directory = None
-    return _Check(
-        command,
-        directory,
-        interactive,
-        "direct" if not operators else "chain" if operators == {"&&"} else "compound",
-    )
-
-
 @dataclass(frozen=True)
 class _Result:
     call_id: str
     outcome: str
     revision: int
+    script: str
+    #: Whether pytest selected no tests. A run of other tests then proves nothing.
+    selected_none: bool
 
 
 @dataclass
@@ -142,7 +56,9 @@ class TurnVerification:
     needs_check: bool = False
     outcome: str = "not_run"
     _revision: int = field(init=False, default=0)
-    _checks: dict[_Check, _Result] = field(init=False, default_factory=dict, repr=False)
+    _checks: dict[Check, _Result] = field(init=False, default_factory=dict, repr=False)
+    #: Whether ``git stash`` has set the edits aside, usually to test without them.
+    _stashed: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         if self.needs_check:
@@ -174,6 +90,34 @@ class TurnVerification:
             f" Results before the latest edit: {stale}." if stale else ""
         )
 
+    def _named_checks(self) -> str:
+        """List failures first, for the model only. Saved progress and warning() omit commands."""
+        checks = sorted(self._checks.items(), key=lambda item: item[1].outcome != "failed")
+        lines = [f"- {r.outcome}: {check.label()}" for check, r in checks[:_NAMED_CHECKS]]
+        if len(checks) > _NAMED_CHECKS:
+            lines.append(f"- and {len(checks) - _NAMED_CHECKS} more")
+        return "\n".join(lines)
+
+    def _outcome_of(self, check: Check) -> str | None:
+        result = self._checks.get(check)
+        return result.outcome if result else None
+
+    async def _settle(self, check: Check, script: CheckScript) -> None:
+        """Drop the earlier results that a pass of *check* within *script* settles."""
+        if check.directory is None or check in script.without_edits:
+            return
+        earlier = self._checks.get(check)
+        if check in script.outdated:
+            # The script changed files after the check passed, so that settles only
+            # the result of running this same script before.
+            if earlier and earlier.script == script.text:
+                del self._checks[check]
+            return
+        self._checks.pop(check, None)
+        for other, result in list(self._checks.items()):
+            if not result.selected_none and await asyncio.to_thread(wider_run_covers, check, other):
+                self._checks.pop(other, None)
+
     async def execute(
         self,
         call: dict[str, str],
@@ -188,23 +132,41 @@ class TurnVerification:
                 path = resolve_edited_path(call["name"], call["arguments"], cwd)
                 if path is not None and _needs_verification(path):
                     self.touched.add(path)
+                    self._stashed = False  # Work goes on from here, not from the stash.
                     self._changed()
             return result
-        if check := _verification_command(call, cwd):
+        script = read_check_script(call, cwd, stashed=self._stashed)
+        if script and script.checks:
             result = await run()
             # A failing or timed-out test ran too. Permission errors and invalid arguments did not.
             failed = isinstance(result, ToolFailure)
             timed_out = failed and result.startswith("Error: command timed out after ")
-            if failed and not timed_out and not re.search(r"\nReturn code: -?\d+\Z", result):
+            code = re.search(r"\nReturn code: (-?\d+)\Z", result) if failed else None
+            if failed and not timed_out and code is None:
                 return result
-            if timed_out or check.kind == "compound" or (failed and check.kind == "chain"):
+            self._note_stash(script, result)
+            # The shell could not start a command, so the check may not have run.
+            if script.kind != "compound" and code and code[1] in ("126", "127"):
+                return result
+            if timed_out or script.kind == "compound" or (failed and script.kind == "chain"):
                 outcome = "inconclusive"
             else:
                 outcome = "failed" if failed else "passed"
-            if outcome != "passed":
-                self._checks[check] = _Result(call.get("id", ""), outcome, self._revision)
-            elif check.directory is not None:
-                self._checks.pop(check, None)
+            checks = [c for c in script.checks if outcome == "passed" or not c.did_not_run(result)]
+            if not checks:
+                return result
+            for check in checks:
+                if outcome == "passed":
+                    await self._settle(check, script)
+                elif outcome == "failed" or self._outcome_of(check) != "failed":
+                    # An unclear result never replaces a definite failure.
+                    self._checks[check] = _Result(
+                        call.get("id", ""),
+                        outcome,
+                        self._revision,
+                        script.text,
+                        selected_none=_NO_TESTS.search(result) is not None,
+                    )
             self.needs_check = False
             outcomes = {r.outcome for r in self._checks.values()}
             self.outcome = (
@@ -215,6 +177,20 @@ class TurnVerification:
                 else outcome
             )
             return result
+        result = await self._run_and_detect_edits(run, snapshots)
+        if script:
+            self._note_stash(script, result)
+        return result
+
+    def _note_stash(self, script: CheckScript, result: str) -> None:
+        ran = not isinstance(result, ToolFailure) or "\nReturn code: " in result
+        saved = "Saved working directory" in result or "No local changes to save" not in result
+        if ran and saved:
+            self._stashed = script.stashed
+
+    async def _run_and_detect_edits(
+        self, run: Callable[[], Awaitable[str]], snapshots: SnapshotStore | None
+    ) -> str:
         if self.needs_check or snapshots is None or snapshots.disabled:
             return await run()
         try:
@@ -241,8 +217,9 @@ class TurnVerification:
                 return "[Automated syntax check] " + " ".join(errors)
         if can_run_shell and (warning := self.warning()):
             return (
-                f"[Verification] {warning} Diagnose and rerun the affected checks if permitted "
-                "or report what remains unresolved."
+                f"[Verification] {warning} Diagnose and rerun these checks on their own in "
+                "the foreground if permitted, or report what remains unresolved.\n"
+                + self._named_checks()
             )
         if self.needs_check and can_run_shell:
             return (

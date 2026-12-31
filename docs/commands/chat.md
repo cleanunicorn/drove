@@ -246,8 +246,8 @@ automatic approvals, a local run advertises reads, searches, exploration,
 captured output and the checklist. A saved shell grant also exposes shell
 execution and background status. An origin grant exposes URL fetching.
 Each call still has to match its grant. Remote runs normally omit filesystem
-reads and edits. After edits, unresolved check counts go to stderr, leaving
-the final reply on stdout unchanged.
+reads and edits. When a run finishes or pauses after edits, unresolved check
+counts go to stderr, leaving the final reply on stdout unchanged.
 
 ### JSON events
 

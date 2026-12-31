@@ -279,10 +279,31 @@ It sends at most one follow-up per turn, prioritizing syntax errors. If edits
 have no subsequent recognized check, it asks the model to run a focused check
 or explain what remains unverified. After edits, Drove warns about unresolved
 checks even if another check passed. For example, a passing `ruff check .`
-leaves a failed `pytest -q` unresolved. Rerun the same command in the same
-resolved directory to clear it on success. Interactive shell reuse is tracked
-separately. A new edit makes earlier results stale. The terminal shows
-remaining failures and inconclusive checks after the reply.
+leaves a failed `pytest -q` unresolved. A new edit makes earlier results stale.
+
+A check clears when it passes in the same directory:
+
+- Spacing, comments and output redirections don't matter. A passing `pytest -q`
+  clears an inconclusive `pytest -q 2>&1 | tail -20`.
+- It can pass as part of commands joined only by `&&`, such as
+  `ruff check . && pytest -q`, unless a later command there may change files.
+- Setup that runs before the check, such as `. .venv/bin/activate` or
+  `export CI=1`, has to match. Interactive shell reuse is tracked separately.
+- A pass while `git stash` has set your edits aside doesn't count.
+- A wider `pytest` run also clears earlier runs of part of it. It can be the full
+  suite, one folder or one file. Both must start pytest the same way
+  (`uv run pytest` is not `pytest`). The wider run can use `-x` and output
+  options such as `-q`. The earlier one can also use `-k`, `-s` and `--maxfail`.
+  It stays unresolved if the wider run might skip its tests, for example
+  because of `testpaths`, `--ignore` or a nested pytest configuration.
+- A check in a loop, or after an `if`, `case` or `||` that may change the
+  directory or environment, can't be matched. It stays unresolved for that turn.
+
+The reminder lists up to five unresolved checks for the model, failures first,
+and where to rerun them when that isn't the working directory. It cuts long
+commands short and writes multi-line commands as JSON strings.
+The terminal shows how many checks failed or were inconclusive after the
+reply, without the commands.
 
 Checks in a turn without detected edits send no reminder. Drove skips the
 shell reminder when shell access is unavailable. A reminder grants no
@@ -524,12 +545,17 @@ cumulative within the turn. Only repetition guard rejections increment
 `not_run` and becomes `unverified` after a detected edit. After a check,
 `failed` takes precedence over `inconclusive`, then `passed`. The final
 response records any `unresolved_checks` with tool call `id`, `outcome` and
-`stale` (the edit has changed since that check). Drove reports
+`stale` (the edit has changed since that check). A command that runs several
+checks adds an entry for each, all with the same `id`. Drove reports
 timeouts, pipelines and compound shell commands as `inconclusive` because
 the final status may come from a different command. Commands joined only by
 `&&` count as `passed` when they all succeed and `inconclusive` otherwise.
-Run the check on its own to record its exit status. A passing check alone does not establish that the
-user's task succeeded.
+An inconclusive result never replaces an earlier `failed` one.
+Run the check on its own to record its exit status. To save its output, use
+`pytest > log 2>&1`: some systems' `sh` runs `pytest &> log` in the background,
+so that counts as `inconclusive`. If the check never starts, for example because
+the command, module or test file doesn't exist, the status stays unchanged.
+A passing check alone does not establish that the user's task succeeded.
 
 To examine historical sessions from the source checkout, run
 `uv run python scripts/replay_progress.py path/to/session.json`. The script

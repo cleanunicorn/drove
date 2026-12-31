@@ -1555,6 +1555,21 @@ def test_headless_result_keeps_unresolved_checks_after_lint(env):
     assert session.messages[-1]["progress"]["unresolved_checks"] == event["unresolved_checks"]
 
 
+def test_paused_headless_run_reports_unresolved_checks(env):
+    check = {"command": "pytest -q"}
+    stream = FakeStream(
+        _call("write_file", {"path": "app.py", "content": "x = 1"}, "edit"),
+        *[_call("shell_execute", check, str(i)) for i in range(5)],
+    )
+    failure = tools.ToolFailure("failed\nReturn code: 1")
+    with patch("drove.headless.execute_tool", side_effect=["ok", failure, failure]):
+        result = _invoke(env, stream, "m", "--dangerously-skip-permissions", "-p", "fix")
+    assert result.exit_code == 1
+    assert "Paused after three replies" in result.stderr
+    assert "Unresolved checks: 1 failed, 0 inconclusive." in result.stderr
+    assert result.stdout == ""
+
+
 def test_headless_advertises_granted_tools_and_local_edits(env):
     grant = Grant("fetch_url", origin="https://example.test:443")
     env["config"].write_text(

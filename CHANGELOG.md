@@ -13,6 +13,9 @@
 - Added a [coding harness proposal](docs/proposals/2026-12-31-coding-harness.md)
   with measurements of file reads, redundant context and tools that could
   be omitted, plus a way to compare task success and speed on local models.
+- Added `verification` and `unresolved_checks` to [headless JSON results](docs/commands/chat.md#json-events).
+- Added [search guidance](docs/commands/chat-tools.md#tool-progress-and-recovery)
+  after two consecutive empty searches.
 
 ### Changed
 
@@ -21,13 +24,19 @@
 - Reduced [chat](docs/commands/chat.md) and [ACP](docs/commands/acp.md)
   prompt size by omitting unavailable tools, using one-based file ranges
   and shortening duplicate checklist results.
+- Listed the commands to rerun in [verification reminders](docs/commands/chat-tools.md#file-reads-and-verification)
+  sent to the model.
 
 ### Fixed
 
 - Added guidance after consecutive empty searches and [paused stuck turns](docs/commands/chat-tools.md#tool-progress-and-recovery)
   after three replies containing only blocked repeat calls.
 - Kept failed and inconclusive checks visible after an unrelated check
-  passed. Added verification results to headless JSON output.
+  passed. A check [clears when it passes](docs/commands/chat-tools.md#file-reads-and-verification)
+  on its own, in a chain of `&&` commands or in a wider `pytest` run.
+- Stopped counting `pytest &> log` as [a passing check](docs/commands/chat-tools.md#tool-progress-and-recovery),
+  because some systems' `sh` runs it in the background. Checks that never
+  start no longer count either.
 - Excluded local draft copies from chat compaction estimates.
 
 ## v0.65.0 (2026-12-30)

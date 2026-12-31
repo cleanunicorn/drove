@@ -40,6 +40,7 @@ def summarize(rows, report):
                 "tool_calls": row.get("tool_calls"),
                 "metrics": row.get("metrics", {}),
                 "compactions": row.get("compactions", []),
+                **{k: row[k] for k in ("cache", "initial_cached_tokens") if k in row},
             }
         )
     return scores

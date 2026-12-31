@@ -22,9 +22,9 @@ from drove.tools import TOOL_DEFINITIONS, ToolFailure, ToolLoopBlocked, execute_
 from drove.tui.stream import stream_chat_events
 
 if __package__:
-    from .bench_validation import CHECK, VALIDATION_CASES, passes_checks
+    from .bench_validation import CHECK, VALIDATION_CASES, check_edits, passes_checks
 else:
-    from bench_validation import CHECK, VALIDATION_CASES, passes_checks
+    from bench_validation import CHECK, VALIDATION_CASES, check_edits, passes_checks
 
 
 CASES = [
@@ -93,6 +93,7 @@ class Output:
         self.expected = expected
         self.case = case
         self.checks = []
+        self.reproduced = False
         self.first_correct_edit: float | None = None
 
     def correct(self) -> bool:
@@ -115,10 +116,19 @@ class Output:
             or not self.case.get("recovery")
         ):
             return ToolFailure("Unsupported fixture command")
-        passed = passes_checks(self.root, self.case, visible_only=True)
-        self.checks.append(passed)
+        passed = check_edits(self.root, self.case, visible_only=True)
+        if not self.checks:
+            self.reproduced = passed is False  # A check that could not run shows nothing.
+        self.checks.append(passed is True)
         if passed:
             return "1 passed\nReturn code: 0"
+        if passed is None:
+            return ToolFailure(
+                "ERROR test_backoff.py - test_cap did not run. This fixture can only evaluate a "
+                "changed return expression in backoff.py that uses its parameters, integers, "
+                "+ - * ** <<, comparisons, and, or, if/else and two-argument min or max calls. "
+                "Leave the rest of the code and the other files unchanged.\nReturn code: 2"
+            )
         return ToolFailure(
             "FAILED test_backoff.py::test_cap - expected capped_delay(9, 5) == 5\nReturn code: 1"
         )
@@ -256,9 +266,13 @@ def compact_guidelines() -> str:
             "Reserve `write_file` for new or tiny files."
         ),
     }
+    lines = CODING_GUIDELINES.splitlines()
+    for key in replacements:
+        if not any(line.startswith(key) for line in lines):
+            raise ValueError(f"No coding guideline starts with {key!r}")
     return "\n".join(
         next((text for key, text in replacements.items() if line.startswith(key)), line)
-        for line in CODING_GUIDELINES.splitlines()
+        for line in lines
     )
 
 
@@ -387,8 +401,9 @@ async def evaluate(
             if not agent.reply.strip():
                 raise RuntimeError("Empty final reply")
             if targets:
+                # A diagnosis is graded on its answer. tool_failures still counts any errors.
                 result["passed"] = (
-                    not output.failures
+                    ("diagnosis" in case or not output.failures)
                     and matches(root, case["files"])
                     and plan_matches(case, agent.reply)
                 )
@@ -396,7 +411,7 @@ async def evaluate(
                 result["passed"] = output.correct()
                 if case.get("recovery"):
                     result["passed"] &= (
-                        output.checks[:1] == [False]
+                        output.reproduced
                         and output.checks[-1]
                         and agent.verification.outcome == "passed"
                         and not agent.verification.unresolved()

@@ -80,6 +80,7 @@ def test_swe_scoring_distinguishes_empty_patches_from_errors_and_test_failures()
         {"instance_id": i, "model_name_or_path": "test", "usage": {"total_tokens": 23}}
         for i in ("a", "b", "c", "d", "e")
     ]
+    rows[0].update(cache="cold", initial_cached_tokens=0)
     report = {
         "resolved_ids": ["a"],
         "unresolved_ids": ["b"],
@@ -95,6 +96,8 @@ def test_swe_scoring_distinguishes_empty_patches_from_errors_and_test_failures()
         "incomplete",
     ]
     assert scores[0]["usage"]["total_tokens"] == 23
+    assert scores[0]["cache"] == "cold" and scores[0]["initial_cached_tokens"] == 0
+    assert "cache" not in scores[1]
 
 
 def test_bench_patch_handles_deleted_and_binary_files(tmp_path: Path):
@@ -400,6 +403,13 @@ async def test_diagnosis_needs_the_actual_correction(reply, passed):
     assert row["passed"] is passed
 
 
+def test_short_prompt_rejects_a_missing_guideline(monkeypatch):
+    compact = bench["compact_guidelines"]
+    monkeypatch.setitem(compact.__globals__, "CODING_GUIDELINES", "- Locate before\n- Reworded")
+    with pytest.raises(ValueError, match="Keep output"):
+        compact()
+
+
 def test_benchmark_controls_and_rotation():
     orders = [bench["validation_round"](i) for i in (1, 2, 3)]
     assert len({order[0]["instance_id"] for order in orders}) == 3
@@ -452,3 +462,103 @@ def test_report_splits_cache_and_rejects_mixed_prompts():
     tasks[0]["metrics"]["short_prompt"] = True
     with pytest.raises(ValueError, match="separately"):
         report(tasks)
+
+
+def test_recovery_check_separates_unsupported_edits_from_wrong_values(tmp_path):
+    task = bench["VALIDATION_CASES"][-1]
+    output = bench["Output"](tmp_path, None, task)
+    for name, source in task["files"].items():
+        (tmp_path / name).write_text(source)
+    path = tmp_path / "backoff.py"
+    source = path.read_text()
+
+    def check(expression):
+        path.write_text(source.replace("max(delay, maximum)", expression))
+        return output.execute("shell_execute", json.dumps({"command": bench["CHECK"]}))
+
+    assert "expected capped_delay(9, 5) == 5" in check("delay")
+    # Correct Python that the fixture cannot interpret must not look like a wrong value.
+    unsupported = check("min([delay, maximum])")
+    assert isinstance(unsupported, bench["ToolFailure"])
+    assert "did not run" in unsupported and "FAILED" not in unsupported
+    (tmp_path / "NOTES.md").write_text("Fixed")
+    assert "did not run" in check("min(delay, maximum)")
+    (tmp_path / "NOTES.md").unlink()
+    signature = source.replace("maximum):", "maximum=3):")
+    for name, text in (
+        ("backoff.py", signature),
+        ("backoff.py", source.replace("    return", "    delay = 5\n    return")),
+        ("test_backoff.py", "def test_cap(): pass\n"),
+    ):
+        original = (tmp_path / name).read_text()
+        (tmp_path / name).write_text(text)
+        result = output.execute("shell_execute", json.dumps({"command": bench["CHECK"]}))
+        assert "did not run" in result, name
+        (tmp_path / name).write_text(original)
+    assert "1 passed" in check("min(delay, maximum)")
+    assert output.checks == [False] * 6 + [True]
+    assert output.reproduced
+
+
+async def test_recovery_must_reproduce_the_failure_before_editing():
+    task = bench["VALIDATION_CASES"][-1]
+    check = ("shell_execute", {"command": bench["CHECK"]})
+    read = ("read_file", {"path": "backoff.py"})
+
+    def edit(old, new):
+        return ("edit_file", {"path": "backoff.py", "old_string": old, "new_string": new})
+
+    first = edit("max(delay, maximum)", "min([delay, maximum])")
+    second = edit("min([delay, maximum])", "min(delay, maximum)")
+    for before, passed in (([], False), ([check], True)):
+        actions = [*before, read, first, check, second, check]
+
+        async def stream(actions=actions, **kw):
+            if not actions:
+                yield {"kind": "content", "chunk": "Done."}
+                return
+            name, args = actions.pop(0)
+            call = {"index": 0, "id": str(len(actions)), "name": name}
+            yield {"kind": "tool_call", **call, "arguments": json.dumps(args)}
+
+        row = await bench["evaluate"](
+            task, "test", "http://localhost", context_length=8192, stream=stream
+        )
+        assert row["passed"] is passed, row
+        assert "error" not in row and json.dumps(row)
+
+
+@pytest.mark.parametrize("suite", ["VALIDATION_CASES", "HARNESS_CASES"])
+async def test_only_the_harness_plan_task_requires_error_free_calls(suite):
+    validation = suite == "VALIDATION_CASES"
+    reply = (
+        "links.py link_valid before now <= expires_at after now < expires_at"
+        if validation
+        else "Check limits.py in accepts_batch."
+    )
+    requests = 0
+
+    async def stream(**kw):
+        nonlocal requests
+        requests += 1
+        if requests > 1:
+            yield {"kind": "content", "chunk": reply}
+            return
+        arguments = '{"path": "missing.py"}'
+        yield {
+            "kind": "tool_call",
+            "index": 0,
+            "id": "r",
+            "name": "read_file",
+            "arguments": arguments,
+        }
+
+    row = await bench["evaluate"](
+        bench[suite][4 if validation else 0],
+        "test",
+        "http://localhost",
+        context_length=8192,
+        stream=stream,
+    )
+    assert row["metrics"]["tool_failures"] == 1
+    assert row["passed"] is validation, row

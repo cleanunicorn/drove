@@ -316,15 +316,19 @@ Two tasks require edits in both files. Two put similar names in different
 modules and check that the unrelated module stays unchanged. One requires
 a read-only diagnosis with the exact before and after comparisons. The
 last requires reproducing a failed check, repairing the code and passing
-the same check after the last edit.
+the same check after the last edit. Failed tool calls don't fail the
+diagnosis, unlike the `--harness` plan task. They still count in `tool_failures`.
 
 The edit tasks restrict changes to a return expression. Drove compares
 the rest of the syntax tree and interprets a bounded subset of integer and
 boolean expressions against example inputs. Unsupported expressions fail
 even if they would work in Python. Drove never imports generated modules.
 For recovery, it intercepts only `pytest -q test_backoff.py` in the fixture
-directory and reports the result of the visible example. No subprocess
-runs that command. The first failure counts in `tool_failures` even on
+directory and reports the result of the visible example. If the edit
+goes beyond a supported return expression, or changes other code or files,
+the check says it could not run instead of reporting a wrong value. That
+doesn't count as reproducing the failure.
+No subprocess runs that command. The first failure counts in `tool_failures` even on
 successful recoveries. The final grade also checks hidden cases.
 
 To compare previews, start each batch with an empty prompt cache. Run the
@@ -361,8 +365,9 @@ specifying both range endpoints. The `blocked_calls` subset of tool failures
 counts repeat calls the guard stopped before execution. Backend totals for processed, cached and
 generated tokens and prompt and generation times require the corresponding
 timing field on every request. Missing totals are `null`.
-When the backend reports `initial_cached_tokens` on the first request, zero marks
-a cold start and a positive count marks a warm start. Reports break down
+When the backend reports `cache_n` in the first request's timings, the row
+records it as `initial_cached_tokens`. Zero marks a cold start and a positive
+count marks a warm start. Reports break down
 these results in `by_cache`. Tasks missing that field go into `unknown`
 when other tasks have it. The model stays loaded in either case.
 
@@ -389,7 +394,7 @@ uv run --script scripts/score_chat.py cases.jsonl predictions.jsonl evaluation
 ```
 
 Use a new output directory for each run. `evaluation/scores.json` pairs test
-outcomes with usage and call counts. Empty patches, infrastructure errors and
+outcomes with usage and call counts. Empty patches, infrastructure errors,
 timeouts and failed tests are reported separately. Any unsolved task exits
 nonzero. Run `uv run python scripts/report_chat.py evaluation/scores.json`
 on graded results. Raw predictions have no pass verdict.

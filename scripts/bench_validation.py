@@ -183,16 +183,20 @@ def _value(node: ast.expr, env: dict[str, int]) -> int | bool:
     raise ValueError("Unsupported expression")
 
 
-def passes_checks(root: Path, case: dict, *, visible_only: bool = False) -> bool:
-    """Check edits against independent inputs and preserve the rest of each module."""
+def check_edits(root: Path, case: dict, *, visible_only: bool = False) -> bool | None:
+    """Check edits against independent inputs and preserve the rest of each module.
+
+    None means the edit falls outside what these checks can judge, such as a changed
+    signature, another file or an unsupported expression. It is no verdict on the values.
+    """
     if {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()} != set(case["files"]):
-        return False
+        return None
     try:
         for name, source in case["files"].items():
             text = (root / name).read_text()
             if name not in case["checks"]:
                 if text != source:
-                    return False
+                    return None
                 continue
             symbol, examples = case["checks"][name]
             actual, expected = ast.parse(text), ast.parse(source)
@@ -208,11 +212,11 @@ def passes_checks(root: Path, case: dict, *, visible_only: bool = False) -> bool
                 or not isinstance(fn.body[0], ast.Return)
                 or fn.body[0].value is None
             ):
-                return False
+                return None
             expression = fn.body[0].value
             fn.body = target(expected).body
             if ast.dump(actual) != ast.dump(expected) or sum(1 for _ in ast.walk(expression)) > 64:
-                return False
+                return None
             parameters = [p.arg for p in fn.args.args]
             tests = examples[:1] if visible_only else examples
             for values, answer in tests:
@@ -221,4 +225,8 @@ def passes_checks(root: Path, case: dict, *, visible_only: bool = False) -> bool
                     return False
         return True
     except SyntaxError, ValueError, TypeError, KeyError, StopIteration, RecursionError:
-        return False
+        return None
+
+
+def passes_checks(root: Path, case: dict) -> bool:
+    return check_edits(root, case) is True

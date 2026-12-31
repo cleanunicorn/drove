@@ -18,11 +18,25 @@ def test_quant_tag_extracts_common_tags() -> None:
     assert quant_tag("model-IQ3_XXS.gguf") == "IQ3_XXS"
     assert quant_tag("model-BF16.gguf") == "BF16"
     assert quant_tag("model-F16.gguf") == "F16"
+    assert quant_tag("model-FP16.gguf") == "FP16"
     assert quant_tag("model-Q8_0.gguf") == "Q8_0"
+    assert quant_tag("model-TQ1_0.gguf") == "TQ1_0"
+    assert quant_tag("model-MXFP4_MOE.gguf") == "MXFP4_MOE"
+    assert quant_tag("Qwen3-30B-A3B-UD-Q4_K_XL.gguf") == "UD-Q4_K_XL"
+    assert quant_tag("Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf") == "2.6bpw"
+    assert quant_tag("Qwen4-35B-A3B-Ora-3.5BPW-00002-of-00002.gguf") == "3.5bpw"
+    assert quant_tag("model-4bpw.gguf") == "4bpw"
 
 
 def test_quant_tag_returns_none_when_absent() -> None:
     assert quant_tag("plain-model.gguf") is None
+    assert quant_tag("Qwen3.8-27B-OQ3.gguf") is None
+
+
+def test_quant_tag_ignores_model_name_false_positives() -> None:
+    assert quant_tag("Falcon-F3-8B-Q8_0.gguf") == "Q8_0"
+    assert quant_tag("Model-F16-to-Q4_K_M.gguf") == "Q4_K_M"
+    assert quant_tag("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf") == "Q4_K"
 
 
 def test_available_quants_groups_and_sums_sizes() -> None:
@@ -34,6 +48,104 @@ def test_available_quants_groups_and_sums_sizes() -> None:
     }
     result = available_quants(files)
     assert result == {"Q4_K_M": 150, "Q8_0": 200, "BF16": 400}
+
+
+def test_available_quants_groups_sharded_bpw_versions() -> None:
+    files = {
+        "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf": 11_868,
+        "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf": 11_520,
+        "Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf": 15_474,
+        "Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf": 11_520,
+    }
+    assert available_quants(files) == {"2.6bpw": 23_388, "3.5bpw": 26_994}
+    assert filter_by_quant(files, "2.6bpw") == {
+        "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf": 11_868,
+        "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf": 11_520,
+    }
+    assert filter_by_quant(files, "3.5BPW") == {
+        "Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf": 15_474,
+        "Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf": 11_520,
+    }
+
+
+def test_available_quants_distinguishes_ud_and_standard_quants() -> None:
+    files = {"m-Q4_K_M.gguf": 100, "m-UD-Q4_K_M.gguf": 120}
+    assert available_quants(files) == {"Q4_K_M": 100, "UD-Q4_K_M": 120}
+    assert filter_by_quant(files, "Q4_K_M") == {"m-Q4_K_M.gguf": 100}
+    assert filter_by_quant(files, "UD-Q4_K_M") == {"m-UD-Q4_K_M.gguf": 120}
+
+
+def test_available_quants_falls_back_to_distinct_model_stems() -> None:
+    sharded_versions = {
+        "Model-v1-00001-of-00002.gguf": 100,
+        "Model-v1-00002-of-00002.gguf": 150,
+        "Model-v2-00001-of-00002.gguf": 200,
+        "Model-v2-00002-of-00002.gguf": 250,
+    }
+    assert available_quants(sharded_versions) == {"v1": 250, "v2": 450}
+    assert filter_by_quant(sharded_versions, "V1") == {
+        "Model-v1-00001-of-00002.gguf": 100,
+        "Model-v1-00002-of-00002.gguf": 150,
+    }
+
+    same_quant_versions = {"Model-v1-Q4_K_M.gguf": 100, "Model-v2-Q4_K_M.gguf": 200}
+    assert available_quants(same_quant_versions) == {"v1": 100, "v2": 200}
+    assert filter_by_quant(same_quant_versions, "v2") == {"Model-v2-Q4_K_M.gguf": 200}
+
+    subdir_versions = {"v1/model.gguf": 100, "v2/model.gguf": 200}
+    assert available_quants(subdir_versions) == {"v1": 100, "v2": 200}
+    assert filter_by_quant(subdir_versions, "v1") == {"v1/model.gguf": 100}
+
+    decimal_versions = {"model-1.5.gguf": 10, "model-1.8.gguf": 20}
+    assert available_quants(decimal_versions) == {"1.5": 10, "1.8": 20}
+
+    prefix_versions = {"Qwen3-8B.gguf": 10, "Qwen3-8B-Instruct.gguf": 20}
+    assert available_quants(prefix_versions) == {"Qwen3-8B": 10, "Qwen3-8B-Instruct": 20}
+
+    single_sharded = {
+        "model-00001-of-00002.gguf": 100,
+        "model-00002-of-00002.gguf": 100,
+    }
+    assert available_quants(single_sharded) == {}
+
+    mixed_untagged_and_one_tagged = {
+        "Model-OQ3-00001-of-00002.gguf": 100,
+        "Model-OQ3-00002-of-00002.gguf": 100,
+        "Model-OQ4-00001-of-00002.gguf": 200,
+        "Model-OQ4-00002-of-00002.gguf": 200,
+        "dflash-Model-Q4_K.gguf": 10,
+    }
+    assert available_quants(mixed_untagged_and_one_tagged) == {
+        "Model-OQ3": 200,
+        "Model-OQ4": 400,
+        "dflash-Model-Q4-K": 10,
+    }
+
+
+def test_resolve_download_selects_single_bpw_version_and_lists_available(monkeypatch) -> None:
+    from drove.downloader import resolve_download
+
+    _hub(
+        monkeypatch,
+        {
+            "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf": 11_868,
+            "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf": 11_520,
+            "Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf": 15_474,
+            "Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf": 11_520,
+            "mmproj-Qwen4-35B-A3B-BF16.gguf": 902,
+        },
+    )
+    plan = resolve_download("oracomputing/Qwen4-35B-A3B-Ora-GGUF:2.6bpw")
+    assert plan.local_name == "oracomputing/Qwen4-35B-A3B-Ora-GGUF:2.6bpw"
+    assert plan.sharded
+    assert plan.files == {
+        "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf": 11_868,
+        "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf": 11_520,
+    }
+    assert plan.mmproj_files == {"mmproj-Qwen4-35B-A3B-BF16.gguf": 902}
+
+    with pytest.raises(ValueError, match="Available: 2.6bpw, 3.5bpw"):
+        resolve_download("oracomputing/Qwen4-35B-A3B-Ora-GGUF:Q4_K_M")
 
 
 def test_available_quants_skips_files_without_tag() -> None:

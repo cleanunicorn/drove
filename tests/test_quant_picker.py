@@ -365,3 +365,53 @@ def test_prompt_reads_memory_once_and_uses_configured_theme(
     assert _prompt_quant_choice(candidates, "textual-light") == "Q4_K_M"
     memory.assert_called_once()
     assert picker.call_args.kwargs["theme"] == "textual-light"
+
+
+def test_bpw_sharded_repo_builds_distinct_candidates_and_blocks_unattended_all(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    plan = DownloadPlan(
+        "oracomputing/Qwen4-35B-A3B-Ora-GGUF",
+        {
+            "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf": 11_868,
+            "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf": 11_520,
+            "Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf": 15_474,
+            "Qwen4-35B-A3B-Ora-3.5bpw-00002-of-00002.gguf": 11_520,
+        },
+        "oracomputing/Qwen4-35B-A3B-Ora-GGUF",
+        True,
+        mmproj_files={"mmproj-Qwen4-35B-A3B-BF16.gguf": 902},
+    )
+    choices = build_candidates(plan, None, tmp_path)
+    assert [c.tag for c in choices] == ["2.6bpw", "3.5bpw", ALL_VARIANTS]
+    assert choices[0].plan.local_name == "oracomputing/Qwen4-35B-A3B-Ora-GGUF:2.6bpw"
+    assert choices[0].plan.sharded
+    assert list(choices[0].plan.files) == [
+        "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf",
+    ]
+    assert choices[1].plan.local_name == "oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw"
+    assert recommended_tag(choices, 100_000) == "2.6bpw"
+
+    execute, _ = _stub_download(monkeypatch, tmp_path, plan)
+    result = CliRunner().invoke(
+        app, ["models", "download", "oracomputing/Qwen4-35B-A3B-Ora-GGUF", "--yes"]
+    )
+    assert result.exit_code == 1
+    assert "2.6bpw, 3.5bpw" in result.output
+    execute.assert_not_called()
+
+
+def test_recommended_tag_prefers_ud_q4_k_m_when_plain_q4_k_m_absent(tmp_path: Path) -> None:
+    plan = DownloadPlan(
+        "unsloth/Qwen4-35B-A3B-GGUF",
+        {
+            "Qwen4-35B-A3B-UD-IQ2_XXS.gguf": 300,
+            "Qwen4-35B-A3B-UD-Q4_K_M.gguf": 500,
+            "Qwen4-35B-A3B-Q8_0.gguf": 800,
+        },
+        "unsloth/Qwen4-35B-A3B-GGUF",
+        False,
+    )
+    choices = build_candidates(plan, None, tmp_path)
+    assert recommended_tag(choices, 2_000) == "UD-Q4_K_M"

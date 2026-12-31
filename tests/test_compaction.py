@@ -905,3 +905,48 @@ def test_worth_summarising_ignores_stripped_prior_turn_thinking():
     ]
     # Span [1:3] has almost no outgoing text once prior-turn thinking is stripped.
     assert not worth_summarising(history, slice(1, 3))
+
+
+def test_checklist_uses_short_ack_only_with_visible_arguments(tmp_path):
+    from drove.compaction import mask_old_observations, outgoing_payload_messages
+    from drove.sessions import session_plan
+    from drove.tools import execute_tool
+
+    todos = [{"content": f"step {i} " + "x" * 50, "status": "pending"} for i in range(12)]
+    args = json.dumps({"todos": todos})
+    result = execute_tool("todo_write", args)
+    ack = result.splitlines()[0]
+    history = tool_turn(1, result)[:-1]
+    history[1]["tool_calls"][0]["function"] = {"name": "todo_write", "arguments": args}
+    assert outgoing_payload_messages(history)[-1]["content"] == ack
+    assert pending_tokens(history) == len(ack) // 4
+    assert not mask_old_observations(history, keep_results=0)[0].archived
+    assert "step 11" in summary_request(history, slice(0, 3))[1]["content"]
+    assert outgoing_payload_messages(history[2:])[-1]["content"] == result
+    assert outgoing_payload_messages(history + tool_turn(1, result))[-2]["content"] == result
+    session = new_session("m")
+    session.messages = history
+    save_session(tmp_path, session)
+    saved = load_session(next(tmp_path.rglob("*.json")))
+    assert saved.messages[-1]["content"] == result
+    assert len(session_plan(saved)) == len(todos)
+    assert outgoing_payload_messages(saved.messages)[-1]["content"] == ack
+    history[-1]["progress"] = {"notice": "\nCheckpoint"}
+    assert outgoing_payload_messages(history)[-1]["content"] == ack + "\nCheckpoint"
+    history[-1].pop("progress")
+    for message in ("Error: todos invalid\nmessage", "Todo list cleared (0 items)."):
+        history[-1]["content"] = message
+        assert outgoing_payload_messages(history)[-1]["content"] == message
+
+
+def test_typed_shell_draft_excluded_from_summary_decision():
+    from drove.compaction import outgoing_payload_messages
+
+    history = [
+        {"role": "user", "content": "$ make test\nfailed\n" + "x" * 600, "typed": "x" * 600},
+        {"role": "assistant", "content": "I will check."},
+        *tool_turn(1, "y" * 3000)[:-1],
+    ]
+    assert not worth_summarising(history, turn_summary_span(history).span)
+    assert "typed" not in outgoing_payload_messages(history)[0]
+    assert history[0]["typed"] == "x" * 600

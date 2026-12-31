@@ -15,15 +15,17 @@ def replay(session: dict[str, Any]) -> dict[str, Any]:
     messages = [m for c in archives if c["kind"] == "summary" for m in c["messages"]]
     messages.extend(session["messages"])
     messages = restore_tool_outputs(messages, archives)
-    tracker = TurnProgress()
+    tracker = None
     calls = duplicates = unknown = 0
     first = None
     for index, message in enumerate(messages):
         if message["role"] == "user" and not message.get("restated"):
-            tracker = TurnProgress()
+            tracker = None
         batch = message.get("tool_calls", [])
         if not batch:
             continue
+        if tracker is None:
+            tracker = TurnProgress(message.get("model") or session.get("model") or "")
         tracker.begin_batch()
         # A call ID is local to this response. Never borrow another batch's output.
         results: dict[str, list[str | None]] = defaultdict(list)

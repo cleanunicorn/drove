@@ -22,7 +22,7 @@ NotifyEvent = Literal["done", "failed", "approval", "shell", "paused"]
 NOTIFY_MESSAGES: dict[NotifyEvent, str] = {
     "done": "Reply finished.",
     "failed": "Reply failed.",
-    "paused": "Reply paused after repeated reads.",
+    "paused": "Reply paused after repeated tool calls.",
     "approval": "A tool is waiting for approval.",
     "shell": "The model needs the interactive shell.",
 }

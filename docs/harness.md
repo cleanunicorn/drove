@@ -230,7 +230,8 @@ git diff | drove chat qwen -p -
 drove chat qwen --accept-edits -p "Add type hints to src/upload.py"
 ```
 
-Nobody is there to answer questions, so any call that would ask is **denied**.
+Headless chat hides tools that cannot get approval and denies any call
+that would ask for it.
 Allow edits with `--accept-edits`, and save the shell commands it needs with **a**
 in an interactive chat first. Add `--json` for machine-readable events. See
 [Headless chat](./commands/chat.md#headless-chat) for exit codes and event formats.

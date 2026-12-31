@@ -573,7 +573,7 @@ def test_read_file_defaults_to_200_lines_and_says_where_to_continue(tmp_path: Pa
     assert (
         first.startswith("1| line 0\n") and "200| line 199\n" in first and "line 200" not in first
     )
-    assert first.endswith("[more lines: showing 1-200 of 500; continue with offset=200]")
+    assert first.endswith("[more lines: showing 1-200 of 500; continue with start_line=201]")
     assert second.startswith("201| line 200\n")
     assert tail.endswith("500| line 499\n[total lines: 500]")
 
@@ -1755,7 +1755,7 @@ def test_read_file_counts_final_line_without_trailing_newline(tmp_path: Path) ->
     res = execute_tool(
         "read_file", json.dumps({"path": "no_nl.txt"}), context=ToolContext(cwd=tmp_path)
     )
-    assert "[more lines: showing 1-200 of 201; continue with offset=200]" in res
+    assert "[more lines: showing 1-200 of 201; continue with start_line=201]" in res
 
 
 def test_search_files_accepts_single_file_path(tmp_path: Path) -> None:
@@ -2066,3 +2066,37 @@ def test_concurrent_replacement_never_becomes_a_trusted_version(
     assert target.read_text() == "original-external"
     assert "original-external" in execute_tool("read_file", read, context=ctx)
     assert "Successfully" in execute_tool("write_file", write, context=ctx)
+
+
+def test_read_schema_and_continuation_use_inclusive_coordinates(tmp_path):
+    read = next(
+        t["function"] for t in tools.TOOL_DEFINITIONS if t["function"]["name"] == "read_file"
+    )
+    assert set(read["parameters"]["properties"]) == {"path", "start_line", "end_line"}
+    path = tmp_path / "example.txt"
+    path.write_text("first\nsecond\nthird\nfourth\n")
+    args = {"path": str(path), "start_line": 2, "end_line": 3}
+    result = execute_tool("read_file", json.dumps(args))
+    assert "2| second\n3| third" in result and "start_line=4" in result
+    assert result == execute_tool(
+        "read_file", json.dumps({"path": str(path), "offset": 1, "limit": 2})
+    )
+
+
+@pytest.mark.parametrize("context_lines", [0, 1])
+def test_optional_python_search_ranges(tmp_path, monkeypatch, context_lines):
+    path = tmp_path / "example.py"
+    source = "class A:\n    async def batch(self):\n        return 2\n\ndef other(): pass\n"
+    path.write_bytes(source.replace("\n", "\r\n").encode())
+    monkeypatch.delenv("DROVE_PYTHON_RANGES", raising=False)
+    args = {"content_query": "batch", "context_lines": context_lines}
+    plain = _search(path, **args)
+    assert "start_line" not in plain
+    monkeypatch.setenv("DROVE_PYTHON_RANGES", "1")
+    assert "batch(self): [read_file start_line=2 end_line=3]" in _search(path, **args)
+    assert "start_line" not in _search(path, content_query="return", context_lines=2)
+    path.write_text(source + "invalid (")
+    assert _search(path, **args) == plain
+    other = tmp_path / "example.txt"
+    other.write_text(source)
+    assert "start_line" not in _search(other, **args)

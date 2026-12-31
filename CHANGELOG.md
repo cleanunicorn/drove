@@ -2,10 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added [optional Python function ranges](docs/commands/chat-tools.md#file-reads-and-verification)
+  to search results.
+
+### Changed
+
+- Focused [Qwen4 Q4 file previews](docs/commands/chat-tools.md#what-the-model-receives)
+  on the first matching search result so more of the relevant code fits in one read.
+- Reduced [chat](docs/commands/chat.md) and [ACP](docs/commands/acp.md)
+  prompt size by omitting unavailable tools, using one-based file ranges
+  and shortening duplicate checklist results.
+
 ### Fixed
 
+- Added guidance after consecutive empty searches and [paused stuck turns](docs/commands/chat-tools.md#tool-progress-and-recovery)
+  after three replies containing only blocked repeat calls.
 - Kept failed and inconclusive checks visible after an unrelated check
   passed. Added verification results to headless JSON output.
+- Excluded local draft copies from chat compaction estimates.
 
 ## v0.65.0 (2026-12-30)
 

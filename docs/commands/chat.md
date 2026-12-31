@@ -42,7 +42,7 @@ This also applies after `/new`, `/clear` or **Ctrl+N** in the model picker.
 | `--coding-prompt`, `--no-coding-prompt` | Include or omit the built-in coding guidelines for new conversations. Defaults to `chat_coding_prompt` (on). |
 | `-c, --continue` | Continue the latest session for this directory and endpoint. Giving `MODEL` restricts the search to that model. |
 | `-r, --resume [ID]` | Open a session by ID or unique prefix. Omit the ID to resume the selected model's latest session across directories. |
-| `--plan` | Start in planning mode. Blocks model edits and shell commands, even with other approvals. Use `/plan off` in chat to allow implementation. |
+| `--plan` | Start in planning mode. Hides and blocks model edit and shell tools, even with other approvals. Use `/plan off` in chat to allow implementation. |
 | `--accept-edits` | On a local endpoint, approve `write_file` and `edit_file` within the workspace automatically. Other [tool rules](./chat-tools.md#tool-approvals) still apply. |
 | `--dangerously-skip-permissions` | Skip all tool prompts, including [interactive shell](./chat-tools.md#interactive-shell) access, file writes and private network requests. Overrides `/permissions` for this run. Use only in a disposable sandbox. |
 | `-p, --print TASK` | Run one task without a terminal or a model picker. Use `-p -` to read the task from stdin. |
@@ -64,6 +64,8 @@ your machine. Remote endpoints require approval for each file read by default.
 Expand a [tool row](./chat-tools.md#inspect-tool-output) to see what the tool
 does, its arguments and its captured result. For large results the model gets
 a [preview and can select matching text](./chat-tools.md#what-the-model-receives).
+Qwen4 Q4 previews long file reads around a matching search hit. The same
+behavior applies in headless chat.
 
 ## Chat model selection
 
@@ -239,7 +241,13 @@ writes. Headless chat ignores `chat_permissions` and `chat_tool_permissions`. Th
 `--dangerously-skip-permissions` flag applies for this run. Interactive Bash
 is unavailable. Plan mode still blocks shell and write tools.
 
-After edits, unresolved check counts go to stderr, leaving the final reply on stdout unchanged.
+Drove omits tools that cannot get approval. For example, without grants or
+automatic approvals, a local run advertises reads, searches, exploration,
+captured output and the checklist. A saved shell grant also exposes shell
+execution and background status. An origin grant exposes URL fetching.
+Each call still has to match its grant. Remote runs normally omit filesystem
+reads and edits. After edits, unresolved check counts go to stderr, leaving
+the final reply on stdout unchanged.
 
 ### JSON events
 
@@ -255,7 +263,7 @@ occur before any events, so always check the exit code.
 | `tool_end` | Tool `id`, `name` and `status` (`done`, `failed`, `denied` or `interrupted`). Plan mode reports blocked calls as `failed`. Tool output stays in session history. |
 | `compaction` | `messages` counts items summarized or masked. |
 | `usage` | Token counts for a request, when reported by the endpoint. |
-| `result` | Final `status` (`success`, `error` or `interrupted`), `reply`, `session_id`, total `usage`, [`verification` and `unresolved_checks`](./chat-tools.md#file-reads-and-verification), `error` and `exit_code`. |
+| `result` | Final `status` (`success`, `error` or `interrupted`), `reply`, `session_id`, total `usage`, [`verification` and `unresolved_checks`](./chat-tools.md#tool-progress-and-recovery), `error` and `exit_code`. |
 
 New event types and fields can appear without a schema change. A change to
 the meaning of an existing field increments the schema version.
@@ -265,7 +273,7 @@ the meaning of an existing field increments the schema version.
 | Code | Meaning |
 | --- | --- |
 | `0` | Task finished. Tool denials or unresolved checks alone do not fail a run. |
-| `1` | Run failed, for example because the server rejected an unknown model name or [repeated unchanged reads](./chat-tools.md#tool-progress-and-recovery) paused the turn. |
+| `1` | Run failed, for example because the server rejected an unknown model name or [repeated unchanged reads or blocked calls](./chat-tools.md#tool-progress-and-recovery) paused the turn. |
 | `2` | Could not start due to invalid options, an empty task, no matching session, or no model supplied and no default configured. |
 | `130`, `143`, `129` | Interrupted by Ctrl+C, SIGTERM or SIGHUP, respectively. |
 

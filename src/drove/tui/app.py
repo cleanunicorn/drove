@@ -140,6 +140,7 @@ from drove.tool_policy import (
     tool_access,
 )
 from drove.tools import (
+    TOOL_DEFINITIONS,
     BackgroundRun,
     FileVersions,
     OriginApproval,
@@ -150,6 +151,7 @@ from drove.tools import (
     background_run,
     background_tasks_running,
     normalize_cd_workdir,
+    plan_tools,
     running_background_tasks,
     stop_background_tasks,
 )
@@ -1511,7 +1513,9 @@ class ChatApp:
     def _chat_request_options(self, model: str) -> dict[str, Any]:
         """Options for chat replies, separate from summaries and tool requests."""
         options = self._reasoning_options(model)
-        if self.shell.supported and not self._plan_mode:
+        if self._plan_mode:
+            options["tools"] = plan_tools(TOOL_DEFINITIONS)
+        elif self.shell.supported:
             options["tools"] = TERMINAL_TOOLS
         return options
 
@@ -3274,6 +3278,7 @@ class ChatApp:
             try:
                 await AgentLoop.drive_turn(
                     turn,
+                    model=turn.model or self._model,
                     reply=reply,
                     commit=lambda: self._commit_draft(turn),
                     execute=execute,

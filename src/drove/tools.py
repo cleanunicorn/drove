@@ -66,7 +66,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "read_file",
             "description": (
                 "Read the contents of a file from disk with 1-based line numbers."
-                " For large files, pass start_line/end_line (1-based) or offset/limit."
+                " Use inclusive start_line/end_line ranges (default: first 200 lines)."
             ),
             "parameters": {
                 "type": "object",
@@ -75,21 +75,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Absolute or relative path to the file to read.",
                     },
-                    "offset": {
-                        "type": "integer",
-                        "description": "Line offset to start from (0-based, default 0).",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Max lines to read (default: 200).",
-                    },
                     "start_line": {
                         "type": "integer",
-                        "description": "1-based start line (alternative to offset).",
+                        "description": "1-based start line.",
                     },
                     "end_line": {
                         "type": "integer",
-                        "description": "1-based inclusive end line (alternative to limit).",
+                        "description": "1-based inclusive end line.",
                     },
                 },
                 "required": ["path"],
@@ -448,10 +440,8 @@ EXPLORE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 PLAN_MODE_BLOCKED_TOOLS = frozenset({"write_file", "edit_file", "shell_execute"})
 PLAN_MODE_NOTE = (
-    "[Plan mode active — read-only] Explore the codebase using read_file, search_files,"
-    " list_files, read_tool_output, explore_codebase, and todo_write, then present a concrete"
-    " step-by-step plan."
-    " Do NOT call write_file, edit_file, or shell_execute until plan mode is turned off."
+    "[Plan mode active — read-only] Use the available tools to investigate, then present"
+    " a concrete step-by-step plan. File edits and shell commands are disabled."
 )
 PLAN_MODE_DENIED = (
     "Error: Plan mode is active (read-only). File edits and shell commands are disabled; use"
@@ -460,13 +450,23 @@ PLAN_MODE_DENIED = (
 )
 
 
-def with_plan_mode_note(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return a shallow copy of *messages* with the read-only plan mode note in system prompt."""
+def plan_tools(definitions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Restrict the advertised subset. Dispatch independently enforces plan mode."""
+    return [
+        t
+        for t in definitions
+        if t["function"]["name"] not in PLAN_MODE_BLOCKED_TOOLS
+        and not t["function"]["name"].startswith("mcp__")
+    ]
+
+
+def with_system_note(messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
+    """Add a temporary mode notice without changing saved history."""
     if messages and messages[0].get("role") == "system":
         existing = messages[0].get("content") or ""
-        updated_first = {**messages[0], "content": f"{existing}\n\n{PLAN_MODE_NOTE}".strip()}
+        updated_first = {**messages[0], "content": f"{existing}\n\n{note}".strip()}
         return [updated_first, *messages[1:]]
-    return [{"role": "system", "content": PLAN_MODE_NOTE}, *messages]
+    return [{"role": "system", "content": note}, *messages]
 
 
 #: Receives decoded output while a foreground shell command runs (on its worker thread).
@@ -528,6 +528,10 @@ _fetch_transport: httpx.BaseTransport | None = None
 
 class ToolFailure(str):
     """A tool result that reports a failure, even when its text needs a preview."""
+
+
+class ToolLoopBlocked(ToolFailure):
+    """The repetition guard skipped execution. Ordinary tool errors are distinct."""
 
 
 class ToolBusy(ToolFailure):
@@ -608,11 +612,11 @@ class ToolLoopGuard:
 
     def check(
         self, name: str, arguments: str, *, compare_content: bool = False
-    ) -> ToolFailure | None:
+    ) -> ToolLoopBlocked | None:
         sig = self.signature(name, arguments)
         fails = self._failures.get(sig, 0)
         if fails >= self.MAX_IDENTICAL_FAILURES:
-            return ToolFailure(
+            return ToolLoopBlocked(
                 f"Error: Loop detected — {name} already failed {fails} times with these exact"
                 " arguments. Stop repeating this call: inspect the error or surrounding file lines"
                 " and try a different approach."
@@ -624,7 +628,7 @@ class ToolLoopGuard:
             and self._last_sig == sig
             and self._streak >= self.MAX_CONSECUTIVE_IDENTICAL
         ):
-            return ToolFailure(
+            return ToolLoopBlocked(
                 f"Error: Loop detected — {name} was called {self._streak} times in a row with"
                 " identical arguments and the same result. Use the result already in context or"
                 " change your approach."
@@ -632,7 +636,7 @@ class ToolLoopGuard:
         if name in READ_ONLY_TOOLS:
             reads = self._read_counts.get(sig, 0)
             if reads >= self.MAX_REPEAT_READS:
-                return ToolFailure(
+                return ToolLoopBlocked(
                     f"Error: Loop detected — {name} already succeeded {reads} times this turn"
                     " with identical arguments and no intervening changes. The result is already"
                     " in context; advance to the next step."
@@ -895,7 +899,7 @@ def _read_file(path: Path, offset: int, limit: int, numbered: bool) -> str:
     if extra and not truncated:
         footer = (
             f"\n[more lines: showing {skipped + 1}-{skipped + read} of {total}; "
-            f"continue with offset={skipped + read}]"
+            f"continue with start_line={skipped + read + 1}]"
         )
     else:
         footer = f"[total lines: {total}]"
@@ -2020,6 +2024,28 @@ def _clip_search_line(line: str) -> str:
     return line[:_SEARCH_LINE_MAX_CHARS] + "…" if len(line) > _SEARCH_LINE_MAX_CHARS else line
 
 
+def _function_ends(rel: str, content: str, lines: list[str], hits: list[int]) -> dict[int, int]:
+    """Annotate matching definitions only. Reuse the bounded, approved search input."""
+    if (
+        os.getenv("DROVE_PYTHON_RANGES") != "1"
+        or not rel.endswith((".py", ".pyi"))
+        or not any(re.match(r"\s*(?:async\s+)?def\s", lines[i]) for i in hits)
+        # str.splitlines also splits form feeds and Unicode separators. On those
+        # files the search index may disagree with the parser and read_file.
+        or re.search(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", content)
+    ):
+        return {}
+    try:
+        tree = ast.parse(content)
+    except SyntaxError, ValueError, RecursionError, OverflowError:
+        return {}
+    return {
+        node.lineno - 1: node.end_lineno
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno
+    }
+
+
 def _format_file_matches(
     rel: str, content: str, pattern: re.Pattern[str], context_lines: int
 ) -> list[str]:
@@ -2029,8 +2055,16 @@ def _format_file_matches(
         return []
     extra = max(0, len(hit_indices) - _SEARCH_MAX_MATCHES_PER_FILE)
     kept = hit_indices[:_SEARCH_MAX_MATCHES_PER_FILE]
+    ends = _function_ends(rel, content, lines, kept)
+
+    def match_line(idx: int) -> str:
+        text = _clip_search_line(lines[idx])
+        if idx in ends:
+            text += f" [read_file start_line={idx + 1} end_line={ends[idx]}]"
+        return f"{rel}:{idx + 1}: {text}"
+
     if context_lines <= 0:
-        out = [f"{rel}:{idx + 1}: {_clip_search_line(lines[idx])}" for idx in kept]
+        out = [match_line(idx) for idx in kept]
     else:
         hit_set = set(kept)
         shown_indices: set[int] = set()
@@ -2042,8 +2076,10 @@ def _format_file_matches(
         for idx in sorted(shown_indices):
             if prev >= 0 and idx > prev + 1:
                 out.append("--")
-            sep = ":" if idx in hit_set else "-"
-            out.append(f"{rel}{sep}{idx + 1}{sep} {_clip_search_line(lines[idx])}")
+            if idx in hit_set:
+                out.append(match_line(idx))
+            else:
+                out.append(f"{rel}-{idx + 1}- {_clip_search_line(lines[idx])}")
             prev = idx
     if extra:
         out.append(f"{rel}: … (+{extra} more matches in file)")
@@ -2080,6 +2116,9 @@ def _rg_matches(files: list[Path], pattern: re.Pattern[str]) -> set[Path] | None
     if proc.returncode not in (0, 1):
         return None
     return {Path(os.fsdecode(raw)) for raw in proc.stdout.split(b"\0") if raw}
+
+
+NO_SEARCH_MATCHES = "No matches found."
 
 
 def _search_files(args: dict[str, Any], context: ToolContext) -> str:
@@ -2169,7 +2208,7 @@ def _search_files(args: dict[str, Any], context: ToolContext) -> str:
     except Exception as e:
         return ToolFailure(f"Error searching files: {e}")
 
-    text = "\n".join(results) if results else "No matches found."
+    text = "\n".join(results) if results else NO_SEARCH_MATCHES
     if skipped:
         text += f"\n[skipped {skipped} binary, oversized or undecodable files]"
     if outside:

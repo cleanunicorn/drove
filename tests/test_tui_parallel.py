@@ -201,6 +201,27 @@ async def test_identical_calls_in_one_reply_do_not_overlap_past_the_loop_guard(
     assert all("Loop detected" in output for output in outputs[4:])
 
 
+async def test_repeated_blocked_calls_pause_the_chat_queue(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    requests = []
+
+    async def stream(messages):
+        requests.append(messages)
+        if len(requests) > 6:
+            yield {"kind": "content", "chunk": "Did not pause"}
+            return
+        yield {"kind": "tool_call", "index": 0, "id": "c", "name": "list_files", "arguments": "{}"}
+
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "a.py")
+    async with running(app):
+        app._start_turn("find it")
+        await idle(app)
+        assert len(requests) == 6
+        assert app._queue_paused
+        assert app._history[-1]["progress"]["blocked_calls"] == 3
+
+
 async def test_cd_command_shows_its_directory_when_asking_live_and_resumed(tmp_path, monkeypatch):
     app = chat_app(tmp_path)
     target = tmp_path / "sub"

@@ -39,7 +39,7 @@ Eligible grants can last for the session or be saved in `allowed_tools`.
 
 | Flag | Effect |
 | --- | --- |
-| `--plan` | Start in read-only planning mode. Block file writes, edits, shell commands and MCP tool calls, even with other approvals. Use `/plan off` to leave this mode. |
+| `--plan` | Start in read-only planning mode. Hide and block file writes, edits, shell commands and MCP tool calls, even with other approvals. Use `/plan off` to leave this mode. |
 | `--accept-edits` | With a local endpoint, automatically approve `write_file` and `edit_file` inside the working directory. Other tools keep their normal checks. bb uses this flag for workspace writes. |
 | `--dangerously-skip-permissions` | Skip approval prompts for every tool. bb uses this for full permissions. Reserve it for an isolated environment. |
 
@@ -58,10 +58,14 @@ context usage when token counts and the context limit are available.
 
 The client receives the captured tool output in the tool update. For large
 results the model receives a [preview and an output ID](./chat-tools.md#what-the-model-receives).
+Qwen4 Q4 uses the same search-based file previews as chat. Set
+`DROVE_FOCUSED_READ_MODELS` in the ACP server environment to override model selection.
 It can query the saved text with `read_tool_output`, including in plan mode.
-After edits, a final message chunk reports any
+The model sees a short acknowledgement for checklist updates. The client
+keeps the full result. After edits, a final message chunk reports any
 [unresolved checks](./chat-tools.md#file-reads-and-verification). A failed
-check remains unresolved when a different check passes.
+check remains unresolved when a different check passes. The optional
+`DROVE_PYTHON_RANGES=1` search hints also work in ACP.
 
 Sessions live under `sessions_dir`. To reopen one, the client supplies its
 full session ID and original working directory. The saved model must still
@@ -75,7 +79,9 @@ session lacks an endpoint, ACP can send prior messages to the configured
 endpoint without asking for confirmation.
 
 Drove [discards pending tool calls](./chat-tools.md#tool-progress-and-recovery)
-if the response stream fails. Stopping a running shell command preserves
+if the response stream fails. It sends a pause message and ends the turn
+after three consecutive responses containing only blocked repeat calls.
+Send another prompt to continue. Stopping a running shell command preserves
 partial output. Background jobs can run between replies. `session/cancel`
 stops that session's jobs even while idle, as does closing the session.
 

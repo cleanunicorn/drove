@@ -180,6 +180,8 @@ def test_saved_grant_allows_the_exact_command(env) -> None:
     assert result.exit_code == 0
     tool.assert_called_once()
     assert "denied" not in result.stderr
+    names = {t["function"]["name"] for t in stream.options[0]["tools"]}
+    assert {"shell_execute", "check_background_task"} <= names
     assert "running shell_execute $ make test" in result.stderr
     assert stream.requests[1][-1]["content"] == "ok"
 
@@ -596,7 +598,7 @@ def test_resumed_images_are_sent_as_data_urls(env) -> None:
 
     stream = FakeStream(_text("Grey."))
     assert _invoke(env, stream, "m", "-r", "-p", "colour?").exit_code == 0
-    first = stream.requests[0][0]["content"]
+    first = next(m["content"] for m in stream.requests[0] if m["role"] == "user")
     assert first[0] == {"type": "text", "text": "What is this?"}
     assert first[1]["type"] == "image_url"
     assert first[1]["image_url"]["url"].startswith("data:image/png;base64,")
@@ -828,7 +830,15 @@ def test_headless_loads_remembered_project_context_user_skills_and_reasoning(env
     assert "# Coding guidelines" in system_msg["content"]
     assert "Always run make test." in system_msg["content"]
     assert "audit: Audit code" in system_msg["content"]
-    assert stream.options[0] == {"reasoning_effort": "medium"}
+    assert stream.options[0]["reasoning_effort"] == "medium"
+    assert {t["function"]["name"] for t in stream.options[0]["tools"]} == {
+        "read_file",
+        "read_tool_output",
+        "list_files",
+        "search_files",
+        "todo_write",
+        "explore_codebase",
+    }
     # Reading from the user's skill directory is pre-authorized without skip_permissions.
     assert "Audit steps." in stream.requests[1][-1]["content"]
 
@@ -889,6 +899,69 @@ def test_doom_loop_breaker_intercepts_third_identical_failing_call(env) -> None:
     assert result.exit_code == 0
     third_tool_msg = stream.requests[3][-1]["content"]
     assert "Loop detected" in third_tool_msg
+
+
+def test_empty_search_guidance_then_pause_only_after_three_blocked_replies(env):
+    from drove.compaction import outgoing_payload_messages
+
+    args = {"content_query": "wrong_name"}
+    stream = FakeStream(*[_call("search_files", args, str(i)) for i in range(6)])
+    with patch("drove.headless.execute_tool", return_value="No matches found.") as execute:
+        result = _invoke(env, stream, "m", "--json", "-p", "Find count_items")
+    assert result.exit_code == 1
+    assert execute.call_count == 3
+    assert len(stream.requests) == 6
+    event = _events(result.stdout)[-1]
+    assert event["status"] == "error" and "blocked repeat" in event["reply"]
+    outputs = [outgoing_payload_messages(r)[-1]["content"] for r in stream.requests[1:]]
+    assert outputs[0] == outputs[2] == "No matches found."
+    assert "exact identifier" in outputs[1]
+    assert all("Loop detected" in text for text in outputs[3:])
+    saved = latest_session(env["sessions"], "m")
+    assert saved.messages[-1]["progress"]["blocked_calls"] == 3
+    assert saved.messages[-1]["progress"]["paused"]
+    assert [m["content"] for m in saved.messages if m["role"] == "tool"][1] == "No matches found."
+    retry = FakeStream(_call("search_files", args), _text("Finished"))
+    assert _invoke(env, retry, "m", "-r", "-p", "Try again").exit_code == 0
+    assert retry.requests[-1][-1]["content"] == "No matches found."
+
+
+def test_blocked_calls_count_once_per_reply_and_a_mixed_reply_resets_the_pause(env):
+    args = {"path": "missing.py", "old_string": "a", "new_string": "b"}
+
+    def batch(*names):
+        return [
+            dict(
+                kind="tool_call",
+                index=i,
+                id=str(i),
+                name=name,
+                arguments=json.dumps(args if name == "edit_file" else {}),
+            )
+            for i, name in enumerate(names)
+        ]
+
+    stream = FakeStream(
+        *[_call("edit_file", args) for _ in range(2)],
+        batch(*(["edit_file"] * 8)),
+        _call("edit_file", args),
+        batch("list_files", "edit_file"),
+        _call("edit_file", args),
+        _call("edit_file", args),
+        _text("Recovered"),
+    )
+    result = _invoke(env, stream, "m", "--accept-edits", "-p", "fix")
+    assert result.exit_code == 0 and result.stdout == "Recovered\n"
+    saved = latest_session(env["sessions"], "m")
+    assert saved.messages[-1]["progress"]["blocked_calls"] == 12
+
+
+def test_ordinary_errors_cannot_trigger_a_repeat_pause_by_text(env):
+    stream = FakeStream(*[_call("read_file", {"path": str(i)}) for i in range(5)], _text("Done"))
+    failure = tools.ToolFailure("Error: Loop detected — from an ordinary tool")
+    with patch("drove.headless.execute_tool", return_value=failure):
+        result = _invoke(env, stream, "m", "-p", "read")
+    assert result.exit_code == 0 and result.stdout == "Done\n"
 
 
 def test_full_background_slots_do_not_count_as_a_failing_call(env, monkeypatch) -> None:
@@ -1011,6 +1084,8 @@ def test_headless_plan_mode_blocks_mutations_and_allows_reads_and_todos(env) -> 
     assert result.exit_code == 0, result.stderr
     assert target.read_text() == "x = 1\n"
     assert "Plan mode active" in stream.requests[0][0]["content"]
+    names = {t["function"]["name"] for t in stream.options[0]["tools"]}
+    assert not names & {"shell_execute", "edit_file", "write_file"}
     final_msgs = stream.requests[-1]
     c3_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c3")
     c4_msg = next(m for m in final_msgs if m.get("tool_call_id") == "c4")
@@ -1478,3 +1553,34 @@ def test_headless_result_keeps_unresolved_checks_after_lint(env):
     assert len(stream.requests) == 5
     session = load_session(next(env["sessions"].rglob("*.json")))
     assert session.messages[-1]["progress"]["unresolved_checks"] == event["unresolved_checks"]
+
+
+def test_headless_advertises_granted_tools_and_local_edits(env):
+    grant = Grant("fetch_url", origin="https://example.test:443")
+    env["config"].write_text(
+        env["config"].read_text() + f"allowed_tools = [{json.dumps(grant.token())}]\n"
+    )
+    stream = FakeStream(_text("OK"))
+    result = _invoke(env, stream, "m", "--accept-edits", "-p", "work")
+    assert result.exit_code == 0
+    names = {t["function"]["name"] for t in stream.options[0]["tools"]}
+    assert {"write_file", "edit_file", "fetch_url"} <= names
+    assert not {"shell_execute", "check_background_task"} & names
+
+
+def test_headless_command_groups_and_edit_approval_are_local_only(env):
+    env["config"].write_text(
+        env["config"].read_text() + f'\n[chat_command_groups]\n"{env["work"]}" = ["pytest"]\n'
+    )
+    for endpoint in ("http://localhost:8080", "https://remote.test"):
+        stream = FakeStream(_text("OK"))
+        with patch("drove.headless.fetch_context_length", return_value=8192):
+            result = _invoke(
+                env, stream, "m", "--endpoint", endpoint, "--accept-edits", "-p", "work"
+            )
+        assert result.exit_code == 0, result.stderr
+        names = {t["function"]["name"] for t in stream.options[0]["tools"]}
+        if endpoint == "https://remote.test":
+            assert names == {"read_tool_output", "todo_write"}
+        else:
+            assert {"shell_execute", "check_background_task", "edit_file", "read_file"} <= names

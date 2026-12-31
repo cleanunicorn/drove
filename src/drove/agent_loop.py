@@ -52,6 +52,7 @@ from drove.tools import (
     EXPLORE_TOOL_DEFINITIONS,
     PLAN_MODE_BLOCKED_TOOLS,
     PLAN_MODE_DENIED,
+    PLAN_MODE_NOTE,
     READ_ONLY_TOOLS,
     TOOL_DEFINITIONS,
     FileVersions,
@@ -64,8 +65,9 @@ from drove.tools import (
     ToolStopped,
     execute_tool,
     normalize_cd_workdir,
+    plan_tools,
     validate_explore_args,
-    with_plan_mode_note,
+    with_system_note,
 )
 from drove.tui.previews import _context_used, format_tool_target, visible
 from drove.tui.stream import ContextOverflowError, _chat_error, stream_chat_events
@@ -333,12 +335,30 @@ class AgentLoop:
         session: Session,
         sessions_dir: Path,
     ) -> list[dict[str, Any]]:
-        messages = with_plan_mode_note(history) if plan_mode else history
+        messages = with_system_note(history, PLAN_MODE_NOTE) if plan_mode else history
         if not referenced_assets(messages):
             return messages
         return await asyncio.to_thread(
             payload_messages, messages, lambda asset: read_asset(sessions_dir, session, asset)
         )
+
+    def _unavailable_tools(self) -> set[str]:
+        """Headless runs cannot answer an approval prompt or inherit a live job."""
+        if self.approve is not None:
+            return set()
+        if self.run.skip_permissions or self.policy.allow_all:
+            return {"check_background_task"} if self.plan_mode else set()
+        hidden: set[str] = set()
+        grants = {grant.tool for grant in self.policy.grants}
+        if self.policy.remote_endpoint:
+            hidden.update(READ_ONLY_TOOLS - {"read_tool_output"})
+        if self.policy.remote_endpoint or not self.policy.accept_edits:
+            hidden.update(WRITE_TOOLS)
+        if "fetch_url" not in grants:
+            hidden.add("fetch_url")
+        if "shell_execute" not in grants or self.plan_mode:
+            hidden.update(("shell_execute", "check_background_task"))
+        return hidden
 
     async def _stream(self, *, allow_tools: bool = True) -> dict[int, Call]:
         messages = await self.prepare_messages(
@@ -347,8 +367,23 @@ class AgentLoop:
         options = adaptive_options(self.run.model, self.history, dict(self.request_options))
         if not allow_tools:
             options.pop("tools", None)
-        elif not self.plan_mode and self.external and self.external.definitions:
-            options["tools"] = [*TOOL_DEFINITIONS, *self.external.definitions]
+        else:
+            definitions = options.get("tools", TOOL_DEFINITIONS)
+            if self.plan_mode:
+                definitions = plan_tools(definitions)
+            elif self.external and self.external.definitions and "tools" not in options:
+                definitions = [*definitions, *self.external.definitions]
+            hidden: set[str] = set() if "tools" in options else self._unavailable_tools()
+            if hidden:
+                if not self.plan_mode and hidden & WRITE_TOOLS:
+                    messages = with_system_note(
+                        messages,
+                        "Headless run: file edits need approval and are unavailable. "
+                        "Report any work you cannot perform.",
+                    )
+                definitions = [t for t in definitions if t["function"]["name"] not in hidden]
+            if definitions is not TOOL_DEFINITIONS:
+                options["tools"] = definitions
         stream = self.stream(
             base_url=self.run.base_url,
             model=self.run.model,
@@ -623,7 +658,7 @@ class AgentLoop:
             status=status,
             output=cap_output(result),
         )
-        return str(result), status
+        return result, status
 
     async def try_mask(self) -> bool:
         masked = automatic_mask(
@@ -859,6 +894,7 @@ class AgentLoop:
 
         await self.drive_turn(
             self,
+            model=self.run.model,
             reply=self._reply,
             commit=self._commit,
             execute=execute,
@@ -881,6 +917,7 @@ class AgentLoop:
         advance: Callable[[], Awaitable[None]],
         stopped: Callable[[], bool],
         finished: Callable[[], bool],
+        model: str = "",
         can_run_shell: bool = True,
         can_parallelize: Callable[[Call], bool] | None = None,
         paused: Callable[[str], Awaitable[None]] | None = None,
@@ -899,7 +936,8 @@ class AgentLoop:
                 and can_parallelize(call)
             )
 
-        progress = TurnProgress()
+        progress = TurnProgress(model)
+        blocked_batches = 0
         nudged = False
         empty_retried = False
         while True:
@@ -918,6 +956,7 @@ class AgentLoop:
                 commit()
                 return
             if not calls:
+                blocked_batches = 0
                 if (
                     not empty_retried
                     and not str(state.record.get("content") or "").strip()
@@ -967,6 +1006,7 @@ class AgentLoop:
                 ]
                 commit()
                 progress.begin_batch()
+                blocked_before = progress.blocked_calls
                 metrics["batch_size"] = len(ordered)
                 if all(call["name"] in READ_ONLY_TOOLS for _, call in ordered):
                     metrics["next_effort"] = "low"
@@ -1045,10 +1085,21 @@ class AgentLoop:
                             raise first_error
                         if stopped():
                             raise asyncio.CancelledError
-                if progress.stalls >= 3:
+                # Count responses, not individual calls. Even a large batch of
+                # duplicates gives the model a chance to act on the feedback.
+                if progress.blocked_calls - blocked_before == len(ordered):
+                    blocked_batches += 1
+                else:
+                    blocked_batches = 0
+                if progress.stalls >= 3 or blocked_batches >= 3:
                     await advance()
+                    reason = (
+                        "three replies containing only blocked repeat calls"
+                        if blocked_batches >= 3
+                        else "repeated unchanged file reads"
+                    )
                     state.record["content"] = (
-                        "Paused after repeated unchanged file reads. "
+                        f"Paused after {reason}. "
                         "I couldn't make further progress. Last verification status: "
                         + state.verification.outcome
                         + "."

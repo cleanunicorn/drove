@@ -150,7 +150,8 @@ can use project configuration, including external commands or fixes.
 ## Plan mode and automatic approvals
 
 - **`--plan`** or `/plan on` blocks `write_file`, `edit_file` and
-  `shell_execute` even when ordinary approvals are disabled. The model can
+  `shell_execute` even when ordinary approvals are disabled. Drove omits
+  their definitions from requests and rejects attempts to call them. The model can
   still read and search files and update the plan. `/plan` shows the full
   plan. `/plan off` restores normal permissions. Commands you type yourself
   with `!` or `!!` still run immediately.
@@ -209,10 +210,29 @@ Searches of a saved result show the number of excerpts.
 
 ### What the model receives
 
-Drove sends results of up to 4,096 characters directly. For longer results,
+After a successful `todo_write`, the model gets the completion count when
+the full checklist is already in its tool call. The terminal and saved
+session retain the captured list. Errors still reach the model.
+
+Drove normally sends results of up to 4,096 characters directly. For longer results,
 the model gets a preview with 512 characters from each end, the size and
 an `output_id`. Expand the row to see the captured text and the same ID.
 This works even with automatic compaction off.
+
+For Qwen4 Q4, a long numbered `read_file` without a requested range can show
+up to 1,024 characters of complete lines around the first hit in that file
+from the latest `search_files` call. Drove checks the path, source line
+number and text against the captured read. A missing or changed hit, a
+truncated capture or an intervening edit or shell call restores the usual
+split preview. This uses only results from the current turn. It adds no
+file access and keeps the same `output_id` for the full capture.
+
+Drove recognizes model names such as `qwen4-q4` and
+`dealignai/Qwen4-35B-A3B-Q4_K_M.gguf`. To override detection, set
+`DROVE_FOCUSED_READ_MODELS` to an exact, comma-separated list of endpoint
+model names. For example, run `DROVE_FOCUSED_READ_MODELS=local drove chat local`
+for a custom alias or `DROVE_FOCUSED_READ_MODELS= drove chat qwen4-q4`
+to disable focused previews.
 
 The model can use `read_tool_output` to select just what it needs. For
 example, after a long build, ask it to find `FAILED` in the previous output
@@ -241,7 +261,9 @@ outside the workspace requires the usual read approval.
 ### File reads and verification
 
 `read_file` returns up to 200 numbered lines by default and accepts inclusive,
-1-based `start_line` and `end_line` ranges. It reports the file's line count
+1-based `start_line` and `end_line` ranges. Continuation hints give the
+next `start_line`. Older calls using zero-based `offset` and a line count
+(`limit`) still work. It reports the file's line count
 even for empty files and reads that reach the end. A trailing `+` marks a
 lower bound when the scan reaches 100,000 additional lines. Omit the line
 numbers and count footer from `edit_file` replacements.
@@ -276,6 +298,13 @@ Set `chat_ruff_check = true` to include Ruff diagnostics for Python when Ruff is
 supports regex matches with surrounding lines and respects Git ignore rules.
 For batches of files, Drove can use ripgrep (`rg`) to find candidates. Python
 handles unsupported patterns and formats the matches.
+
+To try function ranges, start chat with `DROVE_PYTHON_RANGES=1 drove chat`.
+For a search hit on a Python function definition, Drove adds a suggested
+`read_file` range from the definition through its last line. This experiment
+is off by default. It parses only matching, readable `.py` and `.pyi` search
+inputs within the existing 1 MiB search limit. An unparseable file keeps
+its ordinary matches. Reading the range still requires the usual permission.
 
 ## Background commands
 
@@ -452,10 +481,25 @@ early, Drove discards those pending calls. A final `[DONE]` marker cannot
 override an earlier error. See [context overflow recovery](./chat-controls.md#automatic-compaction)
 for when Drove retries a request.
 
+After two consecutive `search_files` calls with no matches, Drove suggests
+searching for the exact identifier in the request or listing files and
+reading a small range, such as lines 1–24. It warns against rewriting a
+file from a preview. The hint appears once per streak and at most once per
+model response. Drove keeps the original results and never broadens the
+search on its own. The usual read limit and approvals still apply.
+
+The repetition guard can block a call before it runs, for example after two
+failures with the same arguments. If three consecutive model responses each
+request only calls blocked by that guard, Drove pauses the turn. A response
+with even one other call resets that count. Ordinary tool errors, approval
+denials and busy background slots do not themselves count as guard blocks.
+The pause is an incomplete run. Send a new message to continue with a fresh
+guard. The terminal holds queued messages until you select **▸ resume queued**.
+
 During a user turn, Drove remembers file reads across automatic compaction and
 shell commands. Each read still checks permissions and runs again. Drove keeps
 the captured result in the session. When an earlier read of the same path,
-line range and numbering mode returned the same text and is still visible,
+line range, numbering mode and preview focus returned the same text and is still visible,
 prompts and summaries can replace a repeat with a short reference. If that
 copy disappears, the next matching read supplies the text or its preview again.
 
@@ -474,9 +518,13 @@ prompt and generation times in milliseconds, generated tokens and the split
 between processed and cached prompt tokens when available. `request_ms` measures
 elapsed time for the reply, including any context overflow recovery.
 
-In tool-using turns, call, duplicate and recovery counts are cumulative within
-the turn. Batch size is per response. The latest recognized check can be
-`not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
+In tool-using turns, call, duplicate, recovery and `blocked_calls` counts are
+cumulative within the turn. Only repetition guard rejections increment
+`blocked_calls`. Batch size is per response. The turn's `verification` starts at
+`not_run` and becomes `unverified` after a detected edit. After a check,
+`failed` takes precedence over `inconclusive`, then `passed`. The final
+response records any `unresolved_checks` with tool call `id`, `outcome` and
+`stale` (the edit has changed since that check). Drove reports
 timeouts, pipelines and compound shell commands as `inconclusive` because
 the final status may come from a different command. Commands joined only by
 `&&` count as `passed` when they all succeed and `inconclusive` otherwise.

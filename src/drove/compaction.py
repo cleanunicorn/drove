@@ -169,13 +169,33 @@ def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             last_user = index
     outgoing = []
     visible: set[str] = set()
+    todo_ids: set[str] = set()
     for index, msg in enumerate(messages):
         item = outgoing_message(msg, keep_thinking=last_user >= 0 and index > last_user)
         if msg.get("role") == "user" and not msg.get("automated_check"):
             visible.clear()
-        if msg.get("role") == "tool":
+        if msg.get("role") != "tool":
+            # IDs can be reused by the next batch. Only shorten a successful result
+            # paired with its complete arguments in this request, never in summaries.
+            todo_ids.clear()
+            for call in item.get("tool_calls") or ():
+                if not isinstance(call, dict) or not isinstance(call.get("id"), str):
+                    continue
+                fn = call.get("function")
+                if isinstance(fn, dict) and fn.get("name") == "todo_write":
+                    # outgoing_message replaces malformed arguments with {}.
+                    if isinstance(json.loads(fn["arguments"]).get("todos"), list):
+                        todo_ids.add(call["id"])
+        else:
+            raw = msg.get("content")
+            if (
+                msg.get("tool_call_id") in todo_ids
+                and isinstance(raw, str)
+                and raw.startswith("Todo list updated (")
+            ):
+                msg = {**msg, "content": raw.partition("\n")[0]}
             content = _prompt_result(msg, visible)
-            if content != msg.get("content"):
+            if content != item.get("content"):
                 item = {**item, "content": content}
         outgoing.append(item)
     return outgoing
@@ -196,7 +216,7 @@ def _prompt_result(
             content = "[Unchanged. See prior read_file result or request a narrower range.]"
         else:
             visible.add(key)
-    content = preview_output(content)
+    content = preview_output(content, focus_line=progress.get("focus_line"))
     if preview is not None:
         content = _clip(content, preview, tail=TOOL_RESULT_TAIL)
     return content + notice
@@ -352,8 +372,23 @@ def pending_tokens(history: list[dict[str, Any]]) -> int:
     if any(m.get("progress", {}).get("repeat_read") for m in pending_messages):
         # This already applies previews, references and checkpoint notices.
         pending = sum(len(m["content"]) for m in outgoing_messages(history)[start:])
+    elif start and any(
+        content_text(m.get("content")).startswith("Todo list updated (")
+        or m.get("progress", {}).get("notice")
+        for m in pending_messages
+    ):
+        # The preceding assistant call identifies checklist acknowledgements.
+        pending = sum(len(m["content"]) for m in outgoing_messages(history[start - 1 :])[1:])
     else:
-        pending = sum(len(preview_output(content_text(m.get("content")))) for m in pending_messages)
+        pending = sum(
+            len(
+                preview_output(
+                    content_text(m.get("content")),
+                    focus_line=m.get("progress", {}).get("focus_line"),
+                )
+            )
+            for m in pending_messages
+        )
     return pending // CHARS_PER_TOKEN
 
 
@@ -375,7 +410,7 @@ def past_threshold(used: int | None, pending: int, total: int | None, threshold:
 
 
 _LOCAL_ONLY_KEYS = frozenset(
-    {"thinking", "summary", "model", "stopped", "snapshot", "automated_check", "restated"}
+    {"thinking", "summary", "model", "stopped", "snapshot", "typed", "automated_check", RESTATED}
 )
 
 
@@ -582,15 +617,17 @@ def mask_old_observations(
         ):
             continue
         call_id = message.get("tool_call_id")
-        stub = _observation_breadcrumb(
-            calls_by_id.get(call_id) if isinstance(call_id, str) else None,
-            content,
-        )
+        info = calls_by_id.get(call_id) if isinstance(call_id, str) else None
+        if info and info[0] == "todo_write" and content.startswith("Todo list updated ("):
+            continue  # Its one-line acknowledgement is already shorter than a stub.
+        stub = _observation_breadcrumb(info, content)
         if len(stub) >= len(content):
             continue
         archived.append(message)
         rewritten[index] = _masked(message, stub)
-        chars_saved += len(preview_output(content)) - len(stub)
+        chars_saved += len(
+            preview_output(content, focus_line=message.get("progress", {}).get("focus_line"))
+        ) - len(stub)
     if archived and any(history[i].get("progress", {}).get("repeat_read") for i in tools):
         # Masking the first copy may expand a later reference back to full text.
         def tool_chars(messages: list[dict[str, Any]]) -> int:

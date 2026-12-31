@@ -500,12 +500,48 @@ def apply_summary(
     return Compaction([head, *kept, *history[span.stop :]], list(history[span]), summary)
 
 
+def _result_calls(history: list[dict[str, Any]]) -> dict[int, tuple[str, str]]:
+    """Map each tool result's index to the name and arguments of its call.
+
+    IDs can be reused by a later batch, so match only within the same batch.
+    """
+    found: dict[int, tuple[str, str]] = {}
+    calls: dict[str, tuple[str, str]] = {}
+    for index, message in enumerate(history):
+        if message.get("role") == "tool":
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str) and call_id in calls:
+                found[index] = calls[call_id]
+            continue
+        calls.clear()
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or ():
+            if isinstance(call, dict) and isinstance(call.get("id"), str):
+                fn = call.get("function", {})
+                if isinstance(fn, dict):
+                    calls[call["id"]] = (str(fn.get("name", "")), str(fn.get("arguments", "")))
+    return found
+
+
+def _is_short_todo(call: tuple[str, str] | None, content: str) -> bool:
+    """Whether requests already carry this result as one line, shorter than any stub."""
+    return (
+        call is not None
+        and call[0] == "todo_write"
+        and content.startswith("Todo list updated (")
+        and _valid_arguments(call[1])
+        and isinstance(json.loads(call[1]).get("todos"), list)
+    )
+
+
 def drop_tool_outputs(
     history: list[dict[str, Any]], keep_results: int = KEEP_TOOL_RESULTS
 ) -> Compaction:
     """Stub every tool result except the latest *keep_results*; archive the originals."""
     tools = [i for i, message in enumerate(history) if message.get("role") == "tool"]
     older = tools[: max(len(tools) - keep_results, 0)]
+    calls = _result_calls(history)
     rewritten = list(history)
     archived: list[dict[str, Any]] = []
     for index in older:
@@ -515,6 +551,7 @@ def drop_tool_outputs(
             isinstance(content, str)
             and not is_masked_tool_output(content)
             and len(content) > len(TOOL_OUTPUT_DROPPED)
+            and not _is_short_todo(calls.get(index), content)
         ):
             archived.append(message)
             rewritten[index] = _masked(message, TOOL_OUTPUT_DROPPED)
@@ -592,23 +629,9 @@ def mask_old_observations(
     rewritten = list(history)
     archived: list[dict[str, Any]] = []
     chars_saved = 0
-    calls_by_id: dict[str, tuple[str, str]] = {}
-    for index, message in enumerate(history):
-        if not older or index > older[-1]:
-            break
-        if message.get("role") != "tool":
-            calls_by_id.clear()
-        if message.get("role") == "assistant":
-            for call in message.get("tool_calls", []):
-                if isinstance(call, dict) and isinstance(call.get("id"), str):
-                    fn = call.get("function", {})
-                    if isinstance(fn, dict):
-                        calls_by_id[call["id"]] = (
-                            str(fn.get("name", "")),
-                            str(fn.get("arguments", "")),
-                        )
-        if message.get("role") != "tool":
-            continue
+    calls = _result_calls(history)
+    for index in older:
+        message = history[index]
         content = message.get("content")
         if (
             not isinstance(content, str)
@@ -616,11 +639,10 @@ def mask_old_observations(
             or len(content) < min_chars
         ):
             continue
-        call_id = message.get("tool_call_id")
-        info = calls_by_id.get(call_id) if isinstance(call_id, str) else None
-        if info and info[0] == "todo_write" and content.startswith("Todo list updated ("):
-            continue  # Its one-line acknowledgement is already shorter than a stub.
-        stub = _observation_breadcrumb(info, content)
+        call = calls.get(index)
+        if _is_short_todo(call, content):
+            continue
+        stub = _observation_breadcrumb(call, content)
         if len(stub) >= len(content):
             continue
         archived.append(message)

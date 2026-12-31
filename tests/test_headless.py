@@ -1601,6 +1601,66 @@ def test_headless_command_groups_and_edit_approval_are_local_only(env):
             assert {"shell_execute", "check_background_task", "edit_file", "read_file"} <= names
 
 
+def test_blocked_calls_between_repeated_reads_still_pause(env):
+    (env["work"] / "a.py").write_text("x = 1\n")
+    batch = [
+        *_call("read_file", {"path": "a.py"}, "read")[1:],
+        *[{**e, "index": 1} for e in _call("list_files", {"path": "."}, "list")[1:]],
+    ]
+    stream = FakeStream(*[batch] * 60)
+    result = _invoke(env, stream, "m", "-p", "look")
+    assert result.exit_code == 1
+    assert "Paused after repeated unchanged file reads" in result.stderr
+    assert len(stream.requests) == 37
+
+
+def test_headless_qwen_read_starts_at_the_search_hit(env, monkeypatch):
+    from drove.compaction import outgoing_payload_messages
+
+    monkeypatch.delenv("DROVE_FOCUSED_READ_MODELS", raising=False)
+    path = env["work"] / "lib.py"
+    path.write_text("".join(f"def function_{n}(): return {n}\n" for n in range(1, 191)))
+    for model, focused in (("qwen4-q4", True), ("other", False)):
+        stream = FakeStream(
+            _call("search_files", {"content_query": "function_90"}, "s"),
+            _call("read_file", {"path": str(path.resolve())}, "r"),
+            _text("Found"),
+        )
+        assert _invoke(env, stream, model, "-p", "Find function_90").exit_code == 0
+        sent = outgoing_payload_messages(stream.requests[-1])[-1]["content"]
+        assert ("90| def function_90(): return 90" in sent) is focused
+        assert ("190| " in sent) is not focused
+
+
+@pytest.mark.parametrize("plan", [False, True])
+def test_skipping_permissions_advertises_every_usable_tool(env, plan):
+    stream = FakeStream(_text("OK"))
+    flags = ["--dangerously-skip-permissions", *(["--plan"] if plan else [])]
+    assert _invoke(env, stream, "m", *flags, "-p", "work").exit_code == 0
+    # Without a list of its own, a request carries every built-in tool.
+    advertised = stream.options[0].get("tools", tools.TOOL_DEFINITIONS)
+    names = {t["function"]["name"] for t in advertised}
+    everything = {t["function"]["name"] for t in tools.TOOL_DEFINITIONS}
+    blocked = tools.PLAN_MODE_BLOCKED_TOOLS | {"check_background_task"} if plan else set()
+    assert names == everything - blocked
+    assert "Headless run: file edits" not in str(stream.requests[0])
+
+
+async def test_explore_keeps_its_read_tools_on_a_remote_endpoint(tmp_path):
+    from drove.agent_loop import run_explore_subagent
+
+    stream = FakeStream(_text("Found it"))
+    result = await run_explore_subagent(
+        json.dumps({"question": "Where is main?"}),
+        tools.ToolContext(cwd=tmp_path, read_roots=(tmp_path,)),
+        base_url="https://remote.test",
+        model="m",
+        stream=stream,
+    )
+    assert result == "Found it"
+    assert stream.options[0]["tools"] == tools.EXPLORE_TOOL_DEFINITIONS
+
+
 def _repeating_explorer(*last: Any) -> FakeStream:
     """An explorer that repeats one read until it is paused, then replies with *last*."""
     read = {"path": "main.py"}

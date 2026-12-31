@@ -921,6 +921,9 @@ def test_checklist_uses_short_ack_only_with_visible_arguments(tmp_path):
     assert outgoing_payload_messages(history)[-1]["content"] == ack
     assert pending_tokens(history) == len(ack) // 4
     assert not mask_old_observations(history, keep_results=0)[0].archived
+    assert not drop_tool_outputs(history, keep_results=0).archived
+    # Without its call, the full checklist is sent, so dropping it saves space.
+    assert drop_tool_outputs(history[2:], keep_results=0).archived
     assert "step 11" in summary_request(history, slice(0, 3))[1]["content"]
     assert outgoing_payload_messages(history[2:])[-1]["content"] == result
     assert outgoing_payload_messages(history + tool_turn(1, result))[-2]["content"] == result

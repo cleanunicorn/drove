@@ -17,6 +17,7 @@ from drove.compaction import (
 from drove.progress import TurnProgress, adaptive_options, focused_reads
 from drove.tool_output import output_id, preview_output, read_tool_output
 from drove.tool_policy import TRUNCATION_NOTICE
+from drove.tools import ToolContext, ToolLoopBlocked, ToolLoopGuard, execute_tool
 from scripts.replay_progress import replay
 
 
@@ -37,7 +38,9 @@ def test_focused_read_model_selection(monkeypatch):
     monkeypatch.delenv("DROVE_FOCUSED_READ_MODELS", raising=False)
     assert focused_reads("dealignai/Qwen4-35B-A3B-Q4_K_M.gguf")
     assert focused_reads("qwen4-q4")
+    assert focused_reads("Qwen4.Q4_K_M.gguf")
     assert not focused_reads("qwen40-q4")
+    assert not focused_reads("unsloth/Qwen4.5-35B-A3B-GGUF:Q4_K_M")
     assert not focused_reads("qwen4-q8_0")
     assert not focused_reads("qwen3:4b")
     monkeypatch.setenv("DROVE_FOCUSED_READ_MODELS", "local, custom")
@@ -45,6 +48,17 @@ def test_focused_read_model_selection(monkeypatch):
     assert not focused_reads("qwen4-q4")
     monkeypatch.setenv("DROVE_FOCUSED_READ_MODELS", "")
     assert not focused_reads("qwen4-q4")
+
+
+def test_focused_preview_says_the_file_continues_past_the_capture(tmp_path):
+    source = "".join(f"def function_{n}(): return {n}\n" for n in range(1, 501))
+    (tmp_path / "lib.py").write_text(source)
+    body = execute_tool(
+        "read_file", json.dumps({"path": "lib.py"}), context=ToolContext(cwd=tmp_path)
+    )
+    preview = preview_output(body, focus_line=40)
+    assert "40| def function_40()" in preview and "200| " not in preview
+    assert "[more lines: showing 1-200 of 500; continue with start_line=201]" in preview
 
 
 def test_qwen_read_follows_verified_hit_and_preserves_capture(monkeypatch):
@@ -360,3 +374,99 @@ def test_checkpoint_survives_masking_in_a_long_batch():
     for i in range(20):
         tracker.observe(read, str(i), "done", {})
     assert tracker.stalls == 0
+
+
+@pytest.mark.parametrize(
+    ("search", "read"),
+    [
+        (None, "{cwd}/lib/lib"),
+        ("{cwd}", "lib/lib"),
+        ("lib", "./lib/../lib/lib"),
+        ("~/repo/lib", "lib/lib"),
+        ("lib/lib", "~/repo/lib/lib"),
+        ("{cwd}/lib/lib", "lib/lib"),
+    ],
+)
+def test_focus_matches_any_spelling_of_the_same_path(tmp_path, monkeypatch, search, read):
+    monkeypatch.delenv("DROVE_FOCUSED_READ_MODELS", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cwd = tmp_path / "repo"
+    (cwd / "lib").mkdir(parents=True)
+    # The directory and its file share a name, like a search of one file would.
+    (cwd / "lib" / "lib").write_text("".join(f"value_{n} = {n}  # setting\n" for n in range(190)))
+    tracker = TurnProgress("qwen4-q4", cwd)
+    context = ToolContext(cwd=cwd)
+
+    def run(name, **args):
+        call = {"name": name, "arguments": json.dumps(args), "id": name}
+        result = execute_tool(name, call["arguments"], context=context)
+        return tracker.observe(call, result, "done", {})
+
+    path = {} if search is None else {"path": search.format(cwd=cwd)}
+    run("search_files", content_query="value_90 ", **path)
+    message = run("read_file", path=read.format(cwd=cwd))
+    assert message["progress"]["focus_line"] == 91
+
+
+def test_blocked_calls_do_not_hide_repeated_reads():
+    tracker = TurnProgress()
+    guard = ToolLoopGuard()
+    for _ in range(guard.MAX_REPEAT_READS):
+        guard.record("list_files", "{}", failed=False)
+    blocked = guard.check("list_files", "{}")
+    assert isinstance(blocked, ToolLoopBlocked)
+    history = _read(tracker, {"path": "a"}, "same")
+    for _ in range(36):
+        history += _read(tracker, {"path": "a"}, "same")
+        tracker.begin_batch()
+        fn = {"name": "list_files", "arguments": "{}"}
+        history += [
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "l", "function": fn}],
+                "tool_runs": [{"state": "failed"}],
+            },
+            {**tracker.observe({**fn, "id": "l"}, blocked, "failed", {}), "content": str(blocked)},
+        ]
+    assert tracker.stalls == tracker.recoveries == 3
+    # A saved session has only the text of the blocked result.
+    report = replay({"id": "test", "messages": history})
+    assert report["duplicates"] == 36 and report["first_checkpoint"] == 24
+
+
+def test_blocked_search_keeps_the_hits_it_repeats(monkeypatch):
+    monkeypatch.delenv("DROVE_FOCUSED_READ_MODELS", raising=False)
+    tracker = TurnProgress("qwen4-q4")
+    body = "".join(f"{n}| def function_{n}(): pass\n" for n in range(1, 201))
+    search = {"name": "search_files", "arguments": '{"content_query":"function_90"}'}
+    tracker.observe(search, "lib.py:90: def function_90(): pass", "done", {})
+    tracker.observe(search, ToolLoopBlocked("Error: Loop detected"), "failed", {})
+    [_, read] = _read(tracker, {"path": "lib.py"}, body)
+    assert read["progress"]["focus_line"] == 90
+
+
+def test_replay_uses_the_session_directory_and_counts_refused_launches(tmp_path, monkeypatch):
+    monkeypatch.delenv("DROVE_FOCUSED_READ_MODELS", raising=False)
+    body = "".join(f"{n}| def function_{n}(): pass\n" for n in range(1, 201))
+    search = {"content_query": "function_90"}
+    read = ("read_file", {"path": str(tmp_path / "a.py")}, body, "done")
+    launch = "Error: Loop detected — 5 launches in a row were refused because all slots are in use"
+    messages = []
+    for name, args, result, status in [
+        read,
+        ("search_files", search, "a.py:90: def function_90(): pass", "done"),
+        read,
+        *[("shell_execute", {"command": "make", "background": True}, launch, "failed")] * 12,
+        *[read] * 12,
+    ]:
+        fn = {"name": name, "arguments": json.dumps(args)}
+        call = {"id": "call", "function": fn}
+        runs = [{"state": status}]
+        messages.append({"role": "assistant", "tool_calls": [call], "tool_runs": runs})
+        messages.append({"role": "tool", "tool_call_id": "call", "content": result})
+    session = {"id": "test", "messages": messages[:6], "model": "qwen4-q4", "cwd": str(tmp_path)}
+    # The search moved the focus, so the second read is new.
+    assert replay(session)["duplicates"] == 0
+    # Refused launches occupy the window, as they do live.
+    report = replay({**session, "messages": messages, "model": "other"})
+    assert report["duplicates"] == 13 and report["first_checkpoint"] == 27

@@ -3279,6 +3279,7 @@ class ChatApp:
                 await AgentLoop.drive_turn(
                     turn,
                     model=turn.model or self._model,
+                    cwd=self._cwd,
                     reply=reply,
                     commit=lambda: self._commit_draft(turn),
                     execute=execute,

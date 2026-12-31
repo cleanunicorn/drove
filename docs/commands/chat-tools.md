@@ -222,10 +222,12 @@ This works even with automatic compaction off.
 For Qwen4 Q4, a long numbered `read_file` without a requested range can show
 up to 1,024 characters of complete lines around the first hit in that file
 from the latest `search_files` call. Drove checks the path, source line
-number and text against the captured read. A missing or changed hit, a
+number and text against the captured read. Relative, absolute and `~`
+spellings of the same path match. A missing or changed hit, a
 truncated capture or an intervening edit or shell call restores the usual
 split preview. This uses only results from the current turn. It adds no
-file access and keeps the same `output_id` for the full capture.
+file access and keeps the same `output_id` for the full capture. If the file
+continues past the captured lines, the preview also keeps the next `start_line`.
 
 Drove recognizes model names such as `qwen4-q4` and
 `dealignai/Qwen4-35B-A3B-Q4_K_M.gguf`. To override detection, set
@@ -524,7 +526,8 @@ line range, numbering mode and preview focus returned the same text and is still
 prompts and summaries can replace a repeat with a short reference. If that
 copy disappears, the next matching read supplies the text or its preview again.
 
-Eight unchanged reads in the last 20 tool calls trigger a reminder. At 12,
+Eight unchanged reads in the last 20 tool calls trigger a reminder. Calls
+blocked by the repetition guard don't count toward the 20. At 12,
 the model gets a recovery checkpoint with recent file ranges and the window
 resets. Each model response can trigger at most one checkpoint, even when it
 requests many reads. A successful file edit or write, or 20 calls without
@@ -566,5 +569,6 @@ commands. Results are matched within each assistant response. Replay counts
 missing or ambiguous results and calls without run metadata under `missing`.
 This includes older sessions where different compactions archived the same
 call ID without an output fingerprint. Use full-output traces for comparisons
-because older sessions may contain abbreviated results. Replay cannot predict
-how a live model will respond.
+because older sessions may contain abbreviated results. Replay reads relative
+paths from the session's original directory, so counts can differ if you
+resumed the session elsewhere. Replay cannot predict how a live model will respond.

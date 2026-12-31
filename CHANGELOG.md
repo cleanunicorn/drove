@@ -29,8 +29,9 @@
 
 ### Fixed
 
-- Added guidance after consecutive empty searches and [paused stuck turns](docs/commands/chat-tools.md#tool-progress-and-recovery)
-  after three replies containing only blocked repeat calls.
+- Paused [stuck turns](docs/commands/chat-tools.md#tool-progress-and-recovery)
+  after three replies containing only blocked repeat calls, or when blocked
+  calls alternate with repeated unchanged reads.
 - Kept failed and inconclusive checks visible after an unrelated check
   passed. A check [clears when it passes](docs/commands/chat-tools.md#file-reads-and-verification)
   on its own, in a chain of `&&` commands or in a wider `pytest` run.

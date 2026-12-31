@@ -896,6 +896,7 @@ class AgentLoop:
         await self.drive_turn(
             self,
             model=self.run.model,
+            cwd=self.run.cwd,
             reply=self._reply,
             commit=self._commit,
             execute=execute,
@@ -912,13 +913,14 @@ class AgentLoop:
     async def drive_turn(
         state: TurnState,
         *,
+        model: str,
+        cwd: Path,
         reply: Callable[[], Awaitable[dict[int, Call]]],
         commit: Callable[[], None],
         execute: Callable[[int, Call], Awaitable[tuple[str, str]]],
         advance: Callable[[], Awaitable[None]],
         stopped: Callable[[], bool],
         finished: Callable[[], bool],
-        model: str = "",
         can_run_shell: bool = True,
         can_parallelize: Callable[[Call], bool] | None = None,
         paused: Callable[[str], Awaitable[None]] | None = None,
@@ -937,7 +939,7 @@ class AgentLoop:
                 and can_parallelize(call)
             )
 
-        progress = TurnProgress(model)
+        progress = TurnProgress(model, cwd)
         blocked_batches = 0
         nudged = False
         empty_retried = False

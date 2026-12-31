@@ -4,7 +4,10 @@ import asyncio
 import json
 import threading
 
+from drove.compaction import outgoing_payload_messages
 from drove.sessions import load_session
+from drove.tools import ToolFailure
+from drove.tui.go_client import GoChat
 from drove.tui.widgets import ToolCallEntry, batch_state, batch_title
 from tests.test_tui_tools import activity, chat_app, chat_tools, idle, running, until
 
@@ -245,3 +248,65 @@ async def test_cd_command_shows_its_directory_when_asking_live_and_resumed(tmp_p
         assert live.startswith("$ make (in ")
         await app._load_session(load_session(next(tmp_path.rglob("*.json"))))
         assert chat_tools(app)[0]._target() == live
+
+
+def scripted(*replies):
+    """Each reply is its text, or the name and arguments of one tool call."""
+    requests = []
+
+    async def stream(messages):
+        reply = replies[len(requests)]
+        requests.append([dict(m) for m in messages])
+        if isinstance(reply, str):
+            yield {"kind": "content", "chunk": reply}
+            return
+        name, args = reply
+        call_id = f"c{len(requests)}"
+        call = {"index": 0, "id": call_id, "name": name, "arguments": json.dumps(args)}
+        yield {"kind": "tool_call", **call}
+
+    stream.requests = requests
+    return stream
+
+
+async def test_unresolved_check_is_shown_once_after_the_reply(tmp_path, monkeypatch):
+    app = chat_app(tmp_path)
+    stream = scripted(
+        ("write_file", {"path": "app.py", "content": "x = 1"}),
+        ("shell_execute", {"command": "pytest -q"}),
+        ("shell_execute", {"command": "ruff check ."}),
+        "Finished",
+        "Tests still fail",
+    )
+    results = iter(["ok", ToolFailure("failed\nReturn code: 1"), "ok\nReturn code: 0"])
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    monkeypatch.setattr(app, "_skip_permissions", True)
+    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: next(results))
+    async with running(app):
+        app._start_turn("fix it")
+        await idle(app)
+        assert len(stream.requests) == 5
+        bodies = [e.get("Body", "") for e in app._entries()]
+        [notice] = [i for i, body in enumerate(bodies) if "Unresolved checks:" in body]
+        assert "1 failed, 0 inconclusive" in bodies[notice]
+        assert notice > next(i for i, body in enumerate(bodies) if "Tests still fail" in body)
+
+
+async def test_chat_qwen_read_starts_at_the_search_hit(tmp_path, monkeypatch):
+    monkeypatch.delenv("DROVE_FOCUSED_READ_MODELS", raising=False)
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path.resolve() / "lib.py"
+    path.write_text("".join(f"def function_{n}(): return {n}\n" for n in range(1, 191)))
+    app = GoChat("http://localhost:8080", "qwen4-q4", tmp_path / "sessions", None)
+    stream = scripted(
+        ("search_files", {"content_query": "function_90"}),
+        ("read_file", {"path": str(path)}),
+        "Found",
+    )
+    monkeypatch.setattr(app, "_stream_chat", stream)
+    async with running(app):
+        app._start_turn("find function_90")
+        await idle(app)
+        sent = outgoing_payload_messages(stream.requests[-1])[-1]["content"]
+        assert "90| def function_90(): return 90" in sent
+        assert "190| " not in sent

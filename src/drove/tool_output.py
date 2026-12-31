@@ -44,6 +44,9 @@ def preview_output(content: str, *, focus_line: int | None = None) -> str:
             if end > hit:
                 prefix = "…\n" if start else ""
                 excerpt = "\n".join(rows[start:end])
+                # Lines past the capture are not searchable in the saved output.
+                if end < len(rows) and rows[-1].startswith("[more lines: "):
+                    excerpt += f"\n…\n{rows[-1]}"
                 return (
                     f"{prefix}{excerpt}\n[File preview. Use read_tool_output with "
                     f"output_id={output_id(content)} and query or start_line/end_line for more.]"

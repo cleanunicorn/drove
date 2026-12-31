@@ -2097,6 +2097,8 @@ def test_optional_python_search_ranges(tmp_path, monkeypatch, context_lines):
     assert "start_line" not in _search(path, content_query="return", context_lines=2)
     path.write_text(source + "invalid (")
     assert _search(path, **args) == plain
+    path.write_text(source + "x = " + "-" * 200_000 + "1\n")
+    assert _search(path, **args) == plain
     other = tmp_path / "example.txt"
     other.write_text(source)
     assert "start_line" not in _search(other, **args)

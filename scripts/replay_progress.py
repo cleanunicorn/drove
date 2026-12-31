@@ -2,12 +2,14 @@
 
 import argparse
 import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 from drove.compaction import is_masked_tool_output, restore_tool_outputs
 from drove.progress import TurnProgress
+from drove.tools import ToolLoopBlocked
 
 
 def replay(session: dict[str, Any]) -> dict[str, Any]:
@@ -25,7 +27,10 @@ def replay(session: dict[str, Any]) -> dict[str, Any]:
         if not batch:
             continue
         if tracker is None:
-            tracker = TurnProgress(message.get("model") or session.get("model") or "")
+            tracker = TurnProgress(
+                message.get("model") or session.get("model") or "",
+                Path(session.get("cwd") or "."),
+            )
         tracker.begin_batch()
         # A call ID is local to this response. Never borrow another batch's output.
         results: dict[str, list[str | None]] = defaultdict(list)
@@ -49,6 +54,12 @@ def replay(session: dict[str, Any]) -> dict[str, Any]:
                 unknown += 1
                 tracker.observe(call["function"], "", "unknown", {})
                 continue
+            # Saved sessions keep only the text of a blocked call. Refused background
+            # launches also report a loop, but the guard does not count them as blocked.
+            if status == "failed" and re.match(
+                r"Error: Loop detected — \S+ (?:was called|already) ", content
+            ):
+                content = ToolLoopBlocked(content)
             before = tracker.duplicates
             tracker.observe(call["function"], content, status, {})
             duplicates += tracker.duplicates - before

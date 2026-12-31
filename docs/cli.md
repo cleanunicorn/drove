@@ -76,7 +76,8 @@ ACP clients have a [separate command list](./commands/acp.md#slash-commands-in-a
 Interactive chat, headless chat, ACP and the
 [coding benchmark](./commands/chat.md#coding-benchmark) all use
 [previews and selective retrieval](./commands/chat-tools.md#what-the-model-receives)
-for large tool results. Qwen4 Q4 file previews follow the latest matching search.
+for large tool results. Qwen4 Q4 file previews start near the first hit in
+that file from the latest search.
 The benchmark includes a separate six-task validation suite for comparing
 preview settings, prompt length and recovery after a failed check.
 See [file ranges and check results](./commands/chat-tools.md#file-reads-and-verification)

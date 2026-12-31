@@ -2037,8 +2037,8 @@ def _function_ends(rel: str, content: str, lines: list[str], hits: list[int]) ->
         return {}
     try:
         tree = ast.parse(content)
-    except SyntaxError, ValueError, RecursionError, OverflowError:
-        return {}
+    except SyntaxError, ValueError, RecursionError, OverflowError, MemoryError:
+        return {}  # Deeply nested source overflows the parser with a MemoryError.
     return {
         node.lineno - 1: node.end_lineno
         for node in ast.walk(tree)

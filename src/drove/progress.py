@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from drove.tool_output import INLINE_CHARS
-from drove.tool_policy import PER_CALL_TOOLS, TRUNCATION_NOTICE
+from drove.tool_policy import PER_CALL_TOOLS, TRUNCATION_NOTICE, join_tool_path
 from drove.tools import NO_SEARCH_MATCHES, ToolLoopBlocked, read_range
 
 
@@ -18,22 +18,33 @@ def focused_reads(model: str) -> bool:
     aliases = os.getenv("DROVE_FOCUSED_READ_MODELS")
     if aliases is not None:
         return bool(model) and model in (alias.strip() for alias in aliases.split(","))
-    parts = re.split(r"[/_.:-]", model.lower())
-    return "qwen4" in parts and "q4" in parts
+    name = model.lower()
+    # A dot before a digit is a different release, such as Qwen4.5.
+    family = re.search(r"(?:^|[/_.:-])qwen4(?=[/_:-]|\.(?!\d)|$)", name)
+    return family is not None and "q4" in re.split(r"[/_.:-]", name)
 
 
-def _search_hits(args: dict[str, Any], result: str) -> dict[Path, tuple[int, str]]:
+def _path_key(value: str, cwd: Path) -> Path:
+    """Match relative, absolute and ``~`` spellings of a path without reading the disk."""
+    return Path(os.path.normpath(join_tool_path(value, cwd)))
+
+
+def _search_hits(args: dict[str, Any], result: str, cwd: Path) -> dict[Path, tuple[int, str]]:
     """Keep only the first matching line per file, excluding search context."""
     hits: dict[Path, tuple[int, str]] = {}
     if not args.get("content_query"):
         return hits
-    base = Path(args.get("path") or ".")
+    base = _path_key(args.get("path") or ".", cwd)
     for line in result.split("\n"):
         if match := re.fullmatch(r"(.+?):([1-9][0-9]{0,8}): (.+)", line):
             rel, number, text = match.groups()
-            path = base if base.name == rel else base / rel
             text = re.sub(r" \[read_file start_line=\d+ end_line=\d+\]$", "", text)
-            hits.setdefault(path, (int(number), f"{number}| {text}"))
+            hit = (int(number), f"{number}| {text}")
+            hits.setdefault(base / rel, hit)
+            if base.name == rel:
+                # The search named this file, or a directory holding one of the
+                # same name. The read must match the line text in either case.
+                hits.setdefault(base, hit)
     return hits
 
 
@@ -56,8 +67,9 @@ def adaptive_options(
 
 
 class TurnProgress:
-    def __init__(self, model: str = "") -> None:
+    def __init__(self, model: str = "", cwd: Path | None = None) -> None:
         self.focused = focused_reads(model)
+        self.cwd = cwd or Path()
         self.hits: dict[Path, tuple[int, str]] = {}
         self.seen: dict[tuple[str, int, int, bool], str] = {}
         self.window: deque[bool] = deque(maxlen=20)
@@ -79,7 +91,7 @@ class TurnProgress:
             return None
         if any(args.get(k) is not None for k in ("offset", "limit", "start_line", "end_line")):
             return None
-        hit = self.hits.get(Path(args["path"]))
+        hit = self.hits.get(_path_key(args["path"], self.cwd))
         if not hit or TRUNCATION_NOTICE in result:
             return None
         # A default numbered read starts at line one. Never copy search text
@@ -104,11 +116,13 @@ class TurnProgress:
         self.calls += 1
         duplicate = False
         name = call["name"]
-        if self.focused:
+        # A blocked search did not run. Its earlier hits are still the latest ones.
+        if self.focused and not isinstance(result, ToolLoopBlocked):
             if name == "search_files":
                 self.hits.clear()
                 if status == "done":
-                    self.hits = _search_hits(json.loads(call.get("arguments", "{}")), result)
+                    search = json.loads(call.get("arguments", "{}"))
+                    self.hits = _search_hits(search, result, self.cwd)
             elif name in PER_CALL_TOOLS:
                 self.hits.clear()
         if isinstance(result, ToolLoopBlocked):
@@ -159,6 +173,9 @@ class TurnProgress:
         if status == "done" and name in {"write_file", "edit_file"}:
             self.window.clear()
             self.stalls = 0
+        if isinstance(result, ToolLoopBlocked):
+            # Nothing ran, so this is no sign of progress between repeated reads.
+            return message
         if self.checkpoint_sent and duplicate:
             # Extra repeats in this response break a clean streak but cannot
             # contribute to another checkpoint before the model can react.

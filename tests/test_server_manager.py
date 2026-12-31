@@ -2903,3 +2903,117 @@ def test_qwen_template_defaults_respect_explicit_flags(tmp_path):
     assert override.count("--jinja") == 1 and "--reasoning-format" not in override
     disabled = manager._build_args(model, ModelConfig(extra_args=["--no-jinja"]), 8081)
     assert "--jinja" not in disabled and "--reasoning-format" not in disabled
+
+
+async def test_unload_specific_and_all_models(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.prompt_cache = True
+    manager = ServerManager(config)
+    alpha = make_model(config, "alpha")
+    beta = make_model(config, "beta")
+    manager._instances["alpha"] = make_fake_instance("alpha", alpha, (0.0, 0.0))
+    manager._instances["beta"] = make_fake_instance("beta", beta, (0.0, 0.0))
+
+    saved: list[str] = []
+
+    async def fake_save(inst) -> None:
+        saved.append(inst.model_name)
+
+    with patch.object(manager, "_save_prompt_cache", side_effect=fake_save):
+        missing = await manager.unload("gamma")
+        assert missing.unloaded == []
+        assert missing.busy == []
+        assert missing.not_loaded == ["gamma"]
+        assert set(manager._instances) == {"alpha", "beta"}
+
+        one = await manager.unload("alpha")
+        assert one.unloaded == ["alpha"]
+        assert one.busy == []
+        assert one.not_loaded == []
+        assert list(manager._instances) == ["beta"]
+        assert saved == ["alpha"]
+
+        rest = await manager.unload()
+        assert rest.unloaded == ["beta"]
+        assert rest.busy == []
+        assert rest.not_loaded == []
+        assert manager._instances == {}
+        assert saved == ["alpha", "beta"]
+
+        empty = await manager.unload()
+        assert empty.unloaded == []
+        assert empty.busy == []
+        assert empty.not_loaded == []
+
+    with pytest.raises(ValueError, match="model name"):
+        await manager.unload("../escape")
+
+
+async def test_unload_skips_busy_and_starting_unless_forced(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.prompt_cache = True
+    manager = ServerManager(config)
+    idle_path = make_model(config, "idle")
+    busy_path = make_model(config, "busy")
+    starting_path = make_model(config, "starting")
+
+    idle_inst = make_fake_instance("idle", idle_path, (0.0, 0.0))
+    busy_inst = make_fake_instance("busy", busy_path, (0.0, 0.0))
+    busy_inst.active_requests = 1
+    starting_inst = make_fake_instance("starting", starting_path, (0.0, 0.0))
+
+    manager._instances["idle"] = idle_inst
+    manager._instances["busy"] = busy_inst
+    manager._instances["starting"] = starting_inst
+    manager._starting["starting"] = asyncio.Event()
+
+    saved: list[str] = []
+
+    async def fake_save(inst) -> None:
+        saved.append(inst.model_name)
+
+    with patch.object(manager, "_save_prompt_cache", side_effect=fake_save):
+        single_busy = await manager.unload("busy")
+        assert single_busy.unloaded == []
+        assert single_busy.busy == ["busy"]
+        assert single_busy.not_loaded == []
+        assert "busy" in manager._instances
+
+        partial = await manager.unload()
+        assert partial.unloaded == ["idle"]
+        assert set(partial.busy) == {"busy", "starting"}
+        assert set(manager._instances) == {"busy", "starting"}
+        assert saved == ["idle"]
+
+        forced = await manager.unload(force=True)
+        assert set(forced.unloaded) == {"busy", "starting"}
+        assert forced.busy == []
+        assert manager._instances == {}
+        # Forced stops of busy/starting models must skip prompt cache saves.
+        assert saved == ["idle"]
+        assert busy_inst.stopping is True
+        assert starting_inst.stopping is True
+
+
+async def test_unload_ignores_exiting_backend_without_saving_cache(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.prompt_cache = True
+    manager = ServerManager(config)
+    dying_path = make_model(config, "dying")
+    dying_inst = make_fake_instance("dying", dying_path, (0.0, 0.0))
+    dying_inst.exiting = True
+    manager._instances["dying"] = dying_inst
+
+    save = AsyncMock()
+    with patch.object(manager, "_save_prompt_cache", save):
+        by_name = await manager.unload("dying")
+        assert by_name.unloaded == []
+        assert by_name.busy == []
+        assert by_name.not_loaded == ["dying"]
+
+        all_res = await manager.unload()
+        assert all_res.unloaded == []
+        assert all_res.busy == []
+        assert all_res.not_loaded == []
+
+    save.assert_not_awaited()

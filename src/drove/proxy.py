@@ -8,6 +8,7 @@ private Unix socket (see ``proxy_runner`` and ``proxy_control``).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import signal
 import time
@@ -16,11 +17,11 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from drove.config import Config, load_config
-from drove.model_store import IncompleteModelError
+from drove.model_store import IncompleteModelError, validate_model_name
 from drove.observe import ObserveContext, prune_records, save_record
 from drove.proxy_control import register_control_routes
 from drove.server_manager import ServerManager
@@ -181,6 +182,72 @@ def create_app(
             model_catalog, app.state.config, set(manager.loaded_models), manager.context_snapshot()
         )
         return JSONResponse({"object": "list", "data": model_objects})
+
+    @app.post("/unload")
+    async def unload(request: Request) -> JSONResponse:
+        """Unload one loaded model or all loaded models from memory."""
+        if request.query_params:
+            raise HTTPException(
+                status_code=400,
+                detail="Pass 'model' and 'force' in a JSON request body, not query parameters.",
+            )
+        raw_body = await request.body()
+        payload: dict[str, object] = {}
+        if raw_body.strip():
+            try:
+                parsed = json.loads(raw_body)
+            except ValueError as e:
+                raise HTTPException(
+                    status_code=400, detail="Unload request body must be valid JSON."
+                ) from e
+            if not isinstance(parsed, dict):
+                raise HTTPException(
+                    status_code=400, detail="Unload request body must be a JSON object."
+                )
+            payload = parsed
+
+        unknown_keys = sorted(set(payload) - {"model", "force"})
+        if unknown_keys:
+            names = ", ".join(repr(k) for k in unknown_keys)
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown unload field(s): {names}. Supported fields: 'model', 'force'.",
+            )
+
+        model_name: str | None = None
+        if "model" in payload:
+            try:
+                model_name = validate_model_name(payload["model"])
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+
+        force = False
+        if "force" in payload:
+            raw_force = payload["force"]
+            if not isinstance(raw_force, bool):
+                raise HTTPException(status_code=400, detail="'force' must be a boolean.")
+            force = raw_force
+
+        result = await manager.unload(model_name, force=force)
+        body: dict[str, object] = {
+            "unloaded": result.unloaded,
+            "busy": result.busy,
+            "not_loaded": result.not_loaded,
+        }
+        if result.busy:
+            if len(result.busy) == 1:
+                body["detail"] = (
+                    f"Model '{result.busy[0]}' is busy. "
+                    "Wait for active requests to finish or retry with force=true."
+                )
+            else:
+                names = ", ".join(repr(n) for n in result.busy)
+                body["detail"] = (
+                    f"Models {names} are busy. "
+                    "Wait for active requests to finish or retry with force=true."
+                )
+            return JSONResponse(status_code=409, content=body)
+        return JSONResponse(status_code=200, content=body)
 
     register_control_routes(app, token=control_token, startup_error_fn=_startup_error)
     return app

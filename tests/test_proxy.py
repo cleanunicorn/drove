@@ -778,3 +778,98 @@ def test_only_the_control_and_read_only_routes_exist(tmp_path: Path) -> None:
     with TestClient(control_app(make_config(tmp_path))) as client:
         response = client.post("/v1/chat/completions", json={"model": "m"}, headers=HEADERS)
     assert response.status_code == 404
+
+
+def _stoppable_instance(tmp_path: Path, name: str):
+    inst = _live_instance(tmp_path, name)
+    inst.process.pid = 999999
+
+    def _signal(_sig: int) -> None:
+        inst.process.returncode = 0
+
+    inst.process.send_signal = MagicMock(side_effect=_signal)
+    inst.process.wait = AsyncMock(return_value=0)
+    return inst
+
+
+def test_unload_endpoint_unloads_all_or_specific_model(tmp_path: Path) -> None:
+    app = control_app(make_config(tmp_path))
+    manager = app.state.manager
+    manager._instances["alpha"] = _stoppable_instance(tmp_path, "alpha")
+    manager._instances["beta"] = _stoppable_instance(tmp_path, "beta")
+
+    with TestClient(app) as client:
+        # Unload a single model
+        r1 = client.post("/unload", json={"model": "alpha"})
+        assert r1.status_code == 200
+        assert r1.json() == {"unloaded": ["alpha"], "busy": [], "not_loaded": []}
+
+        # Unloading an already-unloaded model succeeds idempotently
+        r2 = client.post("/unload", json={"model": "alpha"})
+        assert r2.status_code == 200
+        assert r2.json() == {"unloaded": [], "busy": [], "not_loaded": ["alpha"]}
+
+        # Empty body unloads all remaining loaded models
+        r3 = client.post("/unload")
+        assert r3.status_code == 200
+        assert r3.json() == {"unloaded": ["beta"], "busy": [], "not_loaded": []}
+
+        # When nothing is loaded, returns empty lists
+        r4 = client.post("/unload", json={})
+        assert r4.status_code == 200
+        assert r4.json() == {"unloaded": [], "busy": [], "not_loaded": []}
+
+
+def test_unload_endpoint_reports_busy_with_409_and_supports_force(tmp_path: Path) -> None:
+    app = control_app(make_config(tmp_path))
+    manager = app.state.manager
+    manager._instances["idle"] = _stoppable_instance(tmp_path, "idle")
+    busy = _stoppable_instance(tmp_path, "busy")
+    busy.active_requests = 1
+    manager._instances["busy"] = busy
+
+    with TestClient(app) as client:
+        r1 = client.post("/unload")
+        assert r1.status_code == 409
+        body = r1.json()
+        assert body["unloaded"] == ["idle"]
+        assert body["busy"] == ["busy"]
+        assert body["not_loaded"] == []
+        assert "busy" in body["detail"]
+
+        r2 = client.post("/unload", json={"model": "busy", "force": True})
+        assert r2.status_code == 200
+        assert r2.json() == {"unloaded": ["busy"], "busy": [], "not_loaded": []}
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"not-json", "valid JSON"),
+        (b'["alpha"]', "JSON object"),
+        (b'{"model": null}', "string"),
+        (b'{"model": ""}', "invalid model name"),
+        (b'{"model": "../escape"}', "model name"),
+        (b'{"force": "yes"}', "boolean"),
+        (b'{"force": 1}', "boolean"),
+        (b'{"models": ["alpha"]}', "unknown unload field"),
+    ],
+)
+def test_unload_endpoint_rejects_invalid_payloads(
+    tmp_path: Path, content: bytes, expected: str
+) -> None:
+    app = control_app(make_config(tmp_path))
+    with TestClient(app) as client:
+        resp = client.post("/unload", content=content, headers={"Content-Type": "application/json"})
+    assert resp.status_code == 400
+    assert expected.lower() in resp.json()["detail"].lower()
+
+
+def test_unload_endpoint_rejects_query_parameters(tmp_path: Path) -> None:
+    app = control_app(make_config(tmp_path))
+    app.state.manager._instances["alpha"] = _stoppable_instance(tmp_path, "alpha")
+    with TestClient(app) as client:
+        resp = client.post("/unload?model=alpha")
+        assert resp.status_code == 400
+        assert "query parameters" in resp.json()["detail"].lower()
+        assert "alpha" in app.state.manager._instances

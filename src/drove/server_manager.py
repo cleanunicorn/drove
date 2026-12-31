@@ -379,6 +379,15 @@ def _tuning_optional_revision(path: Path) -> _TuningShardRevision:
     return _tuning_shard_revision(path) if path.exists() else (path, -1, -1, -1)
 
 
+@dataclass(frozen=True, slots=True)
+class UnloadResult:
+    """Outcome of an explicit model unload request."""
+
+    unloaded: list[str]
+    busy: list[str]
+    not_loaded: list[str]
+
+
 class ServerManager:
     """Manages multiple llama-server subprocesses, one per model.
 
@@ -918,6 +927,40 @@ class ServerManager:
         async with self._lock:
             await self._stop_instance(model_name)
 
+    async def unload(self, model_name: str | None = None, *, force: bool = False) -> UnloadResult:
+        """Unload one loaded model, or all loaded models when *model_name* is None.
+
+        Busy models (with active requests or currently starting) are skipped
+        unless *force* is True. Idle models save their prompt cache before
+        stopping; forced stops of busy models skip cache saving.
+        """
+        if model_name is not None:
+            validate_model_name(model_name)
+
+        unloaded: list[str] = []
+        busy: list[str] = []
+        not_loaded: list[str] = []
+
+        async with self._lock:
+            targets = [model_name] if model_name is not None else list(self._instances.keys())
+            for name in targets:
+                inst = self._instances.get(name)
+                if inst is None or not inst.is_loaded:
+                    if inst is not None and not inst.is_running:
+                        await self._stop_instance(name)
+                    if model_name is not None:
+                        not_loaded.append(name)
+                    continue
+                is_busy = inst.active_requests > 0 or name in self._starting
+                if is_busy and not force:
+                    busy.append(name)
+                    continue
+                logger.info("Unloading model=%s%s", name, " (forced)" if is_busy else "")
+                await self._stop_instance(name)
+                unloaded.append(name)
+
+        return UnloadResult(unloaded=unloaded, busy=busy, not_loaded=not_loaded)
+
     async def _start(self, model_name: str) -> None:
         """Spawn a backend for a model that has no tracked instance or watcher.
 
@@ -1081,8 +1124,12 @@ class ServerManager:
             return
         # A model that never became ready has served nothing: saving its slots
         # now would overwrite (or, for empty slots, delete) the prompt cache
-        # files its start was about to restore.
-        save_cache = model_name not in self._starting
+        # files its start was about to restore. A forced stop with active
+        # requests (or an already-exiting backend) skips cache saving so it does
+        # not stall waiting on a busy or dying backend.
+        save_cache = (
+            model_name not in self._starting and inst.active_requests == 0 and not inst.exiting
+        )
         # The stderr reader is left running: it ends on EOF, and until then it
         # drains any descendant still holding the pipe so it cannot block.
         try:

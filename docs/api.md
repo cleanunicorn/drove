@@ -13,16 +13,20 @@ use any non-empty string, such as `drove`.
 | --- | --- | --- | --- |
 | `GET` | `/health` | Check the proxy is responding | No body |
 | `GET` | `/status` | Read server, process, model, request, token, and audio metrics | No body |
+| `POST` | `/unload` | Unload one model or all loaded models from memory | Optional JSON with `model` and/or `force` |
 | `GET` | `/v1/models` | List locally installed model IDs | No body |
 | `POST` | `/v1/chat/completions` | Generate text, use tools, or send images via llama-server | JSON with `model` and `messages` |
 | `POST` | `/v1/systemone` | Score [Clef-2 decisions](./clef.md) | JSON with `model`, `state` and `questions` |
 | `POST` | `/v1/audio/transcriptions` | Transcribe an audio file | Multipart form with `model` and `file` |
 | `POST` | `/v1/audio/speech` | Synthesize audio with a TTS engine | JSON with `model`, `input`, and optional speech fields |
 
-Health, status, and model listing are handled by drove without starting a
-backend. Other routes are proxied to the selected backend; support depends on
-that backend's API. The table lists the primary workflows, not every possible
-llama-server route.
+Health, status, unloading, and model listing are handled by drove without
+starting a backend. `POST /unload` accepts an empty body or a JSON object with
+optional `model` (string) and `force` (boolean) fields, and returns
+`{"unloaded": [...], "busy": [...], "not_loaded": [...]}` (HTTP `409` if any
+target model is busy and `force` is not `true`). Other routes are proxied to
+the selected backend; support depends on that backend's API. The table lists
+the primary workflows, not every possible llama-server route.
 
 ## Model IDs and lifecycle
 
@@ -99,6 +103,7 @@ start and inference. See
 | --- | --- | --- |
 | `400` | Invalid `model` value, no model specified with no default configured and none loaded, or invalid backend input | Send a model ID from `/v1/models` and validate the request fields |
 | `404` | Requested model is not installed | Compare with `/v1/models` |
+| `409` | `POST /unload` skipped one or more busy models | Wait for active requests to finish or retry with `{"force": true}` |
 | `413` | Request body exceeds the proxy's 256 MiB limit or a lower backend limit | Reduce the request size and check the backend's upload limit |
 | `500` | Invalid model config (`invalid model config for '<name>'`) or an unexpected startup error | Fix the model's `.toml` sidecar; details are in the server log |
 | `502` | Proxy could not complete the backend connection or request | Inspect server logs and timeouts |

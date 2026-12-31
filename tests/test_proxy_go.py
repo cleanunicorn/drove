@@ -27,6 +27,7 @@ from drove.proxy_binary import (
     resolve_proxy_binary,
 )
 from drove.proxy_runner import format_listen_addr, serve_with_go_proxy
+from drove.server_manager import UnloadResult
 
 
 def test_go_module_root_prefers_bundled_wheel_sources(
@@ -144,6 +145,9 @@ async def test_go_proxy_end_to_end_sse_stats_and_observe(tmp_path: Path) -> None
     mock_mgr.get_process_stats = MagicMock(return_value={})
     mock_mgr.context_snapshot = MagicMock(return_value={"demo": 16384})
     mock_mgr.prune_prompt_cache = MagicMock()
+    mock_mgr.unload = AsyncMock(
+        return_value=UnloadResult(unloaded=["demo"], busy=[], not_loaded=[])
+    )
     mock_mgr.stop = AsyncMock()
 
     ready = asyncio.Event()
@@ -211,6 +215,16 @@ async def test_go_proxy_end_to_end_sse_stats_and_observe(tmp_path: Path) -> None
                 )
                 assert err_resp.status_code == 404
                 assert "not found" in json.loads(err_resp.text)["detail"]
+
+                # 5. POST /unload forwards JSON body to Python control plane; GET returns 405
+                unload_resp = await client.post("/unload", json={"model": "demo"})
+                assert unload_resp.status_code == 200
+                assert unload_resp.json() == {"unloaded": ["demo"], "busy": [], "not_loaded": []}
+                mock_mgr.unload.assert_awaited_once_with("demo", force=False)
+
+                bad_method = await client.get("/unload")
+                assert bad_method.status_code == 405
+                assert "POST" in bad_method.headers.get("allow", "")
 
             stop.set()
             await asyncio.wait_for(runner, timeout=10.0)

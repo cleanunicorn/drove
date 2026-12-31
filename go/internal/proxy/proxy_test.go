@@ -33,6 +33,11 @@ type fakeControl struct {
 	claims   []ClaimRequest
 	releases []ReleaseRequest
 	active   map[string]int
+
+	unloadStatus   int
+	unloadRespBody string
+	unloadBodies   []string
+	unloadCTs      []string
 }
 
 func newFakeControl(upstreamURL string) *fakeControl {
@@ -61,6 +66,23 @@ func (f *fakeControl) server(t *testing.T, expectedToken string) *httptest.Serve
 		case "/v1/models":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"test-model"}]}`))
+		case "/unload":
+			body, _ := io.ReadAll(r.Body)
+			f.mu.Lock()
+			f.unloadBodies = append(f.unloadBodies, string(body))
+			f.unloadCTs = append(f.unloadCTs, r.Header.Get("Content-Type"))
+			status := f.unloadStatus
+			if status == 0 {
+				status = http.StatusOK
+			}
+			respBody := f.unloadRespBody
+			if respBody == "" {
+				respBody = `{"unloaded":["test-model"],"busy":[],"not_loaded":[]}`
+			}
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(respBody))
 		case "/internal/v1/claim":
 			var req ClaimRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -936,5 +958,75 @@ func TestWorkersAreReachedWithoutEnvironmentProxies(t *testing.T) {
 	// net/http never proxies loopback addresses, so check the setting itself.
 	if NewHandler(Options{}).baseTransport.Proxy != nil {
 		t.Fatal("requests to local workers must not use HTTP_PROXY")
+	}
+}
+
+func TestUnloadControlRoute(t *testing.T) {
+	ctrl := newFakeControl("http://127.0.0.1:1")
+	proxySrv := startProxy(t, ctrl, Options{})
+
+	// POST /unload with JSON body is forwarded to control plane without claiming.
+	resp, err := http.Post(proxySrv.URL+"/unload", "application/json", strings.NewReader(`{"model":"qwen","force":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /unload status = %d, body = %s", resp.StatusCode, body)
+	}
+	ctrl.mu.Lock()
+	if len(ctrl.claims) != 0 {
+		t.Fatalf("POST /unload must not claim a model, got %d claims", len(ctrl.claims))
+	}
+	if len(ctrl.unloadBodies) != 1 || ctrl.unloadBodies[0] != `{"model":"qwen","force":true}` {
+		t.Fatalf("unload bodies = %v", ctrl.unloadBodies)
+	}
+	if len(ctrl.unloadCTs) != 1 || ctrl.unloadCTs[0] != "application/json" {
+		t.Fatalf("unload content-types = %v", ctrl.unloadCTs)
+	}
+	ctrl.unloadStatus = http.StatusConflict
+	ctrl.unloadRespBody = `{"unloaded":[],"busy":["qwen"],"not_loaded":[],"detail":"busy"}`
+	ctrl.mu.Unlock()
+
+	// Empty POST /unload forwards and preserves 409 Conflict from control plane.
+	resp2, err := http.Post(proxySrv.URL+"/unload", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusConflict {
+		t.Fatalf("empty POST /unload status = %d, want 409 (body=%s)", resp2.StatusCode, body2)
+	}
+
+	// Non-POST methods on /unload return 405 without claiming or loading a model.
+	resp3, err := http.Get(proxySrv.URL + "/unload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /unload status = %d, want 405", resp3.StatusCode)
+	}
+	if !strings.Contains(resp3.Header.Get("Allow"), "POST") {
+		t.Fatalf("GET /unload Allow header = %q, want POST", resp3.Header.Get("Allow"))
+	}
+
+	// Oversized POST /unload body is rejected with 413.
+	huge := strings.Repeat("a", int(MaxControlRequestBodyBytes)+16)
+	resp4, err := http.Post(proxySrv.URL+"/unload", "application/json", strings.NewReader(huge))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized POST /unload status = %d, want 413", resp4.StatusCode)
+	}
+
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if len(ctrl.claims) != 0 {
+		t.Fatalf("no /unload request may claim a model, got %d claims", len(ctrl.claims))
 	}
 }

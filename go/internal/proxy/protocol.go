@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -24,6 +25,9 @@ const (
 
 	// MaxObserveBodyBytes matches drove.observe.MAX_BODY_BYTES (256 KiB).
 	MaxObserveBodyBytes = 256 * 1024
+
+	// MaxControlRequestBodyBytes caps control-plane POST bodies (e.g. POST /unload).
+	MaxControlRequestBodyBytes int64 = 64 * 1024
 
 	// ClientClosedRequest is nginx's status for a client that left before the response.
 	ClientClosedRequest = 499
@@ -229,13 +233,41 @@ func (c *ControlClient) Release(req ReleaseRequest) (string, error) {
 	return out.Message, nil
 }
 
-// ForwardControl forwards a read-only control route (/health, /status, /v1/models) to Python.
+// ForwardControl forwards a control route (/health, /status, /v1/models, /unload) to Python.
 func (c *ControlClient) ForwardControl(w http.ResponseWriter, r *http.Request) {
+	var bodyReader io.Reader
+	var contentLength int64
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Body != nil {
+		body, err := readBoundedBody(r.Body, MaxControlRequestBodyBytes)
+		if err != nil {
+			if errors.Is(err, errBodyTooLarge) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "Request body exceeds control route limit.")
+				return
+			}
+			if r.Context().Err() != nil {
+				w.WriteHeader(ClientClosedRequest)
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Failed to read request body: %v", err))
+			return
+		}
+		if len(body) > 0 {
+			bodyReader = bytes.NewReader(body)
+			contentLength = int64(len(body))
+		}
+	}
+
 	target := c.baseURL + r.URL.RequestURI()
-	httpReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
+	httpReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, bodyReader)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "control plane request error")
 		return
+	}
+	if bodyReader != nil {
+		httpReq.ContentLength = contentLength
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			httpReq.Header.Set("Content-Type", ct)
+		}
 	}
 	if c.token != "" {
 		httpReq.Header.Set(ProxyTokenHeader, c.token)

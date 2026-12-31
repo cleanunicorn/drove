@@ -531,6 +531,8 @@ requests many reads. A successful file edit or write, or 20 calls without
 duplicate reads, resets the stall count even within that response.
 The third stalled response pauses the turn. Chat holds any queued messages
 until you select **▸ resume queued**. The next turn starts with a fresh window.
+An `explore_codebase` subagent can't be resumed, so either pause makes it
+summarize what it found instead. If it has nothing to report, the call fails.
 
 Saved assistant messages keep local `progress` data out of model requests.
 When the endpoint reports usage, final answers and tool calls both retain

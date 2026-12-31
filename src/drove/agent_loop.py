@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -1167,6 +1168,11 @@ async def run_explore_subagent(
     )
     try:
         await child.prompt(run.task)
+        if child.paused and not await child.answer_after_pause():
+            return ToolFailure(
+                "Error: explore_codebase kept repeating the same calls and returned no findings."
+                " Ask a narrower question or search directly."
+            )
     except Exception as exc:
         return ToolFailure(f"Error: explore_codebase failed: {_chat_error(exc, base_url)}")
     return child.reply.strip() or "(Subagent finished without returning findings.)"
@@ -1196,6 +1202,18 @@ class _ExploreLoop(AgentLoop):
         self.steps += 1
         if self.steps <= _EXPLORE_MAX_STEPS:
             return await super()._reply()
+        await self._final_answer()
+        return {}
+
+    async def answer_after_pause(self) -> str:
+        """Nobody can resume a child, so ask for what it found instead of its pause notice."""
+        self.history.pop()  # The notice. Its record was the last thing committed.
+        self._new_record()
+        await self._final_answer()
+        self.reply = self.record["content"]
+        return self.reply
+
+    async def _final_answer(self) -> None:
         self.history.append(
             {
                 "role": "user",
@@ -1204,7 +1222,9 @@ class _ExploreLoop(AgentLoop):
             }
         )
         await self._stream(allow_tools=False)
-        return {}
+        # Without tools, a model that still tries to call one sends the markup as text.
+        text = re.sub(r"<tool_call>.*?(?:</tool_call>|\Z)", "", self.record["content"], flags=re.S)
+        self.record["content"] = text.strip()
 
     async def _run_tool(
         self, call: Call, loop_guard: ToolLoopGuard | None = None

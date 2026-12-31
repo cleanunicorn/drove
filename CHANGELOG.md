@@ -37,6 +37,8 @@
 - Stopped counting `pytest &> log` as [a passing check](docs/commands/chat-tools.md#tool-progress-and-recovery),
   because some systems' `sh` runs it in the background. Checks that never
   start no longer count either.
+- Returned the findings of an `explore_codebase` subagent that got
+  [stuck repeating calls](docs/commands/chat-tools.md#tool-progress-and-recovery).
 - Excluded local draft copies from chat compaction estimates.
 
 ## v0.65.0 (2026-12-30)

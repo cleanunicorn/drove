@@ -1599,3 +1599,39 @@ def test_headless_command_groups_and_edit_approval_are_local_only(env):
             assert names == {"read_tool_output", "todo_write"}
         else:
             assert {"shell_execute", "check_background_task", "edit_file", "read_file"} <= names
+
+
+def _repeating_explorer(*last: Any) -> FakeStream:
+    """An explorer that repeats one read until it is paused, then replies with *last*."""
+    read = {"path": "main.py"}
+    return FakeStream(*(_call("read_file", read, f"r{n}") for n in range(6)), *last)
+
+
+async def _explore(stream: FakeStream, cwd: Path) -> str:
+    from drove.agent_loop import run_explore_subagent
+
+    (cwd / "main.py").write_text("def main(): pass\n")
+    return await run_explore_subagent(
+        json.dumps({"question": "Where is main?"}),
+        tools.ToolContext(cwd=cwd, read_roots=(cwd,)),
+        base_url="http://127.0.0.1:1",
+        model="m",
+        stream=stream,
+    )
+
+
+async def test_paused_explore_returns_its_findings(tmp_path: Path) -> None:
+    stream = _repeating_explorer(_text("main is at main.py:1"))
+    assert await _explore(stream, tmp_path) == "main is at main.py:1"
+    # The pause notice is for a user who can resume. The explorer never sees it.
+    assert len(stream.requests) == 7
+    assert "Paused" not in str(stream.requests[-1])
+    assert stream.requests[-1][-1]["content"].startswith("Limit reached. Summarise findings")
+    assert "tools" in stream.options[0] and "tools" not in stream.options[-1]
+
+
+@pytest.mark.parametrize("last", [_text("  "), [], _text('<tool_call>\n{"name": "read_file"}')])
+async def test_paused_explore_without_findings_fails(tmp_path: Path, last: Any) -> None:
+    result = await _explore(_repeating_explorer(last), tmp_path)
+    assert isinstance(result, tools.ToolFailure)
+    assert "returned no findings" in result and "Paused" not in result

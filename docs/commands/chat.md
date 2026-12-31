@@ -42,7 +42,7 @@ This also applies after `/new`, `/clear` or **Ctrl+N** in the model picker.
 | `--coding-prompt`, `--no-coding-prompt` | Include or omit the built-in coding guidelines for new conversations. Defaults to `chat_coding_prompt` (on). |
 | `-c, --continue` | Continue the latest session for this directory and endpoint. Giving `MODEL` restricts the search to that model. |
 | `-r, --resume [ID]` | Open a session by ID or unique prefix. Omit the ID to resume the selected model's latest session across directories. |
-| `--plan` | Start in planning mode. Blocks model edits and shell commands, even with other approvals. Use `/plan off` in chat to allow implementation. |
+| `--plan` | Start in planning mode. Hides and blocks model edit and shell tools, even with other approvals. Use `/plan off` in chat to allow implementation. |
 | `--accept-edits` | On a local endpoint, approve `write_file` and `edit_file` within the workspace automatically. Other [tool rules](./chat-tools.md#tool-approvals) still apply. |
 | `--dangerously-skip-permissions` | Skip all tool prompts, including [interactive shell](./chat-tools.md#interactive-shell) access, file writes and private network requests. Overrides `/permissions` for this run. Use only in a disposable sandbox. |
 | `-p, --print TASK` | Run one task without a terminal or a model picker. Use `-p -` to read the task from stdin. |
@@ -64,6 +64,8 @@ your machine. Remote endpoints require approval for each file read by default.
 Expand a [tool row](./chat-tools.md#inspect-tool-output) to see what the tool
 does, its arguments and its captured result. For large results the model gets
 a [preview and can select matching text](./chat-tools.md#what-the-model-receives).
+Qwen4 Q4 previews long file reads around a matching search hit. The same
+behavior applies in headless chat.
 
 ## Chat model selection
 
@@ -239,6 +241,14 @@ writes. Headless chat ignores `chat_permissions` and `chat_tool_permissions`. Th
 `--dangerously-skip-permissions` flag applies for this run. Interactive Bash
 is unavailable. Plan mode still blocks shell and write tools.
 
+Drove omits tools that cannot get approval. For example, without grants or
+automatic approvals, a local run advertises reads, searches, exploration,
+captured output and the checklist. A saved shell grant also exposes shell
+execution and background status. An origin grant exposes URL fetching.
+Each call still has to match its grant. Remote runs normally omit filesystem
+reads and edits. When a run finishes or pauses after edits, unresolved check
+counts go to stderr, leaving the final reply on stdout unchanged.
+
 ### JSON events
 
 With `--json`, stdout carries a stream of JSON objects, one per line. Each
@@ -253,7 +263,7 @@ occur before any events, so always check the exit code.
 | `tool_end` | Tool `id`, `name` and `status` (`done`, `failed`, `denied` or `interrupted`). Plan mode reports blocked calls as `failed`. Tool output stays in session history. |
 | `compaction` | `messages` counts items summarized or masked. |
 | `usage` | Token counts for a request, when reported by the endpoint. |
-| `result` | Final `status` (`success`, `error` or `interrupted`), `reply`, `session_id`, total `usage`, `error` and `exit_code`. |
+| `result` | Final `status` (`success`, `error` or `interrupted`), `reply`, `session_id`, total `usage`, [`verification` and `unresolved_checks`](./chat-tools.md#tool-progress-and-recovery), `error` and `exit_code`. |
 
 New event types and fields can appear without a schema change. A change to
 the meaning of an existing field increments the schema version.
@@ -262,8 +272,8 @@ the meaning of an existing field increments the schema version.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Task finished. Tool denials alone do not fail a run. |
-| `1` | Run failed, for example because the server rejected an unknown model name or [repeated unchanged reads](./chat-tools.md#tool-progress-and-recovery) paused the turn. |
+| `0` | Task finished. Tool denials or unresolved checks alone do not fail a run. |
+| `1` | Run failed, for example because the server rejected an unknown model name or [repeated unchanged reads or blocked calls](./chat-tools.md#tool-progress-and-recovery) paused the turn. |
 | `2` | Could not start due to invalid options, an empty task, no matching session, or no model supplied and no default configured. |
 | `130`, `143`, `129` | Interrupted by Ctrl+C, SIGTERM or SIGHUP, respectively. |
 
@@ -283,6 +293,83 @@ calls and endpoint-reported token usage. A failed check exits nonzero.
 A paused run, a token limit, an endpoint refusal, a truncated text stream
 or an empty final reply produces an error and no SWE-bench patch, even if an earlier
 edit matched the expected result.
+
+Add `--harness` to include a read-only localization task and a long-file
+edit. The plan task checks for the expected filename and function name,
+unchanged syntax trees and no failed tool calls. It does not grade the
+quality of the proposed plan. Compare [Python function ranges](./chat-tools.md#file-reads-and-verification)
+with the default, or use `--short-reads` to suggest 24-line reads without
+enforcing a new limit. Keep the model, settings and time budget fixed.
+To compare Qwen4 Q4 with its standard split preview, set
+`DROVE_FOCUSED_READ_MODELS=` for the control run. Reports record the
+effective setting as `focused_reads`.
+
+```bash
+uv run python scripts/bench_chat.py MODEL --harness > baseline.jsonl
+DROVE_PYTHON_RANGES=1 uv run python scripts/bench_chat.py MODEL --harness > ranges.jsonl
+uv run python scripts/bench_chat.py MODEL --harness --short-reads > short.jsonl
+uv run python scripts/report_chat.py baseline.jsonl
+```
+
+Use `--validation` for six separate tasks with hidden acceptance examples.
+Two tasks require edits in both files. Two put similar names in different
+modules and check that the unrelated module stays unchanged. One requires
+a read-only diagnosis with the exact before and after comparisons. The
+last requires reproducing a failed check, repairing the code and passing
+the same check after the last edit. Failed tool calls don't fail the
+diagnosis, unlike the `--harness` plan task. They still count in `tool_failures`.
+
+The edit tasks restrict changes to a return expression. Drove compares
+the rest of the syntax tree and interprets a bounded subset of integer and
+boolean expressions against example inputs. Unsupported expressions fail
+even if they would work in Python. Drove never imports generated modules.
+For recovery, it intercepts only `pytest -q test_backoff.py` in the fixture
+directory and reports the result of the visible example. If the edit
+goes beyond a supported return expression, or changes other code or files,
+the check says it could not run instead of reporting a wrong value. That
+doesn't count as reproducing the failure.
+No subprocess runs that command. The first failure counts in `tool_failures` even on
+successful recoveries. The final grade also checks hidden cases.
+
+To compare previews, start each batch with an empty prompt cache. Run the
+same round twice with the same model, server settings and timeout. For
+example, with a local server advertising `qwen4-q4` on port 8080, run
+these commands with a fresh server or cleared slot for each variant.
+
+```bash
+DROVE_FOCUSED_READ_MODELS= uv run python scripts/bench_chat.py qwen4-q4 --validation --round 1 --context-length 8192 --timeout 150 > split-1.jsonl
+DROVE_FOCUSED_READ_MODELS=qwen4-q4 uv run python scripts/bench_chat.py qwen4-q4 --validation --round 1 --context-length 8192 --timeout 150 > focused-1.jsonl
+```
+
+Use rounds 2 and 3 with distinct filenames, reversing the variant order
+in round 2. `--round` rotates which task starts the batch and defaults to
+1. It does not reset the server or repeat tasks. Test `--short-prompt`
+separately while keeping the preview setting fixed. This benchmark-only
+option shortens guidance on finding files, retrieving output and editing.
+It preserves the read-before-edit, error recovery, verification and safety
+instructions. Neither `--validation` nor `--harness` accepts snapshots.
+
+Run the report separately on each variant, passing multiple files for
+repetitions with the same settings. It rejects mixed model names, prompt and retrieval
+options, configured context lengths or timeouts. Keep server-side settings
+and task lists consistent yourself. It counts every attempt, including
+timeouts and errors. Seconds per solve divides total agent time by solved
+tasks. Median and p95 cover all attempts. Setup and final grading time are excluded.
+For built-in edit tasks the runner also compares syntax trees after successful
+writes. The report shows the median time to the first matching edit among
+attempts that reached one, and how many of those attempts ultimately failed.
+Both fields are `null` when no matching edit was observed.
+Zero solves give `null` seconds per solve. The report includes model calls
+(including retries and summaries), tool failures, file reads and reads
+specifying both range endpoints. The `blocked_calls` subset of tool failures
+counts repeat calls the guard stopped before execution. Backend totals for processed, cached and
+generated tokens and prompt and generation times require the corresponding
+timing field on every request. Missing totals are `null`.
+When the backend reports `cache_n` in the first request's timings, the row
+records it as `initial_cached_tokens`. Zero marks a cold start and a positive
+count marks a warm start. Reports break down
+these results in `by_cache`. Tasks missing that field go into `unknown`
+when other tasks have it. The model stays loaded in either case.
 
 For SWE-bench Lite, supply `--instances cases.jsonl --snapshots DIR`.
 Each line needs `instance_id` and `problem_statement`. Put clean source trees
@@ -307,8 +394,10 @@ uv run --script scripts/score_chat.py cases.jsonl predictions.jsonl evaluation
 ```
 
 Use a new output directory for each run. `evaluation/scores.json` pairs test
-outcomes with usage and call counts. Empty patches, infrastructure errors and
-failed tests are reported separately. Any unsolved task exits nonzero.
+outcomes with usage and call counts. Empty patches, infrastructure errors,
+timeouts and failed tests are reported separately. Any unsolved task exits
+nonzero. Run `uv run python scripts/report_chat.py evaluation/scores.json`
+on graded results. Raw predictions have no pass verdict.
 
 ## Go chat frontend
 

@@ -392,7 +392,7 @@ async def test_allow_all_execution_redirect_private_and_read_limits(tmp_path, mo
         chat._allow_all = True
         assert await chat._tool_allowed("read_file", json.dumps({"path": str(outside)}))
         result = await chat._run_tool(turn, "read_file", json.dumps({"path": str(outside)}))
-        assert result.count("line\n") == 200 and "offset=200" in result
+        assert result.count("line\n") == 200 and "start_line=201" in result
         assert await chat._tool_allowed("fetch_url", '{"url":"https://example.com"}')
         assert (
             await chat._run_tool(turn, "fetch_url", '{"url":"https://example.com"}')

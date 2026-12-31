@@ -150,7 +150,8 @@ can use project configuration, including external commands or fixes.
 ## Plan mode and automatic approvals
 
 - **`--plan`** or `/plan on` blocks `write_file`, `edit_file` and
-  `shell_execute` even when ordinary approvals are disabled. The model can
+  `shell_execute` even when ordinary approvals are disabled. Drove omits
+  their definitions from requests and rejects attempts to call them. The model can
   still read and search files and update the plan. `/plan` shows the full
   plan. `/plan off` restores normal permissions. Commands you type yourself
   with `!` or `!!` still run immediately.
@@ -209,10 +210,31 @@ Searches of a saved result show the number of excerpts.
 
 ### What the model receives
 
-Drove sends results of up to 4,096 characters directly. For longer results,
+After a successful `todo_write`, the model gets the completion count when
+the full checklist is already in its tool call. The terminal and saved
+session retain the captured list. Errors still reach the model.
+
+Drove normally sends results of up to 4,096 characters directly. For longer results,
 the model gets a preview with 512 characters from each end, the size and
 an `output_id`. Expand the row to see the captured text and the same ID.
 This works even with automatic compaction off.
+
+For Qwen4 Q4, a long numbered `read_file` without a requested range can show
+up to 1,024 characters of complete lines around the first hit in that file
+from the latest `search_files` call. Drove checks the path, source line
+number and text against the captured read. Relative, absolute and `~`
+spellings of the same path match. A missing or changed hit, a
+truncated capture or an intervening edit or shell call restores the usual
+split preview. This uses only results from the current turn. It adds no
+file access and keeps the same `output_id` for the full capture. If the file
+continues past the captured lines, the preview also keeps the next `start_line`.
+
+Drove recognizes model names such as `qwen4-q4` and
+`dealignai/Qwen4-35B-A3B-Q4_K_M.gguf`. To override detection, set
+`DROVE_FOCUSED_READ_MODELS` to an exact, comma-separated list of endpoint
+model names. For example, run `DROVE_FOCUSED_READ_MODELS=local drove chat local`
+for a custom alias or `DROVE_FOCUSED_READ_MODELS= drove chat qwen4-q4`
+to disable focused previews.
 
 The model can use `read_tool_output` to select just what it needs. For
 example, after a long build, ask it to find `FAILED` in the previous output
@@ -241,7 +263,9 @@ outside the workspace requires the usual read approval.
 ### File reads and verification
 
 `read_file` returns up to 200 numbered lines by default and accepts inclusive,
-1-based `start_line` and `end_line` ranges. It reports the file's line count
+1-based `start_line` and `end_line` ranges. Continuation hints give the
+next `start_line`. Older calls using zero-based `offset` and a line count
+(`limit`) still work. It reports the file's line count
 even for empty files and reads that reach the end. A trailing `+` marks a
 lower bound when the scan reaches 100,000 additional lines. Omit the line
 numbers and count footer from `edit_file` replacements.
@@ -255,10 +279,37 @@ Both edit tools check Python, JSON and TOML syntax. When the model tries to
 finish, Drove checks edited files again.
 It sends at most one follow-up per turn, prioritizing syntax errors. If edits
 have no subsequent recognized check, it asks the model to run a focused check
-or explain what remains unverified. If the last check covering those edits failed or
-was inconclusive, it asks the model to diagnose it or report what is unresolved.
-Checks in a turn without detected edits send no reminder.
-This reminder does not grant permission to execute commands.
+or explain what remains unverified. After edits, Drove warns about unresolved
+checks even if another check passed. For example, a passing `ruff check .`
+leaves a failed `pytest -q` unresolved. A new edit makes earlier results stale.
+
+A check clears when it passes in the same directory:
+
+- Spacing, comments and output redirections don't matter. A passing `pytest -q`
+  clears an inconclusive `pytest -q 2>&1 | tail -20`.
+- It can pass as part of commands joined only by `&&`, such as
+  `ruff check . && pytest -q`, unless a later command there may change files.
+- Setup that runs before the check, such as `. .venv/bin/activate` or
+  `export CI=1`, has to match. Interactive shell reuse is tracked separately.
+- A pass while `git stash` has set your edits aside doesn't count.
+- A wider `pytest` run also clears earlier runs of part of it. It can be the full
+  suite, one folder or one file. Both must start pytest the same way
+  (`uv run pytest` is not `pytest`). The wider run can use `-x` and output
+  options such as `-q`. The earlier one can also use `-k`, `-s` and `--maxfail`.
+  It stays unresolved if the wider run might skip its tests, for example
+  because of `testpaths`, `--ignore` or a nested pytest configuration.
+- A check in a loop, or after an `if`, `case` or `||` that may change the
+  directory or environment, can't be matched. It stays unresolved for that turn.
+
+The reminder lists up to five unresolved checks for the model, failures first,
+and where to rerun them when that isn't the working directory. It cuts long
+commands short and writes multi-line commands as JSON strings.
+The terminal shows how many checks failed or were inconclusive after the
+reply, without the commands.
+
+Checks in a turn without detected edits send no reminder. Drove skips the
+shell reminder when shell access is unavailable. A reminder grants no
+permissions and never reruns a command itself.
 
 With snapshots enabled, the TUI, ACP and headless chat also compare file
 metadata before and after foreground shell commands to detect edits. This uses
@@ -270,6 +321,13 @@ Set `chat_ruff_check = true` to include Ruff diagnostics for Python when Ruff is
 supports regex matches with surrounding lines and respects Git ignore rules.
 For batches of files, Drove can use ripgrep (`rg`) to find candidates. Python
 handles unsupported patterns and formats the matches.
+
+To try function ranges, start chat with `DROVE_PYTHON_RANGES=1 drove chat`.
+For a search hit on a Python function definition, Drove adds a suggested
+`read_file` range from the definition through its last line. This experiment
+is off by default. It parses only matching, readable `.py` and `.pyi` search
+inputs within the existing 1 MiB search limit. An unparseable file keeps
+its ordinary matches. Reading the range still requires the usual permission.
 
 ## Background commands
 
@@ -446,20 +504,38 @@ early, Drove discards those pending calls. A final `[DONE]` marker cannot
 override an earlier error. See [context overflow recovery](./chat-controls.md#automatic-compaction)
 for when Drove retries a request.
 
+After two consecutive `search_files` calls with no matches, Drove suggests
+searching for the exact identifier in the request or listing files and
+reading a small range, such as lines 1–24. It warns against rewriting a
+file from a preview. The hint appears once per streak and at most once per
+model response. Drove keeps the original results and never broadens the
+search on its own. The usual read limit and approvals still apply.
+
+The repetition guard can block a call before it runs, for example after two
+failures with the same arguments. If three consecutive model responses each
+request only calls blocked by that guard, Drove pauses the turn. A response
+with even one other call resets that count. Ordinary tool errors, approval
+denials and busy background slots do not themselves count as guard blocks.
+The pause is an incomplete run. Send a new message to continue with a fresh
+guard. The terminal holds queued messages until you select **▸ resume queued**.
+
 During a user turn, Drove remembers file reads across automatic compaction and
 shell commands. Each read still checks permissions and runs again. Drove keeps
 the captured result in the session. When an earlier read of the same path,
-line range and numbering mode returned the same text and is still visible,
+line range, numbering mode and preview focus returned the same text and is still visible,
 prompts and summaries can replace a repeat with a short reference. If that
 copy disappears, the next matching read supplies the text or its preview again.
 
-Eight unchanged reads in the last 20 tool calls trigger a reminder. At 12,
+Eight unchanged reads in the last 20 tool calls trigger a reminder. Calls
+blocked by the repetition guard don't count toward the 20. At 12,
 the model gets a recovery checkpoint with recent file ranges and the window
 resets. Each model response can trigger at most one checkpoint, even when it
 requests many reads. A successful file edit or write, or 20 calls without
 duplicate reads, resets the stall count even within that response.
 The third stalled response pauses the turn. Chat holds any queued messages
 until you select **▸ resume queued**. The next turn starts with a fresh window.
+An `explore_codebase` subagent can't be resumed, so either pause makes it
+summarize what it found instead. If it has nothing to report, the call fails.
 
 Saved assistant messages keep local `progress` data out of model requests.
 When the endpoint reports usage, final answers and tool calls both retain
@@ -468,14 +544,23 @@ prompt and generation times in milliseconds, generated tokens and the split
 between processed and cached prompt tokens when available. `request_ms` measures
 elapsed time for the reply, including any context overflow recovery.
 
-In tool-using turns, call, duplicate and recovery counts are cumulative within
-the turn. Batch size is per response. The latest recognized check can be
-`not_run`, `unverified`, `passed`, `failed` or `inconclusive`. Drove reports
+In tool-using turns, call, duplicate, recovery and `blocked_calls` counts are
+cumulative within the turn. Only repetition guard rejections increment
+`blocked_calls`. Batch size is per response. The turn's `verification` starts at
+`not_run` and becomes `unverified` after a detected edit. After a check,
+`failed` takes precedence over `inconclusive`, then `passed`. The final
+response records any `unresolved_checks` with tool call `id`, `outcome` and
+`stale` (the edit has changed since that check). A command that runs several
+checks adds an entry for each, all with the same `id`. Drove reports
 timeouts, pipelines and compound shell commands as `inconclusive` because
 the final status may come from a different command. Commands joined only by
 `&&` count as `passed` when they all succeed and `inconclusive` otherwise.
-Run the check on its own to record its exit status. A passing check alone does not establish that the
-user's task succeeded.
+An inconclusive result never replaces an earlier `failed` one.
+Run the check on its own to record its exit status. To save its output, use
+`pytest > log 2>&1`: some systems' `sh` runs `pytest &> log` in the background,
+so that counts as `inconclusive`. If the check never starts, for example because
+the command, module or test file doesn't exist, the status stays unchanged.
+A passing check alone does not establish that the user's task succeeded.
 
 To examine historical sessions from the source checkout, run
 `uv run python scripts/replay_progress.py path/to/session.json`. The script
@@ -484,5 +569,6 @@ commands. Results are matched within each assistant response. Replay counts
 missing or ambiguous results and calls without run metadata under `missing`.
 This includes older sessions where different compactions archived the same
 call ID without an output fingerprint. Use full-output traces for comparisons
-because older sessions may contain abbreviated results. Replay cannot predict
-how a live model will respond.
+because older sessions may contain abbreviated results. Replay reads relative
+paths from the session's original directory, so counts can differ if you
+resumed the session elsewhere. Replay cannot predict how a live model will respond.

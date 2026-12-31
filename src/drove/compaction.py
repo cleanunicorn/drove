@@ -169,13 +169,33 @@ def outgoing_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             last_user = index
     outgoing = []
     visible: set[str] = set()
+    todo_ids: set[str] = set()
     for index, msg in enumerate(messages):
         item = outgoing_message(msg, keep_thinking=last_user >= 0 and index > last_user)
         if msg.get("role") == "user" and not msg.get("automated_check"):
             visible.clear()
-        if msg.get("role") == "tool":
+        if msg.get("role") != "tool":
+            # IDs can be reused by the next batch. Only shorten a successful result
+            # paired with its complete arguments in this request, never in summaries.
+            todo_ids.clear()
+            for call in item.get("tool_calls") or ():
+                if not isinstance(call, dict) or not isinstance(call.get("id"), str):
+                    continue
+                fn = call.get("function")
+                if isinstance(fn, dict) and fn.get("name") == "todo_write":
+                    # outgoing_message replaces malformed arguments with {}.
+                    if isinstance(json.loads(fn["arguments"]).get("todos"), list):
+                        todo_ids.add(call["id"])
+        else:
+            raw = msg.get("content")
+            if (
+                msg.get("tool_call_id") in todo_ids
+                and isinstance(raw, str)
+                and raw.startswith("Todo list updated (")
+            ):
+                msg = {**msg, "content": raw.partition("\n")[0]}
             content = _prompt_result(msg, visible)
-            if content != msg.get("content"):
+            if content != item.get("content"):
                 item = {**item, "content": content}
         outgoing.append(item)
     return outgoing
@@ -196,7 +216,7 @@ def _prompt_result(
             content = "[Unchanged. See prior read_file result or request a narrower range.]"
         else:
             visible.add(key)
-    content = preview_output(content)
+    content = preview_output(content, focus_line=progress.get("focus_line"))
     if preview is not None:
         content = _clip(content, preview, tail=TOOL_RESULT_TAIL)
     return content + notice
@@ -352,8 +372,23 @@ def pending_tokens(history: list[dict[str, Any]]) -> int:
     if any(m.get("progress", {}).get("repeat_read") for m in pending_messages):
         # This already applies previews, references and checkpoint notices.
         pending = sum(len(m["content"]) for m in outgoing_messages(history)[start:])
+    elif start and any(
+        content_text(m.get("content")).startswith("Todo list updated (")
+        or m.get("progress", {}).get("notice")
+        for m in pending_messages
+    ):
+        # The preceding assistant call identifies checklist acknowledgements.
+        pending = sum(len(m["content"]) for m in outgoing_messages(history[start - 1 :])[1:])
     else:
-        pending = sum(len(preview_output(content_text(m.get("content")))) for m in pending_messages)
+        pending = sum(
+            len(
+                preview_output(
+                    content_text(m.get("content")),
+                    focus_line=m.get("progress", {}).get("focus_line"),
+                )
+            )
+            for m in pending_messages
+        )
     return pending // CHARS_PER_TOKEN
 
 
@@ -375,7 +410,7 @@ def past_threshold(used: int | None, pending: int, total: int | None, threshold:
 
 
 _LOCAL_ONLY_KEYS = frozenset(
-    {"thinking", "summary", "model", "stopped", "snapshot", "automated_check", "restated"}
+    {"thinking", "summary", "model", "stopped", "snapshot", "typed", "automated_check", RESTATED}
 )
 
 
@@ -465,12 +500,48 @@ def apply_summary(
     return Compaction([head, *kept, *history[span.stop :]], list(history[span]), summary)
 
 
+def _result_calls(history: list[dict[str, Any]]) -> dict[int, tuple[str, str]]:
+    """Map each tool result's index to the name and arguments of its call.
+
+    IDs can be reused by a later batch, so match only within the same batch.
+    """
+    found: dict[int, tuple[str, str]] = {}
+    calls: dict[str, tuple[str, str]] = {}
+    for index, message in enumerate(history):
+        if message.get("role") == "tool":
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str) and call_id in calls:
+                found[index] = calls[call_id]
+            continue
+        calls.clear()
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or ():
+            if isinstance(call, dict) and isinstance(call.get("id"), str):
+                fn = call.get("function", {})
+                if isinstance(fn, dict):
+                    calls[call["id"]] = (str(fn.get("name", "")), str(fn.get("arguments", "")))
+    return found
+
+
+def _is_short_todo(call: tuple[str, str] | None, content: str) -> bool:
+    """Whether requests already carry this result as one line, shorter than any stub."""
+    return (
+        call is not None
+        and call[0] == "todo_write"
+        and content.startswith("Todo list updated (")
+        and _valid_arguments(call[1])
+        and isinstance(json.loads(call[1]).get("todos"), list)
+    )
+
+
 def drop_tool_outputs(
     history: list[dict[str, Any]], keep_results: int = KEEP_TOOL_RESULTS
 ) -> Compaction:
     """Stub every tool result except the latest *keep_results*; archive the originals."""
     tools = [i for i, message in enumerate(history) if message.get("role") == "tool"]
     older = tools[: max(len(tools) - keep_results, 0)]
+    calls = _result_calls(history)
     rewritten = list(history)
     archived: list[dict[str, Any]] = []
     for index in older:
@@ -480,6 +551,7 @@ def drop_tool_outputs(
             isinstance(content, str)
             and not is_masked_tool_output(content)
             and len(content) > len(TOOL_OUTPUT_DROPPED)
+            and not _is_short_todo(calls.get(index), content)
         ):
             archived.append(message)
             rewritten[index] = _masked(message, TOOL_OUTPUT_DROPPED)
@@ -557,23 +629,9 @@ def mask_old_observations(
     rewritten = list(history)
     archived: list[dict[str, Any]] = []
     chars_saved = 0
-    calls_by_id: dict[str, tuple[str, str]] = {}
-    for index, message in enumerate(history):
-        if not older or index > older[-1]:
-            break
-        if message.get("role") != "tool":
-            calls_by_id.clear()
-        if message.get("role") == "assistant":
-            for call in message.get("tool_calls", []):
-                if isinstance(call, dict) and isinstance(call.get("id"), str):
-                    fn = call.get("function", {})
-                    if isinstance(fn, dict):
-                        calls_by_id[call["id"]] = (
-                            str(fn.get("name", "")),
-                            str(fn.get("arguments", "")),
-                        )
-        if message.get("role") != "tool":
-            continue
+    calls = _result_calls(history)
+    for index in older:
+        message = history[index]
         content = message.get("content")
         if (
             not isinstance(content, str)
@@ -581,16 +639,17 @@ def mask_old_observations(
             or len(content) < min_chars
         ):
             continue
-        call_id = message.get("tool_call_id")
-        stub = _observation_breadcrumb(
-            calls_by_id.get(call_id) if isinstance(call_id, str) else None,
-            content,
-        )
+        call = calls.get(index)
+        if _is_short_todo(call, content):
+            continue
+        stub = _observation_breadcrumb(call, content)
         if len(stub) >= len(content):
             continue
         archived.append(message)
         rewritten[index] = _masked(message, stub)
-        chars_saved += len(preview_output(content)) - len(stub)
+        chars_saved += len(
+            preview_output(content, focus_line=message.get("progress", {}).get("focus_line"))
+        ) - len(stub)
     if archived and any(history[i].get("progress", {}).get("repeat_read") for i in tools):
         # Masking the first copy may expand a later reference back to full text.
         def tool_chars(messages: list[dict[str, Any]]) -> int:

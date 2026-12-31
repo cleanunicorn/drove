@@ -341,6 +341,14 @@ server.run()
         await c.prompt(sid)
         assert not any(t["function"]["name"].startswith("mcp__") for t in requests[3]["tools"])
         assert "Plan mode is active" in requests[4]["messages"][-1]["content"]
+        blocked = {"shell_execute", "edit_file", "write_file"}
+        assert not blocked & {t["function"]["name"] for t in requests[3]["tools"]}
+        await slash(c, sid, "/plan off")
+        replies.append({"content": "ready"})
+        await c.prompt(sid)
+        assert blocked | {"mcp__other__echo"} <= {
+            t["function"]["name"] for t in requests[5]["tools"]
+        }
         await c.request("session/close", sessionId=sid)
 
 
@@ -646,6 +654,24 @@ async def test_acp_plan_slash_command_blocks_writes_until_disabled(tmp_path, end
         assert (tmp_path / "out.txt").read_text() == "hello"
 
 
+async def test_acp_stops_a_repeat_loop_and_resets_the_guard_on_next_prompt(tmp_path, endpoint):
+    replies, requests = endpoint
+    replies.extend(call("list_files") for _ in range(7))
+    replies.append({"content": "Recovered"})
+    async with agent(tmp_path) as c:
+        sid = (await c.request("session/new", cwd=str(tmp_path)))["sessionId"]
+        assert await c.prompt(sid) == {"stopReason": "end_turn"}
+        assert len(requests) == 6
+        assert any(
+            "blocked repeat" in update["content"]["text"]
+            for update in c.updates
+            if update["sessionUpdate"] == "agent_message_chunk"
+        )
+        await c.prompt(sid)
+        assert "Loop detected" not in requests[-1]["messages"][-1]["content"]
+        assert not replies
+
+
 async def test_acp_shell_edit_requests_verification(tmp_path, endpoint):
     replies, requests = endpoint
     workspace = tmp_path / "workspace"
@@ -663,6 +689,40 @@ async def test_acp_shell_edit_requests_verification(tmp_path, endpoint):
         assert (workspace / "note.txt").read_text() == "edited\n"
         assert len(requests) == 3
         assert requests[-1]["messages"][-1]["content"].startswith("[Verification]")
+
+
+async def test_acp_reports_an_unresolved_check_once_after_the_reply(
+    tmp_path, endpoint, monkeypatch
+):
+    path = os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"]))
+    monkeypatch.setenv("PATH", path)  # Some systems have no bare `python`.
+    replies, requests = endpoint
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "test_bad.py").write_text("raise SystemExit(1)\n")
+    (workspace / "test_good.py").write_text("")
+    replies.extend(
+        [
+            call("write_file", path="app.py", content="x = 1\n"),
+            call("shell_execute", command="python test_bad.py"),
+            call("shell_execute", command="python test_good.py"),
+            {"content": "Finished"},
+            {"content": "Still failing"},
+        ]
+    )
+    async with agent(tmp_path, "--dangerously-skip-permissions") as c:
+        sid = (await c.request("session/new", cwd=str(workspace)))["sessionId"]
+        assert await c.prompt(sid) == {"stopReason": "end_turn"}
+        assert not replies
+        reminder = requests[-1]["messages"][-1]["content"]
+        assert "- failed: python test_bad.py" in reminder and "test_good" not in reminder
+        text = "".join(
+            update["content"]["text"]
+            for update in c.updates
+            if update["sessionUpdate"] == "agent_message_chunk"
+        )
+        assert text.count("Unresolved checks:") == 1
+        assert text.endswith("Still failing\n\nUnresolved checks: 1 failed, 0 inconclusive.")
 
 
 def test_acp_tool_emits_diffs_for_multi_edit(tmp_path: Path) -> None:

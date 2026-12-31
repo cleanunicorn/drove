@@ -11,16 +11,8 @@ from typing import Any
 import httpx
 
 from drove.chat_http import chat_http_options
-from drove.compaction import RESTATED, outgoing_messages
+from drove.compaction import outgoing_payload_messages
 from drove.tools import TOOL_DEFINITIONS
-
-# UI-only metadata recorded on saved messages (assistant model/stopped/thinking, user
-# file snapshot id, the restated mark on a user message carried past a mid-turn
-# summary); never forwarded to the endpoint. Active-turn thinking is mapped to
-# reasoning_content and a compaction summary is joined into content by outgoing_messages().
-_LOCAL_MESSAGE_KEYS = frozenset(
-    {"stopped", "model", "summary", "snapshot", "typed", "thinking", "automated_check", RESTATED}
-)
 
 
 class ContextOverflowError(RuntimeError):
@@ -188,10 +180,7 @@ async def stream_chat_events(
     """
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [
-            {k: v for k, v in msg.items() if k not in _LOCAL_MESSAGE_KEYS}
-            for msg in outgoing_messages(messages)
-        ],
+        "messages": outgoing_payload_messages(messages),
         "stream": True,
         "stream_options": {"include_usage": True},
     }

@@ -329,7 +329,8 @@ to reduce what goes into the next request.
   when usage was reported.
 - `/compact tools` keeps the two latest tool results intact. It replaces
   older results with placeholders when that shortens them, skipping results
-  already masked. It keeps the other messages and makes no model request.
+  already masked and [checklist updates already sent as one line](./chat-tools.md#what-the-model-receives).
+  It keeps the other messages and makes no model request.
 
 Before replacing history, Drove waits for the server to confirm that the
 summary finished. It rejects a partial summary if the stream ends early,

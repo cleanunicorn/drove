@@ -1177,7 +1177,7 @@ def test_session_tool_stats_and_plan_survive_compaction():
 
 
 def test_session_plan_survives_tools_compaction():
-    from drove.compaction import drop_tool_outputs
+    from drove.compaction import TOOL_OUTPUT_DROPPED, drop_tool_outputs
     from drove.sessions import PlanItem, session_plan
 
     todos = [
@@ -1210,9 +1210,11 @@ def test_session_plan_survives_tools_compaction():
             },
         ]
     )
-    compacted = drop_tool_outputs(session.messages, keep_results=0)
-    assert compacted.archived
-    session.messages = compacted.history
-    session.record_compaction("tools", compacted.archived, None)
+    # Requests already shorten the result, so there is nothing to drop.
+    assert not drop_tool_outputs(session.messages, keep_results=0).archived
+    # Sessions saved by older versions can still hold the stub.
+    original = session.messages[-1]
+    session.messages[-1] = {**original, "content": TOOL_OUTPUT_DROPPED}
+    session.record_compaction("tools", [original], None)
     assert session_plan(session)[-1] == PlanItem("Ship it", "in_progress")
     assert len(session_plan(session)) == 5

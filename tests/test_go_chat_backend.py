@@ -1054,7 +1054,13 @@ async def test_terminal_requires_capable_client_and_writable_mode(running, plan,
     stream = tool_then_reply(requests, "shell_execute", args)
     async with running(stream=stream, plan_mode=plan, skip_permissions=True) as chat:
         chat.shell.supported = plan
-        assert "tools" not in chat._chat_request_options("demo")
+        options = chat._chat_request_options("demo")
+        if plan:
+            names = {t["function"]["name"] for t in options["tools"]}
+            assert "read_file" in names
+            assert not names & {"shell_execute", "write_file", "edit_file"}
+        else:
+            assert "tools" not in options
         for text in ("/shell", "please run"):
             frame = await submit(chat, text)
             assert all(e["Kind"] != "terminal-start" for e in frame["Events"])

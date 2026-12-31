@@ -163,6 +163,8 @@ async def run_headless(
             status, code, message = "error", EXIT_ERROR, f"Could not save the session: {exc}"
     if message is not None:
         out.note(message)
+    if (code == EXIT_OK or agent.paused) and (warning := agent.verification.warning()):
+        out.note(warning)
     if code == EXIT_OK:
         out.reply(agent.reply)
     await out.event(
@@ -171,6 +173,8 @@ async def run_headless(
         reply=agent.reply,
         session_id=agent.session.id,
         usage=agent.usage,
+        verification=agent.verification.outcome,
+        unresolved_checks=agent.verification.unresolved(),
         error=message if status == "error" else None,
         exit_code=code,
     )

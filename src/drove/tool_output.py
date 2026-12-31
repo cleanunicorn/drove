@@ -23,10 +23,34 @@ def output_id(content: str) -> str:
     return output_key(content)[:16]
 
 
-def preview_output(content: str) -> str:
-    """Show both ends, including final diagnostics, without changing the saved result."""
+def preview_output(content: str, *, focus_line: int | None = None) -> str:
+    """Keep both ends for diagnostics, or whole numbered lines around a search hit."""
     if len(content) <= INLINE_CHARS:
         return content
+    if type(focus_line) is int and 1 <= focus_line <= len(content):
+        # Only default numbered reads have a focus. Give the hit and its
+        # following lines most of the budget, with up to two lines of context.
+        rows = content.split("\n")
+        hit = focus_line - 1
+        if hit < len(rows) and rows[hit].startswith(f"{focus_line}| "):
+            start = max(0, hit - 2)
+            if len("\n".join(rows[start:hit])) > 200:
+                start = hit
+            end = start
+            remaining = 2 * _PREVIEW_END
+            while end < len(rows) and len(rows[end]) <= remaining:
+                remaining -= len(rows[end]) + 1
+                end += 1
+            if end > hit:
+                prefix = "…\n" if start else ""
+                excerpt = "\n".join(rows[start:end])
+                # Lines past the capture are not searchable in the saved output.
+                if end < len(rows) and rows[-1].startswith("[more lines: "):
+                    excerpt += f"\n…\n{rows[-1]}"
+                return (
+                    f"{prefix}{excerpt}\n[File preview. Use read_tool_output with "
+                    f"output_id={output_id(content)} and query or start_line/end_line for more.]"
+                )
     lines = content.count("\n") + int(not content.endswith("\n"))
     line_count = "1 line" if lines == 1 else f"{lines} lines"
     truncated = ", capture truncated" if TRUNCATION_NOTICE in content else ""

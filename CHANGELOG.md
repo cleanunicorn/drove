@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added six [coding benchmark tasks](docs/commands/chat.md#coding-benchmark)
+  covering multi-file fixes, similar search matches, diagnosis and verification
+  after a failure, with separate results for cold and warm prompt caches.
+- Added [optional Python function ranges](docs/commands/chat-tools.md#file-reads-and-verification)
+  to search results and [coding benchmark reports](docs/commands/chat.md#coding-benchmark)
+  for solve rate, time per solve and model usage.
+- Added a [coding harness proposal](docs/proposals/2026-12-31-coding-harness.md)
+  with measurements of file reads, redundant context and tools that could
+  be omitted, plus a way to compare task success and speed on local models.
+- Added `verification` and `unresolved_checks` to [headless JSON results](docs/commands/chat.md#json-events).
+- Added [search guidance](docs/commands/chat-tools.md#tool-progress-and-recovery)
+  after two consecutive empty searches.
+
+### Changed
+
+- Focused [Qwen4 Q4 file previews](docs/commands/chat-tools.md#what-the-model-receives)
+  on the first matching search result so more of the relevant code fits in one read.
+- Reduced [chat](docs/commands/chat.md) and [ACP](docs/commands/acp.md)
+  prompt size by omitting unavailable tools, using one-based file ranges
+  and shortening duplicate checklist results.
+- Listed the commands to rerun in [verification reminders](docs/commands/chat-tools.md#file-reads-and-verification)
+  sent to the model.
+
+### Fixed
+
+- Paused [stuck turns](docs/commands/chat-tools.md#tool-progress-and-recovery)
+  after three replies containing only blocked repeat calls, or when blocked
+  calls alternate with repeated unchanged reads.
+- Kept failed and inconclusive checks visible after an unrelated check
+  passed. A check [clears when it passes](docs/commands/chat-tools.md#file-reads-and-verification)
+  on its own, in a chain of `&&` commands or in a wider `pytest` run.
+- Stopped counting `pytest &> log` as [a passing check](docs/commands/chat-tools.md#tool-progress-and-recovery),
+  because some systems' `sh` runs it in the background. Checks that never
+  start no longer count either.
+- Returned the findings of an `explore_codebase` subagent that got
+  [stuck repeating calls](docs/commands/chat-tools.md#tool-progress-and-recovery).
+- Excluded local draft copies from chat compaction estimates.
+
 ## v0.65.0 (2026-12-30)
 
 ### Changed

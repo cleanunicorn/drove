@@ -383,25 +383,15 @@ class _ChatCommand(TyperCommand):
             if arg == "--":
                 out.extend(args[i:])
                 break
-            if arg in value_opts:
-                out.append(arg)
-                if i + 1 < len(args):
-                    out.append(args[i + 1])
-                    i += 2
-                else:
-                    i += 1
-                continue
-            if arg in ("--resume", "-r"):
-                out.append(arg)
-                if i + 1 >= len(args) or args[i + 1].startswith("-"):
-                    out.append(_RESUME_LATEST)
-                    i += 1
-                else:
-                    out.append(args[i + 1])
-                    i += 2
-                continue
             out.append(arg)
             i += 1
+            resume = arg in ("--resume", "-r")
+            if resume and (i == len(args) or args[i].startswith("-")):
+                out.append(_RESUME_LATEST)
+            elif (resume or arg in value_opts) and i < len(args):
+                # Consume the value intact, even when it looks like a resume flag.
+                out.append(args[i])
+                i += 1
         return super().parse_args(ctx, out)
 
 
@@ -577,16 +567,11 @@ def chat(
             next_step="Use --continue for this directory's chat, or --resume for a saved session.",
         )
         raise typer.Exit(2)
-    if continue_ and system is not None:
+    if system is not None and (continue_ or resume_requested):
+        action = "continue" if continue_ else "resume"
         error(
-            "--system cannot be combined with --continue; the saved system prompt is preserved.",
-            next_step="Omit --system to continue, or omit --continue to start a new conversation.",
-        )
-        raise typer.Exit(2)
-    if resume_requested and system is not None:
-        error(
-            "--system cannot be combined with --resume; the saved system prompt is preserved.",
-            next_step="Omit --system to resume, or omit --resume to start a new conversation.",
+            f"--system cannot be combined with --{action}; the saved system prompt is preserved.",
+            next_step=f"Omit --system to {action}, or omit --{action} to start a new conversation.",
         )
         raise typer.Exit(2)
     if json_output and task is None:

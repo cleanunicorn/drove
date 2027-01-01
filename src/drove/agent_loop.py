@@ -179,6 +179,26 @@ def _origin_approver(run: AgentRun, out: Output) -> OriginApproval:
     return approve
 
 
+async def _run_parallel(
+    batch: list[tuple[int, Call]],
+    execute: Callable[[int, Call], Awaitable[tuple[str, str]]],
+) -> list[tuple[str, str] | BaseException]:
+    """Drain every read on cancellation so completed results stay in model order."""
+
+    async def run(index: int, call: Call) -> tuple[str, str]:
+        return await execute(index, call)
+
+    tasks = [asyncio.create_task(run(index, call)) for index, call in batch]
+    pending = asyncio.gather(*tasks, return_exceptions=True)
+    while True:
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+
+
 class AgentLoop:
     def __init__(
         self,
@@ -968,23 +988,15 @@ class AgentLoop:
                     and state.history[-1].get("role") == "tool"
                 ):
                     empty_retried = True
-                    state.history.append(
-                        {
-                            "role": "user",
-                            "content": _EMPTY_REPLY_NUDGE,
-                            "automated_check": True,
-                            RESTATED: True,
-                        }
-                    )
-                    await advance()
-                    continue
-                commit()
-                if nudged:
-                    return
-                reminder = await state.verification.reminder(can_run_shell=can_run_shell)
-                if not reminder:
-                    return
-                nudged = True
+                    reminder: str | None = _EMPTY_REPLY_NUDGE
+                else:
+                    commit()
+                    if nudged:
+                        return
+                    reminder = await state.verification.reminder(can_run_shell=can_run_shell)
+                    if not reminder:
+                        return
+                    nudged = True
                 state.history.append(
                     {
                         "role": "user",
@@ -1055,28 +1067,12 @@ class AgentLoop:
                     if len(batch) == 1:
                         index, call = batch[0]
                         append_result(call, *await execute(index, call))
-                        if stopped():
-                            raise asyncio.CancelledError
                     else:
                         batches += 1
                         if batched is not None:
                             batched(batches, [index for index, _ in batch])
 
-                        async def _run_call(index: int, call: Call) -> tuple[str, str]:
-                            return await execute(index, call)
-
-                        tasks: list[asyncio.Task[tuple[str, str]]] = [
-                            asyncio.create_task(_run_call(index, call)) for index, call in batch
-                        ]
-                        pending = asyncio.gather(*tasks, return_exceptions=True)
-                        while True:
-                            try:
-                                outcomes = await asyncio.shield(pending)
-                                break
-                            except asyncio.CancelledError:
-                                for task in tasks:
-                                    if not task.done():
-                                        task.cancel()
+                        outcomes = await _run_parallel(batch, execute)
                         first_error: BaseException | None = None
                         for (_, call), outcome in zip(batch, outcomes, strict=True):
                             if isinstance(outcome, BaseException):
@@ -1087,8 +1083,8 @@ class AgentLoop:
                             append_result(call, *outcome, group=batches)
                         if first_error is not None:
                             raise first_error
-                        if stopped():
-                            raise asyncio.CancelledError
+                    if stopped():
+                        raise asyncio.CancelledError
                 # Count responses, not individual calls. Even a large batch of
                 # duplicates gives the model a chance to act on the feedback.
                 if progress.blocked_calls - blocked_before == len(ordered):

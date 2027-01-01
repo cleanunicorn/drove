@@ -1210,44 +1210,22 @@ def _sweep_moe(run: _BenchmarkRun) -> None:
                 cand.pop(k, None)
         return cand
 
-    trials: list[BenchTrial] = []
+    sweep = _ScoredSweep(run, "moe")
     ordered = [base_cut, *(c for c in reversed(cutoffs) if c != base_cut)]
-    winner_idx = 0
-    best_cut = base_cut
+    for cut in ordered:
+        res = sweep.compare(_cfg_for_cut(cut), {"n_cpu_moe": cut}, f"n_cpu_moe={cut}")
+        if res.error is not None:
+            if len(sweep.trials) == 1:
+                run.skip_sweep(sweep.best)
+                return
+            if not res.stopped_early and cut < base_cut:
+                # Fewer CPU-offloaded blocks require more VRAM; smaller cutoffs will also OOM.
+                break
 
-    for idx, cut in enumerate(ordered):
-        res = run.server_point(_cfg_for_cut(cut), beat=trials[winner_idx] if trials else None)
-        sc = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
-        trials.append(
-            BenchTrial(
-                stage="moe",
-                runner="llama-server",
-                label=f"n_cpu_moe={cut}",
-                params={"n_cpu_moe": cut},
-                pp_tps=res.pp_tps,
-                tg_tps=res.tg_tps,
-                score=sc,
-                is_baseline=(idx == 0),
-                error=res.error,
-                prompt_n=res.prompt_n,
-                predicted_n=res.predicted_n,
-                stopped_early=res.stopped_early,
-                samples=res.samples,
-            )
-        )
-        if idx == 0 and res.error is not None:
-            run.skip_sweep(trials[0])
-            return
-        if res.error is not None and not res.stopped_early and cut < base_cut:
-            # Fewer CPU-offloaded blocks require more VRAM; smaller cutoffs will also OOM.
-            break
-        if sc > trials[winner_idx].score * (1.0 + MIN_RELATIVE_GAIN):
-            winner_idx = len(trials) - 1
-            best_cut = cut
-
-    if len(trials) <= 1:
+    if len(sweep.trials) <= 1:
         return
-    win_t = trials[winner_idx]
+    win_t = sweep.best
+    best_cut = win_t.params["n_cpu_moe"]
     updates: dict[str, Any] = {}
     if best_cut != base_cut:
         if best_cut >= all_cut and run.caps.cpu_moe:
@@ -1271,7 +1249,7 @@ def _sweep_moe(run: _BenchmarkRun) -> None:
                 f"llama-server: offload {best_cut} MoE block(s) "
                 f"({win_t.pp_tps:.1f} pp / {win_t.tg_tps:.1f} tg tok/s)"
             )
-    run.record_stage(trials, win_t, updates)
+    run.record_stage(sweep.trials, win_t, updates)
 
 
 def _sweep_load(run: _BenchmarkRun) -> None:
@@ -1312,64 +1290,25 @@ def _sweep_load(run: _BenchmarkRun) -> None:
         return
     run.notify(f"Benchmarking load/lazy/repack modes ({len(combos)} combinations) ...")
 
-    base_combo = (cur_lm, cur_lzm, cur_repack)
-    trials: list[BenchTrial] = []
-    winner_idx = 0
-    best_combo = base_combo
-
-    for idx, combo in enumerate(combos):
+    sweep = _ScoredSweep(run, "load")
+    for lm, lazy, repack in combos:
         cand = dict(run.working)
-        if combo[0] != "auto" or "load_mode" in run.working:
-            cand["load_mode"] = combo[0]
-        if combo[1] != "auto" or "lazy_mode" in run.working:
-            cand["lazy_mode"] = combo[1]
-        if combo[2] is False or "repack" in run.working:
-            cand["repack"] = combo[2]
-        res = run.server_point(cand, beat=trials[winner_idx] if trials else None)
-        sc = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
-        trials.append(
-            BenchTrial(
-                stage="load",
-                runner="llama-server",
-                label=f"load_mode={combo[0]}, lazy_mode={combo[1]}, repack={combo[2]}",
-                params={"load_mode": combo[0], "lazy_mode": combo[1], "repack": combo[2]},
-                pp_tps=res.pp_tps,
-                tg_tps=res.tg_tps,
-                score=sc,
-                is_baseline=(idx == 0),
-                error=res.error,
-                prompt_n=res.prompt_n,
-                predicted_n=res.predicted_n,
-                stopped_early=res.stopped_early,
-                samples=res.samples,
-            )
+        if lm != "auto" or "load_mode" in run.working:
+            cand["load_mode"] = lm
+        if lazy != "auto" or "lazy_mode" in run.working:
+            cand["lazy_mode"] = lazy
+        if not repack or "repack" in run.working:
+            cand["repack"] = repack
+        res = sweep.compare(
+            cand,
+            {"load_mode": lm, "lazy_mode": lazy, "repack": repack},
+            f"load_mode={lm}, lazy_mode={lazy}, repack={repack}",
         )
-        if idx == 0 and res.error is not None:
-            run.skip_sweep(trials[0])
+        if len(sweep.trials) == 1 and res.error is not None:
+            run.skip_sweep(sweep.best)
             return
-        if sc > trials[winner_idx].score * (1.0 + MIN_RELATIVE_GAIN):
-            winner_idx = idx
-            best_combo = combo
 
-    win_t = trials[winner_idx]
-    updates: dict[str, Any] = {}
-    if best_combo[0] != base_combo[0] and "load_mode" not in run.locked:
-        updates["load_mode"] = best_combo[0]
-        run.working["load_mode"] = best_combo[0]
-        run.reasons["load_mode"] = (
-            f"llama-server: load_mode={best_combo[0]} "
-            f"({win_t.pp_tps:.1f} pp / {win_t.tg_tps:.1f} tg tok/s)"
-        )
-    if best_combo[1] != base_combo[1] and "lazy_mode" not in run.locked:
-        updates["lazy_mode"] = best_combo[1]
-        run.working["lazy_mode"] = best_combo[1]
-        run.reasons["lazy_mode"] = f"llama-server: lazy_mode={best_combo[1]}"
-    if best_combo[2] != base_combo[2] and "repack" not in run.locked:
-        updates["repack"] = best_combo[2]
-        run.working["repack"] = best_combo[2]
-        run.reasons["repack"] = f"llama-server: repack={best_combo[2]}"
-
-    run.record_stage(trials, win_t, updates)
+    sweep.apply_winner(rates_for={"load_mode"})
 
 
 def _sweep_kv(run: _BenchmarkRun) -> None:
@@ -1437,68 +1376,16 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
         f"Benchmarking KV cache precision and Flash Attention ({len(candidates)} configs) ..."
     )
 
-    trials: list[BenchTrial] = []
-    winner_idx = 0
-    best_kv = base_kv
-
-    for idx, kv in enumerate(candidates):
-        if idx == 0:
-            cand = dict(run.working)
-        else:
-            cand = {
-                **run.working,
-                "cache_type_k": kv[0],
-                "cache_type_v": kv[1],
-                "flash_attn": kv[2],
-            }
-        res = run.server_point(cand, beat=trials[winner_idx] if trials else None)
-        sc = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
-        trials.append(
-            BenchTrial(
-                stage="kv",
-                runner="llama-server",
-                label=f"ctk={kv[0]}, ctv={kv[1]}, fa={kv[2]}",
-                params={"cache_type_k": kv[0], "cache_type_v": kv[1], "flash_attn": kv[2]},
-                pp_tps=res.pp_tps,
-                tg_tps=res.tg_tps,
-                score=sc,
-                is_baseline=(idx == 0),
-                error=res.error,
-                prompt_n=res.prompt_n,
-                predicted_n=res.predicted_n,
-                stopped_early=res.stopped_early,
-                samples=res.samples,
-            )
-        )
-        if idx == 0 and res.error is not None:
-            run.skip_sweep(trials[0])
+    sweep = _ScoredSweep(run, "kv")
+    for ctk, ctv, fa in candidates:
+        params = {"cache_type_k": ctk, "cache_type_v": ctv, "flash_attn": fa}
+        cand = {**run.working, **params} if sweep.trials else dict(run.working)
+        res = sweep.compare(cand, params, f"ctk={ctk}, ctv={ctv}, fa={fa}")
+        if len(sweep.trials) == 1 and res.error is not None:
+            run.skip_sweep(sweep.best)
             return
-        if sc > trials[winner_idx].score * (1.0 + MIN_RELATIVE_GAIN):
-            winner_idx = idx
-            best_kv = kv
 
-    win_t = trials[winner_idx]
-    updates: dict[str, Any] = {}
-    if best_kv[0] != base_kv[0] and "cache_type_k" not in run.locked:
-        updates["cache_type_k"] = best_kv[0]
-        run.working["cache_type_k"] = best_kv[0]
-        run.reasons["cache_type_k"] = (
-            f"llama-server: cache_type_k={best_kv[0]} "
-            f"({win_t.pp_tps:.1f} pp / {win_t.tg_tps:.1f} tg tok/s)"
-        )
-    if best_kv[1] != base_kv[1] and "cache_type_v" not in run.locked:
-        updates["cache_type_v"] = best_kv[1]
-        run.working["cache_type_v"] = best_kv[1]
-        run.reasons["cache_type_v"] = (
-            f"llama-server: cache_type_v={best_kv[1]} "
-            f"({win_t.pp_tps:.1f} pp / {win_t.tg_tps:.1f} tg tok/s)"
-        )
-    if best_kv[2] != base_kv[2] and "flash_attn" not in run.locked:
-        updates["flash_attn"] = best_kv[2]
-        run.working["flash_attn"] = best_kv[2]
-        run.reasons["flash_attn"] = f"llama-server: flash_attn={best_kv[2]}"
-
-    run.record_stage(trials, win_t, updates)
+    sweep.apply_winner(rates_for={"cache_type_k", "cache_type_v"})
 
 
 @dataclass
@@ -1507,9 +1394,58 @@ class _ScoredSweep:
 
     run: _BenchmarkRun
     stage: str
-    keys: tuple[str, ...]
+    keys: tuple[str, ...] = ()
     trials: list[BenchTrial] = field(default_factory=list)
     winner: int = 0
+
+    def _record(
+        self, res: ServerTrialResult, params: dict[str, Any], label: str, score: float
+    ) -> BenchTrial:
+        trial = BenchTrial(
+            stage=self.stage,
+            runner="llama-server",
+            params=params,
+            label=label,
+            pp_tps=res.pp_tps,
+            tg_tps=res.tg_tps,
+            score=score,
+            is_baseline=not self.trials,
+            error=res.error,
+            prompt_n=res.prompt_n,
+            predicted_n=res.predicted_n,
+            stopped_early=res.stopped_early,
+            samples=res.samples,
+        )
+        self.trials.append(trial)
+        return trial
+
+    def compare(self, cfg: dict[str, Any], params: dict[str, Any], label: str) -> ServerTrialResult:
+        """Placement, loading and KV trials must improve on the current winner."""
+        res = self.run.server_point(cfg, beat=self.best if self.trials else None)
+        score = (
+            score_throughput(res.pp_tps, res.tg_tps, self.run.workload)
+            if res.error is None
+            else 0.0
+        )
+        self._record(res, params, label, score)
+        if score > self.best.score * (1 + MIN_RELATIVE_GAIN):
+            self.winner = len(self.trials) - 1
+        return res
+
+    def apply_winner(self, *, rates_for: set[str]) -> None:
+        """Apply changes relative to the effective defaults recorded in the first trial."""
+        baseline, best = self.trials[0], self.best
+        updates = {}
+        for key, value in best.params.items():
+            if value == baseline.params[key] or key in self.run.locked:
+                continue
+            updates[key] = value
+            self.run.working[key] = value
+            reason = f"llama-server: {key}={value}"
+            if key in rates_for:
+                reason += f" ({best.pp_tps:.1f} pp / {best.tg_tps:.1f} tg tok/s)"
+            self.run.reasons[key] = reason
+        self.run.record_stage(self.trials, best, updates)
 
     def measure(self, *, full: bool = False, **changes: Any) -> BenchTrial:
         """Run one candidate. *full* keeps the rates of trials that cannot win."""
@@ -1523,22 +1459,7 @@ class _ScoredSweep:
         score = (
             score_throughput(res.pp_tps, res.tg_tps, self.run.workload) if not res.error else 0.0
         )
-        trial = BenchTrial(
-            stage=self.stage,
-            runner="llama-server",
-            params=params,
-            label=_format_params_label(params),
-            pp_tps=res.pp_tps,
-            tg_tps=res.tg_tps,
-            score=score,
-            is_baseline=not self.trials,
-            error=res.error,
-            prompt_n=res.prompt_n,
-            predicted_n=res.predicted_n,
-            stopped_early=res.stopped_early,
-            samples=res.samples,
-        )
-        self.trials.append(trial)
+        trial = self._record(res, params, _format_params_label(params), score)
         # Apply the noise threshold once against the baseline. After that, rank
         # all qualifying candidates by the same end-to-end objective.
         if score > self.trials[0].score * (1 + MIN_RELATIVE_GAIN) and score > self.best.score:
@@ -1697,52 +1618,32 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
         return
 
     run.notify(f"Benchmarking MoE GPU cache at ctx_size={run.effective_ctx} ...")
-    trials: list[BenchTrial] = []
+    sweep = _ScoredSweep(run, "moe_cache")
     best = dict(run.working)
-    winner = 0
     # Cache size and free VRAM of the latest trial that ran with a cache.
     room: tuple[int, int] | None = None
 
     def measure(cfg: dict[str, Any]) -> bool:
-        nonlocal best, winner, room
+        nonlocal best, room
         params = {k: cfg[k] for k in _CACHE_KEYS if k in cfg}
-        res = run.server_point(cfg, beat=trials[winner] if trials else None)
-        score = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
-        trials.append(
-            BenchTrial(
-                stage="moe_cache",
-                runner="llama-server",
-                params=params,
-                label=_format_params_label(params),
-                pp_tps=res.pp_tps,
-                tg_tps=res.tg_tps,
-                score=score,
-                error=res.error,
-                prompt_n=res.prompt_n,
-                predicted_n=res.predicted_n,
-                stopped_early=res.stopped_early,
-                samples=res.samples,
-                is_baseline=len(trials) == 0,
-            )
-        )
+        res = sweep.compare(cfg, params, _format_params_label(params))
         if (
             res.free_vram_mib is not None
             and run.hw.gpu_backend == "cuda"
             and cfg.get("moe_cache_mib")
         ):
             room = (int(cfg["moe_cache_mib"]), res.free_vram_mib)
-        if score > trials[winner].score * (1 + MIN_RELATIVE_GAIN):
-            winner = len(trials) - 1
+        if sweep.best is sweep.trials[-1]:
             best = cfg
         return res.error is None or res.stopped_early
 
     def holds_up(cfg: dict[str, Any]) -> bool:
-        previous = trials[winner].score
+        previous = sweep.best.score
         measure(cfg)
-        return trials[-1].score >= previous * (1 - MIN_RELATIVE_GAIN)
+        return sweep.trials[-1].score >= previous * (1 - MIN_RELATIVE_GAIN)
 
     if not measure(best):
-        run.skip_sweep(trials[0])
+        run.skip_sweep(sweep.trials[0])
         return
 
     # Static partial offload and dynamic caching use mutually exclusive placement flags.
@@ -1758,12 +1659,16 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
                     f"was free at moe_cache_mib={room[0]}."
                 )
                 break
-            previous = trials[winner].score
+            previous = sweep.best.score
             if not measure({**cache_cfg, "moe_cache_mib": size}):
                 break  # Larger allocations will also exceed VRAM.
             # A drop only says something about the size when the best trial also
             # uses a cache: a small cache can lose where a large one wins.
-            if current and not partial and trials[-1].score < previous * (1 - MIN_RELATIVE_GAIN):
+            if (
+                current
+                and not partial
+                and sweep.trials[-1].score < previous * (1 - MIN_RELATIVE_GAIN)
+            ):
                 break
         # A smaller cache only helps when a larger one does not.
         if int(best.get("moe_cache_mib") or 0) <= current:
@@ -1809,13 +1714,13 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
                 candidate.pop(key, None)
             measure(candidate)
 
-    if len(trials) == 1:
+    if len(sweep.trials) == 1:
         run.notes.append(
             "Skipped MoE cache: no alternative cache sizes or CPU shares "
             "fit the memory budget and fixed settings."
         )
         return
-    chosen = trials[winner]
+    chosen = sweep.best
     updates = {}
     for key in _CACHE_KEYS:
         if key in run.locked or run.working.get(key) == best.get(key):
@@ -1830,7 +1735,7 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
                 f"llama-server: {key}={best[key]} "
                 f"({chosen.pp_tps:.1f} pp / {chosen.tg_tps:.1f} tg tok/s)"
             )
-    run.record_stage(trials, chosen, updates)
+    run.record_stage(sweep.trials, chosen, updates)
 
 
 def _measure_end_to_end(run: _BenchmarkRun, cfg: Mapping[str, Any]) -> tuple[float, float, float]:

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a [guided setup](docs/commands/integrate.md#guided-setup) to
+  `drove integrate` when no agent is given. It shows which agents are installed
+  or connected, sets up one or several of them with the models and default you
+  choose, and reviews the files it will change before writing. Scripts without a terminal still need
+  an agent name.
+
 ## v0.66.2 (2027-01-01)
 
 ### Fixed

@@ -154,6 +154,9 @@ explicitly and runtime auto-tuning is enabled.
 ```text
 Add drove models, fully configured, to a local coding agent.
 
+Without an agent, a guided setup asks for the agents, models and default,
+then shows the changes for review before writing them.
+
 For bb, register the drove ACP agent with `drove integrate bb`.
 
 For other agents, write a `drove` provider pointing at this server into the agent's config,
@@ -166,6 +169,8 @@ reconfiguring models to keep the agent in sync.
 
 Examples:
 
+    drove integrate                              # guided setup
+
     drove integrate opencode                     # all models
 
     drove integrate pi qwen3-coder -d qwen3-coder
@@ -174,7 +179,8 @@ Examples:
 
     drove integrate opencode --remove            # undo
 
-AGENT               Agent to configure: bb, kilo, opencode, pi.  [required]
+[AGENT]             Agent to configure: bb, kilo, opencode, pi. Omit it for a guided
+                    setup.
 [MODELS]...         Models to add (default: every chat model drove has).
 -d, --default TEXT  Also make this model the agent's default.
 --remove            Remove the given models, or the whole drove provider if none.

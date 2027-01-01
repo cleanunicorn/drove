@@ -1176,6 +1176,31 @@ def test_session_tool_stats_and_plan_survive_compaction():
     assert session_plan(session) == []
 
 
+def test_session_plan_distinguishes_invalid_writes_from_empty_plans():
+    from drove.sessions import PlanItem, session_plan
+
+    session = new_session("m")
+
+    def write(arguments):
+        fn = {"name": "todo_write", "arguments": arguments}
+        session.messages.extend(
+            [
+                {"role": "assistant", "tool_calls": [{"id": "a", "function": fn}]},
+                {"role": "tool", "tool_call_id": "a", "content": "Todo list updated"},
+            ]
+        )
+
+    valid = {"content": "  Verify  ", "status": "pending"}
+    invalid = [None, {"content": " ", "status": "pending"}, {"content": "x", "status": []}]
+    write(json.dumps({"todos": [valid, *invalid]}))
+    for malformed in ("{", "null", '{"todos": 0}'):
+        write(malformed)
+        assert session_plan(session) == [PlanItem("Verify", "pending")]
+
+    write(json.dumps({"todos": invalid}))
+    assert session_plan(session) == []
+
+
 def test_session_plan_survives_tools_compaction():
     from drove.compaction import TOOL_OUTPUT_DROPPED, drop_tool_outputs
     from drove.sessions import PlanItem, session_plan

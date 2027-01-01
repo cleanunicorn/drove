@@ -957,9 +957,6 @@ class ChatApp:
         self.items.append(item)
         self.changed.set()
 
-    def _displayed(self, item: Message) -> bool:
-        return item in self.items
-
     async def _discard(self, item: Message) -> None:
         if item in self.items:
             self.items.remove(item)
@@ -2420,11 +2417,6 @@ class ChatApp:
             turn.history.append(turn.record)
             turn.committed = True
 
-    def _finish_tool_history(self, turn: ChatTurn) -> None:
-        from drove.agent_loop import AgentLoop
-
-        AgentLoop.finish_tool_history(turn)
-
     def _tool_clock(self, enabled: bool) -> None:
         self._live_tail = ""
         self._ticking = enabled
@@ -3174,82 +3166,88 @@ class ChatApp:
             self._queue_paused = True
             await self._display_item(Message("error", _chat_error(error, self._endpoint)))
         finally:
-            turn.finalizing = True
-            if not successful:
-                self._record_usage({})
-            try:
-                if turn.stop_requested:
-                    turn.record["stopped"] = True
-                    self._commit_draft(turn)
-                    self._finish_tool_history(turn)
-                    self._queue_paused = True
-                elif not successful:
-                    if turn.record.get("content") or turn.record.get("thinking"):
-                        self._commit_draft(turn)
-                    self._finish_tool_history(turn)
-                if turn.stop_requested and (
-                    turn.bubble is None or not self._displayed(turn.bubble)
-                ):
-                    turn.bubble = Message(
-                        "assistant",
-                        turn.record.get("content") or "",
-                        stopped=True,
-                        model=turn.model or self._model,
-                        thinking_display=self._thinking_display,
-                    )
-                    await self._display_item(turn.bubble)
-                    if turn.record.get("thinking"):
-                        await turn.bubble.append_thinking(turn.record["thinking"])
-                if turn.bubble is not None and self._displayed(turn.bubble):
-                    turn.bubble.finish_thinking()
-                    if turn.stop_requested:
-                        turn.bubble.mark_stopped()
-                if turn.snapshot_task is not None and not turn.snapshot_task.done():
-                    self._update_status()
-                await self._await_snapshot(turn)
-                self._save_turn(turn)
-            except Exception as error:
-                successful = False
+            await self._finish_turn(turn, successful, t_start, t_first)
+
+    async def _save_completed_turn(self, turn: ChatTurn, successful: bool) -> None:
+        """Preserve partial replies, finish their tool history and wait for the snapshot."""
+        if turn.stop_requested or not successful:
+            from drove.agent_loop import AgentLoop
+
+            if turn.stop_requested:
+                turn.record["stopped"] = True
+            if turn.stop_requested or turn.record.get("content") or turn.record.get("thinking"):
+                self._commit_draft(turn)
+            AgentLoop.finish_tool_history(turn)
+            if turn.stop_requested:
                 self._queue_paused = True
-                await self._display_item(Message("error", f"Could not save the session: {error}"))
-            finally:
-                await self._settle_approval_removal()
-                t_end = float(_tui.time.monotonic())
-                if t_first is not None:
-                    self._model_warm_at[turn.model or self._model] = time.monotonic()
-                if not successful or turn.stop_requested:
-                    self._clear_request_rate()
-                    self._last_ttft = t_first - t_start if t_first is not None else None
-                    self._last_reply_at = datetime.now()
-                    self._last_reply_outcome = "Stopped" if turn.stop_requested else "Failed"
-                self._show_turn_summary(turn, t_end - t_start)
-                if self._turn is turn:
-                    self._turn = None
-                    self._generation_worker = None
-                    self.is_generating = False
-                    if not turn.stop_requested and self._turn_ran_long(turn, t_end):
-                        if self._last_reply_outcome == "Paused":
-                            self._notify("paused")
-                        else:
-                            self._notify("done" if successful else "failed")
-                    self._update_status()
-                    self._focus_default_target()
-                if self._quit_requested:
-                    self.exit()
-            if (
-                successful
-                and not turn.stop_requested
-                and not self._quit_requested
-                and not self._queue_paused
-            ):
-                if self._should_auto_compact(mask=True) and not turn.auto_compact_failed:
-                    if not await self._try_mask() and self._should_auto_compact():
-                        await self._compact("summary", auto=True)
-                if not self._quit_requested:
-                    await self._dispatch_queued()
+        if turn.stop_requested and (turn.bubble is None or turn.bubble not in self.items):
+            turn.bubble = Message(
+                "assistant",
+                turn.record.get("content") or "",
+                stopped=True,
+                model=turn.model or self._model,
+                thinking_display=self._thinking_display,
+            )
+            await self._display_item(turn.bubble)
+            if turn.record.get("thinking"):
+                await turn.bubble.append_thinking(turn.record["thinking"])
+        if turn.bubble is not None and turn.bubble in self.items:
+            turn.bubble.finish_thinking()
+            if turn.stop_requested:
+                turn.bubble.mark_stopped()
+        if turn.snapshot_task is not None and not turn.snapshot_task.done():
+            self._update_status()
+        await self._await_snapshot(turn)
+        self._save_turn(turn)
+
+    async def _finish_turn(
+        self, turn: ChatTurn, successful: bool, t_start: float, t_first: float | None
+    ) -> None:
+        import drove.tui as _tui
+
+        turn.finalizing = True
+        if not successful:
+            self._record_usage({})
+        try:
+            await self._save_completed_turn(turn, successful)
+        except Exception as error:
+            successful = False
+            self._queue_paused = True
+            await self._display_item(Message("error", f"Could not save the session: {error}"))
+        finally:
+            await self._settle_approval_removal()
+            t_end = float(_tui.time.monotonic())
+            if t_first is not None:
+                self._model_warm_at[turn.model or self._model] = time.monotonic()
+            if not successful or turn.stop_requested:
+                self._clear_request_rate()
+                self._last_ttft = t_first - t_start if t_first is not None else None
+                self._last_reply_at = datetime.now()
+                self._last_reply_outcome = "Stopped" if turn.stop_requested else "Failed"
+            self._show_turn_summary(turn, t_end - t_start)
+            if self._turn is turn:
+                self._turn = None
+                self._generation_worker = None
+                self.is_generating = False
+                if not turn.stop_requested and self._turn_ran_long(turn, t_end):
+                    if self._last_reply_outcome == "Paused":
+                        self._notify("paused")
+                    else:
+                        self._notify("done" if successful else "failed")
+                self._update_status()
+                self._focus_default_target()
+            if self._quit_requested:
+                self.exit()
+        if not successful or turn.stop_requested or self._quit_requested or self._queue_paused:
+            return
+        if self._should_auto_compact(mask=True) and not turn.auto_compact_failed:
+            if not await self._try_mask() and self._should_auto_compact():
+                await self._compact("summary", auto=True)
+        if not self._quit_requested:
+            await self._dispatch_queued()
 
     def _show_turn_summary(self, turn: ChatTurn, duration: float) -> None:
-        if turn.bubble is None or not self._displayed(turn.bubble) or not self.is_running:
+        if turn.bubble is None or turn.bubble not in self.items or not self.is_running:
             return
         outcome = {
             "Ended": "✓ Finished",
@@ -3262,7 +3260,7 @@ class ChatApp:
         if turn.tool_count:
             parts.append(f"{turn.tool_count} tool{'s' if turn.tool_count != 1 else ''}")
         text = f"{outcome}  {' · '.join(parts)}"
-        summary = self._add_summary(turn.bubble, text)
+        turn.bubble.summary = TurnSummary(text)
         self.changed.set()
         # A queued turn would immediately supersede this comparison.
         base = (turn.user_message or {}).get("snapshot")
@@ -3274,14 +3272,10 @@ class ChatApp:
             and is_snapshot_id(base)
         ):
             self._start_job(
-                self._update_file_count(base, summary, text),
+                self._update_file_count(base, turn.bubble.summary, text),
                 group="file-count",
                 exit_on_error=False,
             )
-
-    def _add_summary(self, bubble: Message, text: str) -> TurnSummary:
-        bubble.summary = TurnSummary(text)
-        return bubble.summary
 
     def _summary_active(self, summary: TurnSummary) -> bool:
         return any(isinstance(m, Message) and m.summary is summary for m in self.items)

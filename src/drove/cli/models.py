@@ -815,48 +815,41 @@ def download_model(
         display.stage = "configuration"
         _finish_download(plan, primary, quant, missing_only=repair_config)
         _download_summary(plan, models_dir)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Exception) as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        configuring = display.stage == "configuration"
+        config_path = ctx.obj.get("config_path")
         retry = _download_retry_command(
             plan,
             quant,
             name,
             tts_engine,
-            repair_config=repair_config or display.stage == "configuration",
-            config_path=ctx.obj.get("config_path"),
+            repair_config=repair_config or configuring,
+            config_path=config_path,
         )
-        typer.echo("Download interrupted. Completed files were kept.", err=True)
-        typer.echo("Cached partial data will be reused where supported by Hugging Face.", err=True)
-        typer.echo(f"Resume: {retry}", err=True)
-        if _retry_needs_all_choice(plan):
-            typer.echo("Choose all variants again when prompted.", err=True)
-        raise typer.Exit(130) from None
-    except Exception as e:
-        retry = _download_retry_command(
-            plan,
-            quant,
-            name,
-            tts_engine,
-            repair_config=repair_config or display.stage == "configuration",
-            config_path=ctx.obj.get("config_path"),
-        )
-        if display.stage == "configuration":
-            message = "Files downloaded, but model configuration failed"
-        else:
-            message = f"Download failed for {display.filename or plan.repo_id}"
-        error(f"{message}: {e}")
-        typer.echo(
-            "Completed files were kept; cached partial data resumes where supported.", err=True
-        )
-        typer.echo(f"Retry: {retry}", err=True)
-        if _retry_needs_all_choice(plan):
-            typer.echo("Choose all variants again when prompted.", err=True)
-        if display.stage == "configuration":
+        if interrupted:
+            typer.echo("Download interrupted. Completed files were kept.", err=True)
             typer.echo(
-                "Inspect configuration: "
-                + _drove_command(ctx.obj.get("config_path"), "models", "config", plan.local_name),
-                err=True,
+                "Cached partial data will be reused where supported by Hugging Face.", err=True
             )
-        raise typer.Exit(1) from None
+            typer.echo(f"Resume: {retry}", err=True)
+        else:
+            message = (
+                "Files downloaded, but model configuration failed"
+                if configuring
+                else f"Download failed for {display.filename or plan.repo_id}"
+            )
+            error(f"{message}: {exc}")
+            typer.echo(
+                "Completed files were kept; cached partial data resumes where supported.", err=True
+            )
+            typer.echo(f"Retry: {retry}", err=True)
+        if _retry_needs_all_choice(plan):
+            typer.echo("Choose all variants again when prompted.", err=True)
+        if configuring and not interrupted:
+            command = _drove_command(config_path, "models", "config", plan.local_name)
+            typer.echo(f"Inspect configuration: {command}", err=True)
+        raise typer.Exit(130 if interrupted else 1) from None
 
 
 def _drove_command(config_path: Path | None, *arguments: str) -> str:

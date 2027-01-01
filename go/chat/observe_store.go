@@ -549,34 +549,14 @@ func pyFloatRepr(f float64) string {
 	case math.IsInf(f, -1):
 		return "-inf"
 	}
-	e := strconv.FormatFloat(f, 'e', -1, 64)
-	sign := ""
-	if strings.HasPrefix(e, "-") {
-		sign, e = "-", e[1:]
+	if abs := math.Abs(f); abs >= 1e16 || (abs > 0 && abs < 1e-4) {
+		return strconv.FormatFloat(f, 'e', -1, 64)
 	}
-	mantissa, expText, _ := strings.Cut(e, "e")
-	exp, _ := strconv.Atoi(expText)
-	digits := strings.Replace(mantissa, ".", "", 1)
-	if exp < -4 || exp >= 16 {
-		m := digits[:1]
-		if len(digits) > 1 {
-			m += "." + digits[1:]
-		}
-		expSign := "+"
-		if exp < 0 {
-			expSign, exp = "-", -exp
-		}
-		return fmt.Sprintf("%s%se%s%02d", sign, m, expSign, exp)
+	s := strconv.FormatFloat(f, 'f', -1, 64)
+	if !strings.ContainsRune(s, '.') {
+		s += ".0"
 	}
-	var whole, frac string
-	if exp < 0 {
-		whole, frac = "0", strings.Repeat("0", -exp-1)+digits
-	} else if exp+1 >= len(digits) {
-		whole, frac = digits+strings.Repeat("0", exp+1-len(digits)), "0"
-	} else {
-		whole, frac = digits[:exp+1], digits[exp+1:]
-	}
-	return sign + whole + "." + frac
+	return s
 }
 
 // Match a lowercased query in any field. Go lowercases rune by rune, so a

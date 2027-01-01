@@ -52,6 +52,17 @@ _SHELL_RC: dict[str, Path] = {
 }
 
 
+# Typer's zsh script only registers the completer. Autoloaded from fpath, that
+# makes the first Tab in each shell a no-op, so call the completer directly then.
+_ZSH_REGISTER = "compdef _drove_completion drove"
+_ZSH_REGISTER_OR_RUN = f"""\
+if [[ $zsh_eval_context[-1] == loadautofunc ]]; then
+  _drove_completion "$@"
+else
+  {_ZSH_REGISTER}
+fi"""
+
+
 def _generate_script(shell: str) -> str:
     """Generate the completion script for the given shell via Typer's completion API."""
     if shell not in _SHELLS:
@@ -75,7 +86,10 @@ def _generate_script(shell: str) -> str:
         detail = stderr.getvalue().strip() or f"exit code {exit_code}"
         raise RuntimeError(f"Failed to generate completion for '{shell}': {detail}")
 
-    return stdout.getvalue().strip() + "\n"
+    script = stdout.getvalue().strip()
+    if shell == "zsh":
+        script = script.replace(_ZSH_REGISTER, _ZSH_REGISTER_OR_RUN)
+    return script + "\n"
 
 
 @completions_app.command("generate")

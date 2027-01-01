@@ -564,19 +564,25 @@ def _record_paths(observe_dir: Path, model: str | None, stop: Event | None = Non
     return paths
 
 
+def _read_records(
+    paths: list[Path], stop: Event | None = None
+) -> Iterator[tuple[Path, ObserveRecord]]:
+    for path in paths:
+        _check_cancelled(stop)
+        try:
+            record = load_record(path)
+        except OSError, KeyError, ValueError:
+            continue
+        yield path, record
+
+
 def list_records(observe_dir: Path, model: str | None = None) -> list[tuple[Path, ObserveRecord]]:
     """List observe records, newest first.
 
     If model is None, lists across all model subdirectories (including
     namespaced dirs like ``org/repo:quant/``).  Returns (path, record) tuples.
     """
-    results: list[tuple[Path, ObserveRecord]] = []
-    for p in _record_paths(observe_dir, model):
-        try:
-            results.append((p, load_record(p)))
-        except OSError, KeyError, ValueError:
-            continue
-    return results
+    return list(_read_records(_record_paths(observe_dir, model)))
 
 
 def list_records_page(
@@ -597,15 +603,7 @@ def list_records_page(
     CancelledError between filesystem operations when the caller shuts down.
     """
     paths = _record_paths(observe_dir, model, stop)
-    total = len(paths)
-    page: list[tuple[Path, ObserveRecord]] = []
-    for p in paths[offset : offset + limit]:
-        _check_cancelled(stop)
-        try:
-            page.append((p, load_record(p)))
-        except OSError, KeyError, ValueError:
-            continue
-    return page, total
+    return list(_read_records(paths[offset : offset + limit], stop)), len(paths)
 
 
 def search_records_page(
@@ -626,12 +624,8 @@ def search_records_page(
     """
     page: list[tuple[Path, ObserveRecord]] = []
     matched = 0
-    for p in _record_paths(observe_dir, model, stop):
-        _check_cancelled(stop)
-        try:
-            record = load_record(p)
-        except OSError, KeyError, ValueError:
-            continue
+    paths = _record_paths(observe_dir, model, stop)
+    for p, record in _read_records(paths, stop):
         if not record_matches(record, query):
             continue
         if offset <= matched < offset + limit:

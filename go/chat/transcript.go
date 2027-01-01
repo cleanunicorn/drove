@@ -327,27 +327,32 @@ func (t *Transcript) layout() {
 	t.lines = nil
 	t.targets = nil
 	cache := make(map[string]renderedEntry, len(t.entries))
-	columns := make(map[string]int) // width of each batch's run time column
-	slow := make(map[string]bool)
-	running := make(map[string]bool)
-	folded := make(map[string]bool)
+	type batchLayout struct {
+		column                int
+		slow, running, folded bool
+	}
+	batches := make(map[string]batchLayout)
 	for _, e := range t.entries {
 		if isBatch(e) {
-			folded[e.ID] = !t.expanded(e)
-			running[e.ID] = e.Active
+			batch := batches[e.ID]
+			batch.folded, batch.running = !t.expanded(e), e.Active
+			batches[e.ID] = batch
 		} else if e.Group != "" {
-			slow[e.Group] = slow[e.Group] || e.Millis >= batchColumnMillis
-			columns[e.Group] = max(5, columns[e.Group], len(e.Duration))
+			batch := batches[e.Group]
+			batch.slow = batch.slow || e.Millis >= batchColumnMillis
+			batch.column = max(5, batch.column, len(e.Duration))
+			batches[e.Group] = batch
 		}
 	}
 	for i, e := range t.entries {
-		if e.Group != "" && folded[e.Group] {
+		batch := batches[e.Group]
+		if e.Group != "" && batch.folded {
 			continue
 		}
 		expanded, column := t.expanded(e), 0
 		// Wait for the whole batch, so finished rows move at most once.
-		if slow[e.Group] && !running[e.Group] {
-			column = columns[e.Group]
+		if batch.slow && !batch.running {
+			column = batch.column
 		}
 		r, ok := t.cache[e.ID]
 		if !ok || r.entry != e || r.expanded != expanded || r.column != column {

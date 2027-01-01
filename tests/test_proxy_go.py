@@ -135,14 +135,15 @@ async def _proxy_client(
                 on_ready=ready_callbacks.append,
             )
         )
-        await asyncio.wait_for(ready.wait(), timeout=10.0)
-        assert ready_callbacks == bound
-        base_url = f"http://{bound[0]}"
-
-        async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
-            yield client
-        stop.set()
-        await asyncio.wait_for(runner, timeout=10.0)
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=10.0)
+            assert ready_callbacks == bound
+            base_url = f"http://{bound[0]}"
+            async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
+                yield client
+        finally:
+            stop.set()
+            await asyncio.wait_for(runner, timeout=10.0)
 
 
 @pytest.mark.asyncio

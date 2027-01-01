@@ -236,6 +236,13 @@ func TestExtractUsage(t *testing.T) {
 			t.Fatalf("unexpected usage: %+v", u)
 		}
 	})
+	t.Run("trailing numeric fields and timing fallback", func(t *testing.T) {
+		body := "...\"usage\":\r\n\t " + `{"prompt_tokens":7.9,"completion_tokens":"2"}, "timings":{"prompt_n":1,"predicted_n":3.4,"predicted_per_second":"9"}}`
+		u := ExtractUsage([]byte(body))
+		if u.Prompt != 7 || u.Completion != 3 || u.Speed != nil {
+			t.Fatalf("unexpected usage: %+v", u)
+		}
+	})
 }
 
 func TestControlPassthroughAndCORS(t *testing.T) {

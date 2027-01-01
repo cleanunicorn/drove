@@ -104,3 +104,17 @@ func TestPickLongGuidanceKeepsOptionsVisible(t *testing.T) {
 		t.Fatalf("height %d", n)
 	}
 }
+
+func TestPickPageKeysRespectWrappedGuidance(t *testing.T) {
+	m := newPickModel(ToolRequest{Selected: "none", Options: make([]PickOption, 12), Guidance: strings.Repeat("x", 50)})
+	m.Update(tea.WindowSizeMsg{Width: 40, Height: 12})
+	_ = m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	if m.row != len(m.regions) || m.row != 4 {
+		t.Fatalf("page down selected %d after %d visible rows", m.row, len(m.regions))
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	if m.row != 0 {
+		t.Fatalf("page up selected %d", m.row)
+	}
+}

@@ -93,6 +93,34 @@ def test_find_root_returns_none_for_missing(tmp_path: Path) -> None:
     assert ModelStore(tmp_path).find_root("nope") is None
 
 
+# ── locate ───────────────────────────────────────────────────────────────────
+
+
+def test_locate_names_the_model_behind_a_hugging_face_alias(tmp_path: Path) -> None:
+    primary = _make_gguf(tmp_path, "org", "repo:Q4_K_M", "model.gguf")
+    (tmp_path / "org" / "repo:Q4_K_M" / "model.toml").write_bytes(
+        b'[download]\nrepo_id = "org/repo"\nquant = "Q4_K_M"\n'
+    )
+    store = ModelStore(tmp_path)
+    for name in ("org/repo", "org/repo:q4_k_m", "org/repo:Q4_K_M"):
+        assert store.locate(name) == ("org/repo:Q4_K_M", primary)
+
+
+def test_locate_names_the_alias_past_a_directory_without_a_model(tmp_path: Path) -> None:
+    (tmp_path / "org" / "repo").mkdir(parents=True)
+    primary = _make_gguf(tmp_path, "other", "other.gguf")
+    (tmp_path / "other" / "other.toml").write_bytes(b'[download]\nrepo_id = "org/repo"\n')
+    assert ModelStore(tmp_path).locate("org/repo") == ("other", primary)
+
+
+def test_locate_keeps_a_local_name_and_rejects_an_unknown_one(tmp_path: Path) -> None:
+    primary = _make_gguf(tmp_path, "model-1.5.gguf")
+    store = ModelStore(tmp_path)
+    assert store.locate("model-1.5") == ("model-1.5", primary)
+    with pytest.raises(FileNotFoundError):
+        store.locate("nope")
+
+
 # ── list ─────────────────────────────────────────────────────────────────────
 
 

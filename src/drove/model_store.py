@@ -112,16 +112,25 @@ class ModelStore:
         resolve outside the models directory counts as not found.  Raises
         IncompleteModelError for an unfinished download (never served).
         """
+        return self.locate(name)[1]
+
+    def locate(self, name: str) -> tuple[str, Path]:
+        """Like resolve(), and also return the store's own name of the model found.
+
+        The name differs from *name* when that is a Hugging Face alias.
+        """
         validate_model_name(name)
+        local = name
         found = self._find_primary(name)
         if found is None and "/" in name:
             alias = self._alias(name)
             if alias:
+                local = alias
                 found = self._find_primary(alias)
         if found is not None:
             primary, reason = found
             if reason is None:
-                return primary
+                return local, primary
             raise IncompleteModelError(
                 f"Model '{name}' is incomplete: {reason}. "
                 "Rerun 'drove models download' for it to finish the download."

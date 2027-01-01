@@ -19,7 +19,7 @@ from rich.text import Text
 
 from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
 from drove.cli.logo import banner
-from drove.cli.main import _drove_command
+from drove.cli.main import drove_command
 from drove.cli.models import _valid_name, complete_model_name
 from drove.cli.output import (
     console,
@@ -489,13 +489,18 @@ class _ModelTuning:
     current: ModelConfig
     workload: Workload
     locked: set[str]
+    pinned: dict[str, Any]
     apply: bool
     backend: str
 
-    def inputs(self, pinned: dict[str, Any]) -> tuple[set[str], dict[str, Any]]:
+    def __post_init__(self) -> None:
+        self.pinned = dict(self.pinned)
+        self.locked = set(self.locked) | self.pinned.keys()
+
+    def inputs(self) -> tuple[set[str], dict[str, Any]]:
         previous = self.current.tuned_keys - self.locked
         sidecar = {k: v for k, v in self.current.to_dict().items() if k not in previous}
-        sidecar.update(pinned)
+        sidecar.update(self.pinned)
         return previous, sidecar
 
     def preview(
@@ -589,16 +594,15 @@ def _tune_mlx_model(
     global_dict: dict[str, Any],
     *,
     kv_quant: bool,
-    pinned: dict[str, Any],
 ) -> bool:
     """Preview or write MLX per-model tuning settings; return True when changes apply."""
     primary, current_cfg = target.primary, target.current
-    locked, workload = target.locked, target.workload
+    locked, pinned, workload = target.locked, target.pinned, target.workload
     weight_bytes = estimate_primary_memory(primary, current_cfg)
     rec = recommend_mlx_settings(hw, weight_bytes, kv_quant=kv_quant)
     rec_settings = dict(rec.settings)
     rec_reasons = dict(rec.reasons)
-    previous, sidecar_dict = target.inputs(pinned)
+    previous, sidecar_dict = target.inputs()
     for fkey in locked - pinned.keys():
         rec_settings.pop(fkey, None)
         rec_reasons.pop(fkey, None)
@@ -877,14 +881,15 @@ def _tune_model(
         )
     global_dict = global_cfg.to_dict()
     workload = workload or current_cfg.workload
-    target = _ModelTuning(model_name, primary, current_cfg, workload, locked, apply, backend)
+    target = _ModelTuning(
+        model_name, primary, current_cfg, workload, locked, pinned, apply, backend
+    )
+    locked, pinned = target.locked, target.pinned
     if backend == BACKEND_MLX:
         if bench_enabled:
             warning(f"Skipping MLX model '{model_name}' (benchmarking targets GGUF).")
             return False
-        return _tune_mlx_model(
-            conf.models_dir, hw, target, global_dict, kv_quant=kv_quant, pinned=pinned
-        )
+        return _tune_mlx_model(conf.models_dir, hw, target, global_dict, kv_quant=kv_quant)
     if backend != BACKEND_LLAMA:
         warning(
             f"Per-model tuning applies to GGUF (llama-server) and MLX models; "
@@ -893,7 +898,7 @@ def _tune_model(
         return False
 
     # Same precedence as the server: sidecar > _global.toml > config.toml [llama_server].
-    previous, sidecar_dict = target.inputs(pinned)
+    previous, sidecar_dict = target.inputs()
     effective_extra_args = sidecar_dict.get("extra_args", global_cfg.extra_args) or ()
     try:
         raw_ple = sidecar_dict.get("ple", global_dict.get("ple")) or []
@@ -1306,7 +1311,7 @@ def _tune_model(
         bench_report = saved.report
     elif bench_opts is not None and bench_enabled:
         from drove.bench import ServerStuckError
-        from drove.cli.bench import _fail_verification, save_verified_result
+        from drove.cli.bench import fail_verification, save_verified_result
 
         # Tokenizing each rendered prompt can generate many HTTP requests per trial.
         http_logger = logging.getLogger("httpx")
@@ -1350,7 +1355,7 @@ def _tune_model(
             http_logger.setLevel(saved_level)
         bench_reports.append(bench_report)
         if not bench_report.verified:
-            _fail_verification(model_name, bench_report)
+            fail_verification(model_name, bench_report)
         saved_name = save_verified_result(
             conf,
             model_name,
@@ -1546,7 +1551,7 @@ def _benchmark_command(ctx: typer.Context) -> str:
     """Keep recovery commands on the same store after one-shot shell overrides."""
     config_path: Path = ctx.obj["config_path"]
     explicit_config = ctx.obj.get("config_file") is not None or os.environ.get("DROVE_CONFIG")
-    command = _drove_command(config_path.absolute() if explicit_config else None)
+    command = drove_command(config_path.absolute() if explicit_config else None)
     conf: Config = ctx.obj["config"]
     environment = {key.upper() for key in os.environ}
     for variable, path in (

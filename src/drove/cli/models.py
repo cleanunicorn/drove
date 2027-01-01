@@ -14,7 +14,7 @@ import typer
 from rich.text import Text
 
 from drove.cli.logo import banner
-from drove.cli.main import _drove_command
+from drove.cli.main import drove_command
 from drove.cli.output import (
     confirm_action,
     console,
@@ -848,7 +848,7 @@ def download_model(
         if _retry_needs_all_choice(plan):
             typer.echo("Choose all variants again when prompted.", err=True)
         if configuring and not interrupted:
-            command = _drove_command(config_path, "models", "config", plan.local_name)
+            command = drove_command(config_path, "models", "config", plan.local_name)
             typer.echo(f"Inspect configuration: {command}", err=True)
         raise typer.Exit(130 if interrupted else 1) from None
 
@@ -876,7 +876,7 @@ def _download_retry_command(
     # for :QUANT). Keep the picker for that case instead of changing the scope.
     if not _retry_needs_all_choice(plan):
         args.append("--yes")
-    return _drove_command(config_path, *args)
+    return drove_command(config_path, *args)
 
 
 def _retry_needs_all_choice(plan: DownloadPlan) -> bool:
@@ -1073,8 +1073,6 @@ def model_config_cmd(
         set_target = unset_target = f"for model '{name}'"
 
     load = load_global_model_config if global_config else load_model_config
-    if unset:
-        cfg = load(path)
     if key not in ModelConfig.model_fields:
         error(
             unknown("key", key, ModelConfig.model_fields),
@@ -1084,7 +1082,7 @@ def model_config_cmd(
 
     next_step = f"Review effective settings: drove models config {scope}"
     if unset:
-        updated = cfg.model_copy(update={key: None})
+        updated = load(path).model_copy(update={key: None})
         save = save_global_model_config if global_config else save_model_config
         try:
             save(path, updated)

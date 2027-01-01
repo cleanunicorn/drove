@@ -97,7 +97,7 @@ func ExtractUsage(body []byte) TokenUsage {
 }
 
 func extractTokensFromObj(data map[string]any, out *TokenUsage) {
-	// Both decoding paths use encoding/json's default float64 for numbers.
+	// All decoding paths use encoding/json's default float64 for numbers.
 	// Missing or nonnumeric fields count as zero.
 	count := func(v any) int {
 		n, _ := v.(float64)

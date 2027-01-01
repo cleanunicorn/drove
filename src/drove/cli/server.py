@@ -18,7 +18,7 @@ from typer.core import TyperCommand
 
 from drove.chat_http import chat_http_options
 from drove.cli.logo import banner, render_banner
-from drove.cli.main import _base_url, _complete_model_name, _drove_command, _server_args
+from drove.cli.main import complete_model_name, drove_command, server_args, server_base_url
 from drove.cli.output import (
     console,
     error,
@@ -85,7 +85,7 @@ def _server_default(
     heading(out, "Starting server")
     info_fields: list[tuple[str, object]] = [
         ("Listen", f"{config.listen_host}:{config.listen_port}"),
-        ("Endpoint", f"{_base_url(ctx, host, port)}/v1"),
+        ("Endpoint", f"{server_base_url(ctx, host, port)}/v1"),
         ("Models", config.models_dir),
         (
             "Idle timeout",
@@ -189,7 +189,7 @@ def status(
         drove server status --watch        # refresh every 2s
         drove server status --watch 5      # refresh every 5s
     """
-    base = _base_url(ctx, host, port)
+    base = server_base_url(ctx, host, port)
 
     if watch is not None:
         out = console()
@@ -227,7 +227,7 @@ def unload(
         str | None,
         typer.Argument(
             help="Model to unload (omit to unload all loaded models).",
-            autocompletion=_complete_model_name,
+            autocompletion=complete_model_name,
         ),
     ] = None,
     host: Annotated[str | None, typer.Option(help="drove host (overrides config).")] = None,
@@ -256,7 +256,7 @@ def unload(
             error(str(exc), next_step="Check loaded models: drove server status")
             raise typer.Exit(1) from None
 
-    base = _base_url(ctx, host, port)
+    base = server_base_url(ctx, host, port)
     payload: dict[str, object] = {}
     if model is not None:
         payload["model"] = model
@@ -298,12 +298,12 @@ def unload(
         if unloaded:
             success(f"Unloaded: {', '.join(unloaded)}")
         targets = [model] if model is not None else []
-        force_cmd = _drove_command(
+        force_cmd = drove_command(
             ctx.obj.get("config_file"),
             "server",
             "unload",
             *targets,
-            *_server_args(host, port),
+            *server_args(host, port),
             "--force",
         )
         if len(busy) == 1:

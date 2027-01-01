@@ -26,6 +26,7 @@ func (r region) contains(x, y int) bool {
 }
 
 // Keep the selected row visible, moving the viewport only as far as needed.
+// Callers maintain row < count and height >= 1.
 func scrollTop(top, row, count, height int) int {
 	return max(0, min(top, row, count-height), row-height+1)
 }

@@ -434,35 +434,39 @@ func TestFramedInputReassemblesSplitSignedSGRAndURXVT(t *testing.T) {
 
 func TestMouseModeOutputAugmentsMouseTransitions(t *testing.T) {
 	for _, tt := range []struct {
+		name string
 		mode string
 		want string
 	}{
-		{"\x1b[?1003h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1003h\x1b[?1006hframe\x1b[?1002l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
-		{"\x1b[?1002h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1006hframe\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
+		{"all-motion", "\x1b[?1003h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1003h\x1b[?1006hframe\x1b[?1002l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
+		{"cell-motion", "\x1b[?1002h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1006hframe\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
 	} {
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer r.Close()
-		out := &mouseModeOutput{file: w}
-		var v any = out
-		if _, ok := v.(term.File); !ok {
-			t.Fatal("mouseModeOutput must implement term.File")
-		}
-		for _, s := range []string{"\x1b[?1049h", tt.mode, "\x1b[?1006h", "frame", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", "\x1b[?1049l"} {
-			n, err := io.WriteString(out, s)
-			if err != nil || n != len(s) {
-				t.Fatalf("Write(%q) = (%d, %v)", s, n, err)
+		t.Run(tt.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		_ = w.Close()
-		got, err := io.ReadAll(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(got) != tt.want {
-			t.Fatalf("mode %q got %q, want %q", tt.mode, got, tt.want)
-		}
+			defer r.Close()
+			defer w.Close()
+			out := &mouseModeOutput{file: w}
+			var v any = out
+			if _, ok := v.(term.File); !ok {
+				t.Fatal("mouseModeOutput must implement term.File")
+			}
+			for _, s := range []string{"\x1b[?1049h", tt.mode, "\x1b[?1006h", "frame", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", "\x1b[?1049l"} {
+				n, err := io.WriteString(out, s)
+				if err != nil || n != len(s) {
+					t.Fatalf("Write(%q) = (%d, %v)", s, n, err)
+				}
+			}
+			_ = w.Close()
+			got, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Fatalf("mode %q got %q, want %q", tt.mode, got, tt.want)
+			}
+		})
 	}
 }

@@ -1366,7 +1366,11 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
 
 @dataclass
 class _ScoredSweep:
-    """Compare complete, runnable settings against one unchanged stage baseline."""
+    """Record llama-server sweep trials and track the winning configuration.
+
+    ``measure()`` compares candidates against one unchanged stage baseline;
+    ``compare()`` requires each new winner to beat the current incumbent.
+    """
 
     run: _BenchmarkRun
     stage: str
@@ -1433,7 +1437,9 @@ class _ScoredSweep:
         beat = self.best if self.trials and not full else None
         res = self.run.server_point({**self.run.working, **params}, beat=beat)
         score = (
-            score_throughput(res.pp_tps, res.tg_tps, self.run.workload) if not res.error else 0.0
+            score_throughput(res.pp_tps, res.tg_tps, self.run.workload)
+            if res.error is None
+            else 0.0
         )
         trial = self._record(res, params, _format_params_label(params), score)
         # Apply the noise threshold once against the baseline. After that, rank
@@ -1455,7 +1461,7 @@ class _ScoredSweep:
         base, best = self.trials[0], self.best
         self.run.stages.append(
             BenchStageSummary(
-                stage=base.stage,
+                stage=self.stage,
                 runner="llama-server",
                 baseline_label=base.label,
                 winner_label=best.label,

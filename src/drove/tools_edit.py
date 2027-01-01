@@ -182,8 +182,8 @@ def _matching_blocks(
     if stop <= 0:
         return []
 
-    # Match line endings and trailing whitespace first. Only replacement of
-    # every occurrence skips overlaps during the ambiguity check.
+    # Match line endings and trailing whitespace first. Single edits advance by 1
+    # so overlapping matches fail the ambiguity check; replace_all skips overlaps.
     old_rstripped = [ln.rstrip(" \t") for ln in old_lines]
     file_rstripped = [ln.rstrip(" \t\r\n") for ln in file_lines]
     hits: list[tuple[int, int | None]] = []

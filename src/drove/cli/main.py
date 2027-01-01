@@ -71,27 +71,27 @@ def upgrade(*args: Any, **kwargs: Any) -> Any:
     return _upgrade(*args, **kwargs)
 
 
-def _complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
-    from drove.cli.models import complete_model_name
+def complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
+    from drove.cli.models import complete_model_name as _complete
 
-    return complete_model_name(ctx, incomplete)
+    return _complete(ctx, incomplete)
 
 
-def _base_url(ctx: typer.Context, host: str | None, port: int | None) -> str:
+def server_base_url(ctx: typer.Context, host: str | None, port: int | None) -> str:
     """Build the base URL for the running drove server."""
     config = ctx.obj["config"]
     base = f"http://{host or config.listen_host}:{port or config.listen_port}"
     return base.replace("//0.0.0.0:", "//127.0.0.1:")
 
 
-def _drove_command(config_path: Path | None, *arguments: str) -> str:
+def drove_command(config_path: Path | None, *arguments: str) -> str:
     args = ["drove"]
     if config_path is not None:
         args.extend(["--config", str(config_path)])
     return shlex.join([*args, *arguments])
 
 
-def _server_args(host: str | None, port: int | None) -> list[str]:
+def server_args(host: str | None, port: int | None) -> list[str]:
     args = []
     if host is not None:
         args.extend(["--host", host])
@@ -452,7 +452,7 @@ def chat(
     ctx: typer.Context,
     model: Annotated[
         str | None,
-        typer.Argument(help="Model name to chat with.", autocompletion=_complete_model_name),
+        typer.Argument(help="Model name to chat with.", autocompletion=complete_model_name),
     ] = None,
     host: Annotated[str | None, typer.Option(help="drove host (overrides config).")] = None,
     port: Annotated[int | None, typer.Option(help="drove port (overrides config).")] = None,
@@ -587,7 +587,7 @@ def chat(
         if base_url.endswith("/v1"):
             base_url = base_url[:-3]
     else:
-        base_url = _base_url(ctx, host, port)
+        base_url = server_base_url(ctx, host, port)
 
     try:
         endpoint_identity = session_endpoint(base_url)
@@ -724,8 +724,8 @@ def chat(
             _exit_chat_error(exc)
     resume_command = None
     if session_exists(config.sessions_dir, tui.session):
-        address = ["--endpoint", endpoint_identity] if endpoint else _server_args(host, port)
-        resume_command = _drove_command(
+        address = ["--endpoint", endpoint_identity] if endpoint else server_args(host, port)
+        resume_command = drove_command(
             ctx.obj.get("config_file"), "chat", "--resume", tui.session.id, *address
         )
     try:

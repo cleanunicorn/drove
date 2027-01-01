@@ -579,9 +579,12 @@ func (fi *framedInput) normalizePending() {
 		replace := motion && hasPrev && cb == prevCB && term == prevTerm
 		// Copy the input prefix only when the first event changes.
 		if out == nil && (rewritten || replace) {
-			out = append(make([]byte, 0, len(fi.pending)), fi.pending[:pos]...)
-		}
-		if replace {
+			prefix := pos
+			if replace {
+				prefix = prevStart
+			}
+			out = append(make([]byte, 0, len(fi.pending)), fi.pending[:prefix]...)
+		} else if replace {
 			out = out[:prevStart]
 		}
 		prevStart = pos

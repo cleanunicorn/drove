@@ -113,7 +113,7 @@ def _write_cache(
         logger.debug("Could not write update check cache %s: %s", cache_path, exc)
 
 
-def _installed_version() -> str | None:
+def installed_version() -> str | None:
     try:
         return _package_version("drove")
     except PackageNotFoundError:
@@ -148,7 +148,7 @@ def latest_release_tag(repo: str, *, timeout: float = 10.0) -> str | None:
     try:
         response = httpx.get(
             _RELEASES_API_TEMPLATE.format(repo=repo),
-            headers=_request_headers(_installed_version()),
+            headers=_request_headers(installed_version()),
             timeout=timeout,
             follow_redirects=True,
         )
@@ -178,7 +178,7 @@ async def check_for_update(
     Returns an :class:`UpdateInfo` when a newer stable release is found, or ``None``
     when up to date, checked recently, or when the check fails. Never raises.
     """
-    current = current_version if current_version is not None else _installed_version()
+    current = current_version if current_version is not None else installed_version()
     if not current:
         return None
 

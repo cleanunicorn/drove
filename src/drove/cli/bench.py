@@ -212,7 +212,7 @@ def local_time(saved: SavedBenchmark) -> str:
     return saved.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def _fail_verification(model_name: str, report: BenchReport) -> NoReturn:
+def fail_verification(model_name: str, report: BenchReport) -> NoReturn:
     """Explain a failed run once per distinct cause, then stop tuning this model."""
     if failure := report.verification_failure:
         # Sweeps can share a failed launch. A fresh verification can

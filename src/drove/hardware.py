@@ -1253,9 +1253,14 @@ def resolve_llama_tuning_layer(
         or bool(pre_explicit.get("override_tensor"))
     )
 
-    clear_keys: set[str] = set()
-    if auto_tune and tuning is not None and not explicit_fit_off and not has_user_tensor_override:
-        clear_keys.update(tuning.clear_keys)
+    clear_keys = (
+        set(tuning.clear_keys)
+        if auto_tune
+        and tuning is not None
+        and not explicit_fit_off
+        and not has_user_tensor_override
+        else set()
+    )
     if explicit_fit == "on":
         clear_keys.add("n_gpu_layers")
     for key in sorted(clear_keys):
@@ -1272,46 +1277,42 @@ def resolve_llama_tuning_layer(
     ):
         effective_llama.pop("cache_ram", None)
 
-    user_explicit = {**effective_llama, **global_dict, **model_dict, **raw_overrides}
-    auto_defaults: dict[str, Any] = {}
-    dropped_v_cache = False
-    blocked_fit_ngl = False
-    if auto_tune:
-        auto_defaults = dict(hardware.recommended_llama_defaults())
-        if tuning is not None:
-            if not explicit_fit_off and not has_user_tensor_override:
-                for key in tuning.clear_keys:
-                    auto_defaults.pop(key, None)
-            rec_settings = {k: v for k, v in tuning.settings.items() if k not in raw_overrides}
-            if has_user_tensor_override and explicit_fit != "on":
-                rec_settings.pop("fit", None)
-            if explicit_fit == "on":
-                rec_settings.pop("override_tensor", None)
-            if "n_cpu_moe" in user_explicit:
-                rec_settings.pop("cpu_moe", None)
-                rec_settings.pop("moe_cache_mib", None)
-                rec_settings.pop("moe_cache_cpu_share", None)
-            if "cpu_moe" in user_explicit:
-                rec_settings.pop("n_cpu_moe", None)
-            if user_explicit.get("cpu_moe") is False:
-                rec_settings.pop("moe_cache_mib", None)
-                rec_settings.pop("moe_cache_cpu_share", None)
-            if has_explicit_speculative(user_explicit):
-                rec_settings.pop("spec_type", None)
-            blocked_fit_ngl = (
-                rec_settings.get("fit") == "on"
-                and "fit" not in user_explicit
-                and "n_gpu_layers" in user_explicit
-            )
-            effective_flash_attn = user_explicit.get("flash_attn", auto_defaults.get("flash_attn"))
-            if "cache_type_v" not in user_explicit and drop_flash_attn_dependent(
-                rec_settings, effective_flash_attn
-            ):
-                dropped_v_cache = True
-            auto_defaults.update(rec_settings)
-        if explicit_fit == "on":
-            auto_defaults.pop("n_gpu_layers", None)
+    if not auto_tune:
+        return {}, effective_llama, False, False
 
+    auto_defaults = dict(hardware.recommended_llama_defaults())
+    for key in clear_keys:
+        auto_defaults.pop(key, None)
+    if tuning is None:
+        return auto_defaults, effective_llama, False, False
+
+    user_explicit = {**effective_llama, **global_dict, **model_dict, **raw_overrides}
+    rec_settings = {k: v for k, v in tuning.settings.items() if k not in raw_overrides}
+    if has_user_tensor_override and explicit_fit != "on":
+        rec_settings.pop("fit", None)
+    if explicit_fit == "on":
+        rec_settings.pop("override_tensor", None)
+        rec_settings.pop("n_gpu_layers", None)
+    if "n_cpu_moe" in user_explicit:
+        rec_settings.pop("cpu_moe", None)
+    if "cpu_moe" in user_explicit:
+        rec_settings.pop("n_cpu_moe", None)
+    if "n_cpu_moe" in user_explicit or user_explicit.get("cpu_moe") is False:
+        rec_settings.pop("moe_cache_mib", None)
+        rec_settings.pop("moe_cache_cpu_share", None)
+    if has_explicit_speculative(user_explicit):
+        rec_settings.pop("spec_type", None)
+
+    blocked_fit_ngl = (
+        rec_settings.get("fit") == "on"
+        and "fit" not in user_explicit
+        and "n_gpu_layers" in user_explicit
+    )
+    effective_flash_attn = user_explicit.get("flash_attn", auto_defaults.get("flash_attn"))
+    dropped_v_cache = "cache_type_v" not in user_explicit and bool(
+        drop_flash_attn_dependent(rec_settings, effective_flash_attn)
+    )
+    auto_defaults.update(rec_settings)
     return auto_defaults, effective_llama, dropped_v_cache, blocked_fit_ngl
 
 

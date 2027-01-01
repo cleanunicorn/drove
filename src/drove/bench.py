@@ -1426,12 +1426,15 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
     best_kv = base_kv
 
     for idx, kv in enumerate(candidates):
-        cand = {
-            **run.working,
-            "cache_type_k": kv[0],
-            "cache_type_v": kv[1],
-            "flash_attn": kv[2],
-        }
+        if idx == 0:
+            cand = dict(run.working)
+        else:
+            cand = {
+                **run.working,
+                "cache_type_k": kv[0],
+                "cache_type_v": kv[1],
+                "flash_attn": kv[2],
+            }
         res = run.server_point(cand, beat=trials[winner_idx] if trials else None)
         sc = score_throughput(res.pp_tps, res.tg_tps, run.workload) if res.error is None else 0.0
         trials.append(

@@ -1221,6 +1221,43 @@ def test_benchmark_model_settings_kv_sweep_supports_k8v4(tmp_path: Path) -> None
     assert report.recommended_settings["cache_type_v"] == "q4_0"
 
 
+def test_kv_sweep_reuses_shared_baseline_command_when_flash_attn_unset(tmp_path: Path) -> None:
+    model_path = tmp_path / "model.gguf"
+    model_path.write_bytes(b"GGUF")
+    calls: list[list[str]] = []
+
+    def failing_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        calls.append(cmd)
+        return bench_mod._server_startup_failure("unknown projector type: demo-vl", 1)
+
+    report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=10.0),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 32768,
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q8_0",
+            "cpu_moe": True,
+            "moe_cache_mib": 3584,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("kv", "batch", "threads"),
+        runner=failing_runner,
+    )
+
+    # All three sweeps share one cached baseline attempt, plus one fresh verification.
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert set(report.sweep_failures) == {"kv", "batch", "threads"}
+
+
 def test_benchmark_model_settings_spec_sweep_mtp_ngram_and_p_min(tmp_path: Path) -> None:
     model_path = tmp_path / "qwen4.gguf"
     model_path.write_bytes(b"GGUF")

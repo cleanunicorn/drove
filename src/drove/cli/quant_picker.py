@@ -22,6 +22,7 @@ from drove.downloader import (
 )
 
 ALL_VARIANTS = "__all_variants__"
+_LOCAL_STATUS_UNAVAILABLE = "local status unavailable"
 
 
 def _files(plan: DownloadPlan) -> dict[str, int]:
@@ -73,7 +74,7 @@ def _local_status(plan: DownloadPlan, models_dir: Path) -> str:
             return "partly downloaded"
     except OSError, ValueError:
         # ValueError: a target escapes models_dir; the download itself refuses it.
-        return "local status unavailable"
+        return _LOCAL_STATUS_UNAVAILABLE
     return ""
 
 
@@ -153,7 +154,7 @@ def build_candidates(
             base_candidate = copy(candidate)
             base_candidate.local_name = plan.local_name
             base_status = _local_status(base_candidate, models_dir)
-            if base_status:
+            if base_status and base_status != _LOCAL_STATUS_UNAVAILABLE:
                 location = f"{base_status} at {plan.destination(models_dir)} (separate location)"
                 status = f"{status}; {location}" if status else location
         candidates.append(QuantCandidate(tag, candidate, quant, status))

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Split duplicate quantization tags that span multiple distinct GGUF builds
+  (such as root weights alongside subdirectory recomputes, `GSQ`/`RCO` pairs,
+  or `MTP` draft files) into separate variants in
+  [`drove models download`](docs/commands/models.md#drove-models-download),
+  keeping the primary build under its bare tag so sizes stay accurate and
+  downloads never collide or pull duplicate copies.
+- Stopped the quantization picker from repeating `local status unavailable`
+  for a separate base directory when local file checks fail.
+
 ## v0.66.1 (2027-01-01)
 
 ### Fixed

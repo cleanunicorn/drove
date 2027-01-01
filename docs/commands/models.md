@@ -82,9 +82,10 @@ Otherwise the download fails before the picker opens.
 
 For unattended downloads, specify a tag such as `:Q4_K_M`, `:2.6bpw` or `:int8`
 and pass `--yes`. When a GGUF repository holds multiple builds without standard
-quantization tags, Drove derives variant tags from the differing filenames so
-you can still pick one or pass `:TAG`. MLX and TTS repositories accept no
-quantization tag.
+quantization tags, or several builds sharing the same quantization tag (for
+example in a subdirectory or with distinct suffixes), Drove derives separate
+variant tags so you can pick one or pass `:TAG`. MLX and TTS repositories
+accept no quantization tag.
 See [Choosing a download variant](../models.md#choosing-a-download-variant)
 for how the picker estimates memory use.
 

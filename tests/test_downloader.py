@@ -148,6 +148,83 @@ def test_resolve_download_selects_single_bpw_version_and_lists_available(monkeyp
         resolve_download("oracomputing/Qwen4-35B-A3B-Ora-GGUF:Q4_K_M")
 
 
+def test_disambiguates_duplicate_quant_tags_across_stems_and_subdirs() -> None:
+    atomic = {
+        "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf": 18,
+        "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf": 11,
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf": 23,
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf": 13,
+        "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf": 18,
+        "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf": 11,
+        "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf": 36,
+    }
+    assert available_quants(atomic) == {
+        "IQ3_S": 29,
+        "IQ3_S-recompute-20261205-gguf": 29,
+        "Q4_K_M": 36,
+        "Q4_K_M-recompute-20261205-gguf": 36,
+    }
+    assert filter_by_quant(atomic, "Q4_K_M") == {
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf": 23,
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf": 13,
+    }
+    assert filter_by_quant(atomic, "Q4_K_M-recompute-20261205-gguf") == {
+        "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf": 36,
+    }
+
+    gsq_rco = {
+        "Model-v6-Q4_K_M-GSQ.gguf": 33,
+        "Model-v6-Q4_K_M-RCO.gguf": 34,
+        "Model-v6-Q8_0-GSQ.gguf": 45,
+        "Model-v6-Q8_0-RCO.gguf": 46,
+    }
+    assert available_quants(gsq_rco) == {
+        "Q4_K_M-GSQ": 33,
+        "Q4_K_M-RCO": 34,
+        "Q8_0-GSQ": 45,
+        "Q8_0-RCO": 46,
+    }
+
+    unsloth = {
+        "BF16/Qwen4-BF16-00001-of-00002.gguf": 50,
+        "BF16/Qwen4-BF16-00002-of-00002.gguf": 50,
+        "MTP/dflash-Qwen4-Q8_0.gguf": 1,
+        "MTP/mtp-Qwen4-BF16.gguf": 4,
+        "MTP/mtp-Qwen4-Q8_0.gguf": 3,
+        "Q8_0/Qwen4-Q8_0-00001-of-00002.gguf": 30,
+        "Q8_0/Qwen4-Q8_0-00002-of-00002.gguf": 20,
+    }
+    assert list(available_quants(unsloth).items()) == [
+        ("BF16", 100),
+        ("BF16-MTP-mtp", 4),
+        ("Q8_0", 50),
+        ("Q8_0-MTP-dflash", 1),
+        ("Q8_0-MTP-mtp", 3),
+    ]
+
+    bare_and_imatrix = {
+        "Model-Q4_K_M.gguf": 100,
+        "Model-Q4_K_M-imatrix.gguf": 105,
+        "Model-Q8_0.gguf": 200,
+    }
+    assert available_quants(bare_and_imatrix) == {
+        "Q4_K_M": 100,
+        "Q4_K_M-imatrix": 105,
+        "Q8_0": 200,
+    }
+
+    single_quant_with_subdir_copy = {
+        "Model-Q4_K_M.gguf": 100,
+        "recompute-20261205/gguf/Model-Q4_K_M.gguf": 100,
+        "Model-LoRA.gguf": 5,
+    }
+    assert available_quants(single_quant_with_subdir_copy) == {
+        "Q4_K_M": 100,
+        "Q4_K_M-recompute-20261205-gguf": 100,
+    }
+    assert filter_by_quant(single_quant_with_subdir_copy, "Q4_K_M") == {"Model-Q4_K_M.gguf": 100}
+
+
 def test_available_quants_skips_files_without_tag() -> None:
     files = {"plain.gguf": 10, "m-Q5_K_M.gguf": 20}
     assert available_quants(files) == {"Q5_K_M": 20}

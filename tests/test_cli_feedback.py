@@ -126,6 +126,20 @@ def test_model_config_mutations_confirm_and_getters_remain_raw(cli, global_mode)
     assert runner.invoke(app, [*prefix, "ctx_size"]).stdout == "(not set)\n"
 
 
+def test_model_config_uses_implicit_global_scope_until_a_name_collides(cli) -> None:
+    runner, cfg, models = cli
+    prefix = ["-c", str(cfg), "models", "config"]
+    assert runner.invoke(app, [*prefix, "ctx_size", "8192"]).exit_code == 0
+    assert runner.invoke(app, [*prefix, "ctx_size"]).stdout == "8192\n"
+    (models / "ctx_size.gguf").write_bytes(b"GGUF")
+    assert runner.invoke(app, [*prefix, "ctx_size", "ctx_size", "4096"]).exit_code == 0
+    assert runner.invoke(app, [*prefix, "ctx_size", "ctx_size"]).stdout == "4096\n"
+    assert runner.invoke(app, [*prefix, "--global", "ctx_size"]).stdout == "8192\n"
+    assert runner.invoke(app, [*prefix, "--unset", "ctx_size"]).exit_code == 0
+    assert runner.invoke(app, [*prefix, "--global", "ctx_size"]).stdout == "(not set)\n"
+    assert runner.invoke(app, [*prefix, "ctx_size", "ctx_size"]).stdout == "4096\n"
+
+
 def test_init_summary_and_root_mutation(cli) -> None:
     runner, cfg, _ = cli
     result = runner.invoke(app, ["-c", str(cfg), "init", "--force"])

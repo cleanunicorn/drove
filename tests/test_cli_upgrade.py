@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import venv
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -118,6 +119,15 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 
 # ── receipt parsing ─────────────────────────────────────────────────────────────
+
+
+def test_current_version_uses_installed_metadata_when_available() -> None:
+    with patch("importlib.metadata.distribution") as distribution:
+        distribution.return_value.version = "0.28.0rc1"
+        assert upgrade_mod._current_version() == "0.28.0rc1"
+        distribution.assert_called_once_with("drove")
+        distribution.side_effect = PackageNotFoundError("drove")
+        assert upgrade_mod._current_version() is None
 
 
 def test_parse_receipt_reads_extras_python_with_packages_and_entrypoint(tmp_path: Path) -> None:

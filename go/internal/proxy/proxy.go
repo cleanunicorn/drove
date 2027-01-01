@@ -201,28 +201,18 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Safety net: guarantee the claimed slot is released even on unexpected early return.
-	settled := false
-	defer func() {
-		if !settled {
-			release(ReleaseRequest{Abandoned: true})
-		}
-	}()
+	// releaseOnce makes this a fallback only for unexpected exits.
+	defer release(ReleaseRequest{Abandoned: true})
 
 	if r.Context().Err() != nil {
-		settled = true
 		release(ReleaseRequest{Abandoned: true})
 		w.WriteHeader(ClientClosedRequest)
 		return
 	}
 
-	rawBody := body
-	bodyRewritten := false
+	var bodyRewritten bool
 	if claim.UsedDefault && path == "v1/audio/speech" {
-		if updated, ok := InjectSpeechDefaultModel(r.Header.Get("Content-Type"), rawBody, claim.Model); ok {
-			rawBody = updated
-			bodyRewritten = true
-		}
+		body, bodyRewritten = InjectSpeechDefaultModel(r.Header.Get("Content-Type"), body, claim.Model)
 	}
 
 	upstreamURL := strings.TrimRight(claim.UpstreamURL, "/") + "/" + path
@@ -235,10 +225,8 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 		reqHeaderTimeout = time.Duration(claim.SpeechTimeoutSeconds * float64(time.Second))
 	}
 
-	upstreamCtx := r.Context()
-	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, r.Method, upstreamURL, bytes.NewReader(rawBody))
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, bytes.NewReader(body))
 	if err != nil {
-		settled = true
 		release(ReleaseRequest{Error: true})
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("Upstream error: %v", err))
 		return
@@ -247,7 +235,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 	if bodyRewritten {
 		upstreamReq.Header.Del("Content-Length")
 		delete(flatReqHeaders, "content-length")
-		upstreamReq.ContentLength = int64(len(rawBody))
+		upstreamReq.ContentLength = int64(len(body))
 	}
 
 	var obsTimestamp string
@@ -260,12 +248,10 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 	resp, err := tr.RoundTrip(upstreamReq)
 	if err != nil {
 		if r.Context().Err() != nil {
-			settled = true
 			release(ReleaseRequest{Abandoned: true})
 			w.WriteHeader(ClientClosedRequest)
 			return
 		}
-		settled = true
 		reason := release(ReleaseRequest{Error: true})
 		detail := fmt.Sprintf("Upstream error: %v", err)
 		var netErr net.Error
@@ -288,10 +274,8 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 	flusher, canFlush := w.(http.Flusher)
 
 	isAudio := isAudioEndpoint(path)
-	captureObserve := claim.Observe && !IsBinaryContentType(resp.Header.Get("Content-Type"))
-
 	var captured []byte
-	if captureObserve {
+	if claim.Observe && !IsBinaryContentType(resp.Header.Get("Content-Type")) {
 		captured = make([]byte, 0, 4096)
 	}
 	var tail *TailBuffer
@@ -303,7 +287,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 	var tFirstChunk *time.Time
 	totalBytes := 0
 	buf := make([]byte, 32*1024)
-	streamErr := false
+	result := ReleaseRequest{ResponseStatus: resp.StatusCode}
 
 	for {
 		n, readErr := resp.Body.Read(buf)
@@ -314,125 +298,89 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 				tFirstChunk = &now
 			}
 			totalBytes += n
-			if captureObserve && len(captured) < MaxObserveBodyBytes {
-				remain := MaxObserveBodyBytes - len(captured)
-				if remain > len(chunk) {
-					remain = len(chunk)
-				}
-				captured = append(captured, chunk[:remain]...)
+			if captured != nil && len(captured) < MaxObserveBodyBytes {
+				keep := min(len(chunk), MaxObserveBodyBytes-len(captured))
+				captured = append(captured, chunk[:keep]...)
 			}
 			if tail != nil {
 				tail.Write(chunk)
 			}
 			if _, writeErr := w.Write(chunk); writeErr != nil {
-				// Client disconnected mid-stream: release slot without recording error or completion metrics.
-				settled = true
-				release(ReleaseRequest{
-					Abandoned:      true,
-					ResponseStatus: resp.StatusCode,
-				})
-				return
+				result.Abandoned = true
+				break
 			}
 			if canFlush {
 				flusher.Flush()
 			}
 		}
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
+			if !errors.Is(readErr, io.EOF) {
+				result.Abandoned = r.Context().Err() != nil
+				result.Error = !result.Abandoned
 			}
-			if r.Context().Err() != nil {
-				// Client disconnected mid-stream: release slot without recording error or completion metrics.
-				settled = true
-				release(ReleaseRequest{
-					Abandoned:      true,
-					ResponseStatus: resp.StatusCode,
-				})
-				return
-			}
-			streamErr = true
 			break
 		}
 	}
 
-	if streamErr {
-		settled = true
-		reason := release(ReleaseRequest{
-			Error:          true,
-			ResponseStatus: resp.StatusCode,
-		})
-		// Returning normally would end the response as if it were complete.
-		if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-			panic(http.ErrAbortHandler)
-		}
-		if reason == "" {
-			reason = "Lost the connection to the model before it finished replying."
-		}
-		event, _ := json.Marshal(map[string]any{
-			"error": map[string]any{"message": reason, "type": "server_error", "code": http.StatusBadGateway},
-		})
-		// The blank line ends any event the backend left half-written.
-		_, _ = fmt.Fprintf(w, "\n\ndata: %s\n\n", event)
-		if canFlush {
-			flusher.Flush()
+	// A disconnect releases the slot without recording completion metrics.
+	if result.Abandoned || result.Error {
+		reason := release(result)
+		if result.Error {
+			writeStreamError(w, resp.Header.Get("Content-Type"), reason)
 		}
 		return
 	}
 
 	tEnd := time.Now()
-	duration := tEnd.Sub(tStart).Seconds()
-	upstreamDuration := tEnd.Sub(upstreamStarted).Seconds()
-
-	var ttft *float64
-	if tFirstChunk != nil && !isAudio {
-		v := tFirstChunk.Sub(tStart).Seconds()
-		ttft = &v
+	result.DurationSeconds = tEnd.Sub(tStart).Seconds()
+	result.UpstreamDurationSeconds = tEnd.Sub(upstreamStarted).Seconds()
+	if tail != nil {
+		if tFirstChunk != nil {
+			ttft := tFirstChunk.Sub(tStart).Seconds()
+			result.TTFTSeconds = &ttft
+		}
+		usage := ExtractUsage(tail.Bytes())
+		result.PromptTokens = usage.Prompt
+		result.CompletionTokens = usage.Completion
+		result.TokensPerSecond = usage.Speed
 	}
-
-	var usage TokenUsage
-	if !isAudio && tail != nil {
-		usage = ExtractUsage(tail.Bytes())
-	}
-
-	var audioSeconds *float64
 	if isAudio && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if raw := resp.Header.Get("X-Drove-Audio-Seconds"); raw != "" {
-			if parsed, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed >= 0 {
-				v := parsed
-				audioSeconds = &v
-			}
+		seconds, err := strconv.ParseFloat(resp.Header.Get("X-Drove-Audio-Seconds"), 64)
+		if err == nil && seconds >= 0 && !math.IsInf(seconds, 0) {
+			result.AudioSeconds = &seconds
 		}
 	}
-
-	var obsPayload *ObservePayload
 	if claim.Observe {
-		reqCapture := rawBody
-		if len(reqCapture) > MaxObserveBodyBytes {
-			reqCapture = reqCapture[:MaxObserveBodyBytes]
-		}
-		obsPayload = &ObservePayload{
+		reqCapture := body[:min(len(body), MaxObserveBodyBytes)]
+		result.Observe = &ObservePayload{
 			Timestamp:        obsTimestamp,
 			RequestHeaders:   flatReqHeaders,
 			RequestBodyB64:   base64.StdEncoding.EncodeToString(reqCapture),
-			RequestBodySize:  len(rawBody),
+			RequestBodySize:  len(body),
 			ResponseHeaders:  flatRespHeaders,
 			ResponseBodyB64:  base64.StdEncoding.EncodeToString(captured),
 			ResponseBodySize: totalBytes,
 		}
 	}
+	release(result)
+}
 
-	settled = true
-	release(ReleaseRequest{
-		ResponseStatus:          resp.StatusCode,
-		DurationSeconds:         duration,
-		TTFTSeconds:             ttft,
-		UpstreamDurationSeconds: upstreamDuration,
-		PromptTokens:            usage.Prompt,
-		CompletionTokens:        usage.Completion,
-		TokensPerSecond:         usage.Speed,
-		AudioSeconds:            audioSeconds,
-		Observe:                 obsPayload,
+func writeStreamError(w http.ResponseWriter, contentType, reason string) {
+	// Returning normally would end the response as if it were complete.
+	if !strings.HasPrefix(strings.ToLower(contentType), "text/event-stream") {
+		panic(http.ErrAbortHandler)
+	}
+	if reason == "" {
+		reason = "Lost the connection to the model before it finished replying."
+	}
+	event, _ := json.Marshal(map[string]any{
+		"error": map[string]any{"message": reason, "type": "server_error", "code": http.StatusBadGateway},
 	})
+	// The blank line ends any event the backend left half-written.
+	_, _ = fmt.Fprintf(w, "\n\ndata: %s\n\n", event)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 var errBodyTooLarge = errors.New("request body too large")

@@ -443,7 +443,6 @@ class ChatApp:
         self._model = model
         self._sessions_dir = sessions_dir
         self._config_path = config_path
-        self._system_prompt = system_prompt
         self._api_key = api_key
         self._queue: deque[QueuedPrompt] = deque()
         # Sent-message history (Up/Down, Ctrl+R); None keeps it for this run only.
@@ -584,14 +583,18 @@ class ChatApp:
             self._history = cap_tool_messages(resume_session.messages)
             self._restore_context_estimate()
         else:
-            self._session = new_session(
-                model,
-                system_prompt,
-                endpoint=self._endpoint,
-                context=self._context_text(),
-                cwd=self._cwd,
-            )
-            self._history = list(self._session.messages)
+            self._begin_session(model, system_prompt)
+
+    def _begin_session(self, model: str, system_prompt: str | None) -> None:
+        self._session = new_session(
+            model,
+            system_prompt,
+            endpoint=self._endpoint,
+            context=self._context_text(),
+            cwd=self._cwd,
+        )
+        self._system_prompt = system_prompt
+        self._history = list(self._session.messages)
 
     @property
     def session(self) -> Session:
@@ -1328,14 +1331,7 @@ class ChatApp:
         elif cmd in ("/clear", "/new"):
             self._learn_hint("new")
             await self._reset_transcript()
-            self._session = new_session(
-                self._model,
-                self._system_prompt,
-                endpoint=self._endpoint,
-                context=self._context_text(),
-                cwd=self._cwd,
-            )
-            self._history = list(self._session.messages)
+            self._begin_session(self._model, self._system_prompt)
             self._shell_context.clear()
             self._return_queue()
             self._reset_permissions()
@@ -1773,16 +1769,7 @@ class ChatApp:
                             "Could not save this conversation. Model was not changed."
                         )
                         return
-                system_prompt = self._session.system_prompt
-                self._session = new_session(
-                    selected,
-                    system_prompt,
-                    endpoint=self._endpoint,
-                    context=self._context_text(),
-                    cwd=self._cwd,
-                )
-                self._system_prompt = system_prompt
-                self._history = list(self._session.messages)
+                self._begin_session(selected, self._session.system_prompt)
                 self._shell_context.clear()
                 await self._reset_transcript()
                 self._return_queue()

@@ -220,15 +220,9 @@ def _complete_config_key(ctx: typer.Context, incomplete: str) -> list[str]:
     """Complete global config keys (including llama_server. nested keys)."""
     from drove.config import Config, LlamaServerDefaults
 
-    keys: list[str] = []
-    for field in Config.model_fields:
-        if field == "llama_server":
-            for subfield in LlamaServerDefaults.model_fields:
-                keys.append(f"llama_server.{subfield}")
-        else:
-            keys.append(field)
-
-    return [k for k in sorted(keys) if k.startswith(incomplete)]
+    keys = [field for field in Config.model_fields if field != "llama_server"]
+    keys.extend(f"llama_server.{field}" for field in LlamaServerDefaults.model_fields)
+    return sorted(key for key in keys if key.startswith(incomplete))
 
 
 @app.command()
@@ -259,7 +253,7 @@ def config(
     conf = _load_or_exit(cfg_path)
     if key is None:
         out = console()
-        heading(out, "Configuration", str(ctx.obj["config_path"]))
+        heading(out, "Configuration", str(cfg_path))
         rows: list[tuple[str, object]] = []
         for field, val in conf.model_dump().items():
             if isinstance(val, dict):
@@ -317,14 +311,11 @@ _MISSING = object()
 
 def _config_get(conf: Config, key: str) -> object:
     """Return the config value for key, or _MISSING if the key doesn't exist."""
-    parts = key.split(".", 1)
-    data = conf.model_dump()
-    if len(parts) == 1:
-        return data.get(parts[0], _MISSING)
-    section = data.get(parts[0], _MISSING)
-    if section is _MISSING or not isinstance(section, dict):
-        return _MISSING
-    return section.get(parts[1], _MISSING)
+    field, dot, subfield = key.partition(".")
+    value = conf.model_dump().get(field, _MISSING)
+    if not dot:
+        return value
+    return value.get(subfield, _MISSING) if isinstance(value, dict) else _MISSING
 
 
 def _config_set(cfg_path: Path, key: str, raw_value: str) -> None:

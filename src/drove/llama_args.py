@@ -21,40 +21,22 @@ def llama_server_args(
     slot_save_path: Path | None = None,
 ) -> list[str]:
     """Resolve companion files and runtime defaults after configuration layering."""
-    # Resolve relative and ~-prefixed mmproj and ple paths inside models_dir
+    overrides: dict[str, object] = {}
     if merged.mmproj:
-        merged = merged.model_copy(
-            update={
-                "mmproj": str(
-                    resolve_model_relative_paths(
-                        model_path, (merged.mmproj,), models_dir=models_dir
-                    )[0]
-                )
-            }
+        overrides["mmproj"] = str(
+            resolve_model_relative_paths(model_path, (merged.mmproj,), models_dir=models_dir)[0]
         )
     if merged.ple:
-        merged = merged.model_copy(
-            update={
-                "ple": [
-                    str(p)
-                    for p in resolve_model_relative_paths(
-                        model_path, merged.ple, models_dir=models_dir
-                    )
-                ]
-            }
-        )
-
-    # Resolve draft model names/paths and offload draft layers to GPU by default
+        overrides["ple"] = [
+            str(p)
+            for p in resolve_model_relative_paths(model_path, merged.ple, models_dir=models_dir)
+        ]
     if merged.model_draft:
-        draft_path = resolve_draft_model(models_dir, model_path, merged.model_draft)
-        draft_updates: dict[str, object] = {"model_draft": str(draft_path)}
-        if (
-            merged.n_gpu_layers_draft is None
-            and merged.n_gpu_layers is not None
-            and merged.n_gpu_layers != 0
-        ):
-            draft_updates["n_gpu_layers_draft"] = merged.n_gpu_layers
-        merged = merged.model_copy(update=draft_updates)
+        overrides["model_draft"] = str(
+            resolve_draft_model(models_dir, model_path, merged.model_draft)
+        )
+        if merged.n_gpu_layers_draft is None and merged.n_gpu_layers:
+            overrides["n_gpu_layers_draft"] = merged.n_gpu_layers
 
     args = [
         "--model",
@@ -66,17 +48,12 @@ def llama_server_args(
     ]
     if slot_save_path is not None:
         args.extend(["--slot-save-path", f"{slot_save_path}/"])
-    if prompt_cache:
-        # A restored KV cache is only reusable if the whole cache was
-        # serialized, and sliding-window models keep only the window unless
-        # the full SWA cache is enabled. Measured on gemma-4-E4B: without
-        # --swa-full a restored cache produced zero reuse (23 tokens
-        # re-processed); with it, 22 of 23 tokens came from the cache. It
-        # costs memory (5.8 GB → 7.0 GB at 32k context on that model), so it
-        # is only added for models that actually use SWA. An explicit
-        # swa_full in the model config still wins.
-        if uses_swa and merged.swa_full is None:
-            merged = merged.model_copy(update={"swa_full": True})
+    # Sliding-window models can only reuse a restored slot if the whole KV
+    # cache was saved. Respect explicit opt-outs because full SWA costs memory.
+    if prompt_cache and uses_swa and merged.swa_full is None:
+        overrides["swa_full"] = True
+    if overrides:
+        merged = merged.model_copy(update=overrides)
     preferred = hardware.preferred_cpus
     affinity_flags = (
         "--cpu-mask",

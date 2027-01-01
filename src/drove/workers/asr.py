@@ -62,15 +62,10 @@ def select_onnx_providers(device: str, available: list[str] | None = None) -> li
         except Exception:
             available = ["CPUExecutionProvider"]
     avail_set = set(available)
-    if device == "cuda" and "CUDAExecutionProvider" in avail_set:
+    if device in ("auto", "cuda") and "CUDAExecutionProvider" in avail_set:
         return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    if device == "coreml" and "CoreMLExecutionProvider" in avail_set:
+    if device in ("auto", "coreml") and "CoreMLExecutionProvider" in avail_set:
         return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
-    if device == "auto":
-        if "CUDAExecutionProvider" in avail_set:
-            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        if "CoreMLExecutionProvider" in avail_set:
-            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
 
 

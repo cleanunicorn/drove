@@ -85,6 +85,23 @@ def test_interactive_selection_and_clean_cancel(
         assert run.call_args.args[0]._model == selected
 
 
+def test_picker_client_error_suggests_rebuilding_chat(tmp_path: Path) -> None:
+    from drove.tui.go_transport import ClientError
+
+    with (
+        patch("drove.cli.main.sys", MagicMock()),
+        patch("drove.tui.go_transport.binary_path", return_value=tmp_path / "drove-chat"),
+        patch("drove.chat_models.fetch_models", return_value=[ChatModel("chosen")]),
+        patch("drove.tui.go_transport.pick_model", side_effect=ClientError("picker failed")),
+    ):
+        result = CliRunner().invoke(app, ["chat"])
+    assert result.exit_code == 1
+    assert " ".join(result.stderr.split()) == (
+        "Error: picker failed Next: Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
+        "or remove ~/.local/bin/drove-chat."
+    )
+
+
 def test_catalog_error_is_actionable(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("drove.cli.main.sys", MagicMock())
     with (
@@ -361,15 +378,20 @@ def test_chat_rejects_removed_ui_flag_and_ignores_env(monkeypatch, go_chat) -> N
     assert chat._model == "specific"
 
 
-def test_chat_exit_prints_resume_command_only_when_session_is_saved(
-    tmp_path: Path, monkeypatch
-) -> None:
-    from drove.sessions import save_session
-
+@pytest.fixture
+def sessions_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     sessions_dir = tmp_path / "sessions"
     config = tmp_path / "config.toml"
     config.write_text(f'sessions_dir = "{sessions_dir}"\n')
     monkeypatch.setenv("DROVE_CONFIG", str(config))
+    return sessions_dir
+
+
+def test_chat_exit_prints_resume_command_only_when_session_is_saved(
+    tmp_path: Path, sessions_dir: Path
+) -> None:
+    from drove.sessions import save_session
+
     binary = tmp_path / "drove-chat"
 
     # Unsaved empty session prints nothing on exit.
@@ -403,14 +425,10 @@ def test_chat_exit_prints_resume_command_only_when_session_is_saved(
 
 
 def test_chat_exit_omits_resume_command_when_active_session_was_deleted(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, sessions_dir: Path
 ) -> None:
     from drove.sessions import delete_session, new_session, save_session
 
-    sessions_dir = tmp_path / "sessions"
-    config = tmp_path / "config.toml"
-    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
-    monkeypatch.setenv("DROVE_CONFIG", str(config))
     existing = new_session("specific", endpoint="http://127.0.0.1:8080")
     existing.messages.append({"role": "user", "content": "bye"})
     save_session(sessions_dir, existing)
@@ -427,13 +445,11 @@ def test_chat_exit_omits_resume_command_when_active_session_was_deleted(
     assert result.stdout == ""
 
 
-def test_chat_exit_follows_forked_or_relocated_session_id(tmp_path: Path, monkeypatch) -> None:
+def test_chat_exit_follows_forked_or_relocated_session_id(
+    tmp_path: Path, sessions_dir: Path
+) -> None:
     from drove.sessions import fork_session, relocate_session, save_session
 
-    sessions_dir = tmp_path / "sessions"
-    config = tmp_path / "config.toml"
-    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
-    monkeypatch.setenv("DROVE_CONFIG", str(config))
     final_id = ""
 
     def fork_and_relocate(chat: GoChat, _binary: Path) -> None:
@@ -529,15 +545,11 @@ def test_chat_exit_preserves_connection_and_config_flags_without_leaking_secrets
 
 
 def test_chat_exit_still_prints_resume_command_after_upgrade_and_skips_on_client_error(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, sessions_dir: Path
 ) -> None:
     from drove.sessions import new_session, save_session
     from drove.tui.go_transport import ClientError
 
-    sessions_dir = tmp_path / "sessions"
-    config = tmp_path / "config.toml"
-    config.write_text(f'sessions_dir = "{sessions_dir}"\n')
-    monkeypatch.setenv("DROVE_CONFIG", str(config))
     binary = tmp_path / "drove-chat"
     order: list[str] = []
 

@@ -6,9 +6,13 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from drove.chat_commands import (
+    _PLAN_GLYPHS,
+    _PLAN_USAGE,
     EFFORTS,
     _format_threshold,
     _parse_auto_compact_arg,
+    _plan_mode_note,
+    _split_command,
     custom_entries,
     custom_message,
     reasoning_options,
@@ -220,19 +224,11 @@ class SlashCommands:
         if name == "plan":
             token = arg.lower()
             if token not in ("", "on", "off"):
-                return (
-                    "Use /plan to view the current plan, or /plan on or /plan off for"
-                    " read-only planning mode."
-                )
+                return _PLAN_USAGE
             if not token:
                 return self._plan_text()
             self.agent.plan_mode = token == "on"
-            if self.agent.plan_mode:
-                return (
-                    "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
-                    " blocked). Use /plan off when ready to implement."
-                )
-            return "Plan mode is off. Edits and shell commands follow normal tool permissions."
+            return _plan_mode_note(self.agent.plan_mode)
         if name == "save":
             self.agent.save()
             return f"Saved session {self.chat.id}."
@@ -280,11 +276,10 @@ class SlashCommands:
         )
         if not plan:
             return f"No active plan yet.\n{mode}"
-        glyphs = {"completed": "✓", "in_progress": "▸", "pending": "○"}
         done = sum(1 for item in plan if item.status == "completed")
         lines = [f"Plan ({done}/{len(plan)} completed):", mode, ""]
         for index, item in enumerate(plan, start=1):
-            lines.append(f"{glyphs.get(item.status, '○')} {index}. {item.content}")
+            lines.append(f"{_PLAN_GLYPHS.get(item.status, '○')} {index}. {item.content}")
         return "\n".join(lines)
 
     async def dispatch(self, text: str) -> str | None:
@@ -301,10 +296,8 @@ class SlashCommands:
             _BUILTINS
         ):
             stripped = resolved
-        parts = stripped.split(None, 1)
-        key = parts[0].lower()
+        key, arg = _split_command(stripped)
         name = key[1:]
-        arg = parts[1].strip() if len(parts) > 1 else ""
         if name in _BUILTINS:
             try:
                 reply = await self._builtin(name, arg)

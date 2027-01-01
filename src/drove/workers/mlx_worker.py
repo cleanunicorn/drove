@@ -124,8 +124,7 @@ def _common_prefix_len(a: list[int], b: list[int]) -> int:
 
 def _earliest_stop(text: str, stops: list[str]) -> int | None:
     """Index of the earliest occurrence of any stop string in ``text``."""
-    hits = [idx for idx in (text.find(s) for s in stops) if idx >= 0]
-    return min(hits) if hits else None
+    return min((idx for s in stops if (idx := text.find(s)) >= 0), default=None)
 
 
 def _stop_holdback(text: str, stops: list[str]) -> int:
@@ -141,8 +140,8 @@ def _stop_holdback(text: str, stops: list[str]) -> int:
 
 def _cache_offset(half: list[Any]) -> int | None:
     """Tokens held by a KV-cache list, or ``None`` when its entries expose no offset."""
-    offsets = [o for o in (getattr(c, "offset", None) for c in half) if type(o) is int]
-    return min(offsets) if offsets else None
+    offsets = (getattr(c, "offset", None) for c in half)
+    return min((o for o in offsets if type(o) is int), default=None)
 
 
 def _decode_cached_tokens(raw: object) -> list[int] | None:
@@ -534,17 +533,15 @@ class MlxLmRuntime:
                 suffix_tokens = self._prepare_prefix_cache(prompt_tokens)
                 # Until generation finishes cleanly the cache contents are unknown.
                 self._cached_tokens = []
-                kwargs = self._generation_kwargs(
-                    max_tokens, temp, top_p, top_k, prompt_cache=self._cache
-                )
+                prompt_cache = self._cache
             else:
                 # One-shot request (e.g. title or summary): run with a throwaway
                 # KV cache so the active conversation's prefix cache stays intact.
                 suffix_tokens = prompt_tokens
-                ephemeral_cache = self._new_cache() if self._cache is not None else None
-                kwargs = self._generation_kwargs(
-                    max_tokens, temp, top_p, top_k, prompt_cache=ephemeral_cache
-                )
+                prompt_cache = self._new_cache() if self._cache is not None else None
+            kwargs = self._generation_kwargs(
+                max_tokens, temp, top_p, top_k, prompt_cache=prompt_cache
+            )
 
             pending = ""
             interrupted = False
@@ -1225,26 +1222,45 @@ def create_mlx_app(
                 last = item
         return "".join(parts), last, time.perf_counter() - started
 
+    def text_choice(text: str, reason: str | None = None) -> Choice:
+        return {"index": 0, "text": text, "logprobs": None, "finish_reason": reason}
+
     def sse_response(
         prompt_tokens: list[int],
         params: SamplingParams,
-        *,
-        wrap: Callable[[Choice], dict[str, Any]],
-        text_choice: Callable[[str], Choice],
-        final_choice: Callable[[str], Choice],
-        preamble: list[Choice],
+        metadata: dict[str, Any],
+        parser: _ChatStreamParser | None = None,
     ) -> Response:
+        def chat_choice(delta: Choice, reason: str | None = None) -> Choice:
+            return {"index": 0, "delta": delta, "finish_reason": reason}
+
+        def chunk(choice: Choice) -> bytes:
+            return _sse({**metadata, "choices": [choice]})
+
         async def events() -> AsyncIterator[bytes]:
-            for choice in preamble:
-                yield _sse(wrap(choice))
+            if parser is not None:
+                yield chunk(chat_choice({"role": "assistant", "content": ""}))
             started = time.perf_counter()
             last = GenerationStep("", len(prompt_tokens), 0, 0.0, "stop")
             async with aclosing(stream_generation(engine, lock, prompt_tokens, params)) as steps:
                 async for item in steps:
                     last = item
-                    if item.text:
-                        yield _sse(wrap(text_choice(item.text)))
-            final = wrap(final_choice(last.finish_reason or "stop"))
+                    if parser is not None:
+                        for delta in parser.feed(item.text):
+                            yield chunk(chat_choice(delta))
+                    elif item.text:
+                        yield chunk(text_choice(item.text))
+
+            reason = last.finish_reason or "stop"
+            if parser is not None:
+                for delta in parser.flush():
+                    yield chunk(chat_choice(delta))
+                if parser.has_tool_calls and reason == "stop":
+                    reason = "tool_calls"
+                choice = chat_choice({}, reason)
+            else:
+                choice = text_choice("", reason)
+            final = {**metadata, "choices": [choice]}
             final["usage"] = _usage(last)
             final["timings"] = _timings(last, time.perf_counter() - started)
             yield _sse(final)
@@ -1293,68 +1309,23 @@ def create_mlx_app(
 
         prompt_tokens, initial_think = await _tokenize(tokenize_lock, _encode_and_check_think)
         params = build_params(parsed, len(prompt_tokens), DEFAULT_CHAT_MAX_TOKENS)
-        parse_tools = bool(raw_tools)
-        tool_schemas = _extract_tool_schemas(raw_tools)
-
-        resp_model = str(body.get("model") or model_name)
-        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        created = int(time.time())
-
-        if body.get("stream"):
-
-            def wrap(choice: Choice) -> dict[str, Any]:
-                return {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": resp_model,
-                    "choices": [choice],
-                }
-
-            async def chat_events() -> AsyncIterator[bytes]:
-                yield _sse(
-                    wrap(
-                        {
-                            "index": 0,
-                            "delta": {"role": "assistant", "content": ""},
-                            "finish_reason": None,
-                        }
-                    )
-                )
-                stream_parser = _ChatStreamParser(
-                    parse_tools=parse_tools,
-                    tool_schemas=tool_schemas,
-                    initial_think=initial_think,
-                )
-                started = time.perf_counter()
-                last = GenerationStep("", len(prompt_tokens), 0, 0.0, "stop")
-                async with aclosing(
-                    stream_generation(engine, lock, prompt_tokens, params)
-                ) as steps:
-                    async for item in steps:
-                        last = item
-                        for delta in stream_parser.feed(item.text):
-                            yield _sse(wrap({"index": 0, "delta": delta, "finish_reason": None}))
-                for delta in stream_parser.flush():
-                    yield _sse(wrap({"index": 0, "delta": delta, "finish_reason": None}))
-                reason = last.finish_reason or "stop"
-                if stream_parser.has_tool_calls and reason == "stop":
-                    reason = "tool_calls"
-                final = wrap({"index": 0, "delta": {}, "finish_reason": reason})
-                final["usage"] = _usage(last)
-                final["timings"] = _timings(last, time.perf_counter() - started)
-                yield _sse(final)
-                yield b"data: [DONE]\n\n"
-
-            return _GenerationStreamingResponse(chat_events(), media_type="text/event-stream")
-
-        text, last, elapsed = await collect(prompt_tokens, params)
-        full_parser = _ChatStreamParser(
-            parse_tools=parse_tools,
-            tool_schemas=tool_schemas,
+        parser = _ChatStreamParser(
+            parse_tools=bool(raw_tools),
+            tool_schemas=_extract_tool_schemas(raw_tools),
             initial_think=initial_think,
         )
-        all_deltas = [*full_parser.feed(text), *full_parser.flush()]
+        resp_model = str(body.get("model") or model_name)
+        metadata = {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+            "object": "chat.completion.chunk" if body.get("stream") else "chat.completion",
+            "created": int(time.time()),
+            "model": resp_model,
+        }
+        if body.get("stream"):
+            return sse_response(prompt_tokens, params, metadata, parser)
+
+        text, last, elapsed = await collect(prompt_tokens, params)
+        all_deltas = [*parser.feed(text), *parser.flush()]
         content_out = "".join(d["content"] for d in all_deltas if "content" in d)
         reasoning_out = "".join(
             d["reasoning_content"] for d in all_deltas if "reasoning_content" in d
@@ -1374,10 +1345,7 @@ def create_mlx_app(
             reason = "tool_calls"
         return JSONResponse(
             {
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": resp_model,
+                **metadata,
                 "choices": [
                     {
                         "index": 0,
@@ -1401,33 +1369,17 @@ def create_mlx_app(
         params = build_params(parsed, len(prompt_tokens), DEFAULT_COMPLETION_MAX_TOKENS)
 
         resp_model = str(body.get("model") or model_name)
-        completion_id = f"cmpl-{uuid.uuid4().hex[:24]}"
-        created = int(time.time())
-
-        def wrap(choice: Choice) -> dict[str, Any]:
-            return {
-                "id": completion_id,
-                "object": "text_completion",
-                "created": created,
-                "model": resp_model,
-                "choices": [choice],
-            }
-
-        def text_choice(text: str, reason: str | None = None) -> Choice:
-            return {"index": 0, "text": text, "logprobs": None, "finish_reason": reason}
-
+        metadata = {
+            "id": f"cmpl-{uuid.uuid4().hex[:24]}",
+            "object": "text_completion",
+            "created": int(time.time()),
+            "model": resp_model,
+        }
         if body.get("stream"):
-            return sse_response(
-                prompt_tokens,
-                params,
-                wrap=wrap,
-                text_choice=text_choice,
-                final_choice=lambda reason: text_choice("", reason),
-                preamble=[],
-            )
+            return sse_response(prompt_tokens, params, metadata)
 
         text, last, elapsed = await collect(prompt_tokens, params)
-        response = wrap(text_choice(text, last.finish_reason or "stop"))
+        response = {**metadata, "choices": [text_choice(text, last.finish_reason or "stop")]}
         response["usage"] = _usage(last)
         response["timings"] = _timings(last, elapsed)
         return JSONResponse(response)

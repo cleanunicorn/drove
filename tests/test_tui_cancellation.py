@@ -567,7 +567,7 @@ async def test_queue_is_visible_removable_and_resumes_fifo(tmp_path, monkeypatch
         assert [m["content"] for m in chat._history if m["role"] == "user"] == requests
 
 
-async def test_takeback_restores_last_queued_prompt_to_draft(tmp_path, monkeypatch):
+async def pause_first_reply(chat: GoChat, monkeypatch) -> tuple[list[str], asyncio.Event]:
     ready, release = asyncio.Event(), asyncio.Event()
     requests = []
 
@@ -578,10 +578,15 @@ async def test_takeback_restores_last_queued_prompt_to_draft(tmp_path, monkeypat
             await release.wait()
         yield {"kind": "content", "chunk": "reply"}
 
+    monkeypatch.setattr(chat, "_stream_chat", stream)
+    await chat.handle({"Kind": "submit", "Value": "first"})
+    await asyncio.wait_for(ready.wait(), 2)
+    return requests, release
+
+
+async def test_takeback_restores_last_queued_prompt_to_draft(tmp_path, monkeypatch):
     async with open_chat(tmp_path) as chat:
-        monkeypatch.setattr(chat, "_stream_chat", stream)
-        await chat.handle({"Kind": "submit", "Value": "first"})
-        await asyncio.wait_for(ready.wait(), 2)
+        requests, release = await pause_first_reply(chat, monkeypatch)
         await chat.handle({"Kind": "submit", "Value": "keep this"})
         await chat.handle({"Kind": "submit", "Value": "//escaped"})
         await chat.handle({"Kind": "takeback"})
@@ -596,20 +601,8 @@ async def test_takeback_restores_last_queued_prompt_to_draft(tmp_path, monkeypat
 async def test_queue_drains_after_success_and_busy_session_changes_are_rejected(
     tmp_path, monkeypatch
 ):
-    ready, release = asyncio.Event(), asyncio.Event()
-    requests = []
-
-    async def stream(history):
-        requests.append(history[-1]["content"])
-        if len(requests) == 1:
-            ready.set()
-            await release.wait()
-        yield {"kind": "content", "chunk": "reply"}
-
     async with open_chat(tmp_path) as chat:
-        monkeypatch.setattr(chat, "_stream_chat", stream)
-        await chat.handle({"Kind": "submit", "Value": "first"})
-        await asyncio.wait_for(ready.wait(), 2)
+        requests, release = await pause_first_reply(chat, monkeypatch)
         original = chat._session
         for idx, cmd in enumerate(("/new", "/clear", "/sessions"), start=1):
             await chat.handle({"Kind": "submit", "Value": cmd})

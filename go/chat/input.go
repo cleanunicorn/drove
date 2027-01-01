@@ -192,46 +192,18 @@ func (fi *framedInput) measureChunk(limit int) (int, bool) {
 	paste := fi.inPaste
 	for pos < len(fi.pending) {
 		rem := fi.pending[pos:]
-		if paste {
-			if rem[0] == '\x1b' {
-				if bytes.HasPrefix(rem, bpEnd) {
-					if pos+len(bpEnd) > limit {
-						if pos == 0 {
-							return limit, paste
-						}
-						break
-					}
-					pos += len(bpEnd)
-					paste = false
-					// End the chunk right after paste-end so any trailing
-					// sequences run through normalizePending on the next Read.
-					break
-				}
-				if bytes.HasPrefix(bpEnd, rem) {
-					// Incomplete paste-end sequence at tail of buffer.
-					break
-				}
-				if pos+1 > limit {
-					break
-				}
-				pos++
-				continue
-			}
-			w, complete := utf8CharLen(rem)
-			if !complete {
-				break
-			}
-			if pos+w > limit {
-				if pos == 0 {
-					return limit, paste
-				}
-				break
-			}
-			pos += w
-			continue
+		var w int
+		var complete, splitAfter bool
+		endPaste := paste && bytes.HasPrefix(rem, bpEnd)
+		if !paste {
+			w, complete, splitAfter = nextSequence(rem)
+		} else if endPaste {
+			w, complete = len(bpEnd), true
+		} else if bytes.HasPrefix(bpEnd, rem) {
+			break // Partial paste-end marker.
+		} else {
+			w, complete = utf8CharLen(rem)
 		}
-
-		w, complete, splitAfter := nextSequence(rem)
 		if !complete {
 			break
 		}
@@ -240,6 +212,10 @@ func (fi *framedInput) measureChunk(limit int) (int, bool) {
 				return limit, paste
 			}
 			break
+		}
+		if endPaste {
+			// Normalize trailing sequences on the next Read.
+			return pos + w, false
 		}
 		if bytes.Equal(rem[:w], bpStart) {
 			paste = true
@@ -484,17 +460,17 @@ func appendSGRMouse(dst []byte, cb, cx, cy int, term byte) []byte {
 	return dst
 }
 
-// parseURXVTMouse matches a URXVT (?1015h) mouse sequence (ESC [ Cb ; Cx ; Cy M)
-// and returns the SGR-equivalent button code (Cb - 32) and 1-based coordinates.
-func parseURXVTMouse(seq []byte) (sgrCB, cx, cy int, ok bool) {
-	if len(seq) < 9 || seq[0] != '\x1b' || seq[1] != '[' || seq[len(seq)-1] != 'M' {
-		return 0, 0, 0, false
-	}
-	body := seq[2 : len(seq)-1]
+// mouseFields reads Cb;Cx;Cy and clamps coordinates to one-based positions.
+// SGR reports can have negative coordinates, URXVT reports cannot.
+func mouseFields(body []byte, signed bool) (cb, cx, cy int, ok bool) {
 	var vals [3]int
+	var neg [3]bool
 	part, digits := 0, 0
-	for i := 0; i < len(body); i++ {
-		c := body[i]
+	for _, c := range body {
+		if signed && c == '-' && digits == 0 && !neg[part] && part > 0 {
+			neg[part] = true
+			continue
+		}
 		if c >= '0' && c <= '9' {
 			if vals[part] > 1_000_000 {
 				return 0, 0, 0, false
@@ -508,10 +484,28 @@ func parseURXVTMouse(seq []byte) (sgrCB, cx, cy int, ok bool) {
 			return 0, 0, 0, false
 		}
 	}
-	if part != 2 || digits == 0 || vals[0] < 32 || vals[0] > 287 {
+	if part != 2 || digits == 0 {
 		return 0, 0, 0, false
 	}
-	return vals[0] - 32, max(vals[1], 1), max(vals[2], 1), true
+	for i := 1; i <= 2; i++ {
+		if neg[i] || vals[i] < 1 {
+			vals[i] = 1
+		}
+	}
+	return vals[0], vals[1], vals[2], true
+}
+
+// parseURXVTMouse matches a URXVT (?1015h) mouse sequence (ESC [ Cb ; Cx ; Cy M)
+// and returns the SGR-equivalent button code (Cb - 32) and 1-based coordinates.
+func parseURXVTMouse(seq []byte) (sgrCB, cx, cy int, ok bool) {
+	if len(seq) < 9 || seq[0] != '\x1b' || seq[1] != '[' || seq[len(seq)-1] != 'M' {
+		return 0, 0, 0, false
+	}
+	cb, cx, cy, ok := mouseFields(seq[2:len(seq)-1], false)
+	if !ok || cb < 32 || cb > 287 {
+		return 0, 0, 0, false
+	}
+	return cb - 32, cx, cy, true
 }
 
 // urxvtToSGR converts a URXVT (?1015h) mouse sequence into an SGR (?1006h)
@@ -540,41 +534,11 @@ func normalizeSignedSGR(seq []byte) ([]byte, bool) {
 	if term != 'M' && term != 'm' {
 		return nil, false
 	}
-	body := seq[3 : len(seq)-1]
-	var vals [3]int
-	var neg [3]bool
-	part, digits := 0, 0
-	for i := 0; i < len(body); i++ {
-		c := body[i]
-		if c == '-' && digits == 0 && !neg[part] && part > 0 {
-			neg[part] = true
-			continue
-		}
-		if c >= '0' && c <= '9' {
-			if vals[part] > 1_000_000 {
-				return nil, false
-			}
-			vals[part] = vals[part]*10 + int(c-'0')
-			digits++
-		} else if c == ';' && digits > 0 && part < 2 {
-			part++
-			digits = 0
-		} else {
-			return nil, false
-		}
-	}
-	if part != 2 || digits == 0 || vals[0] > 255 {
+	cb, cx, cy, ok := mouseFields(seq[3:len(seq)-1], true)
+	if !ok || cb > 255 {
 		return nil, false
 	}
-	cx := vals[1]
-	if neg[1] || cx < 1 {
-		cx = 1
-	}
-	cy := vals[2]
-	if neg[2] || cy < 1 {
-		cy = 1
-	}
-	return appendSGRMouse(nil, vals[0], cx, cy, term), true
+	return appendSGRMouse(nil, cb, cx, cy, term), true
 }
 
 // normalizePending rewrites URXVT (?1015h) and signed-coordinate SGR mouse
@@ -602,58 +566,37 @@ func (fi *framedInput) normalizePending() {
 		if bytes.Equal(seq, bpStart) {
 			break
 		}
-		if isShiftEnterCSI(seq) {
-			if out == nil {
-				out = append([]byte(nil), fi.pending[:pos]...)
-			}
-			out = append(out, '\n')
-			hasPrev = false
-			pos += w
-			continue
-		}
 		rewritten := false
-		if sgr, ok := urxvtToSGR(seq); ok {
+		if isShiftEnterCSI(seq) {
+			seq, rewritten = []byte{'\n'}, true
+		} else if sgr, ok := urxvtToSGR(seq); ok {
 			seq, rewritten = sgr, true
 		} else if sgr, ok := normalizeSignedSGR(seq); ok {
 			seq, rewritten = sgr, true
 		}
-		if cb, term, ok := parseSGRMotion(seq); ok {
-			if hasPrev && cb == prevCB && term == prevTerm {
-				if out == nil {
-					out = append([]byte(nil), fi.pending[:prevStart]...)
-				} else {
-					out = out[:prevStart]
-				}
-				prevStart = len(out)
-				out = append(out, seq...)
-				pos += w
-				continue
+
+		cb, term, motion := parseSGRMotion(seq)
+		replace := motion && hasPrev && cb == prevCB && term == prevTerm
+		// Copy the input prefix only when the first event changes.
+		if out == nil && (rewritten || replace) {
+			prefix := pos
+			if replace {
+				prefix = prevStart
 			}
-			if rewritten || out != nil {
-				if out == nil {
-					out = append([]byte(nil), fi.pending[:pos]...)
-				}
-				prevStart = len(out)
-				out = append(out, seq...)
-			} else {
-				prevStart = pos
-			}
-			hasPrev, prevCB, prevTerm = true, cb, term
-			pos += w
-			continue
+			out = append(make([]byte, 0, len(fi.pending)), fi.pending[:prefix]...)
+		} else if replace {
+			out = out[:prevStart]
 		}
-		hasPrev = false
-		if rewritten || out != nil {
-			if out == nil {
-				out = append([]byte(nil), fi.pending[:pos]...)
-			}
+		prevStart = pos
+		if out != nil {
+			prevStart = len(out)
 			out = append(out, seq...)
 		}
+		hasPrev, prevCB, prevTerm = motion, cb, term
 		pos += w
 	}
 	if out != nil {
-		out = append(out, fi.pending[pos:]...)
-		fi.pending = out
+		fi.pending = append(out, fi.pending[pos:]...)
 	}
 }
 

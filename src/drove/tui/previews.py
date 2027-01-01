@@ -61,10 +61,10 @@ def _compact_tokens(count: int) -> str:
 
 def _context_used(usage: dict[str, Any]) -> int | None:
     """Tokens in context after the last reply, or None unless both counts were reported."""
-    counts = [usage.get("prompt_tokens"), usage.get("completion_tokens")]
-    if not all(type(count) is int and count >= 0 for count in counts):
-        return None
-    return sum(counts)  # type: ignore[arg-type]
+    prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if type(prompt) is int and type(completion) is int and prompt >= 0 and completion >= 0:
+        return prompt + completion
+    return None
 
 
 def _truncate(text: str, limit: int = TOOL_ARGUMENTS_PREVIEW) -> str:
@@ -573,6 +573,15 @@ def format_tool_body(
     return "\n\n".join(sections)
 
 
+def _output_tail(output: str, *, trimmed: bool = False) -> str:
+    """Last lines of live or completed output, marking any earlier truncation."""
+    lines = output.rstrip("\n").split("\n")
+    shown = "\n".join(lines[-TOOL_OUTPUT_LINES:])
+    if trimmed or len(lines) > TOOL_OUTPUT_LINES:
+        return "… earlier output omitted\n" + shown
+    return shown
+
+
 class ToolOutputTail:
     """Thread-safe record of a running tool's output, read by the UI timer.
 
@@ -617,11 +626,7 @@ class ToolOutputTail:
             if not self._dirty:
                 return None
             self._dirty = False
-            lines = self._text.rstrip("\n").split("\n")
-            shown = "\n".join(lines[-TOOL_OUTPUT_LINES:])
-            if self._trimmed or len(lines) > TOOL_OUTPUT_LINES:
-                shown = "… earlier output omitted\n" + shown
-            return shown
+            return _output_tail(self._text, trimmed=self._trimmed)
 
     def full(self) -> tuple[str, bool]:
         """Everything kept from the start, and whether the cap cut it."""

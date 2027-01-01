@@ -67,6 +67,28 @@ def summaries(*texts: str, usage: dict | None = None):
     return stream
 
 
+def pause_summary(app: GoChat, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    started = asyncio.Event()
+
+    async def hang(messages, model=None):
+        started.set()
+        await asyncio.Event().wait()
+        yield {}
+
+    monkeypatch.setattr(app, "_stream_summary", hang)
+    return started
+
+
+async def unexpected_summary(messages, model=None):
+    raise AssertionError("no summary request expected")
+    yield {}
+
+
+async def overflow_chat(messages, model=None):
+    raise ContextOverflowError("Request failed (HTTP 400): too long.")
+    yield {}
+
+
 def recording_chat(*usages: dict | None):
     pending = list(usages) or [None]
     requests: list[list[dict]] = []
@@ -167,12 +189,7 @@ async def test_compacted_session_reloads_with_a_marker(tmp_path, monkeypatch):
 
 async def test_compact_tools_stubs_old_output_without_a_request(tmp_path, monkeypatch):
     app = resumed_app(tmp_path)
-
-    async def never(messages, model=None):
-        raise AssertionError("no summary request expected")
-        yield {}
-
-    monkeypatch.setattr(app, "_stream_summary", never)
+    monkeypatch.setattr(app, "_stream_summary", unexpected_summary)
     async with running(app):
         await submit(app, "/compact tools")
         assert last_note(app) == (
@@ -205,12 +222,8 @@ async def test_compact_is_refused_while_a_reply_is_generating(tmp_path, monkeypa
         await release.wait()
         yield {"kind": "content", "chunk": "done"}
 
-    async def never(messages, model=None):
-        raise AssertionError("no summary request expected")
-        yield {}
-
     monkeypatch.setattr(app, "_stream_chat", slow)
-    monkeypatch.setattr(app, "_stream_summary", never)
+    monkeypatch.setattr(app, "_stream_summary", unexpected_summary)
     async with running(app):
         app._start_turn("question 5")
         await asyncio.wait_for(started.wait(), 2)
@@ -398,14 +411,7 @@ async def test_interrupted_summary_preserves_history(tmp_path, monkeypatch, endi
 
 async def test_quit_during_compaction_exits_without_compacting(tmp_path, monkeypatch):
     app = resumed_app(tmp_path)
-    started = asyncio.Event()
-
-    async def hang(messages, model=None):
-        started.set()
-        await asyncio.Event().wait()
-        yield {}
-
-    monkeypatch.setattr(app, "_stream_summary", hang)
+    started = pause_summary(app, monkeypatch)
     async with running(app):
         before = list(app._history)
         await app.handle({"Kind": "submit", "Value": "/compact"})
@@ -632,15 +638,8 @@ async def test_failed_mid_turn_summary_is_not_retried_and_the_reply_continues(
 
 async def test_escape_during_mid_turn_compaction_stops_the_reply(tmp_path, monkeypatch):
     app = auto_app(tmp_path, monkeypatch)
-    started = asyncio.Event()
-
-    async def hang(messages, model=None):
-        started.set()
-        await asyncio.Event().wait()
-        yield {}
-
     chat = tool_calling_chat(("t1", usage(900)), (None, usage(300)))
-    monkeypatch.setattr(app, "_stream_summary", hang)
+    started = pause_summary(app, monkeypatch)
     monkeypatch.setattr(app, "_stream_chat", chat)
     async with running(app):
         await app.handle({"Kind": "submit", "Value": "do the task"})
@@ -865,7 +864,6 @@ async def test_stream_overflow_after_a_tool_call(tmp_path, monkeypatch, summary_
 
 async def test_stopping_overflow_summary_never_drops_tools_or_retries(tmp_path, monkeypatch):
     app = auto_app(tmp_path, monkeypatch)
-    started = asyncio.Event()
     attempts = []
 
     async def chat(messages):
@@ -873,13 +871,8 @@ async def test_stopping_overflow_summary_never_drops_tools_or_retries(tmp_path, 
         raise ContextOverflowError("too long")
         yield {}
 
-    async def hang(messages, model=None):
-        started.set()
-        await asyncio.Event().wait()
-        yield {}
-
     monkeypatch.setattr(app, "_stream_chat", chat)
-    monkeypatch.setattr(app, "_stream_summary", hang)
+    started = pause_summary(app, monkeypatch)
     async with running(app):
         await app.handle({"Kind": "submit", "Value": "do the task"})
         await asyncio.wait_for(started.wait(), 2)
@@ -967,15 +960,8 @@ async def test_empty_mid_turn_summary_continues_without_compacting(tmp_path, mon
 
 async def test_quit_during_mid_turn_compaction_exits(tmp_path, monkeypatch):
     app = auto_app(tmp_path, monkeypatch)
-    started = asyncio.Event()
-
-    async def hang(messages, model=None):
-        started.set()
-        await asyncio.Event().wait()
-        yield {}
-
     chat = tool_calling_chat(("t1", usage(900)), (None, usage(300)))
-    monkeypatch.setattr(app, "_stream_summary", hang)
+    started = pause_summary(app, monkeypatch)
     monkeypatch.setattr(app, "_stream_chat", chat)
     async with running(app):
         await app.handle({"Kind": "submit", "Value": "do the task"})
@@ -991,13 +977,8 @@ async def test_overflow_with_nothing_to_summarise_fails_cleanly(tmp_path, monkey
     app = auto_app(tmp_path, monkeypatch)
     app._history[:] = app._history[:1]
     summary = summaries()
-
-    async def chat(messages, model=None):
-        raise ContextOverflowError("Request failed (HTTP 400): too long.")
-        yield {}
-
     monkeypatch.setattr(app, "_stream_summary", summary)
-    monkeypatch.setattr(app, "_stream_chat", chat)
+    monkeypatch.setattr(app, "_stream_chat", overflow_chat)
     async with running(app):
         await submit(app, "do the task")
         assert summary.requests == []
@@ -1011,16 +992,12 @@ async def test_overflow_whose_summary_fails_reports_both(tmp_path, monkeypatch):
     # There is no older output to drop beyond the two protected results.
     app = auto_app(tmp_path, monkeypatch, turns=2)
 
-    async def chat(messages, model=None):
-        raise ContextOverflowError("Request failed (HTTP 400): too long.")
-        yield {}
-
     async def fail(messages, model=None):
         raise RuntimeError("Request failed (HTTP 500).")
         yield {}
 
     monkeypatch.setattr(app, "_stream_summary", fail)
-    monkeypatch.setattr(app, "_stream_chat", chat)
+    monkeypatch.setattr(app, "_stream_chat", overflow_chat)
     async with running(app):
         await submit(app, "do the task")
         assert any("Could not compact" in n for n in notes(app))

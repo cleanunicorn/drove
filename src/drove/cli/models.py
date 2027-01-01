@@ -14,6 +14,7 @@ import typer
 from rich.text import Text
 
 from drove.cli.logo import banner
+from drove.cli.main import drove_command
 from drove.cli.output import (
     confirm_action,
     console,
@@ -92,8 +93,6 @@ def complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
 
 def _complete_model_config_key(ctx: typer.Context, incomplete: str) -> list[str]:
     """Complete model configuration keys."""
-    from drove.model_config import ModelConfig
-
     keys = sorted(ModelConfig.model_fields.keys())
     return [k for k in keys if k.startswith(incomplete)]
 
@@ -251,8 +250,6 @@ def list_models(
     ] = False,
 ) -> None:
     """List all downloaded models."""
-    from drove.model_store import ModelStore
-
     models_dir = _models_dir(ctx)
     models, hidden = ModelStore(models_dir).inventory()
 
@@ -819,55 +816,41 @@ def download_model(
         display.stage = "configuration"
         _finish_download(plan, primary, quant, missing_only=repair_config)
         _download_summary(plan, models_dir)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Exception) as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        configuring = display.stage == "configuration"
+        config_path = ctx.obj.get("config_path")
         retry = _download_retry_command(
             plan,
             quant,
             name,
             tts_engine,
-            repair_config=repair_config or display.stage == "configuration",
-            config_path=ctx.obj.get("config_path"),
+            repair_config=repair_config or configuring,
+            config_path=config_path,
         )
-        typer.echo("Download interrupted. Completed files were kept.", err=True)
-        typer.echo("Cached partial data will be reused where supported by Hugging Face.", err=True)
-        typer.echo(f"Resume: {retry}", err=True)
-        if _retry_needs_all_choice(plan):
-            typer.echo("Choose all variants again when prompted.", err=True)
-        raise typer.Exit(130) from None
-    except Exception as e:
-        retry = _download_retry_command(
-            plan,
-            quant,
-            name,
-            tts_engine,
-            repair_config=repair_config or display.stage == "configuration",
-            config_path=ctx.obj.get("config_path"),
-        )
-        if display.stage == "configuration":
-            message = "Files downloaded, but model configuration failed"
-        else:
-            message = f"Download failed for {display.filename or plan.repo_id}"
-        error(f"{message}: {e}")
-        typer.echo(
-            "Completed files were kept; cached partial data resumes where supported.", err=True
-        )
-        typer.echo(f"Retry: {retry}", err=True)
-        if _retry_needs_all_choice(plan):
-            typer.echo("Choose all variants again when prompted.", err=True)
-        if display.stage == "configuration":
+        if interrupted:
+            typer.echo("Download interrupted. Completed files were kept.", err=True)
             typer.echo(
-                "Inspect configuration: "
-                + _drove_command(ctx.obj.get("config_path"), "models", "config", plan.local_name),
-                err=True,
+                "Cached partial data will be reused where supported by Hugging Face.", err=True
             )
-        raise typer.Exit(1) from None
-
-
-def _drove_command(config_path: Path | None, *arguments: str) -> str:
-    args = ["drove"]
-    if config_path is not None:
-        args.extend(["--config", str(config_path)])
-    return shlex.join([*args, *arguments])
+            typer.echo(f"Resume: {retry}", err=True)
+        else:
+            message = (
+                "Files downloaded, but model configuration failed"
+                if configuring
+                else f"Download failed for {display.filename or plan.repo_id}"
+            )
+            error(f"{message}: {exc}")
+            typer.echo(
+                "Completed files were kept; cached partial data resumes where supported.", err=True
+            )
+            typer.echo(f"Retry: {retry}", err=True)
+        if _retry_needs_all_choice(plan):
+            typer.echo("Choose all variants again when prompted.", err=True)
+        if configuring and not interrupted:
+            command = drove_command(config_path, "models", "config", plan.local_name)
+            typer.echo(f"Inspect configuration: {command}", err=True)
+        raise typer.Exit(130 if interrupted else 1) from None
 
 
 def _download_retry_command(
@@ -893,7 +876,7 @@ def _download_retry_command(
     # for :QUANT). Keep the picker for that case instead of changing the scope.
     if not _retry_needs_all_choice(plan):
         args.append("--yes")
-    return _drove_command(config_path, *args)
+    return drove_command(config_path, *args)
 
 
 def _retry_needs_all_choice(plan: DownloadPlan) -> bool:
@@ -1046,163 +1029,97 @@ def model_config_cmd(
     """
     models_dir = _models_dir(ctx)
 
-    # Auto-detect global mode: if first arg is a known config key and not
-    # an existing model, treat it as global config operation.
+    # A model named after a setting takes precedence over implicit global mode.
     if not global_config and name is not None:
-        is_config_key = name in ModelConfig.model_fields
         is_model = _model_root(models_dir, name) is not None
-        if is_config_key and not is_model:
-            global_config = True
-
-    # --unset without a name arg → global unset
-    if not global_config and name is None and unset is not None:
+        global_config = name in ModelConfig.model_fields and not is_model
+    if name is None and unset is not None:
         global_config = True
 
     if global_config:
-        # Positional args shift: name→key, key→value
-        effective_key = name
-        effective_value = key
         if value is not None:
             error(
                 "Too many arguments for global config mode.",
                 next_step="See drove models config --help.",
             )
             raise typer.Exit(1)
-
-        if unset:
-            cfg = load_global_model_config(models_dir)
-            if unset not in ModelConfig.model_fields:
-                error(
-                    unknown("key", unset, ModelConfig.model_fields),
-                    next_step="List valid keys: drove models config --global --all",
-                )
-                raise typer.Exit(1)
-            updated = cfg.model_copy(update={unset: None})
-            try:
-                save_global_model_config(models_dir, updated)
-            except OSError as exc:
-                error(f"Could not write global model configuration: {exc}")
-                raise typer.Exit(1) from exc
-            success(
-                f"Unset '{unset}' from global config.",
-                next_step="Review effective settings: drove models config --global",
-            )
+        key, value = unset or name, key
+        if key is None:
+            _show_global_config(ctx, models_dir, show_all)
             return
-
-        if effective_key is None:
-            config = ctx.obj["config"]
-            base = _base_model_config(ctx)
-            cfg = load_global_model_config(models_dir)
+        path = models_dir
+        scope = "--global"
+        set_target = "in global config"
+        unset_target = "from global config"
+    else:
+        if name is None:
+            error(
+                "Missing model name.",
+                next_step="Use --global for global config or list models with drove models list.",
+            )
+            raise typer.Exit(1)
+        path = _find_model(models_dir, name)
+        key = unset or key
+        if key is None:
             all_fields = ModelConfig().model_dump()
-            layers: list[tuple[str, dict[str, object]]] = []
-            if config.auto_tune:
-                hw = detect_hardware(config.llama_server_bin)
-                auto_defaults = dict(hw.recommended_llama_defaults())
-                if auto_defaults:
-                    layers.append(("auto_tune", auto_defaults))
-            layers.extend(
-                [
-                    ("config.toml", base.to_dict()),
-                    ("_global.toml", cfg.to_dict()),
-                ]
+            heading(console(), "Model configuration", name)
+            _print_resolved_config(
+                all_fields,
+                _resolved_model_layers(ctx, models_dir, name, path),
+                show_all=show_all,
             )
-            heading(console(), "Global model configuration", "Effective values and their sources")
-            _print_resolved_config(all_fields, layers, show_all=show_all)
             return
+        scope = quote(name)
+        set_target = unset_target = f"for model '{name}'"
 
-        if effective_key not in ModelConfig.model_fields:
-            error(
-                unknown("key", effective_key, ModelConfig.model_fields),
-                next_step="List valid keys: drove models config --global --all",
-            )
-            raise typer.Exit(1)
-
-        if effective_value is None:
-            cfg = load_global_model_config(models_dir)
-            params = cfg.to_dict()
-            if effective_key in params:
-                typer.echo(str(params[effective_key]))
-            else:
-                typer.echo("(not set)")
-            return
-
-        try:
-            set_global_model_config_key(
-                models_dir,
-                effective_key,
-                effective_value,
-            )
-            success(
-                f"Set '{effective_key}' = {effective_value} in global config.",
-                next_step="Review effective settings: drove models config --global",
-            )
-        except (ValueError, OSError) as e:
-            error(str(e))
-            raise typer.Exit(1)
-        return
-
-    # Per-model config mode — name is required
-    if name is None:
-        error(
-            "Missing model name.",
-            next_step="Use --global for global config or list models with drove models list.",
-        )
-        raise typer.Exit(1)
-
-    model_path = _find_model(models_dir, name)
-
-    if unset:
-        cfg = load_model_config(model_path)
-        if unset not in ModelConfig.model_fields:
-            error(
-                unknown("key", unset, ModelConfig.model_fields),
-                next_step=f"List valid keys: drove models config {quote(name)} --all",
-            )
-            raise typer.Exit(1)
-        updated = cfg.model_copy(update={unset: None})
-        try:
-            save_model_config(model_path, updated)
-        except OSError as exc:
-            error(f"Could not write model configuration: {exc}")
-            raise typer.Exit(1) from exc
-        success(
-            f"Unset '{unset}' for model '{name}'.",
-            next_step=f"Review effective settings: drove models config {quote(name)}",
-        )
-        return
-
-    if key is None:
-        all_fields = ModelConfig().model_dump()
-        heading(console(), "Model configuration", name)
-        _print_resolved_config(
-            all_fields,
-            _resolved_model_layers(ctx, models_dir, name, model_path),
-            show_all=show_all,
-        )
-        return
-
+    load = load_global_model_config if global_config else load_model_config
     if key not in ModelConfig.model_fields:
         error(
             unknown("key", key, ModelConfig.model_fields),
-            next_step=f"List valid keys: drove models config {quote(name)} --all",
+            next_step=f"List valid keys: drove models config {scope} --all",
         )
         raise typer.Exit(1)
 
+    next_step = f"Review effective settings: drove models config {scope}"
+    if unset:
+        updated = load(path).model_copy(update={key: None})
+        save = save_global_model_config if global_config else save_model_config
+        try:
+            save(path, updated)
+        except OSError as exc:
+            kind = "global model" if global_config else "model"
+            error(f"Could not write {kind} configuration: {exc}")
+            raise typer.Exit(1) from exc
+        success(f"Unset '{key}' {unset_target}.", next_step=next_step)
+        return
     if value is None:
-        cfg = load_model_config(model_path)
-        params = cfg.to_dict()
+        params = load(path).to_dict()
         typer.echo(str(params[key]) if key in params else "(not set)")
         return
 
+    set_key = set_global_model_config_key if global_config else set_model_config_key
     try:
-        set_model_config_key(model_path, key, value)
-        success(
-            f"Set '{key}' = {value} for model '{name}'.",
-            next_step=f"Review effective settings: drove models config {quote(name)}",
-        )
-    except (ValueError, OSError) as e:
-        error(str(e))
+        set_key(path, key, value)
+        success(f"Set '{key}' = {value} {set_target}.", next_step=next_step)
+    except (ValueError, OSError) as exc:
+        error(str(exc))
         raise typer.Exit(1)
+
+
+def _show_global_config(ctx: typer.Context, models_dir: Path, show_all: bool) -> None:
+    config = ctx.obj["config"]
+    base = _base_model_config(ctx)
+    cfg = load_global_model_config(models_dir)
+    all_fields = ModelConfig().model_dump()
+    layers: list[tuple[str, dict[str, object]]] = []
+    if config.auto_tune:
+        hw = detect_hardware(config.llama_server_bin)
+        auto_defaults = dict(hw.recommended_llama_defaults())
+        if auto_defaults:
+            layers.append(("auto_tune", auto_defaults))
+    layers.extend([("config.toml", base.to_dict()), ("_global.toml", cfg.to_dict())])
+    heading(console(), "Global model configuration", "Effective values and their sources")
+    _print_resolved_config(all_fields, layers, show_all=show_all)
 
 
 def _base_model_config(ctx: typer.Context) -> ModelConfig:
@@ -1227,34 +1144,20 @@ def _resolved_model_layers(
     effective_cfg = global_cfg.layered(model_dict)
     backend = detect_backend(model_path, effective_cfg)
 
-    if backend == BACKEND_MLX:
-        layers: list[tuple[str, dict[str, object]]] = []
-        if config.auto_tune:
-            hw = detect_hardware(config.llama_server_bin)
-            mlx_rec = recommend_mlx_settings(
-                hw, estimate_primary_memory(model_path, effective_cfg, models_dir)
-            )
-            if mlx_rec.settings:
-                layers.append(("auto_tune", dict(mlx_rec.settings)))
-        layers.extend([("_global.toml", global_dict), (f"{name}.toml", model_dict)])
-        return layers
-
-    if backend == BACKEND_ASR:
-        layers = []
-        if config.auto_tune:
-            hw = detect_hardware(config.llama_server_bin)
-            asr_auto: dict[str, object] = {}
-            if hw.is_apple_silicon:
-                asr_auto["asr_device"] = "coreml"
-            elif hw.gpu_backend == "cuda":
-                asr_auto["asr_device"] = "cuda"
-            if asr_auto:
-                layers.append(("auto_tune", asr_auto))
-        layers.extend([("_global.toml", global_dict), (f"{name}.toml", model_dict)])
-        return layers
-
+    files = [("_global.toml", global_dict), (f"{name}.toml", model_dict)]
     if backend != BACKEND_LLAMA:
-        return [("_global.toml", global_dict), (f"{name}.toml", model_dict)]
+        if backend not in (BACKEND_MLX, BACKEND_ASR) or not config.auto_tune:
+            return files
+        hw = detect_hardware(config.llama_server_bin)
+        defaults: dict[str, object] = {}
+        if backend == BACKEND_MLX:
+            weights = estimate_primary_memory(model_path, effective_cfg, models_dir)
+            defaults = dict(recommend_mlx_settings(hw, weights).settings)
+        elif hw.is_apple_silicon:
+            defaults["asr_device"] = "coreml"
+        elif hw.gpu_backend == "cuda":
+            defaults["asr_device"] = "cuda"
+        return [("auto_tune", defaults), *files] if defaults else files
 
     raw_overrides = raw_llama_tuning_overrides(
         model_dict.get("extra_args", global_dict.get("extra_args")) or ()
@@ -1298,18 +1201,13 @@ def _resolved_model_layers(
         raw_overrides=raw_overrides,
     )
 
-    layers = []
+    layers: list[tuple[str, dict[str, object]]] = []
     if config.prompt_cache and uses_sliding_window_attention(model_path):
         layers.append(("prompt_cache", {"swa_full": True}))
     if auto_defaults:
         layers.append(("auto_tune", auto_defaults))
-    layers.extend(
-        [
-            ("config.toml", llama_overrides),
-            ("_global.toml", global_dict),
-            (f"{name}.toml", model_dict),
-        ]
-    )
+    layers.append(("config.toml", llama_overrides))
+    layers.extend(files)
     if raw_overrides:
         layers.append(("extra_args", raw_overrides))
 

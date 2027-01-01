@@ -377,18 +377,15 @@ class Server:
         self.opening.add(chat.id)
         try:
             await chat.tools.start(servers, cwd)
-            if method == "session/new":
+            new = method == "session/new"
+            if new:
                 result["sessionId"] = chat.id
-                chat.commands.apply_reasoning()
-                await chat.commands.advertise(save=False)
-                chat.agent.save()
             elif method == "session/load":
                 await chat.replay()
-                chat.commands.apply_reasoning()
-                await chat.commands.advertise()
-            else:
-                chat.commands.apply_reasoning()
-                await chat.commands.advertise()
+            chat.commands.apply_reasoning()
+            await chat.commands.advertise(save=not new)
+            if new:
+                chat.agent.save()
         except BaseException:
             await chat.tools.close()
             raise

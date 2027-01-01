@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,10 +20,7 @@ type codeHeader struct {
 }
 
 func codeHeading(language string, width int, p Palette, action string) (string, codeHeader) {
-	label := panelLine(language)
-	if label == "" {
-		label = "plain"
-	}
+	label := cmp.Or(panelLine(language), "plain")
 	buttons := "Copy  " + action
 	if width >= 24 {
 		width-- // leave a cell between the actions and a side pane
@@ -183,7 +181,7 @@ func (t *Transcript) viewerMouse(m tea.MouseMsg) Action {
 // Render the block directly so markup inside it stays literal. Disable
 // Glamour margins and wrapping, leaving those to the viewport.
 func (v *codeViewer) highlight(p Palette) {
-	src := strings.ReplaceAll(clean(v.block.code), "\t", "    ")
+	src := safeText(v.block.code)
 	v.styled = highlightCode(src, v.block.language, p)
 	if v.styled == nil {
 		v.styled = strings.Split(strings.TrimSuffix(src, "\n"), "\n")

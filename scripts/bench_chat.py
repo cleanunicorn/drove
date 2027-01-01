@@ -183,13 +183,10 @@ def matches(root: Path, expected: dict[str, str]) -> bool:
 def patch(before: Path, after: Path) -> str:
     changes = []
     rel_paths = {
-        p.relative_to(before)
-        for p in before.rglob("*")
-        if p.is_file() and ".git" not in p.relative_to(before).parts
-    } | {
-        p.relative_to(after)
-        for p in after.rglob("*")
-        if p.is_file() and ".git" not in p.relative_to(after).parts
+        path.relative_to(root)
+        for root in (before, after)
+        for path in root.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(root).parts
     }
     for name in sorted(rel_paths):
         original = before / name

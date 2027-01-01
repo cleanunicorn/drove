@@ -167,16 +167,7 @@ func observePageCommand(r io.Reader, w io.Writer) int {
 		fmt.Fprintln(os.Stderr, "invalid request")
 		return 2
 	}
-	var (
-		page  []observeEntry
-		total int
-		err   error
-	)
-	if req.Query != "" {
-		page, total, err = searchRecordsPage(context.Background(), req.Dir, req.Query, req.Model, req.Offset, req.Limit)
-	} else {
-		page, total, err = listRecordsPage(context.Background(), req.Dir, req.Model, req.Offset, req.Limit)
-	}
+	page, total, err := listRecordsPage(context.Background(), req.Dir, req.Model, req.Query, req.Offset, req.Limit)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "unable to read requests")
 		return 1

@@ -173,36 +173,14 @@ async def main() -> None:
         await backend_task
 
     results = [
-        {
-            "name": "Single SSE (200 chunks) median",
-            "before": direct_single["median_ms"],
-            "after": proxy_single["median_ms"],
-            "better": "lower",
-        },
-        {
-            "name": "Single SSE (200 chunks) p95",
-            "before": direct_single["p95_ms"],
-            "after": proxy_single["p95_ms"],
-            "better": "lower",
-        },
-        {
-            "name": "16x Concurrent SSE median",
-            "before": direct_conc["median_ms"],
-            "after": proxy_conc["median_ms"],
-            "better": "lower",
-        },
-        {
-            "name": "16x Concurrent SSE p95",
-            "before": direct_conc["p95_ms"],
-            "after": proxy_conc["p95_ms"],
-            "better": "lower",
-        },
-        {
-            "name": "16x Concurrent SSE total wall",
-            "before": direct_conc["wall_ms"],
-            "after": proxy_conc["wall_ms"],
-            "better": "lower",
-        },
+        {"name": name, "before": direct[key], "after": proxy[key], "better": "lower"}
+        for name, key, direct, proxy in (
+            ("Single SSE (200 chunks) median", "median_ms", direct_single, proxy_single),
+            ("Single SSE (200 chunks) p95", "p95_ms", direct_single, proxy_single),
+            ("16x Concurrent SSE median", "median_ms", direct_conc, proxy_conc),
+            ("16x Concurrent SSE p95", "p95_ms", direct_conc, proxy_conc),
+            ("16x Concurrent SSE total wall", "wall_ms", direct_conc, proxy_conc),
+        )
     ]
     out_path = os.environ.get("BENCH_OUT")
     if out_path:

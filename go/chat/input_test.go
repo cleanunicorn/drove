@@ -105,25 +105,32 @@ func TestFramedInputPreservesNonCoalescableMouseBurstOver256Bytes(t *testing.T) 
 	}
 }
 
-func TestFramedInputReassemblesSplitSGRReads(t *testing.T) {
-	seq := "\x1b[<32;54;51M"
+// Split every report at every byte boundary to simulate ConPTY/SSH reads.
+func splitReports(t *testing.T, seqs ...string) *inputSpy {
+	t.Helper()
 	pr, pw := io.Pipe()
 	fi := newFramedInput(pr, 40*time.Millisecond, func() { _ = pr.Close() })
 	defer fi.Close()
 
 	go func() {
 		defer pw.Close()
-		// Split at every single byte offset to simulate ConPTY/SSH chunk boundaries.
-		for split := 1; split < len(seq); split++ {
-			_, _ = pw.Write([]byte(seq[:split]))
-			time.Sleep(2 * time.Millisecond)
-			_, _ = pw.Write([]byte(seq[split:]))
-			time.Sleep(2 * time.Millisecond)
+		for _, seq := range seqs {
+			for split := 1; split < len(seq); split++ {
+				_, _ = pw.Write([]byte(seq[:split]))
+				time.Sleep(2 * time.Millisecond)
+				_, _ = pw.Write([]byte(seq[split:]))
+				time.Sleep(2 * time.Millisecond)
+			}
 		}
 		_, _ = pw.Write([]byte{0x11})
 	}()
 
-	spy := runThroughBubbleTea(t, fi)
+	return runThroughBubbleTea(t, fi)
+}
+
+func TestFramedInputReassemblesSplitSGRReads(t *testing.T) {
+	seq := "\x1b[<32;54;51M"
+	spy := splitReports(t, seq)
 	if len(spy.keys) != 0 {
 		t.Fatalf("expected zero leaked keys on split SGR reads, got %+v", spy.keys)
 	}
@@ -365,26 +372,52 @@ func TestFramedInputWheelFormatsAndSignedSGR(t *testing.T) {
 	}
 }
 
+func TestFramedInputPasteBoundaries(t *testing.T) {
+	for _, tt := range []struct {
+		pending string
+		limit   int
+		n       int
+		inPaste bool
+	}{
+		{"\x1b[201~x", 5, 5, true},
+		{"\x1b[201~x", 7, 6, false},
+		{"a\x1b[201~", 6, 1, true},
+		{"a\x1b[201", 6, 1, true},
+		{"a\x1b[2A", 5, 5, true},
+		{"界", 2, 2, true},
+		{"a界", 2, 1, true},
+	} {
+		fi := framedInput{pending: []byte(tt.pending), inPaste: true}
+		if n, paste := fi.measureChunk(tt.limit); n != tt.n || paste != tt.inPaste {
+			t.Errorf("measureChunk(%q, %d) = (%d, %t), want (%d, %t)", tt.pending, tt.limit, n, paste, tt.n, tt.inPaste)
+		}
+	}
+}
+
+func TestFramedInputMouseRewriteBounds(t *testing.T) {
+	for in, want := range map[string]string{
+		"\x1b[32;0;10000009M": "\x1b[<0;1;10000009M",
+		"\x1b[287;1;2M":       "\x1b[<255;1;2M",
+		"\x1b[288;1;2M":       "\x1b[288;1;2M",
+		"\x1b[32;10000010;1M": "\x1b[32;10000010;1M",
+		"\x1b[32;-1;1M":       "\x1b[32;-1;1M",
+		"\x1b[<255;-1;0m":     "\x1b[<255;1;1m",
+		"\x1b[<256;-1;1M":     "\x1b[<256;-1;1M",
+		"\x1b[<0;--1;2M":      "\x1b[<0;--1;2M",
+		"\x1b[<0;-;2M":        "\x1b[<0;-;2M",
+		"\x1b[<35;1;2M\x1b[67;3;4M\x1b[13;2u\x1b[<35;-5;6M\x1b[<35;7": "\x1b[<35;3;4M\n\x1b[<35;1;6M\x1b[<35;7",
+	} {
+		fi := framedInput{pending: []byte(in)}
+		fi.normalizePending()
+		if got := string(fi.pending); got != want {
+			t.Errorf("normalizePending(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestFramedInputReassemblesSplitSignedSGRAndURXVT(t *testing.T) {
 	seqs := []string{"\x1b[<64;-2;10M", "\x1b[96;15;10M"}
-	pr, pw := io.Pipe()
-	fi := newFramedInput(pr, 40*time.Millisecond, func() { _ = pr.Close() })
-	defer fi.Close()
-
-	go func() {
-		defer pw.Close()
-		for _, seq := range seqs {
-			for split := 1; split < len(seq); split++ {
-				_, _ = pw.Write([]byte(seq[:split]))
-				time.Sleep(2 * time.Millisecond)
-				_, _ = pw.Write([]byte(seq[split:]))
-				time.Sleep(2 * time.Millisecond)
-			}
-		}
-		_, _ = pw.Write([]byte{0x11})
-	}()
-
-	spy := runThroughBubbleTea(t, fi)
+	spy := splitReports(t, seqs...)
 	if len(spy.keys) != 0 {
 		t.Fatalf("expected zero leaked keys, got %+v", spy.keys)
 	}
@@ -400,52 +433,40 @@ func TestFramedInputReassemblesSplitSignedSGRAndURXVT(t *testing.T) {
 }
 
 func TestMouseModeOutputAugmentsMouseTransitions(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	out := &mouseModeOutput{file: w}
-	var v any = out
-	if _, ok := v.(term.File); !ok {
-		t.Fatal("mouseModeOutput must implement term.File")
-	}
-	for _, s := range []string{"\x1b[?1049h", "\x1b[?1003h", "\x1b[?1006h", "frame", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", "\x1b[?1049l"} {
-		n, err := io.WriteString(out, s)
-		if err != nil || n != len(s) {
-			t.Fatalf("Write(%q) = (%d, %v)", s, n, err)
-		}
-	}
-	_ = w.Close()
-	got, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "\x1b[?1049h" + mouseModeSetup + "\x1b[?1003h\x1b[?1006hframe\x1b[?1002l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?1049l"
-	if string(got) != want {
-		t.Fatalf("got %q, want %q", string(got), want)
-	}
-
-	// Cell-motion screens (observe/pick) also reset stale formats and clear ?1000l once.
-	r2, w2, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r2.Close()
-	out2 := &mouseModeOutput{file: w2}
-	for _, s := range []string{"\x1b[?1049h", "\x1b[?1002h", "\x1b[?1006h", "frame", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", "\x1b[?1049l"} {
-		n, err := io.WriteString(out2, s)
-		if err != nil || n != len(s) {
-			t.Fatalf("Write(%q) = (%d, %v)", s, n, err)
-		}
-	}
-	_ = w2.Close()
-	got2, err := io.ReadAll(r2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want2 := "\x1b[?1049h" + mouseModeSetup + "\x1b[?1006hframe\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l"
-	if string(got2) != want2 {
-		t.Fatalf("cell motion got %q, want %q", string(got2), want2)
+	for _, tt := range []struct {
+		name string
+		mode string
+		want string
+	}{
+		{"all-motion", "\x1b[?1003h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1003h\x1b[?1006hframe\x1b[?1002l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
+		{"cell-motion", "\x1b[?1002h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1006hframe\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			defer w.Close()
+			out := &mouseModeOutput{file: w}
+			var v any = out
+			if _, ok := v.(term.File); !ok {
+				t.Fatal("mouseModeOutput must implement term.File")
+			}
+			for _, s := range []string{"\x1b[?1049h", tt.mode, "\x1b[?1006h", "frame", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", "\x1b[?1049l"} {
+				n, err := io.WriteString(out, s)
+				if err != nil || n != len(s) {
+					t.Fatalf("Write(%q) = (%d, %v)", s, n, err)
+				}
+			}
+			_ = w.Close()
+			got, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Fatalf("mode %q got %q, want %q", tt.mode, got, tt.want)
+			}
+		})
 	}
 }

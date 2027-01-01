@@ -671,6 +671,25 @@ def _search(path: Path, context: ToolContext | None = None, **args) -> str:
     return execute_tool("search_files", json.dumps({"path": str(path), **args}), context=context)
 
 
+def test_search_context_merges_overlaps_and_separates_only_gaps(tmp_path, monkeypatch):
+    path = tmp_path / "a"
+    path.write_text("hit\nhit\na\nb\nhit\nc\nskip\nd\nhit\nhit")
+    monkeypatch.setattr(tools, "_SEARCH_MAX_MATCHES_PER_FILE", 4)
+    assert _search(path, content_query="hit", context_lines=1).splitlines() == [
+        "a:1: hit",
+        "a:2: hit",
+        "a-3- a",
+        "a-4- b",
+        "a:5: hit",
+        "a-6- c",
+        "--",
+        "a-8- d",
+        "a:9: hit",
+        "a-10- hit",
+        "a: … (+1 more matches in file)",
+    ]
+
+
 def test_search_checks_the_name_before_reading_content(tmp_path: Path, opened) -> None:
     (tmp_path / "match.py").write_text("needle")
     (tmp_path / "other.txt").write_text("needle")
@@ -2102,3 +2121,25 @@ def test_optional_python_search_ranges(tmp_path, monkeypatch, context_lines):
     other = tmp_path / "example.txt"
     other.write_text(source)
     assert "start_line" not in _search(other, **args)
+
+
+@pytest.mark.parametrize(
+    ("text", "old", "new", "expected"),
+    [
+        ("  a\r\n       b", "a\n b", "x\n y", "  x\r\n   y"),
+        ("\ta\n\t\tb\n", "a\n b\n", "x\n    y\n", "\tx\n\t\ty\n"),
+        ("a  \na  \na  \n", "a\na\n", "x\n", "x\na  \n"),
+        ("  a\n  a\n  a", "a\na", "x", "  x\n  a"),
+    ],
+)
+def test_block_replacements_preserve_anchors_and_skip_overlaps(text, old, new, expected):
+    from drove.tools_edit import apply_edits_to_text
+
+    assert apply_edits_to_text(text, [(old, new, True)], "demo") == expected
+
+
+def test_trimmed_anchors_require_a_unique_match_even_for_replace_all():
+    from drove.tools_edit import _Refused, apply_edits_to_text
+
+    with pytest.raises(_Refused, match=r"2 locations in demo \(lines 1, 3\)"):
+        apply_edits_to_text("  a\n      b\n a\n   b", [("a\nb", "x", True)], "demo")

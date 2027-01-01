@@ -742,6 +742,17 @@ def recommend_model_settings(
     clear_keys: list[str] = []
     notes: list[str] = []
 
+    def fit(reason: str) -> None:
+        clear_keys.append("n_gpu_layers")
+        settings["fit"] = "on"
+        reasons["fit"] = reason
+
+    def quantize_kv(reason: str) -> None:
+        for cache in ("k", "v"):
+            key = f"cache_type_{cache}"
+            settings.setdefault(key, "q8_0")
+            reasons.setdefault(key, f"Halve {cache.upper()}-cache {reason}")
+
     is_discrete_gpu = not hw.is_apple_silicon and hw.gpu_vram_bytes > 0
     # Weights can be split across GPUs, so fit checks use the total; per-device
     # buffers (the MoE expert cache, KV pressure on small cards) use one card.
@@ -791,13 +802,41 @@ def recommend_model_settings(
         )
         non_experts_fit = non_expert_gpu <= int(vram * 0.85)
         vram_reserve = max(1536 * _MIB, int(device_vram * 0.25))
-        if non_experts_fit and capabilities.cpu_moe and capabilities.moe_cache_mib:
+        use_cache = capabilities.cpu_moe and capabilities.moe_cache_mib
+        cpu_layers = gpu_moe_layers = total_moe_layers = 0
+        if non_experts_fit and capabilities.n_cpu_moe and not use_cache:
+            free_for_experts = vram - non_expert_gpu - vram_reserve * gpu_count
+            cpu_layers, gpu_moe_layers, total_moe_layers = _plan_partial_cpu_moe(
+                profile, free_for_experts
+            )
+
+        if non_experts_fit and (capabilities.cpu_moe or cpu_layers > 0):
             settings["n_gpu_layers"] = -1
             reasons["n_gpu_layers"] = "Keep attention, shared layers, and KV cache on the GPU"
-            settings["cpu_moe"] = True
-            reasons["cpu_moe"] = (
-                "Offload routed MoE experts to host RAM so active layers fit in VRAM"
+            if cpu_layers > 0:
+                settings["n_cpu_moe"] = cpu_layers
+                reasons["n_cpu_moe"] = (
+                    f"Offload MoE experts in blocks 0-{cpu_layers - 1} "
+                    f"({total_moe_layers - gpu_moe_layers} MoE layer(s)) to host RAM; "
+                    f"keep {gpu_moe_layers} of {total_moe_layers} MoE layer(s) in VRAM"
+                )
+            else:
+                settings["cpu_moe"] = True
+                reasons["cpu_moe"] = (
+                    "Offload routed MoE experts to host RAM so active layers fit in VRAM"
+                )
+                if not use_cache:
+                    notes.append(
+                        "Upgrade llama-server for --moe-cache-mib to cache hot MoE experts in VRAM."
+                    )
+        elif capabilities.fit:
+            fit(
+                "Non-expert layers alone exceed VRAM; let llama-server fit layers automatically"
+                if not non_experts_fit
+                else "Auto-fit layers and context into available GPU VRAM"
             )
+
+        if non_experts_fit and use_cache:
             per_device_non_expert = non_expert_gpu // gpu_count
             free_for_cache = device_vram - per_device_non_expert - vram_reserve
             cache_mib = (free_for_cache // (256 * _MIB)) * 256
@@ -813,88 +852,23 @@ def recommend_model_settings(
                     reasons["moe_cache_cpu_share"] = (
                         "Compute half of MoE cache misses on CPU to reduce PCIe stalls"
                     )
-        elif non_experts_fit and (capabilities.n_cpu_moe or capabilities.cpu_moe):
-            free_for_experts = vram - non_expert_gpu - vram_reserve * gpu_count
-            cpu_layers, gpu_moe_layers, total_moe_layers = (
-                _plan_partial_cpu_moe(profile, free_for_experts)
-                if capabilities.n_cpu_moe
-                else (0, 0, 0)
-            )
-            if cpu_layers > 0 and gpu_moe_layers >= 1:
-                settings["n_gpu_layers"] = -1
-                reasons["n_gpu_layers"] = "Keep attention, shared layers, and KV cache on the GPU"
-                settings["n_cpu_moe"] = cpu_layers
-                reasons["n_cpu_moe"] = (
-                    f"Offload MoE experts in blocks 0-{cpu_layers - 1} "
-                    f"({total_moe_layers - gpu_moe_layers} MoE layer(s)) to host RAM; "
-                    f"keep {gpu_moe_layers} of {total_moe_layers} MoE layer(s) in VRAM"
-                )
-            elif capabilities.cpu_moe:
-                settings["n_gpu_layers"] = -1
-                reasons["n_gpu_layers"] = "Keep attention, shared layers, and KV cache on the GPU"
-                settings["cpu_moe"] = True
-                reasons["cpu_moe"] = (
-                    "Offload routed MoE experts to host RAM so active layers fit in VRAM"
-                )
-                notes.append(
-                    "Upgrade llama-server for --moe-cache-mib to cache hot MoE experts in VRAM."
-                )
-            elif capabilities.fit:
-                clear_keys.append("n_gpu_layers")
-                settings["fit"] = "on"
-                reasons["fit"] = "Auto-fit layers and context into available GPU VRAM"
-        elif capabilities.fit:
-            clear_keys.append("n_gpu_layers")
-            settings["fit"] = "on"
-            reasons["fit"] = (
-                "Non-expert layers alone exceed VRAM; let llama-server fit layers automatically"
-                if not non_experts_fit
-                else "Auto-fit layers and context into available GPU VRAM"
-            )
 
-        if device_vram <= 12 * _GIB and (
-            "cpu_moe" in settings or "n_cpu_moe" in settings or settings.get("fit") == "on"
-        ):
-            settings["cache_type_k"] = "q8_0"
-            reasons["cache_type_k"] = (
-                "Halve K-cache VRAM so more memory stays free for MoE experts and context"
-            )
-            settings["cache_type_v"] = "q8_0"
-            reasons["cache_type_v"] = (
-                "Halve V-cache VRAM so more memory stays free for MoE experts and context"
-            )
+        if device_vram <= 12 * _GIB and settings.keys() & {"cpu_moe", "n_cpu_moe", "fit"}:
+            quantize_kv("VRAM so more memory stays free for MoE experts and context")
     elif exceeds_vram:
         if capabilities.fit:
-            clear_keys.append("n_gpu_layers")
-            settings["fit"] = "on"
-            reasons["fit"] = (
-                "Model exceeds VRAM; let llama-server fit layers and context automatically"
-            )
+            fit("Model exceeds VRAM; let llama-server fit layers and context automatically")
         if device_vram <= 12 * _GIB:
-            settings["cache_type_k"] = "q8_0"
-            reasons["cache_type_k"] = "Halve K-cache VRAM on a <=12 GiB GPU"
-            settings["cache_type_v"] = "q8_0"
-            reasons["cache_type_v"] = "Halve V-cache VRAM on a <=12 GiB GPU"
+            quantize_kv("VRAM on a <=12 GiB GPU")
     elif hw.is_apple_silicon and metal_budget > 0 and metal_weights > int(metal_budget * 0.85):
         if metal_weights > metal_budget and capabilities.fit:
-            clear_keys.append("n_gpu_layers")
-            settings["fit"] = "on"
-            reasons["fit"] = (
-                "Weights exceed the Metal wired-memory ceiling; fit layers automatically"
-            )
+            fit("Weights exceed the Metal wired-memory ceiling; fit layers automatically")
             if hw.recommended_wired_limit_mb is not None:
                 notes.append(
                     "Raise macOS Metal wired memory for full GPU offload: "
                     f"sudo sysctl iogpu.wired_limit_mb={hw.recommended_wired_limit_mb}"
                 )
-        settings["cache_type_k"] = "q8_0"
-        reasons["cache_type_k"] = (
-            "Halve K-cache memory so weights and context fit within Metal wired memory"
-        )
-        settings["cache_type_v"] = "q8_0"
-        reasons["cache_type_v"] = (
-            "Halve V-cache memory so weights and context fit within Metal wired memory"
-        )
+        quantize_kv("memory so weights and context fit within Metal wired memory")
 
     # Fitting GPU layers bails out if tensor placement is already overridden.
     if (
@@ -945,14 +919,7 @@ def recommend_model_settings(
 
     # 5. Explicit KV quantization request (e.g. `drove tune <model> --kv-quant`).
     if kv_quant:
-        settings.setdefault("cache_type_k", "q8_0")
-        reasons.setdefault(
-            "cache_type_k", "Halve K-cache memory bandwidth with near-lossless 8-bit KV"
-        )
-        settings.setdefault("cache_type_v", "q8_0")
-        reasons.setdefault(
-            "cache_type_v", "Halve V-cache memory bandwidth with near-lossless 8-bit KV"
-        )
+        quantize_kv("memory bandwidth with near-lossless 8-bit KV")
 
     return ModelTuningRecommendation(
         settings=settings,
@@ -1286,9 +1253,14 @@ def resolve_llama_tuning_layer(
         or bool(pre_explicit.get("override_tensor"))
     )
 
-    clear_keys: set[str] = set()
-    if auto_tune and tuning is not None and not explicit_fit_off and not has_user_tensor_override:
-        clear_keys.update(tuning.clear_keys)
+    clear_keys = (
+        set(tuning.clear_keys)
+        if auto_tune
+        and tuning is not None
+        and not explicit_fit_off
+        and not has_user_tensor_override
+        else set()
+    )
     if explicit_fit == "on":
         clear_keys.add("n_gpu_layers")
     for key in sorted(clear_keys):
@@ -1305,46 +1277,42 @@ def resolve_llama_tuning_layer(
     ):
         effective_llama.pop("cache_ram", None)
 
-    user_explicit = {**effective_llama, **global_dict, **model_dict, **raw_overrides}
-    auto_defaults: dict[str, Any] = {}
-    dropped_v_cache = False
-    blocked_fit_ngl = False
-    if auto_tune:
-        auto_defaults = dict(hardware.recommended_llama_defaults())
-        if tuning is not None:
-            if not explicit_fit_off and not has_user_tensor_override:
-                for key in tuning.clear_keys:
-                    auto_defaults.pop(key, None)
-            rec_settings = {k: v for k, v in tuning.settings.items() if k not in raw_overrides}
-            if has_user_tensor_override and explicit_fit != "on":
-                rec_settings.pop("fit", None)
-            if explicit_fit == "on":
-                rec_settings.pop("override_tensor", None)
-            if "n_cpu_moe" in user_explicit:
-                rec_settings.pop("cpu_moe", None)
-                rec_settings.pop("moe_cache_mib", None)
-                rec_settings.pop("moe_cache_cpu_share", None)
-            if "cpu_moe" in user_explicit:
-                rec_settings.pop("n_cpu_moe", None)
-            if user_explicit.get("cpu_moe") is False:
-                rec_settings.pop("moe_cache_mib", None)
-                rec_settings.pop("moe_cache_cpu_share", None)
-            if has_explicit_speculative(user_explicit):
-                rec_settings.pop("spec_type", None)
-            blocked_fit_ngl = (
-                rec_settings.get("fit") == "on"
-                and "fit" not in user_explicit
-                and "n_gpu_layers" in user_explicit
-            )
-            effective_flash_attn = user_explicit.get("flash_attn", auto_defaults.get("flash_attn"))
-            if "cache_type_v" not in user_explicit and drop_flash_attn_dependent(
-                rec_settings, effective_flash_attn
-            ):
-                dropped_v_cache = True
-            auto_defaults.update(rec_settings)
-        if explicit_fit == "on":
-            auto_defaults.pop("n_gpu_layers", None)
+    if not auto_tune:
+        return {}, effective_llama, False, False
 
+    auto_defaults = dict(hardware.recommended_llama_defaults())
+    for key in clear_keys:
+        auto_defaults.pop(key, None)
+    if tuning is None:
+        return auto_defaults, effective_llama, False, False
+
+    user_explicit = {**effective_llama, **global_dict, **model_dict, **raw_overrides}
+    rec_settings = {k: v for k, v in tuning.settings.items() if k not in raw_overrides}
+    if has_user_tensor_override and explicit_fit != "on":
+        rec_settings.pop("fit", None)
+    if explicit_fit == "on":
+        rec_settings.pop("override_tensor", None)
+        rec_settings.pop("n_gpu_layers", None)
+    if "n_cpu_moe" in user_explicit:
+        rec_settings.pop("cpu_moe", None)
+    if "cpu_moe" in user_explicit:
+        rec_settings.pop("n_cpu_moe", None)
+    if "n_cpu_moe" in user_explicit or user_explicit.get("cpu_moe") is False:
+        rec_settings.pop("moe_cache_mib", None)
+        rec_settings.pop("moe_cache_cpu_share", None)
+    if has_explicit_speculative(user_explicit):
+        rec_settings.pop("spec_type", None)
+
+    blocked_fit_ngl = (
+        rec_settings.get("fit") == "on"
+        and "fit" not in user_explicit
+        and "n_gpu_layers" in user_explicit
+    )
+    effective_flash_attn = user_explicit.get("flash_attn", auto_defaults.get("flash_attn"))
+    dropped_v_cache = "cache_type_v" not in user_explicit and bool(
+        drop_flash_attn_dependent(rec_settings, effective_flash_attn)
+    )
+    auto_defaults.update(rec_settings)
     return auto_defaults, effective_llama, dropped_v_cache, blocked_fit_ngl
 
 

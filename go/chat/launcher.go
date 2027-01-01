@@ -331,8 +331,7 @@ func (page *menuPage) view(width, height int, p Palette) string {
 	if page.kind == "files" {
 		page.size = min(page.size, max(1, len(page.matches)))
 	}
-	page.top = max(0, min(page.top, page.row, len(page.matches)-page.size))
-	page.top = max(page.top, page.row-page.size+1)
+	page.top = scrollTop(page.top, page.row, len(page.matches), page.size)
 	page.firstY = len(lines)
 	for j := 0; j < page.size; j++ {
 		i := page.top + j

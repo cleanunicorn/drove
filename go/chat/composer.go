@@ -656,7 +656,7 @@ func (c *Composer) Drag(x, y int) {
 
 // A command description may include the usage, as "/rename NAME — ...".
 func (item suggestion) description() (args, desc string) {
-	desc = strings.Join(strings.Fields(clean(item.Description)), " ")
+	desc = panelLine(item.Description)
 	if usage, rest, ok := strings.Cut(desc, " — "); ok && (usage == item.Name || strings.HasPrefix(usage, item.Name+" ")) {
 		args = strings.TrimPrefix(usage, item.Name)
 		desc = rest
@@ -748,8 +748,7 @@ func (c *Composer) View(width, maxHeight int, busy bool, p Palette) string {
 	if c.Completing() && maxHeight > 1 {
 		height = min(height, maxHeight-1)
 	}
-	c.top = max(0, min(c.top, rows-height, c.points[idx].row))
-	c.top = max(c.top, c.points[idx].row-height+1)
+	c.top = scrollTop(c.top, c.points[idx].row, rows, height)
 	lines := c.menu(width, min(maxHeight-height, 6), p)
 	color := p.Accent
 	if busy {

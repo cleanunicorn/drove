@@ -9,7 +9,8 @@ import platform
 import shlex
 import shutil
 import subprocess
-from dataclasses import replace
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
@@ -18,7 +19,8 @@ from rich.text import Text
 
 from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
 from drove.cli.logo import banner
-from drove.cli.models import _drove_command, _valid_name, complete_model_name
+from drove.cli.main import drove_command
+from drove.cli.models import _valid_name, complete_model_name
 from drove.cli.output import (
     console,
     error,
@@ -75,6 +77,8 @@ from drove.runtimes import diagnostic_binary, resolve_binary
 from drove.workload import recommend_workload, workload_context
 
 if TYPE_CHECKING:
+    from rich.console import Console
+
     from drove.bench import BenchReport
     from drove.bench_results import SavedBenchmark
     from drove.cli.bench import BenchOptions as _BenchOptions
@@ -115,16 +119,16 @@ def _llama_default_reasons(hw: HardwareProfile) -> dict[str, str]:
     )
     return {
         "n_gpu_layers": f"Offload layers to {gpu_label}",
-        "flash_attn": "Enable Flash Attention for faster prefill & lower KV bandwidth",
-        "cache_reuse": "Shift & reuse KV blocks when agents edit mid-conversation",
-        "cache_ram": "Keep multiple long-context prompt caches warm in host CPU RAM",
-        "batch_size": "Larger GPU prefill batch throughput",
-        "ubatch_size": "Larger GPU physical micro-batch size",
         "threads": (
             "Match the worker count to detected performance cores"
             if hw.is_apple_silicon
             else "Match the worker count to detected physical or performance cores"
         ),
+        "flash_attn": "Enable Flash Attention for faster prefill & lower KV bandwidth",
+        "cache_reuse": "Shift & reuse KV blocks when agents edit mid-conversation",
+        "cache_ram": "Keep multiple long-context prompt caches warm in host CPU RAM",
+        "batch_size": "Larger GPU prefill batch throughput",
+        "ubatch_size": "Larger GPU physical micro-batch size",
         "no_warmup": "Skip redundant startup forward pass",
     }
 
@@ -177,35 +181,19 @@ def _flatten_recommendations(
         )
 
     llama = dict(overrides.get("llama_server") or {})
-    reasons = _llama_default_reasons(hw)
-    for key in (
-        "n_gpu_layers",
-        "threads",
-        "flash_attn",
-        "cache_reuse",
-        "cache_ram",
-        "batch_size",
-        "ubatch_size",
-        "no_warmup",
-    ):
+    for key, reason in _llama_default_reasons(hw).items():
         if key in llama:
-            rows.append((f"llama_server.{key}", llama[key], reasons[key]))
+            rows.append((f"llama_server.{key}", llama[key], reason))
 
     if kv_quant:
-        rows.append(
-            (
-                "llama_server.cache_type_k",
-                "q8_0",
-                "Halve K-cache memory bandwidth with near-lossless 8-bit KV",
+        for cache in ("k", "v"):
+            rows.append(
+                (
+                    f"llama_server.cache_type_{cache}",
+                    "q8_0",
+                    f"Halve {cache.upper()}-cache memory bandwidth with near-lossless 8-bit KV",
+                )
             )
-        )
-        rows.append(
-            (
-                "llama_server.cache_type_v",
-                "q8_0",
-                "Halve V-cache memory bandwidth with near-lossless 8-bit KV",
-            )
-        )
     return rows
 
 
@@ -456,32 +444,165 @@ def _hw_summary_label(hw: HardwareProfile) -> str:
     return f"CPU mode · {_fmt_gib(hw.total_memory_bytes)} RAM"
 
 
+_GGUF_PLAN_KEYS = (
+    "n_gpu_layers",
+    "cpu_moe",
+    "n_cpu_moe",
+    "moe_cache_mib",
+    "moe_cache_cpu_share",
+    "load_mode",
+    "lazy_mode",
+    "repack",
+    "override_tensor",
+    "fit",
+    "fit_target",
+    "fit_ctx",
+    "tensor_split",
+    "mlock",
+    "ctx_size",
+    "n_parallel",
+    "ctx_checkpoints",
+    "threads_batch",
+    "cache_type_k",
+    "cache_type_v",
+    "spec_type",
+    "draft_p_min",
+    "threads",
+    "cpu_mask",
+    "cpu_strict",
+    "poll",
+    "flash_attn",
+    "cache_reuse",
+    "cache_ram",
+    "batch_size",
+    "ubatch_size",
+    "no_warmup",
+)
+
+
+@dataclass
+class _ModelTuning:
+    """Shared inputs, preview and sidecar updates for GGUF and MLX models."""
+
+    name: str
+    primary: Path
+    current: ModelConfig
+    workload: Workload
+    locked: set[str]
+    pinned: dict[str, Any]
+    apply: bool
+    backend: str
+
+    def __post_init__(self) -> None:
+        self.pinned = dict(self.pinned)
+        self.locked = set(self.locked) | self.pinned.keys()
+
+    def inputs(self) -> tuple[set[str], dict[str, Any]]:
+        previous = self.current.tuned_keys - self.locked
+        sidecar = {k: v for k, v in self.current.to_dict().items() if k not in previous}
+        sidecar.update(self.pinned)
+        return previous, sidecar
+
+    def preview(
+        self,
+        rows: list[tuple[str, object]],
+        values: dict[str, Any],
+        reasons: dict[str, str],
+    ) -> Console:
+        out = console()
+        heading(out, "Model tuning plan", self.name)
+        fields(out, [*rows, ("Sidecar config", config_path_for_model(self.primary))])
+        gguf = self.backend == BACKEND_LLAMA
+        if not gguf and not values:
+            return out
+        plan = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
+        plan.columns[0].style = "cyan"
+        # GGUF groups placement and cache settings first. MLX keeps recommendation order.
+        keys = dict.fromkeys((*_GGUF_PLAN_KEYS, *values)) if gguf else values
+        for key in keys:
+            if key not in values:
+                continue
+            current = getattr(self.current, key, None)
+            recommended = values[key]
+            if gguf and isinstance(recommended, list):
+                recommended = ", ".join(recommended)
+            plan.add_row(
+                Text(key),
+                Text("unset" if current is None else str(current)),
+                Text("unset (cleared)" if recommended is None else str(recommended)),
+                Text(reasons.get(key, "")),
+            )
+        out.print(plan)
+        return out
+
+    def finish(
+        self,
+        out: Console,
+        settings: dict[str, Any],
+        managed: dict[str, Any],
+        *,
+        cleared: Collection[str] = (),
+        bench_opts: _BenchOptions | None = None,
+        saved_name: str | None = None,
+    ) -> bool:
+        path = config_path_for_model(self.primary)
+        pending = {k: v for k, v in settings.items() if getattr(self.current, k, None) != v}
+        changed = self.workload != self.current.workload or bool(
+            self.locked & self.current.tuned_keys
+        )
+        if not pending and not cleared and not changed:
+            if settings:
+                hint(out, f"Already tuned; {path} matches all recommended settings.")
+            elif self.backend == BACKEND_MLX:
+                hint(out, "No model-specific MLX settings needed for this hardware profile.")
+            else:
+                hint(out, "No model-specific changes needed for this hardware profile.")
+            return False
+        if not self.apply:
+            if bench_opts is not None and saved_name is not None:
+                bench_opts.pending.append(saved_name)
+            else:
+                hint(out, f"Write the model-specific settings to {path}: add --apply")
+            return True
+
+        updates = {**dict.fromkeys(cleared), **pending}
+        try:
+            updated = self.current.model_copy(update=updates)
+            save_model_config(self.primary, updated, workload=self.workload, tuned=managed)
+        except (ValueError, OSError) as exc:
+            error(f"Could not write model configuration to {path}: {exc}")
+            raise typer.Exit(1) from exc
+
+        summary = (
+            f"Applied {len(pending)} model-specific setting(s)"
+            if self.backend == BACKEND_LLAMA and pending
+            else f"Saved {self.workload} tuning"
+        )
+        if cleared:
+            summary += f" and cleared {len(cleared)}"
+        success(
+            f"{summary} in {path}.",
+            next_step=f"Inspect with drove models config {self.name}.",
+        )
+        return True
+
+
 def _tune_mlx_model(
     models_dir: Path,
     hw: HardwareProfile,
-    model_name: str,
-    primary: Path,
-    current_cfg: ModelConfig,
+    target: _ModelTuning,
     global_dict: dict[str, Any],
     *,
     kv_quant: bool,
-    workload: Workload,
-    apply: bool,
-    fixed_keys: set[str] | None = None,
-    fixed_values: dict[str, Any] | None = None,
 ) -> bool:
     """Preview or write MLX per-model tuning settings; return True when changes apply."""
-    locked = set(fixed_keys or ())
-    pinned = dict(fixed_values or {})
-    locked.update(pinned.keys())
-
+    primary, current_cfg = target.primary, target.current
+    locked, pinned, workload = target.locked, target.pinned, target.workload
     weight_bytes = estimate_primary_memory(primary, current_cfg)
     rec = recommend_mlx_settings(hw, weight_bytes, kv_quant=kv_quant)
     rec_settings = dict(rec.settings)
     rec_reasons = dict(rec.reasons)
-    previous = current_cfg.tuned_keys - locked
-    sidecar_dict = {k: v for k, v in current_cfg.to_dict().items() if k not in previous}
-    sidecar_dict.update(pinned)
+    previous, sidecar_dict = target.inputs()
     for fkey in locked - pinned.keys():
         rec_settings.pop(fkey, None)
         rec_reasons.pop(fkey, None)
@@ -537,19 +658,6 @@ def _tune_mlx_model(
             # --kv-quant writes an unrelated setting.
             managed["ctx_size"] = current_cfg.ctx_size
 
-    sidecar_path = config_path_for_model(primary)
-    out = console()
-    heading(out, "Model tuning plan", model_name)
-    fields(
-        out,
-        [
-            ("Architecture", "MLX safetensors (Apple Silicon)"),
-            ("Model size", _fmt_gib(weight_bytes)),
-            ("Target hardware", _hw_summary_label(hw)),
-            ("Workload", workload),
-            ("Sidecar config", sidecar_path),
-        ],
-    )
     combined = {**{k: global_dict[k] for k in kept}, **rec_settings}
     combined_reasons = {**rec_reasons, **kept}
     if "ctx_size" in effective:
@@ -560,44 +668,17 @@ def _tune_mlx_model(
             if "ctx_size" in previous
             else f"Already set in {source}"
         )
-    if combined:
-        plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
-        plan_table.columns[0].style = "cyan"
-        for key, recommended in combined.items():
-            current = getattr(current_cfg, key, None)
-            cur_label = "unset" if current is None else str(current)
-            plan_table.add_row(
-                Text(key),
-                Text(cur_label),
-                Text("unset (cleared)" if recommended is None else str(recommended)),
-                Text(combined_reasons.get(key, "")),
-            )
-        out.print(plan_table)
-
-    pending_writes = {k: v for k, v in rec_settings.items() if getattr(current_cfg, k, None) != v}
-    pinned_unmanaged = bool(locked & current_cfg.tuned_keys)
-    if not pending_writes and not pinned_unmanaged and workload == current_cfg.workload:
-        if rec_settings:
-            hint(out, f"Already tuned; {sidecar_path} matches all recommended settings.")
-        else:
-            hint(out, "No model-specific MLX settings needed for this hardware profile.")
-        return False
-    if not apply:
-        hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
-        return True
-
-    try:
-        updated = current_cfg.model_copy(update=pending_writes)
-        save_model_config(primary, updated, workload=workload, tuned=managed)
-    except (ValueError, OSError) as exc:
-        error(f"Could not write model configuration to {sidecar_path}: {exc}")
-        raise typer.Exit(1) from exc
-
-    success(
-        f"Saved {workload} tuning in {sidecar_path}.",
-        next_step=f"Inspect with drove models config {model_name}.",
+    out = target.preview(
+        [
+            ("Architecture", "MLX safetensors (Apple Silicon)"),
+            ("Model size", _fmt_gib(weight_bytes)),
+            ("Target hardware", _hw_summary_label(hw)),
+            ("Workload", workload),
+        ],
+        combined,
+        combined_reasons,
     )
-    return True
+    return target.finish(out, rec_settings, managed)
 
 
 def _load_global_cfg_or_exit(models_dir: Path) -> ModelConfig:
@@ -729,6 +810,9 @@ def _draft_model_path(
         return None
 
 
+type _ResolvedModel = tuple[Path, ModelConfig, ModelConfig, str]
+
+
 def _tune_model(
     conf: Config,
     hw: HardwareProfile,
@@ -738,12 +822,12 @@ def _tune_model(
     kv_quant: bool,
     workload: Workload | None,
     apply: bool,
-    fixed_keys: set[str] | None = None,
-    fixed_values: dict[str, Any] | None = None,
-    bench_opts: _BenchOptions | None = None,
-    bench_reports: list[BenchReport] | None = None,
-    resolved: tuple[Path, ModelConfig, ModelConfig, str] | None = None,
-    device_cache: dict[str, dict[str, int]] | None = None,
+    locked: set[str],
+    pinned: dict[str, Any],
+    bench_opts: _BenchOptions | None,
+    bench_reports: list[BenchReport],
+    resolved: _ResolvedModel | None,
+    device_cache: dict[str, dict[str, int]],
 ) -> bool:
     """Preview or write per-model tuning; return True when model-specific updates exist."""
     if resolved is not None:
@@ -780,17 +864,13 @@ def _tune_model(
         # Rebuild the plan the benchmark started from, then overlay its results.
         kv_quant = saved.kv_quant
         workload = saved.report.workload
-        fixed_keys, fixed_values = parse_fixed_params(saved.fix)
+        locked, pinned = parse_fixed_params(saved.fix)
         if saved.perf_cores is not None:
             hw = replace(hw, perf_cores=saved.perf_cores)
     host_hw = hw
     if saved is not None and not saved.evidence.hardware_changes(hw):
         # Small drifts in reported memory must not change the recommendations.
         hw = saved.evidence.hardware
-
-    locked = set(fixed_keys or ())
-    pinned = dict(fixed_values or {})
-    locked.update(pinned.keys())
 
     if backend == BACKEND_CLEF:
         if bench_enabled:
@@ -801,23 +881,15 @@ def _tune_model(
         )
     global_dict = global_cfg.to_dict()
     workload = workload or current_cfg.workload
+    target = _ModelTuning(
+        model_name, primary, current_cfg, workload, locked, pinned, apply, backend
+    )
+    locked, pinned = target.locked, target.pinned
     if backend == BACKEND_MLX:
         if bench_enabled:
             warning(f"Skipping MLX model '{model_name}' (benchmarking targets GGUF).")
             return False
-        return _tune_mlx_model(
-            conf.models_dir,
-            hw,
-            model_name,
-            primary,
-            current_cfg,
-            global_dict,
-            kv_quant=kv_quant,
-            workload=workload,
-            apply=apply,
-            fixed_keys=locked,
-            fixed_values=pinned,
-        )
+        return _tune_mlx_model(conf.models_dir, hw, target, global_dict, kv_quant=kv_quant)
     if backend != BACKEND_LLAMA:
         warning(
             f"Per-model tuning applies to GGUF (llama-server) and MLX models; "
@@ -826,9 +898,7 @@ def _tune_model(
         return False
 
     # Same precedence as the server: sidecar > _global.toml > config.toml [llama_server].
-    previous = current_cfg.tuned_keys - locked
-    sidecar_dict = {k: v for k, v in current_cfg.to_dict().items() if k not in previous}
-    sidecar_dict.update(pinned)
+    previous, sidecar_dict = target.inputs()
     effective_extra_args = sidecar_dict.get("extra_args", global_cfg.extra_args) or ()
     try:
         raw_ple = sidecar_dict.get("ple", global_dict.get("ple")) or []
@@ -888,8 +958,6 @@ def _tune_model(
     device = placement.get("device")
     devices: tuple[int, ...] = ()
     if not simulated and device != "none" and (hw.gpu_count > 1 or device):
-        if device_cache is None:
-            device_cache = {}
         if selected not in device_cache:
             device_cache[selected] = runtime_device_sizes(selected)
         devices = _selected_device_sizes(device_cache[selected], device)
@@ -935,6 +1003,11 @@ def _tune_model(
         )
     kept: dict[str, tuple[Any, str]] = {}
     cleared_reasons: dict[str, str] = {}
+
+    def drop_recommendation(key: str) -> None:
+        rec_settings.pop(key, None)
+        rec_reasons.pop(key, None)
+
     if "spec_type" in rec_settings:
         # 1. Host-wide model_draft or n-gram sizes (or raw --spec-type/--model-draft) take priority
         # unless the sidecar itself sets a custom non-MTP spec_type.
@@ -966,8 +1039,7 @@ def _tune_model(
                 cleared_reasons["spec_type"] = (
                     f"Cleared because {source} sets {host_spec_conflict} = {value}"
                 )
-            del rec_settings["spec_type"]
-            rec_reasons.pop("spec_type", None)
+            drop_recommendation("spec_type")
         elif has_explicit_speculative(sidecar_dict) and (
             sidecar_dict.get("spec_type") != rec_settings["spec_type"]
             or any(
@@ -982,34 +1054,24 @@ def _tune_model(
                         f"Not written: sidecar sets {skey} = {sidecar_dict[skey]}",
                     )
                     break
-            del rec_settings["spec_type"]
-            rec_reasons.pop("spec_type", None)
+            drop_recommendation("spec_type")
 
-    if (
-        "cpu_moe" in rec_settings
-        and "n_cpu_moe" in host_explicit
-        and ("n_cpu_moe" in raw_overrides or "cpu_moe" not in sidecar_dict)
-    ):
-        source, value = host_explicit["n_cpu_moe"]
-        kept["n_cpu_moe"] = (value, f"Not written: {source} sets n_cpu_moe = {value}")
-        for dropped in ("cpu_moe", "moe_cache_mib", "moe_cache_cpu_share"):
-            rec_settings.pop(dropped, None)
-            rec_reasons.pop(dropped, None)
-    if (
-        "n_cpu_moe" in rec_settings
-        and "cpu_moe" in host_explicit
-        and ("cpu_moe" in raw_overrides or "n_cpu_moe" not in sidecar_dict)
-    ):
-        source, value = host_explicit["cpu_moe"]
-        kept["cpu_moe"] = (value, f"Not written: {source} sets cpu_moe = {value}")
-        rec_settings.pop("n_cpu_moe", None)
-        rec_reasons.pop("n_cpu_moe", None)
+    for recommended, conflict in (("cpu_moe", "n_cpu_moe"), ("n_cpu_moe", "cpu_moe")):
+        if recommended not in rec_settings or conflict not in host_explicit:
+            continue
+        if recommended in sidecar_dict and conflict not in raw_overrides:
+            continue
+        source, value = host_explicit[conflict]
+        kept[conflict] = (value, f"Not written: {source} sets {conflict} = {value}")
+        drop_recommendation(recommended)
+        if recommended == "cpu_moe":
+            drop_recommendation("moe_cache_mib")
+            drop_recommendation("moe_cache_cpu_share")
 
     # Like the server, never pair a recommended --fit with a host-wide tensor
     # placement override: only the sidecar's own overrides are cleared for fit.
     if sidecar_dict.get("fit") == "off":
-        rec_settings.pop("fit", None)
-        rec_reasons.pop("fit", None)
+        drop_recommendation("fit")
     if "fit" in rec_settings and "fit" not in sidecar_dict and "fit" not in host_explicit:
         for okey in ("cpu_moe", "n_cpu_moe", "override_tensor"):
             # Even a host value the sidecar shadows today would resurface once the
@@ -1030,8 +1092,7 @@ def _tune_model(
                     notes.append(f"{source} sets {okey} = {value}; fit not written alongside it.")
                 else:
                     kept.setdefault(okey, (value, reason))
-                del rec_settings["fit"]
-                rec_reasons.pop("fit", None)
+                drop_recommendation("fit")
                 break
 
     for key in list(rec_settings):
@@ -1046,92 +1107,55 @@ def _tune_model(
         )
         del rec_settings[key]
 
-    # The clears exist to make room for --fit. When a host-wide setting kept
-    # fit from being written, clearing would only lose the user's value.
+    def clear_sidecar(key: str, reason: str) -> None:
+        if key not in raw_overrides and getattr(current_cfg, key, None) is not None:
+            cleared_reasons[key] = reason
+
+    # Only clear placement overrides if --fit will actually run.
     configured_fit = sidecar_dict.get("fit", global_dict.get("fit"))
     effective_fit = raw_overrides.get("fit", rec_settings.get("fit", configured_fit))
     fit_on = effective_fit == "on"
     if fit_on:
-        # llama-server cannot fit GPU layers with a tensor placement override.
-        rec_settings.pop("override_tensor", None)
-        rec_reasons.pop("override_tensor", None)
+        drop_recommendation("override_tensor")
+        fit_reason = "Cleared so --fit can auto-size GPU layers"
         if "fit" in rec_settings:
-            if "override_tensor" not in raw_overrides and current_cfg.override_tensor is not None:
-                cleared_reasons["override_tensor"] = "Cleared so --fit can auto-size GPU layers"
-            if (
-                "cpu_moe" not in rec_settings
-                and "cpu_moe" not in raw_overrides
-                and current_cfg.cpu_moe is not None
-            ):
-                cleared_reasons["cpu_moe"] = "Cleared so --fit can auto-size GPU layers"
-            if (
-                "n_cpu_moe" not in rec_settings
-                and "n_cpu_moe" not in raw_overrides
-                and current_cfg.n_cpu_moe is not None
-            ):
-                cleared_reasons["n_cpu_moe"] = "Cleared so --fit can auto-size GPU layers"
-        for cleared in rec.clear_keys:
-            host_defaults.pop(cleared, None)
-
-    default_reasons = _llama_default_reasons(hw)
-
-    for key in rec.clear_keys if fit_on else ():
-        if key in raw_overrides or key in rec_settings:
-            continue
-        if getattr(current_cfg, key, None) is not None:
-            cleared_reasons[key] = (
-                "Cleared so --fit can auto-size GPU layers"
-                if key == "n_gpu_layers"
-                else "Cleared to avoid conflicting with recommended settings"
-            )
-    # cpu_moe and n_cpu_moe conflict in either direction when one is recommended.
-    if (
-        rec_settings.get("cpu_moe") is True
-        and "n_cpu_moe" not in raw_overrides
-        and current_cfg.n_cpu_moe is not None
-    ):
-        cleared_reasons["n_cpu_moe"] = "Cleared because cpu_moe = True offloads all MoE experts"
-    if (
-        rec_settings.get("n_cpu_moe") is not None
-        and "cpu_moe" not in raw_overrides
-        and current_cfg.cpu_moe is not None
-    ):
-        cleared_reasons["cpu_moe"] = (
-            "Cleared because n_cpu_moe offloads only overflowing MoE layers"
-        )
-
-    # When full MoE CPU offloading is not active (e.g. host cpu_moe = false, n_cpu_moe, or fit),
-    # a full-VRAM MoE expert cache does not apply and any stale sidecar cache must be cleared.
-    sidecar_cpu_moe = None if "cpu_moe" in cleared_reasons else sidecar_dict.get("cpu_moe")
-    sidecar_n_cpu_moe = None if "n_cpu_moe" in cleared_reasons else sidecar_dict.get("n_cpu_moe")
-    effective_cpu_moe = raw_overrides.get(
-        "cpu_moe",
-        rec_settings.get(
-            "cpu_moe",
-            kept["cpu_moe"][0]
-            if "cpu_moe" in kept
-            else (sidecar_cpu_moe if sidecar_cpu_moe is not None else global_dict.get("cpu_moe")),
-        ),
-    )
-    effective_n_cpu_moe = raw_overrides.get(
-        "n_cpu_moe",
-        rec_settings.get(
-            "n_cpu_moe",
-            kept["n_cpu_moe"][0]
-            if "n_cpu_moe" in kept
-            else (
-                sidecar_n_cpu_moe if sidecar_n_cpu_moe is not None else global_dict.get("n_cpu_moe")
-            ),
-        ),
-    )
-    if effective_cpu_moe is not True or effective_n_cpu_moe is not None:
-        for cache_key in ("moe_cache_mib", "moe_cache_cpu_share"):
-            rec_settings.pop(cache_key, None)
-            rec_reasons.pop(cache_key, None)
-            if cache_key not in raw_overrides and getattr(current_cfg, cache_key, None) is not None:
-                cleared_reasons[cache_key] = (
-                    "Cleared because full MoE CPU offloading (cpu_moe = true) is not active"
+            for key in ("override_tensor", "cpu_moe", "n_cpu_moe"):
+                if key not in rec_settings:
+                    clear_sidecar(key, fit_reason)
+        for key in rec.clear_keys:
+            host_defaults.pop(key, None)
+            if key not in rec_settings:
+                clear_sidecar(
+                    key,
+                    fit_reason
+                    if key == "n_gpu_layers"
+                    else "Cleared to avoid conflicting with recommended settings",
                 )
+
+    # cpu_moe and n_cpu_moe conflict in either direction when one is recommended.
+    if rec_settings.get("cpu_moe") is True:
+        clear_sidecar("n_cpu_moe", "Cleared because cpu_moe = True offloads all MoE experts")
+    if rec_settings.get("n_cpu_moe") is not None:
+        clear_sidecar("cpu_moe", "Cleared because n_cpu_moe offloads only overflowing MoE layers")
+
+    def offload(key: str) -> object:
+        if key in raw_overrides:
+            return raw_overrides[key]
+        if key in rec_settings:
+            return rec_settings[key]
+        if key in kept:
+            return kept[key][0]
+        if key not in cleared_reasons and sidecar_dict.get(key) is not None:
+            return sidecar_dict[key]
+        return global_dict.get(key)
+
+    # The full-VRAM expert cache only applies to full CPU offload.
+    if offload("cpu_moe") is not True or offload("n_cpu_moe") is not None:
+        for key in ("moe_cache_mib", "moe_cache_cpu_share"):
+            drop_recommendation(key)
+            clear_sidecar(
+                key, "Cleared because full MoE CPU offloading (cpu_moe = true) is not active"
+            )
 
     # Size the cache for the actual plan, including Flash Attention restrictions,
     # explicit cache types and any placement settings cleared above.
@@ -1178,8 +1202,7 @@ def _tune_model(
     rec_settings.update(plan.settings)
     rec_reasons.update(plan.reasons)
     for fkey in sorted(locked - pinned.keys()):
-        rec_settings.pop(fkey, None)
-        rec_reasons.pop(fkey, None)
+        drop_recommendation(fkey)
         cleared_reasons.pop(fkey, None)
         if fkey not in sidecar_dict and fkey not in host_explicit and fkey not in host_defaults:
             notes.append(f"--fix {fkey}: not currently set; keeping it unset.")
@@ -1204,7 +1227,6 @@ def _tune_model(
     if bench_opts is not None and (bench_enabled or saved is not None):
         from drove.bench_results import Evidence
 
-        b_opts = bench_opts
         resolved_server = shutil.which(selected) or (
             selected if Path(selected).expanduser().is_file() else None
         )
@@ -1215,19 +1237,18 @@ def _tune_model(
             )
             raise typer.Exit(1)
         if bench_enabled:
-            from drove.cli.bench import print_bench_header as _print_bench_header
-            from drove.cli.bench import wait_for_idle_server as _wait_for_idle_server
+            from drove.cli.bench import print_bench_header, wait_for_idle_server
 
-            _print_bench_header(
+            print_bench_header(
                 console(),
                 model_name,
-                b_opts,
+                bench_opts,
                 pinned=locked,
                 values=pinned,
                 rows=[*model_rows, ("llama-server", resolved_server)],
             )
-            if b_opts.wait_seconds:
-                _wait_for_idle_server(conf, b_opts.wait_seconds)
+            if bench_opts.wait_seconds:
+                wait_for_idle_server(conf, bench_opts.wait_seconds)
         server_defaults = {
             **(host_defaults if conf.auto_tune else {}),
             **conf.llama_server.model_dump(exclude_none=True),
@@ -1290,6 +1311,7 @@ def _tune_model(
         bench_report = saved.report
     elif bench_opts is not None and bench_enabled:
         from drove.bench import ServerStuckError
+        from drove.cli.bench import fail_verification, save_verified_result
 
         # Tokenizing each rendered prompt can generate many HTTP requests per trial.
         http_logger = logging.getLogger("httpx")
@@ -1312,13 +1334,13 @@ def _tune_model(
                 uses_swa=bool(uses_sliding_window_attention(primary)),
                 fixed_keys=bench_locked,
                 fixed_values=pinned,
-                groups=b_opts.groups,
-                n_prompt=b_opts.n_prompt,
-                n_gen=b_opts.n_gen,
-                repetitions=b_opts.repetitions,
-                timeout_seconds=b_opts.timeout_seconds,
+                groups=bench_opts.groups,
+                n_prompt=bench_opts.n_prompt,
+                n_gen=bench_opts.n_gen,
+                repetitions=bench_opts.repetitions,
+                timeout_seconds=bench_opts.timeout_seconds,
                 progress_cb=info,
-                drove_command=b_opts.drove_command,
+                drove_command=bench_opts.drove_command,
             )
         except ServerStuckError as exc:
             error(
@@ -1331,36 +1353,14 @@ def _tune_model(
             raise SystemExit(1) from None
         finally:
             http_logger.setLevel(saved_level)
-        if bench_reports is not None:
-            bench_reports.append(bench_report)
+        bench_reports.append(bench_report)
         if not bench_report.verified:
-            if failure := bench_report.verification_failure:
-                # Sweeps can share a failed launch. A fresh verification can
-                # fail differently, so preserve each distinct cause once.
-                for reason in dict.fromkeys(bench_report.sweep_failures.values()):
-                    if reason != failure.reason:
-                        warning(f"Earlier benchmark sweep failed: {reason}.")
-                detail = f": {failure.reason}"
-                if bench_report.baseline_score > 0:
-                    detail = f": baseline passed, but the tuned settings failed ({failure.reason})"
-                next_step = failure.hint
-            else:
-                for note in bench_report.notes:
-                    warning(note)
-                detail = ""
-                next_step = "Check free memory and llama.cpp compatibility, then retry."
-            error(
-                f"Benchmark verification failed for {model_name}{detail}. No settings written.",
-                next_step=next_step,
-            )
-            raise typer.Exit(1)
-        from drove.cli.bench import save_verified_result
-
+            fail_verification(model_name, bench_report)
         saved_name = save_verified_result(
             conf,
             model_name,
             primary,
-            b_opts,
+            bench_opts,
             bench_report,
             evidence,
             current=current_cfg,
@@ -1376,8 +1376,7 @@ def _tune_model(
             kept.pop(bkey, None)
             managed.pop(bkey, None)
         for ckey in bench_report.cleared_keys:
-            rec_settings.pop(ckey, None)
-            rec_reasons.pop(ckey, None)
+            drop_recommendation(ckey)
             kept.pop(ckey, None)
             managed.pop(ckey, None)
             if getattr(current_cfg, ckey, None) is not None:
@@ -1386,14 +1385,10 @@ def _tune_model(
             bench_report.changed_settings.get("n_cpu_moe") is not None
         ):
             for fit_key in ("fit", "fit_target", "fit_ctx"):
-                rec_settings.pop(fit_key, None)
-                rec_reasons.pop(fit_key, None)
+                drop_recommendation(fit_key)
                 kept.pop(fit_key, None)
                 managed.pop(fit_key, None)
-                if getattr(current_cfg, fit_key, None) is not None and fit_key not in raw_overrides:
-                    cleared_reasons[fit_key] = (
-                        "Cleared because empirical MoE offload conflicts with --fit"
-                    )
+                clear_sidecar(fit_key, "Cleared because empirical MoE offload conflicts with --fit")
 
     for key in (WORKLOAD_KEYS | host_defaults.keys()) & effective.keys():
         if key in rec_settings or key in kept or key in cleared_reasons:
@@ -1413,6 +1408,7 @@ def _tune_model(
     }
     # Host defaults are shown for context but never written: auto_tune applies
     # them at start, and freezing them in a sidecar would shadow config.toml.
+    default_reasons = _llama_default_reasons(hw)
     default_label = (
         "auto_tune default; not written"
         if conf.auto_tune
@@ -1429,72 +1425,11 @@ def _tune_model(
         **kept_reasons,
     }
 
-    ordered_keys = [
-        "n_gpu_layers",
-        "cpu_moe",
-        "n_cpu_moe",
-        "moe_cache_mib",
-        "moe_cache_cpu_share",
-        "load_mode",
-        "lazy_mode",
-        "repack",
-        "override_tensor",
-        "fit",
-        "fit_target",
-        "fit_ctx",
-        "tensor_split",
-        "mlock",
-        "ctx_size",
-        "n_parallel",
-        "ctx_checkpoints",
-        "threads_batch",
-        "cache_type_k",
-        "cache_type_v",
-        "spec_type",
-        "draft_p_min",
-        "threads",
-        "cpu_mask",
-        "cpu_strict",
-        "poll",
-        "flash_attn",
-        "cache_reuse",
-        "cache_ram",
-        "batch_size",
-        "ubatch_size",
-        "no_warmup",
-    ]
-    rows: list[tuple[str, Any, str]] = [
-        (key, combined[key], combined_reasons.get(key, ""))
-        for key in ordered_keys
-        if key in combined
-    ]
-    for key, value in combined.items():
-        if key not in ordered_keys:
-            rows.append((key, value, combined_reasons.get(key, "")))
-
-    sidecar_path = config_path_for_model(primary)
-    out = console()
-    heading(out, "Model tuning plan", model_name)
-    fields(out, [*model_rows, ("Sidecar config", sidecar_path)])
-
-    plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
-    plan_table.columns[0].style = "cyan"
-    for key, recommended, reason in rows:
-        current = getattr(current_cfg, key, None)
-        cur_label = "unset" if current is None else str(current)
-        rec_label = (
-            "unset (cleared)"
-            if recommended is None
-            else ", ".join(recommended)
-            if isinstance(recommended, list)
-            else str(recommended)
-        )
-        plan_table.add_row(Text(key), Text(cur_label), Text(rec_label), Text(reason))
-    out.print(plan_table)
+    out = target.preview(model_rows, combined, combined_reasons)
     if bench_report is not None:
-        from drove.cli.bench import print_bench_summary as _print_bench_summary
+        from drove.cli.bench import print_bench_summary
 
-        _print_bench_summary(out, bench_report, pinned=locked)
+        print_bench_summary(out, bench_report, pinned=locked)
 
     for note in notes:
         warning(note)
@@ -1514,43 +1449,14 @@ def _tune_model(
             "which prevents --fit from auto-sizing GPU layers unless cleared."
         )
 
-    pending_writes = {k: v for k, v in rec_settings.items() if getattr(current_cfg, k, None) != v}
-    changed_profile = workload != current_cfg.workload
-    pinned_unmanaged = bool(locked & current_cfg.tuned_keys)
-    if not pending_writes and not cleared_reasons and not changed_profile and not pinned_unmanaged:
-        if rec_settings:
-            hint(out, f"Already tuned; {sidecar_path} matches all recommended settings.")
-        else:
-            hint(out, "No model-specific changes needed for this hardware profile.")
-        return False
-    if not apply:
-        if bench_opts is not None and saved_name is not None:
-            bench_opts.pending.append(saved_name)
-        else:
-            hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
-        return True
-
-    updates: dict[str, Any] = {key: None for key in cleared_reasons}
-    updates.update(pending_writes)
-    try:
-        updated = current_cfg.model_copy(update=updates)
-        save_model_config(primary, updated, workload=workload, tuned=managed)
-    except (ValueError, OSError) as exc:
-        error(f"Could not write model configuration to {sidecar_path}: {exc}")
-        raise typer.Exit(1) from exc
-
-    summary = (
-        f"Applied {len(pending_writes)} model-specific setting(s)"
-        if pending_writes
-        else f"Saved {workload} tuning"
+    return target.finish(
+        out,
+        rec_settings,
+        managed,
+        cleared=cleared_reasons,
+        bench_opts=bench_opts,
+        saved_name=saved_name,
     )
-    if cleared_reasons:
-        summary += f" and cleared {len(cleared_reasons)}"
-    success(
-        f"{summary} in {sidecar_path}.",
-        next_step=f"Inspect with drove models config {model_name}.",
-    )
-    return True
 
 
 def _has_saved_benchmark(conf: Config, name: str, *, full: bool) -> bool:
@@ -1565,16 +1471,10 @@ def _has_saved_benchmark(conf: Config, name: str, *, full: bool) -> bool:
 
 def _tune_all_models(
     conf: Config,
-    hw: HardwareProfile,
+    tune_one: Callable[[str, _ResolvedModel], bool],
     *,
-    simulated: bool,
-    kv_quant: bool,
-    workload: Workload | None,
     apply: bool,
-    fixed_keys: set[str] | None = None,
-    fixed_values: dict[str, Any] | None = None,
-    bench_opts: _BenchOptions | None = None,
-    bench_reports: list[BenchReport] | None = None,
+    bench_opts: _BenchOptions | None,
 ) -> None:
     """Preview or apply per-model tuning across every installed GGUF and MLX model."""
     global_cfg = _load_global_cfg_or_exit(conf.models_dir)
@@ -1590,9 +1490,7 @@ def _tune_all_models(
     skipped_audio = 0
     failures = 0
     unsaved = 0
-    apply_last = bench_opts is not None and bench_opts.apply_last
     benchmarking = bench_opts is not None and bench_opts.enabled
-    device_cache: dict[str, dict[str, int]] = {}
     for entry in entries:
         try:
             cfg = load_model_config(entry.primary)
@@ -1607,7 +1505,7 @@ def _tune_all_models(
             continue
         if (
             bench_opts is not None
-            and apply_last
+            and bench_opts.apply_last
             and not _has_saved_benchmark(conf, entry.name, full=bench_opts.apply_full)
         ):
             unsaved += 1
@@ -1619,32 +1517,18 @@ def _tune_all_models(
         if tunable > 1 and not quiet:
             out.print()
         try:
-            if _tune_model(
-                conf,
-                hw,
-                entry.name,
-                simulated=simulated,
-                kv_quant=kv_quant,
-                workload=workload,
-                apply=apply,
-                fixed_keys=fixed_keys,
-                fixed_values=fixed_values,
-                bench_opts=bench_opts,
-                bench_reports=bench_reports,
-                resolved=(entry.primary, cfg, global_cfg, backend),
-                device_cache=device_cache,
-            ):
+            if tune_one(entry.name, (entry.primary, cfg, global_cfg, backend)):
                 changed += 1
         except typer.Exit:
             failures += 1
 
-    if bench_opts is not None and apply_last and tunable == 0 and failures == 0:
-        error(
-            "No saved benchmarks for the installed models.",
-            next_step=f"Run one first:\n  {bench_opts.drove_command} tune --all --bench",
-        )
-        raise typer.Exit(1)
     if tunable == 0 and failures == 0:
+        if bench_opts is not None and bench_opts.apply_last:
+            error(
+                "No saved benchmarks for the installed models.",
+                next_step=f"Run one first:\n  {bench_opts.drove_command} tune --all --bench",
+            )
+            raise typer.Exit(1)
         warning("No GGUF or MLX models found to tune.")
         return
 
@@ -1667,7 +1551,7 @@ def _benchmark_command(ctx: typer.Context) -> str:
     """Keep recovery commands on the same store after one-shot shell overrides."""
     config_path: Path = ctx.obj["config_path"]
     explicit_config = ctx.obj.get("config_file") is not None or os.environ.get("DROVE_CONFIG")
-    command = _drove_command(config_path.absolute() if explicit_config else None)
+    command = drove_command(config_path.absolute() if explicit_config else None)
     conf: Config = ctx.obj["config"]
     environment = {key.upper() for key in os.environ}
     for variable, path in (
@@ -1739,6 +1623,16 @@ def _tune_usage_error(ctx: typer.Context, *, benchmark: bool, host_os: str) -> N
         steps.append(f"Preview settings\n  {command} tune {shlex.join(plan)}")
     error(" ".join(problems), next_step="\n".join(steps))
     raise typer.Exit(1)
+
+
+def _tune_size(raw: str | None, example: str) -> int | None:
+    if raw is None:
+        return None
+    try:
+        return parse_size(raw)
+    except ValueError as exc:
+        error(str(exc), next_step=f"Example: drove tune {example}")
+        raise typer.Exit(1) from None
 
 
 def tune(
@@ -1948,17 +1842,22 @@ def tune(
             next_step="Run it separately: drove tune --keep-loaded --apply",
         )
         raise typer.Exit(1)
+    bench_flags = (
+        ("--bench-vars", bench_vars),
+        ("--bench-prompt", bench_prompt),
+        ("--bench-gen", bench_gen),
+        ("--bench-reps", bench_reps),
+        ("--bench-timeout", bench_timeout),
+    )
     bench_enabled = (
         bench
         or bench_wait > 0
-        or bench_vars is not None
         or bench_output is not None
-        or bench_prompt is not None
-        or bench_gen is not None
-        or bench_reps is not None
-        or bench_timeout is not None
+        or any(value is not None for _, value in bench_flags)
     )
-
+    bench_opts: _BenchOptions | None = None
+    fixed_keys: set[str] = set()
+    fixed_values: dict[str, Any] = {}
     if apply_last or apply_full:
         flag_name = "--apply-full" if apply_full else "--apply-last"
         if model is None and not all_models:
@@ -1986,18 +1885,13 @@ def tune(
                 next_step=f"Use {flag_name} alone, or run --bench again with the new options.",
             )
             raise typer.Exit(1)
-        apply = True
-
-    bench_opts: _BenchOptions | None = None
-    fixed_keys: set[str] = set()
-    fixed_values: dict[str, Any] = {}
-    if apply_last or apply_full:
         from drove.cli.bench import BenchOptions as _BenchOptions
 
+        apply = True
         bench_opts = _BenchOptions(
             apply_last=True, apply_full=apply_full, drove_command=_benchmark_command(ctx)
         )
-    elif bench_enabled or fix or bench_vars is not None:
+    elif bench_enabled or fix:
         from drove.bench import BENCH_GROUPS, parse_bench_groups, parse_fixed_params
         from drove.cli.bench import BenchOptions as _BenchOptions
 
@@ -2027,37 +1921,17 @@ def tune(
             perf_cores=perf_cores,
             arguments=tuple(
                 arg
-                for flag, value in (
-                    ("--bench-wait", bench_wait or None),
-                    ("--bench-vars", bench_vars),
-                    ("--bench-prompt", bench_prompt),
-                    ("--bench-gen", bench_gen),
-                    ("--bench-reps", bench_reps),
-                    ("--bench-timeout", bench_timeout),
-                )
+                for flag, value in (("--bench-wait", bench_wait or None), *bench_flags)
                 if value is not None
                 for arg in (flag, str(value))
             ),
         )
 
-    target_bytes = None
-    if memory is not None:
-        try:
-            target_bytes = parse_size(memory)
-        except ValueError as exc:
-            error(str(exc), next_step="Example: drove tune --memory 128GiB")
-            raise typer.Exit(1) from None
-        if target_bytes <= 0:
-            error("--memory must be greater than zero.", next_step="Example: --memory 128GiB")
-            raise typer.Exit(1)
-
-    target_vram = None
-    if vram is not None:
-        try:
-            target_vram = parse_size(vram)
-        except ValueError as exc:
-            error(str(exc), next_step="Example: drove tune --vram 24GiB")
-            raise typer.Exit(1) from None
+    target_bytes = _tune_size(memory, "--memory 128GiB")
+    if target_bytes is not None and target_bytes <= 0:
+        error("--memory must be greater than zero.", next_step="Example: --memory 128GiB")
+        raise typer.Exit(1)
+    target_vram = _tune_size(vram, "--vram 24GiB")
 
     # Validate retry arguments before probing GPUs or starting llama-server.
     needs_model = bench_enabled or bool(fix) or workload is not None
@@ -2083,9 +1957,7 @@ def tune(
         os_name, arch = "Darwin", "arm64"
     elif target_platform == "linux" or vram is not None:
         os_name, arch = "Linux", linux_arch
-    elif wired_limit_mb is not None:
-        os_name, arch = "Darwin", "arm64"
-    elif memory is not None and not detected.is_tunable:
+    elif wired_limit_mb is not None or (memory is not None and not detected.is_tunable):
         os_name, arch = "Darwin", "arm64"
     else:
         os_name, arch = detected.os_name, detected.arch
@@ -2124,50 +1996,37 @@ def tune(
         gpu_count=detected.gpu_count if vram is None and target_vram else int(target_vram > 0),
     )
 
-    bench_reports: list[BenchReport] = []
-    if all_models:
-        try:
-            _tune_all_models(
+    if all_models or model is not None:
+        bench_reports: list[BenchReport] = []
+        device_cache: dict[str, dict[str, int]] = {}
+
+        def tune_one(name: str, resolved: _ResolvedModel | None = None) -> bool:
+            return _tune_model(
                 conf,
                 hw,
+                name,
                 simulated=simulated,
                 kv_quant=kv_quant,
                 workload=workload,
                 apply=apply,
-                fixed_keys=fixed_keys,
-                fixed_values=fixed_values,
+                locked=fixed_keys,
+                pinned=fixed_values,
                 bench_opts=bench_opts,
                 bench_reports=bench_reports,
+                resolved=resolved,
+                device_cache=device_cache,
             )
-        finally:
-            if bench_opts is not None:
-                from drove.cli.bench import finish_bench
 
-                finish_bench(bench_opts, bench_output, bench_reports, multi=True)
-        return
-
-    if model is not None:
-        # Per-model settings (PLE/Engram lazy loading in particular) depend only on
-        # RAM and VRAM, so they apply on hosts without host-wide tuning too.
         try:
-            _tune_model(
-                conf,
-                hw,
-                model,
-                simulated=simulated,
-                kv_quant=kv_quant,
-                workload=workload,
-                apply=apply,
-                fixed_keys=fixed_keys,
-                fixed_values=fixed_values,
-                bench_opts=bench_opts,
-                bench_reports=bench_reports,
-            )
+            if model is not None:
+                tune_one(model)
+            else:
+                _tune_all_models(conf, tune_one, apply=apply, bench_opts=bench_opts)
         finally:
             if bench_opts is not None:
                 from drove.cli.bench import finish_bench
 
-                finish_bench(bench_opts, bench_output, bench_reports, multi=False)
+                finish_bench(bench_opts, bench_output, bench_reports, multi=all_models)
         return
 
     if not hw.is_tunable:

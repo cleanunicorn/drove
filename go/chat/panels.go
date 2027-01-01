@@ -517,15 +517,7 @@ func (m *Panel) renderPlanBody(w int, p Palette) (panelContent, string) {
 		addWrapped(modeText, modeColor, false)
 		return b, ""
 	}
-	done, active := 0, 0
-	for _, item := range plan {
-		switch item.Status {
-		case "completed":
-			done++
-		case "in_progress":
-			active++
-		}
-	}
+	done, active := m.pane.planCounts()
 	total := len(plan)
 	pending := total - done - active
 	pct := int(math.Round(float64(done) * 100 / float64(total)))

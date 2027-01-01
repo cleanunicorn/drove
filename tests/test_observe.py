@@ -340,6 +340,31 @@ def test_saved_json_is_valid(tmp_path: Path) -> None:
     assert data["response_status"] == 200
 
 
+def test_sse_assembly_skips_bad_frames_and_sorts_calls_by_id() -> None:
+    calls = [
+        {"index": 0, "id": "z", "function": {"name": "last", "arguments": "{"}},
+        {"index": 1, "id": "a", "function": {"name": "first", "arguments": "[]"}},
+    ]
+    delta = {"reasoning_content": "think", "content": "ok", "tool_calls": calls}
+    first = {"model": "m", "choices": [{"delta": delta}]}
+    last = {"model": "other", "usage": {"total_tokens": 2}}
+    lines = ["data: {", f"data: {json.dumps(first)}", "data: 1", f"data: {json.dumps(last)}"]
+    record = make_ctx(response_body="\n".join(lines).encode()).to_record()
+    assert record.response_body == json.dumps(
+        {
+            "model": "m",
+            "reasoning": "think",
+            "content": "ok",
+            "tool_calls": [
+                {"id": "a", "function": "first", "arguments": []},
+                {"id": "z", "function": "last", "arguments": "{"},
+            ],
+            "usage": last["usage"],
+        },
+        indent=2,
+    )
+
+
 def test_sse_tool_calls_assembled() -> None:
     """SSE streaming responses with tool calls should be fully assembled."""
     tc1 = '{"index":0,"id":"call_abc","function":{"name":"get_weather","arguments":""}}'

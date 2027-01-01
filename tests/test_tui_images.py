@@ -153,14 +153,8 @@ async def test_chip_removal_by_action_and_clear(
 ) -> None:
     catalog(monkeypatch, None)
     a, b, c = (image_file(tmp_path, name) for name in ("a.png", "b.png", "c.png"))
-    sent: list[list[dict[str, Any]]] = []
-
-    async def stream(msgs: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
-        sent.append([dict(message) for message in msgs])
-        yield {"kind": "content", "chunk": "ok"}
-
     async with running_chat(tmp_path / "sessions") as chat:
-        monkeypatch.setattr(chat, "_stream_chat", stream)
+        sent = recorder(chat, monkeypatch)
         frame = await submit(chat, f"/image '{a}' '{b}' '{c}'")
         assert labels(frame) == ["a.png", "b.png", "c.png"]
 
@@ -213,11 +207,15 @@ async def test_pasted_image_path_attaches_instead_of_inserting_text(
         assert labels(frame) == ["drop me.png"]
 
 
-def recorder(chat: GoChat, monkeypatch: pytest.MonkeyPatch) -> list[list[dict[str, Any]]]:
+def recorder(
+    chat: GoChat, monkeypatch: pytest.MonkeyPatch, *, release: asyncio.Event | None = None
+) -> list[list[dict[str, Any]]]:
     sent: list[list[dict[str, Any]]] = []
 
     async def stream(msgs: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
         sent.append([dict(message) for message in msgs])
+        if release is not None and len(sent) == 1:
+            await release.wait()
         yield {"kind": "content", "chunk": "ok"}
 
     monkeypatch.setattr(chat, "_stream_chat", stream)
@@ -275,16 +273,8 @@ async def test_queued_images_pause_the_queue_when_the_model_lacks_vision(
 ) -> None:
     catalog(monkeypatch, ("text", "vision"))
     release = asyncio.Event()
-    sent: list[list[dict[str, Any]]] = []
-
-    async def stream(msgs: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
-        sent.append([dict(message) for message in msgs])
-        if len(sent) == 1:
-            await release.wait()
-        yield {"kind": "content", "chunk": "ok"}
-
     async with running_chat(tmp_path / "sessions") as chat:
-        monkeypatch.setattr(chat, "_stream_chat", stream)
+        sent = recorder(chat, monkeypatch, release=release)
         chat._start_turn("first")
         await until(lambda: len(sent) == 1)
         chat._attachments.append((1, ImageAttachment("cat.png", "png", PNG)))
@@ -332,16 +322,8 @@ async def test_images_queued_during_a_reply_go_with_their_message(
 ) -> None:
     catalog(monkeypatch, None)
     release = asyncio.Event()
-    sent: list[list[dict[str, Any]]] = []
-
-    async def stream(msgs: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
-        sent.append([dict(message) for message in msgs])
-        if len(sent) == 1:
-            await release.wait()
-        yield {"kind": "content", "chunk": "ok"}
-
     async with running_chat(tmp_path / "sessions") as chat:
-        monkeypatch.setattr(chat, "_stream_chat", stream)
+        sent = recorder(chat, monkeypatch, release=release)
         chat._start_turn("first")
         await until(lambda: len(sent) == 1)
         chat._attachments.append((1, ImageAttachment("cat.png", "png", PNG)))

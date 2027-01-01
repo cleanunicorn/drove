@@ -280,10 +280,11 @@ func styleDiff(lines []string, file string, p Palette) {
 		}
 	}
 	// Each side lists the rows it shows, in order.
-	var old, updated struct {
+	type diffSide struct {
 		code []string
 		rows []int
 	}
+	var old, updated diffSide
 	var rows []int
 	inHunk := false
 	for i, line := range lines {
@@ -310,10 +311,7 @@ func styleDiff(lines []string, file string, p Palette) {
 	styled := make(map[int]string, len(rows))
 	if file != "" {
 		var snippets toolSnippets
-		for _, side := range []struct {
-			code []string
-			rows []int
-		}{old, updated} {
+		for _, side := range []diffSide{old, updated} {
 			if out := snippets.highlight(strings.Join(side.code, "\n"), file, p); len(out) == len(side.rows) {
 				for k, i := range side.rows {
 					styled[i] = out[k]
@@ -322,15 +320,9 @@ func styleDiff(lines []string, file string, p Palette) {
 		}
 	}
 	for _, i := range rows {
-		marker, color := lines[i][:1], p.Muted
-		switch marker {
-		case "+":
-			color = p.Good
-		case "-":
-			color = p.Bad
-		}
+		color := diffColor(lines[i], p.Muted, p)
 		if code, ok := styled[i]; ok {
-			lines[i] = tint(color, marker) + code
+			lines[i] = tint(color, lines[i][:1]) + code
 		} else {
 			lines[i] = tint(color, lines[i])
 		}

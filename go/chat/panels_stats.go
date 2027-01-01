@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strconv"
@@ -87,8 +88,6 @@ func panelPlural(n int, noun string) string {
 	return fmt.Sprintf("%d %s", n, noun)
 }
 
-// The pane can redraw on every keystroke or stream event. Reuse its gradient
-// until a measurement, resize or theme change affects the bar.
 type paneSection struct {
 	id, label string
 }
@@ -112,6 +111,7 @@ type paneHit struct {
 }
 
 type sidePane struct {
+	// Reuse the gradient until a measurement, resize or theme change affects it.
 	meter     contextMeter
 	width     int
 	palette   Palette
@@ -191,6 +191,18 @@ func wrapText(text string, width int) []string {
 	return out
 }
 
+func (s PaneState) planCounts() (done, active int) {
+	for _, item := range s.Plan {
+		switch item.Status {
+		case "completed":
+			done++
+		case "in_progress":
+			active++
+		}
+	}
+	return done, active
+}
+
 func planItemStyle(status string, p Palette) (glyph string, glyphColor, textColor lipgloss.Color, bold bool) {
 	switch status {
 	case "completed":
@@ -206,12 +218,7 @@ func planProgressBar(done, total, width int, p Palette) string {
 	if width <= 0 || total <= 0 {
 		return ""
 	}
-	fraction := max(0, min(1, float64(done)/float64(total)))
-	eighths := int(math.Round(fraction * float64(width*8)))
-	if fraction > 0 && eighths == 0 {
-		eighths = 1
-	}
-	full, part := eighths/8, eighths%8
+	full, part := progressCells(float64(done)/float64(total), width)
 	fillColor := p.Primary
 	if done >= total {
 		fillColor = p.Good
@@ -249,17 +256,18 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 			lines = append(lines, style.Render(line))
 		}
 	}
+	padding := func(left, right string) string {
+		return strings.Repeat(" ", max(1, w-ansi.StringWidth(left)-ansi.StringWidth(right)))
+	}
 	pair := func(label, value string, color lipgloss.Color) {
 		if value == "" {
 			return
 		}
 		label, value = panelLine(label), panelLine(value)
-		padding := max(1, w-ansi.StringWidth(label)-ansi.StringWidth(value))
-		add(label+strings.Repeat(" ", padding)+value, color, false)
+		add(label+padding(label, value)+value, color, false)
 	}
 	styledPair := func(left, right string) {
-		padding := max(1, w-ansi.StringWidth(left)-ansi.StringWidth(right))
-		row := left + strings.Repeat(" ", padding) + right
+		row := left + padding(left, right) + right
 		lines = append(lines, strings.Split(ansi.Hardwrap(row, w, true), "\n")...)
 	}
 	// link makes every row that draw appends open a; the first match wins in
@@ -277,20 +285,15 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 			return
 		}
 		label, value = panelLine(label), panelLine(value)
-		padding := max(1, w-ansi.StringWidth(label)-ansi.StringWidth(value))
 		style := lipgloss.NewStyle().Foreground(color)
-		row := style.Underline(true).Render(label) + style.Render(strings.Repeat(" ", padding)+value)
+		row := style.Underline(true).Render(label) + style.Render(padding(label, value)+value)
 		link(a, func() { lines = append(lines, strings.Split(ansi.Hardwrap(row, w, true), "\n")...) })
 	}
 	command := func(cmd string) Action { return Action{Kind: "command", Value: cmd} }
 	page := func(kind string) Action { return Action{Kind: "open-page", Value: kind} }
-	anySection := false
 	prevCollapsed := false
 	heading := func(id, label, detail string, detailColor lipgloss.Color) bool {
-		if !anySection {
-			lines = append(lines, "")
-			anySection = true
-		} else if !prevCollapsed {
+		if !prevCollapsed {
 			lines = append(lines, "")
 		}
 		collapsed := v.collapsed[id]
@@ -316,20 +319,14 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		return !collapsed
 	}
 
-	title := panelLine(s.Title)
-	if title == "" {
-		title = "New conversation"
-	}
+	title := cmp.Or(panelLine(s.Title), "New conversation")
 	link(Action{Kind: "prepare", Value: "/rename "}, func() { add(panelTruncate(title, 2*w), p.Text, true) })
 	if s.Location != "" {
 		add(panelTruncate(panelLine(s.Location), w), p.Muted, false)
 	}
-	label, speed := "Generated", s.Speed
+	label, speed := "Generated", cmp.Or(s.Speed, "—")
 	if s.SinceFork {
 		label = "Since fork"
-	}
-	if speed == "" {
-		speed = "—"
 	}
 	link(page("dashboard"), func() {
 		if ansi.StringWidth(s.Generated+speed)+2 > w {
@@ -431,55 +428,44 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		})
 	}
 
-	replyDetail := ""
-	replyDetailColor := p.Text
-	if v.collapsed["last_request"] && s.LastReplyAt != "" {
-		replyDetail = s.LastReplyAt
-		if s.Outcome == "Failed" {
-			replyDetailColor = p.Bad
-		} else if s.Outcome == "Stopped" {
-			replyDetailColor = p.Warn
-		}
+	replyColor := p.Text
+	switch s.Outcome {
+	case "Failed":
+		replyColor = p.Bad
+	case "Stopped":
+		replyColor = p.Warn
 	}
-	if heading("last_request", "Last request", replyDetail, replyDetailColor) {
+	replyDetail, detailColor := "", p.Text
+	if v.collapsed["last_request"] && s.LastReplyAt != "" {
+		replyDetail, detailColor = s.LastReplyAt, replyColor
+	}
+	if heading("last_request", "Last request", replyDetail, detailColor) {
 		link(command("/info"), func() {
 			if s.LastReplyAt == "" {
 				add("None yet", p.Muted, false)
-			} else {
-				color := p.Text
-				if s.Outcome == "Failed" {
-					color = p.Bad
-				}
-				if s.Outcome == "Stopped" {
-					color = p.Warn
-				}
-				pair(s.Outcome, s.LastReplyAt, color)
-				var in, out string
-				if s.PromptTokens != nil {
-					in = panelCount(*s.PromptTokens) + " tok"
-				}
-				if s.CompletionTokens != nil {
-					out = panelCount(*s.CompletionTokens) + " tok"
-				}
-				combined := strings.TrimSuffix(in, " tok") + " / " + out
-				if in != "" && out != "" && len(combined)+len("In / out ") <= w {
-					pair("In / out", combined, p.Text)
-				} else {
-					pair("Input", in, p.Text)
-					pair("Output", out, p.Text)
-				}
-				pair("Cost", s.LastCostUSD, p.Accent)
-				pair("First token of turn", s.TTFT, p.Text)
+				return
 			}
+			pair(s.Outcome, s.LastReplyAt, replyColor)
+			var in, out string
+			if s.PromptTokens != nil {
+				in = panelCount(*s.PromptTokens) + " tok"
+			}
+			if s.CompletionTokens != nil {
+				out = panelCount(*s.CompletionTokens) + " tok"
+			}
+			combined := strings.TrimSuffix(in, " tok") + " / " + out
+			if in != "" && out != "" && len(combined)+len("In / out ") <= w {
+				pair("In / out", combined, p.Text)
+			} else {
+				pair("Input", in, p.Text)
+				pair("Output", out, p.Text)
+			}
+			pair("Cost", s.LastCostUSD, p.Accent)
+			pair("First token of turn", s.TTFT, p.Text)
 		})
 	}
 	if len(s.Plan) > 0 {
-		done := 0
-		for _, item := range s.Plan {
-			if item.Status == "completed" {
-				done++
-			}
-		}
+		done, _ := s.planCounts()
 		planColor := p.Text
 		if done == len(s.Plan) {
 			planColor = p.Good

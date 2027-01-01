@@ -757,11 +757,7 @@ class DownloadPlan:
 
     def _all_remote_files(self) -> dict[str, int]:
         """Return all files (model + mmproj + extras) with their remote sizes."""
-        all_files: dict[str, int] = {}
-        all_files.update(self.files)
-        all_files.update(self.mmproj_files)
-        all_files.update(self.extra_files)
-        return all_files
+        return {**self.files, **self.mmproj_files, **self.extra_files}
 
     def check_local_files(self, models_dir: Path) -> dict[str, tuple[FileStatus, int]]:
         """Check local status of each file.
@@ -811,65 +807,48 @@ class DownloadPlan:
         expected = self._expected_files(models_dir)
         dest.mkdir(parents=True, exist_ok=True)
         write_state(dest, "incomplete", expected)
-        all_files = (
-            sorted(self.file_names)
-            + sorted(self.mmproj_files.keys())
-            + sorted(self.extra_files.keys())
-        )
+        all_files = sorted(self.file_names) + sorted(self.mmproj_files) + sorted(self.extra_files)
         total_count = len(all_files)
         statuses = self.check_local_files(models_dir)
         sizes = self._all_remote_files()
         finished = 0.0
 
-        for i, repo_file in enumerate(all_files):
+        def emit(
+            filename: str,
+            index: int,
+            state: DownloadState,
+            position: float | None = None,
+            transferred: float = 0,
+        ) -> None:
+            if not event_cb:
+                return
+            completed = finished
+            if position is not None:
+                completed += min(max(0, position), sizes[filename])
+            event_cb(
+                DownloadEvent(
+                    filename, index, total_count, state, completed, self.total_bytes, transferred
+                )
+            )
+
+        for index, repo_file in enumerate(all_files, 1):
             status, _ = statuses.get(repo_file, (FileStatus.MISSING, 0))
             if status == FileStatus.COMPLETE:
                 if progress_cb:
-                    progress_cb(i + 1, total_count, f"{repo_file} (skipped)")
+                    progress_cb(index, total_count, f"{repo_file} (skipped)")
                 finished += sizes[repo_file]
-                if event_cb:
-                    event_cb(
-                        DownloadEvent(
-                            repo_file, i + 1, total_count, "skipped", finished, self.total_bytes
-                        )
-                    )
+                emit(repo_file, index, "skipped")
                 continue
             if progress_cb:
-                progress_cb(i + 1, total_count, repo_file)
+                progress_cb(index, total_count, repo_file)
 
             def report(position: float, transferred: float, resumed: bool) -> None:
-                if event_cb:
-                    event_cb(
-                        DownloadEvent(
-                            repo_file,
-                            i + 1,
-                            total_count,
-                            "resumed" if resumed else "progress",
-                            finished + min(max(0, position), sizes[repo_file]),
-                            self.total_bytes,
-                            transferred,
-                        )
-                    )
+                emit(repo_file, index, "resumed" if resumed else "progress", position, transferred)
 
             def retrying(error: BaseException) -> None:
-                if event_cb:
-                    event_cb(
-                        DownloadEvent(
-                            repo_file, i + 1, total_count, "retrying", finished, self.total_bytes
-                        )
-                    )
+                emit(repo_file, index, "retrying")
 
-            if event_cb:
-                event_cb(
-                    DownloadEvent(
-                        repo_file,
-                        i + 1,
-                        total_count,
-                        "retrying" if status == FileStatus.INCOMPLETE else "new",
-                        finished,
-                        self.total_bytes,
-                    )
-                )
+            emit(repo_file, index, "retrying" if status == FileStatus.INCOMPLETE else "new")
             downloaded = fetch(self.repo_id, repo_file, str(dest), report, retrying)
             # Flatten any repo subdirectory structure
             downloaded_path = Path(downloaded)
@@ -882,61 +861,20 @@ class DownloadPlan:
             ):
                 downloaded_path.rename(flat_path)
             finished += sizes[repo_file]
-            if event_cb:
-                event_cb(
-                    DownloadEvent(
-                        repo_file, i + 1, total_count, "complete", finished, self.total_bytes
-                    )
-                )
+            emit(repo_file, index, "complete")
 
-        if self.is_tts:
-            if event_cb:
-                event_cb(
-                    DownloadEvent(
-                        "model.tts",
-                        total_count,
-                        total_count,
-                        "configuring",
-                        finished,
-                        self.total_bytes,
-                    )
-                )
-            # Prepare worker settings before publishing the entry: a running
-            # proxy may discover it as soon as the marker becomes visible.
+        if self.is_tts or self.is_mlx:
+            backend = "tts" if self.is_tts else "mlx"
+            primary = dest / f"model.{backend}"
+            emit(primary.name, total_count, "configuring")
+            # A running proxy may discover the marker as soon as it becomes visible.
             from drove.model_config import load_model_config, save_model_config
 
-            primary = dest / "model.tts"
             cfg = load_model_config(primary)
-            save_model_config(
-                primary,
-                cfg.model_copy(
-                    update={
-                        "backend": "tts",
-                        "tts_engine": self.tts_engine,
-                        "tts_model_dir": ".",
-                    }
-                ),
-            )
-            primary.touch()
-            write_state(dest, "complete", expected)
-            return primary
-        if self.is_mlx:
-            if event_cb:
-                event_cb(
-                    DownloadEvent(
-                        "model.mlx",
-                        total_count,
-                        total_count,
-                        "configuring",
-                        finished,
-                        self.total_bytes,
-                    )
-                )
-            from drove.model_config import load_model_config, save_model_config
-
-            primary = dest / "model.mlx"
-            cfg = load_model_config(primary)
-            save_model_config(primary, cfg.model_copy(update={"backend": "mlx"}))
+            updates: dict[str, Any] = {"backend": backend}
+            if backend == "tts":
+                updates.update(tts_engine=self.tts_engine, tts_model_dir=".")
+            save_model_config(primary, cfg.model_copy(update=updates))
             primary.touch()
             write_state(dest, "complete", expected)
             return primary

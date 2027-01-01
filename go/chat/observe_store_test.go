@@ -55,7 +55,7 @@ func TestRecordsNewestFirstAcrossFlatAndNamespacedModels(t *testing.T) {
 	writeRecord(t, dir, "org", "20260101-000001-aaaa", nil)
 	writeRecord(t, dir, "org/repo:Q4_K_M", "20260101-000003-bbbb", nil)
 	writeRecord(t, dir, "org/other", "20260101-000002-cccc", nil)
-	page, total, err := listRecordsPage(context.Background(), dir, "", 0, 100)
+	page, total, err := listRecordsPage(context.Background(), dir, "", "", 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestRecordsNewestFirstAcrossFlatAndNamespacedModels(t *testing.T) {
 		t.Fatalf("total=%d ids=%s", total, got)
 	}
 	for _, model := range []string{"org", "org/other"} {
-		page, total, err = listRecordsPage(context.Background(), dir, model, 0, 100)
+		page, total, err = listRecordsPage(context.Background(), dir, model, "", 0, 100)
 		if err != nil || total != 1 || len(page) != 1 || page[0].Record.Model != model {
 			t.Fatalf("model filter %q: %d %v %v", model, total, pageIDs(page), err)
 		}
@@ -84,7 +84,7 @@ func TestUnfilteredRecordsSkipUnreadableChildDirectories(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(private, 0o700) })
 
-	page, total, err := listRecordsPage(t.Context(), dir, "", 0, 100)
+	page, total, err := listRecordsPage(t.Context(), dir, "", "", 0, 100)
 	if err != nil || total != 2 || strings.Join(pageIDs(page), ",") != "nested,flat" {
 		t.Fatalf("total=%d ids=%v err=%v", total, pageIDs(page), err)
 	}
@@ -100,7 +100,7 @@ func TestModelFilterIsNeverAPath(t *testing.T) {
 	dir := t.TempDir()
 	writeRecord(t, dir, "flat", "20260101-000001-aaaa", nil)
 	for _, model := range []string{"../x", "/etc", "a//b", "./flat", "flat/", "a/b/c"} {
-		_, total, err := listRecordsPage(context.Background(), dir, model, 0, 100)
+		_, total, err := listRecordsPage(context.Background(), dir, model, "", 0, 100)
 		if err != nil || total != 0 {
 			t.Fatalf("%q: total=%d err=%v", model, total, err)
 		}
@@ -108,7 +108,7 @@ func TestModelFilterIsNeverAPath(t *testing.T) {
 }
 
 func TestMissingDirectoryIsEmptyAndPagesCountUnreadableRecords(t *testing.T) {
-	page, total, err := listRecordsPage(context.Background(), filepath.Join(t.TempDir(), "missing"), "", 0, 100)
+	page, total, err := listRecordsPage(context.Background(), filepath.Join(t.TempDir(), "missing"), "", "", 0, 100)
 	if err != nil || total != 0 || page != nil {
 		t.Fatalf("missing: %v %d %v", page, total, err)
 	}
@@ -118,11 +118,11 @@ func TestMissingDirectoryIsEmptyAndPagesCountUnreadableRecords(t *testing.T) {
 	os.WriteFile(bad, []byte("{not json"), 0o600)
 	missingKey := writeRecord(t, dir, "m", "20260101-000001-nokey", nil)
 	os.WriteFile(missingKey, []byte(`{"id":"x","timestamp":"t","endpoint":"e"}`), 0o600)
-	page, total, _ = listRecordsPage(context.Background(), dir, "", 0, 100)
+	page, total, _ = listRecordsPage(context.Background(), dir, "", "", 0, 100)
 	if total != 3 || len(page) != 1 || page[0].Record.ID != "20260101-000002-good" {
 		t.Fatalf("total=%d ids=%v", total, pageIDs(page))
 	}
-	page, total, _ = listRecordsPage(context.Background(), dir, "", 1, 1)
+	page, total, _ = listRecordsPage(context.Background(), dir, "", "", 1, 1)
 	if total != 3 || len(page) != 1 {
 		t.Fatalf("window: total=%d ids=%v", total, pageIDs(page))
 	}
@@ -138,7 +138,7 @@ func TestSymlinkedRecordOutsideRootIsIgnored(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, "m"), filepath.Join(dir, "linked")); err != nil {
 		t.Skip(err)
 	}
-	page, total, _ := listRecordsPage(context.Background(), dir, "", 0, 100)
+	page, total, _ := listRecordsPage(context.Background(), dir, "", "", 0, 100)
 	if total != 1 || page[0].Record.ID != "20260101-000001-in" {
 		t.Fatalf("total=%d ids=%v", total, pageIDs(page))
 	}
@@ -194,7 +194,7 @@ func TestDanglingLoopingAndUnreadableOutsideSymlinksAreIgnored(t *testing.T) {
 			t.Fatalf("isWithin(%q, unreadable) = true, want false", dir)
 		}
 	}
-	page, total, err := listRecordsPage(context.Background(), dir, "", 0, 100)
+	page, total, err := listRecordsPage(context.Background(), dir, "", "", 0, 100)
 	if err != nil || total != 1 || len(page) != 1 || page[0].Record.ID != "20260101-000001-in" {
 		t.Fatalf("total=%d ids=%v err=%v", total, pageIDs(page), err)
 	}
@@ -203,11 +203,11 @@ func TestDanglingLoopingAndUnreadableOutsideSymlinksAreIgnored(t *testing.T) {
 func TestNegativeOffsetAndLimitDoNotPanic(t *testing.T) {
 	dir := t.TempDir()
 	writeRecord(t, dir, "m", "20260101-000001-in", nil)
-	page, total, err := listRecordsPage(context.Background(), dir, "", -5, -1)
+	page, total, err := listRecordsPage(context.Background(), dir, "", "", -5, -1)
 	if err != nil || total != 1 || len(page) != 0 {
 		t.Fatalf("list: total=%d len=%d err=%v", total, len(page), err)
 	}
-	page, total, err = searchRecordsPage(context.Background(), dir, "in", "", -5, -1)
+	page, total, err = listRecordsPage(context.Background(), dir, "", "in", -5, -1)
 	if err != nil || total != 1 || len(page) != 0 {
 		t.Fatalf("search: total=%d len=%d err=%v", total, len(page), err)
 	}
@@ -227,12 +227,12 @@ func TestSearchMatchesAnyFieldCaseInsensitively(t *testing.T) {
 		"nothing-here":     nil,
 	}
 	for q, want := range cases {
-		page, total, err := searchRecordsPage(context.Background(), dir, q, "", 0, 100)
+		page, total, err := listRecordsPage(context.Background(), dir, "", q, 0, 100)
 		if err != nil || total != len(want) || strings.Join(pageIDs(page), ",") != strings.Join(want, ",") {
 			t.Errorf("%q: total=%d ids=%v err=%v", q, total, pageIDs(page), err)
 		}
 	}
-	page, total, _ := searchRecordsPage(context.Background(), dir, "0.5", "", 1, 1)
+	page, total, _ := listRecordsPage(context.Background(), dir, "", "0.5", 1, 1)
 	if total != 3 || strings.Join(pageIDs(page), ",") != "20260101-000002-b" {
 		t.Fatalf("search window: %d %v", total, pageIDs(page))
 	}
@@ -243,7 +243,7 @@ func TestCancelledScanReturnsError(t *testing.T) {
 	writeRecord(t, dir, "m", "20260101-000001-a", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := listRecordsPage(ctx, dir, "", 0, 100); err == nil {
+	if _, _, err := listRecordsPage(ctx, dir, "", "", 0, 100); err == nil {
 		t.Fatal("cancelled scan succeeded")
 	}
 }

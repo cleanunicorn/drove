@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from drove.config import Config, ConfigError
     from drove.hardware import HardwareProfile
     from drove.sessions import Session
+    from drove.tui.go_transport import ClientError
 
 
 _LAZY_SUBCOMMANDS: dict[str, tuple[str, str, bool]] = {
@@ -70,10 +71,33 @@ def upgrade(*args: Any, **kwargs: Any) -> Any:
     return _upgrade(*args, **kwargs)
 
 
-def _complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
-    from drove.cli.models import complete_model_name
+def complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
+    from drove.cli.models import complete_model_name as _complete
 
-    return complete_model_name(ctx, incomplete)
+    return _complete(ctx, incomplete)
+
+
+def server_base_url(ctx: typer.Context, host: str | None, port: int | None) -> str:
+    """Build the base URL for the running drove server."""
+    config = ctx.obj["config"]
+    base = f"http://{host or config.listen_host}:{port or config.listen_port}"
+    return base.replace("//0.0.0.0:", "//127.0.0.1:")
+
+
+def drove_command(config_path: Path | None, *arguments: str) -> str:
+    args = ["drove"]
+    if config_path is not None:
+        args.extend(["--config", str(config_path)])
+    return shlex.join([*args, *arguments])
+
+
+def server_args(host: str | None, port: int | None) -> list[str]:
+    args = []
+    if host is not None:
+        args.extend(["--host", host])
+    if port is not None:
+        args.extend(["--port", str(port)])
+    return args
 
 
 class _RootGroup(TyperGroup):
@@ -197,15 +221,9 @@ def _complete_config_key(ctx: typer.Context, incomplete: str) -> list[str]:
     """Complete global config keys (including llama_server. nested keys)."""
     from drove.config import Config, LlamaServerDefaults
 
-    keys: list[str] = []
-    for field in Config.model_fields:
-        if field == "llama_server":
-            for subfield in LlamaServerDefaults.model_fields:
-                keys.append(f"llama_server.{subfield}")
-        else:
-            keys.append(field)
-
-    return [k for k in sorted(keys) if k.startswith(incomplete)]
+    keys = [field for field in Config.model_fields if field != "llama_server"]
+    keys.extend(f"llama_server.{field}" for field in LlamaServerDefaults.model_fields)
+    return sorted(key for key in keys if key.startswith(incomplete))
 
 
 @app.command()
@@ -236,7 +254,7 @@ def config(
     conf = _load_or_exit(cfg_path)
     if key is None:
         out = console()
-        heading(out, "Configuration", str(ctx.obj["config_path"]))
+        heading(out, "Configuration", str(cfg_path))
         rows: list[tuple[str, object]] = []
         for field, val in conf.model_dump().items():
             if isinstance(val, dict):
@@ -294,14 +312,11 @@ _MISSING = object()
 
 def _config_get(conf: Config, key: str) -> object:
     """Return the config value for key, or _MISSING if the key doesn't exist."""
-    parts = key.split(".", 1)
-    data = conf.model_dump()
-    if len(parts) == 1:
-        return data.get(parts[0], _MISSING)
-    section = data.get(parts[0], _MISSING)
-    if section is _MISSING or not isinstance(section, dict):
-        return _MISSING
-    return section.get(parts[1], _MISSING)
+    field, dot, subfield = key.partition(".")
+    value = conf.model_dump().get(field, _MISSING)
+    if not dot:
+        return value
+    return value.get(subfield, _MISSING) if isinstance(value, dict) else _MISSING
 
 
 def _config_set(cfg_path: Path, key: str, raw_value: str) -> None:
@@ -360,25 +375,15 @@ class _ChatCommand(TyperCommand):
             if arg == "--":
                 out.extend(args[i:])
                 break
-            if arg in value_opts:
-                out.append(arg)
-                if i + 1 < len(args):
-                    out.append(args[i + 1])
-                    i += 2
-                else:
-                    i += 1
-                continue
-            if arg in ("--resume", "-r"):
-                out.append(arg)
-                if i + 1 >= len(args) or args[i + 1].startswith("-"):
-                    out.append(_RESUME_LATEST)
-                    i += 1
-                else:
-                    out.append(args[i + 1])
-                    i += 2
-                continue
             out.append(arg)
             i += 1
+            resume = arg in ("--resume", "-r")
+            if resume and (i == len(args) or args[i].startswith("-")):
+                out.append(_RESUME_LATEST)
+            elif (resume or arg in value_opts) and i < len(args):
+                # Consume the value intact, even when it looks like a resume flag.
+                out.append(args[i])
+                i += 1
         return super().parse_args(ctx, out)
 
 
@@ -422,27 +427,15 @@ def _resolve_resume_by_id(
         raise typer.Exit(1) from None
 
 
-def _chat_resume_command(
-    session_id: str,
-    *,
-    config_file: Path | None = None,
-    host: str | None = None,
-    port: int | None = None,
-    endpoint: str | None = None,
-) -> str:
-    """Build the shell command that reopens *session_id* at the same endpoint."""
-    parts = ["drove"]
-    if config_file is not None:
-        parts.extend(["--config", str(config_file)])
-    parts.extend(["chat", "--resume", session_id])
-    if endpoint is not None:
-        parts.extend(["--endpoint", endpoint])
-    else:
-        if host is not None:
-            parts.extend(["--host", host])
-        if port is not None:
-            parts.extend(["--port", str(port)])
-    return shlex.join(parts)
+def _exit_chat_error(exc: ClientError) -> NoReturn:
+    error(
+        str(exc),
+        next_step=(
+            "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
+            "or remove ~/.local/bin/drove-chat."
+        ),
+    )
+    raise typer.Exit(1) from None
 
 
 def _print_resume_command(command: str) -> None:
@@ -459,7 +452,7 @@ def chat(
     ctx: typer.Context,
     model: Annotated[
         str | None,
-        typer.Argument(help="Model name to chat with.", autocompletion=_complete_model_name),
+        typer.Argument(help="Model name to chat with.", autocompletion=complete_model_name),
     ] = None,
     host: Annotated[str | None, typer.Option(help="drove host (overrides config).")] = None,
     port: Annotated[int | None, typer.Option(help="drove port (overrides config).")] = None,
@@ -577,16 +570,11 @@ def chat(
             next_step="Use --continue for this directory's chat, or --resume for a saved session.",
         )
         raise typer.Exit(2)
-    if continue_ and system is not None:
+    if system is not None and (continue_ or resume_requested):
+        action = "continue" if continue_ else "resume"
         error(
-            "--system cannot be combined with --continue; the saved system prompt is preserved.",
-            next_step="Omit --system to continue, or omit --continue to start a new conversation.",
-        )
-        raise typer.Exit(2)
-    if resume_requested and system is not None:
-        error(
-            "--system cannot be combined with --resume; the saved system prompt is preserved.",
-            next_step="Omit --system to resume, or omit --resume to start a new conversation.",
+            f"--system cannot be combined with --{action}; the saved system prompt is preserved.",
+            next_step=f"Omit --system to {action}, or omit --{action} to start a new conversation.",
         )
         raise typer.Exit(2)
     if json_output and task is None:
@@ -599,8 +587,7 @@ def chat(
         if base_url.endswith("/v1"):
             base_url = base_url[:-3]
     else:
-        base_url = f"http://{host or config.listen_host}:{port or config.listen_port}"
-        base_url = base_url.replace("//0.0.0.0:", "//127.0.0.1:")
+        base_url = server_base_url(ctx, host, port)
 
     try:
         endpoint_identity = session_endpoint(base_url)
@@ -734,33 +721,19 @@ def chat(
             # Don't block shutdown trying to print the last diagnostic there.
             if sys.stderr.isatty() and not select.select([], [sys.stderr], [], 0.1)[1]:
                 raise typer.Exit(1) from None
-            error(
-                str(exc),
-                next_step=(
-                    "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
-                    "or remove ~/.local/bin/drove-chat."
-                ),
-            )
-            raise typer.Exit(1) from None
-    resume_command = (
-        _chat_resume_command(
-            tui.session.id,
-            config_file=ctx.obj.get("config_file"),
-            host=host,
-            port=port,
-            endpoint=endpoint_identity if endpoint else None,
+            _exit_chat_error(exc)
+    resume_command = None
+    if session_exists(config.sessions_dir, tui.session):
+        address = ["--endpoint", endpoint_identity] if endpoint else server_args(host, port)
+        resume_command = drove_command(
+            ctx.obj.get("config_file"), "chat", "--resume", tui.session.id, *address
         )
-        if session_exists(config.sessions_dir, tui.session)
-        else None
-    )
-    if tui.upgrade_requested is True:
-        try:
+    try:
+        if tui.upgrade_requested is True:
             upgrade()
-        finally:
-            if resume_command is not None:
-                _print_resume_command(resume_command)
-    elif resume_command is not None:
-        _print_resume_command(resume_command)
+    finally:
+        if resume_command is not None:
+            _print_resume_command(resume_command)
 
 
 def _chat_headless(
@@ -893,14 +866,7 @@ def _select_model_from_endpoint(
             try:
                 return pick_model(client, models, theme)
             except ClientError as exc:
-                error(
-                    str(exc),
-                    next_step=(
-                        "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
-                        "or remove ~/.local/bin/drove-chat."
-                    ),
-                )
-                raise typer.Exit(1) from None
+                _exit_chat_error(exc)
     except KeyboardInterrupt:
         return None
 
@@ -911,6 +877,19 @@ observe_app = typer.Typer(
     no_args_is_help=False,
 )
 app.add_typer(observe_app, name="observe")
+
+
+def _require_observe_logs(config: Config) -> None:
+    if not config.observe_dir.exists():
+        warning(
+            "No observe logs found.",
+            next_step=(
+                "Run drove config observe true, then make some requests."
+                if not config.observe
+                else "Make some requests through drove, then open observe again."
+            ),
+        )
+        raise typer.Exit(1)
 
 
 def _run_go_observe(config: Config, model: str | None) -> None:
@@ -924,16 +903,7 @@ def _run_go_observe(config: Config, model: str | None) -> None:
     )
 
     if not is_terminal():
-        if not config.observe_dir.exists():
-            warning(
-                "No observe logs found.",
-                next_step=(
-                    "Run drove config observe true, then make some requests."
-                    if not config.observe
-                    else "Make some requests through drove, then open observe again."
-                ),
-            )
-            raise typer.Exit(1)
+        _require_observe_logs(config)
         error(
             "drove observe requires an interactive terminal.",
             next_step="Use `drove observe web` to browse logs in a browser.",
@@ -1018,17 +988,7 @@ def web(
     config = ctx.obj["config"]
     model: str | None = ctx.obj.get("observe_model")
 
-    if not config.observe_dir.exists():
-        warning(
-            "No observe logs found.",
-            next_step=(
-                "Run drove config observe true, then make some requests."
-                if not config.observe
-                else "Make some requests through drove, then open observe again."
-            ),
-        )
-        raise typer.Exit(1)
-
+    _require_observe_logs(config)
     banner()
     web_app = create_observe_app(config.observe_dir, model=model)
     info(f"Observe web UI: http://{host}:{port}")

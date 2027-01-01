@@ -78,6 +78,24 @@ async def _sender(chat: GoChat, writer: asyncio.StreamWriter) -> None:
     await writer.drain()
 
 
+async def _run_until_exit(
+    *tasks: asyncio.Task[None], sender: asyncio.Task[None] | None = None
+) -> None:
+    """Propagate the first disconnect or failure and flush the goodbye on a clean exit."""
+    if sender is not None:
+        tasks = (sender, *tasks)
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+        if sender is not None:
+            await sender
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _receiver(chat: GoChat, reader: asyncio.StreamReader) -> None:
     # Keep normal actions in order. Even quit must let a preceding /undo
     # start first, so that shutdown can wait for its filesystem restore.
@@ -112,15 +130,7 @@ async def _receiver(chat: GoChat, reader: asyncio.StreamReader) -> None:
             # Start scheduled commands before interpreting the next key.
             await asyncio.sleep(0)
 
-    tasks = (asyncio.create_task(receive()), asyncio.create_task(dispatch()))
-    try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    await _run_until_exit(asyncio.create_task(receive()), asyncio.create_task(dispatch()))
 
 
 async def _drive(
@@ -148,22 +158,12 @@ async def _drive(
         await chat.start()
     else:
         chat._open_dialog(picker, choose)
-        chat.changed.set()
 
     sender = asyncio.create_task(_sender(chat, writer))
     receiver = asyncio.create_task(_receiver(chat, reader))
     timer = asyncio.create_task(chat.tick())
-    tasks = (sender, receiver, timer)
-    try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
-        await sender
-        return result
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    await _run_until_exit(receiver, timer, sender=sender)
+    return result
 
 
 async def _shutdown(chat: GoChat) -> None:

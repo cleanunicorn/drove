@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -113,6 +115,37 @@ class _FakeSSEHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+@asynccontextmanager
+async def _proxy_client(
+    config: Config, proxy_bin: Path, mock_mgr: MagicMock
+) -> AsyncIterator[httpx.AsyncClient]:
+    ready = asyncio.Event()
+    stop = asyncio.Event()
+    bound: list[str] = []
+    ready_callbacks: list[str] = []
+
+    with patch("drove.proxy.ServerManager", return_value=mock_mgr):
+        runner = asyncio.create_task(
+            serve_with_go_proxy(
+                config,
+                proxy_bin=proxy_bin,
+                ready_event=ready,
+                bound_addr_out=bound,
+                stop_event=stop,
+                on_ready=ready_callbacks.append,
+            )
+        )
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=10.0)
+            assert ready_callbacks == bound
+            base_url = f"http://{bound[0]}"
+            async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
+                yield client
+        finally:
+            stop.set()
+            await asyncio.wait_for(runner, timeout=10.0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not installed")
 async def test_go_proxy_end_to_end_sse_stats_and_observe(tmp_path: Path) -> None:
@@ -150,84 +183,61 @@ async def test_go_proxy_end_to_end_sse_stats_and_observe(tmp_path: Path) -> None
     )
     mock_mgr.stop = AsyncMock()
 
-    ready = asyncio.Event()
-    stop = asyncio.Event()
-    bound: list[str] = []
-    ready_callbacks: list[str] = []
-
     try:
-        with patch("drove.proxy.ServerManager", return_value=mock_mgr):
-            runner = asyncio.create_task(
-                serve_with_go_proxy(
-                    config,
-                    proxy_bin=proxy_bin,
-                    ready_event=ready,
-                    bound_addr_out=bound,
-                    stop_event=stop,
-                    on_ready=ready_callbacks.append,
-                )
+        async with _proxy_client(config, proxy_bin, mock_mgr) as client:
+            # 1. /health passthrough
+            health = await client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["status"] == "ok"
+
+            # 2. Streaming SSE through Go -> Python control -> fake backend
+            lines: list[str] = []
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={"model": "demo", "stream": True},
+            ) as resp:
+                assert resp.status_code == 200
+                assert resp.headers.get("x-drove-context-length") == "16384"
+                async for line in resp.aiter_lines():
+                    if line:
+                        lines.append(line)
+
+            assert len(lines) == 4
+            assert lines[-1] == "data: [DONE]"
+
+            # 3. Verify /status reflects settled tokens, zero active requests
+            for _ in range(50):
+                status = (await client.get("/status")).json()
+                if status["requests"]["active"] == 0 and status["tokens"]["completion"] == 4:
+                    break
+                await asyncio.sleep(0.02)
+
+            assert status["requests"]["total"] == 1
+            assert status["requests"]["active"] == 0
+            assert status["requests"]["errors"] == 0
+            assert status["tokens"]["prompt"] == 15
+            assert status["tokens"]["completion"] == 4
+            assert status["tokens"]["speed"]["last_tok_per_sec"] == 80.0
+
+            # 4. Startup error (404) passthrough without leaking slot
+            mock_mgr.ensure_running = AsyncMock(side_effect=FileNotFoundError("nope"))
+            err_resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "missing"},
             )
-            await asyncio.wait_for(ready.wait(), timeout=10.0)
-            assert ready_callbacks == bound
-            base_url = f"http://{bound[0]}"
+            assert err_resp.status_code == 404
+            assert "not found" in json.loads(err_resp.text)["detail"]
 
-            async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
-                # 1. /health passthrough
-                health = await client.get("/health")
-                assert health.status_code == 200
-                assert health.json()["status"] == "ok"
+            # 5. POST /unload forwards JSON body to Python control plane; GET returns 405
+            unload_resp = await client.post("/unload", json={"model": "demo"})
+            assert unload_resp.status_code == 200
+            assert unload_resp.json() == {"unloaded": ["demo"], "busy": [], "not_loaded": []}
+            mock_mgr.unload.assert_awaited_once_with("demo", force=False)
 
-                # 2. Streaming SSE through Go -> Python control -> fake backend
-                lines: list[str] = []
-                async with client.stream(
-                    "POST",
-                    "/v1/chat/completions",
-                    json={"model": "demo", "stream": True},
-                ) as resp:
-                    assert resp.status_code == 200
-                    assert resp.headers.get("x-drove-context-length") == "16384"
-                    async for line in resp.aiter_lines():
-                        if line:
-                            lines.append(line)
-
-                assert len(lines) == 4
-                assert lines[-1] == "data: [DONE]"
-
-                # 3. Verify /status reflects settled tokens, zero active requests
-                for _ in range(50):
-                    status = (await client.get("/status")).json()
-                    if status["requests"]["active"] == 0 and status["tokens"]["completion"] == 4:
-                        break
-                    await asyncio.sleep(0.02)
-
-                assert status["requests"]["total"] == 1
-                assert status["requests"]["active"] == 0
-                assert status["requests"]["errors"] == 0
-                assert status["tokens"]["prompt"] == 15
-                assert status["tokens"]["completion"] == 4
-                assert status["tokens"]["speed"]["last_tok_per_sec"] == 80.0
-
-                # 4. Startup error (404) passthrough without leaking slot
-                mock_mgr.ensure_running = AsyncMock(side_effect=FileNotFoundError("nope"))
-                err_resp = await client.post(
-                    "/v1/chat/completions",
-                    json={"model": "missing"},
-                )
-                assert err_resp.status_code == 404
-                assert "not found" in json.loads(err_resp.text)["detail"]
-
-                # 5. POST /unload forwards JSON body to Python control plane; GET returns 405
-                unload_resp = await client.post("/unload", json={"model": "demo"})
-                assert unload_resp.status_code == 200
-                assert unload_resp.json() == {"unloaded": ["demo"], "busy": [], "not_loaded": []}
-                mock_mgr.unload.assert_awaited_once_with("demo", force=False)
-
-                bad_method = await client.get("/unload")
-                assert bad_method.status_code == 405
-                assert "POST" in bad_method.headers.get("allow", "")
-
-            stop.set()
-            await asyncio.wait_for(runner, timeout=10.0)
+            bad_method = await client.get("/unload")
+            assert bad_method.status_code == 405
+            assert "POST" in bad_method.headers.get("allow", "")
 
         # Observe record was drained and saved on shutdown.
         saved = list((tmp_path / "observe").rglob("*.json"))
@@ -295,51 +305,28 @@ async def test_go_proxy_midstream_disconnect_releases_without_error(tmp_path: Pa
     mock_mgr.prune_prompt_cache = MagicMock()
     mock_mgr.stop = AsyncMock()
 
-    ready = asyncio.Event()
-    stop = asyncio.Event()
-    bound: list[str] = []
-    ready_callbacks: list[str] = []
-
     try:
-        with patch("drove.proxy.ServerManager", return_value=mock_mgr):
-            runner = asyncio.create_task(
-                serve_with_go_proxy(
-                    config,
-                    proxy_bin=proxy_bin,
-                    ready_event=ready,
-                    bound_addr_out=bound,
-                    stop_event=stop,
-                    on_ready=ready_callbacks.append,
-                )
-            )
-            await asyncio.wait_for(ready.wait(), timeout=10.0)
-            assert ready_callbacks == bound
-            base_url = f"http://{bound[0]}"
+        async with _proxy_client(config, proxy_bin, mock_mgr) as client:
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={"model": "demo", "stream": True},
+            ) as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if line:
+                        break  # Abort immediately after first SSE line.
 
-            async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
-                async with client.stream(
-                    "POST",
-                    "/v1/chat/completions",
-                    json={"model": "demo", "stream": True},
-                ) as resp:
-                    assert resp.status_code == 200
-                    async for line in resp.aiter_lines():
-                        if line:
-                            break  # Abort immediately after first SSE line.
+            status: dict[str, object] = {}
+            for _ in range(50):
+                status = (await client.get("/status")).json()
+                reqs = status["requests"]
+                assert isinstance(reqs, dict)
+                if reqs["active"] == 0:
+                    break
+                await asyncio.sleep(0.02)
 
-                status: dict[str, object] = {}
-                for _ in range(50):
-                    status = (await client.get("/status")).json()
-                    reqs = status["requests"]
-                    assert isinstance(reqs, dict)
-                    if reqs["active"] == 0:
-                        break
-                    await asyncio.sleep(0.02)
-
-                assert status["requests"] == {"total": 1, "active": 0, "errors": 0}
-
-            stop.set()
-            await asyncio.wait_for(runner, timeout=10.0)
+            assert status["requests"] == {"total": 1, "active": 0, "errors": 0}
 
         mock_mgr.request_finished.assert_called_once_with("demo", "slot-disc")
     finally:

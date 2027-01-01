@@ -15,8 +15,6 @@ from drove.cli.output import error, info, success
 
 completions_app = typer.Typer(help="Manage shell completions.", no_args_is_help=True)
 
-_SHELLS = ("bash", "zsh", "fish", "powershell")
-
 # Where to write the completion script for each shell
 _COMPLETION_DIRS: dict[str, Path] = {
     "zsh": Path.home() / ".zfunc",
@@ -29,6 +27,7 @@ _COMPLETION_FILES: dict[str, str] = {
     "fish": "drove.fish",
     "powershell": "drove.ps1",
 }
+_SHELLS = tuple(_COMPLETION_FILES)
 
 # Lines that need to be present in shell config files to activate completions
 _ACTIVATION: dict[str, list[str]] = {
@@ -92,6 +91,14 @@ def _generate_script(shell: str) -> str:
     return script + "\n"
 
 
+def _script_or_exit(shell: str) -> str:
+    try:
+        return _generate_script(shell)
+    except Exception as e:
+        error(f"Could not generate completion: {e}")
+        raise typer.Exit(1)
+
+
 @completions_app.command("generate")
 def generate(
     shell: Annotated[
@@ -113,14 +120,7 @@ def generate(
         if detected:
             typer.echo(f"# Detected shell: {shell}", err=True)
 
-    shell = shell.lower()
-    try:
-        script = _generate_script(shell)
-    except Exception as e:
-        error(f"Could not generate completion: {e}")
-        raise typer.Exit(1)
-
-    typer.echo(script, nl=False)
+    typer.echo(_script_or_exit(shell.lower()), nl=False)
 
 
 @completions_app.command("install")
@@ -157,16 +157,11 @@ def install(
         error(f"Unknown shell '{shell}'.", next_step=f"Choose from: {', '.join(_SHELLS)}")
         raise typer.Exit(1)
 
-    try:
-        script = _generate_script(shell)
-    except Exception as e:
-        error(f"Could not generate completion: {e}")
-        raise typer.Exit(1)
-
+    script = _script_or_exit(shell)
     dest = _completion_path(shell)
+    activation = _ACTIVATION.get(shell, [])
+    rc_file = _SHELL_RC.get(shell)
     if not dry_run:
-        activation = _ACTIVATION.get(shell, [])
-        rc_file = _SHELL_RC.get(shell)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(script)
@@ -193,10 +188,6 @@ def install(
 
     # Preserve the existing dry-run transcript, with no file writes.
     typer.echo(f"Writing completion script → {dest}")
-    # Report activation steps
-    activation = _ACTIVATION.get(shell, [])
-    rc_file = _SHELL_RC.get(shell)
-
     if activation and rc_file:
         missing = _missing_activation_lines(rc_file, activation)
         if missing:
@@ -219,8 +210,9 @@ def install(
 @completions_app.command("shells")
 def list_shells() -> None:
     """List supported shells."""
+    detected = _detect_shell()
     for s in _SHELLS:
-        marker = " (detected)" if s == _detect_shell() else ""
+        marker = " (detected)" if s == detected else ""
         typer.echo(f"  {s}{marker}")
 
 
@@ -238,12 +230,9 @@ def _detect_shell() -> str | None:
     name = Path(shell_bin).name.lower()
     if name in _SHELLS:
         return name
-    if "zsh" in name:
-        return "zsh"
-    if "bash" in name:
-        return "bash"
-    if "fish" in name:
-        return "fish"
+    for shell in ("zsh", "bash", "fish"):
+        if shell in name:
+            return shell
     return None
 
 

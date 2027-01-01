@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 from drove.cli import app
 from drove.config import load_config, write_default_config
 from drove.hardware import HardwareProfile
-from tests.hardware_helpers import GIB, mac_studio_128gb
+from tests.hardware_helpers import GIB, linux_cuda, mac_studio_128gb
 
 
 def test_doctor_checks_cuda_build_separately_from_installed_server(
@@ -415,15 +415,8 @@ def test_tune_model_previews_and_applies_sidecar_for_moe_engram(
     write_default_config(cfg_path)
     set_config_value("models_dir", str(models_dir), cfg_path)
 
-    rtx_4070_laptop = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=16 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
+    rtx_4070_laptop = linux_cuda(
+        ram_gib=16, vram_gib=8, perf_cores=8, gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU"
     )
     profile = GGUFModelProfile(
         metadata=ModelMetadata(
@@ -481,45 +474,47 @@ def test_tune_model_previews_and_applies_sidecar_for_moe_engram(
     assert dl is not None and dl.repo_id == "unsloth/Qwen4-35B-A3B-GGUF"
 
 
+def _dense_tune_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    gpu_name: str | None = None,
+    override_tensor: bool = False,
+) -> tuple[Path, Path]:
+    """A dense model larger than VRAM, so tune normally recommends fit = "on"."""
+    from drove.config import set_config_value
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import LlamaServerCapabilities
+
+    models_dir = tmp_path / "models"
+    primary = models_dir / "dense-14b" / "dense-14b.gguf"
+    primary.parent.mkdir(parents=True)
+    primary.write_bytes(b"GGUF")
+    cfg_path = tmp_path / "config.toml"
+    write_default_config(cfg_path)
+    set_config_value("models_dir", str(models_dir), cfg_path)
+
+    hw = linux_cuda(ram_gib=32, vram_gib=8, perf_cores=8, gpu_name=gpu_name)
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(architecture="qwen3", block_count=40), total_bytes=10 * GIB
+    )
+    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: hw)
+    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
+    monkeypatch.setattr(
+        "drove.cli.doctor.detect_llama_capabilities",
+        lambda _bin: LlamaServerCapabilities(fit=True, override_tensor=override_tensor),
+    )
+    return cfg_path, primary
+
+
 def test_tune_model_previews_cleared_n_gpu_layers_and_warns_only_on_custom_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from drove.config import set_config_value
-    from drove.gguf import GGUFModelProfile, ModelMetadata
-    from drove.hardware import LlamaServerCapabilities
     from drove.model_config import ModelConfig, load_model_config, save_model_config
 
-    models_dir = tmp_path / "models"
-    model_dir = models_dir / "dense-14b"
-    model_dir.mkdir(parents=True)
-    primary = model_dir / "dense-14b.gguf"
-    primary.write_bytes(b"GGUF")
+    cfg_path, primary = _dense_tune_setup(tmp_path, monkeypatch, gpu_name="NVIDIA GeForce RTX 4070")
     save_model_config(primary, ModelConfig(n_gpu_layers=40))
-
-    cfg_path = tmp_path / "config.toml"
-    write_default_config(cfg_path)  # writes [llama_server] n_gpu_layers = -1
-    set_config_value("models_dir", str(models_dir), cfg_path)
-
-    rtx_4070 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_name="NVIDIA GeForce RTX 4070",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
-    profile = GGUFModelProfile(
-        metadata=ModelMetadata(architecture="qwen3", block_count=40),
-        total_bytes=10 * GIB,
-    )
-    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: rtx_4070)
-    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
-    monkeypatch.setattr(
-        "drove.cli.doctor.detect_llama_capabilities",
-        lambda _bin: LlamaServerCapabilities(fit=True),
-    )
 
     preview = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "dense-14b"])
     assert preview.exit_code == 0, preview.output
@@ -558,15 +553,7 @@ def _moe_tune_setup(
     write_default_config(cfg_path)
     set_config_value("models_dir", str(models_dir), cfg_path)
 
-    host = hw or HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=16 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    host = hw or linux_cuda(ram_gib=16, vram_gib=8, perf_cores=8)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen4moe", expert_count=256, has_ple=True),
         total_bytes=35 * GIB,
@@ -647,16 +634,10 @@ def test_tune_model_never_writes_a_quantized_v_cache_over_the_sidecar_when_fa_is
 def test_tune_model_keeps_hand_set_n_gpu_layers_when_fit_stays_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_flags: bool
 ) -> None:
-    from drove.config import set_config_value
-    from drove.gguf import GGUFModelProfile, ModelMetadata
-    from drove.hardware import LlamaServerCapabilities
     from drove.model_config import ModelConfig, load_model_config, save_model_config
 
-    models_dir = tmp_path / "models"
-    model_dir = models_dir / "dense-14b"
-    model_dir.mkdir(parents=True)
-    primary = model_dir / "dense-14b.gguf"
-    primary.write_bytes(b"GGUF")
+    cfg_path, primary = _dense_tune_setup(tmp_path, monkeypatch)
+    models_dir = primary.parent.parent
     extra_args = ["-fit", "on", "--fit", "off", "--flash-attn", "on", "-fa", "off"]
     save_model_config(
         primary,
@@ -666,29 +647,7 @@ def test_tune_model_keeps_hand_set_n_gpu_layers_when_fit_stays_off(
             extra_args=extra_args if raw_flags else None,
         ),
     )
-    cfg_path = tmp_path / "config.toml"
-    write_default_config(cfg_path)
-    set_config_value("models_dir", str(models_dir), cfg_path)
     (models_dir / "_global.toml").write_text('fit = "on"\n' if raw_flags else 'fit = "off"\n')
-
-    hw = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
-    profile = GGUFModelProfile(
-        metadata=ModelMetadata(architecture="qwen3", block_count=40), total_bytes=10 * GIB
-    )
-    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: hw)
-    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
-    monkeypatch.setattr(
-        "drove.cli.doctor.detect_llama_capabilities",
-        lambda _bin: LlamaServerCapabilities(fit=True),
-    )
 
     result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "dense-14b", "--apply"])
     assert result.exit_code == 0, result.output
@@ -1076,16 +1035,23 @@ def test_retune_releases_automatic_fit_when_model_fits(
             assert saved.fit is saved.fit_ctx is saved.fit_target is None
 
 
-def test_mlx_workload_only_tunes_the_request_limit(context_model: tuple[Path, Path]) -> None:
-    from drove.model_config import load_model_config
-
+@pytest.fixture
+def mlx_model(context_model: tuple[Path, Path]) -> tuple[Path, Path]:
     cfg, primary = context_model
     directory = primary.parent.parent / "mlx"
     directory.mkdir()
     marker = directory / "model.mlx"
     marker.touch()
-    (directory / "weights.safetensors").write_bytes(b"weights")
     (directory / "config.json").write_text('{"max_position_embeddings":65536}')
+    return cfg, marker
+
+
+def test_mlx_workload_only_tunes_the_request_limit(mlx_model: tuple[Path, Path]) -> None:
+    from drove.model_config import load_model_config
+
+    cfg, marker = mlx_model
+    directory = marker.parent
+    (directory / "weights.safetensors").write_bytes(b"weights")
     for profile, limit in (("chat", 16384), ("throughput", 8192), ("coding", 65536)):
         args = ["-c", str(cfg), "tune", "mlx", "--profile", profile, "--apply"]
         result = CliRunner().invoke(app, args)
@@ -1104,16 +1070,11 @@ def test_mlx_workload_only_tunes_the_request_limit(context_model: tuple[Path, Pa
     assert load_model_config(marker).workload == "auto"
 
 
-def test_mlx_retune_does_not_pin_a_stale_context(context_model: tuple[Path, Path]) -> None:
+def test_mlx_retune_does_not_pin_a_stale_context(mlx_model: tuple[Path, Path]) -> None:
     from drove.model_config import load_model_config
 
-    cfg, primary = context_model
-    directory = primary.parent.parent / "mlx"
-    directory.mkdir()
-    marker = directory / "model.mlx"
-    marker.touch()
-    (directory / "config.json").write_text('{"max_position_embeddings":65536}')
-    with (directory / "weights.safetensors").open("wb") as stream:
+    cfg, marker = mlx_model
+    with (marker.parent / "weights.safetensors").open("wb") as stream:
         stream.truncate(10 * GIB)
 
     args = ["-c", str(cfg), "tune", "mlx", "--apply", "--memory"]
@@ -1381,15 +1342,7 @@ def test_tune_model_clears_stale_moe_cache_and_override_tensor_on_strategy_chang
     write_default_config(cfg_path)
     set_config_value("models_dir", str(models_dir), cfg_path)
 
-    rtx_4090 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=64 * GIB,
-        perf_cores=12,
-        gpu_backend="cuda",
-        gpu_vram_bytes=24 * GIB,
-        gpu_count=1,
-    )
+    rtx_4090 = linux_cuda(ram_gib=64, vram_gib=24, perf_cores=12)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen4exp", block_count=40, expert_count=256),
         total_bytes=32 * GIB,
@@ -1447,15 +1400,7 @@ def test_models_config_displays_all_llama_server_and_auto_tune_sources(
     set_config_value("auto_tune", True, cfg_path)
     set_config_value("llama_server.batch_size", 4096, cfg_path)
 
-    rtx_4070 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    rtx_4070 = linux_cuda(ram_gib=32, vram_gib=8, perf_cores=8)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen3moe", block_count=48, expert_count=128),
         total_bytes=int(17.3 * GIB),
@@ -1502,45 +1447,16 @@ def test_models_config_displays_all_llama_server_and_auto_tune_sources(
 def test_tune_model_does_not_write_fit_beside_a_host_wide_tensor_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shadowed: bool
 ) -> None:
-    from drove.config import set_config_value
-    from drove.gguf import GGUFModelProfile, ModelMetadata
-    from drove.hardware import LlamaServerCapabilities
     from drove.model_config import load_model_config
 
-    models_dir = tmp_path / "models"
-    model_dir = models_dir / "dense-14b"
-    model_dir.mkdir(parents=True)
-    primary = model_dir / "dense-14b.gguf"
-    primary.write_bytes(b"GGUF")
-    cfg_path = tmp_path / "config.toml"
-    write_default_config(cfg_path)
-    set_config_value("models_dir", str(models_dir), cfg_path)
+    cfg_path, primary = _dense_tune_setup(tmp_path, monkeypatch, override_tensor=True)
+    models_dir = primary.parent.parent
     if shadowed:
         # The sidecar shadows the host cpu_moe today; clearing it for fit would expose it.
         (models_dir / "_global.toml").write_text("cpu_moe = true\n")
         primary.with_suffix(".toml").write_text("cpu_moe = false\n")
     else:
         (models_dir / "_global.toml").write_text('override_tensor = ["blk\\\\.0\\\\.=CPU"]\n')
-
-    hw = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
-    # A dense model larger than VRAM: on its own, tune recommends fit = "on".
-    profile = GGUFModelProfile(
-        metadata=ModelMetadata(architecture="qwen3", block_count=40), total_bytes=10 * GIB
-    )
-    monkeypatch.setattr("drove.cli.doctor.detect_hardware", lambda _bin: hw)
-    monkeypatch.setattr("drove.cli.doctor.inspect_gguf_model", lambda *_a, **_kw: profile)
-    monkeypatch.setattr(
-        "drove.cli.doctor.detect_llama_capabilities",
-        lambda _bin: LlamaServerCapabilities(fit=True, override_tensor=True),
-    )
 
     result = CliRunner().invoke(app, ["-c", str(cfg_path), "tune", "dense-14b", "--apply"])
     assert result.exit_code == 0, result.output

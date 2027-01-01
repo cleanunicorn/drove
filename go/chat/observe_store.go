@@ -220,42 +220,29 @@ func recordPaths(ctx context.Context, root, model string) ([]string, error) {
 	return paths, ctx.Err()
 }
 
-func listRecordsPage(ctx context.Context, root, model string, offset, limit int) ([]observeEntry, int, error) {
-	if offset < 0 {
-		offset = 0
-	}
-	if limit < 0 {
-		limit = 0
-	}
+func listRecordsPage(ctx context.Context, root, model, query string, offset, limit int) ([]observeEntry, int, error) {
 	paths, err := recordPaths(ctx, root, model)
 	if err != nil {
 		return nil, 0, err
 	}
+	offset, limit = max(0, offset), max(0, limit)
 	var page []observeEntry
-	end := min(len(paths), offset+limit)
-	for i := offset; i < end; i++ {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
+	if query == "" {
+		// In the unfiltered list even unreadable files occupy a slot.
+		end := min(len(paths), offset+limit)
+		for i := offset; i < end; i++ {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			if r, err := loadRecord(paths[i]); err == nil {
+				page = append(page, observeEntry{paths[i], r})
+			}
 		}
-		if r, err := loadRecord(paths[i]); err == nil {
-			page = append(page, observeEntry{paths[i], r})
-		}
+		return page, len(paths), nil
 	}
-	return page, len(paths), nil
-}
 
-func searchRecordsPage(ctx context.Context, root, query, model string, offset, limit int) ([]observeEntry, int, error) {
-	if offset < 0 {
-		offset = 0
-	}
-	if limit < 0 {
-		limit = 0
-	}
-	paths, err := recordPaths(ctx, root, model)
-	if err != nil {
-		return nil, 0, err
-	}
-	var page []observeEntry
+	// Search counts readable matches across all pages.
+	query = strings.ToLower(query)
 	matched := 0
 	for _, p := range paths {
 		if err := ctx.Err(); err != nil {
@@ -562,42 +549,19 @@ func pyFloatRepr(f float64) string {
 	case math.IsInf(f, -1):
 		return "-inf"
 	}
-	e := strconv.FormatFloat(f, 'e', -1, 64)
-	sign := ""
-	if strings.HasPrefix(e, "-") {
-		sign, e = "-", e[1:]
+	if abs := math.Abs(f); abs >= 1e16 || (abs > 0 && abs < 1e-4) {
+		return strconv.FormatFloat(f, 'e', -1, 64)
 	}
-	mantissa, expText, _ := strings.Cut(e, "e")
-	exp, _ := strconv.Atoi(expText)
-	digits := strings.Replace(mantissa, ".", "", 1)
-	if exp < -4 || exp >= 16 {
-		m := digits[:1]
-		if len(digits) > 1 {
-			m += "." + digits[1:]
-		}
-		expSign := "+"
-		if exp < 0 {
-			expSign, exp = "-", -exp
-		}
-		return fmt.Sprintf("%s%se%s%02d", sign, m, expSign, exp)
+	s := strconv.FormatFloat(f, 'f', -1, 64)
+	if !strings.ContainsRune(s, '.') {
+		s += ".0"
 	}
-	var whole, frac string
-	if exp < 0 {
-		whole, frac = "0", strings.Repeat("0", -exp-1)+digits
-	} else if exp+1 >= len(digits) {
-		whole, frac = digits+strings.Repeat("0", exp+1-len(digits)), "0"
-	} else {
-		whole, frac = digits[:exp+1], digits[exp+1:]
-	}
-	return sign + whole + "." + frac
+	return s
 }
 
-// recordMatches is observe.record_matches: a case-insensitive substring of any field.
+// Match a lowercased query in any field. Go lowercases rune by rune, so a
+// few characters differ from Python's str.lower() (e.g. İ expands to i̇).
 func recordMatches(r ObserveRecord, query string) bool {
-	if query == "" {
-		return true
-	}
-	q := pyLower(query)
 	parts := []string{
 		r.ID, r.Timestamp, r.Model, r.Endpoint, r.Method,
 		strconv.FormatInt(r.ResponseStatus, 10),
@@ -608,7 +572,7 @@ func recordMatches(r ObserveRecord, query string) bool {
 		pyFloatRepr(r.DurationSeconds),
 	}
 	for _, p := range parts {
-		if strings.Contains(pyLower(p), q) {
+		if strings.Contains(strings.ToLower(p), query) {
 			return true
 		}
 	}
@@ -621,7 +585,3 @@ func optionalRepr(f *float64) string {
 	}
 	return pyFloatRepr(*f)
 }
-
-// pyLower is close to str.lower(): Go lowercases rune by rune, Python also
-// expands a few characters (İ -> i̇). Those differ only in rare scripts.
-func pyLower(s string) string { return strings.ToLower(s) }

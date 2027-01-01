@@ -236,6 +236,13 @@ func TestExtractUsage(t *testing.T) {
 			t.Fatalf("unexpected usage: %+v", u)
 		}
 	})
+	t.Run("trailing numeric fields and timing fallback", func(t *testing.T) {
+		body := "...\"usage\":\r\n\t " + `{"prompt_tokens":7.9,"completion_tokens":"2"}, "timings":{"prompt_n":1,"predicted_n":3.4,"predicted_per_second":"9"}}`
+		u := ExtractUsage([]byte(body))
+		if u.Prompt != 7 || u.Completion != 3 || u.Speed != nil {
+			t.Fatalf("unexpected usage: %+v", u)
+		}
+	})
 }
 
 func TestControlPassthroughAndCORS(t *testing.T) {
@@ -396,17 +403,13 @@ func TestSpeechDefaultModelInjectionAndAudioStats(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("RIFF\x00\x00\x00\x00WAVE"))
 	}))
-	defer backend.Close()
+	t.Cleanup(backend.Close)
 
 	ctrl := newFakeControl(backend.URL)
 	ctrl.usedDefault = true
 	ctrl.resolvedName = "kokoro-tts"
 	ctrl.observe = true
-	ctrlSrv := ctrl.server(t, "")
-	defer ctrlSrv.Close()
-
-	proxySrv := httptest.NewServer(NewHandler(Options{Control: NewHTTPControlClient(ctrlSrv.URL, "")}))
-	defer proxySrv.Close()
+	proxySrv := startProxy(t, ctrl, Options{})
 
 	resp, err := http.Post(proxySrv.URL+"/v1/audio/speech", "application/json", strings.NewReader(`{"input":"hello"}`))
 	if err != nil {
@@ -439,14 +442,10 @@ func TestClientDisconnectCancelsUpstreamAndReleasesOnce(t *testing.T) {
 		<-r.Context().Done()
 		upstreamCancelled <- struct{}{}
 	}))
-	defer backend.Close()
+	t.Cleanup(backend.Close)
 
 	ctrl := newFakeControl(backend.URL)
-	ctrlSrv := ctrl.server(t, "")
-	defer ctrlSrv.Close()
-
-	proxySrv := httptest.NewServer(NewHandler(Options{Control: NewHTTPControlClient(ctrlSrv.URL, "")}))
-	defer proxySrv.Close()
+	proxySrv := startProxy(t, ctrl, Options{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
@@ -487,11 +486,7 @@ func TestStartupErrorDoesNotCallRelease(t *testing.T) {
 	ctrl := newFakeControl("http://127.0.0.1:1")
 	ctrl.claimStatus = http.StatusNotFound
 	ctrl.claimErrBody = `{"detail":"Model 'missing' not found."}`
-	ctrlSrv := ctrl.server(t, "")
-	defer ctrlSrv.Close()
-
-	proxySrv := httptest.NewServer(NewHandler(Options{Control: NewHTTPControlClient(ctrlSrv.URL, "")}))
-	defer proxySrv.Close()
+	proxySrv := startProxy(t, ctrl, Options{})
 
 	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"missing"}`))
 	if err != nil {
@@ -579,14 +574,10 @@ func TestConnectionNominatedHopByHopAndNoDuplicateCORS(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
-	defer backend.Close()
+	t.Cleanup(backend.Close)
 
 	ctrl := newFakeControl(backend.URL)
-	ctrlSrv := ctrl.server(t, "")
-	defer ctrlSrv.Close()
-
-	proxySrv := httptest.NewServer(NewHandler(Options{Control: NewHTTPControlClient(ctrlSrv.URL, "")}))
-	defer proxySrv.Close()
+	proxySrv := startProxy(t, ctrl, Options{})
 
 	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -630,17 +621,13 @@ func TestMidStreamDisconnectMarksAbandoned(t *testing.T) {
 		case <-releaseBackend:
 		}
 	}))
-	defer func() {
+	t.Cleanup(func() {
 		close(releaseBackend)
 		backend.Close()
-	}()
+	})
 
 	ctrl := newFakeControl(backend.URL)
-	ctrlSrv := ctrl.server(t, "")
-	defer ctrlSrv.Close()
-
-	proxySrv := httptest.NewServer(NewHandler(Options{Control: NewHTTPControlClient(ctrlSrv.URL, "")}))
-	defer proxySrv.Close()
+	proxySrv := startProxy(t, ctrl, Options{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true}`))
@@ -685,13 +672,10 @@ func TestBackendDeathIsReportedToClient(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := dyingBackend(tc.contentType, tc.partial)
-			defer backend.Close()
+			t.Cleanup(backend.Close)
 			ctrl := newFakeControl(backend.URL)
 			ctrl.releaseMsg = reason
-			ctrlSrv := ctrl.server(t, "")
-			defer ctrlSrv.Close()
-			proxySrv := httptest.NewServer(NewHandler(Options{Control: NewHTTPControlClient(ctrlSrv.URL, "")}))
-			defer proxySrv.Close()
+			proxySrv := startProxy(t, ctrl, Options{})
 
 			resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m"}`))
 			if err != nil {
@@ -724,15 +708,7 @@ func TestBackendDeathIsReportedToClient(t *testing.T) {
 
 func TestRequestBodyTooLargeReturns413(t *testing.T) {
 	ctrl := newFakeControl("http://127.0.0.1:1")
-	ctrlSrv := ctrl.server(t, "")
-	defer ctrlSrv.Close()
-
-	h := NewHandler(Options{
-		Control:             NewHTTPControlClient(ctrlSrv.URL, ""),
-		MaxRequestBodyBytes: 16,
-	})
-	proxySrv := httptest.NewServer(h)
-	defer proxySrv.Close()
+	proxySrv := startProxy(t, ctrl, Options{MaxRequestBodyBytes: 16})
 
 	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"too-long-payload"}`))
 	if err != nil {
@@ -751,11 +727,7 @@ func TestRequestBodyTooLargeReturns413(t *testing.T) {
 
 func TestInvalidUpstreamURLRejected(t *testing.T) {
 	ctrl := newFakeControl("file:///etc/passwd")
-	ctrlSrv := ctrl.server(t, "")
-	defer ctrlSrv.Close()
-
-	proxySrv := httptest.NewServer(NewHandler(Options{Control: NewHTTPControlClient(ctrlSrv.URL, "")}))
-	defer proxySrv.Close()
+	proxySrv := startProxy(t, ctrl, Options{})
 
 	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m"}`))
 	if err != nil {

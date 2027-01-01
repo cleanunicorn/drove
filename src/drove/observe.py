@@ -104,44 +104,38 @@ def _assemble_response(raw: str) -> str:
         stripped = line.strip()
         if not stripped.startswith("data: ") or stripped == "data: [DONE]":
             continue
-        try:
-            obj = json.loads(stripped[6:])
-            if not isinstance(obj, dict):
-                continue
-            has_sse = True
-
-            if not model and obj.get("model"):
-                model = obj["model"]
-            if obj.get("usage"):
-                usage = obj["usage"]
-
-            for choice in obj.get("choices", []):
-                delta = choice.get("delta", {})
-                if delta.get("content"):
-                    content_parts.append(delta["content"])
-                if delta.get("reasoning_content"):
-                    reasoning_parts.append(delta["reasoning_content"])
-
-                # Accumulate tool call chunks by index
-                for tc in delta.get("tool_calls", []):
-                    idx = tc.get("index", 0)
-                    if idx not in tool_calls:
-                        tool_calls[idx] = {"id": "", "name": "", "arguments": ""}
-                    if tc.get("id"):
-                        tool_calls[idx]["id"] = tc["id"]
-                    func = tc.get("function", {})
-                    if func.get("name"):
-                        tool_calls[idx]["name"] = func["name"]
-                    if func.get("arguments"):
-                        tool_calls[idx]["arguments"] += func["arguments"]
-        except json.JSONDecodeError, ValueError:
+        obj = _try_parse_json(stripped[6:])
+        if not isinstance(obj, dict):
             continue
+        has_sse = True
+
+        if not model and obj.get("model"):
+            model = obj["model"]
+        if obj.get("usage"):
+            usage = obj["usage"]
+
+        for choice in obj.get("choices", []):
+            delta = choice.get("delta", {})
+            if delta.get("content"):
+                content_parts.append(delta["content"])
+            if delta.get("reasoning_content"):
+                reasoning_parts.append(delta["reasoning_content"])
+
+            # Accumulate tool call chunks by index
+            for tc in delta.get("tool_calls", []):
+                idx = tc.get("index", 0)
+                call = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if tc.get("id"):
+                    call["id"] = tc["id"]
+                func = tc.get("function", {})
+                if func.get("name"):
+                    call["name"] = func["name"]
+                if func.get("arguments"):
+                    call["arguments"] += func["arguments"]
 
     if not has_sse:
-        # Not SSE and not valid JSON — return as-is
         return raw
 
-    # Build assembled output
     assembled: dict[str, Any] = {}
     if model:
         assembled["model"] = model
@@ -564,19 +558,25 @@ def _record_paths(observe_dir: Path, model: str | None, stop: Event | None = Non
     return paths
 
 
+def _read_records(
+    paths: list[Path], stop: Event | None = None
+) -> Iterator[tuple[Path, ObserveRecord]]:
+    for path in paths:
+        _check_cancelled(stop)
+        try:
+            record = load_record(path)
+        except OSError, KeyError, ValueError:
+            continue
+        yield path, record
+
+
 def list_records(observe_dir: Path, model: str | None = None) -> list[tuple[Path, ObserveRecord]]:
     """List observe records, newest first.
 
     If model is None, lists across all model subdirectories (including
     namespaced dirs like ``org/repo:quant/``).  Returns (path, record) tuples.
     """
-    results: list[tuple[Path, ObserveRecord]] = []
-    for p in _record_paths(observe_dir, model):
-        try:
-            results.append((p, load_record(p)))
-        except OSError, KeyError, ValueError:
-            continue
-    return results
+    return list(_read_records(_record_paths(observe_dir, model)))
 
 
 def list_records_page(
@@ -597,15 +597,7 @@ def list_records_page(
     CancelledError between filesystem operations when the caller shuts down.
     """
     paths = _record_paths(observe_dir, model, stop)
-    total = len(paths)
-    page: list[tuple[Path, ObserveRecord]] = []
-    for p in paths[offset : offset + limit]:
-        _check_cancelled(stop)
-        try:
-            page.append((p, load_record(p)))
-        except OSError, KeyError, ValueError:
-            continue
-    return page, total
+    return list(_read_records(paths[offset : offset + limit], stop)), len(paths)
 
 
 def search_records_page(
@@ -626,12 +618,8 @@ def search_records_page(
     """
     page: list[tuple[Path, ObserveRecord]] = []
     matched = 0
-    for p in _record_paths(observe_dir, model, stop):
-        _check_cancelled(stop)
-        try:
-            record = load_record(p)
-        except OSError, KeyError, ValueError:
-            continue
+    paths = _record_paths(observe_dir, model, stop)
+    for p, record in _read_records(paths, stop):
         if not record_matches(record, query):
             continue
         if offset <= matched < offset + limit:

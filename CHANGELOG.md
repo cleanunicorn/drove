@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/continue` in `drove chat` to resume generation after pressing **Esc**,
+  a cancelled or failed request, or reopening a saved session.
+- Added `/blocks [expand|collapse]` in `drove chat` to expand or collapse all
+  existing and future tool, shell, parallel-batch and thinking blocks in the
+  transcript.
+
 ## v0.68.2 (2027-01-01)
 
 ### Fixed

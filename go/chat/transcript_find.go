@@ -121,6 +121,9 @@ func (t *Transcript) search(step int, reveal bool) {
 	current := f.current()
 	for _, e := range t.entries {
 		if e.ID == current.id && (current.thinking || isTool(e)) {
+			if t.overrides == nil {
+				t.overrides = make(map[string]bool)
+			}
 			t.overrides[e.ID] = true
 			t.unfold(e)
 			t.dirty = true

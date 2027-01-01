@@ -49,6 +49,8 @@ TIPS = {
     "history": "Ctrl+R searches messages you sent, even in earlier chats.",
     "copy": "Use Tab to focus a message, then Ctrl+Y to copy its text.",
     "tools": "Ctrl+O expands or folds all tool output.",
+    "blocks": "/blocks expands or collapses all tool and thinking blocks, existing and new.",
+    "continue": "/continue resumes the model after Esc, a failed request, or loading a session.",
     "pane": "F2 shows session stats or toggles the side pane on wide screens.",
     "run": "!cmd runs a command and shares its output with your next message.",
     "private": "!!cmd runs a command without sharing its output with the model.",

@@ -805,3 +805,116 @@ func TestTipAndPaneActionsFitTogether(t *testing.T) {
 		t.Fatalf("narrow tip %q", row)
 	}
 }
+
+func TestBlocksEventExpandsAndCollapsesExistingAndNewBlocks(t *testing.T) {
+	m := &client{width: 90, height: 30}
+	entries := []Entry{
+		{ID: "a1", Role: "assistant", Model: "demo", Thinking: "secret thought", Body: "working"},
+		{ID: "b1", Role: "batch", Title: "✗ 2 in parallel · 1 done, 1 failed · 2.0s", State: "failed"},
+		{ID: "t1", Role: "tool", Title: "✓ read_file  a.py", Body: "Arguments: {}\n\nResult:\nalpha", State: "done", Group: "b1"},
+		{ID: "t2", Role: "tool", Title: "✗ search_files", Body: "Arguments: {}\n\nResult:\nboom", State: "failed", Group: "b1"},
+		{ID: "s1", Role: "shell", Title: "✓ echo hi", Body: "$ echo hi\nhi-output", State: "done"},
+	}
+	f := chatFrame()
+	f.Thinking = "fold"
+	f.Tools = false
+	f.Entries = entries
+	m.apply(f)
+
+	// Manually expand one tool and fold the batch to verify /blocks clears manual overrides.
+	m.transcript.overrides["t1"] = true
+	m.transcript.overrides["b1"] = false
+	m.transcript.dirty = true
+
+	// /blocks expand clears overrides and expands thinking, batches, tools and shells.
+	f.Thinking = "show"
+	f.Tools = true
+	f.BatchesCollapsed = false
+	f.Events = []Action{{Kind: "blocks", Value: "expand"}}
+	m.apply(f)
+	view := ansi.Strip(m.transcript.View(90, 30, Palette{}))
+	for _, want := range []string{"secret thought", "alpha", "boom", "hi-output"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q after /blocks expand:\n%s", want, view)
+		}
+	}
+
+	// New blocks arriving later inherit the expanded state.
+	f.Events = nil
+	f.Start = len(entries)
+	f.Entries = []Entry{
+		{ID: "a2", Role: "assistant", Model: "demo", Thinking: "new thought", Body: "next"},
+		{ID: "t3", Role: "tool", Title: "✓ read_file  c.py", Body: "Arguments: {}\n\nResult:\ngamma", State: "done"},
+	}
+	m.apply(f)
+	view = ansi.Strip(m.transcript.View(90, 40, Palette{}))
+	for _, want := range []string{"new thought", "gamma"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("new block not expanded (%q):\n%s", want, view)
+		}
+	}
+
+	// /blocks collapse collapses existing thinking, batches, tools and shells.
+	f.Start = 0
+	f.Entries = nil
+	f.Thinking = "fold"
+	f.Tools = false
+	f.BatchesCollapsed = true
+	f.Events = []Action{{Kind: "blocks", Value: "collapse"}}
+	m.apply(f)
+	view = ansi.Strip(m.transcript.View(90, 40, Palette{}))
+	for _, hidden := range []string{"secret thought", "new thought", "alpha", "boom", "hi-output", "gamma", "read_file  a.py"} {
+		if strings.Contains(view, hidden) {
+			t.Fatalf("unexpected %q after /blocks collapse:\n%s", hidden, view)
+		}
+	}
+	if !strings.Contains(view, "+ ✗ 2 in parallel") {
+		t.Fatalf("batch not collapsed:\n%s", view)
+	}
+
+	// Alt+Left (failure jump) unfolds a batch collapsed via BatchesCollapsed.
+	m.transcript.Key(tea.KeyMsg{Type: tea.KeyLeft, Alt: true})
+	view = ansi.Strip(m.transcript.View(90, 40, Palette{}))
+	if !strings.Contains(view, "search_files") {
+		t.Fatalf("failure jump did not unfold collapsed batch:\n%s", view)
+	}
+
+	// A transcript reset preserves BatchesCollapsed for new sessions/replays.
+	f.Events = []Action{{Kind: "reset"}}
+	f.Start = 0
+	f.Entries = []Entry{
+		{ID: "b2", Role: "batch", Title: "✓ 2 in parallel", State: "done"},
+		{ID: "t4", Role: "tool", Title: "✓ read_file  d.py", Body: "delta", State: "done", Group: "b2"},
+	}
+	m.apply(f)
+	view = ansi.Strip(m.transcript.View(90, 20, Palette{}))
+	if strings.Contains(view, "read_file") || !strings.Contains(view, "+ ✓ 2 in parallel") {
+		t.Fatalf("collapsed batch mode lost after reset:\n%s", view)
+	}
+}
+
+func TestPaletteRunsBlocksDirectlyAndPreparesContinue(t *testing.T) {
+	m := &client{width: 90, height: 24}
+	f := chatFrame()
+	f.Commands = []Command{
+		{Name: "/blocks", Description: "expand or collapse all chat blocks"},
+		{Name: "/continue", Description: "continue after resume or stop"},
+	}
+	m.apply(f)
+	items := m.rootItems()
+	var blocksAction, continueAction Action
+	for _, item := range items {
+		switch item.label {
+		case "/blocks":
+			blocksAction = item.action
+		case "/continue":
+			continueAction = item.action
+		}
+	}
+	if blocksAction.Kind != "command" || blocksAction.Value != "/blocks" {
+		t.Fatalf("unexpected /blocks palette action: %+v", blocksAction)
+	}
+	if continueAction.Kind != "prepare" || continueAction.Value != "/continue" {
+		t.Fatalf("unexpected /continue palette action: %+v", continueAction)
+	}
+}

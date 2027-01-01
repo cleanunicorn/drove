@@ -160,6 +160,7 @@ func (m *client) apply(f Frame) tea.Cmd {
 			m.pose = len(f.Logo.Poses)
 		}
 	}
+	var blocksEvent string
 	for _, e := range f.Events {
 		switch e.Kind {
 		case "terminal-start":
@@ -210,6 +211,8 @@ func (m *client) apply(f Frame) tea.Cmd {
 			if m.terminalID == "" {
 				fmt.Fprint(os.Stdout, "\a")
 			}
+		case "blocks":
+			blocksEvent = e.Value
 		case "reset":
 			m.paste.interrupt()
 			m.composer.invalidateCheckpoint()
@@ -227,7 +230,14 @@ func (m *client) apply(f Frame) tea.Cmd {
 		m.reviewRequired = true
 	}
 	m.dashboard.Observe(f)
+	if m.transcript.batchesCollapsed != f.BatchesCollapsed {
+		m.transcript.batchesCollapsed = f.BatchesCollapsed
+		m.transcript.dirty = true
+	}
 	m.transcript.Set(m.entries, f.Thinking, f.Tools)
+	if blocksEvent != "" {
+		m.transcript.SetBlocks(blocksEvent == "expand")
+	}
 	if f.Follow {
 		m.transcript.Follow()
 	}

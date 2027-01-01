@@ -34,10 +34,11 @@ type renderedEntry struct {
 }
 
 type Transcript struct {
-	entries       []Entry
-	thinking      string
-	toolsExpanded bool
-	overrides     map[string]bool
+	entries          []Entry
+	thinking         string
+	toolsExpanded    bool
+	batchesCollapsed bool
+	overrides        map[string]bool
 
 	width, height, top int
 	back, unseen       bool
@@ -127,6 +128,19 @@ func (t *Transcript) Set(entries []Entry, thinkingDisplay string, toolsExpanded 
 	}
 }
 
+// SetBlocks expands or collapses every existing and future collapsible block
+// (tools, shells, parallel batches and thinking), clearing manual overrides.
+func (t *Transcript) SetBlocks(expanded bool) {
+	t.toolsExpanded = expanded
+	t.batchesCollapsed = !expanded
+	clear(t.overrides)
+	t.cache = nil
+	t.dirty = true
+	if t.find.open {
+		t.search(0, false)
+	}
+}
+
 func (t *Transcript) expanded(e Entry) bool {
 	if flag, ok := t.overrides[e.ID]; ok {
 		return flag
@@ -135,14 +149,21 @@ func (t *Transcript) expanded(e Entry) bool {
 		return t.toolsExpanded || e.Expanded
 	}
 	if isBatch(e) {
-		return true
+		return !t.batchesCollapsed
 	}
 	return t.thinking == "show"
 }
 
 // unfold opens the batch that hides e, if any.
 func (t *Transcript) unfold(e Entry) {
-	if open, ok := t.overrides[e.Group]; e.Group != "" && ok && !open {
+	if e.Group == "" {
+		return
+	}
+	open, ok := t.overrides[e.Group]
+	if (ok && !open) || (!ok && t.batchesCollapsed) {
+		if t.overrides == nil {
+			t.overrides = make(map[string]bool)
+		}
 		t.overrides[e.Group] = true
 		t.dirty = true
 	}
@@ -403,6 +424,9 @@ func (t *Transcript) toggle(i int) Action {
 	e := t.entries[i]
 	if e.Role == "queue" {
 		return Action{Kind: "cancel-queue", ID: e.ID}
+	}
+	if t.overrides == nil {
+		t.overrides = make(map[string]bool)
 	}
 	t.overrides[e.ID] = !t.expanded(e)
 	t.dirty = true

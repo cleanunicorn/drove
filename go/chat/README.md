@@ -57,7 +57,7 @@ executable because it receives the conversation and handles tool approvals.
 | Recall | **↑** and **↓** at the first and last lines recall messages. **↑** in an empty composer takes back the latest queued message. **Ctrl+R** searches history. |
 | Navigate | **PgUp/PgDn** scroll. **Ctrl+End** follows output. **Alt+↑/↓** jumps between your messages. **Alt+←/→** selects a failed command. |
 | Find and copy | **Ctrl+F** opens search. **Tab** moves focus. On a focused message **Ctrl+Y** copies text and **Ctrl+B** opens the code picker. |
-| Inspect | **F1** shows help. **F2** toggles the side pane at 120 columns or wider and opens stats on smaller terminals. Click a tool row or **[?]** to see its [purpose, arguments and output](../../docs/commands/chat-tools.md#inspect-tool-output). **Ctrl+O** toggles all tool rows. **Ctrl+]** switches to Bash and back. |
+| Inspect | **F1** shows help. **F2** toggles the side pane at 120 columns or wider and opens stats on smaller terminals. Click a tool row or **[?]** to see its [purpose, arguments and output](../../docs/commands/chat-tools.md#inspect-tool-output). **Ctrl+O** toggles all tool rows, and `/blocks` expands or collapses all existing and new tool, shell, batch and thinking blocks. **Ctrl+]** switches to Bash and back. |
 | Change model | Type `/model` and filter. **Enter** continues the conversation. **Ctrl+N** starts a fresh one. |
 | Manage sessions | Type `/sessions` and filter. **Ctrl+T** switches directory scope. **Ctrl+R** renames. **Ctrl+X** twice deletes the selected conversation. |
 | Change theme | Type `/theme` and use **↑/↓** to preview. **Enter** saves and **Esc** restores the original. |

@@ -189,7 +189,9 @@ Searches of a saved result show the number of excerpts.
 - Click a row or its **[?]** marker, or focus it with **Tab** and press
   **Enter**. The first line explains what the tool does. The marker may be
   hidden on narrow screens. **Ctrl+O** expands or folds all tool rows for
-  the current run. **Alt+←/→** moves between failed commands.
+  the current run, and `/blocks` (or `/blocks expand` / `/blocks collapse`)
+  expands or collapses all existing and new tool, shell, batch and thinking
+  blocks. **Alt+←/→** moves between failed commands.
 - Expanded calls show labeled arguments, with grouped lists and line breaks
   preserved in values. A simple shell call shows the command after `$`.
   Incomplete or malformed arguments stay literal. On color terminals, Drove

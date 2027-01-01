@@ -96,7 +96,9 @@ Close it with `/shell close` when done.
 
 Each tool call is one folded row with its outcome and duration. Click the row
 or its **[?]** marker for an explanation, labeled arguments and highlighted
-output. **Ctrl+O** opens or closes all rows.
+output. **Ctrl+O** opens or closes all tool rows, and `/blocks` (or
+`/blocks expand` / `/blocks collapse`) expands or collapses all existing and
+new tool, shell, batch and thinking blocks.
 
 After a long build you can ask, “Find the first failure in the last result
 and show me the lines around it.” The model gets a [preview of large
@@ -105,7 +107,8 @@ captured text without running the build again.
 
 - **Send another message** while the model works and it waits in a queue.
 - **Esc** stops the reply and commands it started. If the model is waiting for a
-  background command, Esc ends the wait and leaves that command running.
+  background command, Esc ends the wait and leaves that command running. Run
+  `/continue` to resume after stopping, a failed request, or reopening a chat.
 - **Esc twice quickly** stops all background commands, including ones from earlier turns.
 
 ### 5. Check the result
@@ -255,6 +258,8 @@ To use the harness from an editor or another app, see
 | `/diff` / `/undo` | See or reverse file changes |
 | `/compact` | Free up context |
 | `/sessions` / `/new` | Resume or start a conversation |
+| `/continue` | Continue after **Esc**, a failed/cancelled request, or resuming a session |
+| `/blocks [expand\|collapse]` | Expand or collapse all existing and new chat blocks |
 | **F2** | Show context, speed, plan and tools |
 | **Ctrl+O** | Unfold or fold all tool output |
 | **Esc** | Stop the reply |

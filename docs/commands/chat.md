@@ -175,6 +175,7 @@ always take precedence.
 | `/model` | `/m`, `/models` | [Change models](#chat-model-selection) or open a fresh conversation. |
 | `/sessions` | `/resume`, `/history` | [Browse saved chats](#browse-name-and-export). |
 | `/new`, `/clear` | `/reset` for `/clear` | Start a new session on the active model. Earlier saved chats stay available. |
+| `/continue` | | Continue the model after pressing **Esc**, a cancelled or failed request, or resuming a session. |
 | `/save` | | Save the session now. |
 | `/rename NAME` | `/name` | Set a conversation title. |
 | `/title` | | Generate a title with the active model. |
@@ -201,6 +202,7 @@ always take precedence.
 | `/autocompact [on\|off\|THRESHOLD]` | | Show or set [automatic compaction and overflow recovery](./chat-controls.md#automatic-compaction). `/autocompact 80%` enables it at 80%. |
 | `/effort [low\|medium\|high\|off]` | | Check or set [reasoning effort](./chat-controls.md#reasoning-controls) for the active model. |
 | `/thinking [on\|off\|show\|fold\|hide]` | `/think` | Control model thinking or its display. |
+| `/blocks [expand\|collapse]` | | Expand or collapse all tool, shell, batch and thinking blocks (existing and new). |
 | `/theme [NAME]` | | Preview a [theme](./chat-controls.md#chat-presentation-and-copying) or apply it directly. |
 | `/tips [off]` | | Reset guidance or hide it. |
 

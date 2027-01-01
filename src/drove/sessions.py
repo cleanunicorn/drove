@@ -298,6 +298,26 @@ def session_tool_stats(session: Session) -> ToolStats:
     return ToolStats(calls=calls, failed=failed, timed=timed, total_ms=total_ms, last_ms=last_ms)
 
 
+def _parse_plan(arguments: str) -> list[PlanItem] | None:
+    """An invalid write keeps the previous plan. An empty list clears it."""
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("todos"), list):
+        return None
+    items = []
+    for item in parsed["todos"]:
+        if not isinstance(item, dict):
+            continue
+        text, status = item.get("content"), item.get("status")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if isinstance(status, str) and status in _VALID_TODO_STATUSES:
+            items.append(PlanItem(content=text.strip(), status=status))
+    return items
+
+
 def session_plan(session: Session) -> list[PlanItem]:
     """Return the active ``todo_write`` plan for *session*, or an empty list."""
     # "tools" compaction archives only the original tool-result messages while keeping
@@ -337,35 +357,12 @@ def session_plan(session: Session) -> list[PlanItem]:
             if not isinstance(call_id, str) or call_id not in pending:
                 continue
             raw_args = pending.pop(call_id)
-            content = msg.get("content")
-            if not isinstance(content, str) or not content.startswith(
-                ("Todo list updated", "Todo list cleared")
-            ):
-                archived = archived_tool_results.get(call_id)
-                if not isinstance(archived, str) or not archived.startswith(
-                    ("Todo list updated", "Todo list cleared")
-                ):
-                    continue
-            try:
-                parsed = json.loads(raw_args)
-            except json.JSONDecodeError:
+            replies = (msg.get("content"), archived_tool_results.get(call_id))
+            accepted = ("Todo list updated", "Todo list cleared")
+            if not any(isinstance(reply, str) and reply.startswith(accepted) for reply in replies):
                 continue
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("todos"), list):
-                continue
-            items: list[PlanItem] = []
-            for item in parsed["todos"]:
-                if not isinstance(item, dict):
-                    continue
-                text = item.get("content")
-                status = item.get("status")
-                if (
-                    isinstance(text, str)
-                    and text.strip()
-                    and isinstance(status, str)
-                    and status in _VALID_TODO_STATUSES
-                ):
-                    items.append(PlanItem(content=text.strip(), status=status))
-            plan = items
+            if (updated := _parse_plan(raw_args)) is not None:
+                plan = updated
     return plan
 
 

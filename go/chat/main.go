@@ -537,7 +537,8 @@ const (
 // mouseModeOutput wraps stdout while preserving term.File so Bubble Tea still
 // detects TTY size. Intercepting Bubble Tea's ?1002h/?1002l and ?1003h/?1003l
 // writes ensures mouse mode setup runs after raw mode + alt screen are active
-// and ?1000l is emitted before alt-screen exit and ECHO restoration.
+// and ?1000l is emitted before alt-screen exit and ECHO restoration. Only chat
+// uses any-event mode, so the same hooks turn on the key modes its composer needs.
 type mouseModeOutput struct {
 	file       *os.File
 	cellMotion bool
@@ -567,9 +568,9 @@ func (o *mouseModeOutput) Write(p []byte) (int, error) {
 	case "\x1b[?1002l":
 		return setMode(&o.cellMotion, false, "\x1b[?1000l\x1b[?1002l")
 	case "\x1b[?1003h":
-		return setMode(&o.anyEvent, true, mouseModeSetup+"\x1b[?1003h")
+		return setMode(&o.anyEvent, true, mouseModeSetup+"\x1b[?1003h"+keyModeSetup)
 	case "\x1b[?1003l":
-		return setMode(&o.anyEvent, false, "\x1b[?1000l\x1b[?1003l")
+		return setMode(&o.anyEvent, false, keyModeReset+"\x1b[?1000l\x1b[?1003l")
 	default:
 		return o.file.Write(p)
 	}

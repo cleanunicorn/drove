@@ -53,7 +53,7 @@ executable because it receives the conversation and handles tool approvals.
 | Task | Keyboard |
 | --- | --- |
 | Command palette | **Ctrl+P** opens or closes the palette. Type to filter, move with **↑/↓**, choose with **Enter**, and go back with **Esc**. |
-| Compose | **Enter** sends or queues. **Shift+Enter**, **Alt+Enter** or **Ctrl+J** inserts a newline. **Tab** completes a command or file mention. |
+| Compose | **Enter** sends or queues. **Shift+Enter**, **Alt+Enter** or **Ctrl+J** inserts a newline ([if Shift+Enter sends instead](../../docs/commands/chat-controls.md#shiftenter-sends-the-message)). **Tab** completes a command or file mention. |
 | Recall | **↑** and **↓** at the first and last lines recall messages. **↑** in an empty composer takes back the latest queued message. **Ctrl+R** searches history. |
 | Navigate | **PgUp/PgDn** scroll. **Ctrl+End** follows output. **Alt+↑/↓** jumps between your messages. **Alt+←/→** selects a failed command. |
 | Find and copy | **Ctrl+F** opens search. **Tab** moves focus. On a focused message **Ctrl+Y** copies text and **Ctrl+B** opens the code picker. |

@@ -1311,7 +1311,7 @@ class ChatApp:
 
         return (
             f"{'\n'.join(lines)}\n\n{self._EXTRA_HELP}"
-            "Enter send · Shift+Enter newline · Esc stop reply\n"
+            "Enter send · Shift+Enter / Ctrl+J newline · Esc stop reply\n"
             "Esc twice quickly also stops every background command\n"
             "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
             "Project instructions: Tab to review · Esc to skip\n"

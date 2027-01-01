@@ -1146,6 +1146,7 @@ def test_renderer_crash_restores_terminal_and_denies_pending_write(chat):
     chat.send("ask\r")
     chat.expect("Write approval.txt")
     _kill_renderer(chat)
+    chat.expect("\x1b[>4m\x1b[<1u", raw=True)  # Shift+Enter reporting, still on the chat screen.
     chat.expect("\x1b[?1049l", raw=True)
     assert chat.process.wait(timeout=10) == 1
     assert not (chat.cwd / "approval.txt").exists()
@@ -1293,6 +1294,33 @@ def test_go_chat_mouse_mode_setup_and_cleanup(chat):
     teardown = chat.raw_history.rsplit("\x1b[?1049l", 1)[0]
     for reset in ("\x1b[?1002l", "\x1b[?1000l", "\x1b[?1003l", "\x1b[?1006l"):
         assert reset in teardown
+    assert chat.process.wait(timeout=10) == 0
+
+
+def test_go_chat_extended_keys(chat):
+    setup, reset = "\x1b[>5u\x1b[>4;1m", "\x1b[>4m\x1b[<1u"
+    history = chat.raw_history
+    assert history.index("\x1b[?1049h") < history.index(setup)
+
+    # Shift+Enter in the Kitty and modifyOtherKeys forms, then a line feed.
+    chat.send("one\x1b[13;2utwo\x1b[27;2;13~three\nfour\r")
+    chat.expect("ReplyNumber1")
+    assert chat.requests[0]["messages"][-1]["content"] == "one\ntwo\nthree\nfour"
+
+    # Bash must not inherit the modes, and chat needs them again afterwards.
+    chat.raw_history = ""
+    chat.send("/shell\r")
+    chat.expect("drove$ ")
+    assert chat.raw_history.index(reset) < chat.raw_history.index("\x1b[?1049l")
+    assert setup not in chat.raw_history
+    chat.send("\x1b[93;5u")  # Ctrl+]
+    chat.expect("Message…")
+    assert setup in chat.raw_history
+
+    chat.raw_history = ""
+    chat.send("\x1b[113;5u")  # Ctrl+Q
+    chat.expect("\x1b[?1049l", raw=True)
+    assert reset in chat.raw_history
     assert chat.process.wait(timeout=10) == 0
 
 

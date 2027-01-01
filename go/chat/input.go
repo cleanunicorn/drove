@@ -20,13 +20,8 @@ const (
 )
 
 var (
-	bpStart        = []byte("\x1b[200~")
-	bpEnd          = []byte("\x1b[201~")
-	shiftEnterSeqs = [][]byte{
-		[]byte("\x1b[13;2u"),
-		[]byte("\x1b[13;2:1u"),
-		[]byte("\x1b[27;2;13~"),
-	}
+	bpStart = []byte("\x1b[200~")
+	bpEnd   = []byte("\x1b[201~")
 )
 
 type inputChunk struct {
@@ -178,8 +173,15 @@ func (fi *framedInput) Read(p []byte) (int, error) {
 		pasteAfter = fi.inPaste
 	}
 
-	copied := copy(p, fi.pending[:n])
-	fi.pending = append(fi.pending[:0], fi.pending[copied:]...)
+	var copied int
+	if !fi.inPaste && bytes.HasPrefix(fi.pending, escKey) {
+		p[0] = '\x1b'
+		copied, n, pasteAfter = 1, len(escKey), false
+	} else {
+		copied = copy(p, fi.pending[:n])
+		n = copied
+	}
+	fi.pending = append(fi.pending[:0], fi.pending[n:]...)
 	if len(fi.pending) == 0 && cap(fi.pending) > 8192 {
 		fi.pending = nil
 	}
@@ -196,6 +198,9 @@ func (fi *framedInput) measureChunk(limit int) (int, bool) {
 		var complete, splitAfter bool
 		endPaste := paste && bytes.HasPrefix(rem, bpEnd)
 		if !paste {
+			if pos > 0 && bytes.HasPrefix(rem, escKey) {
+				break // Read delivers it alone.
+			}
 			w, complete, splitAfter = nextSequence(rem)
 		} else if endPaste {
 			w, complete = len(bpEnd), true
@@ -244,7 +249,7 @@ func isStandaloneAfterEsc(seq []byte) bool {
 		return false
 	}
 	// Mouse reports, bracketed paste markers, focus reports, and Kitty CSI-u /
-	// Shift+Enter sequences are never Alt-prefixed in Bubble Tea; delivering
+	// modifyOtherKeys sequences are never Alt-prefixed in Bubble Tea; delivering
 	// "\x1b" together with them makes Bubble Tea match "\x1b\x1b" and leak
 	// the trailing "[..." bytes as literal runes.
 	if seq[2] == '<' || seq[2] == 'M' || seq[len(seq)-1] == 'u' {
@@ -253,7 +258,7 @@ func isStandaloneAfterEsc(seq []byte) bool {
 	if _, _, _, ok := parseURXVTMouse(seq); ok {
 		return true
 	}
-	if bytes.Equal(seq, bpStart) || bytes.Equal(seq, bpEnd) || isShiftEnterCSI(seq) {
+	if bytes.Equal(seq, bpStart) || bytes.Equal(seq, bpEnd) || isModifyOtherKeys(seq) {
 		return true
 	}
 	return len(seq) == 3 && (seq[2] == 'I' || seq[2] == 'O')
@@ -440,15 +445,6 @@ func parseSGRMotion(seq []byte) (cb int, term byte, ok bool) {
 	return cb, term, true
 }
 
-func isShiftEnterCSI(seq []byte) bool {
-	for _, s := range shiftEnterSeqs {
-		if bytes.Equal(seq, s) {
-			return true
-		}
-	}
-	return false
-}
-
 func appendSGRMouse(dst []byte, cb, cx, cy int, term byte) []byte {
 	dst = append(dst, '\x1b', '[', '<')
 	dst = strconv.AppendInt(dst, int64(cb), 10)
@@ -544,12 +540,12 @@ func normalizeSignedSGR(seq []byte) ([]byte, bool) {
 // normalizePending rewrites URXVT (?1015h) and signed-coordinate SGR mouse
 // reports to standard SGR, collapses consecutive complete SGR mouse motion
 // events with identical button/modifier flags into the latest event, and maps
-// Kitty CSI-u / modifyOtherKeys Shift+Enter to Ctrl+J before Bubble Tea slices
+// Kitty CSI-u / modifyOtherKeys keys to legacy bytes before Bubble Tea slices
 // an uncopied unknownCSISequenceMsg out of its reused read buffer. Presses,
 // releases, wheels, keys, bracketed pastes, and any incomplete trailing bytes
 // stay intact.
 func (fi *framedInput) normalizePending() {
-	if len(fi.pending) < 7 {
+	if len(fi.pending) < 3 {
 		return
 	}
 	var out []byte
@@ -567,8 +563,8 @@ func (fi *framedInput) normalizePending() {
 			break
 		}
 		rewritten := false
-		if isShiftEnterCSI(seq) {
-			seq, rewritten = []byte{'\n'}, true
+		if key, ok := legacyKey(seq); ok {
+			seq, rewritten = key, true
 		} else if sgr, ok := urxvtToSGR(seq); ok {
 			seq, rewritten = sgr, true
 		} else if sgr, ok := normalizeSignedSGR(seq); ok {

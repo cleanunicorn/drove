@@ -18,7 +18,7 @@ a draft for review. Press **Esc** to close the palette.
 | Key | Action in the composer |
 | --- | --- |
 | **Enter** | Send a message, or queue it while the model is replying. |
-| **Shift+Enter**, **Alt+Enter**, **Ctrl+J** | Insert a newline. Some terminals send an ordinary Enter for Shift+Enter. |
+| **Shift+Enter**, **Alt+Enter**, **Ctrl+J** | Insert a newline. See [Shift+Enter](#shiftenter-sends-the-message) if it sends the message instead. |
 | **Tab** | Complete a command or [file mention](./chat-tools.md#file-mentions-and-shell-commands). Otherwise move focus. |
 | **↑**, **↓** | Recall previous and next messages at the first and last lines. Moving past the newest message restores your draft. |
 | **Ctrl+R** | Search sent messages, newest first. Filter by typing, use **↑/↓** to choose, **Enter** to replace your draft, **Esc** to cancel. |
@@ -40,6 +40,26 @@ you select **Resume queued**. Drafts and pending messages are temporary.
 Starting a conversation with `/new` or `/clear`, or opening one through
 `/sessions`, returns queued messages to the composer. With `/fork`, they
 stay queued in the new copy.
+
+### Shift+Enter sends the message
+
+Chat asks the terminal to report Shift+Enter separately from Enter, using the
+Kitty keyboard protocol or xterm's `modifyOtherKeys`. Drove turns this off
+while you use the interactive shell and when you quit. Terminals that support
+neither send an ordinary Enter. Use one of these instead:
+
+- Press **Ctrl+J**, which works in every terminal. **Alt+Enter** also works
+  unless the terminal uses it, as Windows Terminal does for full screen.
+- Map Shift+Enter to a line feed (`\n`) in the terminal's settings. Chat inserts
+  a newline for that character. In Windows Terminal, add this to `actions` in
+  `settings.json`. It applies to every program in the terminal:
+
+  ```json
+  { "command": { "action": "sendInput", "input": "\n" }, "keys": "shift+enter" }
+  ```
+
+In tmux, add `set -s extended-keys on` to `tmux.conf`. The outer terminal must
+support extended keys too.
 
 ### Stop a reply
 

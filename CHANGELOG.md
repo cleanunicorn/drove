@@ -7,6 +7,14 @@
 - Simplified how Drove selects tuning settings, streams replies and displays
   chat and request history. Commands, saved data and API formats stayed the same.
 
+### Fixed
+
+- Made **Shift+Enter** insert a newline in `drove chat` in more terminals. Chat
+  now asks the terminal to report it separately from Enter, where supported.
+  For other terminals, the guide explains
+  [how to map Shift+Enter](docs/commands/chat-controls.md#shiftenter-sends-the-message)
+  to a line feed (`\n`).
+
 ## v0.68.0 (2027-01-01)
 
 ### Added

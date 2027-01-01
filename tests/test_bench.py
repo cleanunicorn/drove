@@ -1488,3 +1488,36 @@ def test_stop_server_waits_for_a_killed_server_to_release_its_memory(
 def test_stop_server_reports_a_server_that_never_exits() -> None:
     with pytest.raises(bench_mod.ServerStuckError, match=r"PID 4321"):
         bench_mod._stop_server(cast(Any, _SlowExit(exit_after=1e9)), force=False)
+
+
+def test_moe_sweep_compares_each_gain_to_the_last_winner(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench_mod, "_candidate_ncmoe_cutoffs", lambda *_: [20, 30, 40, 41])
+
+    def runner(cmd, *_):
+        cutoff = _flag_value(cmd, "--n-cpu-moe")
+        if cutoff == "20":
+            return ServerTrialResult(0, 0, "out of memory")
+        rate = {None: 100, "40": 110, "30": 111}[cutoff]
+        return ServerTrialResult(rate, rate, prompt_n=50, predicted_n=10, samples=((rate, rate),))
+
+    report = benchmark_model_settings(
+        model_name="test",
+        model_path=tmp_path / "model.gguf",
+        profile=_moe_profile(),
+        hw=_linux_rtx_hw(),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={"cpu_moe": True, "moe_cache_mib": 512},
+        llama_server_bin="server",
+        groups=("moe",),
+        runner=runner,
+    )
+    (stage,) = report.stages
+    assert [t.label for t in stage.trials] == [f"n_cpu_moe={n}" for n in (41, 40, 30, 20)]
+    baseline, winner, close, failed = stage.trials
+    assert baseline.is_baseline and winner.is_winner and not close.is_winner
+    assert winner.samples == ((110, 110),) and (winner.prompt_n, winner.predicted_n) == (50, 10)
+    assert failed.error == "out of memory" and failed.score == 0
+    assert stage.winner_label == winner.label and stage.winner_score == winner.score
+    assert report.recommended_settings == {"n_cpu_moe": 40}
+    assert report.cleared_keys == ("cpu_moe", "moe_cache_mib")

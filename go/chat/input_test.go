@@ -365,6 +365,28 @@ func TestFramedInputWheelFormatsAndSignedSGR(t *testing.T) {
 	}
 }
 
+func TestFramedInputPasteBoundaries(t *testing.T) {
+	for _, tt := range []struct {
+		pending string
+		limit   int
+		n       int
+		inPaste bool
+	}{
+		{"\x1b[201~x", 5, 5, true},
+		{"\x1b[201~x", 7, 6, false},
+		{"a\x1b[201~", 6, 1, true},
+		{"a\x1b[201", 6, 1, true},
+		{"a\x1b[2A", 5, 5, true},
+		{"界", 2, 2, true},
+		{"a界", 2, 1, true},
+	} {
+		fi := framedInput{pending: []byte(tt.pending), inPaste: true}
+		if n, paste := fi.measureChunk(tt.limit); n != tt.n || paste != tt.inPaste {
+			t.Errorf("measureChunk(%q, %d) = (%d, %t), want (%d, %t)", tt.pending, tt.limit, n, paste, tt.n, tt.inPaste)
+		}
+	}
+}
+
 func TestFramedInputMouseRewriteBounds(t *testing.T) {
 	for in, want := range map[string]string{
 		"\x1b[32;0;10000009M": "\x1b[<0;1;10000009M",

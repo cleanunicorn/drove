@@ -525,6 +525,10 @@ class Agent(Protocol):
         self, files: ConfigFiles, path: Path, model_id: str, *, provider_id: str
     ) -> None: ...
 
+    def current_default(self, files: ConfigFiles, path: Path) -> str | None:
+        """The agent's default as ``provider/model``, or None when it has none."""
+        ...
+
 
 class _OpenCodeLike:
     """opencode's config schema, which Kilo Code's CLI shares (it is an opencode fork)."""
@@ -616,6 +620,10 @@ class _OpenCodeLike:
         self, files: ConfigFiles, path: Path, model_id: str, *, provider_id: str
     ) -> None:
         files.get(path)["model"] = f"{provider_id}/{model_id}"
+
+    def current_default(self, files: ConfigFiles, path: Path) -> str | None:
+        model = files.get(path).get("model")
+        return model if isinstance(model, str) and model else None
 
 
 class OpenCode(_OpenCodeLike):
@@ -737,6 +745,11 @@ class Pi:
         settings = files.get(self._settings_path(path))
         settings["defaultProvider"] = provider_id
         settings["defaultModel"] = model_id
+
+    def current_default(self, files: ConfigFiles, path: Path) -> str | None:
+        settings = files.get(self._settings_path(path))
+        provider, model = settings.get("defaultProvider"), settings.get("defaultModel")
+        return f"{provider}/{model}" if provider and model else None
 
 
 AGENTS: dict[str, Agent] = {a.key: a for a in (Pi(), OpenCode(), KiloCode())}

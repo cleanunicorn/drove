@@ -41,8 +41,8 @@ Client → Drove proxy (Go)
 - [`atomic_write.py`](../src/drove/atomic_write.py) — the one atomic file writer (exclusive temp file beside the target, then rename) behind chat sessions, download records and agent configs
 - [`snapshots.py`](../src/drove/snapshots.py) — per-turn snapshots of the chat's working directory in a private git repository under `snapshots_dir`, behind chat `/undo` and `/diff`; the user's own repository is only read
 - [`tui/`](../src/drove/tui/) — headless Python chat controller and Go frontend adapter
-- [`go/chat/`](../go/chat/) — Go interactive chat frontend and startup model picker, plus the `drove observe` request browser and download quantization picker (`drove-chat observe` / `pick`)
-- [`go_screens.py`](../src/drove/go_screens.py) — launches the `drove observe` and download quantization picker Go screens (with a plain numbered prompt fallback for downloads when no Go client is available)
+- [`go/chat/`](../go/chat/) — Go interactive chat frontend and startup model picker, plus the `drove observe` request browser and the download and `drove integrate` pickers (`drove-chat observe` / `pick` / `checklist`)
+- [`go_screens.py`](../src/drove/go_screens.py) — launches the `drove observe`, download quantization and `drove integrate` Go screens (with plain numbered prompts for downloads and integration when no Go client is available)
 - [`go_release.py`](../src/drove/go_release.py) — downloads and verifies SHA-256-checked prebuilt `drove-chat` and `drove-proxy` release binaries matching the installed Go source digest before falling back to local Go compilation
 - [`cli/`](../src/drove/cli/) — Typer CLI, including `doctor.py` (`drove doctor`, `drove tune`) and `upgrade.py` ([`drove upgrade`](./operations.md#upgrade-drove), which skips reinstalling a current uv tool)
 

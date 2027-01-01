@@ -132,8 +132,9 @@ requests as they arrive. Other ACP clients can launch `drove acp` directly.
 See [`drove acp`](./commands/acp.md) for permissions and sessions, and
 [`drove integrate bb`](./commands/integrate.md#drove-integrate-bb) for registration and removal.
 
-To use drove as a model provider for another agent, preview its configuration
-and then write it:
+To use drove as a model provider for another agent, run `drove integrate` for
+a [guided setup](./commands/integrate.md#guided-setup). Or name the agent to
+preview its configuration and then write it:
 
 ```bash
 drove integrate opencode --dry-run

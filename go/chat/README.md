@@ -5,7 +5,8 @@
 The Go frontend powers interactive `drove chat` and its startup model picker on
 Linux and macOS. Only source builds require **Go 1.25 or newer**. The same binary
 also provides the `drove observe` request browser (`drove-chat observe`) and
-the download quantization picker (`drove-chat pick`); see
+the pickers for downloads and the guided `drove integrate` (`drove-chat pick`
+and `drove-chat checklist`); see
 [the Go guide](../../docs/go-migration.md#request-browser-and-download-picker).
 
 ## Start chat

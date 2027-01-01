@@ -7,8 +7,42 @@ local models as an OpenAI-compatible provider. For [bb](#drove-integrate-bb),
 register Drove itself as an ACP agent.
 
 ```text
-drove integrate AGENT [MODEL ...] [OPTIONS]
+drove integrate [AGENT] [MODEL ...] [OPTIONS]
 ```
+
+## Guided setup
+
+Run `drove integrate` without an agent in a terminal to be guided through
+the setup:
+
+1. **Agents.** Choose one or several. Each one shows whether it is installed
+   and how many Drove models it already has. Agents you leave unchecked are
+   not changed. bb is listed when it is installed.
+2. **Update or remove**, only when a chosen agent is already connected.
+   Removing affects only the connected ones.
+3. **Models**, with context size and capabilities. Every chosen agent gets
+   the same models. All start checked for new agents. Otherwise the models
+   already registered start checked, and unchecking one removes it. bb skips
+   this step and the next.
+4. **Default model** for every chosen agent, or keep each agent's current one.
+5. **Review** of the models, server URL, files and backups. Apply the changes
+   or print the resulting config without writing.
+
+Use **↑/↓** and **Enter**. In the agent and model lists, **Space** checks an
+item and **a** checks all or none. With no agent checked, **Enter** chooses
+the highlighted one. **Esc** returns to the previous step and **q** cancels.
+Nothing is written until you apply the changes in the review. Config files for
+all chosen agents are then written together: if one fails, Drove rolls back
+the others. bb is registered after them.
+
+Options still work and are not asked again. For example, `drove integrate
+--remove` asks only for the agents and a review, and `drove integrate --dry-run`
+prints the result instead of the review. bb is offered only without
+`--default`, `--base-url`, `--provider-id` and `--file`. With `--file`, choose
+one agent.
+
+If the Go client is unavailable, Drove asks the same questions as numbered
+prompts. Without a terminal, name the agent: `drove integrate opencode`.
 
 ## pi, opencode and Kilo Code
 

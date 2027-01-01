@@ -1,7 +1,8 @@
-"""Run the Go request browser and quantization picker from the bundled chat client.
+"""Run the Go request browser and pickers from the bundled chat client.
 
-``drove observe`` and the ``drove models download`` quantization picker use
-``drove-chat observe`` and ``drove-chat pick``.
+``drove observe`` uses ``drove-chat observe``. The ``drove models download``
+quantization picker and the guided ``drove integrate`` use ``drove-chat pick``
+and ``drove-chat checklist``.
 
 The client gets one request line over a private socket pair and answers
 ``ready`` before it takes the terminal. Until then nothing has been drawn,
@@ -55,6 +56,10 @@ class ScreenUnavailable(Exception):
 
 class ScreenFailed(Exception):
     """The Go screen started and then failed."""
+
+
+class ScreenBack(Exception):
+    """The user asked for the previous screen."""
 
 
 def is_terminal() -> bool:
@@ -174,6 +179,23 @@ def run_observe(observe_dir: Path, model: str | None, *, logging_enabled: bool, 
     _run("observe", request, {"done"})
 
 
+def _option_request(
+    title: str, guidance: str, options: list[tuple[str, str, bool]], theme: str, back: bool
+) -> dict[str, Any]:
+    from drove.ui_palette import theme_palette
+
+    return {
+        "Title": title,
+        "Guidance": guidance,
+        "Options": [
+            {"ID": option_id, "Label": label, "Separator": separator}
+            for option_id, label, separator in options
+        ],
+        "Back": back,
+        "Palette": theme_palette(theme),
+    }
+
+
 def run_picker(
     *,
     title: str,
@@ -181,24 +203,56 @@ def run_picker(
     options: list[tuple[str, str, bool]],
     selected: str,
     theme: str,
+    back: bool = False,
 ) -> str | None:
-    """Pick one ``(id, label, separator_before)`` option; None means cancelled."""
-    from drove.ui_palette import theme_palette
+    """Pick one ``(id, label, separator_before)`` option; None means cancelled.
 
+    With *back*, Esc raises :class:`ScreenBack` instead of cancelling.
+    """
     ids = {option_id for option_id, _, _ in options}
-    request = {
-        "Title": title,
-        "Guidance": guidance,
-        "Options": [
-            {"ID": option_id, "Label": label, "Separator": separator}
-            for option_id, label, separator in options
-        ],
-        "Selected": selected,
-        "Palette": theme_palette(theme),
-    }
-    reply = _run("pick", request, {"chosen", "cancelled"})
+    request = _option_request(title, guidance, options, theme, back) | {"Selected": selected}
+    reply = _run("pick", request, {"chosen", "cancelled"} | ({"back"} if back else set()))
+    if reply["Kind"] == "back":
+        raise ScreenBack
     if reply["Kind"] == "cancelled":
         return None
     if reply.get("Value") not in ids:
         raise ScreenFailed("The Go pick screen chose an unknown option.")
     return str(reply["Value"])
+
+
+def run_checklist(
+    *,
+    title: str,
+    guidance: str,
+    options: list[tuple[str, str, bool]],
+    checked: list[str],
+    theme: str,
+    back: bool = False,
+    selected: str = "",
+    enter_picks: bool = False,
+) -> list[str] | None:
+    """Pick one or more options, in list order; None means cancelled.
+
+    *selected* is highlighted first. With *enter_picks*, Enter chooses the
+    highlighted option when nothing is checked.
+    """
+    ids = {option_id for option_id, _, _ in options}
+    request = _option_request(title, guidance, options, theme, back) | {
+        "Checked": checked,
+        "Selected": selected,
+        "EnterPicks": enter_picks,
+    }
+    reply = _run("checklist", request, {"chosen", "cancelled"} | ({"back"} if back else set()))
+    if reply["Kind"] == "back":
+        raise ScreenBack
+    if reply["Kind"] == "cancelled":
+        return None
+    values = reply.get("Values")
+    if (
+        not isinstance(values, list)
+        or not values
+        or any(not isinstance(v, str) or v not in ids for v in values)
+    ):
+        raise ScreenFailed("The Go checklist screen chose an unknown option.")
+    return list(values)

@@ -207,7 +207,7 @@ reply on the right.
 | --- | --- |
 | Create a config, change defaults or check hardware | [`init`](./docs/commands/init.md) · [`config`](./docs/commands/config.md) · [`doctor`](./docs/commands/doctor.md) |
 | Install, verify or roll back private llama.cpp builds | [`runtime`](./docs/commands/runtime.md) |
-| Register models in pi, opencode or Kilo Code, or connect Drove to bb | [`integrate`](./docs/commands/integrate.md) |
+| Connect pi, opencode, Kilo Code or bb with a guided setup | [`integrate`](./docs/commands/integrate.md) |
 | Run the coding agent over the Agent Client Protocol | [`acp`](./docs/commands/acp.md) |
 | Export a saved chat to Markdown or HTML | [`sessions export`](./docs/commands/sessions.md) |
 | Set up shell completions or change the startup banner | [`completions`](./docs/commands/completions.md) · [`logo`](./docs/commands/logo.md) |

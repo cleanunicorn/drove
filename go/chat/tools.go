@@ -3,7 +3,8 @@ package main
 // Standalone screens that reuse the chat client's terminal code:
 //
 //	drove-chat observe --fd N   the observe request browser (`drove observe`)
-//	drove-chat pick --fd N      the quantization picker (`drove models download`)
+//	drove-chat pick --fd N      choose one option (`drove models download`, `drove integrate`)
+//	drove-chat checklist --fd N choose several options (`drove integrate`)
 //	drove-chat observe-page     one page of observe records as JSON, for parity tests
 //
 // Python passes one ToolRequest line over the inherited socket. The client
@@ -40,11 +41,16 @@ type ToolRequest struct {
 	Model          string
 	LoggingEnabled bool
 
-	// pick
+	// pick, checklist
 	Title    string
 	Guidance string
 	Options  []PickOption
 	Selected string
+	Back     bool // Esc returns to a previous screen instead of cancelling.
+
+	// checklist
+	Checked    []string
+	EnterPicks bool // Enter with nothing checked chooses the highlighted option.
 }
 
 type PickOption struct {
@@ -53,12 +59,13 @@ type PickOption struct {
 }
 
 type ToolReply struct {
-	Kind  string // ready, done, chosen, cancelled
-	Value string `json:",omitempty"`
+	Kind   string   // ready, done, chosen, back, cancelled
+	Value  string   `json:",omitempty"`
+	Values []string `json:",omitempty"` // checklist
 }
 
 func isToolCommand(name string) bool {
-	return name == "observe" || name == "pick" || name == "observe-page"
+	return name == "observe" || name == "pick" || name == "checklist" || name == "observe-page"
 }
 
 func runToolCommand(name string, args []string) int {
@@ -71,7 +78,7 @@ func runToolCommand(name string, args []string) int {
 		return 2
 	}
 	if *fd < 3 {
-		fmt.Fprintf(os.Stderr, "Start this screen with drove %s.\n", map[string]string{"observe": "observe", "pick": "models download"}[name])
+		fmt.Fprintf(os.Stderr, "Start this screen with drove %s.\n", map[string]string{"observe": "observe", "pick": "models download", "checklist": "integrate"}[name])
 		return 2
 	}
 	syscall.CloseOnExec(*fd)
@@ -101,7 +108,7 @@ func readToolRequest(r io.Reader, kind string) (ToolRequest, error) {
 		if !filepath.IsAbs(req.Dir) {
 			return req, errors.New("observe directory must be absolute")
 		}
-	case "pick":
+	case "pick", "checklist":
 		if len(req.Options) == 0 {
 			return req, errors.New("no options to pick from")
 		}
@@ -137,10 +144,7 @@ func runTool(kind string, conn io.ReadWriter) error {
 	}
 	reply := ToolReply{Kind: "done"}
 	if p, ok := final.(*pickModel); ok {
-		reply = ToolReply{Kind: "cancelled"}
-		if p.chosen != "" {
-			reply = ToolReply{Kind: "chosen", Value: p.chosen}
-		}
+		reply = p.reply()
 	} else if o, ok := final.(*observeModel); ok {
 		o.stop()
 	}

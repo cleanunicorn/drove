@@ -502,18 +502,17 @@ func (t *Transcript) Key(k tea.KeyMsg) (bool, Action) {
 		}
 		return true, Action{}
 	}
-	if t.find.open {
-		return true, t.findKey(k)
-	}
 	switch {
 	case k.Type == tea.KeyCtrlEnd:
 		return true, t.Follow()
-	case k.Type == tea.KeyCtrlHome:
-		t.scroll(0)
 	case k.Type == tea.KeyPgUp:
 		t.scroll(t.top - max(1, t.height-1))
 	case k.Type == tea.KeyPgDown:
 		t.scroll(t.top + max(1, t.height-1))
+	case t.find.open:
+		return true, t.findKey(k)
+	case k.Type == tea.KeyCtrlHome:
+		t.scroll(0)
 	case k.Alt && (k.Type == tea.KeyUp || k.Type == tea.KeyDown):
 		return true, t.jump(k.Type == tea.KeyUp)
 	case k.Alt && (k.Type == tea.KeyLeft || k.Type == tea.KeyRight):

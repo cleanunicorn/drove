@@ -3,6 +3,8 @@
 import contextlib
 import io
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -123,6 +125,40 @@ def test_generate_script_delegates_to_typer_shell_complete(
     script = completions._generate_script("zsh")
     assert script == "# generated for source_zsh\n"
     assert calls == [("drove", "_DROVE_COMPLETE", "source_zsh")]
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh is not installed")
+@pytest.mark.parametrize(
+    ("load", "expected"),
+    [
+        ("fpath=($PWD $fpath); autoload -Uz _drove; _drove", "completed drove models "),
+        ("source ./_drove", "registered _drove_completion drove"),
+    ],
+    ids=["autoload", "source"],
+)
+def test_zsh_script_completes_on_first_autoload_and_registers_when_sourced(
+    tmp_path: Path, load: str, expected: str
+) -> None:
+    """The first Tab autoloads the script, so that load must already complete."""
+    (tmp_path / "_drove").write_text(completions._generate_script("zsh"))
+    stub = tmp_path / "drove"
+    stub.write_text("#!/bin/sh\necho \"print -r -- completed '$_TYPER_COMPLETE_ARGS'\"\n")
+    stub.chmod(0o755)
+    setup = (
+        'compdef() { print -r -- registered "$@" }; '
+        "path=($PWD $path); words=(drove models ''); CURRENT=3; "
+    )
+
+    result = subprocess.run(
+        ["zsh", "-fc", setup + load],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.stderr == ""
+    assert result.stdout == f"{expected}\n"
 
 
 def test_generate_script_raises_when_shell_complete_fails(

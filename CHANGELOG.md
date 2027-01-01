@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Made the first Tab in each new Zsh session complete Drove commands and model
+  names instead of doing nothing. Run `drove completions install zsh` again to
+  update an installed script. This also fixes scripts from v0.47 or earlier that
+  print [`Shell complete not supported.`](docs/commands/completions.md#troubleshooting)
+
 ## v0.67.0 (2027-01-01)
 
 ### Added

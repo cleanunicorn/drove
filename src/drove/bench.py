@@ -94,12 +94,28 @@ _STOP_SECONDS = 5.0
 #: and freed its memory, which can take many seconds for a large model.
 _KILL_SECONDS = 60.0
 
-#: Realistic coding prompt excerpt used for harness-shaped ``llama-server`` benchmarks.
-_HARNESS_CODE_CONTEXT = """\
-You are reviewing a Python service module that manages background worker leases.
-Identify any concurrency bugs, edge cases in timeout expiry, or resource leaks,
-then propose a minimal patch and explain the reasoning step by step.
 
+@dataclass(frozen=True)
+class _HarnessPrompt:
+    """One coding benchmark prompt and its domain-specific padding template."""
+
+    topic: str
+    instruction: str
+    code: str
+    padding: str
+
+
+#: Realistic coding prompts varied across repetitions so stateful speculative
+#: tables (``ngram-mod``, ``ngram-cache``) cannot replay an earlier completion.
+_HARNESS_PROMPTS: tuple[_HarnessPrompt, ...] = (
+    _HarnessPrompt(
+        topic="Python async worker lease manager",
+        instruction=(
+            "You are reviewing a Python service module that manages background worker leases.\n"
+            "Identify any concurrency bugs, edge cases in timeout expiry, or resource leaks,\n"
+            "then propose a minimal patch and explain the reasoning step by step."
+        ),
+        code="""\
 ```python
 from __future__ import annotations
 import asyncio
@@ -145,15 +161,269 @@ class LeaseManager:
                 return False
             del self._leases[key]
             return True
-```
-"""
+```""",
+        padding=(
+            "\nLease trace #{ref}: worker-{a:02d} renewed shard-{b:02d} {c}ms after deadline "
+            "while peer-{d:02d} saw fencing_token={e} in the write-ahead log."
+        ),
+    ),
+    _HarnessPrompt(
+        topic="Go bounded ring buffer",
+        instruction=(
+            "Profile this Go bounded ring buffer for lock contention, wrap-around errors,\n"
+            "and silent data loss under concurrent producers, then outline concrete fixes."
+        ),
+        code="""\
+```go
+package ring
 
-#: Extra realistic code paragraph repeated when a larger ``--bench-prompt`` is requested.
-_HARNESS_PADDING_BLOCK = (
-    "\nAdditional trace context: worker-04 renewed lease 'shard-17' 12ms after deadline "
-    "during a GC pause while worker-09 observed stale fencing_token=418 in the write-ahead "
-    "log; verify monotonic clock handling, lock acquisition ordering, and idempotent retries.\n"
+import "sync"
+
+type Buffer struct {
+	mu    sync.Mutex
+	items [][]byte
+	head  int
+	tail  int
+	count int
+}
+
+func New(capacity int) *Buffer {
+	return &Buffer{items: make([][]byte, capacity)}
+}
+
+func (b *Buffer) Push(chunk []byte) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.count == len(b.items) {
+		b.head = (b.head + 1) % len(b.items)
+		b.count--
+	}
+	b.items[b.tail] = chunk
+	b.tail = (b.tail + 1) % len(b.items)
+	b.count++
+	return true
+}
+
+func (b *Buffer) Pop() ([]byte, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.count == 0 {
+		return nil, false
+	}
+	out := b.items[b.head]
+	b.head = (b.head + 1) % len(b.items)
+	b.count--
+	return out, true
+}
+```""",
+        padding=(
+            "\nProfiler sample #{ref}: goroutine-{a:02d} blocked {c}ms on ring slot {b:02d} "
+            "with consumer-{d:02d} lagging by {e} frames."
+        ),
+    ),
+    _HarnessPrompt(
+        topic="SQLite crash-recovery migration store",
+        instruction=(
+            "Diagnose why this Python SQLite migration runner can leave partial schema state\n"
+            "after a crash or lock timeout, and sketch a safe transactional recovery path."
+        ),
+        code="""\
+```python
+import sqlite3
+from pathlib import Path
+
+
+class MigrationRunner:
+    def __init__(self, db_path: Path) -> None:
+        self.conn = sqlite3.connect(db_path, isolation_level=None)
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_versions (version INT PRIMARY KEY, checksum TEXT)"
+        )
+
+    def applied(self) -> dict[int, str]:
+        rows = self.conn.execute("SELECT version, checksum FROM schema_versions").fetchall()
+        return {int(v): str(c) for v, c in rows}
+
+    def apply_script(self, version: int, checksum: str, sql: str) -> None:
+        existing = self.applied()
+        if version in existing:
+            return
+        self.conn.executescript(sql)
+        self.conn.execute(
+            "INSERT INTO schema_versions(version, checksum) VALUES (?, ?)",
+            (version, checksum),
+        )
+```""",
+        padding=(
+            "\nJournal record #{ref}: tx-{e} scanned migration v{a:02d} on volume-{b:02d} "
+            "after {c}ms busy wait from checkpoint-{d:02d}."
+        ),
+    ),
+    _HarnessPrompt(
+        topic="TypeScript webhook signature verifier",
+        instruction=(
+            "Audit this TypeScript webhook signature verifier and header parser for timing\n"
+            "leaks, replay bypasses, and malformed-input crashes, then harden the implementation."
+        ),
+        code="""\
+```ts
+import crypto from "node:crypto";
+
+export interface WebhookResult {
+  valid: boolean;
+  timestamp: number;
+}
+
+export function verifyWebhook(
+  secret: string,
+  header: string,
+  rawBody: string,
+  nowSeconds: number,
+): WebhookResult {
+  const parts = Object.fromEntries(header.split(",").map((pair) => pair.split("=")));
+  const ts = Number(parts.t);
+  if (Math.abs(nowSeconds - ts) > 300) {
+    return { valid: false, timestamp: ts };
+  }
+  const expected = crypto
+    .createHmac("sha256", secret)
+    .update(`${ts}.${rawBody}`)
+    .digest("hex");
+  return { valid: parts.v1 === expected, timestamp: ts };
+}
+```""",
+        padding=(
+            "\nGateway log #{ref}: delivery-{e} from edge-{a:02d} arrived with skew={c}ms "
+            "for tenant-{b:02d} key-slot-{d:02d}."
+        ),
+    ),
+    _HarnessPrompt(
+        topic="Rust upstream circuit breaker",
+        instruction=(
+            "List the trickiest state transitions in this Rust circuit breaker and write\n"
+            "focused regression test cases that expose any broken half-open behavior."
+        ),
+        code="""\
+```rust
+use std::time::{Duration, Instant};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum State { Closed, Open(Instant), HalfOpen }
+
+pub struct CircuitBreaker {
+    state: State,
+    failures: u32,
+    threshold: u32,
+    cooldown: Duration,
+}
+
+impl CircuitBreaker {
+    pub fn allow(&mut self, now: Instant) -> bool {
+        match self.state {
+            State::Closed => true,
+            State::Open(until) if now >= until => {
+                self.state = State::HalfOpen;
+                true
+            }
+            State::Open(_) => false,
+            State::HalfOpen => true,
+        }
+    }
+
+    pub fn record_failure(&mut self, now: Instant) {
+        self.failures += 1;
+        if self.failures >= self.threshold {
+            self.state = State::Open(now + self.cooldown);
+        }
+    }
+
+    pub fn record_success(&mut self) {
+        self.failures = 0;
+        self.state = State::Closed;
+    }
+}
+```""",
+        padding=(
+            "\nBreaker event #{ref}: upstream-{a:02d} probe-{b:02d} took {c}ms "
+            "on pool-{d:02d} epoch={e}."
+        ),
+    ),
+    _HarnessPrompt(
+        topic="Python hot-reloading config loader",
+        instruction=(
+            "Simplify this Python configuration loader so hot reloads are atomic, schema\n"
+            "errors pinpoint the offending key, and partial writes cannot corrupt active state."
+        ),
+        code="""\
+```python
+import json
+from pathlib import Path
+from typing import Any
+
+
+class ConfigLoader:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.mtime: float = 0.0
+        self.values: dict[str, Any] = {}
+
+    def reload_if_changed(self) -> dict[str, Any]:
+        stat = self.path.stat()
+        if stat.st_mtime <= self.mtime:
+            return self.values
+        self.mtime = stat.st_mtime
+        self.values.clear()
+        parsed = json.loads(self.path.read_text(encoding="utf-8"))
+        for key, value in parsed.items():
+            self.values[key] = value
+        return self.values
+```""",
+        padding=(
+            "\nReload audit #{ref}: watcher-{a:02d} read revision r{e} in {c}ms "
+            "for profile-{b:02d} node-{d:02d}."
+        ),
+    ),
 )
+
+#: Distinct task framings used when ``--bench-reps`` exceeds ``len(_HARNESS_PROMPTS)``.
+_EXTRA_SAMPLE_ANGLES: tuple[str, ...] = (
+    "Pass {pass_num} ({topic}): write targeted regression tests covering boundary inputs.",
+    "Pass {pass_num} ({topic}): analyze worst-case latency and memory spikes under bursts.",
+    "Pass {pass_num} ({topic}): design metrics, structured logs, and rollout checks.",
+    "Pass {pass_num} ({topic}): refactor to isolate pure state transitions from I/O.",
+)
+
+
+def _benchmark_user_text(sample_index: int, min_chars: int) -> str:
+    """Build a unique coding prompt and non-repeating padding for *sample_index*."""
+    idx = max(0, sample_index)
+    prompt = _HARNESS_PROMPTS[idx % len(_HARNESS_PROMPTS)]
+    pass_idx = idx // len(_HARNESS_PROMPTS)
+    if pass_idx == 0:
+        instruction = prompt.instruction
+    else:
+        angle = _EXTRA_SAMPLE_ANGLES[(pass_idx - 1) % len(_EXTRA_SAMPLE_ANGLES)]
+        instruction = angle.format(topic=prompt.topic, pass_num=pass_idx + 1)
+
+    body = f"{instruction}\n\n{prompt.code}\n"
+    parts = [body]
+    total = len(body)
+    seq = 1
+    while total < min_chars:
+        seed = idx * 997 + seq
+        line = prompt.padding.format(
+            ref=f"{idx + 1}.{seq}",
+            a=(seed * 7) % 89 + 1,
+            b=(seed * 11) % 73 + 1,
+            c=(seed * 17) % 240 + 5,
+            d=(seed * 13) % 67 + 1,
+            e=seed * 29 + 101,
+        )
+        parts.append(line)
+        total += len(line)
+        seq += 1
+    return "".join(parts)
+
 
 #: ModelConfig fields passed directly to ``llama-server``.
 _SERVER_CONFIG_FIELDS = frozenset(
@@ -487,8 +757,13 @@ def build_harness_benchmark_payload(
     ctx_size: int = 8192,
     include_tools: bool = True,
     count_tokens: Callable[[dict[str, Any]], int] | None = None,
+    sample_index: int = 0,
 ) -> dict[str, Any]:
-    """Fit the rendered prompt and completion in one slot, including template overhead."""
+    """Fit the rendered prompt and completion in one slot, including template overhead.
+
+    Pass a distinct *sample_index* per repetition so stateful speculative caches
+    (such as ``ngram-mod`` and ``ngram-cache``) cannot memorize earlier outputs.
+    """
     max_tokens = max(16, n_gen)
     target = min(n_prompt, ctx_size - max_tokens - 1)
     if target < 1:
@@ -522,17 +797,19 @@ def build_harness_benchmark_payload(
         chars = sum(len(m["content"]) for m in payload["messages"])
         return 16 + chars // 4 + (1500 if "tools" in payload else 0)
 
+    # Decide tool and system-prompt inclusion against one fixed reference prompt so
+    # every repetition in a trial uses the same grammar and system-prompt mode.
     system = CODING_GUIDELINES
-    user = _HARNESS_CODE_CONTEXT
+    reference_user = _benchmark_user_text(0, min_chars=0)
     tools = include_tools and target >= 2048
-    if tools and size(payload_for(system, user, True)) > target:
+    if tools and size(payload_for(system, reference_user, True)) > target:
         tools = False
-    if not tools and size(payload_for(system, user, False)) > target:
+    if not tools and size(payload_for(system, reference_user, False)) > target:
         system = "You are a helpful coding assistant."
 
     # Keep the largest fitting prefix. Tokenize the complete chat template, since
     # characters per token and the overhead of tool definitions are model-specific.
-    text = user + _HARNESS_PADDING_BLOCK * (target * 6 // len(_HARNESS_PADDING_BLOCK) + 1)
+    text = _benchmark_user_text(sample_index, min_chars=len(reference_user) + target * 6)
     lo, hi = 1, len(text)
     best = None
     while lo <= hi:
@@ -551,28 +828,44 @@ def build_harness_benchmark_payload(
     return best
 
 
+def _server_slot_ctx(client: httpx.Client, deadline: float) -> int:
+    """Read the loaded server's post-fit per-slot context size from ``/props``."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("Timed out sizing the benchmark prompt")
+    response = client.get("/props", timeout=remaining)
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("Invalid response from /props")
+    settings = data.get("default_generation_settings")
+    ctx = settings.get("n_ctx") if isinstance(settings, dict) else None
+    if type(ctx) is not int or ctx <= 0:
+        raise ValueError("Missing per-slot context size in /props")
+    return ctx
+
+
 def _server_payload(
-    client: httpx.Client, deadline: float, n_prompt: int, n_gen: int
+    client: httpx.Client,
+    deadline: float,
+    n_prompt: int,
+    n_gen: int,
+    *,
+    ctx_size: int,
+    sample_index: int = 0,
 ) -> dict[str, Any]:
     """Use the loaded server's post-fit slot limit and actual chat tokenizer."""
 
-    def request(path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def request(path: str, body: dict[str, Any]) -> dict[str, Any]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ValueError("Timed out sizing the benchmark prompt")
-        response = client.request(
-            "GET" if body is None else "POST", path, json=body, timeout=remaining
-        )
+        response = client.post(path, json=body, timeout=remaining)
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict):
             raise ValueError(f"Invalid response from {path}")
         return data
-
-    settings = request("/props").get("default_generation_settings")
-    ctx = settings.get("n_ctx") if isinstance(settings, dict) else None
-    if type(ctx) is not int or ctx <= 0:
-        raise ValueError("Missing per-slot context size in /props")
 
     def count_tokens(payload: dict[str, Any]) -> int:
         prompt = request("/apply-template", payload).get("prompt")
@@ -586,7 +879,11 @@ def _server_payload(
         return len(tokens)
 
     return build_harness_benchmark_payload(
-        n_prompt=n_prompt, n_gen=n_gen, ctx_size=ctx, count_tokens=count_tokens
+        n_prompt=n_prompt,
+        n_gen=n_gen,
+        ctx_size=ctx_size,
+        count_tokens=count_tokens,
+        sample_index=sample_index,
     )
 
 
@@ -736,14 +1033,28 @@ def _default_server_runner(
 
                 load_seconds = time.monotonic() - started
                 # 2. Measure harness-shaped /v1/chat/completions request(s).
+                # Each repetition uses a distinct prompt so stateful speculative
+                # tables (such as ngram-mod and ngram-cache) cannot memorize and
+                # replay earlier deterministic completions.
                 try:
-                    payload = _server_payload(client, deadline, n_prompt, n_gen)
+                    ctx_size = _server_slot_ctx(client, deadline)
                 except (httpx.HTTPError, ValueError) as exc:
                     return ServerTrialResult(0.0, 0.0, f"Cannot size benchmark prompt: {exc}")
                 samples: list[tuple[float, float]] = []
                 overhead = 0.0
                 reps = repetitions
                 while reps is None or len(samples) < reps:
+                    try:
+                        payload = _server_payload(
+                            client,
+                            deadline,
+                            n_prompt,
+                            n_gen,
+                            ctx_size=ctx_size,
+                            sample_index=len(samples),
+                        )
+                    except (httpx.HTTPError, ValueError) as exc:
+                        return ServerTrialResult(0.0, 0.0, f"Cannot size benchmark prompt: {exc}")
                     sent = time.monotonic()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:

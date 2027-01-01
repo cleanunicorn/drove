@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Varied the coding prompt across repetitions within each [`drove tune --bench`](docs/commands/tune.md#how-trials-work)
+  trial so stateful n-gram speculative tables (`ngram-mod`, `ngram-cache`)
+  cannot memorize and replay an earlier deterministic completion, which
+  previously inflated their measured decode speed and could displace real
+  `draft-mtp` gains.
+
 ## v0.68.1 (2027-01-01)
 
 ### Changed

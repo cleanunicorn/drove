@@ -455,13 +455,7 @@ async def test_tool_turn_without_post_tool_text_does_not_use_tool_wait_as_gen_el
         step += 1
         if step == 1:
             yield {"kind": "content", "chunk": "checking"}
-            yield {
-                "kind": "tool_call",
-                "index": 0,
-                "id": "call_1",
-                "name": "read_file",
-                "arguments": "{}",
-            }
+            yield tool_call("call_1")
             return
         # Post-tool response reports usage but no thinking/content chunks or timings.
         yield {"kind": "usage", "usage": {"prompt_tokens": 120, "completion_tokens": 10}}
@@ -483,13 +477,7 @@ async def test_tool_turn_shows_generation_speed_without_cached_prompt_speed(tmp_
         nonlocal step
         step += 1
         if step == 1:
-            yield {
-                "kind": "tool_call",
-                "index": 0,
-                "id": "call_1",
-                "name": "read_file",
-                "arguments": "{}",
-            }
+            yield tool_call("call_1")
             return
         # The final request's prompt is mostly cached; its prompt speed is not the reply's.
         yield {"kind": "content", "chunk": "done"}
@@ -521,7 +509,7 @@ async def test_tool_call_request_shows_its_stats_while_the_turn_runs(tmp_path, m
             yield {"kind": "usage", "usage": {"prompt_tokens": 900, "completion_tokens": 5}}
             yield {"kind": "timings", "timings": {"predicted_per_second": 30.0}}
             return
-        yield {"kind": "tool_call", "index": 0, "id": "c1", "name": "read_file", "arguments": "{}"}
+        yield tool_call()
         yield {"kind": "usage", "usage": {"prompt_tokens": 800, "completion_tokens": 20}}
         yield {
             "kind": "timings",
@@ -586,9 +574,9 @@ def tool_call(call_id: str = "c1") -> dict:
     return {"kind": "tool_call", "index": 0, "id": call_id, "name": "read_file", "arguments": "{}"}
 
 
-async def test_tool_call_only_request_measures_generation_from_its_first_token(
-    tmp_path, monkeypatch
-):
+async def timed_tool_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, first: float, end: float, tokens: int
+) -> str:
     clock = StreamClock(10.0)
     monkeypatch.setattr("drove.tui.time", clock)
     app = chat_app(tmp_path)
@@ -600,15 +588,21 @@ async def test_tool_call_only_request_measures_generation_from_its_first_token(
             await release.wait()
             yield {"kind": "content", "chunk": "done"}
             return
-        clock.now = 12.0
+        clock.now = first
         yield tool_call()
-        clock.now = 14.0
-        yield {"kind": "usage", "usage": {"prompt_tokens": 100, "completion_tokens": 40}}
+        clock.now = end
+        yield {"kind": "usage", "usage": {"prompt_tokens": 100, "completion_tokens": tokens}}
 
     monkeypatch.setattr(app, "_stream_chat", stream)
     monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
     async with running(app, size=WIDE):
-        reply = await run_tool_rounds(app, waiting, release)
+        return await run_tool_rounds(app, waiting, release)
+
+
+async def test_tool_call_only_request_measures_generation_from_its_first_token(
+    tmp_path, monkeypatch
+):
+    reply = await timed_tool_reply(tmp_path, monkeypatch, first=12.0, end=14.0, tokens=40)
     assert "20.0 tok/s" in reply
     assert "First token of turn" in reply and "2.00s" in reply
 
@@ -616,26 +610,7 @@ async def test_tool_call_only_request_measures_generation_from_its_first_token(
 async def test_tool_call_sent_in_one_burst_claims_no_generation_speed(tmp_path, monkeypatch):
     # A server that parses tool calls after generating sends them at once at the end:
     # 60 tokens over a 2 ms span is not a speed.
-    clock = StreamClock(10.0)
-    monkeypatch.setattr("drove.tui.time", clock)
-    app = chat_app(tmp_path)
-    waiting, release = asyncio.Event(), asyncio.Event()
-
-    async def stream(messages):
-        if messages[-1]["role"] == "tool":
-            waiting.set()
-            await release.wait()
-            yield {"kind": "content", "chunk": "done"}
-            return
-        clock.now = 13.0
-        yield tool_call()
-        clock.now = 13.002
-        yield {"kind": "usage", "usage": {"prompt_tokens": 100, "completion_tokens": 60}}
-
-    monkeypatch.setattr(app, "_stream_chat", stream)
-    monkeypatch.setattr("drove.tui.execute_tool", lambda *args, **kwargs: "ok")
-    async with running(app, size=WIDE):
-        reply = await run_tool_rounds(app, waiting, release)
+    reply = await timed_tool_reply(tmp_path, monkeypatch, first=13.0, end=13.002, tokens=60)
     assert reply.startswith("Tool calls ")
     assert "tok/s" not in reply
     assert "60 tok" in reply

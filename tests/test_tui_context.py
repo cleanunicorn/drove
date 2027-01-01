@@ -40,12 +40,8 @@ async def running_chat(
         await shutdown_chat(chat)
 
 
-def known_size(
-    monkeypatch: pytest.MonkeyPatch, length: int | None, seen: list[str] | None = None
-) -> None:
+def known_size(monkeypatch: pytest.MonkeyPatch, length: int | None) -> None:
     async def lookup(base_url: str, api_key: str | None, model: str) -> int | None:
-        if seen is not None:
-            seen.append(model)
         return length
 
     monkeypatch.setattr("drove.tui.fetch_context_length", lookup)
@@ -143,19 +139,23 @@ async def test_reply_updates_the_window_in_the_open_chat(
         assert chat._should_auto_compact(pending=remaining_to_threshold)
 
 
-async def test_overflow_reports_the_smaller_window_before_raising() -> None:
-    transport = httpx.MockTransport(
-        lambda request: httpx.Response(
-            400,
-            headers={"X-Drove-Context-Length": "64000"},
-            json={"error": {"type": "exceed_context_size_error"}},
-        )
-    )
-    stream = stream_chat_events(
+def context_stream(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+    transport = httpx.MockTransport(lambda request: response)
+    return stream_chat_events(
         base_url="http://localhost:8080",
         model="test-model",
         messages=[],
         client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+    )
+
+
+async def test_overflow_reports_the_smaller_window_before_raising() -> None:
+    stream = context_stream(
+        httpx.Response(
+            400,
+            headers={"X-Drove-Context-Length": "64000"},
+            json={"error": {"type": "exceed_context_size_error"}},
+        )
     )
     events = []
     with pytest.raises(ContextOverflowError):
@@ -166,18 +166,12 @@ async def test_overflow_reports_the_smaller_window_before_raising() -> None:
 
 @pytest.mark.parametrize("window", ["0", "-1", "64000.0", pytest.param("9" * 5000, id="oversized")])
 async def test_bad_window_header_does_not_disrupt_the_reply(window: str) -> None:
-    transport = httpx.MockTransport(
-        lambda request: httpx.Response(
+    stream = context_stream(
+        httpx.Response(
             200,
             headers={"X-Drove-Context-Length": window},
             text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
         )
-    )
-    stream = stream_chat_events(
-        base_url="http://localhost:8080",
-        model="test-model",
-        messages=[],
-        client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
     )
     assert [event async for event in stream] == [{"kind": "content", "chunk": "ok"}]
 

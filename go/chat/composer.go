@@ -748,8 +748,7 @@ func (c *Composer) View(width, maxHeight int, busy bool, p Palette) string {
 	if c.Completing() && maxHeight > 1 {
 		height = min(height, maxHeight-1)
 	}
-	c.top = max(0, min(c.top, rows-height, c.points[idx].row))
-	c.top = max(c.top, c.points[idx].row-height+1)
+	c.top = scrollTop(c.top, c.points[idx].row, rows, height)
 	lines := c.menu(width, min(maxHeight-height, 6), p)
 	color := p.Accent
 	if busy {

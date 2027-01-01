@@ -222,13 +222,7 @@ func (m *observeModel) selectRow(i int) {
 func (m *observeModel) listRows() int { return max(1, m.bodyHeight()-3) }
 
 func (m *observeModel) scrollList() {
-	rows := m.listRows()
-	if m.row < m.top {
-		m.top = m.row
-	} else if m.row >= m.top+rows {
-		m.top = m.row - rows + 1
-	}
-	m.top = max(0, min(m.top, max(0, len(m.entries)-rows)))
+	m.top = scrollTop(m.top, m.row, len(m.entries), m.listRows())
 }
 
 func (m *observeModel) bodyHeight() int { return max(1, m.height-3) }

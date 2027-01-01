@@ -24,6 +24,11 @@ func (r region) contains(x, y int) bool {
 	return x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h
 }
 
+// Keep the selected row visible, moving the viewport only as far as needed.
+func scrollTop(top, row, count, height int) int {
+	return max(0, min(top, row, count-height), row-height+1)
+}
+
 func (m *client) resizePaneCols(x int) int {
 	return max(30, min(m.width-x, m.width/2))
 }

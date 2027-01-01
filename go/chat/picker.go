@@ -246,12 +246,7 @@ func (m *pickModel) View() string {
 		items = append(items, item{style.Render(fit(marker+panelLine(o.Label), inner)), i})
 	}
 	height := m.listHeight()
-	if at < m.top {
-		m.top = at
-	} else if at >= m.top+height {
-		m.top = at - height + 1
-	}
-	m.top = max(0, min(m.top, max(0, len(items)-height)))
+	m.top = scrollTop(m.top, at, len(items), height)
 	border := lipgloss.NewStyle().Foreground(p.Accent)
 	rows = append(rows, "  "+border.Render("╭"+strings.Repeat("─", inner+2)+"╮"))
 	for i := 0; i < height; i++ {

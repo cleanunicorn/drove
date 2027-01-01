@@ -11,6 +11,7 @@ once do not drop each other's messages.
 from __future__ import annotations
 
 import json
+from itertools import groupby
 from pathlib import Path
 
 from drove.atomic_write import write_text_atomic
@@ -28,7 +29,8 @@ def load_history(path: Path) -> list[str]:
     entries = data.get("entries") if isinstance(data, dict) else data
     if not isinstance(entries, list):
         return []
-    return _normalize([entry for entry in entries if isinstance(entry, str) and entry.strip()])
+    valid = (entry for entry in entries if isinstance(entry, str) and entry.strip())
+    return [entry for entry, _ in groupby(valid)][-MAX_ENTRIES:]
 
 
 def add_entry(entries: list[str], text: str) -> list[str]:
@@ -47,10 +49,3 @@ def append_history(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"version": _VERSION, "entries": entries}
     write_text_atomic(path, json.dumps(payload, ensure_ascii=False) + "\n")
-
-
-def _normalize(entries: list[str]) -> list[str]:
-    result: list[str] = []
-    for entry in entries:
-        result = add_entry(result, entry)
-    return result

@@ -663,7 +663,7 @@ def _parse_bool_cli(key: str, value: str) -> bool:
     )
 
 
-def _coerce_config_value(key: str, value: str) -> Any:
+def coerce_model_config_value(key: str, value: str) -> Any:
     """Coerce a CLI string into the type declared for *key* on ``ModelConfig``.
 
     Raises ValueError for unknown keys, so both the per-model and the global
@@ -739,11 +739,6 @@ def _coerce_config_value(key: str, value: str) -> Any:
     return value
 
 
-def coerce_model_config_value(key: str, value: str) -> Any:
-    """Coerce and validate a CLI string for *key* on ``ModelConfig``."""
-    return _coerce_config_value(key, value)
-
-
 GLOBAL_CONFIG_FILENAME = "_global.toml"
 
 
@@ -752,14 +747,16 @@ def global_config_path(models_dir: Path) -> Path:
     return models_dir / GLOBAL_CONFIG_FILENAME
 
 
+def _read_toml(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    with path.open("rb") as f:
+        return tomllib.load(f)
+
+
 def load_global_model_config(models_dir: Path) -> ModelConfig:
     """Load global model config from _global.toml, returning defaults if absent."""
-    cfg_path = global_config_path(models_dir)
-    if not cfg_path.exists():
-        return ModelConfig()
-    with cfg_path.open("rb") as f:
-        data = tomllib.load(f)
-    return ModelConfig(**data)
+    return ModelConfig(**_read_toml(global_config_path(models_dir)))
 
 
 def save_global_model_config(models_dir: Path, config: ModelConfig) -> None:
@@ -772,7 +769,7 @@ def save_global_model_config(models_dir: Path, config: ModelConfig) -> None:
 def set_global_model_config_key(models_dir: Path, key: str, value: str) -> ModelConfig:
     """Set a single key in the global model config, coercing the string value."""
     config = load_global_model_config(models_dir)
-    coerced = _coerce_config_value(key, value)
+    coerced = coerce_model_config_value(key, value)
     updated = config.model_copy(update={key: coerced})
     save_global_model_config(models_dir, updated)
     return updated
@@ -853,11 +850,7 @@ def config_path_for_model(model_path: Path) -> Path:
 
 def load_model_config(model_path: Path) -> ModelConfig:
     """Load per-model config from sidecar TOML, returning defaults if absent."""
-    cfg_path = config_path_for_model(model_path)
-    if not cfg_path.exists():
-        return ModelConfig()
-    with cfg_path.open("rb") as f:
-        data = tomllib.load(f)
+    data = _read_toml(config_path_for_model(model_path))
     config = ModelConfig(**data)
     if isinstance(data.get("drove_tune"), dict):
         config._tuning = data["drove_tune"]
@@ -875,10 +868,7 @@ def save_model_config(
     cfg_path = config_path_for_model(model_path)
 
     # Preserve existing [download] section if present
-    existing: dict[str, Any] = {}
-    if cfg_path.exists():
-        with cfg_path.open("rb") as f:
-            existing = tomllib.load(f)
+    existing = _read_toml(cfg_path)
 
     data = config.to_dict()
     if tuned is None:
@@ -895,7 +885,7 @@ def save_model_config(
 def set_model_config_key(model_path: Path, key: str, value: str) -> ModelConfig:
     """Set a single key in the model config, coercing the string value to the right type."""
     config = load_model_config(model_path)
-    coerced = _coerce_config_value(key, value)
+    coerced = coerce_model_config_value(key, value)
     updated = config.model_copy(update={key: coerced})
     if key == "spec_type" or key in _NGRAM_KEYS:
         if detect_backend(model_path, updated) == BACKEND_MLX and key in updated.mlx_ignored_keys():
@@ -908,15 +898,8 @@ def set_model_config_key(model_path: Path, key: str, value: str) -> ModelConfig:
 
 def load_download_info(model_path: Path) -> DownloadInfo | None:
     """Load download metadata from sidecar TOML, or None if absent."""
-    cfg_path = config_path_for_model(model_path)
-    if not cfg_path.exists():
-        return None
-    with cfg_path.open("rb") as f:
-        data = tomllib.load(f)
-    dl = data.get("download")
-    if not dl:
-        return None
-    return DownloadInfo(**dl)
+    dl = _read_toml(config_path_for_model(model_path)).get("download")
+    return DownloadInfo(**dl) if dl else None
 
 
 def resolve_model_alias(models_dir: Path, ref: str) -> str | None:
@@ -960,10 +943,7 @@ def save_download_info(model_path: Path, info: DownloadInfo) -> None:
     """Write download metadata to the [download] section of the sidecar TOML."""
     cfg_path = config_path_for_model(model_path)
 
-    existing: dict[str, Any] = {}
-    if cfg_path.exists():
-        with cfg_path.open("rb") as f:
-            existing = tomllib.load(f)
+    existing = _read_toml(cfg_path)
 
     existing["download"] = info.model_dump(exclude_none=True)
     write_text_atomic(cfg_path, tomli_w.dumps(existing), mode=0o666, keep_mode=True)

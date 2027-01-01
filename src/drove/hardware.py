@@ -642,6 +642,8 @@ class LlamaServerCapabilities:
     mlock: bool = False
     mmap_mlock: bool = False
     draft_mtp: bool = False
+    spec_ngram_mod: bool = False
+    spec_ngram_cache: bool = False
     # False when ``--help`` could not be run or printed no flags: the result says
     # nothing about the binary and must not be cached as if it did.
     probed: bool = False
@@ -654,8 +656,11 @@ def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
     # Whole-flag matches only: "--cpu-moe" must not match "--n-cpu-moe", nor
     # "--fit" match "--fit-target".
     present = set(re.findall(r"(?<![\w-])--[a-z0-9][\w-]*", help_text))
-    draft_mtp = "--spec-type" in present and bool(
-        re.search(r"(?<![\w-])draft-mtp(?![\w-])", help_text)
+    has_spec_type = "--spec-type" in present
+    draft_mtp = has_spec_type and bool(re.search(r"(?<![\w-])draft-mtp(?![\w-])", help_text))
+    spec_ngram_mod = has_spec_type and bool(re.search(r"(?<![\w-])ngram-mod(?![\w-])", help_text))
+    spec_ngram_cache = has_spec_type and bool(
+        re.search(r"(?<![\w-])ngram-cache(?![\w-])", help_text)
     )
     return LlamaServerCapabilities(
         cpu_moe="--cpu-moe" in present,
@@ -672,6 +677,8 @@ def _parse_llama_capabilities(help_text: str) -> LlamaServerCapabilities:
         mlock="--mlock" in present,
         mmap_mlock="--load-mode" in present and "mmap+mlock" in help_text,
         draft_mtp=draft_mtp,
+        spec_ngram_mod=spec_ngram_mod,
+        spec_ngram_cache=spec_ngram_cache,
         probed=bool(present),
     )
 
@@ -1170,9 +1177,20 @@ def recommend_gguf_context(
 
 
 def _gguf_kv_bits(profile: GGUFModelProfile, settings: dict[str, Any], suffix: str = "") -> int:
-    # Allow for quantization scales. Treat smaller quantizations as 8-bit.
-    bits = {"q8_0": 9, "q4_0": 9, "q4_1": 9, "q5_0": 9, "q5_1": 9, "f32": 32}
+    # Rounded up from ggml block sizes to account for per-block quantization scales
+    # (q8_0: 8.5, q5_0: 5.5, q5_1: 6.0, q4_0/iq4_nl: 4.5, q4_1: 5.0 bits/value).
+    bits = {
+        "q8_0": 9,
+        "q5_1": 6,
+        "q5_0": 6,
+        "q4_1": 5,
+        "q4_0": 5,
+        "iq4_nl": 5,
+        "f32": 32,
+    }
     meta = profile.metadata
+    key_type = str(settings.get("cache_type_k" + suffix) or "").lower()
+    val_type = str(settings.get("cache_type_v" + suffix) or "").lower()
     return _kv_bits_per_token(
         layers=meta.block_count,
         heads=meta.head_count,
@@ -1180,8 +1198,8 @@ def _gguf_kv_bits(profile: GGUFModelProfile, settings: dict[str, Any], suffix: s
         embedding=meta.embedding_length,
         key_length=meta.key_length,
         value_length=meta.value_length,
-        key_bits=bits.get(settings.get("cache_type_k" + suffix, ""), 16),
-        value_bits=bits.get(settings.get("cache_type_v" + suffix, ""), 16),
+        key_bits=bits.get(key_type, 16),
+        value_bits=bits.get(val_type, 16),
     )
 
 

@@ -4,6 +4,19 @@
 
 ### Added
 
+- Added a `spec` variable group to [`drove tune --bench`](docs/commands/tune.md#benchmark-a-gguf-model)
+  that empirically compares supported speculative decoding strategies (`draft-mtp`,
+  `ngram-mod`, `ngram-cache`) and `draft_p_min` thresholds without replacing an
+  explicit `model_draft`.
+
+### Changed
+
+- Updated GGUF KV cache size estimates to reflect 4-bit and 5-bit quantization
+  block sizes (`q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1`) and added asymmetric
+  `q8_0`/`q4_0` (`k8v4`) to the `kv` benchmark sweep in [`drove tune --bench`](docs/commands/tune.md#benchmark-a-gguf-model).
+- Sent `cache_prompt = false` on one-shot title and compaction summary requests
+  in `drove chat` and honored `cache_prompt = false` in the Apple Silicon MLX
+  worker so side requests no longer evict the active conversation's KV cache.
 - Added a [guided setup](docs/commands/integrate.md#guided-setup) to
   `drove integrate` when no agent is given. It shows which agents are installed
   or connected, sets up one or several of them with the models and default you

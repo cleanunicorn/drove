@@ -572,8 +572,8 @@ Recommend or apply high-throughput Apple Silicon or Linux settings.
 --bench-wait SECONDS            Wait for Drove to release loaded models before
                                 benchmarking.  [default: 0; x>=0]
 --bench-vars TEXT               Comma-separated variable groups to benchmark: moe,
-                                load, kv, batch, threads, moe_cache, or all (default:
-                                all).
+                                load, kv, batch, threads, moe_cache, spec, or all
+                                (default: all).
 --bench-prompt INTEGER RANGE    Target prompt token count for llama-server prefill
                                 measurement (default: 512).  [x>=32]
 --bench-gen INTEGER RANGE       Maximum output tokens for decode throughput

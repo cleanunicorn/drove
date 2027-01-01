@@ -256,6 +256,31 @@ async def test_interrupted_title_preserves_saved_name(tmp_path, project, monkeyp
     assert saved is not None and saved.name == "Original"
 
 
+async def test_title_request_disables_prompt_cache(tmp_path, project, monkeypatch):
+    payloads: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        body = (
+            'data: {"choices":[{"delta":{"content":"Cache friendly title"}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=body)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "drove.tui.httpx.AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    async with open_chat(tmp_path, seed="first question") as chat:
+        await submit(chat, "/title")
+        assert chat._session.name == "Cache friendly title"
+    assert len(payloads) == 1
+    assert payloads[0]["cache_prompt"] is False
+    assert "tools" not in payloads[0]
+
+
 def test_title_excerpt_keeps_summary_and_recent_text_without_tool_or_image_data():
     history = [
         {"role": "system", "content": "private instructions", "summary": "earlier topic"},

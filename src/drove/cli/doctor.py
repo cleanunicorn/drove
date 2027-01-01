@@ -1422,6 +1422,7 @@ def _tune_model(
         "cache_type_k",
         "cache_type_v",
         "spec_type",
+        "draft_p_min",
         "threads",
         "cpu_mask",
         "cpu_strict",
@@ -1827,7 +1828,7 @@ def tune(
             "--bench-vars",
             help=(
                 "Comma-separated variable groups to benchmark: "
-                "moe, load, kv, batch, threads, moe_cache, or all (default: all)."
+                "moe, load, kv, batch, threads, moe_cache, spec, or all (default: all)."
             ),
         ),
     ] = None,

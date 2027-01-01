@@ -361,6 +361,7 @@ async def test_summary_request_goes_to_the_active_model_without_tools(
         [payload] = payloads
         assert payload["model"] == "m"
         assert "tools" not in payload
+        assert payload["cache_prompt"] is False
         assert app._history[0]["summary"] == "server gist"
         assert app._context_length == 64000
 

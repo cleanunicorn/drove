@@ -126,7 +126,13 @@ def test_parse_fixed_params_supports_keys_values_and_commas() -> None:
 def test_parse_bench_groups_aliases_and_order() -> None:
     assert parse_bench_groups(None) == BENCH_GROUPS
     assert parse_bench_groups("all") == BENCH_GROUPS
-    assert parse_bench_groups("cache,threads,load_mode") == ("load", "threads", "moe_cache")
+    assert parse_bench_groups("draft,cache,threads,load_mode") == (
+        "load",
+        "threads",
+        "moe_cache",
+        "spec",
+    )
+    assert parse_bench_groups("speculative") == ("spec",)
     with pytest.raises(ValueError, match="Unknown benchmark variable group"):
         parse_bench_groups("bogus")
 
@@ -1172,3 +1178,277 @@ def test_later_trials_reuse_the_request_count_and_compare_the_slowest_request(
     assert calls[1][0] == 3
     slowest = score_throughput(100, 20, "coding")
     assert calls[1][1] == bench_mod.losing_request_seconds(slowest, "coding", 512, 64, 2.0)
+
+
+def test_benchmark_model_settings_kv_sweep_supports_k8v4(tmp_path: Path) -> None:
+    model_path = tmp_path / "model.gguf"
+    model_path.write_bytes(b"GGUF")
+    seen_kv: list[tuple[str | None, str | None, str | None]] = []
+
+    def fake_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        ctk = _flag_value(cmd, "--cache-type-k")
+        ctv = _flag_value(cmd, "--cache-type-v")
+        fa = _flag_value(cmd, "--flash-attn")
+        seen_kv.append((ctk, ctv, fa))
+        if (ctk, ctv) == ("q8_0", "q4_0"):
+            return ServerTrialResult(260.0, 58.0, None)
+        return ServerTrialResult(220.0, 45.0, None)
+
+    report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 32768,
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q8_0",
+            "flash_attn": "on",
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("kv",),
+        runner=fake_runner,
+    )
+
+    assert ("q8_0", "q4_0", "on") in seen_kv
+    assert report.verified is True
+    assert report.recommended_settings["cache_type_k"] == "q8_0"
+    assert report.recommended_settings["cache_type_v"] == "q4_0"
+
+
+def test_kv_sweep_reuses_shared_baseline_command_when_flash_attn_unset(tmp_path: Path) -> None:
+    model_path = tmp_path / "model.gguf"
+    model_path.write_bytes(b"GGUF")
+    calls: list[list[str]] = []
+
+    def failing_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        calls.append(cmd)
+        return bench_mod._server_startup_failure("unknown projector type: demo-vl", 1)
+
+    report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=10.0),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 32768,
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q8_0",
+            "cpu_moe": True,
+            "moe_cache_mib": 3584,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("kv", "batch", "threads"),
+        runner=failing_runner,
+    )
+
+    # All three sweeps share one cached baseline attempt, plus one fresh verification.
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert set(report.sweep_failures) == {"kv", "batch", "threads"}
+
+
+def test_benchmark_model_settings_spec_sweep_mtp_ngram_and_p_min(tmp_path: Path) -> None:
+    model_path = tmp_path / "qwen4.gguf"
+    model_path.write_bytes(b"GGUF")
+    meta = replace(_moe_profile(has_ple=False, mmproj_mib=0).metadata, nextn_predict_layers=1)
+    profile = replace(_moe_profile(has_ple=False, mmproj_mib=0), metadata=meta)
+    caps = replace(_caps(), spec_ngram_mod=True, spec_ngram_cache=True)
+    seen_specs: list[tuple[str | None, str | None]] = []
+
+    def fake_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        spec = _flag_value(cmd, "--spec-type")
+        p_min = _flag_value(cmd, "--spec-draft-p-min")
+        seen_specs.append((spec, p_min))
+        if spec == "draft-mtp":
+            tg = 72.0 if p_min == "0.65" else 64.0
+            return ServerTrialResult(210.0, tg, None)
+        if spec == "ngram-mod":
+            return ServerTrialResult(210.0, 48.0, None)
+        return ServerTrialResult(210.0, 40.0, None)
+
+    report = benchmark_model_settings(
+        model_name="qwen4",
+        model_path=model_path,
+        profile=profile,
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=caps,
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 32768,
+            "cpu_moe": True,
+            "moe_cache_mib": 3584,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("spec",),
+        runner=fake_runner,
+    )
+
+    assert report.verified is True
+    assert report.recommended_settings["spec_type"] == "draft-mtp"
+    assert report.recommended_settings["draft_p_min"] == 0.65
+    tried_types = {spec for spec, _ in seen_specs}
+    assert {"draft-mtp", "ngram-mod", "ngram-cache"} <= tried_types
+
+
+def test_benchmark_model_settings_spec_sweep_clears_stale_ngram_and_preserves_draft_model(
+    tmp_path: Path,
+) -> None:
+    model_path = tmp_path / "model.gguf"
+    draft_path = tmp_path / "draft.gguf"
+    model_path.write_bytes(b"GGUF")
+    draft_path.write_bytes(b"GGUF")
+    caps = replace(_caps(), spec_ngram_mod=True, spec_ngram_cache=False)
+
+    # 1. Switching away from ngram-simple clears stale spec_ngram_size_n cleanly.
+    def ngram_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        spec = _flag_value(cmd, "--spec-type")
+        if spec == "ngram-mod":
+            assert "--spec-ngram-simple-size-n" not in cmd
+            return ServerTrialResult(200.0, 56.0, None)
+        return ServerTrialResult(200.0, 40.0, None)
+
+    ngram_report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=caps,
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "spec_type": "ngram-simple",
+            "spec_ngram_size_n": 4,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("spec",),
+        runner=ngram_runner,
+    )
+    assert ngram_report.verified is True
+    assert ngram_report.recommended_settings["spec_type"] == "ngram-mod"
+    assert "spec_ngram_size_n" not in ngram_report.recommended_settings
+    assert "spec_ngram_size_n" in ngram_report.cleared_keys
+
+    # 2. With an explicit model_draft, spec sweep keeps model_draft and tunes draft_p_min.
+    def draft_runner(
+        cmd: list[str], payload: dict[str, Any], repetitions: int, timeout: float
+    ) -> ServerTrialResult:
+        assert _flag_value(cmd, "--model-draft") == str(draft_path)
+        p_min = _flag_value(cmd, "--spec-draft-p-min")
+        return ServerTrialResult(200.0, 68.0 if p_min == "0.4" else 52.0, None)
+
+    draft_report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=caps,
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "model_draft": "draft.gguf",
+        },
+        llama_server_bin="/fake/llama-server",
+        models_dir=tmp_path,
+        groups=("spec",),
+        runner=draft_runner,
+    )
+    assert draft_report.verified is True
+    assert draft_report.recommended_settings["model_draft"] == "draft.gguf"
+    assert draft_report.recommended_settings["draft_p_min"] == 0.4
+
+    # 3. Switching from ngram-mod (with spec_ngram_size_n) to ngram-cache clears size_n cleanly,
+    #    and disabling an unhelpful draft-mtp selects spec_type="none" and clears draft_p_min.
+    ngram_mod_report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=replace(_caps(), spec_ngram_mod=True, spec_ngram_cache=True),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "spec_type": "ngram-mod",
+            "spec_ngram_size_n": 4,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("spec",),
+        runner=lambda cmd, *_a: ServerTrialResult(
+            200.0, 58.0 if _flag_value(cmd, "--spec-type") == "ngram-cache" else 40.0, None
+        ),
+    )
+    assert ngram_mod_report.verified is True
+    assert ngram_mod_report.recommended_settings["spec_type"] == "ngram-cache"
+    assert "spec_ngram_size_n" not in ngram_mod_report.recommended_settings
+    assert "spec_ngram_size_n" in ngram_mod_report.cleared_keys
+
+    disable_mtp = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=replace(_caps(), spec_ngram_mod=False, spec_ngram_cache=False),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "spec_type": "draft-mtp",
+            "draft_p_min": 0.5,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("spec",),
+        runner=lambda cmd, *_a: ServerTrialResult(
+            200.0, 62.0 if _flag_value(cmd, "--spec-type") == "none" else 42.0, None
+        ),
+    )
+    assert disable_mtp.verified is True
+    assert disable_mtp.recommended_settings["spec_type"] == "none"
+    assert "draft_p_min" not in disable_mtp.recommended_settings
+
+    # 4. Raw --spec-draft-p-min in extra_args is parsed as a float tuning override.
+    assert raw_llama_tuning_overrides(["--spec-draft-p-min", "0.7"]) == {"draft_p_min": 0.7}
+
+    # 5. With auto_tune=False and flash_attn unset, winning k8v4 writes flash_attn="on".
+    kv_no_auto = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 32768,
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q8_0",
+        },
+        llama_server_bin="/fake/llama-server",
+        auto_tune=False,
+        groups=("kv",),
+        runner=lambda cmd, *_a: ServerTrialResult(
+            260.0 if _flag_value(cmd, "--cache-type-v") == "q4_0" else 200.0,
+            58.0 if _flag_value(cmd, "--cache-type-v") == "q4_0" else 40.0,
+            None,
+        ),
+    )
+    assert kv_no_auto.verified is True
+    assert kv_no_auto.recommended_settings["cache_type_v"] == "q4_0"
+    assert kv_no_auto.recommended_settings["flash_attn"] == "on"

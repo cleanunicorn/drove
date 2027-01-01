@@ -162,7 +162,7 @@ drove tune qwen --apply-last
 | --- | --- |
 | `--bench` | Enable measurement. Setting any option below also enables it, except `--bench-wait 0` alone. |
 | `--bench-wait SECONDS` (default `0`) | Wait before each model for the configured proxy to have no loaded models and no active requests. Use `0` to skip the check. |
-| `--bench-vars GROUPS` | Comma-separated groups or `all` (default). Drove tests them in order — `moe` (expert placement), `load` (weight loading), `kv` (cache and Flash Attention), `batch`, `threads`, `moe_cache` (GPU expert cache). |
+| `--bench-vars GROUPS` | Comma-separated groups or `all` (default). Drove tests them in order — `moe` (expert placement), `load` (weight loading), `kv` (cache and Flash Attention, including asymmetric `q8_0`/`q4_0`), `batch`, `threads`, `moe_cache` (GPU expert cache), `spec` (speculative decoding). |
 | `--bench-prompt N` | Target input tokens, default `512`, minimum `32`. |
 | `--bench-gen N` | Maximum output tokens, default `64`, minimum `16`. |
 | `--bench-reps N` | Requests per trial, minimum `1`. By default Drove sends three when they are quick next to loading the model, otherwise one. Verification uses at least three. |
@@ -203,8 +203,11 @@ and store large models on a fast drive. With `load_mode = "dio"`, every trial
 reads the weights from disk again.
 
 Memory, fixed parameters and runtime capabilities limit the candidates.
-For example, repacking is tested on CPU and quantized V cache requires
-Flash Attention. With partial expert offload, the MoE cache group can compare
+For example, repacking is tested on CPU, quantized V cache requires
+Flash Attention (so `q8_0`/`q4_0` is skipped when Flash Attention is off),
+and `spec` tests supported `draft-mtp`, `ngram-mod`, `ngram-cache` and
+`draft_p_min` values without replacing an explicit `model_draft`. With
+partial expert offload, the MoE cache group can compare
 that placement with all experts on CPU plus a GPU cache. Use
 `--fix n_cpu_moe` to preserve partial placement.
 

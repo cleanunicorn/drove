@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -537,13 +536,6 @@ const (
 	mouseModeSetup = "\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1000h\x1b[?1002h"
 )
 
-var (
-	cellMotionMouseOn  = []byte("\x1b[?1002h")
-	cellMotionMouseOff = []byte("\x1b[?1002l")
-	anyEventMouseOn    = []byte("\x1b[?1003h")
-	anyEventMouseOff   = []byte("\x1b[?1003l")
-)
-
 // mouseModeOutput wraps stdout while preserving term.File so Bubble Tea still
 // detects TTY size. Intercepting Bubble Tea's ?1002h/?1002l and ?1003h/?1003l
 // writes ensures mouse mode setup runs after raw mode + alt screen are active
@@ -561,41 +553,28 @@ func (o *mouseModeOutput) Fd() uintptr                { return o.file.Fd() }
 func (o *mouseModeOutput) Close() error               { return o.file.Close() }
 
 func (o *mouseModeOutput) Write(p []byte) (int, error) {
-	if len(p) == len(anyEventMouseOn) {
-		switch {
-		case bytes.Equal(p, cellMotionMouseOn):
-			if _, err := io.WriteString(o.file, mouseModeSetup); err != nil {
-				return 0, err
-			}
-			o.cellMotion = true
-			return len(p), nil
-		case bytes.Equal(p, cellMotionMouseOff):
-			if !o.cellMotion {
-				break
-			}
-			if _, err := io.WriteString(o.file, "\x1b[?1000l\x1b[?1002l"); err != nil {
-				return 0, err
-			}
-			o.cellMotion = false
-			return len(p), nil
-		case bytes.Equal(p, anyEventMouseOn):
-			if _, err := io.WriteString(o.file, mouseModeSetup+"\x1b[?1003h"); err != nil {
-				return 0, err
-			}
-			o.anyEvent = true
-			return len(p), nil
-		case bytes.Equal(p, anyEventMouseOff):
-			if !o.anyEvent {
-				break
-			}
-			if _, err := io.WriteString(o.file, "\x1b[?1000l\x1b[?1003l"); err != nil {
-				return 0, err
-			}
-			o.anyEvent = false
-			return len(p), nil
+	setMode := func(active *bool, enabled bool, seq string) (int, error) {
+		if !enabled && !*active {
+			return o.file.Write(p)
 		}
+		if _, err := io.WriteString(o.file, seq); err != nil {
+			return 0, err
+		}
+		*active = enabled
+		return len(p), nil
 	}
-	return o.file.Write(p)
+	switch string(p) {
+	case "\x1b[?1002h":
+		return setMode(&o.cellMotion, true, mouseModeSetup)
+	case "\x1b[?1002l":
+		return setMode(&o.cellMotion, false, "\x1b[?1000l\x1b[?1002l")
+	case "\x1b[?1003h":
+		return setMode(&o.anyEvent, true, mouseModeSetup+"\x1b[?1003h")
+	case "\x1b[?1003l":
+		return setMode(&o.anyEvent, false, "\x1b[?1000l\x1b[?1003l")
+	default:
+		return o.file.Write(p)
+	}
 }
 
 func run(conn io.ReadWriter) error {

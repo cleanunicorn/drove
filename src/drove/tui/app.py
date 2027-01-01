@@ -32,6 +32,7 @@ from drove.chat_commands import (
     plan_mode_note,
     reasoning_options,
     resolve_alias,
+    split_command,
 )
 from drove.chat_extensions import (
     CustomCommand,
@@ -1083,35 +1084,21 @@ class ChatApp:
             if used.get(f"/{item.name}") is not item
         ]
 
-    def _custom_message(self, text: str) -> str | None:
-        """The message a custom ``/name args`` sends; None when *text* is not custom."""
-        parts = text.split(None, 1)
-        entry = self._custom_entries().get(parts[0].lower())
-        if entry is None:
-            return None
-        arguments = parts[1].strip() if len(parts) > 1 else ""
-        return custom_message(entry, arguments)
-
     def _resolve_alias(self, text: str) -> str:
         """*text* with a built-in alias (``/resume``) spelled as its command (``/sessions``)."""
         return resolve_alias(text, self._custom_entries())
 
-    def _typed_command_error(self, text: str) -> str | None:
-        """:meth:`_command_error` for *text* as typed, naming an alias the way it was typed.
-
-        ``/reset now`` reports "/reset takes no arguments", not "/clear takes …".
-        """
-        resolved = self._resolve_alias(text)
-        error = self._command_error(resolved)
-        if error is None or resolved == text:
+    def _typed_command_error(self, typed: str, cmd: str, arg: str) -> str | None:
+        """Name an alias as typed, e.g. "/reset takes no arguments" for "/reset now"."""
+        error = self._command_error(cmd, arg)
+        if error is None:
+            return None
+        name = typed.split(None, 1)[0].lower()
+        if name == cmd:
             return error
-        alias, command = text.split(None, 1)[0].lower(), resolved.split(None, 1)[0]
-        return re.sub(rf"(?<![\w/]){re.escape(command)}(?![\w-])", alias, error)
+        return re.sub(rf"(?<![\w/]){re.escape(cmd)}(?![\w-])", name, error)
 
-    def _command_error(self, text: str) -> str | None:
-        parts = text.split(None, 1)
-        cmd = parts[0].lower()
-        arg = parts[1].strip() if len(parts) > 1 else ""
+    def _command_error(self, cmd: str, arg: str) -> str | None:
         if cmd not in self._COMMANDS:
             if cmd in self._custom_entries():
                 return None
@@ -1141,7 +1128,7 @@ class ChatApp:
             )
         if cmd == "/autocompact" and arg.split() and _parse_auto_compact_arg(arg) is None:
             return "Use /autocompact on or off, or a threshold between 0 and 1 (e.g. 0.8 or 80%)."
-        if cmd == "/effort" and arg.lower() not in {"", "off", *self._EFFORTS}:
+        if cmd == "/effort" and arg.lower() not in {"", "off", *EFFORTS}:
             return "Use /effort low, medium or high, or /effort off to send no effort."
         if cmd == "/thinking" and arg.lower() not in {"", "on", "off", *self._DISPLAYS}:
             return (
@@ -1172,13 +1159,10 @@ class ChatApp:
         return None
 
     async def _dispatch_command(self, text: str) -> None:
-        if error := self._typed_command_error(text):
+        cmd, arg = split_command(self._resolve_alias(text))
+        if error := self._typed_command_error(text, cmd, arg):
             await self._show_note(error)
             return
-        text = self._resolve_alias(text)
-        parts = text.split(None, 1)
-        cmd = parts[0].lower()
-        arg = parts[1].strip() if len(parts) > 1 else ""
 
         if self._shell_run is not None and cmd in {
             "/new",
@@ -1448,7 +1432,6 @@ class ChatApp:
 
     # ── Reasoning controls ─────────────────────────────────────────────────────
 
-    _EFFORTS = EFFORTS
     _DISPLAYS: tuple[ThinkingDisplay, ...] = ("show", "fold", "hide")
 
     def _reasoning_prefs(self, model: str) -> tuple[ReasoningEffort | None, bool]:
@@ -1483,7 +1466,7 @@ class ChatApp:
                 "Use /effort low, medium or high, or /effort off."
             )
             return
-        new_effort: ReasoningEffort | None = next((e for e in self._EFFORTS if e == arg), None)
+        new_effort: ReasoningEffort | None = next((e for e in EFFORTS if e == arg), None)
         warning = self._store_reasoning(new_effort, thinking)
         if new_effort != effort:
             self._learn_hint("effort")
@@ -2028,16 +2011,19 @@ class ChatApp:
             text = text[1:]
             features.append("literal")
         elif text.startswith("/"):
-            if error := self._typed_command_error(text):
-                self._start_job(self._show_note(error))
-                return None
-            text = self._resolve_alias(text)
-            custom = self._custom_message(text)
-            if custom is None:
-                if text.split(maxsplit=1)[0].lower() != "/tips":
+            entries = self._custom_entries()
+            text = resolve_alias(text, entries)
+            cmd, arg = split_command(text)
+            entry = entries.get(cmd)
+            if entry is None:
+                if error := self._typed_command_error(typed, cmd, arg):
+                    self._start_job(self._show_note(error))
+                    return None
+                if cmd != "/tips":
                     self._learn_hint("commands")
                 textarea.clear()
                 return text
+            custom = custom_message(entry, arg)
             if not custom:
                 name = text.split(None, 1)[0]
                 self._start_job(

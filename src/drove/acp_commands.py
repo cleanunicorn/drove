@@ -16,6 +16,7 @@ from drove.chat_commands import (
     plan_mode_note,
     reasoning_options,
     resolve_alias,
+    split_command,
 )
 from drove.chat_extensions import Skill, one_line, valid_name
 from drove.config import (
@@ -295,10 +296,8 @@ class SlashCommands:
             _BUILTINS
         ):
             stripped = resolved
-        parts = stripped.split(None, 1)
-        key = parts[0].lower()
+        key, arg = split_command(stripped)
         name = key[1:]
-        arg = parts[1].strip() if len(parts) > 1 else ""
         if name in _BUILTINS:
             try:
                 reply = await self._builtin(name, arg)

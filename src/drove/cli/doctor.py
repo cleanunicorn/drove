@@ -1485,7 +1485,6 @@ def _tune_all_models(
     skipped_audio = 0
     failures = 0
     unsaved = 0
-    apply_last = bench_opts is not None and bench_opts.apply_last
     benchmarking = bench_opts is not None and bench_opts.enabled
     for entry in entries:
         try:
@@ -1501,7 +1500,7 @@ def _tune_all_models(
             continue
         if (
             bench_opts is not None
-            and apply_last
+            and bench_opts.apply_last
             and not _has_saved_benchmark(conf, entry.name, full=bench_opts.apply_full)
         ):
             unsaved += 1
@@ -1518,13 +1517,13 @@ def _tune_all_models(
         except typer.Exit:
             failures += 1
 
-    if bench_opts is not None and apply_last and tunable == 0 and failures == 0:
-        error(
-            "No saved benchmarks for the installed models.",
-            next_step=f"Run one first:\n  {bench_opts.drove_command} tune --all --bench",
-        )
-        raise typer.Exit(1)
     if tunable == 0 and failures == 0:
+        if bench_opts is not None and bench_opts.apply_last:
+            error(
+                "No saved benchmarks for the installed models.",
+                next_step=f"Run one first:\n  {bench_opts.drove_command} tune --all --bench",
+            )
+            raise typer.Exit(1)
         warning("No GGUF or MLX models found to tune.")
         return
 
@@ -1619,6 +1618,16 @@ def _tune_usage_error(ctx: typer.Context, *, benchmark: bool, host_os: str) -> N
         steps.append(f"Preview settings\n  {command} tune {shlex.join(plan)}")
     error(" ".join(problems), next_step="\n".join(steps))
     raise typer.Exit(1)
+
+
+def _tune_size(raw: str | None, example: str) -> int | None:
+    if raw is None:
+        return None
+    try:
+        return parse_size(raw)
+    except ValueError as exc:
+        error(str(exc), next_step=f"Example: drove tune {example}")
+        raise typer.Exit(1) from None
 
 
 def tune(
@@ -1828,17 +1837,22 @@ def tune(
             next_step="Run it separately: drove tune --keep-loaded --apply",
         )
         raise typer.Exit(1)
+    bench_flags = (
+        ("--bench-vars", bench_vars),
+        ("--bench-prompt", bench_prompt),
+        ("--bench-gen", bench_gen),
+        ("--bench-reps", bench_reps),
+        ("--bench-timeout", bench_timeout),
+    )
     bench_enabled = (
         bench
         or bench_wait > 0
-        or bench_vars is not None
         or bench_output is not None
-        or bench_prompt is not None
-        or bench_gen is not None
-        or bench_reps is not None
-        or bench_timeout is not None
+        or any(value is not None for _, value in bench_flags)
     )
-
+    bench_opts: _BenchOptions | None = None
+    fixed_keys: set[str] = set()
+    fixed_values: dict[str, Any] = {}
     if apply_last or apply_full:
         flag_name = "--apply-full" if apply_full else "--apply-last"
         if model is None and not all_models:
@@ -1866,14 +1880,9 @@ def tune(
                 next_step=f"Use {flag_name} alone, or run --bench again with the new options.",
             )
             raise typer.Exit(1)
-        apply = True
-
-    bench_opts: _BenchOptions | None = None
-    fixed_keys: set[str] = set()
-    fixed_values: dict[str, Any] = {}
-    if apply_last or apply_full:
         from drove.cli.bench import BenchOptions as _BenchOptions
 
+        apply = True
         bench_opts = _BenchOptions(
             apply_last=True, apply_full=apply_full, drove_command=_benchmark_command(ctx)
         )
@@ -1907,37 +1916,17 @@ def tune(
             perf_cores=perf_cores,
             arguments=tuple(
                 arg
-                for flag, value in (
-                    ("--bench-wait", bench_wait or None),
-                    ("--bench-vars", bench_vars),
-                    ("--bench-prompt", bench_prompt),
-                    ("--bench-gen", bench_gen),
-                    ("--bench-reps", bench_reps),
-                    ("--bench-timeout", bench_timeout),
-                )
+                for flag, value in (("--bench-wait", bench_wait or None), *bench_flags)
                 if value is not None
                 for arg in (flag, str(value))
             ),
         )
 
-    target_bytes = None
-    if memory is not None:
-        try:
-            target_bytes = parse_size(memory)
-        except ValueError as exc:
-            error(str(exc), next_step="Example: drove tune --memory 128GiB")
-            raise typer.Exit(1) from None
-        if target_bytes <= 0:
-            error("--memory must be greater than zero.", next_step="Example: --memory 128GiB")
-            raise typer.Exit(1)
-
-    target_vram = None
-    if vram is not None:
-        try:
-            target_vram = parse_size(vram)
-        except ValueError as exc:
-            error(str(exc), next_step="Example: drove tune --vram 24GiB")
-            raise typer.Exit(1) from None
+    target_bytes = _tune_size(memory, "--memory 128GiB")
+    if target_bytes is not None and target_bytes <= 0:
+        error("--memory must be greater than zero.", next_step="Example: --memory 128GiB")
+        raise typer.Exit(1)
+    target_vram = _tune_size(vram, "--vram 24GiB")
 
     # Validate retry arguments before probing GPUs or starting llama-server.
     needs_model = bench_enabled or bool(fix) or workload is not None
@@ -1963,9 +1952,7 @@ def tune(
         os_name, arch = "Darwin", "arm64"
     elif target_platform == "linux" or vram is not None:
         os_name, arch = "Linux", linux_arch
-    elif wired_limit_mb is not None:
-        os_name, arch = "Darwin", "arm64"
-    elif memory is not None and not detected.is_tunable:
+    elif wired_limit_mb is not None or (memory is not None and not detected.is_tunable):
         os_name, arch = "Darwin", "arm64"
     else:
         os_name, arch = detected.os_name, detected.arch

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.66.2 (2027-01-01)
+
 ### Fixed
 
 - Split duplicate quantization tags that span multiple distinct GGUF builds

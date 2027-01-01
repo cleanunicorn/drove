@@ -671,6 +671,25 @@ def _search(path: Path, context: ToolContext | None = None, **args) -> str:
     return execute_tool("search_files", json.dumps({"path": str(path), **args}), context=context)
 
 
+def test_search_context_merges_overlaps_and_separates_only_gaps(tmp_path, monkeypatch):
+    path = tmp_path / "a"
+    path.write_text("hit\nhit\na\nb\nhit\nc\nskip\nd\nhit\nhit")
+    monkeypatch.setattr(tools, "_SEARCH_MAX_MATCHES_PER_FILE", 4)
+    assert _search(path, content_query="hit", context_lines=1).splitlines() == [
+        "a:1: hit",
+        "a:2: hit",
+        "a-3- a",
+        "a-4- b",
+        "a:5: hit",
+        "a-6- c",
+        "--",
+        "a-8- d",
+        "a:9: hit",
+        "a-10- hit",
+        "a: … (+1 more matches in file)",
+    ]
+
+
 def test_search_checks_the_name_before_reading_content(tmp_path: Path, opened) -> None:
     (tmp_path / "match.py").write_text("needle")
     (tmp_path / "other.txt").write_text("needle")

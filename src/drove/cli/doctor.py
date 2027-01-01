@@ -1306,7 +1306,7 @@ def _tune_model(
         bench_report = saved.report
     elif bench_opts is not None and bench_enabled:
         from drove.bench import ServerStuckError
-        from drove.cli.bench import fail_verification, save_verified_result
+        from drove.cli.bench import _fail_verification, save_verified_result
 
         # Tokenizing each rendered prompt can generate many HTTP requests per trial.
         http_logger = logging.getLogger("httpx")
@@ -1350,7 +1350,7 @@ def _tune_model(
             http_logger.setLevel(saved_level)
         bench_reports.append(bench_report)
         if not bench_report.verified:
-            fail_verification(model_name, bench_report)
+            _fail_verification(model_name, bench_report)
         saved_name = save_verified_result(
             conf,
             model_name,

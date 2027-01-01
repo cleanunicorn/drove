@@ -358,34 +358,137 @@ def filter_onnx_quant(files: dict[str, int], quant: str | None) -> dict[str, int
     return {f: s for f, s in files.items() if not _ONNX_QUANT_RE.search(Path(f).name)}
 
 
-def filter_by_quant(files: dict[str, int], quant: str) -> dict[str, int]:
-    """Filter files by exact quantization tag match (case-insensitive)."""
-    q = quant.upper()
-    return {f: s for f, s in files.items() if quant_tag(f) == q}
+# Quantization tags in GGUF filenames, bounded by separators so model names
+# like "Qwen4" or "OQ3" are not misread as quants.
+_QUANT_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    r"(?:UD-)?(?:I|T)?Q\d+(?:_[A-Za-z0-9]{1,3})+"
+    r"|(?:MX|NV)FP\d+(?:_[A-Za-z0-9]+)?"
+    r"|\d+(?:\.\d+)?[-_]?bpw"
+    r"|BF16|FP(?:32|16|8|4)|F(?:32|16)"
+    r"|Q\d+"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+# Split GGUF stems into tokens on separators, keeping decimal dots like "2.6bpw" intact.
+_STEM_SPLIT_RE = re.compile(r"[-_/]+|(?<!\d)\.(?!\d)")
+_SAFE_VARIANT_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_NON_TAG_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-_QUANT_RE = re.compile(r"(IQ\w+|Q\d+_\w+|Q\d+|BF\d+|F\d+)", re.IGNORECASE)
+def _gguf_stem(filename: str) -> str:
+    """Return the basename without extension and split-shard suffix."""
+    return _SHARD_RE.sub("", PurePosixPath(filename).stem)
+
+
+def _file_stem(filename: str) -> str:
+    """Return the repo-relative path without extension and split-shard suffix."""
+    p = PurePosixPath(filename)
+    stem = _SHARD_RE.sub("", p.stem)
+    return f"{p.parent.as_posix()}/{stem}" if p.parent != PurePosixPath(".") else stem
+
+
+def _normalize_quant_tag(raw: str) -> str:
+    if raw.lower().endswith("bpw"):
+        return raw.lower()
+    return raw.upper()
 
 
 def quant_tag(filename: str) -> str | None:
     """Extract the quantization tag from a filename, or None if absent."""
-    m = _QUANT_RE.search(Path(filename).name)
-    return m.group(0).upper() if m else None
+    matches = list(_QUANT_RE.finditer(_gguf_stem(filename)))
+    if not matches:
+        return None
+    return _normalize_quant_tag(matches[-1].group(1))
 
 
-def available_quants(files: dict[str, int]) -> dict[str, int]:
-    """Return {QUANT_TAG: total_bytes} for each detectable quant in *files*.
+def _stem_labels(stems: list[str]) -> dict[str, str] | None:
+    """Derive short, model-name-safe variant labels from distinct GGUF stems."""
+    tokenized = [[tok for tok in _STEM_SPLIT_RE.split(stem) if tok] for stem in stems]
+    if not all(tokenized):
+        return None
+    min_len = min(len(tokens) for tokens in tokenized)
+    prefix = 0
+    while prefix < min_len and len({tokens[prefix] for tokens in tokenized}) == 1:
+        prefix += 1
+    if prefix >= min_len:
+        prefix = 0
+        suffix = 0
+    else:
+        suffix = 0
+        while (
+            prefix + suffix < min_len
+            and len({tokens[len(tokens) - 1 - suffix] for tokens in tokenized}) == 1
+        ):
+            suffix += 1
+        if prefix + suffix >= min_len:
+            suffix = 0
 
-    Files without a recognisable quant tag are skipped. Insertion order is
-    the order in which each quant is first encountered.
-    """
-    out: dict[str, int] = {}
+    labels: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    for stem, tokens in zip(stems, tokenized, strict=True):
+        parts = tokens[prefix : len(tokens) - suffix if suffix else None]
+        clean = _NON_TAG_CHARS_RE.sub("-", "-".join(parts)).strip("-_.")
+        if not _SAFE_VARIANT_TAG_RE.fullmatch(clean):
+            return None
+        key = clean.lower()
+        if key in seen_lower:
+            return None
+        seen_lower.add(key)
+        labels[stem] = clean
+    return labels
+
+
+def group_by_quant(files: dict[str, int]) -> dict[str, dict[str, int]]:
+    """Group GGUF files by quantization tag, falling back to distinct model stems."""
+    tagged: dict[str, dict[str, int]] = {}
     for fname, size in files.items():
         tag = quant_tag(fname)
         if tag is None:
             continue
-        out[tag] = out.get(tag, 0) + size
-    return out
+        tagged.setdefault(tag, {})[fname] = size
+
+    if len(tagged) >= 2:
+        return tagged
+
+    if len(tagged) == 1:
+        only_group = next(iter(tagged.values()))
+        untagged_stems = {_file_stem(f) for f in files if f not in only_group}
+        if len({_file_stem(f) for f in only_group}) < 2 and len(untagged_stems) < 2:
+            return tagged
+
+    by_stem: dict[str, dict[str, int]] = {}
+    for fname, size in files.items():
+        by_stem.setdefault(_file_stem(fname), {})[fname] = size
+    if len(by_stem) < 2:
+        return tagged
+
+    labels = _stem_labels(list(by_stem.keys()))
+    if labels is None:
+        return tagged
+    return {labels[stem]: group for stem, group in by_stem.items()}
+
+
+def filter_by_quant(files: dict[str, int], quant: str) -> dict[str, int]:
+    """Filter files by exact quantization or variant tag match (case-insensitive)."""
+    q = quant.lower()
+    for tag, group in group_by_quant(files).items():
+        if tag.lower() == q:
+            return dict(group)
+    return {}
+
+
+def available_quants(files: dict[str, int]) -> dict[str, int]:
+    """Return {TAG: total_bytes} for each detectable quantization or variant in *files*.
+
+    When recognizable quantization tags distinguish the repository's variants,
+    files without a tag are skipped. Otherwise, when the repository contains
+    multiple distinct GGUF model stems (after stripping split-shard suffixes),
+    each stem's distinguishing label is returned. Insertion order is the order
+    in which each variant is first encountered.
+    """
+    return {tag: sum(group.values()) for tag, group in group_by_quant(files).items()}
 
 
 # Preferred mmproj variants, best first.
@@ -880,16 +983,11 @@ def _summarise_onnx_quants(files: list[str]) -> str:
 
 
 def _summarise_quants(files: list[str]) -> str:
-    """Extract unique quantization tags from filenames for display."""
-    quant_re = re.compile(r"(IQ\w+|Q\d+_\w+|F\d+|BF\d+)", re.IGNORECASE)
-    seen: dict[str, str] = {}
-    for f in files:
-        for m in quant_re.finditer(Path(f).name):
-            key = m.group(0).upper()
-            seen[key] = m.group(0)
-    if not seen:
+    """Extract unique quantization or variant tags from filenames for display."""
+    quants = available_quants(dict.fromkeys(files, 0))
+    if not quants:
         return ", ".join(sorted({Path(f).suffix for f in files}))
-    return ", ".join(sorted(seen.values()))
+    return ", ".join(sorted(quants))
 
 
 def _validate_relative_path(value: str) -> None:

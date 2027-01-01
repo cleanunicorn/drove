@@ -15,9 +15,8 @@ from drove.downloader import (
     DownloadPlan,
     FileStatus,
     available_onnx_quants,
-    available_quants,
-    filter_by_quant,
     filter_onnx_quant,
+    group_by_quant,
     infer_local_name,
     is_sharded,
 )
@@ -123,14 +122,17 @@ def build_candidates(
     """Preview equivalent plans; don't mutate the plan or touch the filesystem."""
     if plan.is_tts or plan.is_mlx:
         return []
-    variants = (
-        available_onnx_quants(plan.onnx_files) if plan.is_asr else available_quants(plan.files)
-    )
-    if len(variants) < 2:
+    gguf_groups: dict[str, dict[str, int]] = {}
+    if plan.is_asr:
+        tags = list(available_onnx_quants(plan.onnx_files))
+    else:
+        gguf_groups = group_by_quant(plan.files)
+        tags = list(gguf_groups)
+    if len(tags) < 2:
         return []
 
     candidates: list[QuantCandidate] = []
-    for tag in [*variants, ALL_VARIANTS]:
+    for tag in [*tags, ALL_VARIANTS]:
         candidate = copy(plan)
         quant: str | None = tag
         if tag == ALL_VARIANTS:
@@ -141,9 +143,7 @@ def build_candidates(
             quant = None
         else:
             candidate.files = (
-                filter_onnx_quant(plan.onnx_files, tag)
-                if plan.is_asr
-                else filter_by_quant(plan.files, tag)
+                filter_onnx_quant(plan.onnx_files, tag) if plan.is_asr else dict(gguf_groups[tag])
             )
             candidate.sharded = is_sharded(list(candidate.files))
             if name_override is None:
@@ -187,9 +187,10 @@ def recommended_tag(candidates: list[QuantCandidate], available: int | None) -> 
         for candidate in known
         if available is None or (candidate.weight_bytes or 0) <= available * 4 // 5
     ]
-    for candidate in fitting:
-        if candidate.tag in {"Q4_K_M", "int8"}:
-            return candidate.tag
+    for preferred in ("Q4_K_M", "UD-Q4_K_M", "int8"):
+        for candidate in fitting:
+            if candidate.tag == preferred:
+                return candidate.tag
     pool = fitting or known or variants
     return min(pool, key=lambda candidate: candidate.weight_bytes or 0).tag
 

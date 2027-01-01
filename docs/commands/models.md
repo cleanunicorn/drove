@@ -80,8 +80,11 @@ Retry with an explicit tag to skip the picker.
 If an ONNX repository has only tagged weights, specify a tag such as `:int8`.
 Otherwise the download fails before the picker opens.
 
-For unattended downloads, specify a tag such as `:Q4_K_M` or `:int8` and
-pass `--yes`. MLX and TTS repositories accept no quantization tag.
+For unattended downloads, specify a tag such as `:Q4_K_M`, `:2.6bpw` or `:int8`
+and pass `--yes`. When a GGUF repository holds multiple builds without standard
+quantization tags, Drove derives variant tags from the differing filenames so
+you can still pick one or pass `:TAG`. MLX and TTS repositories accept no
+quantization tag.
 See [Choosing a download variant](../models.md#choosing-a-download-variant)
 for how the picker estimates memory use.
 

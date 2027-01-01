@@ -253,12 +253,14 @@ def test_download_failures_keep_data_and_print_exact_retry(
 ):
     import shlex
 
-    plan = DownloadPlan("org/repo", {"a.gguf": 10, "z.gguf": 10}, "my-model", False)
+    shard1 = "model-00001-of-00002.gguf"
+    shard2 = "model-00002-of-00002.gguf"
+    plan = DownloadPlan("org/repo", {shard1: 10, shard2: 10}, "my-model", True)
     result = download_cli(plan, failure=failure, extra_args=("--name", "my-model"))
     assert result.exit_code == exit_code, result.output
     assert "Download complete" not in result.output
     assert "Traceback" not in result.output
-    assert (plan.destination(tmp_path) / "a.gguf").read_bytes() == b"x" * 10
+    assert (plan.destination(tmp_path) / shard1).read_bytes() == b"x" * 10
     assert (plan.destination(tmp_path) / "partial.incomplete").read_bytes() == b"partial"
     assert "where supported" in result.output
     retry_line = next(
@@ -274,11 +276,11 @@ def test_download_failures_keep_data_and_print_exact_retry(
         "--yes",
     ]
     if exit_code == 1:
-        assert "Download failed for z.gguf" in result.output
+        assert f"Download failed for {shard2}" in result.output
     # A second invocation reuses the first completed file and succeeds.
     result = download_cli(plan)
     assert result.exit_code == 0, result.output
-    assert "a.gguf (skipped)" in result.output
+    assert f"{shard1} (skipped)" in result.output
 
 
 def test_configuration_failure_is_not_reported_as_transfer_failure(download_cli, monkeypatch):

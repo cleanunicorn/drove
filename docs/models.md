@@ -89,8 +89,9 @@ and an advisory memory estimate. Unknown metadata is shown explicitly.
 The picker reserves 20% of available host RAM when estimating whether the
 weights and projector fit. On Apple Silicon it first caps available RAM at the
 Metal memory budget. Context size, KV cache, runtime overhead and GPU placement
-affect actual requirements. The picker prefers a fitting `Q4_K_M` (GGUF) or
-`int8` (ONNX), then the smallest known fitting variant.
+affect actual requirements. The picker prefers a fitting `Q4_K_M` (or
+`UD-Q4_K_M`) for GGUF or `int8` for ONNX, then the smallest known fitting
+variant.
 Oversized variants remain selectable. With no memory information, the picker
 shows that limitation instead of claiming a fit.
 

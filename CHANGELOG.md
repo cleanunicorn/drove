@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Made [`drove models download`](docs/commands/models.md#drove-models-download)
+  recognize bits-per-weight (`2.6bpw`, `3.5bpw`), Unsloth dynamic (`UD-*`),
+  `TQ*`, `MXFP*` and `FP*` quantization tags, and fall back to distinct model
+  stems when a GGUF repository holds multiple untagged builds, so multi-version
+  repositories open the variant picker and accept `:TAG` selection instead of
+  downloading every version together.
+
 ## v0.66.0 (2027-01-01)
 
 ### Added

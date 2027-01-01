@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.68.2 (2027-01-01)
+
 ### Fixed
 
 - Varied the coding prompt across repetitions within each [`drove tune --bench`](docs/commands/tune.md#how-trials-work)

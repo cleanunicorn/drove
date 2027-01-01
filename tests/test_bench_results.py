@@ -417,3 +417,37 @@ def test_apply_last_needs_a_model(host: Host) -> None:
     result = host.tune("--apply-last")
     assert result.exit_code == 1
     assert "requires a MODEL or --all" in _text(result)
+
+
+def test_stuck_server_ends_tune_all_and_keeps_finished_results(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drove.bench import ServerStuckError
+    from drove.cli import doctor
+
+    host.add_model("second")
+    host.add_model("third")
+    measure = doctor.benchmark_model_settings
+    started: list[str] = []
+
+    def benchmark(**kwargs: Any) -> BenchReport:
+        started.append(kwargs["model_name"])
+        if len(started) == 2:
+            raise ServerStuckError(4321)
+        return measure(**kwargs)
+
+    monkeypatch.setattr(doctor, "benchmark_model_settings", benchmark)
+    report = host.root / "report.json"
+    before = {name: host.sidecar(name).read_bytes() for name in ("qwen", "second", "third")}
+    result = host.tune("--all", *_BENCH, "--apply", "--bench-output", str(report))
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "PID 4321) did not exit after it was killed. No settings written." in _text(result)
+    # A third model would compete with the stuck server for memory.
+    assert len(started) == 2
+    finished, _stuck = started
+    for name, sidecar in before.items():
+        assert host.result(name).exists() == (name == finished)
+        assert (host.sidecar(name).read_bytes() != sidecar) == (name == finished)
+    assert [m["model_name"] for m in json.loads(report.read_text())["models"]] == [finished]

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped [`drove tune --bench`](docs/commands/tune.md#how-trials-work) from
+  crashing with `TimeoutExpired` when a large model's `llama-server` needed more
+  than five seconds to exit after being killed. Drove now waits up to 60 seconds.
+  If the server is still running, the benchmark ends with an error that names
+  the process.
+
 ## v0.67.1 (2027-01-01)
 
 ### Fixed

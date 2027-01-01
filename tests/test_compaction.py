@@ -205,28 +205,34 @@ def test_drop_tool_outputs_works_inside_one_long_turn():
     assert len(result.archived) == 2
 
 
-async def test_request_payload_joins_summary_and_strips_local_keys():
-    seen: list[dict] = []
+def _stream(handle, messages=None, **options):
+    return stream_chat_events(
+        base_url="http://x",
+        model="m",
+        messages=[{"role": "user", "content": "hi"}] if messages is None else messages,
+        client_factory=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handle), **kw),
+        **options,
+    )
 
+
+async def _record_request(messages, seen, *, tools=True):
     def handle(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
         return httpx.Response(200, text="data: [DONE]\n\n")
 
-    real = httpx.AsyncClient
+    async for _ in _stream(handle, messages, tools=tools):
+        pass
+
+
+async def test_request_payload_joins_summary_and_strips_local_keys():
     messages = [
         {"role": "system", "content": "be brief", "summary": "gist"},
         {"role": "user", "content": "hi", "restated": True},
         {"role": "assistant", "content": "ok", "tool_runs": [{"duration_ms": 120}]},
     ]
+    seen: list[dict] = []
     for tools in (True, False):
-        async for _ in stream_chat_events(
-            base_url="http://x",
-            model="m",
-            messages=messages,
-            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
-            tools=tools,
-        ):
-            pass
+        await _record_request(messages, seen, tools=tools)
     with_tools, without_tools = seen
     assert with_tools["messages"][0] == {
         "role": "system",
@@ -275,13 +281,6 @@ def test_outgoing_message_keeps_valid_tool_calls_untouched():
 
 
 async def test_request_payload_repairs_a_malformed_earlier_tool_call():
-    seen: list[dict] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        seen.append(json.loads(request.content))
-        return httpx.Response(200, text="data: [DONE]\n\n")
-
-    real = httpx.AsyncClient
     messages = [
         {"role": "user", "content": "fetch the chunks"},
         {"role": "assistant", "content": "", "tool_calls": [call("c1", BROKEN_ARGUMENTS)]},
@@ -292,13 +291,8 @@ async def test_request_payload_repairs_a_malformed_earlier_tool_call():
         },
         {"role": "user", "content": "try again"},
     ]
-    async for _ in stream_chat_events(
-        base_url="http://x",
-        model="m",
-        messages=messages,
-        client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
-    ):
-        pass
+    seen: list[dict] = []
+    await _record_request(messages, seen)
     (payload,) = seen
     for message in payload["messages"]:
         for tool_call in message.get("tool_calls", []):
@@ -478,39 +472,25 @@ def test_worth_summarising_needs_a_quarter_of_the_text():
     ],
 )
 async def test_context_overflow_is_its_own_error(body):
-    real = httpx.AsyncClient
-
     def handle(request: httpx.Request) -> httpx.Response:
         if isinstance(body, str):
             return httpx.Response(400, text=body)
         return httpx.Response(400, json=body)
 
     with pytest.raises(ContextOverflowError, match="HTTP 400"):
-        async for _ in stream_chat_events(
-            base_url="http://x",
-            model="m",
-            messages=[{"role": "user", "content": "hi"}],
-            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
-        ):
+        async for _ in _stream(handle):
             pass
 
 
 @pytest.mark.parametrize("plain_text", [False, True])
 async def test_other_http_errors_are_not_context_overflow(plain_text):
-    real = httpx.AsyncClient
-
     def handle(request: httpx.Request) -> httpx.Response:
         if plain_text:
             return httpx.Response(400, text="bad request")
         return httpx.Response(400, json={"error": {"message": "bad request"}})
 
     with pytest.raises(RuntimeError) as raised:
-        async for _ in stream_chat_events(
-            base_url="http://x",
-            model="m",
-            messages=[{"role": "user", "content": "hi"}],
-            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
-        ):
+        async for _ in _stream(handle):
             pass
     assert not isinstance(raised.value, ContextOverflowError)
 
@@ -532,18 +512,11 @@ async def test_other_http_errors_are_not_context_overflow(plain_text):
     ],
 )
 async def test_context_overflow_inside_the_stream_is_raised(line):
-    real = httpx.AsyncClient
-
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=f"{line}\n\ndata: [DONE]\n\n")
 
     with pytest.raises(ContextOverflowError):
-        async for _ in stream_chat_events(
-            base_url="http://x",
-            model="m",
-            messages=[{"role": "user", "content": "hi"}],
-            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
-        ):
+        async for _ in _stream(handle):
             pass
 
 
@@ -565,15 +538,12 @@ async def test_done_after_stream_failure_rejects_pending_tools(failure, report_c
     call = {"index": 0, "id": "a", "function": {"name": "list_files", "arguments": "{}"}}
     chunk = {"choices": [{"delta": {"tool_calls": [call]}}]}
     body = f"data: {json.dumps(chunk)}\n\n{failure}\n\ndata: [DONE]\n\n"
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
     events = []
     with pytest.raises(RuntimeError) as raised:
-        async for event in stream_chat_events(
-            base_url="http://x",
-            model="m",
+        async for event in _stream(
+            lambda request: httpx.Response(200, text=body),
             messages=[],
             report_completion=report_completion,
-            client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
         ):
             events.append(event["kind"])
     assert not isinstance(raised.value, ContextOverflowError)
@@ -584,15 +554,10 @@ async def test_clean_tool_finish_is_valid_with_completion_reporting():
     call = {"index": 0, "id": "a", "function": {"name": "list_files", "arguments": "{}"}}
     chunk = {"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}
     body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
     events = [
         event["kind"]
-        async for event in stream_chat_events(
-            base_url="http://x",
-            model="m",
-            messages=[],
-            report_completion=True,
-            client_factory=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+        async for event in _stream(
+            lambda request: httpx.Response(200, text=body), messages=[], report_completion=True
         )
     ]
     assert events == ["tool_call"]
@@ -607,21 +572,12 @@ async def test_clean_tool_finish_is_valid_with_completion_reporting():
     ],
 )
 async def test_content_mentioning_errors_is_not_an_overflow(text):
-    real = httpx.AsyncClient
     chunk = {"choices": [{"delta": {"content": text}}]}
 
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
 
-    events = [
-        e
-        async for e in stream_chat_events(
-            base_url="http://x",
-            model="m",
-            messages=[{"role": "user", "content": "hi"}],
-            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
-        )
-    ]
+    events = [e async for e in _stream(handle)]
     assert events == [{"kind": "content", "chunk": text}]
 
 
@@ -639,13 +595,6 @@ def test_summary_share_counts_an_existing_summary_once_and_ignores_tool_clocks()
 
 
 async def test_active_turn_thinking_maps_to_reasoning_content_and_prior_turns_strip_it():
-    seen: list[dict] = []
-    real = httpx.AsyncClient
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        seen.append(json.loads(request.content))
-        return httpx.Response(200, text="data: [DONE]\n\n")
-
     messages = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "first"},
@@ -659,13 +608,8 @@ async def test_active_turn_thinking_maps_to_reasoning_content_and_prior_turns_st
         },
         {"role": "tool", "tool_call_id": "c1", "content": "def foo(): pass"},
     ]
-    async for _ in stream_chat_events(
-        base_url="http://x",
-        model="m",
-        messages=messages,
-        client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
-    ):
-        pass
+    seen: list[dict] = []
+    await _record_request(messages, seen)
 
     sent = seen[0]["messages"]
     assert "thinking" not in sent[2]
@@ -679,7 +623,6 @@ async def test_active_turn_thinking_maps_to_reasoning_content_and_prior_turns_st
 
 
 async def test_stream_accepts_both_reasoning_content_and_reasoning_deltas():
-    real = httpx.AsyncClient
     body = (
         'data: {"choices":[{"delta":{"reasoning_content":"part1 "}}]}\n\n'
         'data: {"choices":[{"delta":{"reasoning":"part2"}}]}\n\n'
@@ -690,15 +633,7 @@ async def test_stream_accepts_both_reasoning_content_and_reasoning_deltas():
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=body)
 
-    events = [
-        e
-        async for e in stream_chat_events(
-            base_url="http://x",
-            model="m",
-            messages=[{"role": "user", "content": "hi"}],
-            client_factory=lambda **kw: real(transport=httpx.MockTransport(handle), **kw),
-        )
-    ]
+    events = [e async for e in _stream(handle)]
     assert events == [
         {"kind": "thinking", "chunk": "part1 "},
         {"kind": "thinking", "chunk": "part2"},

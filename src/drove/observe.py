@@ -104,44 +104,38 @@ def _assemble_response(raw: str) -> str:
         stripped = line.strip()
         if not stripped.startswith("data: ") or stripped == "data: [DONE]":
             continue
-        try:
-            obj = json.loads(stripped[6:])
-            if not isinstance(obj, dict):
-                continue
-            has_sse = True
-
-            if not model and obj.get("model"):
-                model = obj["model"]
-            if obj.get("usage"):
-                usage = obj["usage"]
-
-            for choice in obj.get("choices", []):
-                delta = choice.get("delta", {})
-                if delta.get("content"):
-                    content_parts.append(delta["content"])
-                if delta.get("reasoning_content"):
-                    reasoning_parts.append(delta["reasoning_content"])
-
-                # Accumulate tool call chunks by index
-                for tc in delta.get("tool_calls", []):
-                    idx = tc.get("index", 0)
-                    if idx not in tool_calls:
-                        tool_calls[idx] = {"id": "", "name": "", "arguments": ""}
-                    if tc.get("id"):
-                        tool_calls[idx]["id"] = tc["id"]
-                    func = tc.get("function", {})
-                    if func.get("name"):
-                        tool_calls[idx]["name"] = func["name"]
-                    if func.get("arguments"):
-                        tool_calls[idx]["arguments"] += func["arguments"]
-        except json.JSONDecodeError, ValueError:
+        obj = _try_parse_json(stripped[6:])
+        if not isinstance(obj, dict):
             continue
+        has_sse = True
+
+        if not model and obj.get("model"):
+            model = obj["model"]
+        if obj.get("usage"):
+            usage = obj["usage"]
+
+        for choice in obj.get("choices", []):
+            delta = choice.get("delta", {})
+            if delta.get("content"):
+                content_parts.append(delta["content"])
+            if delta.get("reasoning_content"):
+                reasoning_parts.append(delta["reasoning_content"])
+
+            # Accumulate tool call chunks by index
+            for tc in delta.get("tool_calls", []):
+                idx = tc.get("index", 0)
+                call = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if tc.get("id"):
+                    call["id"] = tc["id"]
+                func = tc.get("function", {})
+                if func.get("name"):
+                    call["name"] = func["name"]
+                if func.get("arguments"):
+                    call["arguments"] += func["arguments"]
 
     if not has_sse:
-        # Not SSE and not valid JSON — return as-is
         return raw
 
-    # Build assembled output
     assembled: dict[str, Any] = {}
     if model:
         assembled["model"] = model

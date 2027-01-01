@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added [`drove server unload`](docs/commands/server.md#drove-server-unload)
+  (and `drove serve unload`) along with `POST /unload` to release loaded models
+  from memory on demand without stopping the server, with `--force` to stop
+  busy or starting models.
+
 ## v0.65.1 (2026-12-31)
 
 ### Added

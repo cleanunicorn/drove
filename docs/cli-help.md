@@ -486,6 +486,23 @@ Use --watch to continuously refresh. Examples:
                    platform timeout (default 2).
 ```
 
+## [`drove server unload`](./commands/server.md#drove-server-unload)
+
+```text
+Unload loaded model(s) from memory without stopping the server.
+
+Examples:
+
+    drove server unload              # unload all idle loaded models
+    drove server unload qwen         # unload one loaded model
+    drove server unload --force      # unload even with active requests
+
+[MODEL]         Model to unload (omit to unload all loaded models).
+--host TEXT     drove host (overrides config).
+--port INTEGER  drove port (overrides config).
+-f, --force     Unload even if the model has active requests or is still starting.
+```
+
 ## [`drove sessions`](./commands/sessions.md)
 
 ```text

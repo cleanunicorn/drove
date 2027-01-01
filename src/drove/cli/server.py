@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -16,9 +17,22 @@ from rich.console import Console
 from rich.text import Text
 from typer.core import TyperCommand
 
+from drove.chat_http import chat_http_options
 from drove.cli.logo import banner, render_banner
-from drove.cli.output import console, error, fields, heading, hint, info, section, table, warning
+from drove.cli.output import (
+    console,
+    error,
+    fields,
+    heading,
+    hint,
+    info,
+    section,
+    success,
+    table,
+    warning,
+)
 from drove.logo import choose_style
+from drove.model_store import validate_model_name
 from drove.runtimes import diagnostic_binary
 
 server_app = typer.Typer(
@@ -96,6 +110,12 @@ def _server_default(
     except (ProxyBinaryError, RuntimeError) as e:
         error(str(e))
         raise typer.Exit(code=1) from e
+
+
+def _complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
+    from drove.cli.models import complete_model_name
+
+    return complete_model_name(ctx, incomplete)
 
 
 def _base_url(ctx: typer.Context, host: str | None, port: int | None) -> str:
@@ -211,6 +231,165 @@ def status(
             pass
     else:
         _print_status(base, verbose=verbose)
+
+
+@server_app.command()
+def unload(
+    ctx: typer.Context,
+    model: Annotated[
+        str | None,
+        typer.Argument(
+            help="Model to unload (omit to unload all loaded models).",
+            autocompletion=_complete_model_name,
+        ),
+    ] = None,
+    host: Annotated[str | None, typer.Option(help="drove host (overrides config).")] = None,
+    port: Annotated[int | None, typer.Option(help="drove port (overrides config).")] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            "-f",
+            help="Unload even if the model has active requests or is still starting.",
+        ),
+    ] = False,
+) -> None:
+    """Unload loaded model(s) from memory without stopping the server.
+
+    Examples:
+
+        drove server unload              # unload all idle loaded models
+        drove server unload qwen         # unload one loaded model
+        drove server unload --force      # unload even with active requests
+    """
+    if model is not None:
+        try:
+            model = validate_model_name(model)
+        except ValueError as exc:
+            error(str(exc), next_step="Check loaded models: drove server status")
+            raise typer.Exit(1) from None
+
+    base = _base_url(ctx, host, port)
+    payload: dict[str, object] = {}
+    if model is not None:
+        payload["model"] = model
+    if force:
+        payload["force"] = True
+
+    import httpx
+
+    timeout = httpx.Timeout(connect=5.0, read=None, write=5.0, pool=5.0)
+    try:
+        resp = httpx.post(
+            f"{base}/unload",
+            json=payload,
+            timeout=timeout,
+            **chat_http_options(base),
+        )
+    except httpx.ConnectError:
+        warning("Server is not running.", next_step="Start the server: drove server")
+        raise typer.Exit(1) from None
+    except httpx.HTTPError as e:
+        error(
+            f"Failed to connect: {e}",
+            next_step="Check drove server status and the endpoint URL.",
+        )
+        raise typer.Exit(1) from None
+
+    data: dict[str, object] | None = None
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            data = parsed
+    except ValueError:
+        data = None
+
+    if resp.status_code == 409:
+        unloaded = _str_list(data.get("unloaded")) if data else []
+        busy = _str_list(data.get("busy")) if data else []
+        detail = _detail(data)
+        if unloaded:
+            success(f"Unloaded: {', '.join(unloaded)}")
+        force_cmd = _unload_force_command(
+            config_file=ctx.obj.get("config_file"), model=model, host=host, port=port
+        )
+        if len(busy) == 1:
+            msg = f"Model '{busy[0]}' is busy and was not unloaded."
+        elif busy:
+            msg = f"Busy models were not unloaded: {', '.join(busy)}"
+        else:
+            msg = detail or "Model is busy and was not unloaded."
+        error(msg, next_step=f"Wait for active requests to finish, or run:\n  {force_cmd}")
+        raise typer.Exit(1)
+
+    if resp.status_code in (404, 405):
+        error(
+            f"Server at {base} does not support unloading models (HTTP {resp.status_code}).",
+            next_step="Restart the server after updating drove, or check the endpoint URL.",
+        )
+        raise typer.Exit(1)
+
+    if resp.status_code >= 400:
+        detail = _detail(data)
+        error(
+            f"Failed to unload: {detail or f'HTTP {resp.status_code}'}",
+            next_step="Check drove server status and the endpoint URL.",
+        )
+        raise typer.Exit(1)
+
+    if (
+        data is None
+        or not isinstance(data.get("unloaded"), list)
+        or not isinstance(data.get("not_loaded"), list)
+    ):
+        error(
+            "Server returned an unexpected response to /unload.",
+            next_step="Check drove server status and the endpoint URL.",
+        )
+        raise typer.Exit(1)
+
+    unloaded = _str_list(data.get("unloaded"))
+    not_loaded = _str_list(data.get("not_loaded"))
+    if unloaded:
+        success(f"Unloaded: {', '.join(unloaded)}")
+    elif not_loaded:
+        info(f"Model '{not_loaded[0]}' is not loaded.")
+    else:
+        info("No models are loaded.")
+
+
+def _detail(data: dict[str, object] | None) -> str | None:
+    if data is None:
+        return None
+    raw = data.get("detail")
+    return raw if isinstance(raw, str) else None
+
+
+def _str_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _unload_force_command(
+    *,
+    config_file: Path | None,
+    model: str | None,
+    host: str | None,
+    port: int | None,
+) -> str:
+    parts = ["drove"]
+    if config_file is not None:
+        parts.extend(["--config", str(config_file)])
+    parts.extend(["server", "unload"])
+    if model is not None:
+        parts.append(model)
+    if host is not None:
+        parts.extend(["--host", host])
+    if port is not None:
+        parts.extend(["--port", str(port)])
+    parts.append("--force")
+    return shlex.join(parts)
 
 
 def _print_status(

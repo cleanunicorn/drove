@@ -124,12 +124,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method == http.MethodGet {
-		switch r.URL.Path {
-		case "/health", "/status", "/v1/models":
+	switch r.URL.Path {
+	case "/health", "/status", "/v1/models":
+		if r.Method == http.MethodGet {
 			h.control.ForwardControl(w, r)
 			return
 		}
+	case "/unload":
+		if r.Method == http.MethodPost {
+			h.control.ForwardControl(w, r)
+			return
+		}
+		w.Header().Set("Allow", "POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed; use POST /unload.")
+		return
 	}
 
 	h.forward(w, r)

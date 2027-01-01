@@ -2,8 +2,10 @@
 
 [Docs](../README.md) / [CLI reference](../cli.md) / Server
 
-Run the OpenAI-compatible proxy or [check a running server](#drove-server-status).
-`drove serve` is an alias for `drove server`, including `drove serve status`.
+Run the OpenAI-compatible proxy, [check a running server](#drove-server-status),
+or [unload models from memory](#drove-server-unload).
+`drove serve` is an alias for `drove server`, including `drove serve status`
+and `drove serve unload`.
 
 ## `drove serve`
 
@@ -99,3 +101,34 @@ connections from other machines.
 
 For JSON metrics use [the HTTP API](../api.md). To inspect individual
 requests, enable [`drove observe`](./observe.md).
+
+## `drove server unload`
+
+```text
+drove server unload [MODEL] [--host HOST] [--port PORT] [--force]
+```
+
+Unload loaded models from memory while leaving the server running. Omit
+`MODEL` to unload all loaded models, or pass a model name to unload only that
+model. `drove serve unload` is an alias.
+
+```bash
+drove server unload
+drove server unload qwen
+drove server unload qwen --force
+drove server unload --host 127.0.0.1 --port 8080
+```
+
+| Option | Effect |
+| --- | --- |
+| `--host HOST`, `--port PORT` | Select the server to query. Put these **after** `unload`. Defaults come from the config, with `0.0.0.0` mapped to `127.0.0.1` for the connection. |
+| `-f`, `--force` | Unload even if a model has active requests or is still starting. |
+
+- Idle models save their [prompt cache](../configuration.md#prompt-cache)
+  before stopping, when enabled, and reload automatically on the next request.
+- Without `--force`, models with active requests or still starting are left
+  running and the command exits with status 1, printing the `--force` command.
+  Forced stops of busy models skip saving the prompt cache.
+- Unloading when no models are loaded, or naming a model that is not loaded,
+  succeeds without starting any backend. For scripts, this command calls
+  [`POST /unload`](../api.md#routes).

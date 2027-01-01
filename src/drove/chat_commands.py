@@ -9,8 +9,8 @@ from drove.config import ReasoningEffort
 from drove.project_context import ProjectContext
 
 EFFORTS: tuple[ReasoningEffort, ...] = ("low", "medium", "high")
-PLAN_GLYPHS = {"completed": "✓", "in_progress": "▸", "pending": "○"}
-PLAN_USAGE = (
+_PLAN_GLYPHS = {"completed": "✓", "in_progress": "▸", "pending": "○"}
+_PLAN_USAGE = (
     "Use /plan to view the current plan, or /plan on or /plan off for read-only planning mode."
 )
 
@@ -64,7 +64,7 @@ ALIASES = {
 }
 
 
-def plan_mode_note(enabled: bool) -> str:
+def _plan_mode_note(enabled: bool) -> str:
     if enabled:
         return (
             "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
@@ -73,7 +73,7 @@ def plan_mode_note(enabled: bool) -> str:
     return "Plan mode is off. Edits and shell commands follow normal tool permissions."
 
 
-def split_command(text: str) -> tuple[str, str]:
+def _split_command(text: str) -> tuple[str, str]:
     """Split nonempty command text, keeping argument case and internal spacing."""
     parts = text.split(None, 1)
     return parts[0].lower(), parts[1].strip() if len(parts) > 1 else ""

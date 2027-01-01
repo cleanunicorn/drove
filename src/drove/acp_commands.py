@@ -6,17 +6,17 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from drove.chat_commands import (
+    _PLAN_GLYPHS,
+    _PLAN_USAGE,
     EFFORTS,
-    PLAN_GLYPHS,
-    PLAN_USAGE,
     _format_threshold,
     _parse_auto_compact_arg,
+    _plan_mode_note,
+    _split_command,
     custom_entries,
     custom_message,
-    plan_mode_note,
     reasoning_options,
     resolve_alias,
-    split_command,
 )
 from drove.chat_extensions import Skill, one_line, valid_name
 from drove.config import (
@@ -224,11 +224,11 @@ class SlashCommands:
         if name == "plan":
             token = arg.lower()
             if token not in ("", "on", "off"):
-                return PLAN_USAGE
+                return _PLAN_USAGE
             if not token:
                 return self._plan_text()
             self.agent.plan_mode = token == "on"
-            return plan_mode_note(self.agent.plan_mode)
+            return _plan_mode_note(self.agent.plan_mode)
         if name == "save":
             self.agent.save()
             return f"Saved session {self.chat.id}."
@@ -279,7 +279,7 @@ class SlashCommands:
         done = sum(1 for item in plan if item.status == "completed")
         lines = [f"Plan ({done}/{len(plan)} completed):", mode, ""]
         for index, item in enumerate(plan, start=1):
-            lines.append(f"{PLAN_GLYPHS.get(item.status, '○')} {index}. {item.content}")
+            lines.append(f"{_PLAN_GLYPHS.get(item.status, '○')} {index}. {item.content}")
         return "\n".join(lines)
 
     async def dispatch(self, text: str) -> str | None:
@@ -296,7 +296,7 @@ class SlashCommands:
             _BUILTINS
         ):
             stripped = resolved
-        key, arg = split_command(stripped)
+        key, arg = _split_command(stripped)
         name = key[1:]
         if name in _BUILTINS:
             try:

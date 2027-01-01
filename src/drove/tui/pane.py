@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from rich.cells import cell_len, chop_cells
 
-from drove.chat_commands import PLAN_GLYPHS, _format_threshold
+from drove.chat_commands import _PLAN_GLYPHS, _format_threshold
 from drove.compaction import threshold_tokens
 from drove.sessions import PlanItem, ToolStats
 
@@ -238,7 +238,7 @@ class PaneState:
         rows: list[str] = []
         max_text = max(1, PANE_TEXT_CELLS - 2)
         for item in self.plan:
-            glyph = PLAN_GLYPHS.get(item.status, "○")
+            glyph = _PLAN_GLYPHS.get(item.status, "○")
             wrapped = _wrap_cells(" ".join(item.content.split()), max_text)
             rows.append(f"{glyph} {wrapped[0]}")
             for cont in wrapped[1:]:

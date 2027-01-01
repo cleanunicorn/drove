@@ -19,20 +19,20 @@ from typing import Any, NamedTuple, Protocol, get_args
 import httpx
 
 from drove.chat_commands import (
+    _PLAN_GLYPHS,
+    _PLAN_USAGE,
     COMMANDS,
     EFFORTS,
-    PLAN_GLYPHS,
-    PLAN_USAGE,
     _format_threshold,
     _parse_auto_compact_arg,
+    _plan_mode_note,
+    _split_command,
     aliases_for,
     candidates,
     custom_entries,
     custom_message,
-    plan_mode_note,
     reasoning_options,
     resolve_alias,
-    split_command,
 )
 from drove.chat_extensions import CustomCommand, Skill, one_line
 from drove.chat_images import (
@@ -1102,7 +1102,7 @@ class ChatApp:
         if cmd == "/pane" and arg not in {"", "on", "off"}:
             return "Use /pane to toggle the side pane, or /pane on or /pane off."
         if cmd == "/plan" and arg.lower() not in {"", "on", "off"}:
-            return PLAN_USAGE
+            return _PLAN_USAGE
         if cmd == "/diff" and arg not in {"", "all"}:
             return "Use /diff for changes since your last message, or /diff all for the session."
         if cmd == "/rename":
@@ -1119,7 +1119,7 @@ class ChatApp:
         return None
 
     async def _dispatch_command(self, text: str) -> None:
-        cmd, arg = split_command(self._resolve_alias(text))
+        cmd, arg = _split_command(self._resolve_alias(text))
         if error := self._typed_command_error(text, cmd, arg):
             await self._show_note(error)
             return
@@ -1203,7 +1203,7 @@ class ChatApp:
                 self._learn_hint("plan-mode")
             self._plan_mode = token == "on"
             self._update_status()
-            await self._show_note(plan_mode_note(self._plan_mode))
+            await self._show_note(_plan_mode_note(self._plan_mode))
         elif cmd == "/tips":
             self._tips = Tips(enabled=arg != "off")
             self._save_hint_progress()
@@ -1970,7 +1970,7 @@ class ChatApp:
         elif text.startswith("/"):
             entries = self._custom_entries()
             text = resolve_alias(text, entries)
-            cmd, arg = split_command(text)
+            cmd, arg = _split_command(text)
             entry = entries.get(cmd)
             if entry is None:
                 if error := self._typed_command_error(typed, cmd, arg):
@@ -3833,7 +3833,7 @@ class ChatApp:
         indent = " " * (num_width + 4)
         rows: list[str] = [bar, summary, mode_line, ""]
         for index, item in enumerate(plan, start=1):
-            glyph = PLAN_GLYPHS.get(item.status, "○")
+            glyph = _PLAN_GLYPHS.get(item.status, "○")
             num = f"{index:>{num_width}}. "
             item_lines = item.content.splitlines() or [""]
             rendered = f"{glyph} {num}{item_lines[0]}"

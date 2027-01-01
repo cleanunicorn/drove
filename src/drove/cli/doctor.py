@@ -118,16 +118,16 @@ def _llama_default_reasons(hw: HardwareProfile) -> dict[str, str]:
     )
     return {
         "n_gpu_layers": f"Offload layers to {gpu_label}",
-        "flash_attn": "Enable Flash Attention for faster prefill & lower KV bandwidth",
-        "cache_reuse": "Shift & reuse KV blocks when agents edit mid-conversation",
-        "cache_ram": "Keep multiple long-context prompt caches warm in host CPU RAM",
-        "batch_size": "Larger GPU prefill batch throughput",
-        "ubatch_size": "Larger GPU physical micro-batch size",
         "threads": (
             "Match the worker count to detected performance cores"
             if hw.is_apple_silicon
             else "Match the worker count to detected physical or performance cores"
         ),
+        "flash_attn": "Enable Flash Attention for faster prefill & lower KV bandwidth",
+        "cache_reuse": "Shift & reuse KV blocks when agents edit mid-conversation",
+        "cache_ram": "Keep multiple long-context prompt caches warm in host CPU RAM",
+        "batch_size": "Larger GPU prefill batch throughput",
+        "ubatch_size": "Larger GPU physical micro-batch size",
         "no_warmup": "Skip redundant startup forward pass",
     }
 
@@ -180,35 +180,19 @@ def _flatten_recommendations(
         )
 
     llama = dict(overrides.get("llama_server") or {})
-    reasons = _llama_default_reasons(hw)
-    for key in (
-        "n_gpu_layers",
-        "threads",
-        "flash_attn",
-        "cache_reuse",
-        "cache_ram",
-        "batch_size",
-        "ubatch_size",
-        "no_warmup",
-    ):
+    for key, reason in _llama_default_reasons(hw).items():
         if key in llama:
-            rows.append((f"llama_server.{key}", llama[key], reasons[key]))
+            rows.append((f"llama_server.{key}", llama[key], reason))
 
     if kv_quant:
-        rows.append(
-            (
-                "llama_server.cache_type_k",
-                "q8_0",
-                "Halve K-cache memory bandwidth with near-lossless 8-bit KV",
+        for cache in ("k", "v"):
+            rows.append(
+                (
+                    f"llama_server.cache_type_{cache}",
+                    "q8_0",
+                    f"Halve {cache.upper()}-cache memory bandwidth with near-lossless 8-bit KV",
+                )
             )
-        )
-        rows.append(
-            (
-                "llama_server.cache_type_v",
-                "q8_0",
-                "Halve V-cache memory bandwidth with near-lossless 8-bit KV",
-            )
-        )
     return rows
 
 

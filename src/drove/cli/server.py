@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ipaddress
 import math
-import shlex
 import shutil
 import time
 from pathlib import Path
@@ -19,6 +18,7 @@ from typer.core import TyperCommand
 
 from drove.chat_http import chat_http_options
 from drove.cli.logo import banner, render_banner
+from drove.cli.main import _base_url, _complete_model_name, _drove_command, _server_args
 from drove.cli.output import (
     console,
     error,
@@ -110,19 +110,6 @@ def _server_default(
     except (ProxyBinaryError, RuntimeError) as e:
         error(str(e))
         raise typer.Exit(code=1) from e
-
-
-def _complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
-    from drove.cli.models import complete_model_name
-
-    return complete_model_name(ctx, incomplete)
-
-
-def _base_url(ctx: typer.Context, host: str | None, port: int | None) -> str:
-    """Build the base URL for the running drove server."""
-    config = ctx.obj["config"]
-    base = f"http://{host or config.listen_host}:{port or config.listen_port}"
-    return base.replace("//0.0.0.0:", "//127.0.0.1:")
 
 
 def _exposure_note(listen: str) -> str | None:
@@ -310,8 +297,14 @@ def unload(
         detail = _detail(data)
         if unloaded:
             success(f"Unloaded: {', '.join(unloaded)}")
-        force_cmd = _unload_force_command(
-            config_file=ctx.obj.get("config_file"), model=model, host=host, port=port
+        targets = [model] if model is not None else []
+        force_cmd = _drove_command(
+            ctx.obj.get("config_file"),
+            "server",
+            "unload",
+            *targets,
+            *_server_args(host, port),
+            "--force",
         )
         if len(busy) == 1:
             msg = f"Model '{busy[0]}' is busy and was not unloaded."
@@ -369,27 +362,6 @@ def _str_list(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
     return [item for item in value if isinstance(item, str)]
-
-
-def _unload_force_command(
-    *,
-    config_file: Path | None,
-    model: str | None,
-    host: str | None,
-    port: int | None,
-) -> str:
-    parts = ["drove"]
-    if config_file is not None:
-        parts.extend(["--config", str(config_file)])
-    parts.extend(["server", "unload"])
-    if model is not None:
-        parts.append(model)
-    if host is not None:
-        parts.extend(["--host", host])
-    if port is not None:
-        parts.extend(["--port", str(port)])
-    parts.append("--force")
-    return shlex.join(parts)
 
 
 def _print_status(

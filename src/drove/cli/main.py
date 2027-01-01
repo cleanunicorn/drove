@@ -76,6 +76,29 @@ def _complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
     return complete_model_name(ctx, incomplete)
 
 
+def _base_url(ctx: typer.Context, host: str | None, port: int | None) -> str:
+    """Build the base URL for the running drove server."""
+    config = ctx.obj["config"]
+    base = f"http://{host or config.listen_host}:{port or config.listen_port}"
+    return base.replace("//0.0.0.0:", "//127.0.0.1:")
+
+
+def _drove_command(config_path: Path | None, *arguments: str) -> str:
+    args = ["drove"]
+    if config_path is not None:
+        args.extend(["--config", str(config_path)])
+    return shlex.join([*args, *arguments])
+
+
+def _server_args(host: str | None, port: int | None) -> list[str]:
+    args = []
+    if host is not None:
+        args.extend(["--host", host])
+    if port is not None:
+        args.extend(["--port", str(port)])
+    return args
+
+
 class _RootGroup(TyperGroup):
     def list_commands(self, ctx: click.Context) -> list[str]:
         return sorted({*super().list_commands(ctx), *_LAZY_SUBCOMMANDS})
@@ -422,29 +445,6 @@ def _resolve_resume_by_id(
         raise typer.Exit(1) from None
 
 
-def _chat_resume_command(
-    session_id: str,
-    *,
-    config_file: Path | None = None,
-    host: str | None = None,
-    port: int | None = None,
-    endpoint: str | None = None,
-) -> str:
-    """Build the shell command that reopens *session_id* at the same endpoint."""
-    parts = ["drove"]
-    if config_file is not None:
-        parts.extend(["--config", str(config_file)])
-    parts.extend(["chat", "--resume", session_id])
-    if endpoint is not None:
-        parts.extend(["--endpoint", endpoint])
-    else:
-        if host is not None:
-            parts.extend(["--host", host])
-        if port is not None:
-            parts.extend(["--port", str(port)])
-    return shlex.join(parts)
-
-
 def _print_resume_command(command: str) -> None:
     """Print the resume command after leaving the interactive chat screen."""
     from rich.text import Text
@@ -599,8 +599,7 @@ def chat(
         if base_url.endswith("/v1"):
             base_url = base_url[:-3]
     else:
-        base_url = f"http://{host or config.listen_host}:{port or config.listen_port}"
-        base_url = base_url.replace("//0.0.0.0:", "//127.0.0.1:")
+        base_url = _base_url(ctx, host, port)
 
     try:
         endpoint_identity = session_endpoint(base_url)
@@ -742,25 +741,18 @@ def chat(
                 ),
             )
             raise typer.Exit(1) from None
-    resume_command = (
-        _chat_resume_command(
-            tui.session.id,
-            config_file=ctx.obj.get("config_file"),
-            host=host,
-            port=port,
-            endpoint=endpoint_identity if endpoint else None,
+    resume_command = None
+    if session_exists(config.sessions_dir, tui.session):
+        address = ["--endpoint", endpoint_identity] if endpoint else _server_args(host, port)
+        resume_command = _drove_command(
+            ctx.obj.get("config_file"), "chat", "--resume", tui.session.id, *address
         )
-        if session_exists(config.sessions_dir, tui.session)
-        else None
-    )
-    if tui.upgrade_requested is True:
-        try:
+    try:
+        if tui.upgrade_requested is True:
             upgrade()
-        finally:
-            if resume_command is not None:
-                _print_resume_command(resume_command)
-    elif resume_command is not None:
-        _print_resume_command(resume_command)
+    finally:
+        if resume_command is not None:
+            _print_resume_command(resume_command)
 
 
 def _chat_headless(

@@ -14,6 +14,7 @@ import typer
 from rich.text import Text
 
 from drove.cli.logo import banner
+from drove.cli.main import _drove_command
 from drove.cli.output import (
     confirm_action,
     console,
@@ -850,13 +851,6 @@ def download_model(
             command = _drove_command(config_path, "models", "config", plan.local_name)
             typer.echo(f"Inspect configuration: {command}", err=True)
         raise typer.Exit(130 if interrupted else 1) from None
-
-
-def _drove_command(config_path: Path | None, *arguments: str) -> str:
-    args = ["drove"]
-    if config_path is not None:
-        args.extend(["--config", str(config_path)])
-    return shlex.join([*args, *arguments])
 
 
 def _download_retry_command(

@@ -19,7 +19,8 @@ from rich.text import Text
 
 from drove.backend import BACKEND_CLEF, BACKEND_LLAMA, BACKEND_MLX, detect_backend
 from drove.cli.logo import banner
-from drove.cli.models import _drove_command, _valid_name, complete_model_name
+from drove.cli.main import _drove_command
+from drove.cli.models import _valid_name, complete_model_name
 from drove.cli.output import (
     console,
     error,

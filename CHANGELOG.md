@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.68.0 (2027-01-01)
+
 ### Added
 
 - Named the model at the start of each [`drove tune --bench`](docs/commands/tune.md#read-the-results)

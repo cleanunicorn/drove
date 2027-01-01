@@ -776,3 +776,28 @@ def test_restarted_worker_does_not_repeat_hub_warnings(monkeypatch, caplog):
     assert seen == {"unauthenticated"}
     assert first == 1
     assert caplog.text.count("HF_TOKEN") == 1
+
+
+@pytest.mark.parametrize("backend", ["tts", "mlx"])
+def test_worker_marker_progress_precedes_registration(tmp_path, monkeypatch, backend):
+    from drove.download_state import read_state
+    from drove.downloader import DownloadEvent
+    from drove.model_config import load_model_config
+
+    files = {"weights.safetensors": 3}
+    options = {"tts_engine": "kokoro"} if backend == "tts" else {"mlx_model": True}
+    plan = DownloadPlan("org/demo", files, "demo", False, **options)
+    monkeypatch.setattr("drove.downloader.hf_hub_download", _fake_transfer(files))
+    marker = tmp_path / "demo" / f"model.{backend}"
+    events = []
+
+    def record(event):
+        if event.state == "configuring":
+            assert not marker.exists() and not marker.with_suffix(".toml").exists()
+            assert not read_state(marker.parent).complete
+        events.append(event)
+
+    assert plan.execute(tmp_path, event_cb=record) == marker
+    assert events[-1] == DownloadEvent(marker.name, 1, 1, "configuring", 3, 3)
+    assert marker.is_file() and read_state(marker.parent).complete
+    assert load_model_config(marker).backend == backend

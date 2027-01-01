@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- Named the model at the start of each [`drove tune --bench`](docs/commands/tune.md#read-the-results)
+  run. A `Model benchmark` header now shows the model, hardware, workload,
+  `llama-server` executable, groups and `--fix` values before the first trial,
+  so you can tell which model is running, including with `--all`.
+
+### Changed
+
+- Separated the models of `drove tune --all` with a blank line.
+
+### Fixed
+
+- Showed the downloaded model in [`drove tune`](docs/commands/tune.md#model-settings)
+  headers, messages and `--bench-output` reports when you pass a repository
+  alias such as `org/repo`. They used to repeat the alias, which hid the
+  selected quantization.
+- Stopped listing settings from `config.toml`, `_global.toml` and `extra_args`
+  as `Pinned (--fix)` in the benchmark summary. They now appear as
+  `Fixed by config`.
+
 ## v0.67.2 (2027-01-01)
 
 ### Fixed

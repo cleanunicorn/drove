@@ -393,6 +393,95 @@ def test_result_is_shared_by_a_hugging_face_alias(host: Host) -> None:
     assert host.tune("org/repo", "--apply-last").exit_code == 0
 
 
+def _fields(result: Result, title: str) -> dict[str, str]:
+    """Return the rows under one heading, up to the first line that is not a row."""
+    lines = result.output.splitlines()
+    rows = {}
+    for line in lines[lines.index(title) + 1 :]:
+        label, _, value = line.strip().partition("  ")
+        if line.strip() and not value:
+            if rows:
+                break
+            continue
+        if value:
+            rows[label] = value.strip()
+    return rows
+
+
+def test_benchmark_names_the_model_before_the_first_trial(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    pins = ("ctx_size=32768", "flash_attn", "override_tensor=blk.0=CPU,blk.1=CPU")
+    result = host.tune("org/repo", *_BENCH, *(arg for pin in pins for arg in ("--fix", pin)))
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    start = lines.index("drove / Model benchmark")
+    # The alias is the name of a repository. The header names the model it selected.
+    assert lines[start + 1] == "qwen"
+    assert start < next(i for i, line in enumerate(lines) if line.startswith("Info: Benchmarking"))
+    assert _fields(result, "drove / Model benchmark") == {
+        "Architecture": "qwen3 · dense · 32 layers",
+        "Model size": "8.0 GiB",
+        "Target hardware": "NVIDIA RTX · 24.0 GiB VRAM · 64.0 GiB RAM",
+        "Workload": "auto",
+        "llama-server": str(host.server),
+        "Groups": "threads",
+        "Pinned (--fix)": "ctx_size=32768, flash_attn, override_tensor=blk.0=CPU,blk.1=CPU",
+    }
+    plan = lines.index("drove / Model tuning plan")
+    assert plan > start and lines[plan + 1] == "qwen"
+    # The sidecar's extra_args set the device. Nobody passed it to --fix.
+    summary = _fields(result, "Empirical benchmark")
+    assert summary["Pinned (--fix)"] == "ctx_size, flash_attn, override_tensor"
+    assert summary["Fixed by config"] == "device"
+
+
+def test_benchmark_header_lists_every_group_and_no_pins_by_default(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    result = host.tune("qwen", *_FULL)
+    assert result.exit_code == 0, result.output
+    header = _fields(result, "drove / Model benchmark")
+    assert header["Groups"] == ", ".join(bench_mod.BENCH_GROUPS)
+    assert "Pinned (--fix)" not in header
+    assert "Pinned (--fix)" not in _fields(result, "Empirical benchmark")
+
+
+def test_every_model_of_a_batch_benchmark_gets_its_own_header(host: Host) -> None:
+    host.add_model("gemma")
+    result = host.tune("--all", *_BENCH)
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    starts = [i for i, line in enumerate(lines) if line == "drove / Model benchmark"]
+    plans = [i for i, line in enumerate(lines) if line == "drove / Model tuning plan"]
+    assert [lines[i + 1] for i in starts] == ["gemma", "qwen"]
+    assert [lines[i + 1] for i in plans] == ["gemma", "qwen"]
+    assert starts[0] < plans[0] < starts[1] < plans[1]
+    assert lines[starts[1] - 1] == "" and lines[starts[1] - 2] != ""
+
+    preview = host.tune("--all").output.splitlines()
+    second = [i for i, line in enumerate(preview) if line == "drove / Model tuning plan"][1]
+    assert preview[0] == "drove / Model tuning plan"
+    assert preview[second - 1] == "" and preview[second - 2] != ""
+
+
+def test_plan_and_saved_result_name_the_model_behind_an_alias(host: Host) -> None:
+    plan = host.tune("org/repo")
+    assert plan.exit_code == 0, plan.output
+    assert plan.output.splitlines()[:2] == ["drove / Model tuning plan", "qwen"]
+    assert "Model benchmark" not in plan.output
+
+    report = host.root / "report.json"
+    assert host.tune("org/repo", *_BENCH, "--bench-output", str(report)).exit_code == 0
+    assert json.loads(report.read_text())["model_name"] == "qwen"
+    applied = host.tune("org/repo", "--apply-last")
+    assert applied.exit_code == 0, applied.output
+    assert "Model benchmark" not in applied.output
+    assert "drove / Model tuning plan\nqwen\n" in applied.output
+
+
 @pytest.mark.parametrize(
     "extra",
     [

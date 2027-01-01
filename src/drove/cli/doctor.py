@@ -751,7 +751,8 @@ def _tune_model(
     else:
         store = ModelStore(conf.models_dir)
         try:
-            primary = store.resolve(model_name)
+            # An alias such as org/repo can match several quants. Name the one chosen.
+            model_name, primary = store.locate(model_name)
         except (FileNotFoundError, ValueError) as exc:
             error(str(exc), next_step="List downloaded models: drove models list")
             raise typer.Exit(1) from None
@@ -1191,6 +1192,13 @@ def _tune_model(
     for key in sorted(previous - rec_settings.keys()):
         cleared_reasons[key] = "Remove previous tuning so inherited or runtime settings apply"
 
+    # Shared by the header that starts a benchmark and the one that opens the plan.
+    model_rows: list[tuple[str, object]] = [
+        ("Architecture", _model_arch_summary(profile)),
+        ("Model size", _model_size_summary(profile)),
+        ("Target hardware", _hw_summary_label(hw)),
+        ("Workload", workload),
+    ]
     bench_report: BenchReport | None = None
     saved_name: str | None = None
     if bench_opts is not None and (bench_enabled or saved is not None):
@@ -1206,10 +1214,20 @@ def _tune_model(
                 next_step="Install llama.cpp (make install-llama) or configure llama_server_bin.",
             )
             raise typer.Exit(1)
-        if bench_enabled and b_opts.wait_seconds:
+        if bench_enabled:
+            from drove.cli.bench import print_bench_header as _print_bench_header
             from drove.cli.bench import wait_for_idle_server as _wait_for_idle_server
 
-            _wait_for_idle_server(conf, b_opts.wait_seconds)
+            _print_bench_header(
+                console(),
+                model_name,
+                b_opts,
+                pinned=locked,
+                values=pinned,
+                rows=[*model_rows, ("llama-server", resolved_server)],
+            )
+            if b_opts.wait_seconds:
+                _wait_for_idle_server(conf, b_opts.wait_seconds)
         server_defaults = {
             **(host_defaults if conf.auto_tune else {}),
             **conf.llama_server.model_dump(exclude_none=True),
@@ -1457,16 +1475,7 @@ def _tune_model(
     sidecar_path = config_path_for_model(primary)
     out = console()
     heading(out, "Model tuning plan", model_name)
-    fields(
-        out,
-        [
-            ("Architecture", _model_arch_summary(profile)),
-            ("Model size", _model_size_summary(profile)),
-            ("Target hardware", _hw_summary_label(hw)),
-            ("Workload", workload),
-            ("Sidecar config", sidecar_path),
-        ],
-    )
+    fields(out, [*model_rows, ("Sidecar config", sidecar_path)])
 
     plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
     plan_table.columns[0].style = "cyan"
@@ -1485,7 +1494,7 @@ def _tune_model(
     if bench_report is not None:
         from drove.cli.bench import print_bench_summary as _print_bench_summary
 
-        _print_bench_summary(out, bench_report)
+        _print_bench_summary(out, bench_report, pinned=locked)
 
     for note in notes:
         warning(note)
@@ -1582,6 +1591,7 @@ def _tune_all_models(
     failures = 0
     unsaved = 0
     apply_last = bench_opts is not None and bench_opts.apply_last
+    benchmarking = bench_opts is not None and bench_opts.enabled
     device_cache: dict[str, dict[str, int]] = {}
     for entry in entries:
         try:
@@ -1603,6 +1613,11 @@ def _tune_all_models(
             unsaved += 1
             continue
         tunable += 1
+        # A benchmark only warns about Clef and MLX models, and a Clef plan
+        # opens with its own blank line.
+        quiet = backend == BACKEND_CLEF or (benchmarking and backend == BACKEND_MLX)
+        if tunable > 1 and not quiet:
+            out.print()
         try:
             if _tune_model(
                 conf,

@@ -61,6 +61,12 @@ Choose a single `MODEL` or `--all`. In batch mode Drove continues past
 individual model errors and exits with an error at the end if any failed.
 Successful writes remain in place.
 
+GGUF and MLX plans start with a `Model tuning plan` header. It shows the
+model's local name, architecture, size, target hardware, workload and sidecar
+path. Clef plans start with `Clef · NAME`. If you pass a
+[repository alias](../models.md#download-and-name-a-model) such as `org/repo`,
+Drove names the downloaded variant it selected, for example `org/repo:Q4_K_M`.
+
 - **GGUF** — Drove checks architecture, shards, vision projectors (`mmproj`),
   lookup tables (`ple`), draft models and the selected `llama-server`'s
   capabilities. It estimates a context size when one is unset and can
@@ -268,6 +274,15 @@ written, the full result no longer matches until you restore the previous
 settings.
 
 ### Read the results
+
+Before the first trial of each model, Drove prints a `Model benchmark`
+header. It shows the model's local name, architecture, size, hardware,
+workload, `llama-server` executable, the groups to test and any `--fix`
+values. The progress lines that follow belong to that model, which matters
+with `--all`. The tuning plan and an `Empirical benchmark` summary follow the
+last trial. The summary lists your `--fix` keys as `Pinned (--fix)`. Settings
+held constant because `config.toml`, `_global.toml` or `extra_args` set them
+appear as `Fixed by config`.
 
 Drove combines prompt processing (PP) and text generation (TG) rates from
 `/v1/chat/completions` into an effective throughput score. For example,

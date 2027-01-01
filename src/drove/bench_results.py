@@ -26,7 +26,7 @@ from drove.bench import BENCH_GROUPS, BenchReport
 from drove.gguf import gguf_shard_paths
 from drove.hardware import HardwareProfile
 from drove.model_config import ModelConfig
-from drove.model_store import ModelStore, validate_model_name
+from drove.model_store import validate_model_name
 
 #: Settings that name files; absolute paths inside the store are saved as relative ones.
 _PATH_KEYS = ("mmproj", "ple", "model_draft")
@@ -214,15 +214,6 @@ def portable_report(report: BenchReport, primary: Path, models_dir: Path) -> Ben
         recommended_settings=portable(report.recommended_settings),
         changed_settings=portable(report.changed_settings),
     )
-
-
-def local_model_name(models_dir: Path, name: str) -> str:
-    """Return the store's own name for *name*, which may be a Hugging Face alias."""
-    root = ModelStore(models_dir).find_root(name)
-    if root is None:
-        return name
-    relative = root.relative_to(models_dir)
-    return (relative if root.is_dir() else relative.with_suffix("")).as_posix()
 
 
 def result_path(benchmarks_dir: Path, model: str) -> Path:

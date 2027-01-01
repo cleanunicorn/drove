@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,12 +21,11 @@ from drove.bench_results import (
     Evidence,
     SavedBenchmark,
     load_result,
-    local_model_name,
     portable_report,
     result_path,
     save_result,
 )
-from drove.cli.output import error, fields, info, section, success, table, warning
+from drove.cli.output import error, fields, heading, info, section, success, table, warning
 from drove.config import Config
 from drove.model_config import ModelConfig
 
@@ -56,16 +56,50 @@ class BenchOptions:
     pending_full: list[str] = field(default_factory=list)
 
 
-def print_bench_summary(out: Any, report: BenchReport) -> None:
-    """Render empirical stage results and end-to-end speedup into *out*."""
+def print_bench_header(
+    out: Any,
+    model_name: str,
+    opts: BenchOptions,
+    *,
+    pinned: set[str],
+    values: Mapping[str, Any],
+    rows: Iterable[tuple[str, object]],
+) -> None:
+    """Name the model before its first trial. The plan only follows the last one."""
+    fixed = []
+    for key in sorted(pinned):
+        value = values.get(key)
+        # A list reads as it was typed: --fix ple=a.gguf,b.gguf
+        text = ",".join(value) if isinstance(value, list) else value
+        fixed.append(key if value is None else f"{key}={text}")
+    heading(out, "Model benchmark", model_name)
+    fields(
+        out,
+        [
+            *rows,
+            ("Groups", ", ".join(opts.groups)),
+            *([("Pinned (--fix)", ", ".join(fixed))] if fixed else []),
+        ],
+    )
+    out.print()
+
+
+def print_bench_summary(out: Any, report: BenchReport, *, pinned: set[str]) -> None:
+    """Render empirical stage results and end-to-end speedup into *out*.
+
+    *pinned* holds the keys of ``--fix``. The report also fixes every key that
+    the configuration sets outside the sidecar.
+    """
     section(out, "Empirical benchmark")
     delta_pct = report.speedup_pct
     delta_sign = "+" if delta_pct >= 0 else ""
+    configured = [key for key in report.fixed_keys if key not in pinned]
     fields(
         out,
         [
             ("llama-server", report.llama_server_bin),
-            *([("Pinned (--fix)", ", ".join(report.fixed_keys))] if report.fixed_keys else []),
+            *([("Pinned (--fix)", ", ".join(sorted(pinned)))] if pinned else []),
+            *([("Fixed by config", ", ".join(configured))] if configured else []),
             (
                 "Baseline speed",
                 f"{report.baseline_pp_tps:.1f} pp tok/s · {report.baseline_tg_tps:.1f} tg tok/s "
@@ -131,13 +165,13 @@ def wait_for_idle_server(conf: Config, seconds: int) -> None:
 
 def load_saved_result(conf: Config, model_name: str, opts: BenchOptions) -> SavedBenchmark:
     """Return the model's saved benchmark, or exit with the command that creates one."""
-    name = local_model_name(conf.models_dir, model_name)
-    rerun = f"Run the benchmark first:\n  {opts.drove_command} {shlex.join(['tune', name])} --bench"
+    command = shlex.join(["tune", model_name])
+    rerun = f"Run the benchmark first:\n  {opts.drove_command} {command} --bench"
     try:
-        saved = load_result(conf.benchmarks_dir, name)
+        saved = load_result(conf.benchmarks_dir, model_name)
     except (OSError, ValueError) as exc:
         detail = str(exc) if isinstance(exc, OSError) else "not a valid benchmark result"
-        path = result_path(conf.benchmarks_dir, name)
+        path = result_path(conf.benchmarks_dir, model_name)
         error(f"Could not use the saved benchmark in {path}: {detail}.", next_step=rerun)
         raise typer.Exit(1) from None
     if saved is None:
@@ -192,17 +226,17 @@ def save_verified_result(
 ) -> str | None:
     """Keep a verified result for ``--apply-last`` and return the name it is saved under.
 
-    A failure only costs the reuse, so it warns and returns None.
+    *model_name* is the store's own name. A failure only costs the reuse, so it
+    warns and returns None.
     """
     try:
         if isinstance(evidence, OSError):
             raise evidence
-        name = local_model_name(conf.models_dir, model_name)
         saved = save_result(
             conf.benchmarks_dir,
             SavedBenchmark(
                 created_at=datetime.now(UTC),
-                model=name,
+                model=model_name,
                 kv_quant=kv_quant,
                 perf_cores=opts.perf_cores,
                 fix=list(opts.fix),
@@ -216,10 +250,10 @@ def save_verified_result(
     except (OSError, ValueError) as exc:
         warning(f"Could not save the benchmark result for later use: {exc}")
         return None
-    info(f"Saved the benchmark result to {result_path(conf.benchmarks_dir, name)}.")
+    info(f"Saved the benchmark result to {result_path(conf.benchmarks_dir, model_name)}.")
     if saved.full is not None and not saved.full.winners_in(current):
-        opts.pending_full.append(name)
-    return name
+        opts.pending_full.append(model_name)
+    return model_name
 
 
 def finish_bench(

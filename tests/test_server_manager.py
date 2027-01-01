@@ -1126,6 +1126,27 @@ async def test_stop_finishes_when_wait_never_resolves(
     assert not inst._stderr_task.cancelled()
 
 
+async def _stubborn_backend(
+    tmp_path: Path, script: str
+) -> tuple[ServerManager, _ModelInstance, bytes]:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert process.stderr is not None
+    # Consume the readiness line before the background stderr reader starts.
+    ready = await asyncio.wait_for(process.stderr.readline(), 5)
+    config = make_config(tmp_path)
+    manager = ServerManager(config)
+    inst = _ModelInstance("stubborn", process, 9999, make_model(config), (0.0, 0.0))
+    inst.start_stderr_reader()
+    manager._instances["stubborn"] = inst
+    return manager, inst, ready
+
+
 async def test_stop_finishes_for_child_holding_pipes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1140,20 +1161,9 @@ if os.fork() == 0:
     os.write(2, b"%d\\n" % os.getpid())
 time.sleep(60)
 """
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        script,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    assert process.stderr is not None
-    holder_pid = int(await asyncio.wait_for(process.stderr.readline(), 5))
-    config = make_config(tmp_path)
-    manager = ServerManager(config)
-    inst = _ModelInstance("stubborn", process, 9999, make_model(config), (0.0, 0.0))
-    inst.start_stderr_reader()
-    manager._instances["stubborn"] = inst
+    manager, inst, ready = await _stubborn_backend(tmp_path, script)
+    process = inst.process
+    holder_pid = int(ready)
     monkeypatch.setattr("drove.server_manager.STOP_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(manager, "_save_prompt_cache", AsyncMock())
     try:
@@ -1192,20 +1202,9 @@ sys.stderr.write("READY\\n")
 sys.stderr.flush()
 time.sleep(60)
 """
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        script,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    assert process.stderr is not None
-    assert await asyncio.wait_for(process.stderr.readline(), 5) == b"READY\n"
-    config = make_config(tmp_path)
-    manager = ServerManager(config)
-    inst = _ModelInstance("stubborn", process, 9999, make_model(config), (0.0, 0.0))
-    inst.start_stderr_reader()
-    manager._instances["stubborn"] = inst
+    manager, inst, ready = await _stubborn_backend(tmp_path, script)
+    process = inst.process
+    assert ready == b"READY\n"
     monkeypatch.setattr(manager, "_save_prompt_cache", AsyncMock())
     try:
         stop = asyncio.create_task(manager.stop_model("stubborn"))

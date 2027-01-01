@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.66.1 (2027-01-01)
+
 ### Fixed
 
 - Made [`drove models download`](docs/commands/models.md#drove-models-download)

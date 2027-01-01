@@ -9,6 +9,10 @@ from drove.config import ReasoningEffort
 from drove.project_context import ProjectContext
 
 EFFORTS: tuple[ReasoningEffort, ...] = ("low", "medium", "high")
+PLAN_GLYPHS = {"completed": "✓", "in_progress": "▸", "pending": "○"}
+PLAN_USAGE = (
+    "Use /plan to view the current plan, or /plan on or /plan off for read-only planning mode."
+)
 
 COMMANDS = {
     "/help": "Show commands and keyboard shortcuts",
@@ -58,6 +62,15 @@ ALIASES = {
     "/rewind": "/undo",
     "/changes": "/diff",
 }
+
+
+def plan_mode_note(enabled: bool) -> str:
+    if enabled:
+        return (
+            "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
+            " blocked). Use /plan off when ready to implement."
+        )
+    return "Plan mode is off. Edits and shell commands follow normal tool permissions."
 
 
 def aliases_for(command: str) -> list[str]:

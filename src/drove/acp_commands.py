@@ -7,10 +7,13 @@ from uuid import uuid4
 
 from drove.chat_commands import (
     EFFORTS,
+    PLAN_GLYPHS,
+    PLAN_USAGE,
     _format_threshold,
     _parse_auto_compact_arg,
     custom_entries,
     custom_message,
+    plan_mode_note,
     reasoning_options,
     resolve_alias,
 )
@@ -220,19 +223,11 @@ class SlashCommands:
         if name == "plan":
             token = arg.lower()
             if token not in ("", "on", "off"):
-                return (
-                    "Use /plan to view the current plan, or /plan on or /plan off for"
-                    " read-only planning mode."
-                )
+                return PLAN_USAGE
             if not token:
                 return self._plan_text()
             self.agent.plan_mode = token == "on"
-            if self.agent.plan_mode:
-                return (
-                    "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
-                    " blocked). Use /plan off when ready to implement."
-                )
-            return "Plan mode is off. Edits and shell commands follow normal tool permissions."
+            return plan_mode_note(self.agent.plan_mode)
         if name == "save":
             self.agent.save()
             return f"Saved session {self.chat.id}."
@@ -280,11 +275,10 @@ class SlashCommands:
         )
         if not plan:
             return f"No active plan yet.\n{mode}"
-        glyphs = {"completed": "✓", "in_progress": "▸", "pending": "○"}
         done = sum(1 for item in plan if item.status == "completed")
         lines = [f"Plan ({done}/{len(plan)} completed):", mode, ""]
         for index, item in enumerate(plan, start=1):
-            lines.append(f"{glyphs.get(item.status, '○')} {index}. {item.content}")
+            lines.append(f"{PLAN_GLYPHS.get(item.status, '○')} {index}. {item.content}")
         return "\n".join(lines)
 
     async def dispatch(self, text: str) -> str | None:

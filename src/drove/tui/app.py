@@ -21,12 +21,15 @@ import httpx
 from drove.chat_commands import (
     COMMANDS,
     EFFORTS,
+    PLAN_GLYPHS,
+    PLAN_USAGE,
     _format_threshold,
     _parse_auto_compact_arg,
     aliases_for,
     candidates,
     custom_entries,
     custom_message,
+    plan_mode_note,
     reasoning_options,
     resolve_alias,
 )
@@ -1152,10 +1155,7 @@ class ChatApp:
         if cmd == "/pane" and arg not in {"", "on", "off"}:
             return "Use /pane to toggle the side pane, or /pane on or /pane off."
         if cmd == "/plan" and arg.lower() not in {"", "on", "off"}:
-            return (
-                "Use /plan to view the current plan, or /plan on or /plan off for"
-                " read-only planning mode."
-            )
+            return PLAN_USAGE
         if cmd == "/diff" and arg not in {"", "all"}:
             return "Use /diff for changes since your last message, or /diff all for the session."
         if cmd == "/rename":
@@ -1262,15 +1262,7 @@ class ChatApp:
                 self._learn_hint("plan-mode")
             self._plan_mode = token == "on"
             self._update_status()
-            if self._plan_mode:
-                await self._show_note(
-                    "Plan mode is on (read-only: write_file, edit_file, and shell_execute are"
-                    " blocked). Use /plan off when ready to implement."
-                )
-            else:
-                await self._show_note(
-                    "Plan mode is off. Edits and shell commands follow normal tool permissions."
-                )
+            await self._show_note(plan_mode_note(self._plan_mode))
         elif cmd == "/tips":
             self._tips = Tips(enabled=arg != "off")
             self._save_hint_progress()
@@ -3892,12 +3884,11 @@ class ChatApp:
         if pending:
             parts.append(f"{pending} pending")
         summary = "  ·  ".join(parts)
-        glyphs = {"completed": "✓", "in_progress": "▸", "pending": "○"}
         num_width = len(str(len(plan)))
         indent = " " * (num_width + 4)
         rows: list[str] = [bar, summary, mode_line, ""]
         for index, item in enumerate(plan, start=1):
-            glyph = glyphs.get(item.status, "○")
+            glyph = PLAN_GLYPHS.get(item.status, "○")
             num = f"{index:>{num_width}}. "
             item_lines = item.content.splitlines() or [""]
             rendered = f"{glyph} {num}{item_lines[0]}"

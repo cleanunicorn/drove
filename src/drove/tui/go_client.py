@@ -124,8 +124,13 @@ class GoChat(ChatApp):
         self._update_status()
 
     async def _files_for_client(self) -> None:
-        await self._load_files()
-        self._event("files", Values=self._files or [])
+        import drove.tui as _tui
+
+        try:
+            files = await asyncio.to_thread(_tui.list_files, self._cwd)
+        except OSError:
+            files = []
+        self._event("files", Values=files)
 
     def _chat_request_options(self, model: str) -> dict[str, Any]:
         return super()._chat_request_options(model) | self._sampling.get(model, {})
@@ -566,8 +571,7 @@ class GoChat(ChatApp):
         if self._pane_dirty or self._last_pane is None:
             self._last_pane = asdict(self._pane_state())
             self._pane_dirty = False
-        activity, status = self._status_parts()
-        phase = self._activity_phase
+        activity, status, phase = self._status_parts()
         now = time.monotonic()
         hint = self._next_hint(now)
         frame: dict[str, Any] = {

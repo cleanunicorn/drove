@@ -479,8 +479,6 @@ class ChatApp:
         self._context_request = 0
         # Ctrl+O: tool entries open with full output, for the whole app run.
         self._tool_output_expanded = False
-        # The turn whose phase the activity row shows (pulse and elapsed beside it).
-        self._activity_phase: ChatTurn | None = None
         # Per model: when it last produced a token. A recent one cannot be a cold start.
         self._model_warm_at: dict[str, float] = {}
         # Warnings shown as toasts, kept so Info can show them after the toast fades.
@@ -568,7 +566,6 @@ class ChatApp:
         self._shell_run: ShellRun | None = None
         self.shell = ChatShell(self._event)
         self._shell_context: list[str] = []
-        self._files: list[str] | None = None
         # Images waiting in the composer for the next message, by chip id.
         self._attachments: list[tuple[int, ImageAttachment]] = []
         self._next_attachment_id = 0
@@ -673,9 +670,6 @@ class ChatApp:
             if name == group:
                 task.cancel()
 
-    def _cancel_file_count(self) -> None:
-        self._cancel_jobs("file-count")
-
     def _event(self, kind: str, value: str = "", **kwargs: Any) -> None:
         self.events.append({"Kind": kind, "Value": value, **kwargs})
         self.changed.set()
@@ -691,17 +685,8 @@ class ChatApp:
         self._pane_dirty = True
         self.changed.set()
 
-    def _update_pane(self) -> None:
-        self._update_status()
-
-    def _update_activity_meta(self) -> None:
-        self.changed.set()
-
-    def _update_guidance(self) -> None:
-        self.changed.set()
-
-    def _scroll_to_bottom(self, force: bool = False, output: bool = True) -> None:
-        self._want_follow |= force
+    def _follow_output(self) -> None:
+        self._want_follow = True
         self.changed.set()
 
     def _focus_default_target(self) -> None:
@@ -709,12 +694,6 @@ class ChatApp:
 
     def _restore_draft(self, text: str) -> None:
         self._event("draft", text)
-
-    def _display_thinking(self, display: str) -> None:
-        self.changed.set()
-
-    def _refresh_attachments(self) -> None:
-        self.changed.set()
 
     def _present(self, screen: object, callback: Callable[[Any], Any] | None = None) -> Pending:
         self._dialog_number += 1
@@ -748,10 +727,7 @@ class ChatApp:
     def action_show_details(self) -> None:
         self._learn_hint("details")
 
-        def focus_input(result: None) -> None:
-            self._focus_default_target()
-
-        self._open_dialog(ChatDetails(self._details_text), focus_input)
+        self._open_dialog(ChatDetails(self._details_text), lambda _: self._focus_default_target())
 
     def action_toggle_pane(self) -> None:
         if self.size.width < PANE_MIN_WIDTH:
@@ -854,13 +830,7 @@ class ChatApp:
             estimate_tokens(project.project_size()),
         )
         self._project_prompt = prompt
-        await self._present_project(prompt)
-
-    async def _present_project(self, prompt: ProjectContextPrompt) -> None:
         self._present(prompt, self._decide_project_context)
-
-    def _hide_prompt_slot(self) -> None:
-        self.changed.set()
 
     def _decide_project_context(self, choice: str) -> None:
         project = self._project
@@ -885,7 +855,7 @@ class ChatApp:
             self._session.messages = self._history
         if load:
             self.notify(f"Loaded project instructions: {', '.join(project.project_labels())}")
-        self._hide_prompt_slot()
+        self.changed.set()
         if self._pending_update is not None:
             pending, self._pending_update = self._pending_update, None
             self._start_job(self._show_update_prompt(pending), exit_on_error=False)
@@ -923,7 +893,7 @@ class ChatApp:
         if prompt is not None:
             self.dialogs = [p for p in self.dialogs if p.dialog.screen is not prompt]
         if self._active_approval is None and self._project_prompt is None:
-            self._hide_prompt_slot()
+            self.changed.set()
 
     def _decide_update(self, choice: str) -> None:
         self._dismiss_update_prompt()
@@ -1003,7 +973,7 @@ class ChatApp:
     async def _reset_transcript(self) -> None:
         self.items.clear()
         self._event("reset")
-        self._scroll_to_bottom(force=True)
+        self._follow_output()
 
     def _order_tool(self, bubble: Message, entry: ToolCallEntry) -> None:
         bubble.tools.remove(entry)
@@ -1073,7 +1043,7 @@ class ChatApp:
                 if isinstance(runs, list) and index < len(runs):
                     entry.restore_run(runs[index])
 
-        self._scroll_to_bottom(force=True)
+        self._follow_output()
 
     # ── Slash commands ──────────────────────────────────────────────────────────
 
@@ -1301,7 +1271,7 @@ class ChatApp:
         elif cmd == "/tips":
             self._tips = Tips(enabled=arg != "off")
             self._save_hint_progress()
-            self._update_guidance()
+            self.changed.set()
         elif cmd == "/skills":
             self._learn_hint("skills")
             await self._show_note(self._skills_note())
@@ -1550,7 +1520,7 @@ class ChatApp:
             if display != self._thinking_display:
                 self._learn_hint("thinking")
             self._thinking_display = display
-            self._display_thinking(display)
+            self.changed.set()
             warning = self._save_config_value("tui_thinking_display", display)
             note = f"Thinking display set to {display}."
             await self._show_note(f"{note} {warning}" if warning else note)
@@ -1849,7 +1819,6 @@ class ChatApp:
         bubble = Message("system-note", text)
         await self._display_item(bubble)
         self._update_status()
-        self._scroll_to_bottom()
 
     # ── File snapshots (/undo, /diff) ──────────────────────────────────────────
 
@@ -2133,7 +2102,7 @@ class ChatApp:
             if count:
                 self._learn_hint("remove-image")
             self._attachments.clear()
-            self._refresh_attachments()
+            self.changed.set()
             await self._show_note(
                 f"Removed {count} image{'s' if count != 1 else ''}." if count else "No images."
             )
@@ -2177,7 +2146,7 @@ class ChatApp:
             added += 1
         if added:
             self._learn_hint("image")
-        self._refresh_attachments()
+        self.changed.set()
         return added
 
     def _reattach(self, images: Sequence[ImageAttachment]) -> None:
@@ -2186,20 +2155,20 @@ class ChatApp:
             self._next_attachment_id += 1
             self._attachments.append((self._next_attachment_id, image))
         if images:
-            self._refresh_attachments()
+            self.changed.set()
 
     def _take_attachments(self) -> tuple[ImageAttachment, ...]:
         images = tuple(image for _, image in self._attachments)
         if images:
             self._attachments.clear()
-            self._refresh_attachments()
+            self.changed.set()
         return images
 
     async def _remove_attachment(self, chip: int) -> None:
         if any(key == chip for key, _ in self._attachments):
             self._learn_hint("remove-image")
         self._attachments = [entry for entry in self._attachments if entry[0] != chip]
-        self._refresh_attachments()
+        self.changed.set()
         self._focus_default_target()
 
     async def _lacks_vision(self, model: str) -> bool:
@@ -2251,7 +2220,7 @@ class ChatApp:
         self._learn_hint("run" if shared else "private")
         self._tips.advance()
         run = ShellRun(ShellCommandEntry(command, shared=shared))
-        self._cancel_file_count()
+        self._cancel_jobs("file-count")
         self._shell_run = run
         self._start_job(self._run_command(run), group="shell")
 
@@ -2265,7 +2234,7 @@ class ChatApp:
             entry.start()
             self._shell_tail = ""
             self._update_status()
-            self._scroll_to_bottom(force=True)
+            self._follow_output()
             task = asyncio.ensure_future(
                 asyncio.to_thread(
                     _tui.run_user_command,
@@ -2301,7 +2270,6 @@ class ChatApp:
                 self._shell_context.append(result.as_context())
         entry.finish_command(result.outcome(), result.output, state)
         self._update_status()
-        self._scroll_to_bottom()
         if self._quit_requested:
             # A reply running beside the command saves first, then exits itself.
             if not self.is_generating:
@@ -2324,16 +2292,7 @@ class ChatApp:
         self._shell_context.clear()
         return f"{context}\n{text}"
 
-    # ── Workspace files & input history ────────────────────────────────────────
-
-    async def _load_files(self) -> None:
-        import drove.tui as _tui
-
-        try:
-            files = await asyncio.to_thread(_tui.list_files, self._cwd)
-        except OSError:
-            files = []
-        self._files = files
+    # ── Input history ───────────────────────────────────────────────────────────
 
     def _record_sent(self, text: str) -> None:
         """Remember a sent (or queued) message; slash commands never reach here."""
@@ -2431,7 +2390,6 @@ class ChatApp:
         self._display_queued(self._next_queue_id, shown)
         self._queue.append(QueuedPrompt(self._next_queue_id, text, typed or text, images))
         self._update_status()
-        self._scroll_to_bottom()
 
     def _clear_queue(self) -> None:
         self._queue.clear()
@@ -2517,7 +2475,7 @@ class ChatApp:
         turn.history.append(turn.user_message)
         turn.session.messages = turn.history
         self._turn = turn
-        self._cancel_file_count()
+        self._cancel_jobs("file-count")
         self._last_files = None
         self.is_generating = True
         self._update_status()
@@ -2599,7 +2557,7 @@ class ChatApp:
             self._settle_background()
             if self._tips.deadline and time.monotonic() >= self._tips.deadline:
                 self._tips.advance()
-                self._update_guidance()
+                self.changed.set()
             last = clock
             clock = int(time.monotonic() * 2) if background_tasks_running() else None
             if run is not None or self._ticking or self.is_generating or clock != last:
@@ -2663,7 +2621,7 @@ class ChatApp:
         output: ToolOutputTail | None = None
         grant: Grant | None = None
         terminal = self.shell.parse(call["arguments"]) if call["name"] == "shell_execute" else None
-        self._scroll_to_bottom()
+        self.changed.set()
         from drove.agent_loop import AgentLoop
 
         async def authorize() -> bool:
@@ -2957,7 +2915,7 @@ class ChatApp:
     def _dismiss_approval_sync(self, approval: InlineToolApproval | None = None) -> None:
         self._active_approval = None
         self._approval_future = None
-        self._hide_prompt_slot()
+        self.changed.set()
 
     async def _settle_approval_removal(self) -> None:
         self._dismiss_approval_sync()
@@ -3102,7 +3060,7 @@ class ChatApp:
         try:
             shown = content_text(user_content(turn.text, turn.images))
             await self._display_item(Message("user", shown, timestamp=datetime.now()))
-            self._scroll_to_bottom(force=True)
+            self._follow_output()
             from drove.agent_loop import AgentLoop
 
             entries: dict[int, ToolCallEntry] = {}
@@ -3170,7 +3128,7 @@ class ChatApp:
                         tc = tool_calls[event["index"]]
                         self._mark_event(turn, "replying")
                         await self._show_preparing(turn, entries, event["index"], tc)
-                    self._scroll_to_bottom()
+                    self.changed.set()
 
                 # Tool follow-ups and overflow retries are separate streams within a turn.
                 self._request_number += 1
@@ -3241,7 +3199,7 @@ class ChatApp:
             async def execute(index: int, call: dict[str, str]) -> tuple[str, str]:
                 entry = entries.get(index)
                 result = await self._run_tool_call(turn, call, entry, positions[index])
-                self._scroll_to_bottom()
+                self.changed.set()
                 return result, entry.state if entry else "done"
 
             async def advance() -> None:
@@ -3380,7 +3338,7 @@ class ChatApp:
             parts.append(f"{turn.tool_count} tool{'s' if turn.tool_count != 1 else ''}")
         text = f"{outcome}  {' · '.join(parts)}"
         summary = self._add_summary(turn.bubble, text)
-        self._scroll_to_bottom()
+        self.changed.set()
         # A queued turn would immediately supersede this comparison.
         base = (turn.user_message or {}).get("snapshot")
         if (
@@ -3415,8 +3373,7 @@ class ChatApp:
             return
         self._last_files = count
         summary.text = f"{text} · {count} file{'s' if count != 1 else ''} changed"
-        self._update_pane()
-        self._scroll_to_bottom(output=False)
+        self._update_status()
 
     # ── Attention signals ───────────────────────────────────────────────────────
 
@@ -3789,18 +3746,18 @@ class ChatApp:
             self._save_hint_progress(shown=shown)
             if self._tips.current is None:
                 # Another chat retired the feature or turned tips off.
-                self._update_guidance()
+                self.changed.set()
 
     def _learn_hint(self, *features: str) -> None:
         if self._tips.record(*features):
             self._save_hint_progress(used=features)
-            self._update_guidance()
+            self.changed.set()
 
     def _warn(self, text: str) -> None:
         """Toast a warning and keep it for Info, so it outlives the toast."""
         self._warnings.append(f"{datetime.now():%H:%M} {text}")
         self.notify(text, severity="warning")
-        self._update_pane()
+        self._update_status()
 
     def _save_hint_progress(self, *, used: tuple[str, ...] = (), shown: str | None = None) -> None:
         if self._tips_path is None or self._hint_save_failed:
@@ -3815,7 +3772,7 @@ class ChatApp:
         self._clear_request_rate()
         self._request_stream = None
         self._last_ttft = self._last_reply_at = None
-        self._cancel_file_count()
+        self._cancel_jobs("file-count")
         self._last_files = None
         self._last_request_usage = self._last_usage = {}
         self._last_request_cost = None
@@ -4112,7 +4069,7 @@ class ChatApp:
         # Plain text with labelled separators: the dialog renders it literally, unstyled.
         return "\n\n".join(f"── {title} ──\n" + "\n".join(lines) for title, lines in sections)
 
-    def _status_parts(self) -> tuple[str, list[str]]:
+    def _status_parts(self) -> tuple[str, list[str], ChatTurn | None]:
         activity = "Replying…" if self.is_generating else ""
         # The turn's own phase, while nothing more specific (a tool, an approval) applies.
         phase_text = ""
@@ -4143,7 +4100,7 @@ class ChatApp:
             activity = "Saving conversation…"
         elif not activity and self._queue_paused and self._queue:
             activity = "Queue paused"
-        self._activity_phase = self._turn if phase_text and activity == phase_text else None
+        phase = self._turn if phase_text and activity == phase_text else None
         parts: list[str] = []
         if self._plan_mode:
             parts.append("Plan mode (read-only)")
@@ -4166,7 +4123,7 @@ class ChatApp:
         if self._turn is not None and self._turn.stop_requested and self._turn.tool_tasks:
             plural = "" if len(self._turn.tool_tasks) == 1 else "s"
             parts.append(f"Stopping: waiting for running tool{plural}")
-        return activity, parts
+        return activity, parts, phase
 
     async def _probe_cold_start(self, turn: ChatTurn) -> None:
         """Ask the catalog whether the model is loaded; not loaded means a cold start."""
@@ -4193,4 +4150,4 @@ class ChatApp:
             turn.phase = phase
             self._update_status()
         else:
-            self._update_activity_meta()
+            self.changed.set()

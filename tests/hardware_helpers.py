@@ -26,3 +26,18 @@ def mac_studio_128gb(*, wired_limit_mb: int | None = None) -> HardwareProfile:
         eff_cores=4,
         wired_limit_mb=wired_limit_mb,
     )
+
+
+def linux_cuda(
+    *, ram_gib: int, vram_gib: int, perf_cores: int | None = None, gpu_name: str | None = None
+) -> HardwareProfile:
+    return HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=ram_gib * GIB,
+        perf_cores=perf_cores,
+        gpu_backend="cuda",
+        gpu_name=gpu_name,
+        gpu_vram_bytes=vram_gib * GIB,
+        gpu_count=1,
+    )

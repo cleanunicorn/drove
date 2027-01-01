@@ -17,7 +17,7 @@ from drove.hardware import (
     effective_eviction_limits,
     parse_cpulist,
 )
-from tests.hardware_helpers import GIB, isolated_config, mac_studio_128gb
+from tests.hardware_helpers import GIB, isolated_config, linux_cuda, mac_studio_128gb
 
 # ── HardwareProfile heuristics ───────────────────────────────────────────────
 
@@ -99,16 +99,7 @@ def test_linux_cuda_workstation_auto_tuning() -> None:
 
 def test_linux_small_vram_gpu_keeps_single_model_cap_but_tunes_host_cache() -> None:
     # 10 GiB RTX 3080 (<16 GiB threshold) + 60 GiB host RAM
-    hw = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=60 * GIB,
-        perf_cores=12,
-        gpu_backend="cuda",
-        gpu_name="NVIDIA GeForce RTX 3080",
-        gpu_vram_bytes=10 * GIB,
-        gpu_count=1,
-    )
+    hw = linux_cuda(ram_gib=60, vram_gib=10, perf_cores=12, gpu_name="NVIDIA GeForce RTX 3080")
     # Avoids lifting max_loaded_models on small VRAM cards, while still tuning llama_server
     assert hw.recommended_max_memory == "0"
     assert "max_loaded_models" not in hw.recommended_config_overrides()
@@ -438,15 +429,8 @@ def test_recommend_model_settings_for_low_vram_moe_with_engram() -> None:
     )
 
     # 8 GiB RTX 4070 laptop + 16 GiB RAM running Qwen4-35B-A3B (15 GiB core + 20 GiB Engram)
-    rtx_4070_laptop = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=16 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
+    rtx_4070_laptop = linux_cuda(
+        ram_gib=16, vram_gib=8, perf_cores=8, gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU"
     )
     profile = GGUFModelProfile(
         metadata=ModelMetadata(
@@ -493,15 +477,7 @@ def test_recommend_model_settings_gates_on_llama_capabilities() -> None:
     from drove.gguf import GGUFModelProfile, ModelMetadata
     from drove.hardware import LlamaServerCapabilities, recommend_model_settings
 
-    rtx_4070_laptop = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=16 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    rtx_4070_laptop = linux_cuda(ram_gib=16, vram_gib=8, perf_cores=8)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen4moe", expert_count=128, has_ple=True),
         total_bytes=30 * GIB,
@@ -519,15 +495,7 @@ def test_recommend_model_settings_dense_overflow_uses_fit_and_clears_ngl() -> No
     from drove.gguf import GGUFModelProfile, ModelMetadata
     from drove.hardware import LlamaServerCapabilities, recommend_model_settings
 
-    rtx_4070 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    rtx_4070 = linux_cuda(ram_gib=32, vram_gib=8, perf_cores=8)
     dense_14b = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen3", block_count=40),
         total_bytes=10 * GIB,
@@ -542,14 +510,7 @@ def test_fit_recommendation_omits_engram_tensor_override() -> None:
     from drove.gguf import GGUFModelProfile, ModelMetadata
     from drove.hardware import LlamaServerCapabilities, recommend_model_settings
 
-    hw = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=16 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    hw = linux_cuda(ram_gib=16, vram_gib=8)
     caps = LlamaServerCapabilities(fit=True, lazy_mode=True, override_tensor=True)
     for expert_count in (None, 128):  # dense and MoE on a backend without --cpu-moe
         model = GGUFModelProfile(
@@ -683,15 +644,7 @@ def test_recommend_model_settings_uses_measured_expert_bytes_for_larger_moe_cach
 
     # 10 GiB RTX 3080 running a 17.3 GiB MoE model where 16.3 GiB are routed experts
     # and only 1.0 GiB are attention/shared layers (vs 3.46 GiB under a 20% heuristic).
-    rtx_3080 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=60 * GIB,
-        perf_cores=12,
-        gpu_backend="cuda",
-        gpu_vram_bytes=10 * GIB,
-        gpu_count=1,
-    )
+    rtx_3080 = linux_cuda(ram_gib=60, vram_gib=10, perf_cores=12)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen3moe", block_count=48, expert_count=128),
         total_bytes=int(17.3 * GIB),
@@ -714,15 +667,7 @@ def test_recommend_model_settings_partial_n_cpu_moe_when_moe_cache_unavailable()
         total_bytes=22 * GIB,
         expert_bytes=20 * GIB,  # 0.5 GiB/layer; 2 GiB non-expert
     )
-    rtx_4090 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=64 * GIB,
-        perf_cores=12,
-        gpu_backend="cuda",
-        gpu_vram_bytes=24 * GIB,
-        gpu_count=1,
-    )
+    rtx_4090 = linux_cuda(ram_gib=64, vram_gib=24, perf_cores=12)
     rec = recommend_model_settings(rtx_4090, profile, caps)
     # 24 GiB VRAM - 2 GiB non-expert - 6 GiB reserve = 16 GiB → 32 of 40 MoE layers fit!
     assert "cpu_moe" not in rec.settings
@@ -731,14 +676,7 @@ def test_recommend_model_settings_partial_n_cpu_moe_when_moe_cache_unavailable()
 
     # On a 3 GiB card where non-expert layers fit (2 GiB <= 85%) but 0 expert layers
     # fit after the 1.5 GiB KV reserve, fall back to cpu_moe = True.
-    tiny_gpu = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=3 * GIB,
-        gpu_count=1,
-    )
+    tiny_gpu = linux_cuda(ram_gib=32, vram_gib=3)
     tiny_rec = recommend_model_settings(tiny_gpu, profile, caps)
     assert tiny_rec.settings["cpu_moe"] is True
     assert "n_cpu_moe" not in tiny_rec.settings
@@ -749,14 +687,7 @@ def test_recommend_model_settings_oversized_moe_non_experts_falls_back_to_fit() 
     from drove.hardware import LlamaServerCapabilities, recommend_model_settings
 
     # Huge MoE model whose non-expert layers alone (12 GiB) exceed an 8 GiB GPU.
-    gpu_8gb = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=128 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    gpu_8gb = linux_cuda(ram_gib=128, vram_gib=8)
     huge_moe = GGUFModelProfile(
         metadata=ModelMetadata(architecture="deepseek2", block_count=61, expert_count=256),
         total_bytes=160 * GIB,
@@ -773,14 +704,7 @@ def test_recommend_model_settings_enables_lazy_mode_for_large_ple_on_high_ram_ho
     from drove.gguf import GGUFModelProfile, ModelMetadata
     from drove.hardware import LlamaServerCapabilities, recommend_model_settings
 
-    host_64gb = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=64 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=10 * GIB,
-        gpu_count=1,
-    )
+    host_64gb = linux_cuda(ram_gib=64, vram_gib=10)
     caps = LlamaServerCapabilities(cpu_moe=True, moe_cache_mib=True, lazy_mode=True)
     # 33 GiB total (< 70% of 64 GiB) with an 11 GiB PLE table (>= 4 GiB) still streams lazily.
     big_ple = GGUFModelProfile(
@@ -845,14 +769,7 @@ def test_recommend_model_settings_apple_silicon_overflow_and_embedded_mtp() -> N
     assert recommend_mlx_settings(mac_128, 20 * GIB).settings == {}
     assert recommend_mlx_settings(mac_128, 20 * GIB, kv_quant=True).settings == {"mlx_kv_bits": 8}
     assert recommend_mlx_settings(mac_128, 80 * GIB).settings == {"mlx_kv_bits": 8}
-    linux_8gb = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    linux_8gb = linux_cuda(ram_gib=32, vram_gib=8)
     assert recommend_mlx_settings(linux_8gb, 7 * GIB).settings == {}
 
 
@@ -873,14 +790,7 @@ def test_partial_n_cpu_moe_accounts_for_leading_dense_and_trailing_mtp_blocks() 
     )
     # 12 GiB GPU: 2 GiB non-expert + 3 GiB reserve = 7 GiB left (fits 3 MoE blocks = 6 GiB).
     # Offloading 2 MoE blocks (blocks 3 and 4) requires --n-cpu-moe 5 (blocks 0..4), NOT 2!
-    gpu_12 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=64 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=12 * GIB,
-        gpu_count=1,
-    )
+    gpu_12 = linux_cuda(ram_gib=64, vram_gib=12)
     caps = LlamaServerCapabilities(cpu_moe=True, n_cpu_moe=True, moe_cache_mib=False)
     rec = recommend_model_settings(gpu_12, profile, caps)
     assert rec.settings["n_cpu_moe"] == 5
@@ -890,14 +800,7 @@ def test_ple_vram_accounting_without_override_tensor_or_lazy_mode() -> None:
     from drove.gguf import GGUFModelProfile, ModelMetadata
     from drove.hardware import LlamaServerCapabilities, recommend_model_settings
 
-    gpu_24 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=64 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=24 * GIB,
-        gpu_count=1,
-    )
+    gpu_24 = linux_cuda(ram_gib=64, vram_gib=24)
     # 14 GiB core + 14 GiB PLE = 28 GiB total. Without --override-tensor or --lazy-mode,
     # PLE lands on GPU with n_gpu_layers = -1, so --fit must activate and draft-mtp must not.
     ple_heavy = GGUFModelProfile(
@@ -960,14 +863,7 @@ def test_gguf_kv_bits_credits_4bit_and_5bit_kv_quantization() -> None:
 
     assert f16_bits > q8_bits > k8v4_bits > k5v5_bits > q4_bits > 0
 
-    gpu_12 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=64 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=12 * GIB,
-        gpu_count=1,
-    )
+    gpu_12 = linux_cuda(ram_gib=64, vram_gib=12)
     ctx_q8 = recommend_gguf_context(
         gpu_12, profile, {"cache_type_k": "q8_0", "cache_type_v": "q8_0"}
     )

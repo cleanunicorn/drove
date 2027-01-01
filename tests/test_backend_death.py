@@ -15,7 +15,6 @@ import drove.server_manager as sm
 from drove.config import Config
 from drove.gguf import GGUFModelProfile, ModelMetadata
 from drove.hardware import (
-    HardwareProfile,
     LlamaServerCapabilities,
     ModelTuningRecommendation,
     recommend_model_settings,
@@ -26,7 +25,7 @@ from drove.proxy_control import PROTOCOL_VERSION, PROXY_TOKEN_HEADER
 from drove.server_manager import ServerManager, _ModelInstance
 from drove.startup_errors import OUT_OF_MEMORY, BackendStartupError
 from drove.tui.stream import stream_chat_events
-from tests.hardware_helpers import GIB
+from tests.hardware_helpers import GIB, linux_cuda
 
 
 @pytest.fixture
@@ -201,15 +200,7 @@ async def test_chat_rejects_a_cut_off_tool_call(tail: str, expected: str | None)
             await consume()
 
 
-_HOST = HardwareProfile(
-    os_name="Linux",
-    arch="x86_64",
-    total_memory_bytes=60 * GIB,
-    perf_cores=12,
-    gpu_backend="cuda",
-    gpu_vram_bytes=10 * GIB,
-    gpu_count=1,
-)
+_HOST = linux_cuda(ram_gib=60, vram_gib=10, perf_cores=12)
 
 
 def _tuning(total_gib: int, experts_gib: int) -> ModelTuningRecommendation:

@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 from drove.cli import app
 from drove.config import load_config, write_default_config
 from drove.hardware import HardwareProfile
-from tests.hardware_helpers import GIB, mac_studio_128gb
+from tests.hardware_helpers import GIB, linux_cuda, mac_studio_128gb
 
 
 def test_doctor_checks_cuda_build_separately_from_installed_server(
@@ -415,15 +415,8 @@ def test_tune_model_previews_and_applies_sidecar_for_moe_engram(
     write_default_config(cfg_path)
     set_config_value("models_dir", str(models_dir), cfg_path)
 
-    rtx_4070_laptop = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=16 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
+    rtx_4070_laptop = linux_cuda(
+        ram_gib=16, vram_gib=8, perf_cores=8, gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU"
     )
     profile = GGUFModelProfile(
         metadata=ModelMetadata(
@@ -501,16 +494,7 @@ def _dense_tune_setup(
     write_default_config(cfg_path)
     set_config_value("models_dir", str(models_dir), cfg_path)
 
-    hw = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_name=gpu_name,
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    hw = linux_cuda(ram_gib=32, vram_gib=8, perf_cores=8, gpu_name=gpu_name)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen3", block_count=40), total_bytes=10 * GIB
     )
@@ -569,15 +553,7 @@ def _moe_tune_setup(
     write_default_config(cfg_path)
     set_config_value("models_dir", str(models_dir), cfg_path)
 
-    host = hw or HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=16 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    host = hw or linux_cuda(ram_gib=16, vram_gib=8, perf_cores=8)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen4moe", expert_count=256, has_ple=True),
         total_bytes=35 * GIB,
@@ -1366,15 +1342,7 @@ def test_tune_model_clears_stale_moe_cache_and_override_tensor_on_strategy_chang
     write_default_config(cfg_path)
     set_config_value("models_dir", str(models_dir), cfg_path)
 
-    rtx_4090 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=64 * GIB,
-        perf_cores=12,
-        gpu_backend="cuda",
-        gpu_vram_bytes=24 * GIB,
-        gpu_count=1,
-    )
+    rtx_4090 = linux_cuda(ram_gib=64, vram_gib=24, perf_cores=12)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen4exp", block_count=40, expert_count=256),
         total_bytes=32 * GIB,
@@ -1432,15 +1400,7 @@ def test_models_config_displays_all_llama_server_and_auto_tune_sources(
     set_config_value("auto_tune", True, cfg_path)
     set_config_value("llama_server.batch_size", 4096, cfg_path)
 
-    rtx_4070 = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=32 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
-    )
+    rtx_4070 = linux_cuda(ram_gib=32, vram_gib=8, perf_cores=8)
     profile = GGUFModelProfile(
         metadata=ModelMetadata(architecture="qwen3moe", block_count=48, expert_count=128),
         total_bytes=int(17.3 * GIB),

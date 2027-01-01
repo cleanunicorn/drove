@@ -23,7 +23,7 @@ from drove.hardware import HardwareProfile
 from drove.model_config import ModelConfig, resolve_active_mmproj_path, set_model_config_key
 from drove.server_manager import ServerManager, _estimate_model_memory, _ModelInstance
 from drove.startup_errors import BackendStartupError
-from tests.hardware_helpers import GIB, isolated_config, mac_studio_128gb
+from tests.hardware_helpers import GIB, isolated_config, linux_cuda, mac_studio_128gb
 
 
 def make_config(tmp_path: Path) -> Config:
@@ -2131,14 +2131,7 @@ def test_server_manager_passes_coreml_to_asr_on_apple_silicon(
     cmd = manager._build_asr_command("parakeet-tdt-0.6b-v3", primary, ModelConfig(), 9100)
     assert cmd[cmd.index("--device") + 1] == "coreml"
 
-    linux_cuda_hw = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=64 * GIB,
-        gpu_backend="cuda",
-        gpu_vram_bytes=24 * GIB,
-        gpu_count=1,
-    )
+    linux_cuda_hw = linux_cuda(ram_gib=64, vram_gib=24)
     cuda_mgr = ServerManager(
         isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
         hardware=linux_cuda_hw,
@@ -2187,15 +2180,8 @@ async def test_server_manager_resolves_relative_ple_and_auto_tunes_moe(
     monkeypatch.setattr("drove.server_manager.inspect_gguf_model", fake_inspect)
     monkeypatch.setattr("drove.server_manager.detect_llama_capabilities", lambda _bin: caps)
 
-    hw = HardwareProfile(
-        os_name="Linux",
-        arch="x86_64",
-        total_memory_bytes=16 * GIB,
-        perf_cores=8,
-        gpu_backend="cuda",
-        gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU",
-        gpu_vram_bytes=8 * GIB,
-        gpu_count=1,
+    hw = linux_cuda(
+        ram_gib=16, vram_gib=8, perf_cores=8, gpu_name="NVIDIA GeForce RTX 4070 Laptop GPU"
     )
     manager = ServerManager(
         isolated_config(tmp_path, models_dir=tmp_path / "models", auto_tune=True),
@@ -2506,14 +2492,7 @@ async def test_model_tuning_updates_when_secondary_gguf_shard_changes(
     )
     manager = ServerManager(
         isolated_config(tmp_path, models_dir=tmp_path, auto_tune=True),
-        hardware=HardwareProfile(
-            os_name="Linux",
-            arch="x86_64",
-            total_memory_bytes=16 * GIB,
-            gpu_backend="cuda",
-            gpu_vram_bytes=8 * GIB,
-            gpu_count=1,
-        ),
+        hardware=linux_cuda(ram_gib=16, vram_gib=8),
     )
 
     before = await manager._model_tuning(primary, ModelConfig())
@@ -2788,14 +2767,7 @@ async def test_model_tuning_invalidates_cache_when_mmproj_changes_or_disables(
     )
     manager = ServerManager(
         isolated_config(tmp_path, models_dir=models_dir, auto_tune=True),
-        hardware=HardwareProfile(
-            os_name="Linux",
-            arch="x86_64",
-            total_memory_bytes=32 * GIB,
-            gpu_backend="cuda",
-            gpu_vram_bytes=9 * GIB,
-            gpu_count=1,
-        ),
+        hardware=linux_cuda(ram_gib=32, vram_gib=9),
     )
     cfg = ModelConfig(mmproj="mmproj.gguf")
     first = await manager._model_tuning(primary, cfg)

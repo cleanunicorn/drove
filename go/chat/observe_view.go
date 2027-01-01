@@ -24,18 +24,6 @@ const (
 	maxObserveJSONDepth = 64
 )
 
-// Detail sections in display order. Headers and the raw stream start closed.
-var observeSections = []struct {
-	title string
-	open  bool
-}{
-	{"Request Headers", false},
-	{"Request Body", true},
-	{"Response Headers", false},
-	{"Response", true},
-	{"Raw Response", false},
-}
-
 type observePage struct {
 	gen     int
 	offset  int
@@ -69,11 +57,9 @@ type observeModel struct {
 	cancel  context.CancelFunc
 
 	row, top, hscroll int
-	selected          int
 	open              [5]bool
 	detailTop         int
 	detail            []observeLine
-	detailKey         string
 	message           string
 	welcome           bool
 	status            string
@@ -83,7 +69,7 @@ type observeModel struct {
 func newObserveModel(req ToolRequest) *observeModel {
 	m := &observeModel{
 		dir: req.Dir, model: req.Model, logging: req.LoggingEnabled,
-		pal: req.Palette.resolved(), focus: "list", selected: -1, width: 80, height: 24,
+		pal: req.Palette.resolved(), focus: "list", row: -1, width: 80, height: 24,
 	}
 	m.search = panelInput("Search anything…  (press / to focus)", "")
 	m.search.Prompt = "/ "
@@ -106,7 +92,7 @@ func (m *observeModel) stop() {
 func (m *observeModel) request(debounce bool) tea.Cmd {
 	m.gen++
 	m.stop()
-	m.entries, m.selected, m.row, m.top, m.detail, m.detailKey = nil, -1, 0, 0, nil, ""
+	m.entries, m.row, m.top, m.detail = nil, -1, 0, nil
 	m.loading = true
 	text := "Loading requests…"
 	if m.query != "" {
@@ -223,14 +209,13 @@ func (m *observeModel) selectRow(i int) {
 	if i < 0 || i >= len(m.entries) {
 		return
 	}
-	if i != m.selected {
+	if i != m.row {
 		m.detailTop = 0
-		for j, s := range observeSections {
-			m.open[j] = s.open
-		}
+		// Only the request body and response start open.
+		m.open = [5]bool{1: true, 3: true}
 	}
-	m.row, m.selected = i, i
-	m.detail, m.detailKey = nil, ""
+	m.row = i
+	m.detail = nil
 	m.scrollList()
 }
 
@@ -280,7 +265,7 @@ func (m *observeModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
-		m.detail, m.detailKey = nil, ""
+		m.detail = nil
 		m.scrollList()
 	case observePage:
 		return m, m.receive(v)
@@ -349,7 +334,7 @@ func (m *observeModel) key(k tea.KeyMsg) tea.Cmd {
 	case "tab", "shift+tab":
 		if m.focus == "detail" {
 			m.setFocus("list")
-		} else if m.selected >= 0 {
+		} else if m.row >= 0 {
 			m.setFocus("detail")
 		}
 		return nil
@@ -382,7 +367,7 @@ func (m *observeModel) key(k tea.KeyMsg) tea.Cmd {
 	case "right", "l":
 		m.hscroll += observeHScrollStep
 	case "enter":
-		if m.selected >= 0 {
+		if m.row >= 0 {
 			m.setFocus("detail")
 		}
 	}
@@ -393,17 +378,13 @@ func (m *observeModel) detailKeyPress(k tea.KeyMsg) tea.Cmd {
 	page := max(1, m.bodyHeight()-1)
 	switch k.String() {
 	case "up", "k":
-		m.detailTop--
-		m.clampDetailTop()
+		m.scrollDetail(-1)
 	case "down", "j":
-		m.detailTop++
-		m.clampDetailTop()
+		m.scrollDetail(1)
 	case "pgup":
-		m.detailTop -= page
-		m.clampDetailTop()
+		m.scrollDetail(-page)
 	case "pgdown", " ":
-		m.detailTop += page
-		m.clampDetailTop()
+		m.scrollDetail(page)
 	case "home", "g":
 		m.detailTop = 0
 	case "end", "G":
@@ -418,7 +399,7 @@ func (m *observeModel) toggle(section int) {
 		return
 	}
 	m.open[section] = !m.open[section]
-	m.detail, m.detailKey = nil, ""
+	m.detail = nil
 }
 
 func (m *observeModel) searchChanged() tea.Cmd {
@@ -444,16 +425,13 @@ func (m *observeModel) mouse(ev tea.MouseMsg) tea.Cmd {
 		if ev.Button == tea.MouseButtonWheelUp {
 			step = -3
 		}
-		switch {
-		case hit != nil && (hit.name == "detail" || strings.HasPrefix(hit.name, "section")):
-			m.detailTop += step
-			m.clampDetailTop()
-		case hit != nil && (hit.name == "list" || strings.HasPrefix(hit.name, "row") || hit.name == "search" || hit.name == "prev" || hit.name == "next"):
-			m.selectRow(max(0, min(len(m.entries)-1, m.row+step)))
-		case m.focus == "detail":
-			m.detailTop += step
-			m.clampDetailTop()
-		default:
+		detail := m.focus == "detail"
+		if hit != nil {
+			detail = hit.name == "detail" || strings.HasPrefix(hit.name, "section")
+		}
+		if detail {
+			m.scrollDetail(step)
+		} else {
 			m.selectRow(max(0, min(len(m.entries)-1, m.row+step)))
 		}
 		return nil
@@ -473,7 +451,7 @@ func (m *observeModel) mouse(ev tea.MouseMsg) tea.Cmd {
 		m.setFocus("detail")
 		m.toggle(i)
 	case hit.name == "detail":
-		if m.selected >= 0 {
+		if m.row >= 0 {
 			m.setFocus("detail")
 		}
 	case hit.name == "prev":
@@ -563,7 +541,7 @@ func (m *observeModel) listView(height int) []string {
 		}
 		line := m.hcut(m.row2line(m.cells(m.entries[i].Record), cols), w)
 		style := lipgloss.NewStyle().Foreground(p.Text)
-		if i == m.selected {
+		if i == m.row {
 			if m.focus == "list" {
 				style = style.Reverse(true).Bold(true)
 			} else {
@@ -572,7 +550,7 @@ func (m *observeModel) listView(height int) []string {
 		}
 		out = append(out, style.Render(fit(line, w)))
 		if len(out) <= height {
-			m.regions = append(m.regions, region{name: "row" + strconv.Itoa(i), x: 0, y: 1 + len(out) - 1, w: w, h: 1})
+			m.regions = append(m.regions, region{name: "row" + strconv.Itoa(i), x: 0, y: len(out), w: w, h: 1})
 		}
 	}
 
@@ -652,7 +630,7 @@ func (m *observeModel) detailView(x, height int) []string {
 	w := m.detailWidth()
 	m.regions = append(m.regions, region{name: "detail", x: x, y: 1, w: w, h: height})
 	out := make([]string, height)
-	if m.selected < 0 || m.selected >= len(m.entries) {
+	if m.row < 0 || m.row >= len(m.entries) {
 		msg := safeText(m.message)
 		lines := strings.Split(ansi.Wrap(msg, max(10, w-8), " "), "\n")
 		if m.welcome {
@@ -674,7 +652,7 @@ func (m *observeModel) detailView(x, height int) []string {
 		}
 		return out
 	}
-	m.clampDetailTop()
+	m.scrollDetail(0)
 	for i := 0; i < height; i++ {
 		j := m.detailTop + i
 		if j >= len(m.detail) {
@@ -690,21 +668,19 @@ func (m *observeModel) detailView(x, height int) []string {
 }
 
 func (m *observeModel) ensureDetail() {
-	if m.selected < 0 || m.selected >= len(m.entries) {
-		m.detail, m.detailKey = nil, ""
+	if m.row < 0 || m.row >= len(m.entries) {
+		m.detail = nil
 		return
 	}
-	w := m.detailWidth()
-	key := fmt.Sprintf("%d:%d:%d:%v", m.gen, m.selected, w, m.open)
-	if m.detailKey != key {
-		m.detail = m.buildDetail(m.entries[m.selected].Record, max(10, w-4))
-		m.detailKey = key
+	// Loading, row selection, resizing and section toggles clear the cache.
+	if m.detail == nil {
+		m.detail = m.buildDetail(m.entries[m.row].Record, max(10, m.detailWidth()-4))
 	}
 }
 
-func (m *observeModel) clampDetailTop() {
+func (m *observeModel) scrollDetail(delta int) {
 	m.ensureDetail()
-	m.detailTop = max(0, min(m.detailTop, len(m.detail)-m.bodyHeight()))
+	m.detailTop = max(0, min(m.detailTop+delta, len(m.detail)-m.bodyHeight()))
 }
 
 func center(s string, w int) string {

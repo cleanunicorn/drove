@@ -967,10 +967,6 @@ class ChatApp:
         self._event("reset")
         self._follow_output()
 
-    def _order_tool(self, bubble: Message, entry: ToolCallEntry) -> None:
-        bubble.tools.remove(entry)
-        bubble.tools.append(entry)
-
     async def _replay_history(self) -> None:
         if self._history and "summary" in self._history[0]:
             await self._display_item(
@@ -2480,19 +2476,32 @@ class ChatApp:
             if run is not None or self._ticking or self.is_generating or clock != last:
                 self.changed.set()
 
-    async def _show_preparing(
+    async def _present_token(
         self,
         turn: ChatTurn,
         entries: dict[int, ToolCallEntry],
-        index: int,
-        call: dict[str, str],
+        event: dict[str, Any],
+        tool_calls: dict[int, dict[str, str]],
     ) -> None:
+        assert turn.bubble is not None
+        if event["kind"] == "thinking":
+            await turn.bubble.append_thinking(event["chunk"])
+            self._mark_event(turn, "thinking")
+            return
+        if event["kind"] == "content":
+            turn.bubble.finish_thinking()
+            await turn.bubble.append_text(event["chunk"])
+            self._mark_event(turn, "replying")
+            return
+
+        index = event["index"]
+        call = tool_calls[index]
+        self._mark_event(turn, "replying")
         if (entry := entries.get(index)) is not None:
             entry.tool_name, entry.arguments = call["name"], call["arguments"]
             return
         if not call["name"]:
             return
-        assert turn.bubble is not None
         entry = await turn.bubble.append_tool_call(
             call["name"], call["arguments"], preparing=True, expanded=self._tool_output_expanded
         )
@@ -2500,6 +2509,28 @@ class ChatApp:
         turn.preparing.append(entry)
         self._tool_clock(True)
         self._update_status()
+
+    def _ready_tools(
+        self,
+        turn: ChatTurn,
+        entries: dict[int, ToolCallEntry],
+        tool_calls: dict[int, dict[str, str]],
+    ) -> dict[int, int]:
+        """Match displayed calls and their positions to the saved reply."""
+        assert turn.bubble is not None
+        if not turn.record.get("content") and not turn.record.get("thinking"):
+            turn.bubble.tool_only = True
+        positions = {index: pos for pos, index in enumerate(sorted(tool_calls))}
+        for index in positions:
+            if (entry := entries.get(index)) is not None:
+                turn.bubble.tools.remove(entry)
+                turn.bubble.tools.append(entry)
+                entry.arguments = normalize_cd_workdir(
+                    entry.tool_name, tool_calls[index]["arguments"]
+                )
+                entry.ready()
+        self._update_status()
+        return positions
 
     def _drop_preparing(self, turn: ChatTurn) -> None:
         for entry in turn.preparing:
@@ -2971,7 +3002,6 @@ class ChatApp:
             # Ask only after a quiet spell: a model that just answered is still loaded.
             self._start_job(self._probe_cold_start(turn), exit_on_error=False)
         t_first: float | None = None
-        had_tool_calls = False
         successful = False
         # A request the endpoint rejects as too long is compacted and resent once.
         try:
@@ -2981,7 +3011,7 @@ class ChatApp:
             from drove.agent_loop import AgentLoop
 
             entries: dict[int, ToolCallEntry] = {}
-            positions: dict[int, int] = {}  # a call's place in the saved reply
+            positions: dict[int, int] = {}
             stop_reason = "end_turn"
 
             async def recover() -> bool:
@@ -2999,11 +3029,12 @@ class ChatApp:
                 return await AgentLoop.with_overflow_retry(turn, request, recover)
 
             async def request() -> dict[int, dict[str, str]]:
-                nonlocal t_first, had_tool_calls, stop_reason
+                nonlocal t_first, stop_reason, positions
+                after_tools = bool(positions)
                 turn.bubble = Message(
                     "assistant",
                     model="Drove" if "model" not in turn.record else turn.model,
-                    continuation=had_tool_calls,
+                    continuation=after_tools,
                     timestamp=datetime.now(),
                     thinking_display=self._thinking_display,
                 )
@@ -3019,33 +3050,23 @@ class ChatApp:
                     event: dict[str, Any], tool_calls: dict[int, dict[str, str]]
                 ) -> None:
                     nonlocal req_first, req_chunks, t_first
-                    assert turn.bubble is not None
-                    if event["kind"] in {"thinking", "content", "tool_call"} and req_first is None:
-                        # One clock read marks both first tokens.
-                        # a tool call's arguments are generated tokens too.
-                        req_first = float(_tui.time.monotonic())
-                        if t_first is None:
-                            t_first = req_first
-                    if event["kind"] == "context_length":
+                    kind = event["kind"]
+                    if kind in {"thinking", "content", "tool_call"}:
+                        if req_first is None:
+                            # One clock read marks the first token of both request and turn.
+                            req_first = float(_tui.time.monotonic())
+                            if t_first is None:
+                                t_first = req_first
+                        if kind != "tool_call":
+                            req_chunks += 1
+                        await self._present_token(turn, entries, event, tool_calls)
+                    elif kind == "context_length":
                         self._set_context_length(event["context_length"])
                         self._update_status()
-                        return
-                    if event["kind"] == "timings":
-                        timings.update(event["timings"])
-                    elif event["kind"] == "thinking":
-                        req_chunks += 1
-                        await turn.bubble.append_thinking(event["chunk"])
-                        self._mark_event(turn, "thinking")
-                    elif event["kind"] == "content":
-                        req_chunks += 1
-                        turn.bubble.finish_thinking()
-                        await turn.bubble.append_text(event["chunk"])
-                        self._mark_event(turn, "replying")
-                    elif event["kind"] == "tool_call":
-                        tc = tool_calls[event["index"]]
-                        self._mark_event(turn, "replying")
-                        await self._show_preparing(turn, entries, event["index"], tc)
-                    self.changed.set()
+                    else:
+                        if kind == "timings":
+                            timings.update(event["timings"])
+                        self.changed.set()
 
                 # Tool follow-ups and overflow retries are separate streams within a turn.
                 self._request_number += 1
@@ -3070,35 +3091,19 @@ class ChatApp:
                 turn.bubble.finish_thinking()
                 self._record_usage(usage)
                 self._record_request_rate(
-                    timings, req_chunks, req_first, req_end, after_tools=had_tool_calls
+                    timings, req_chunks, req_first, req_end, after_tools=after_tools
                 )
                 self._last_ttft = t_first - t_start if t_first is not None else None
                 self._last_reply_at = datetime.now()
-                self._last_reply_outcome = (
-                    "Max tokens"
-                    if stop_reason == "max_tokens"
-                    else "Refused"
-                    if stop_reason == "refusal"
-                    else "Tool calls"
-                    if tool_calls
-                    else "Ended"
-                )
+                if stop_reason == "max_tokens":
+                    self._last_reply_outcome = "Max tokens"
+                elif stop_reason == "refusal":
+                    self._last_reply_outcome = "Refused"
+                else:
+                    self._last_reply_outcome = "Tool calls" if tool_calls else "Ended"
                 self._update_status()
                 if tool_calls and stop_reason == "end_turn":
-                    if not turn.record.get("content") and not turn.record.get("thinking"):
-                        turn.bubble.tool_only = True
-                    had_tool_calls = True
-                    positions.clear()
-                    for position, index in enumerate(sorted(tool_calls)):
-                        positions[index] = position
-                        if (entry := entries.get(index)) is not None:
-                            self._order_tool(turn.bubble, entry)
-                            # Show the form that is saved, so a resumed chat looks the same.
-                            entry.arguments = normalize_cd_workdir(
-                                entry.tool_name, tool_calls[index]["arguments"]
-                            )
-                            entry.ready()
-                    self._update_status()
+                    positions = self._ready_tools(turn, entries, tool_calls)
                 return tool_calls
 
             def can_parallelize(call: dict[str, str]) -> bool:

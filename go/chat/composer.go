@@ -656,7 +656,7 @@ func (c *Composer) Drag(x, y int) {
 
 // A command description may include the usage, as "/rename NAME — ...".
 func (item suggestion) description() (args, desc string) {
-	desc = strings.Join(strings.Fields(clean(item.Description)), " ")
+	desc = panelLine(item.Description)
 	if usage, rest, ok := strings.Cut(desc, " — "); ok && (usage == item.Name || strings.HasPrefix(usage, item.Name+" ")) {
 		args = strings.TrimPrefix(usage, item.Name)
 		desc = rest

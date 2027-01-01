@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -175,10 +176,7 @@ func transcriptTitle(e Entry, p Palette) (string, lipgloss.Color) {
 	case "user":
 		heading, color = "› You", p.Accent
 	case "assistant":
-		label := e.Model
-		if label == "" {
-			label = "Assistant"
-		}
+		label := cmp.Or(e.Model, "Assistant")
 		if e.Stopped {
 			label = "Stopped · " + label
 		}
@@ -207,7 +205,7 @@ func transcriptTitle(e Entry, p Palette) (string, lipgloss.Color) {
 	if e.Timestamp != "" {
 		heading += "  " + e.Timestamp
 	}
-	return strings.Join(strings.Fields(clean(heading)), " "), color
+	return panelLine(heading), color
 }
 
 // Keep the outcome, elapsed time or preparing character count readable when

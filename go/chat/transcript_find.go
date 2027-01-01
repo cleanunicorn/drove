@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -225,10 +226,7 @@ func (t *Transcript) pickerView() string {
 		rows[0] = lipgloss.NewStyle().Foreground(t.palette.Accent).Bold(true).Render("Copy code block")
 	}
 	for i, block := range t.blocks[top : top+count] {
-		lang := block.language
-		if lang == "" {
-			lang = "plain"
-		}
+		lang := cmp.Or(block.language, "plain")
 		preview, _, _ := strings.Cut(block.code, "\n")
 		if block.code == "" {
 			preview = "(empty)"
@@ -237,7 +235,7 @@ func (t *Transcript) pickerView() string {
 		if t.height > 1 {
 			row++
 		}
-		line := strings.ReplaceAll(clean(fmt.Sprintf(" %d · %s   %s", top+i+1, lang, preview)), "\t", "    ")
+		line := safeText(fmt.Sprintf(" %d · %s   %s", top+i+1, lang, preview))
 		if t.pickerActionsVisible() {
 			line = fit(line, t.width-len(pickerActions)) + pickerActions
 		}

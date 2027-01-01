@@ -97,26 +97,29 @@ func ExtractUsage(body []byte) TokenUsage {
 }
 
 func extractTokensFromObj(data map[string]any, out *TokenUsage) {
-	if usage, ok := data["usage"].(map[string]any); ok {
-		if v := asInt(usage["prompt_tokens"]); v != 0 {
-			out.Prompt = v
-		}
-		if v := asInt(usage["completion_tokens"]); v != 0 {
-			out.Completion = v
-		}
+	// Both decoding paths use encoding/json's default float64 for numbers.
+	// Missing or nonnumeric fields count as zero.
+	count := func(v any) int {
+		n, _ := v.(float64)
+		return int(n)
+	}
+	usage, _ := data["usage"].(map[string]any)
+	if v := count(usage["prompt_tokens"]); v != 0 {
+		out.Prompt = v
+	}
+	if v := count(usage["completion_tokens"]); v != 0 {
+		out.Completion = v
 	}
 
-	if timings, ok := data["timings"].(map[string]any); ok {
-		if out.Prompt == 0 {
-			out.Prompt = asInt(timings["prompt_n"])
-		}
-		if out.Completion == 0 {
-			out.Completion = asInt(timings["predicted_n"])
-		}
-		if v, ok := asFloat(timings["predicted_per_second"]); ok && v > 0 {
-			val := v
-			out.Speed = &val
-		}
+	timings, _ := data["timings"].(map[string]any)
+	if out.Prompt == 0 {
+		out.Prompt = count(timings["prompt_n"])
+	}
+	if out.Completion == 0 {
+		out.Completion = count(timings["predicted_n"])
+	}
+	if speed, ok := timings["predicted_per_second"].(float64); ok && speed > 0 {
+		out.Speed = &speed
 	}
 }
 
@@ -127,58 +130,16 @@ func extractTrailingObjects(text string, out *TokenUsage) {
 		if idx < 0 {
 			continue
 		}
-		colonRel := strings.IndexByte(text[idx+len(needle):], ':')
-		if colonRel < 0 {
+		_, value, _ := strings.Cut(text[idx+len(needle):], ":")
+		value = strings.TrimLeft(value, " \t\r\n")
+		if !strings.HasPrefix(value, "{") {
 			continue
 		}
-		start := idx + len(needle) + colonRel + 1
-		for start < len(text) && isJSONSpace(text[start]) {
-			start++
-		}
-		if start >= len(text) || text[start] != '{' {
-			continue
-		}
-		dec := json.NewDecoder(strings.NewReader(text[start:]))
+		dec := json.NewDecoder(strings.NewReader(value))
 		var obj map[string]any
 		if err := dec.Decode(&obj); err != nil || obj == nil {
 			continue
 		}
 		extractTokensFromObj(map[string]any{key: obj}, out)
-	}
-}
-
-func isJSONSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
-}
-
-func asInt(v any) int {
-	switch n := v.(type) {
-	case float64:
-		return int(n)
-	case int:
-		return n
-	case int64:
-		return int(n)
-	case json.Number:
-		i, _ := n.Int64()
-		return int(i)
-	default:
-		return 0
-	}
-}
-
-func asFloat(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
-	case int:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case json.Number:
-		f, err := n.Float64()
-		return f, err == nil
-	default:
-		return 0, false
 	}
 }

@@ -438,7 +438,7 @@ func TestMouseModeOutputAugmentsMouseTransitions(t *testing.T) {
 		mode string
 		want string
 	}{
-		{"all-motion", "\x1b[?1003h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1003h\x1b[?1006hframe\x1b[?1002l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
+		{"all-motion", "\x1b[?1003h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1003h" + keyModeSetup + "\x1b[?1006hframe\x1b[?1002l" + keyModeReset + "\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
 		{"cell-motion", "\x1b[?1002h", "\x1b[?1049h" + mouseModeSetup + "\x1b[?1006hframe\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

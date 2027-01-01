@@ -213,12 +213,12 @@ async def _run(chat: GoChat, binary: Path, picker: ModelPicker | None) -> str | 
                     proc.kill()
                 await proc.wait()
             if proc.returncode is not None and proc.returncode < 0:
-                # A killed renderer could not restore mouse, paste, cursor
+                # A killed renderer could not restore key, mouse, paste, cursor
                 # or alternate-screen modes. termios alone cannot reset these.
                 with suppress(OSError), nonblocking(sys.stdout.fileno()):
                     os.write(
                         sys.stdout.fileno(),
-                        b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+                        b"\x1b[>4m\x1b[<1u\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
                         b"\x1b[?2004l\x1b[?25h\x1b[?1049l\x1b[0m",
                     )
             await _shutdown(chat)

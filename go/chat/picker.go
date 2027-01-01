@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -20,7 +19,7 @@ type pickModel struct {
 	row, top        int
 	width, height   int
 	chosen          string
-	regions         []region
+	regions         []panelHit
 
 	back, wentBack   bool
 	multi, confirmed bool
@@ -88,12 +87,12 @@ func (m *pickModel) toggle(i int) {
 
 // Check everything, or clear a list that is already fully checked.
 func (m *pickModel) toggleAll() {
-	all := len(m.checked) == len(m.options)
-	clear(m.checked)
+	if len(m.checked) == len(m.options) {
+		clear(m.checked)
+		return
+	}
 	for i := range m.options {
-		if !all {
-			m.checked[i] = true
-		}
+		m.checked[i] = true
 	}
 }
 
@@ -141,10 +140,12 @@ func (m *pickModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.move(0)
 		case "end", "G":
 			m.move(len(m.options) - 1)
-		case "pgup":
-			m.move(m.row - m.listHeight())
-		case "pgdown":
-			m.move(m.row + m.listHeight())
+		case "pgup", "pgdown":
+			_, step := m.layout()
+			if v.String() == "pgup" {
+				step = -step
+			}
+			m.move(m.row + step)
 		}
 	case tea.MouseMsg:
 		switch v.Button {
@@ -157,23 +158,24 @@ func (m *pickModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			for _, r := range m.regions {
-				if r.contains(v.X, v.Y) {
-					i, _ := strconv.Atoi(r.name)
-					if m.multi {
-						m.notice = ""
-						m.move(i)
-						m.toggle(i)
-						return m, nil
-					}
-					return m, m.choose(i)
+				if v.Y != r.y || v.X < r.x || v.X >= r.x+r.width {
+					continue
 				}
+				if !m.multi {
+					return m, m.choose(r.index)
+				}
+				m.notice = ""
+				m.move(r.index)
+				m.toggle(r.index)
+				return m, nil
 			}
 		}
 	}
 	return m, nil
 }
 
-func (m *pickModel) guidanceLines() []string {
+// Return the visible guidance and remaining rows inside the bordered list.
+func (m *pickModel) layout() ([]string, int) {
 	var lines []string
 	for _, l := range strings.Split(safeText(m.guidance), "\n") {
 		lines = append(lines, strings.Split(ansi.Wrap(l, max(10, m.width-4), " "), "\n")...)
@@ -182,12 +184,7 @@ func (m *pickModel) guidanceLines() []string {
 	if room := max(1, m.height-6-min(3, len(m.options))); len(lines) > room {
 		lines = append(lines[:room-1], "…")
 	}
-	return lines
-}
-
-// Rows available inside the bordered list.
-func (m *pickModel) listHeight() int {
-	return max(1, m.height-len(m.guidanceLines())-6)
+	return lines, max(1, m.height-len(lines)-6)
 }
 
 func (m *pickModel) footer() string {
@@ -212,7 +209,8 @@ func (m *pickModel) View() string {
 	w := m.width
 	m.regions = m.regions[:0]
 	rows := []string{lipgloss.NewStyle().Bold(true).Foreground(p.Primary).Background(p.Surface).Render(fit(" "+panelLine(m.title), w)), ""}
-	for _, l := range m.guidanceLines() {
+	guidance, height := m.layout()
+	for _, l := range guidance {
 		rows = append(rows, "  "+tint(p.Text, l))
 	}
 	rows = append(rows, "")
@@ -229,12 +227,10 @@ func (m *pickModel) View() string {
 		if o.Separator && i > 0 {
 			items = append(items, item{tint(p.Muted, strings.Repeat("─", inner)), -1})
 		}
-		if i == m.row {
-			at = len(items)
-		}
 		style := lipgloss.NewStyle().Foreground(p.Text)
 		marker := "  "
 		if i == m.row {
+			at = len(items)
 			style = style.Reverse(true).Bold(true)
 			marker = "❯ "
 		}
@@ -245,7 +241,6 @@ func (m *pickModel) View() string {
 		}
 		items = append(items, item{style.Render(fit(marker+panelLine(o.Label), inner)), i})
 	}
-	height := m.listHeight()
 	m.top = scrollTop(m.top, at, len(items), height)
 	border := lipgloss.NewStyle().Foreground(p.Accent)
 	rows = append(rows, "  "+border.Render("╭"+strings.Repeat("─", inner+2)+"╮"))
@@ -254,7 +249,7 @@ func (m *pickModel) View() string {
 		if j := m.top + i; j < len(items) {
 			text = items[j].text
 			if items[j].index >= 0 && len(rows) < m.height-1 {
-				m.regions = append(m.regions, region{name: strconv.Itoa(items[j].index), x: 4, y: len(rows), w: inner, h: 1})
+				m.regions = append(m.regions, panelHit{x: 4, y: len(rows), width: inner, index: items[j].index})
 			}
 		}
 		rows = append(rows, "  "+border.Render("│")+" "+fit(text, inner)+" "+border.Render("│"))

@@ -410,7 +410,7 @@ func TestChromeNewlinesPyQuoteTinyRegionsAndDeepJSON(t *testing.T) {
 	}
 	for _, r := range pm.regions {
 		if r.y >= pm.height-1 {
-			t.Fatalf("clipped picker region %s at y=%d overlaps footer on height=%d", r.name, r.y, pm.height)
+			t.Fatalf("clipped picker region %d at y=%d overlaps footer on height=%d", r.index, r.y, pm.height)
 		}
 	}
 

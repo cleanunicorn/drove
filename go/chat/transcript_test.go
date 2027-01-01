@@ -276,6 +276,27 @@ func TestTranscriptFindPartsNavigationReopen(t *testing.T) {
 	}
 }
 
+func TestTranscriptPagingDuringFind(t *testing.T) {
+	var tr Transcript
+	tr.Set(transcriptFixture(20), "fold", false)
+	tr.View(60, 10, Palette{})
+	transcriptKey(t, &tr, tea.KeyCtrlF)
+	tr.View(60, 10, Palette{})
+	bottom := tr.top
+	transcriptKey(t, &tr, tea.KeyPgUp)
+	if tr.top != bottom-8 {
+		t.Fatal("page up should account for the find bar")
+	}
+	transcriptKey(t, &tr, tea.KeyPgDown)
+	if tr.top != bottom {
+		t.Fatal("page down did not return to the bottom")
+	}
+	transcriptKey(t, &tr, tea.KeyPgUp)
+	if a := transcriptKey(t, &tr, tea.KeyCtrlEnd); a.tip != "follow" || tr.top != bottom || !tr.find.open {
+		t.Fatal("follow should keep the find bar open")
+	}
+}
+
 func TestTextSelectionSilentCopy(t *testing.T) {
 	var s TextSelection
 	lines := []string{"\x1b[34mfirst 你好 world\x1b[0m", "line two"}

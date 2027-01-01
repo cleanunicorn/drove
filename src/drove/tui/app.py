@@ -965,12 +965,6 @@ class ChatApp:
             self.items.remove(item)
             self.changed.set()
 
-    def _display_queued(self, prompt_id: int, shown: str) -> None:
-        # Reuse the controller's placeholders. Rebuilding user_content on every
-        # frame would hash the bytes of every queued image again.
-        self._queued_rows[prompt_id] = {"ID": str(prompt_id), "Role": "queue", "Body": shown}
-        self.changed.set()
-
     async def _reset_transcript(self) -> None:
         self.items.clear()
         self._event("reset")
@@ -2321,9 +2315,11 @@ class ChatApp:
         self, text: str, typed: str | None = None, images: tuple[ImageAttachment, ...] = ()
     ) -> None:
         self._next_queue_id += 1
+        prompt = QueuedPrompt(self._next_queue_id, text, typed or text, images)
+        # Cache the placeholder so each frame avoids hashing every queued image again.
         shown = content_text(user_content(text, images))
-        self._display_queued(self._next_queue_id, shown)
-        self._queue.append(QueuedPrompt(self._next_queue_id, text, typed or text, images))
+        self._queued_rows[prompt.id] = {"ID": str(prompt.id), "Role": "queue", "Body": shown}
+        self._queue.append(prompt)
         self._update_status()
 
     def _clear_queue(self) -> None:
@@ -2345,34 +2341,28 @@ class ChatApp:
         self._reattach([image for p in prompts for image in p.images])
         self.notify("Your queued messages are back in the composer.")
 
+    def _queue_busy(self) -> bool:
+        return self.is_generating or self._awaiting_command() or self._model_picker_open
+
     async def _dispatch_queued(self) -> bool:
         """Return whether a queued message started a turn."""
-        if (
-            self.is_generating
-            or self._awaiting_command()
-            or self._model_picker_open
-            or self._queue_paused
-            or not self._queue
-        ):
+        if self._queue_busy() or self._queue_paused or not self._queue:
             return False
         prompt = self._queue[0]
-        if prompt.images and await self._lacks_vision(self._model):
-            if self._queue and self._queue[0] is prompt and not self._queue_paused:
+        if prompt.images:
+            lacks_vision = await self._lacks_vision(self._model)
+            # A stop, takeback or another dispatch may have raced the catalog lookup.
+            if self._queue_paused or not self._queue or self._queue[0] is not prompt:
+                return False
+            if lacks_vision:
                 self._queue_paused = True
                 await self._show_note(
                     f"Queue paused: {self._model} does not list the vision capability, so the "
                     "queued message with images was not sent. Cancel it, then resume the queue."
                 )
-            return False
-        if (
-            self.is_generating
-            or self._awaiting_command()
-            or self._model_picker_open
-            or self._queue_paused
-            or not self._queue
-            or self._queue[0] is not prompt
-        ):
-            return False
+                return False
+            if self._queue_busy():
+                return False
         self._queue.popleft()
         self._start_turn(prompt.text, prompt.images)
         return True

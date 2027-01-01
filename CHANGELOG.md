@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.67.2 (2027-01-01)
+
 ### Fixed
 
 - Stopped [`drove tune --bench`](docs/commands/tune.md#how-trials-work) from

@@ -890,6 +890,19 @@ observe_app = typer.Typer(
 app.add_typer(observe_app, name="observe")
 
 
+def _require_observe_logs(config: Config) -> None:
+    if not config.observe_dir.exists():
+        warning(
+            "No observe logs found.",
+            next_step=(
+                "Run drove config observe true, then make some requests."
+                if not config.observe
+                else "Make some requests through drove, then open observe again."
+            ),
+        )
+        raise typer.Exit(1)
+
+
 def _run_go_observe(config: Config, model: str | None) -> None:
     """Show the Go request browser, or exit with a clear next step."""
     from drove.cli.tui_logging import suppress_terminal_logging
@@ -901,16 +914,7 @@ def _run_go_observe(config: Config, model: str | None) -> None:
     )
 
     if not is_terminal():
-        if not config.observe_dir.exists():
-            warning(
-                "No observe logs found.",
-                next_step=(
-                    "Run drove config observe true, then make some requests."
-                    if not config.observe
-                    else "Make some requests through drove, then open observe again."
-                ),
-            )
-            raise typer.Exit(1)
+        _require_observe_logs(config)
         error(
             "drove observe requires an interactive terminal.",
             next_step="Use `drove observe web` to browse logs in a browser.",
@@ -995,17 +999,7 @@ def web(
     config = ctx.obj["config"]
     model: str | None = ctx.obj.get("observe_model")
 
-    if not config.observe_dir.exists():
-        warning(
-            "No observe logs found.",
-            next_step=(
-                "Run drove config observe true, then make some requests."
-                if not config.observe
-                else "Make some requests through drove, then open observe again."
-            ),
-        )
-        raise typer.Exit(1)
-
+    _require_observe_logs(config)
     banner()
     web_app = create_observe_app(config.observe_dir, model=model)
     info(f"Observe web UI: http://{host}:{port}")

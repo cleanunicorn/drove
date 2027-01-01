@@ -181,7 +181,6 @@ from drove.tui.pane import (
 )
 from drove.tui.previews import (
     TOOL_DENIED,
-    TOOL_OUTPUT_LINES,
     WARNINGS_KEPT,
     ToolOutputTail,
     _compact_tokens,
@@ -367,15 +366,6 @@ def _escape_draft(text: str) -> str:
 
 def _background_commands(count: int) -> str:
     return f"{count} background command{'s' if count != 1 else ''}"
-
-
-def _output_tail(output: str) -> str:
-    """The last lines of *output*, as the live view shows them."""
-    lines = output.rstrip("\n").split("\n")
-    shown = "\n".join(lines[-TOOL_OUTPUT_LINES:])
-    if len(lines) > TOOL_OUTPUT_LINES:
-        shown = "… earlier output omitted\n" + shown
-    return shown
 
 
 def _request_chars(history: list[dict[str, Any]]) -> int:

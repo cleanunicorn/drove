@@ -19,11 +19,11 @@ from drove.chat_extensions import AUTOCOMPLETE_DESCRIPTION_LIMIT, Skill, one_lin
 from drove.chat_images import content_text, dropped_image_paths
 from drove.snapshots import is_snapshot_id
 from drove.tool_output import INLINE_CHARS, output_id
-from drove.tui.app import ChatApp, TerminalSize, _output_tail
+from drove.tui.app import ChatApp, TerminalSize
 from drove.tui.clipboard import run_system_clipboard, system_clipboard_commands
 from drove.tui.modals import HistorySearch
 from drove.tui.pane import format_duration
-from drove.tui.previews import TOOL_HELP
+from drove.tui.previews import TOOL_HELP, _output_tail
 from drove.tui.tips import CLIENT_TIPS, TIPS
 from drove.tui.widgets import (
     Message,

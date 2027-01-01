@@ -728,7 +728,6 @@ class ChatApp:
 
     def action_show_details(self) -> None:
         self._learn_hint("details")
-
         self._open_dialog(ChatDetails(self._details_text), lambda _: self._focus_default_target())
 
     def action_toggle_pane(self) -> None:
@@ -1138,10 +1137,7 @@ class ChatApp:
             await self._show_note(error)
             return
 
-        if self._shell_run is not None and cmd in {
-            "/new",
-            "/clear",
-        }:
+        if self._shell_run is not None and cmd in {"/new", "/clear"}:
             await self._show_note(_WAIT_FOR_COMMAND)
             return
 
@@ -1258,40 +1254,7 @@ class ChatApp:
             await self._maybe_ask_project_context()
 
         elif cmd == "/sessions":
-            warnings: list[str] = []
-            sessions = await asyncio.to_thread(
-                list_all_sessions,
-                self._sessions_dir,
-                endpoint=self._endpoint,
-                include_legacy=True,
-                warn=warnings.append,
-            )
-            for message in warnings:
-                logger.warning("%s", message)
-            if not sessions:
-                await self._show_note("No saved conversations for this endpoint.")
-                return
-            self._learn_hint("sessions")
-            picker = SessionPicker(
-                sessions,
-                current_model=self._model,
-                sessions_dir=self._sessions_dir,
-                active_session_id=self._session.id,
-                cwd=str(self._cwd),
-                rename_active=self._set_name,
-            )
-            result = await self.push_screen_wait(picker)
-            if result is not None:
-                if (result.model, result.id) == (self._session.model, self._session.id):
-                    # Already open; the picker's copy may predate a reply that ran behind it.
-                    return
-                if await self._session_change_blocked():
-                    return
-                if result.endpoint is None and not await self.push_screen_wait(
-                    LegacySessionConfirmation(self._endpoint)
-                ):
-                    return
-                await self._load_session(result)
+            await self._choose_session()
 
         elif cmd == "/theme":
             if not arg:
@@ -1301,8 +1264,6 @@ class ChatApp:
                 )
                 if picked is not None:
                     await self._apply_theme(picked)
-            elif arg not in self.available_themes:
-                await self._show_note(f"Unknown theme '{arg}'. Run /theme to pick one.")
             else:
                 await self._apply_theme(arg)
 
@@ -1896,6 +1857,40 @@ class ChatApp:
             await self._show_note(f"No file changes since {since}.")
             return
         self._open_dialog(DiffViewer(f"Changes since {since} · {stat}", _cap_diff(diff)))
+
+    async def _choose_session(self) -> None:
+        warnings: list[str] = []
+        sessions = await asyncio.to_thread(
+            list_all_sessions,
+            self._sessions_dir,
+            endpoint=self._endpoint,
+            include_legacy=True,
+            warn=warnings.append,
+        )
+        for message in warnings:
+            logger.warning("%s", message)
+        if not sessions:
+            await self._show_note("No saved conversations for this endpoint.")
+            return
+        self._learn_hint("sessions")
+        picker = SessionPicker(
+            sessions,
+            current_model=self._model,
+            sessions_dir=self._sessions_dir,
+            active_session_id=self._session.id,
+            cwd=str(self._cwd),
+            rename_active=self._set_name,
+        )
+        result = await self.push_screen_wait(picker)
+        # The picker's copy of the active session may predate a reply that ran behind it.
+        if result is None or (result.model, result.id) == (self._session.model, self._session.id):
+            return
+        if result.endpoint is None:
+            if await self._session_change_blocked():
+                return
+            if not await self.push_screen_wait(LegacySessionConfirmation(self._endpoint)):
+                return
+        await self._load_session(result)
 
     async def _session_change_blocked(self) -> bool:
         """Say why another conversation cannot be opened now, if it cannot."""

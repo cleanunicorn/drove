@@ -997,6 +997,11 @@ def _tune_model(
         )
     kept: dict[str, tuple[Any, str]] = {}
     cleared_reasons: dict[str, str] = {}
+
+    def drop_recommendation(key: str) -> None:
+        rec_settings.pop(key, None)
+        rec_reasons.pop(key, None)
+
     if "spec_type" in rec_settings:
         # 1. Host-wide model_draft or n-gram sizes (or raw --spec-type/--model-draft) take priority
         # unless the sidecar itself sets a custom non-MTP spec_type.
@@ -1028,8 +1033,7 @@ def _tune_model(
                 cleared_reasons["spec_type"] = (
                     f"Cleared because {source} sets {host_spec_conflict} = {value}"
                 )
-            del rec_settings["spec_type"]
-            rec_reasons.pop("spec_type", None)
+            drop_recommendation("spec_type")
         elif has_explicit_speculative(sidecar_dict) and (
             sidecar_dict.get("spec_type") != rec_settings["spec_type"]
             or any(
@@ -1044,34 +1048,24 @@ def _tune_model(
                         f"Not written: sidecar sets {skey} = {sidecar_dict[skey]}",
                     )
                     break
-            del rec_settings["spec_type"]
-            rec_reasons.pop("spec_type", None)
+            drop_recommendation("spec_type")
 
-    if (
-        "cpu_moe" in rec_settings
-        and "n_cpu_moe" in host_explicit
-        and ("n_cpu_moe" in raw_overrides or "cpu_moe" not in sidecar_dict)
-    ):
-        source, value = host_explicit["n_cpu_moe"]
-        kept["n_cpu_moe"] = (value, f"Not written: {source} sets n_cpu_moe = {value}")
-        for dropped in ("cpu_moe", "moe_cache_mib", "moe_cache_cpu_share"):
-            rec_settings.pop(dropped, None)
-            rec_reasons.pop(dropped, None)
-    if (
-        "n_cpu_moe" in rec_settings
-        and "cpu_moe" in host_explicit
-        and ("cpu_moe" in raw_overrides or "n_cpu_moe" not in sidecar_dict)
-    ):
-        source, value = host_explicit["cpu_moe"]
-        kept["cpu_moe"] = (value, f"Not written: {source} sets cpu_moe = {value}")
-        rec_settings.pop("n_cpu_moe", None)
-        rec_reasons.pop("n_cpu_moe", None)
+    for recommended, conflict in (("cpu_moe", "n_cpu_moe"), ("n_cpu_moe", "cpu_moe")):
+        if recommended not in rec_settings or conflict not in host_explicit:
+            continue
+        if recommended in sidecar_dict and conflict not in raw_overrides:
+            continue
+        source, value = host_explicit[conflict]
+        kept[conflict] = (value, f"Not written: {source} sets {conflict} = {value}")
+        drop_recommendation(recommended)
+        if recommended == "cpu_moe":
+            drop_recommendation("moe_cache_mib")
+            drop_recommendation("moe_cache_cpu_share")
 
     # Like the server, never pair a recommended --fit with a host-wide tensor
     # placement override: only the sidecar's own overrides are cleared for fit.
     if sidecar_dict.get("fit") == "off":
-        rec_settings.pop("fit", None)
-        rec_reasons.pop("fit", None)
+        drop_recommendation("fit")
     if "fit" in rec_settings and "fit" not in sidecar_dict and "fit" not in host_explicit:
         for okey in ("cpu_moe", "n_cpu_moe", "override_tensor"):
             # Even a host value the sidecar shadows today would resurface once the
@@ -1092,8 +1086,7 @@ def _tune_model(
                     notes.append(f"{source} sets {okey} = {value}; fit not written alongside it.")
                 else:
                     kept.setdefault(okey, (value, reason))
-                del rec_settings["fit"]
-                rec_reasons.pop("fit", None)
+                drop_recommendation("fit")
                 break
 
     for key in list(rec_settings):
@@ -1108,92 +1101,55 @@ def _tune_model(
         )
         del rec_settings[key]
 
-    # The clears exist to make room for --fit. When a host-wide setting kept
-    # fit from being written, clearing would only lose the user's value.
+    def clear_sidecar(key: str, reason: str) -> None:
+        if key not in raw_overrides and getattr(current_cfg, key, None) is not None:
+            cleared_reasons[key] = reason
+
+    # Only clear placement overrides if --fit will actually run.
     configured_fit = sidecar_dict.get("fit", global_dict.get("fit"))
     effective_fit = raw_overrides.get("fit", rec_settings.get("fit", configured_fit))
     fit_on = effective_fit == "on"
     if fit_on:
-        # llama-server cannot fit GPU layers with a tensor placement override.
-        rec_settings.pop("override_tensor", None)
-        rec_reasons.pop("override_tensor", None)
+        drop_recommendation("override_tensor")
+        fit_reason = "Cleared so --fit can auto-size GPU layers"
         if "fit" in rec_settings:
-            if "override_tensor" not in raw_overrides and current_cfg.override_tensor is not None:
-                cleared_reasons["override_tensor"] = "Cleared so --fit can auto-size GPU layers"
-            if (
-                "cpu_moe" not in rec_settings
-                and "cpu_moe" not in raw_overrides
-                and current_cfg.cpu_moe is not None
-            ):
-                cleared_reasons["cpu_moe"] = "Cleared so --fit can auto-size GPU layers"
-            if (
-                "n_cpu_moe" not in rec_settings
-                and "n_cpu_moe" not in raw_overrides
-                and current_cfg.n_cpu_moe is not None
-            ):
-                cleared_reasons["n_cpu_moe"] = "Cleared so --fit can auto-size GPU layers"
-        for cleared in rec.clear_keys:
-            host_defaults.pop(cleared, None)
-
-    default_reasons = _llama_default_reasons(hw)
-
-    for key in rec.clear_keys if fit_on else ():
-        if key in raw_overrides or key in rec_settings:
-            continue
-        if getattr(current_cfg, key, None) is not None:
-            cleared_reasons[key] = (
-                "Cleared so --fit can auto-size GPU layers"
-                if key == "n_gpu_layers"
-                else "Cleared to avoid conflicting with recommended settings"
-            )
-    # cpu_moe and n_cpu_moe conflict in either direction when one is recommended.
-    if (
-        rec_settings.get("cpu_moe") is True
-        and "n_cpu_moe" not in raw_overrides
-        and current_cfg.n_cpu_moe is not None
-    ):
-        cleared_reasons["n_cpu_moe"] = "Cleared because cpu_moe = True offloads all MoE experts"
-    if (
-        rec_settings.get("n_cpu_moe") is not None
-        and "cpu_moe" not in raw_overrides
-        and current_cfg.cpu_moe is not None
-    ):
-        cleared_reasons["cpu_moe"] = (
-            "Cleared because n_cpu_moe offloads only overflowing MoE layers"
-        )
-
-    # When full MoE CPU offloading is not active (e.g. host cpu_moe = false, n_cpu_moe, or fit),
-    # a full-VRAM MoE expert cache does not apply and any stale sidecar cache must be cleared.
-    sidecar_cpu_moe = None if "cpu_moe" in cleared_reasons else sidecar_dict.get("cpu_moe")
-    sidecar_n_cpu_moe = None if "n_cpu_moe" in cleared_reasons else sidecar_dict.get("n_cpu_moe")
-    effective_cpu_moe = raw_overrides.get(
-        "cpu_moe",
-        rec_settings.get(
-            "cpu_moe",
-            kept["cpu_moe"][0]
-            if "cpu_moe" in kept
-            else (sidecar_cpu_moe if sidecar_cpu_moe is not None else global_dict.get("cpu_moe")),
-        ),
-    )
-    effective_n_cpu_moe = raw_overrides.get(
-        "n_cpu_moe",
-        rec_settings.get(
-            "n_cpu_moe",
-            kept["n_cpu_moe"][0]
-            if "n_cpu_moe" in kept
-            else (
-                sidecar_n_cpu_moe if sidecar_n_cpu_moe is not None else global_dict.get("n_cpu_moe")
-            ),
-        ),
-    )
-    if effective_cpu_moe is not True or effective_n_cpu_moe is not None:
-        for cache_key in ("moe_cache_mib", "moe_cache_cpu_share"):
-            rec_settings.pop(cache_key, None)
-            rec_reasons.pop(cache_key, None)
-            if cache_key not in raw_overrides and getattr(current_cfg, cache_key, None) is not None:
-                cleared_reasons[cache_key] = (
-                    "Cleared because full MoE CPU offloading (cpu_moe = true) is not active"
+            for key in ("override_tensor", "cpu_moe", "n_cpu_moe"):
+                if key not in rec_settings:
+                    clear_sidecar(key, fit_reason)
+        for key in rec.clear_keys:
+            host_defaults.pop(key, None)
+            if key not in rec_settings:
+                clear_sidecar(
+                    key,
+                    fit_reason
+                    if key == "n_gpu_layers"
+                    else "Cleared to avoid conflicting with recommended settings",
                 )
+
+    # cpu_moe and n_cpu_moe conflict in either direction when one is recommended.
+    if rec_settings.get("cpu_moe") is True:
+        clear_sidecar("n_cpu_moe", "Cleared because cpu_moe = True offloads all MoE experts")
+    if rec_settings.get("n_cpu_moe") is not None:
+        clear_sidecar("cpu_moe", "Cleared because n_cpu_moe offloads only overflowing MoE layers")
+
+    def offload(key: str) -> object:
+        if key in raw_overrides:
+            return raw_overrides[key]
+        if key in rec_settings:
+            return rec_settings[key]
+        if key in kept:
+            return kept[key][0]
+        if key not in cleared_reasons and sidecar_dict.get(key) is not None:
+            return sidecar_dict[key]
+        return global_dict.get(key)
+
+    # The full-VRAM expert cache only applies to full CPU offload.
+    if offload("cpu_moe") is not True or offload("n_cpu_moe") is not None:
+        for key in ("moe_cache_mib", "moe_cache_cpu_share"):
+            drop_recommendation(key)
+            clear_sidecar(
+                key, "Cleared because full MoE CPU offloading (cpu_moe = true) is not active"
+            )
 
     # Size the cache for the actual plan, including Flash Attention restrictions,
     # explicit cache types and any placement settings cleared above.
@@ -1240,8 +1196,7 @@ def _tune_model(
     rec_settings.update(plan.settings)
     rec_reasons.update(plan.reasons)
     for fkey in sorted(locked - pinned.keys()):
-        rec_settings.pop(fkey, None)
-        rec_reasons.pop(fkey, None)
+        drop_recommendation(fkey)
         cleared_reasons.pop(fkey, None)
         if fkey not in sidecar_dict and fkey not in host_explicit and fkey not in host_defaults:
             notes.append(f"--fix {fkey}: not currently set; keeping it unset.")
@@ -1435,8 +1390,7 @@ def _tune_model(
             kept.pop(bkey, None)
             managed.pop(bkey, None)
         for ckey in bench_report.cleared_keys:
-            rec_settings.pop(ckey, None)
-            rec_reasons.pop(ckey, None)
+            drop_recommendation(ckey)
             kept.pop(ckey, None)
             managed.pop(ckey, None)
             if getattr(current_cfg, ckey, None) is not None:
@@ -1445,14 +1399,10 @@ def _tune_model(
             bench_report.changed_settings.get("n_cpu_moe") is not None
         ):
             for fit_key in ("fit", "fit_target", "fit_ctx"):
-                rec_settings.pop(fit_key, None)
-                rec_reasons.pop(fit_key, None)
+                drop_recommendation(fit_key)
                 kept.pop(fit_key, None)
                 managed.pop(fit_key, None)
-                if getattr(current_cfg, fit_key, None) is not None and fit_key not in raw_overrides:
-                    cleared_reasons[fit_key] = (
-                        "Cleared because empirical MoE offload conflicts with --fit"
-                    )
+                clear_sidecar(fit_key, "Cleared because empirical MoE offload conflicts with --fit")
 
     for key in (WORKLOAD_KEYS | host_defaults.keys()) & effective.keys():
         if key in rec_settings or key in kept or key in cleared_reasons:
@@ -1472,6 +1422,7 @@ def _tune_model(
     }
     # Host defaults are shown for context but never written: auto_tune applies
     # them at start, and freezing them in a sidecar would shadow config.toml.
+    default_reasons = _llama_default_reasons(hw)
     default_label = (
         "auto_tune default; not written"
         if conf.auto_tune

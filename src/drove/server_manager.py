@@ -543,7 +543,11 @@ class ServerManager:
         """
         # Claims synchronously, with no await between lookup and increment, so
         # no stop can interleave; the idle watcher re-checks under the lock.
-        return self._claim_slot(model_name)
+        inst = self._instances.get(model_name)
+        if inst is not None:
+            inst.active_requests += 1
+            inst.last_request_time = time.monotonic()
+        return inst
 
     def request_finished(self, model_name: str, slot: object | None = None) -> None:
         """Mark a request as complete and reset the idle timer for a model.
@@ -638,7 +642,7 @@ class ServerManager:
                 # the registry before its first await, so a model cannot be
                 # stopped between this check and the claim. A cold start of
                 # another model never delays a request for a loaded one.
-                return self._claim_slot(model_name) if claim else None
+                return self.request_started(model_name) if claim else None
             if (starting := self._starting.get(model_name)) is not None:
                 # Another request is starting this model: reuse its instance.
                 await starting.wait()
@@ -673,32 +677,21 @@ class ServerManager:
         if inst is not None and inst.is_running:
             if inst.exiting:
                 return _RETRY
-            # Check whether the config changed since this instance was started.
-            current_mtimes = self._get_config_mtimes(inst.model_path)
-            if current_mtimes != inst.config_mtimes:
-                if inst.active_requests == 0:
-                    # A broken replacement config must not cost us the
-                    # healthy instance we are about to stop.
-                    self._prepare_start(model_name)
-                    logger.info(
-                        "Config changed for model=%s, restarting with new config",
-                        model_name,
-                    )
-                    await self._stop_instance(model_name)
-                    # Fall through to _evict_if_needed + _start
-                else:
-                    logger.info(
-                        "Config changed for model=%s, will restart when requests finish",
-                        model_name,
-                    )
-                    inst.needs_restart = True
-                    return self._claim_slot(model_name) if claim else None
-            else:
-                # Running with current config, nothing to do.
-                return self._claim_slot(model_name) if claim else None
-        elif inst is not None:
-            # Clean up stale instance if process died
+            if self._get_config_mtimes(inst.model_path) == inst.config_mtimes:
+                return self.request_started(model_name) if claim else None
+            if inst.active_requests:
+                logger.info(
+                    "Config changed for model=%s, will restart when requests finish", model_name
+                )
+                inst.needs_restart = True
+                return self.request_started(model_name) if claim else None
+
+            # Validate the replacement before giving up a healthy instance.
+            self._prepare_start(model_name)
+            logger.info("Config changed for model=%s, restarting with new config", model_name)
+        if inst is not None:
             await self._stop_instance(model_name)
+
         # Resolve before evicting so an unknown model cannot evict anything.
         # Validate the config (and backend choice) first too, so a broken
         # sidecar cannot evict healthy models for a start that must fail.
@@ -715,13 +708,13 @@ class ServerManager:
         if inst is not None and inst.is_running:
             if inst.exiting:
                 return _RETRY
-            return self._claim_slot(model_name) if claim else None
+            return self.request_started(model_name) if claim else None
         if inst is not None:
             await self._stop_instance(model_name)
         # _start re-reads the config: a sidecar edited while eviction waited
         # must be what launches (and what the recorded mtimes describe).
         await self._start(model_name)
-        return self._claim_slot(model_name) if claim else None
+        return self.request_started(model_name) if claim else None
 
     def _prepare_start(self, model_name: str) -> tuple[Path, ModelConfig, str]:
         """Resolve the model and validate its config and backend, touching nothing.
@@ -775,20 +768,6 @@ class ServerManager:
     def _effective_eviction_limits(self) -> tuple[int, int, str]:
         """Return (max_loaded_models, max_memory_bytes, max_memory_label)."""
         return effective_eviction_limits(self._config, self._hardware)
-
-    def _claim_slot(self, model_name: str) -> _ModelInstance | None:
-        """Increment active_requests for a model, synchronously.
-
-        Needs no lock as long as the caller does not await between selecting
-        the instance and calling this: stops unregister an instance before
-        their first await, and the idle watcher re-checks under the lock.
-        Returns the claimed instance, which identifies the slot to release.
-        """
-        inst = self._instances.get(model_name)
-        if inst is not None:
-            inst.active_requests += 1
-            inst.last_request_time = time.monotonic()
-        return inst
 
     async def _evict_if_needed(
         self, incoming_bytes: int = 0, *, model_name: str | None = None

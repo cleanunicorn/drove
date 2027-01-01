@@ -365,6 +365,27 @@ func TestFramedInputWheelFormatsAndSignedSGR(t *testing.T) {
 	}
 }
 
+func TestFramedInputMouseRewriteBounds(t *testing.T) {
+	for in, want := range map[string]string{
+		"\x1b[32;0;10000009M": "\x1b[<0;1;10000009M",
+		"\x1b[287;1;2M":       "\x1b[<255;1;2M",
+		"\x1b[288;1;2M":       "\x1b[288;1;2M",
+		"\x1b[32;10000010;1M": "\x1b[32;10000010;1M",
+		"\x1b[32;-1;1M":       "\x1b[32;-1;1M",
+		"\x1b[<255;-1;0m":     "\x1b[<255;1;1m",
+		"\x1b[<256;-1;1M":     "\x1b[<256;-1;1M",
+		"\x1b[<0;--1;2M":      "\x1b[<0;--1;2M",
+		"\x1b[<0;-;2M":        "\x1b[<0;-;2M",
+		"\x1b[<35;1;2M\x1b[67;3;4M\x1b[13;2u\x1b[<35;-5;6M\x1b[<35;7": "\x1b[<35;3;4M\n\x1b[<35;1;6M\x1b[<35;7",
+	} {
+		fi := framedInput{pending: []byte(in)}
+		fi.normalizePending()
+		if got := string(fi.pending); got != want {
+			t.Errorf("normalizePending(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestFramedInputReassemblesSplitSignedSGRAndURXVT(t *testing.T) {
 	seqs := []string{"\x1b[<64;-2;10M", "\x1b[96;15;10M"}
 	pr, pw := io.Pipe()

@@ -403,27 +403,33 @@ def quant_tag(filename: str) -> str | None:
     return _normalize_quant_tag(matches[-1].group(1))
 
 
+def _common_token_bounds(tokenized: list[list[str]]) -> tuple[int, int]:
+    """Return the lengths of the common leading and trailing token slices."""
+    min_len = min(len(tokens) for tokens in tokenized)
+    prefix = 0
+    while prefix < min_len and len({tokens[prefix] for tokens in tokenized}) == 1:
+        prefix += 1
+    suffix = 0
+    while (
+        prefix + suffix < min_len
+        and len({tokens[len(tokens) - 1 - suffix] for tokens in tokenized}) == 1
+    ):
+        suffix += 1
+    return prefix, suffix
+
+
 def _stem_labels(stems: list[str]) -> dict[str, str] | None:
     """Derive short, model-name-safe variant labels from distinct GGUF stems."""
     tokenized = [[tok for tok in _STEM_SPLIT_RE.split(stem) if tok] for stem in stems]
     if not all(tokenized):
         return None
     min_len = min(len(tokens) for tokens in tokenized)
-    prefix = 0
-    while prefix < min_len and len({tokens[prefix] for tokens in tokenized}) == 1:
-        prefix += 1
+    prefix, suffix = _common_token_bounds(tokenized)
     if prefix >= min_len:
         prefix = 0
         suffix = 0
-    else:
+    elif prefix + suffix >= min_len:
         suffix = 0
-        while (
-            prefix + suffix < min_len
-            and len({tokens[len(tokens) - 1 - suffix] for tokens in tokenized}) == 1
-        ):
-            suffix += 1
-        if prefix + suffix >= min_len:
-            suffix = 0
 
     labels: dict[str, str] = {}
     seen_lower: set[str] = set()
@@ -440,6 +446,83 @@ def _stem_labels(stems: list[str]) -> dict[str, str] | None:
     return labels
 
 
+def _is_primary_stem(stem: str, tag: str) -> bool:
+    """True when *stem* lives at repo root or inside a directory matching *tag*."""
+    parent = PurePosixPath(stem).parent
+    return parent == PurePosixPath(".") or parent.as_posix().lower() == tag.lower()
+
+
+def _disambiguate_tag_group(
+    tag: str, by_stem: dict[str, dict[str, int]]
+) -> dict[str, dict[str, int]] | None:
+    """Split a quant tag that matched multiple distinct GGUF stems into unique tags.
+
+    When exactly one stem is primary (at repo root or inside a directory named
+    after *tag*), it keeps the bare *tag* and appears first, while secondary
+    stems receive ``<tag>-<qualifier>``. Otherwise each stem receives
+    ``<tag>-<qualifier>`` (with an empty-remainder stem, such as a bare build
+    beside an ``-imatrix`` build, keeping bare *tag*).
+    """
+    stems = list(by_stem.keys())
+    primaries = [stem for stem in stems if _is_primary_stem(stem, tag)]
+    primary_stem = primaries[0] if len(primaries) == 1 else None
+    if primary_stem is not None:
+        stems = [primary_stem, *(s for s in stems if s != primary_stem)]
+
+    tokenized = [[tok for tok in _STEM_SPLIT_RE.split(stem) if tok] for stem in stems]
+    if not all(tokenized):
+        return None
+    prefix, suffix = _common_token_bounds(tokenized)
+
+    result: dict[str, dict[str, int]] = {}
+    seen_lower: set[str] = set()
+    for stem, tokens in zip(stems, tokenized, strict=True):
+        if stem == primary_stem:
+            label = tag
+        else:
+            parts = tokens[prefix : len(tokens) - suffix if suffix else None]
+            qual = _NON_TAG_CHARS_RE.sub("-", "-".join(parts)).strip("-_.")
+            if not qual and primary_stem is None:
+                label = tag
+            else:
+                if not qual:
+                    qual = _NON_TAG_CHARS_RE.sub("-", "-".join(tokens)).strip("-_.")
+                label = f"{tag}-{qual}"
+        if not _SAFE_VARIANT_TAG_RE.fullmatch(label):
+            return None
+        key = label.lower()
+        if key in seen_lower:
+            return None
+        seen_lower.add(key)
+        result[label] = by_stem[stem]
+    return result
+
+
+def _expand_tagged_groups(
+    tagged: dict[str, dict[str, int]],
+) -> dict[str, dict[str, int]]:
+    """Split any quant tag that spans multiple distinct model stems."""
+    reserved = {tag.lower() for tag in tagged}
+    expanded: dict[str, dict[str, int]] = {}
+    seen_lower: set[str] = set()
+    for tag, group in tagged.items():
+        by_stem: dict[str, dict[str, int]] = {}
+        for fname, size in group.items():
+            by_stem.setdefault(_file_stem(fname), {})[fname] = size
+        split = _disambiguate_tag_group(tag, by_stem) if len(by_stem) >= 2 else None
+        if split is not None and not any(
+            k.lower() in seen_lower or (k.lower() != tag.lower() and k.lower() in reserved)
+            for k in split
+        ):
+            for label, files in split.items():
+                expanded[label] = files
+                seen_lower.add(label.lower())
+        else:
+            expanded[tag] = group
+            seen_lower.add(tag.lower())
+    return expanded
+
+
 def group_by_quant(files: dict[str, int]) -> dict[str, dict[str, int]]:
     """Group GGUF files by quantization tag, falling back to distinct model stems."""
     tagged: dict[str, dict[str, int]] = {}
@@ -450,13 +533,22 @@ def group_by_quant(files: dict[str, int]) -> dict[str, dict[str, int]]:
         tagged.setdefault(tag, {})[fname] = size
 
     if len(tagged) >= 2:
-        return tagged
+        return _expand_tagged_groups(tagged)
 
     if len(tagged) == 1:
-        only_group = next(iter(tagged.values()))
+        tag, only_group = next(iter(tagged.items()))
         untagged_stems = {_file_stem(f) for f in files if f not in only_group}
-        if len({_file_stem(f) for f in only_group}) < 2 and len(untagged_stems) < 2:
+        tag_by_stem: dict[str, dict[str, int]] = {}
+        for fname, size in only_group.items():
+            tag_by_stem.setdefault(_file_stem(fname), {})[fname] = size
+        if len(tag_by_stem) < 2 and len(untagged_stems) < 2:
             return tagged
+        if len(tag_by_stem) >= 2 and len(untagged_stems) < 2:
+            primaries = [s for s in tag_by_stem if _is_primary_stem(s, tag)]
+            if len(primaries) == 1:
+                split = _disambiguate_tag_group(tag, tag_by_stem)
+                if split is not None:
+                    return split
 
     by_stem: dict[str, dict[str, int]] = {}
     for fname, size in files.items():

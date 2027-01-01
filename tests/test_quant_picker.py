@@ -415,3 +415,49 @@ def test_recommended_tag_prefers_ud_q4_k_m_when_plain_q4_k_m_absent(tmp_path: Pa
     )
     choices = build_candidates(plan, None, tmp_path)
     assert recommended_tag(choices, 2_000) == "UD-Q4_K_M"
+
+
+def test_duplicate_subdir_quants_split_cleanly_and_do_not_repeat_unavailable_status(
+    tmp_path: Path,
+) -> None:
+    plan = DownloadPlan(
+        "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        {
+            "Qwen4-AD-IQ3_S-00001-of-00002.gguf": 180,
+            "Qwen4-AD-IQ3_S-00002-of-00002.gguf": 110,
+            "Qwen4-AD-Q4_K_M-00001-of-00002.gguf": 230,
+            "Qwen4-AD-Q4_K_M-00002-of-00002.gguf": 130,
+            "recompute-20261205/gguf/Qwen4-AD-IQ3_S-00001-of-00002.gguf": 180,
+            "recompute-20261205/gguf/Qwen4-AD-IQ3_S-00002-of-00002.gguf": 110,
+            "recompute-20261205/gguf/Qwen4-AD-Q4_K_M.gguf": 360,
+        },
+        "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        True,
+        mmproj_files={"mmproj-Qwen4-F16.gguf": 10},
+    )
+    choices = build_candidates(plan, None, tmp_path)
+    by_tag = {c.tag: c for c in choices}
+    assert list(by_tag) == [
+        "IQ3_S",
+        "IQ3_S-recompute-20261205-gguf",
+        "Q4_K_M",
+        "Q4_K_M-recompute-20261205-gguf",
+        ALL_VARIANTS,
+    ]
+    assert by_tag["IQ3_S"].weight_bytes == 300
+    assert by_tag["IQ3_S"].local_status == ""
+    assert by_tag["Q4_K_M"].weight_bytes == 370
+    assert by_tag["Q4_K_M-recompute-20261205-gguf"].weight_bytes == 370
+    assert not by_tag["Q4_K_M-recompute-20261205-gguf"].plan.sharded
+    assert by_tag[ALL_VARIANTS].local_status == "local status unavailable"
+
+
+def test_unavailable_local_status_is_not_repeated_for_base_location(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "org").symlink_to(outside)
+    plan = _plan()
+    candidate = build_candidates(plan, None, models_dir)[0]
+    assert candidate.local_status == "local status unavailable"

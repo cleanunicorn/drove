@@ -320,6 +320,16 @@ def test_select_onnx_providers_prefers_coreml_on_macos() -> None:
     assert select_onnx_providers("coreml", ["CPUExecutionProvider"]) == ["CPUExecutionProvider"]
 
 
+def test_select_onnx_providers_respects_device_and_prefers_cuda() -> None:
+    cuda, apple, cpu = "CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"
+    available = [apple, cuda, cpu]
+    assert select_onnx_providers("auto", available) == [cuda, cpu]
+    assert select_onnx_providers("cuda", available) == [cuda, cpu]
+    assert select_onnx_providers("coreml", available) == [apple, cpu]
+    assert select_onnx_providers("cuda", [apple, cpu]) == [cpu]
+    assert select_onnx_providers("unknown", available) == [cpu]
+
+
 def test_onnx_asr_engine_falls_back_to_cpu_when_coreml_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

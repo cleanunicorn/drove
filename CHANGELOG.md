@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.67.1 (2027-01-01)
+
 ### Fixed
 
 - Made the first Tab in each new Zsh session complete Drove commands and model

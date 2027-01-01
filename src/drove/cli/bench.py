@@ -212,6 +212,30 @@ def local_time(saved: SavedBenchmark) -> str:
     return saved.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
+def fail_verification(model_name: str, report: BenchReport) -> NoReturn:
+    """Explain a failed run once per distinct cause, then stop tuning this model."""
+    if failure := report.verification_failure:
+        # Sweeps can share a failed launch. A fresh verification can
+        # fail differently, so preserve each distinct cause once.
+        for reason in dict.fromkeys(report.sweep_failures.values()):
+            if reason != failure.reason:
+                warning(f"Earlier benchmark sweep failed: {reason}.")
+        detail = f": {failure.reason}"
+        if report.baseline_score > 0:
+            detail = f": baseline passed, but the tuned settings failed ({failure.reason})"
+        next_step = failure.hint
+    else:
+        for note in report.notes:
+            warning(note)
+        detail = ""
+        next_step = "Check free memory and llama.cpp compatibility, then retry."
+    error(
+        f"Benchmark verification failed for {model_name}{detail}. No settings written.",
+        next_step=next_step,
+    )
+    raise typer.Exit(1)
+
+
 def save_verified_result(
     conf: Config,
     model_name: str,

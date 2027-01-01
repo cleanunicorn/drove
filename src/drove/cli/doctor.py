@@ -1305,6 +1305,7 @@ def _tune_model(
         bench_report = saved.report
     elif bench_opts is not None and bench_enabled:
         from drove.bench import ServerStuckError
+        from drove.cli.bench import fail_verification, save_verified_result
 
         # Tokenizing each rendered prompt can generate many HTTP requests per trial.
         http_logger = logging.getLogger("httpx")
@@ -1348,28 +1349,7 @@ def _tune_model(
             http_logger.setLevel(saved_level)
         bench_reports.append(bench_report)
         if not bench_report.verified:
-            if failure := bench_report.verification_failure:
-                # Sweeps can share a failed launch. A fresh verification can
-                # fail differently, so preserve each distinct cause once.
-                for reason in dict.fromkeys(bench_report.sweep_failures.values()):
-                    if reason != failure.reason:
-                        warning(f"Earlier benchmark sweep failed: {reason}.")
-                detail = f": {failure.reason}"
-                if bench_report.baseline_score > 0:
-                    detail = f": baseline passed, but the tuned settings failed ({failure.reason})"
-                next_step = failure.hint
-            else:
-                for note in bench_report.notes:
-                    warning(note)
-                detail = ""
-                next_step = "Check free memory and llama.cpp compatibility, then retry."
-            error(
-                f"Benchmark verification failed for {model_name}{detail}. No settings written.",
-                next_step=next_step,
-            )
-            raise typer.Exit(1)
-        from drove.cli.bench import save_verified_result
-
+            fail_verification(model_name, bench_report)
         saved_name = save_verified_result(
             conf,
             model_name,

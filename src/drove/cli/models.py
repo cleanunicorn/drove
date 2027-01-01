@@ -92,8 +92,6 @@ def complete_model_name(ctx: typer.Context, incomplete: str) -> list[str]:
 
 def _complete_model_config_key(ctx: typer.Context, incomplete: str) -> list[str]:
     """Complete model configuration keys."""
-    from drove.model_config import ModelConfig
-
     keys = sorted(ModelConfig.model_fields.keys())
     return [k for k in keys if k.startswith(incomplete)]
 
@@ -251,8 +249,6 @@ def list_models(
     ] = False,
 ) -> None:
     """List all downloaded models."""
-    from drove.model_store import ModelStore
-
     models_dir = _models_dir(ctx)
     models, hidden = ModelStore(models_dir).inventory()
 
@@ -1163,34 +1159,20 @@ def _resolved_model_layers(
     effective_cfg = global_cfg.layered(model_dict)
     backend = detect_backend(model_path, effective_cfg)
 
-    if backend == BACKEND_MLX:
-        layers: list[tuple[str, dict[str, object]]] = []
-        if config.auto_tune:
-            hw = detect_hardware(config.llama_server_bin)
-            mlx_rec = recommend_mlx_settings(
-                hw, estimate_primary_memory(model_path, effective_cfg, models_dir)
-            )
-            if mlx_rec.settings:
-                layers.append(("auto_tune", dict(mlx_rec.settings)))
-        layers.extend([("_global.toml", global_dict), (f"{name}.toml", model_dict)])
-        return layers
-
-    if backend == BACKEND_ASR:
-        layers = []
-        if config.auto_tune:
-            hw = detect_hardware(config.llama_server_bin)
-            asr_auto: dict[str, object] = {}
-            if hw.is_apple_silicon:
-                asr_auto["asr_device"] = "coreml"
-            elif hw.gpu_backend == "cuda":
-                asr_auto["asr_device"] = "cuda"
-            if asr_auto:
-                layers.append(("auto_tune", asr_auto))
-        layers.extend([("_global.toml", global_dict), (f"{name}.toml", model_dict)])
-        return layers
-
+    files = [("_global.toml", global_dict), (f"{name}.toml", model_dict)]
     if backend != BACKEND_LLAMA:
-        return [("_global.toml", global_dict), (f"{name}.toml", model_dict)]
+        if backend not in (BACKEND_MLX, BACKEND_ASR) or not config.auto_tune:
+            return files
+        hw = detect_hardware(config.llama_server_bin)
+        defaults: dict[str, object] = {}
+        if backend == BACKEND_MLX:
+            weights = estimate_primary_memory(model_path, effective_cfg, models_dir)
+            defaults = dict(recommend_mlx_settings(hw, weights).settings)
+        elif hw.is_apple_silicon:
+            defaults["asr_device"] = "coreml"
+        elif hw.gpu_backend == "cuda":
+            defaults["asr_device"] = "cuda"
+        return [("auto_tune", defaults), *files] if defaults else files
 
     raw_overrides = raw_llama_tuning_overrides(
         model_dict.get("extra_args", global_dict.get("extra_args")) or ()
@@ -1234,18 +1216,13 @@ def _resolved_model_layers(
         raw_overrides=raw_overrides,
     )
 
-    layers = []
+    layers: list[tuple[str, dict[str, object]]] = []
     if config.prompt_cache and uses_sliding_window_attention(model_path):
         layers.append(("prompt_cache", {"swa_full": True}))
     if auto_defaults:
         layers.append(("auto_tune", auto_defaults))
-    layers.extend(
-        [
-            ("config.toml", llama_overrides),
-            ("_global.toml", global_dict),
-            (f"{name}.toml", model_dict),
-        ]
-    )
+    layers.append(("config.toml", llama_overrides))
+    layers.extend(files)
     if raw_overrides:
         layers.append(("extra_args", raw_overrides))
 

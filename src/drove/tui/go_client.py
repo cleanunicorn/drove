@@ -15,7 +15,13 @@ from typing import Any
 
 from drove import logo
 from drove.chat_commands import aliases_for
-from drove.chat_extensions import AUTOCOMPLETE_DESCRIPTION_LIMIT, Skill, one_line
+from drove.chat_extensions import (
+    AUTOCOMPLETE_DESCRIPTION_LIMIT,
+    CustomCommand,
+    Skill,
+    one_line,
+    takes_arguments,
+)
 from drove.chat_images import content_text, dropped_image_paths
 from drove.snapshots import is_snapshot_id
 from drove.tool_output import INLINE_CHARS, output_id
@@ -521,27 +527,30 @@ class GoChat(ChatApp):
         entries.extend(self._queued_rows.values())
         return entries
 
-    def _custom_help(self) -> str:
-        return (
-            super()._custom_help()
-            + "Ctrl+P command palette · outline, workspace, checkpoints, live stats and timers\n"
-            + "Click Copy or Expand on code blocks · Ctrl+B then v opens the viewer\n"
-        )
+    _EXTRA_HELP = (
+        "Ctrl+P command palette · outline, workspace, checkpoints, live stats and timers\n"
+        "Click Copy or Expand on code blocks · Ctrl+B then v opens the viewer\n"
+    )
 
     def _commands(self) -> list[dict[str, Any]]:
         custom = self._custom_entries()
         descriptions = dict(self._COMMANDS)
+        # Fill these in for editing instead of running them from autocomplete.
+        needs_arg = {"/rename"}
         for cmd, entry in custom.items():
             label = "skill" if isinstance(entry, Skill) else "command"
             desc = one_line(entry.description or str(entry.path), AUTOCOMPLETE_DESCRIPTION_LIMIT)
             descriptions[cmd] = f"{label}: {desc}"
+            if isinstance(entry, CustomCommand) and takes_arguments(entry):
+                needs_arg.add(cmd)
         return [
             {
                 "Name": name,
                 "Description": desc,
                 "Aliases": [a for a in aliases_for(name) if a not in custom],
-                "NeedsArg": self._needs_argument(name),
-                "Confirm": name in self._CONFIRM_BY_NAME,
+                "NeedsArg": name in needs_arg,
+                # Require the full name for commands that discard work.
+                "Confirm": name in {"/clear", "/new", "/undo"},
             }
             for name, desc in descriptions.items()
         ]

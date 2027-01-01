@@ -34,12 +34,7 @@ from drove.chat_commands import (
     resolve_alias,
     split_command,
 )
-from drove.chat_extensions import (
-    CustomCommand,
-    Skill,
-    one_line,
-    takes_arguments,
-)
+from drove.chat_extensions import CustomCommand, Skill, one_line
 from drove.chat_images import (
     ImageAttachment,
     ImageError,
@@ -1058,31 +1053,10 @@ class ChatApp:
         "/shell": "/shell [close] — take over Bash · Ctrl+] switches between it and chat",
     }
 
-    # Built-ins that do nothing useful without an argument: Enter on a partly typed one
-    # in autocomplete fills it in (with a trailing space) instead of running it.
-    _ARGUMENT_REQUIRED = frozenset({"/rename"})
-    # Commands that discard work run from autocomplete only when typed in full: Enter
-    # on a partly typed one fills it in, and a second Enter runs it.
-    _CONFIRM_BY_NAME = frozenset({"/clear", "/new", "/undo"})
-
-    def _needs_argument(self, cmd: str) -> bool:
-        """Whether Enter in autocomplete should fill *cmd* in rather than run it."""
-        if cmd in self._COMMANDS:
-            return cmd in self._ARGUMENT_REQUIRED
-        entry = self._custom_entries().get(cmd)
-        return isinstance(entry, CustomCommand) and takes_arguments(entry)
+    _EXTRA_HELP = ""
 
     def _custom_entries(self) -> dict[str, CustomCommand | Skill]:
         return custom_entries(self._project, self._project_choice is True, reserved=self._COMMANDS)
-
-    def _shadowed_entries(self) -> list[CustomCommand | Skill]:
-        """Custom commands and skills hidden by a built-in or an earlier entry's name."""
-        used = self._custom_entries()
-        return [
-            item
-            for item in candidates(self._project, self._project_choice is True)
-            if used.get(f"/{item.name}") is not item
-        ]
 
     def _resolve_alias(self, text: str) -> str:
         """*text* with a built-in alias (``/resume``) spelled as its command (``/sessions``)."""
@@ -1256,39 +1230,7 @@ class ChatApp:
             await self._show_note(self._skills_note())
         elif cmd == "/help":
             self._learn_hint("help")
-            custom = self._custom_entries()
-            help_lines = []
-            for k, v in self._COMMANDS.items():
-                aliases = [a for a in aliases_for(k) if a not in custom]
-                also = f" (also {', '.join(aliases)})" if aliases else ""
-                help_lines.append(f"  {k:<12} {v}{also}")
-            lines = "\n".join(help_lines)
-            await self._show_note(
-                f"Available commands:\n{lines}\n\n"
-                f"{self._custom_help()}"
-                "Enter send · Shift+Enter newline · Esc stop reply\n"
-                "Esc twice quickly also stops every background command\n"
-                "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
-                "Project instructions: Tab to review · Esc to skip\n"
-                "After Tab: y load · n skip · a always here · x never here\n"
-                "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
-                "↑ in an empty composer takes back the last queued message\n"
-                "F1 this help · F2 side pane or stats · Ctrl+C / Ctrl+Q quit\n"
-                "Tab focus messages and controls\n"
-                "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
-                "Ctrl+] switch between chat and Bash · programs keep running\n"
-                "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
-                "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
-                "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
-                "Alt+← / Alt+→ previous / next failed command · Enter expands\n"
-                "Ctrl+End jump to the newest output and keep following it\n"
-                "Paste or drop an image file to attach it · Delete removes a focused image\n"
-                "/ lists commands: Enter or a click runs one · Tab fills it in to add arguments\n"
-                "Start with // to send literal text beginning with /\n"
-                "@ picks a file path from the working directory (Tab/Enter insert, Esc closes)\n"
-                "!cmd runs cmd with /bin/sh here and sends its output with your next message\n"
-                "!!cmd runs it without sharing · Esc stops it · \\! sends a literal !"
-            )
+            await self._show_note(self._help_text())
 
         elif cmd == "/model":
             await self._choose_model()
@@ -1390,27 +1332,60 @@ class ChatApp:
         else:
             await self._show_note(f"Unknown command '{cmd}'. Try /help.")
 
-    def _custom_help(self) -> str:
-        """The /help section for custom commands and skills, with a blank line after it."""
+    def _help_text(self) -> str:
+        custom = self._custom_entries()
+        lines = ["Available commands:"]
+        for name, description in self._COMMANDS.items():
+            aliases = [alias for alias in aliases_for(name) if alias not in custom]
+            also = f" (also {', '.join(aliases)})" if aliases else ""
+            lines.append(f"  {name:<12} {description}{also}")
+
+        extra = []
         commands = [
-            (key, entry)
-            for key, entry in self._custom_entries().items()
+            f"  {key:<12} {entry.description or entry.path}"
+            for key, entry in custom.items()
             if isinstance(entry, CustomCommand)
         ]
-        lines: list[str] = []
         if commands:
-            lines.append("Custom commands:")
-            lines.extend(
-                f"  {key:<12} {entry.description or entry.path}" for key, entry in commands
-            )
-        skills = [key for key, entry in self._custom_entries().items() if isinstance(entry, Skill)]
+            extra.extend(["Custom commands:", *commands])
+        skills = [key for key, entry in custom.items() if isinstance(entry, Skill)]
         if skills:
-            lines.append(f"Skills (/skills to list): {' '.join(skills)}")
-        shadowed = self._shadowed_entries()
+            extra.append(f"Skills (/skills to list): {' '.join(skills)}")
+        shadowed = [
+            f"  /{item.name}  {item.path}"
+            for item in candidates(self._project, self._project_choice is True)
+            if custom.get(f"/{item.name}") is not item
+        ]
         if shadowed:
-            lines.append("Ignored (name already taken):")
-            lines.extend(f"  /{item.name}  {item.path}" for item in shadowed)
-        return "\n".join(lines) + "\n\n" if lines else ""
+            extra.extend(["Ignored (name already taken):", *shadowed])
+        if extra:
+            lines.extend(["", *extra])
+
+        return (
+            f"{'\n'.join(lines)}\n\n{self._EXTRA_HELP}"
+            "Enter send · Shift+Enter newline · Esc stop reply\n"
+            "Esc twice quickly also stops every background command\n"
+            "Inline approvals: y allow · n/Esc deny · s session · a always · g allow all\n"
+            "Project instructions: Tab to review · Esc to skip\n"
+            "After Tab: y load · n skip · a always here · x never here\n"
+            "↑/↓ on the first/last line recall sent messages · Ctrl+R search them\n"
+            "↑ in an empty composer takes back the last queued message\n"
+            "F1 this help · F2 side pane or stats · Ctrl+C / Ctrl+Q quit\n"
+            "Tab focus messages and controls\n"
+            "Ctrl+Y copy focused message · Ctrl+B copy its code\n"
+            "Ctrl+] switch between chat and Bash · programs keep running\n"
+            "Ctrl+O show or fold full tool output · Enter on a focused tool toggles it\n"
+            "Ctrl+F find · Enter/F3 older · Shift+Enter/Shift+F3 newer · Esc close\n"
+            "Alt+↑ / Alt+↓ previous / next prompt you sent\n"
+            "Alt+← / Alt+→ previous / next failed command · Enter expands\n"
+            "Ctrl+End jump to the newest output and keep following it\n"
+            "Paste or drop an image file to attach it · Delete removes a focused image\n"
+            "/ lists commands: Enter or a click runs one · Tab fills it in to add arguments\n"
+            "Start with // to send literal text beginning with /\n"
+            "@ picks a file path from the working directory (Tab/Enter insert, Esc closes)\n"
+            "!cmd runs cmd with /bin/sh here and sends its output with your next message\n"
+            "!!cmd runs it without sharing · Esc stops it · \\! sends a literal !"
+        )
 
     def _skills_note(self) -> str:
         project = self._project

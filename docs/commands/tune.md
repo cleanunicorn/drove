@@ -228,7 +228,9 @@ Each trial starts `llama-server` on a temporary localhost port and waits for
 `/apply-template` and `/tokenize` to size the rendered prompt. Drove reserves
 room for generation and includes coding guidelines and tool schemas when
 they fit. Try `--bench-prompt 3072` for a longer prompt with tools.
-Requests use `temperature=0` and `cache_prompt=false`. Only requests without
+Requests use `temperature=0` and `cache_prompt=false`, and each repetition in a
+trial uses a distinct coding prompt so stateful n-gram tables (`ngram-mod`,
+`ngram-cache`) cannot replay an earlier completion. Only requests without
 tools use `ignore_eos=true` because tool grammars may require an end token.
 Trials that run out of memory or generate fewer than 16 tokens are rejected.
 

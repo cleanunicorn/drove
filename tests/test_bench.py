@@ -219,6 +219,108 @@ def test_build_harness_benchmark_payload_includes_tools_and_deterministic_flags(
     assert tiny["messages"][0]["content"] == "You are a helpful coding assistant."
 
 
+def test_build_harness_benchmark_payload_varies_prompt_and_padding_per_sample() -> None:
+    # Distinct prompts both across the base prompt pool and beyond it (--bench-reps > 6).
+    prompts = [
+        build_harness_benchmark_payload(n_prompt=512, n_gen=64, ctx_size=8192, sample_index=i)[
+            "messages"
+        ][1]["content"]
+        for i in range(10)
+    ]
+    assert len(set(prompts)) == 10
+    # Even tiny prompts that truncate to ~80 chars stay distinct from character 0.
+    short_prompts = [
+        build_harness_benchmark_payload(n_prompt=32, n_gen=16, ctx_size=1024, sample_index=i)[
+            "messages"
+        ][1]["content"]
+        for i in range(10)
+    ]
+    assert len(set(short_prompts)) == 10
+    # Padding lines inside a long prompt do not repeat verbatim blocks.
+    long_user = build_harness_benchmark_payload(
+        n_prompt=3072, n_gen=64, ctx_size=8192, sample_index=0
+    )["messages"][1]["content"]
+    trace_lines = [line for line in long_user.splitlines() if line.startswith("Lease trace #")]
+    assert len(trace_lines) >= 5
+    assert len(set(trace_lines)) == len(trace_lines)
+    # Every repetition in a trial keeps the same tools/system mode even at boundary sizes.
+    for n_prompt in (512, 2200, 3072):
+        modes = {
+            ("tools" in p, "ignore_eos" in p, p["messages"][0]["content"])
+            for p in (
+                build_harness_benchmark_payload(
+                    n_prompt=n_prompt, n_gen=64, ctx_size=8192, sample_index=i
+                )
+                for i in range(6)
+            )
+        }
+        assert len(modes) == 1
+
+
+def test_default_server_runner_sends_distinct_prompts_per_repetition(tmp_path: Path) -> None:
+    """A stateful n-gram server that accelerates repeated prompts must never see a repeat."""
+    seen_file = tmp_path / "seen_prompts.json"
+    server = tmp_path / "stateful_ngram_server.py"
+    server.write_text(
+        f"""
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+seen = []
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def reply(self, result):
+        body = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply({{"status": "ok"}})
+        else:
+            self.reply({{"default_generation_settings": {{"n_ctx": 2048}}}})
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/apply-template":
+            self.reply({{"prompt": data["messages"][1]["content"]}})
+        elif self.path == "/tokenize":
+            self.reply({{"tokens": [0] * len(data["content"])}})
+        else:
+            user = data["messages"][1]["content"]
+            repeated = user in seen
+            seen.append(user)
+            with open({str(seen_file)!r}, "w", encoding="utf-8") as fh:
+                json.dump(seen, fh)
+            # Simulate ngram-mod inflating decode speed when a prompt repeats.
+            tg = 450.0 if repeated else 110.0
+            self.reply({{
+                "choices": [{{"message": {{"role": "assistant", "content": "ok"}}}}],
+                "timings": {{
+                    "prompt_per_second": 2400.0,
+                    "predicted_per_second": tg,
+                    "prompt_n": len(user),
+                    "predicted_n": 64,
+                }},
+            }})
+
+HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _default_server_runner([sys.executable, str(server), "--port", "0"], 512, 64, 3, 15.0)
+    assert result.error is None
+    assert len(result.samples) == 3
+    assert result.tg_tps == pytest.approx(110.0)
+    recorded = json.loads(seen_file.read_text(encoding="utf-8"))
+    assert len(recorded) == 3
+    assert len(set(recorded)) == 3
+
+
 def test_parse_server_timings_direct_and_fallback() -> None:
     assert parse_server_timings(
         {"timings": {"prompt_per_second": 210.5, "predicted_per_second": 48.2}}

@@ -17,6 +17,11 @@
 - Sent `cache_prompt = false` on one-shot title and compaction summary requests
   in `drove chat` and honored `cache_prompt = false` in the Apple Silicon MLX
   worker so side requests no longer evict the active conversation's KV cache.
+- Added a [guided setup](docs/commands/integrate.md#guided-setup) to
+  `drove integrate` when no agent is given. It shows which agents are installed
+  or connected, sets up one or several of them with the models and default you
+  choose, and reviews the files it will change before writing. Scripts without a terminal still need
+  an agent name.
 
 ## v0.66.2 (2027-01-01)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import stat
 import sys
 from pathlib import Path
@@ -219,3 +220,64 @@ def test_nonzero_exit_after_ready_resets_terminal_and_ignores_tcsetattr_error(
     with pytest.raises(ScreenFailed, match="stopped unexpectedly"):
         go_screens.run_observe(tmp_path, None, logging_enabled=False, theme="drove")
     assert written == [go_screens._RESET_TERMINAL]
+
+
+def _reply_client(tmp_path: Path, reply: str) -> Path:
+    """Complete the handshake, save the request, then send *reply*."""
+    return _fake_client(
+        tmp_path,
+        "fd = int(sys.argv[3])\n"
+        f"open({str(tmp_path / 'request.json')!r}, 'wb').write(os.read(fd, 65536))\n"
+        'os.write(fd, b\'{"Kind":"ready","Value":"1"}\\n\')\n'
+        f"os.write(fd, {reply.encode() + b'\n'!r})",
+    )
+
+
+_OPTIONS = [("a", "A", False), ("b", "B", False)]
+
+
+def test_checklist_sends_checked_ids_and_returns_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, terminal: None
+) -> None:
+    client = _reply_client(tmp_path, '{"Kind":"chosen","Values":["a","b"]}')
+    monkeypatch.setenv("DROVE_CHAT_BIN", str(client))
+    assert go_screens.run_checklist(
+        title="t", guidance="g", options=_OPTIONS, checked=["b"], theme="drove", back=True
+    ) == ["a", "b"]
+    request = json.loads((tmp_path / "request.json").read_text())
+    assert request["Kind"] == "checklist" and request["Checked"] == ["b"]
+    assert request["Back"] is True
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"Kind":"chosen"}',
+        '{"Kind":"chosen","Values":["a","zz"]}',
+        '{"Kind":"chosen","Values":[[]]}',
+    ],
+)
+def test_checklist_rejects_an_invalid_choice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, terminal: None, reply: str
+) -> None:
+    monkeypatch.setenv("DROVE_CHAT_BIN", str(_reply_client(tmp_path, reply)))
+    with pytest.raises(ScreenFailed, match="unknown option"):
+        go_screens.run_checklist(
+            title="t", guidance="g", options=_OPTIONS, checked=[], theme="drove"
+        )
+
+
+def test_picker_back_is_only_accepted_when_offered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, terminal: None
+) -> None:
+    monkeypatch.setenv("DROVE_CHAT_BIN", str(_reply_client(tmp_path, '{"Kind":"back"}')))
+
+    def pick(back: bool) -> str | None:
+        return go_screens.run_picker(
+            title="t", guidance="g", options=_OPTIONS, selected="a", theme="drove", back=back
+        )
+
+    with pytest.raises(go_screens.ScreenBack):
+        pick(True)
+    with pytest.raises(ScreenFailed, match="invalid reply"):
+        pick(False)

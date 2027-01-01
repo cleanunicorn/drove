@@ -142,3 +142,5 @@ the picker's options, sizes and recommendation, and downloads the chosen files.
 - `drove models download` falls back to a plain numbered terminal prompt if
   `drove-chat` cannot be downloaded or built. If the Go picker fails after it
   has opened, drove reports the error rather than opening a second prompt.
+- The [guided `drove integrate`](./commands/integrate.md#guided-setup) uses
+  `drove-chat pick` and `drove-chat checklist`, with the same fallback.

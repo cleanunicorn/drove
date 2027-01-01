@@ -124,8 +124,7 @@ def _common_prefix_len(a: list[int], b: list[int]) -> int:
 
 def _earliest_stop(text: str, stops: list[str]) -> int | None:
     """Index of the earliest occurrence of any stop string in ``text``."""
-    hits = [idx for idx in (text.find(s) for s in stops) if idx >= 0]
-    return min(hits) if hits else None
+    return min((idx for s in stops if (idx := text.find(s)) >= 0), default=None)
 
 
 def _stop_holdback(text: str, stops: list[str]) -> int:
@@ -141,8 +140,8 @@ def _stop_holdback(text: str, stops: list[str]) -> int:
 
 def _cache_offset(half: list[Any]) -> int | None:
     """Tokens held by a KV-cache list, or ``None`` when its entries expose no offset."""
-    offsets = [o for o in (getattr(c, "offset", None) for c in half) if type(o) is int]
-    return min(offsets) if offsets else None
+    offsets = (getattr(c, "offset", None) for c in half)
+    return min((o for o in offsets if type(o) is int), default=None)
 
 
 def _decode_cached_tokens(raw: object) -> list[int] | None:
@@ -534,17 +533,15 @@ class MlxLmRuntime:
                 suffix_tokens = self._prepare_prefix_cache(prompt_tokens)
                 # Until generation finishes cleanly the cache contents are unknown.
                 self._cached_tokens = []
-                kwargs = self._generation_kwargs(
-                    max_tokens, temp, top_p, top_k, prompt_cache=self._cache
-                )
+                prompt_cache = self._cache
             else:
                 # One-shot request (e.g. title or summary): run with a throwaway
                 # KV cache so the active conversation's prefix cache stays intact.
                 suffix_tokens = prompt_tokens
-                ephemeral_cache = self._new_cache() if self._cache is not None else None
-                kwargs = self._generation_kwargs(
-                    max_tokens, temp, top_p, top_k, prompt_cache=ephemeral_cache
-                )
+                prompt_cache = self._new_cache() if self._cache is not None else None
+            kwargs = self._generation_kwargs(
+                max_tokens, temp, top_p, top_k, prompt_cache=prompt_cache
+            )
 
             pending = ""
             interrupted = False

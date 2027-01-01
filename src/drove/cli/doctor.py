@@ -9,8 +9,8 @@ import platform
 import shlex
 import shutil
 import subprocess
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
 
@@ -76,6 +76,8 @@ from drove.runtimes import diagnostic_binary, resolve_binary
 from drove.workload import recommend_workload, workload_context
 
 if TYPE_CHECKING:
+    from rich.console import Console
+
     from drove.bench import BenchReport
     from drove.bench_results import SavedBenchmark
     from drove.cli.bench import BenchOptions as _BenchOptions
@@ -457,28 +459,161 @@ def _hw_summary_label(hw: HardwareProfile) -> str:
     return f"CPU mode · {_fmt_gib(hw.total_memory_bytes)} RAM"
 
 
+_GGUF_PLAN_KEYS = (
+    "n_gpu_layers",
+    "cpu_moe",
+    "n_cpu_moe",
+    "moe_cache_mib",
+    "moe_cache_cpu_share",
+    "load_mode",
+    "lazy_mode",
+    "repack",
+    "override_tensor",
+    "fit",
+    "fit_target",
+    "fit_ctx",
+    "tensor_split",
+    "mlock",
+    "ctx_size",
+    "n_parallel",
+    "ctx_checkpoints",
+    "threads_batch",
+    "cache_type_k",
+    "cache_type_v",
+    "spec_type",
+    "draft_p_min",
+    "threads",
+    "cpu_mask",
+    "cpu_strict",
+    "poll",
+    "flash_attn",
+    "cache_reuse",
+    "cache_ram",
+    "batch_size",
+    "ubatch_size",
+    "no_warmup",
+)
+
+
+@dataclass
+class _ModelTuning:
+    """Shared inputs, preview and sidecar updates for GGUF and MLX models."""
+
+    name: str
+    primary: Path
+    current: ModelConfig
+    workload: Workload
+    locked: set[str]
+    apply: bool
+    backend: str
+
+    def inputs(self, pinned: dict[str, Any]) -> tuple[set[str], dict[str, Any]]:
+        previous = self.current.tuned_keys - self.locked
+        sidecar = {k: v for k, v in self.current.to_dict().items() if k not in previous}
+        sidecar.update(pinned)
+        return previous, sidecar
+
+    def preview(
+        self,
+        rows: list[tuple[str, object]],
+        values: dict[str, Any],
+        reasons: dict[str, str],
+    ) -> Console:
+        out = console()
+        heading(out, "Model tuning plan", self.name)
+        fields(out, [*rows, ("Sidecar config", config_path_for_model(self.primary))])
+        gguf = self.backend == BACKEND_LLAMA
+        if not gguf and not values:
+            return out
+        plan = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
+        plan.columns[0].style = "cyan"
+        # GGUF groups placement and cache settings first. MLX keeps recommendation order.
+        keys = dict.fromkeys((*_GGUF_PLAN_KEYS, *values)) if gguf else values
+        for key in keys:
+            if key not in values:
+                continue
+            current = getattr(self.current, key, None)
+            recommended = values[key]
+            if gguf and isinstance(recommended, list):
+                recommended = ", ".join(recommended)
+            plan.add_row(
+                Text(key),
+                Text("unset" if current is None else str(current)),
+                Text("unset (cleared)" if recommended is None else str(recommended)),
+                Text(reasons.get(key, "")),
+            )
+        out.print(plan)
+        return out
+
+    def finish(
+        self,
+        out: Console,
+        settings: dict[str, Any],
+        managed: dict[str, Any],
+        *,
+        cleared: Collection[str] = (),
+        bench_opts: _BenchOptions | None = None,
+        saved_name: str | None = None,
+    ) -> bool:
+        path = config_path_for_model(self.primary)
+        pending = {k: v for k, v in settings.items() if getattr(self.current, k, None) != v}
+        changed = self.workload != self.current.workload or bool(
+            self.locked & self.current.tuned_keys
+        )
+        if not pending and not cleared and not changed:
+            if settings:
+                hint(out, f"Already tuned; {path} matches all recommended settings.")
+            elif self.backend == BACKEND_MLX:
+                hint(out, "No model-specific MLX settings needed for this hardware profile.")
+            else:
+                hint(out, "No model-specific changes needed for this hardware profile.")
+            return False
+        if not self.apply:
+            if bench_opts is not None and saved_name is not None:
+                bench_opts.pending.append(saved_name)
+            else:
+                hint(out, f"Write the model-specific settings to {path}: add --apply")
+            return True
+
+        updates = {**dict.fromkeys(cleared), **pending}
+        try:
+            updated = self.current.model_copy(update=updates)
+            save_model_config(self.primary, updated, workload=self.workload, tuned=managed)
+        except (ValueError, OSError) as exc:
+            error(f"Could not write model configuration to {path}: {exc}")
+            raise typer.Exit(1) from exc
+
+        summary = (
+            f"Applied {len(pending)} model-specific setting(s)"
+            if self.backend == BACKEND_LLAMA and pending
+            else f"Saved {self.workload} tuning"
+        )
+        if cleared:
+            summary += f" and cleared {len(cleared)}"
+        success(
+            f"{summary} in {path}.",
+            next_step=f"Inspect with drove models config {self.name}.",
+        )
+        return True
+
+
 def _tune_mlx_model(
     models_dir: Path,
     hw: HardwareProfile,
-    model_name: str,
-    primary: Path,
-    current_cfg: ModelConfig,
+    target: _ModelTuning,
     global_dict: dict[str, Any],
     *,
     kv_quant: bool,
-    workload: Workload,
-    apply: bool,
-    locked: set[str],
     pinned: dict[str, Any],
 ) -> bool:
     """Preview or write MLX per-model tuning settings; return True when changes apply."""
+    primary, current_cfg = target.primary, target.current
+    locked, workload = target.locked, target.workload
     weight_bytes = estimate_primary_memory(primary, current_cfg)
     rec = recommend_mlx_settings(hw, weight_bytes, kv_quant=kv_quant)
     rec_settings = dict(rec.settings)
     rec_reasons = dict(rec.reasons)
-    previous = current_cfg.tuned_keys - locked
-    sidecar_dict = {k: v for k, v in current_cfg.to_dict().items() if k not in previous}
-    sidecar_dict.update(pinned)
+    previous, sidecar_dict = target.inputs(pinned)
     for fkey in locked - pinned.keys():
         rec_settings.pop(fkey, None)
         rec_reasons.pop(fkey, None)
@@ -534,19 +669,6 @@ def _tune_mlx_model(
             # --kv-quant writes an unrelated setting.
             managed["ctx_size"] = current_cfg.ctx_size
 
-    sidecar_path = config_path_for_model(primary)
-    out = console()
-    heading(out, "Model tuning plan", model_name)
-    fields(
-        out,
-        [
-            ("Architecture", "MLX safetensors (Apple Silicon)"),
-            ("Model size", _fmt_gib(weight_bytes)),
-            ("Target hardware", _hw_summary_label(hw)),
-            ("Workload", workload),
-            ("Sidecar config", sidecar_path),
-        ],
-    )
     combined = {**{k: global_dict[k] for k in kept}, **rec_settings}
     combined_reasons = {**rec_reasons, **kept}
     if "ctx_size" in effective:
@@ -557,44 +679,17 @@ def _tune_mlx_model(
             if "ctx_size" in previous
             else f"Already set in {source}"
         )
-    if combined:
-        plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
-        plan_table.columns[0].style = "cyan"
-        for key, recommended in combined.items():
-            current = getattr(current_cfg, key, None)
-            cur_label = "unset" if current is None else str(current)
-            plan_table.add_row(
-                Text(key),
-                Text(cur_label),
-                Text("unset (cleared)" if recommended is None else str(recommended)),
-                Text(combined_reasons.get(key, "")),
-            )
-        out.print(plan_table)
-
-    pending_writes = {k: v for k, v in rec_settings.items() if getattr(current_cfg, k, None) != v}
-    pinned_unmanaged = bool(locked & current_cfg.tuned_keys)
-    if not pending_writes and not pinned_unmanaged and workload == current_cfg.workload:
-        if rec_settings:
-            hint(out, f"Already tuned; {sidecar_path} matches all recommended settings.")
-        else:
-            hint(out, "No model-specific MLX settings needed for this hardware profile.")
-        return False
-    if not apply:
-        hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
-        return True
-
-    try:
-        updated = current_cfg.model_copy(update=pending_writes)
-        save_model_config(primary, updated, workload=workload, tuned=managed)
-    except (ValueError, OSError) as exc:
-        error(f"Could not write model configuration to {sidecar_path}: {exc}")
-        raise typer.Exit(1) from exc
-
-    success(
-        f"Saved {workload} tuning in {sidecar_path}.",
-        next_step=f"Inspect with drove models config {model_name}.",
+    out = target.preview(
+        [
+            ("Architecture", "MLX safetensors (Apple Silicon)"),
+            ("Model size", _fmt_gib(weight_bytes)),
+            ("Target hardware", _hw_summary_label(hw)),
+            ("Workload", workload),
+        ],
+        combined,
+        combined_reasons,
     )
-    return True
+    return target.finish(out, rec_settings, managed)
 
 
 def _load_global_cfg_or_exit(models_dir: Path) -> ModelConfig:
@@ -797,22 +892,13 @@ def _tune_model(
         )
     global_dict = global_cfg.to_dict()
     workload = workload or current_cfg.workload
+    target = _ModelTuning(model_name, primary, current_cfg, workload, locked, apply, backend)
     if backend == BACKEND_MLX:
         if bench_enabled:
             warning(f"Skipping MLX model '{model_name}' (benchmarking targets GGUF).")
             return False
         return _tune_mlx_model(
-            conf.models_dir,
-            hw,
-            model_name,
-            primary,
-            current_cfg,
-            global_dict,
-            kv_quant=kv_quant,
-            workload=workload,
-            apply=apply,
-            locked=locked,
-            pinned=pinned,
+            conf.models_dir, hw, target, global_dict, kv_quant=kv_quant, pinned=pinned
         )
     if backend != BACKEND_LLAMA:
         warning(
@@ -822,9 +908,7 @@ def _tune_model(
         return False
 
     # Same precedence as the server: sidecar > _global.toml > config.toml [llama_server].
-    previous = current_cfg.tuned_keys - locked
-    sidecar_dict = {k: v for k, v in current_cfg.to_dict().items() if k not in previous}
-    sidecar_dict.update(pinned)
+    previous, sidecar_dict = target.inputs(pinned)
     effective_extra_args = sidecar_dict.get("extra_args", global_cfg.extra_args) or ()
     try:
         raw_ple = sidecar_dict.get("ple", global_dict.get("ple")) or []
@@ -1420,68 +1504,7 @@ def _tune_model(
         **kept_reasons,
     }
 
-    ordered_keys = [
-        "n_gpu_layers",
-        "cpu_moe",
-        "n_cpu_moe",
-        "moe_cache_mib",
-        "moe_cache_cpu_share",
-        "load_mode",
-        "lazy_mode",
-        "repack",
-        "override_tensor",
-        "fit",
-        "fit_target",
-        "fit_ctx",
-        "tensor_split",
-        "mlock",
-        "ctx_size",
-        "n_parallel",
-        "ctx_checkpoints",
-        "threads_batch",
-        "cache_type_k",
-        "cache_type_v",
-        "spec_type",
-        "draft_p_min",
-        "threads",
-        "cpu_mask",
-        "cpu_strict",
-        "poll",
-        "flash_attn",
-        "cache_reuse",
-        "cache_ram",
-        "batch_size",
-        "ubatch_size",
-        "no_warmup",
-    ]
-    rows: list[tuple[str, Any, str]] = [
-        (key, combined[key], combined_reasons.get(key, ""))
-        for key in ordered_keys
-        if key in combined
-    ]
-    for key, value in combined.items():
-        if key not in ordered_keys:
-            rows.append((key, value, combined_reasons.get(key, "")))
-
-    sidecar_path = config_path_for_model(primary)
-    out = console()
-    heading(out, "Model tuning plan", model_name)
-    fields(out, [*model_rows, ("Sidecar config", sidecar_path)])
-
-    plan_table = table("KEY", "CURRENT", "RECOMMENDED", "WHY")
-    plan_table.columns[0].style = "cyan"
-    for key, recommended, reason in rows:
-        current = getattr(current_cfg, key, None)
-        cur_label = "unset" if current is None else str(current)
-        rec_label = (
-            "unset (cleared)"
-            if recommended is None
-            else ", ".join(recommended)
-            if isinstance(recommended, list)
-            else str(recommended)
-        )
-        plan_table.add_row(Text(key), Text(cur_label), Text(rec_label), Text(reason))
-    out.print(plan_table)
+    out = target.preview(model_rows, combined, combined_reasons)
     if bench_report is not None:
         from drove.cli.bench import print_bench_summary
 
@@ -1505,43 +1528,14 @@ def _tune_model(
             "which prevents --fit from auto-sizing GPU layers unless cleared."
         )
 
-    pending_writes = {k: v for k, v in rec_settings.items() if getattr(current_cfg, k, None) != v}
-    changed_profile = workload != current_cfg.workload
-    pinned_unmanaged = bool(locked & current_cfg.tuned_keys)
-    if not pending_writes and not cleared_reasons and not changed_profile and not pinned_unmanaged:
-        if rec_settings:
-            hint(out, f"Already tuned; {sidecar_path} matches all recommended settings.")
-        else:
-            hint(out, "No model-specific changes needed for this hardware profile.")
-        return False
-    if not apply:
-        if bench_opts is not None and saved_name is not None:
-            bench_opts.pending.append(saved_name)
-        else:
-            hint(out, f"Write the model-specific settings to {sidecar_path}: add --apply")
-        return True
-
-    updates: dict[str, Any] = {key: None for key in cleared_reasons}
-    updates.update(pending_writes)
-    try:
-        updated = current_cfg.model_copy(update=updates)
-        save_model_config(primary, updated, workload=workload, tuned=managed)
-    except (ValueError, OSError) as exc:
-        error(f"Could not write model configuration to {sidecar_path}: {exc}")
-        raise typer.Exit(1) from exc
-
-    summary = (
-        f"Applied {len(pending_writes)} model-specific setting(s)"
-        if pending_writes
-        else f"Saved {workload} tuning"
+    return target.finish(
+        out,
+        rec_settings,
+        managed,
+        cleared=cleared_reasons,
+        bench_opts=bench_opts,
+        saved_name=saved_name,
     )
-    if cleared_reasons:
-        summary += f" and cleared {len(cleared_reasons)}"
-    success(
-        f"{summary} in {sidecar_path}.",
-        next_step=f"Inspect with drove models config {model_name}.",
-    )
-    return True
 
 
 def _has_saved_benchmark(conf: Config, name: str, *, full: bool) -> bool:

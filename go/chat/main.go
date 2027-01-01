@@ -52,7 +52,6 @@ type client struct {
 	compact        bool
 	resizing       bool
 	paneCols       int
-	paneOffset     int
 	selection      TextSelection
 	regions        []region
 	lines          []string
@@ -219,7 +218,6 @@ func (m *client) apply(f Frame) tea.Cmd {
 			m.spinner.reset()
 			m.menu = launcher{}
 			m.bookmarks = nil
-			m.paneOffset = 0
 			m.sidebar.offset = 0
 		}
 	}

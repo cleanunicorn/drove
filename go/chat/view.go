@@ -218,8 +218,7 @@ func (m *client) mouseWheel(mouse tea.MouseMsg) Action {
 				step = -step
 			}
 			m.selection.Clear()
-			m.paneOffset = max(0, min(m.paneOffset+step, limit))
-			m.sidebar.offset = m.paneOffset
+			m.sidebar.offset = max(0, min(m.sidebar.offset+step, limit))
 			return Action{}
 		}
 	}
@@ -293,8 +292,7 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 					m.focus = ""
 					m.selection.Clear()
 					limit := m.sidebar.MaxOffset(m.frame.Pane, r.w, r.h, m.palette())
-					m.paneOffset = max(0, min(m.paneOffset, limit))
-					m.sidebar.offset = m.paneOffset
+					m.sidebar.offset = max(0, min(m.sidebar.offset, limit))
 					return action
 				}
 			}
@@ -769,10 +767,9 @@ func (m *client) View() string {
 		if pane {
 			m.sidebar.resizing = m.resizing
 			m.regions = append(m.regions, region{"pane-body", width, top, cols, height, Action{}})
-			for i, line := range strings.Split(m.sidebar.View(f.Pane, cols, height, m.paneOffset, p), "\n") {
+			for i, line := range strings.Split(m.sidebar.View(f.Pane, cols, height, m.sidebar.offset, p), "\n") {
 				rows[top+i] = share(rows[top+i], width) + line
 			}
-			m.paneOffset = m.sidebar.offset
 		}
 	}
 	if d := f.Dialog; d != nil && !d.Inline {

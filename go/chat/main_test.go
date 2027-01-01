@@ -504,8 +504,8 @@ func TestSidePaneClicksAndPlanActionInClient(t *testing.T) {
 		}
 	}
 	m.mouse(tea.MouseMsg{X: paneRegion.x + 3, Y: paneRegion.y + 1, Button: tea.MouseButtonWheelDown})
-	if m.paneOffset != 3 || m.sidebar.offset != m.paneOffset {
-		t.Fatalf("expected a three-row scroll, got sidebar offset %d and paneOffset %d", m.sidebar.offset, m.paneOffset)
+	if m.sidebar.offset != 3 {
+		t.Fatalf("expected a three-row scroll, got sidebar offset %d", m.sidebar.offset)
 	}
 	// Click the PLAN heading at its newly scrolled position before calling View().
 	var planHitRow int
@@ -615,12 +615,12 @@ func TestMouseWheelScrollsTranscriptAcrossRegionsAndOverlays(t *testing.T) {
 	trTop := m.transcript.top
 	m.mouse(tea.MouseMsg{X: paneRegion.x + 2, Y: paneRegion.y + 1, Button: tea.MouseButtonWheelLeft})
 	m.mouse(tea.MouseMsg{X: paneRegion.x + 2, Y: paneRegion.y + 1, Button: tea.MouseButtonWheelRight})
-	if m.paneOffset != 0 || m.transcript.top != trTop {
-		t.Fatalf("horizontal wheel moved sidebar (%d) or transcript (%d -> %d)", m.paneOffset, trTop, m.transcript.top)
+	if m.sidebar.offset != 0 || m.transcript.top != trTop {
+		t.Fatalf("horizontal wheel moved sidebar (%d) or transcript (%d -> %d)", m.sidebar.offset, trTop, m.transcript.top)
 	}
 	m.mouse(tea.MouseMsg{X: paneRegion.x + 2, Y: paneRegion.y + 1, Button: tea.MouseButtonWheelDown})
-	if m.paneOffset != 3 || m.transcript.top != trTop {
-		t.Fatalf("vertical wheel over scrollable sidebar: paneOffset=%d transcript %d->%d", m.paneOffset, trTop, m.transcript.top)
+	if m.sidebar.offset != 3 || m.transcript.top != trTop {
+		t.Fatalf("vertical wheel over scrollable sidebar: offset=%d transcript %d->%d", m.sidebar.offset, trTop, m.transcript.top)
 	}
 
 	// Inline dialog: wheel over panel scrolls panel; wheel over composer scrolls transcript.

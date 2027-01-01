@@ -1177,6 +1177,28 @@ def test_retry_after_all_gguf_variants_keeps_the_picker() -> None:
     assert "--yes" in _download_retry_command(one, "Q4_K_M", None, None)
 
 
+@pytest.mark.parametrize(
+    "suffix,auto",
+    [("mlx", {"mlx_kv_bits": 8}), ("onnx", {"asr_device": "coreml"}), ("tts", {})],
+)
+def test_worker_config_layers(tmp_path, monkeypatch, suffix, auto):
+    from drove.cli.models import _resolved_model_layers
+    from tests.hardware_helpers import GIB, mac_studio_128gb
+
+    ctx = typer.Context(click.Command("test"))
+    primary = tmp_path / f"model.{suffix}"
+    primary.touch()
+    (tmp_path / "_global.toml").write_text("ctx_size = 4096")
+    (tmp_path / "model.toml").write_text("ctx_size = 8192")
+    monkeypatch.setattr("drove.cli.models.detect_hardware", lambda _: mac_studio_128gb())
+    monkeypatch.setattr("drove.cli.models.estimate_primary_memory", lambda *_: 128 * GIB)
+    layers = [("_global.toml", {"ctx_size": 4096}), ("model.toml", {"ctx_size": 8192})]
+    for enabled in (False, True):
+        ctx.obj = {"config": Config(models_dir=tmp_path, auto_tune=enabled)}
+        defaults = [("auto_tune", auto)] if enabled and auto else []
+        assert _resolved_model_layers(ctx, tmp_path, "model", primary) == defaults + layers
+
+
 def test_config_display_drops_ngram_sizes_a_sidecar_spec_type_supersedes() -> None:
     from drove.cli.models import _drop_superseded_ngram_sizes
 

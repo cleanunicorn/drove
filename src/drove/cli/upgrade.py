@@ -13,8 +13,6 @@ import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import parse_qs, urlsplit
@@ -28,6 +26,7 @@ from drove.cli.logo import banner
 from drove.cli.output import console, error, info, section, success, warning
 from drove.launchd import LAUNCHD_LABEL, default_plist_path
 from drove.proxy_binary import PROXY_BIN_ENV
+from drove.update_check import _installed_version as _current_version
 from drove.update_check import is_newer_version, latest_release_tag
 
 logger = logging.getLogger(__name__)
@@ -323,13 +322,6 @@ def _build_package_spec(
     base_url = _recorded_repo(receipt)
     target_url = f"{base_url}@{cleaned_ref}" if cleaned_ref else base_url
     return f"{pkg_name} @ git+{target_url}", target_url, True
-
-
-def _current_version() -> str | None:
-    try:
-        return _package_version("drove")
-    except PackageNotFoundError:
-        return None
 
 
 def _remote_commit(source: str, tag: str | None) -> str | None:

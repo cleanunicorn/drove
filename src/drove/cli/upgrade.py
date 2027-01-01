@@ -126,20 +126,26 @@ def _git_receipt_to_pep508_url(raw_git: str) -> str:
     return base
 
 
+def _receipt_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
 def _receipt_extras(item: dict[str, Any]) -> list[str]:
     raw_extras = item.get("extras")
     if not isinstance(raw_extras, list):
         return []
-    return [e.strip() for e in raw_extras if isinstance(e, str) and e.strip()]
+    return [text for value in raw_extras if (text := _receipt_text(value))]
 
 
 def _format_with_editable(item: dict[str, Any]) -> str | None:
     """Rebuild a ``--with-editable`` path (with extras) from an editable receipt entry."""
-    path = item.get("editable")
-    if not isinstance(path, str) or not path.strip():
+    path = _receipt_text(item.get("editable"))
+    if path is None:
         return None
     extras = _receipt_extras(item)
-    return f"{path.strip()}[{','.join(extras)}]" if extras else path.strip()
+    return f"{path}[{','.join(extras)}]" if extras else path
 
 
 def _format_with_requirement(item: dict[str, Any]) -> str | None:
@@ -181,43 +187,24 @@ def _parse_receipt(receipt_path: Path) -> ToolReceipt | None:
     if not isinstance(tool, dict):
         return None
 
-    raw_python = tool.get("python")
-    python = raw_python.strip() if isinstance(raw_python, str) and raw_python.strip() else None
+    raw_reqs = tool.get("requirements")
+    if not isinstance(raw_reqs, list):
+        return None
 
-    extras: tuple[str, ...] = ()
-    git_url: str | None = None
-    directory: str | None = None
-    editable: str | None = None
+    drove: dict[str, Any] | None = None
     with_reqs: list[str] = []
     with_editables: list[str] = []
-    found_drove = False
+    for item in raw_reqs:
+        if not isinstance(item, dict):
+            continue
+        if item.get("name") == "drove" and drove is None:
+            drove = item
+        elif editable_path := _format_with_editable(item):
+            with_editables.append(editable_path)
+        elif formatted := _format_with_requirement(item):
+            with_reqs.append(formatted)
 
-    raw_reqs = tool.get("requirements")
-    if isinstance(raw_reqs, list):
-        for item in raw_reqs:
-            if not isinstance(item, dict):
-                continue
-            if item.get("name") == "drove" and not found_drove:
-                found_drove = True
-                raw_extras = item.get("extras")
-                if isinstance(raw_extras, list):
-                    extras = tuple(
-                        e.strip() for e in raw_extras if isinstance(e, str) and e.strip()
-                    )
-                if isinstance(item.get("git"), str) and item["git"].strip():
-                    git_url = item["git"].strip()
-                if isinstance(item.get("directory"), str) and item["directory"].strip():
-                    directory = item["directory"].strip()
-                if isinstance(item.get("editable"), str) and item["editable"].strip():
-                    editable = item["editable"].strip()
-            elif (editable_path := _format_with_editable(item)) is not None:
-                with_editables.append(editable_path)
-            else:
-                formatted = _format_with_requirement(item)
-                if formatted:
-                    with_reqs.append(formatted)
-
-    if not found_drove:
+    if drove is None:
         return None
 
     install_path: Path | None = None
@@ -225,18 +212,17 @@ def _parse_receipt(receipt_path: Path) -> ToolReceipt | None:
     if isinstance(raw_entrypoints, list):
         for entry in raw_entrypoints:
             if isinstance(entry, dict) and entry.get("name") == "drove":
-                raw_path = entry.get("install-path")
-                if isinstance(raw_path, str) and raw_path.strip():
-                    install_path = Path(raw_path.strip())
+                if path := _receipt_text(entry.get("install-path")):
+                    install_path = Path(path)
                     break
 
     return ToolReceipt(
         receipt_path=receipt_path,
-        python=python,
-        extras=extras,
-        git_url=git_url,
-        directory=directory,
-        editable=editable,
+        python=_receipt_text(tool.get("python")),
+        extras=tuple(_receipt_extras(drove)),
+        git_url=_receipt_text(drove.get("git")),
+        directory=_receipt_text(drove.get("directory")),
+        editable=_receipt_text(drove.get("editable")),
         with_requirements=tuple(with_reqs),
         with_editables=tuple(with_editables),
         install_path=install_path,
@@ -255,12 +241,9 @@ def _parse_extras_option(raw: str) -> tuple[str, ...]:
 
 def _normalize_git_url(raw_url: str) -> str:
     """Normalize ``git+...`` and SCP-style ``git@host:path`` URLs for PEP 508."""
-    url = raw_url[4:] if raw_url.startswith("git+") else raw_url
+    url = raw_url.removeprefix("git+")
     if url.startswith("git@"):
-        host_and_path = url[4:]
-        if ":" not in host_and_path:
-            raise ValueError(f"Invalid SSH Git URL: {raw_url}")
-        host, path = host_and_path.split(":", 1)
+        host, _, path = url[4:].partition(":")
         if not host or not path:
             raise ValueError(f"Invalid SSH Git URL: {raw_url}")
         url = f"ssh://git@{host}/{path.lstrip('/')}"

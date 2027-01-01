@@ -61,10 +61,10 @@ def _compact_tokens(count: int) -> str:
 
 def _context_used(usage: dict[str, Any]) -> int | None:
     """Tokens in context after the last reply, or None unless both counts were reported."""
-    counts = [usage.get("prompt_tokens"), usage.get("completion_tokens")]
-    if not all(type(count) is int and count >= 0 for count in counts):
-        return None
-    return sum(counts)  # type: ignore[arg-type]
+    prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if type(prompt) is int and type(completion) is int and prompt >= 0 and completion >= 0:
+        return prompt + completion
+    return None
 
 
 def _truncate(text: str, limit: int = TOOL_ARGUMENTS_PREVIEW) -> str:

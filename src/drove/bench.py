@@ -30,7 +30,6 @@ from drove.model_config import (
     ModelConfig,
     Workload,
     coerce_model_config_value,
-    superseded_ngram_keys,
 )
 from drove.project_context import CODING_GUIDELINES
 from drove.startup_errors import StartupDiagnosis, match_startup_failure
@@ -1363,7 +1362,9 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
         return
     cur_ctk = str(run.working.get("cache_type_k") or "f16")
     cur_ctv = str(run.working.get("cache_type_v") or "f16")
-    cur_fa = str(run.working.get("flash_attn") or ("on" if run.hw.is_tunable else "auto"))
+    cur_fa = str(
+        run.working.get("flash_attn") or ("on" if (run.auto_tune and run.hw.is_tunable) else "auto")
+    )
 
     f16_fits = True
     if run.is_discrete_gpu:
@@ -1953,8 +1954,9 @@ def _sweep_spec(run: _BenchmarkRun) -> None:
 
     for cand_spec in spec_candidates[1:]:
         changes: dict[str, Any] = {"spec_type": cand_spec}
-        for stale in superseded_ngram_keys(run.working, {"spec_type": cand_spec}):
-            changes[stale] = None
+        for stale in ("spec_ngram_size_n", "spec_ngram_size_m"):
+            if stale in run.working:
+                changes[stale] = None
         if not _uses_draft_threshold(cand_spec, has_draft_model=has_draft_model):
             if "draft_p_min" in run.working and "draft_p_min" not in run.locked:
                 changes["draft_p_min"] = None

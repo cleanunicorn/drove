@@ -108,6 +108,7 @@ class MlxEngine(Protocol):
         top_k: int,
         stop: list[str] | None = None,
         cancel: threading.Event | None = None,
+        cache_prompt: bool = True,
     ) -> Iterator[GenerationStep]: ...
 
     def close(self) -> None: ...
@@ -490,12 +491,11 @@ class MlxLmRuntime:
         top_p: float,
         top_k: int,
         *,
-        prompt_cache: list[Any] | None = None,
+        prompt_cache: list[Any] | None,
     ) -> Any:
         kwargs: dict[str, Any] = {"max_tokens": max_tokens}
-        cache = self._cache if prompt_cache is None else prompt_cache
-        if cache is not None:
-            kwargs["prompt_cache"] = cache
+        if prompt_cache is not None:
+            kwargs["prompt_cache"] = prompt_cache
         sampler = self._make_sampler(temp, top_p, top_k)
         if sampler is not None:
             kwargs["sampler"] = sampler
@@ -534,7 +534,9 @@ class MlxLmRuntime:
                 suffix_tokens = self._prepare_prefix_cache(prompt_tokens)
                 # Until generation finishes cleanly the cache contents are unknown.
                 self._cached_tokens = []
-                kwargs = self._generation_kwargs(max_tokens, temp, top_p, top_k)
+                kwargs = self._generation_kwargs(
+                    max_tokens, temp, top_p, top_k, prompt_cache=self._cache
+                )
             else:
                 # One-shot request (e.g. title or summary): run with a throwaway
                 # KV cache so the active conversation's prefix cache stays intact.
@@ -757,13 +759,6 @@ async def stream_generation(
 
         def producer() -> None:
             try:
-                extra: dict[str, Any] = {}
-                if not params.cache_prompt:
-                    sig = inspect.signature(engine.generate_stream).parameters
-                    if "cache_prompt" in sig or any(
-                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.values()
-                    ):
-                        extra["cache_prompt"] = False
                 for item in engine.generate_stream(
                     prompt_tokens,
                     max_tokens=params.max_tokens,
@@ -772,7 +767,7 @@ async def stream_generation(
                     top_k=params.top_k,
                     stop=params.stop,
                     cancel=cancel,
-                    **extra,
+                    cache_prompt=params.cache_prompt,
                 ):
                     put(item)
             except BaseException as exc:

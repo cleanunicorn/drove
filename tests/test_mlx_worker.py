@@ -359,6 +359,7 @@ class FakeMlxEngine:
         top_k: int,
         stop: list[str] | None = None,
         cancel: threading.Event | None = None,
+        cache_prompt: bool = True,
     ) -> Iterator[GenerationStep]:
         self.max_tokens_seen.append(max_tokens)
         n = len(prompt_tokens)
@@ -627,6 +628,7 @@ class SlowEngine(FakeMlxEngine):
         top_k: int,
         stop: list[str] | None = None,
         cancel: threading.Event | None = None,
+        cache_prompt: bool = True,
     ) -> Iterator[GenerationStep]:
         with self._guard:
             self.active += 1

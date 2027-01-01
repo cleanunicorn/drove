@@ -159,6 +159,8 @@ _TUNING_VALUE_FLAGS = {
     "-ot": "override_tensor",
     "--override-tensor": "override_tensor",
     "--spec-type": "spec_type",
+    "--spec-draft-p-min": "draft_p_min",
+    "--draft-p-min": "draft_p_min",
     "--spec-draft-model": "model_draft",
     "-ngld": "n_gpu_layers_draft",
     "--spec-draft-ngl": "n_gpu_layers_draft",
@@ -267,7 +269,7 @@ def raw_llama_tuning_overrides(extra_args: Iterable[str]) -> dict[str, Any]:
                 overrides[key] = int(value)
             except ValueError:
                 overrides[key] = value
-        elif key == "moe_cache_cpu_share":
+        elif key in ("moe_cache_cpu_share", "draft_p_min"):
             try:
                 overrides[key] = float(value)
             except ValueError:

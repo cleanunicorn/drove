@@ -1373,3 +1373,82 @@ def test_benchmark_model_settings_spec_sweep_clears_stale_ngram_and_preserves_dr
     assert draft_report.verified is True
     assert draft_report.recommended_settings["model_draft"] == "draft.gguf"
     assert draft_report.recommended_settings["draft_p_min"] == 0.4
+
+    # 3. Switching from ngram-mod (with spec_ngram_size_n) to ngram-cache clears size_n cleanly,
+    #    and disabling an unhelpful draft-mtp selects spec_type="none" and clears draft_p_min.
+    ngram_mod_report = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=replace(_caps(), spec_ngram_mod=True, spec_ngram_cache=True),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "spec_type": "ngram-mod",
+            "spec_ngram_size_n": 4,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("spec",),
+        runner=lambda cmd, *_a: ServerTrialResult(
+            200.0, 58.0 if _flag_value(cmd, "--spec-type") == "ngram-cache" else 40.0, None
+        ),
+    )
+    assert ngram_mod_report.verified is True
+    assert ngram_mod_report.recommended_settings["spec_type"] == "ngram-cache"
+    assert "spec_ngram_size_n" not in ngram_mod_report.recommended_settings
+    assert "spec_ngram_size_n" in ngram_mod_report.cleared_keys
+
+    disable_mtp = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=replace(_caps(), spec_ngram_mod=False, spec_ngram_cache=False),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 8192,
+            "spec_type": "draft-mtp",
+            "draft_p_min": 0.5,
+        },
+        llama_server_bin="/fake/llama-server",
+        groups=("spec",),
+        runner=lambda cmd, *_a: ServerTrialResult(
+            200.0, 62.0 if _flag_value(cmd, "--spec-type") == "none" else 42.0, None
+        ),
+    )
+    assert disable_mtp.verified is True
+    assert disable_mtp.recommended_settings["spec_type"] == "none"
+    assert "draft_p_min" not in disable_mtp.recommended_settings
+
+    # 4. Raw --spec-draft-p-min in extra_args is parsed as a float tuning override.
+    assert raw_llama_tuning_overrides(["--spec-draft-p-min", "0.7"]) == {"draft_p_min": 0.7}
+
+    # 5. With auto_tune=False and flash_attn unset, winning k8v4 writes flash_attn="on".
+    kv_no_auto = benchmark_model_settings(
+        model_name="model",
+        model_path=model_path,
+        profile=_moe_profile(has_ple=False, mmproj_mib=0),
+        hw=_linux_rtx_hw(vram_gib=12.0),
+        caps=_caps(),
+        workload="coding",
+        baseline_settings={
+            "n_gpu_layers": -1,
+            "ctx_size": 32768,
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q8_0",
+        },
+        llama_server_bin="/fake/llama-server",
+        auto_tune=False,
+        groups=("kv",),
+        runner=lambda cmd, *_a: ServerTrialResult(
+            260.0 if _flag_value(cmd, "--cache-type-v") == "q4_0" else 200.0,
+            58.0 if _flag_value(cmd, "--cache-type-v") == "q4_0" else 40.0,
+            None,
+        ),
+    )
+    assert kv_no_auto.verified is True
+    assert kv_no_auto.recommended_settings["cache_type_v"] == "q4_0"
+    assert kv_no_auto.recommended_settings["flash_attn"] == "on"

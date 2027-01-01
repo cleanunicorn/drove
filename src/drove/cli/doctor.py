@@ -1422,6 +1422,7 @@ def _tune_model(
         "cache_type_k",
         "cache_type_v",
         "spec_type",
+        "draft_p_min",
         "threads",
         "cpu_mask",
         "cpu_strict",

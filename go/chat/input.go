@@ -590,58 +590,34 @@ func (fi *framedInput) normalizePending() {
 		if bytes.Equal(seq, bpStart) {
 			break
 		}
-		if isShiftEnterCSI(seq) {
-			if out == nil {
-				out = append([]byte(nil), fi.pending[:pos]...)
-			}
-			out = append(out, '\n')
-			hasPrev = false
-			pos += w
-			continue
-		}
 		rewritten := false
-		if sgr, ok := urxvtToSGR(seq); ok {
+		if isShiftEnterCSI(seq) {
+			seq, rewritten = []byte{'\n'}, true
+		} else if sgr, ok := urxvtToSGR(seq); ok {
 			seq, rewritten = sgr, true
 		} else if sgr, ok := normalizeSignedSGR(seq); ok {
 			seq, rewritten = sgr, true
 		}
-		if cb, term, ok := parseSGRMotion(seq); ok {
-			if hasPrev && cb == prevCB && term == prevTerm {
-				if out == nil {
-					out = append([]byte(nil), fi.pending[:prevStart]...)
-				} else {
-					out = out[:prevStart]
-				}
-				prevStart = len(out)
-				out = append(out, seq...)
-				pos += w
-				continue
-			}
-			if rewritten || out != nil {
-				if out == nil {
-					out = append([]byte(nil), fi.pending[:pos]...)
-				}
-				prevStart = len(out)
-				out = append(out, seq...)
-			} else {
-				prevStart = pos
-			}
-			hasPrev, prevCB, prevTerm = true, cb, term
-			pos += w
-			continue
+
+		cb, term, motion := parseSGRMotion(seq)
+		replace := motion && hasPrev && cb == prevCB && term == prevTerm
+		// Copy the input prefix only when the first event changes.
+		if out == nil && (rewritten || replace) {
+			out = append(make([]byte, 0, len(fi.pending)), fi.pending[:pos]...)
 		}
-		hasPrev = false
-		if rewritten || out != nil {
-			if out == nil {
-				out = append([]byte(nil), fi.pending[:pos]...)
-			}
+		if replace {
+			out = out[:prevStart]
+		}
+		prevStart = pos
+		if out != nil {
+			prevStart = len(out)
 			out = append(out, seq...)
 		}
+		hasPrev, prevCB, prevTerm = motion, cb, term
 		pos += w
 	}
 	if out != nil {
-		out = append(out, fi.pending[pos:]...)
-		fi.pending = out
+		fi.pending = append(out, fi.pending[pos:]...)
 	}
 }
 

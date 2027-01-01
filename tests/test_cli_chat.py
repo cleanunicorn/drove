@@ -85,6 +85,23 @@ def test_interactive_selection_and_clean_cancel(
         assert run.call_args.args[0]._model == selected
 
 
+def test_picker_client_error_suggests_rebuilding_chat(tmp_path: Path) -> None:
+    from drove.tui.go_transport import ClientError
+
+    with (
+        patch("drove.cli.main.sys", MagicMock()),
+        patch("drove.tui.go_transport.binary_path", return_value=tmp_path / "drove-chat"),
+        patch("drove.chat_models.fetch_models", return_value=[ChatModel("chosen")]),
+        patch("drove.tui.go_transport.pick_model", side_effect=ClientError("picker failed")),
+    ):
+        result = CliRunner().invoke(app, ["chat"])
+    assert result.exit_code == 1
+    assert " ".join(result.stderr.split()) == (
+        "Error: picker failed Next: Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
+        "or remove ~/.local/bin/drove-chat."
+    )
+
+
 def test_catalog_error_is_actionable(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("drove.cli.main.sys", MagicMock())
     with (

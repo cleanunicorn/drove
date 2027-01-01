@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.68.1 (2027-01-01)
+
 ### Changed
 
 - Simplified how Drove selects tuning settings, streams replies and displays

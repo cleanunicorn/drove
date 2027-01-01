@@ -778,6 +778,7 @@ class AgentLoop:
     async def _summarise(self, span: slice) -> str:
         self.out.progress("compacting the conversation")
         options = {k: v for k, v in self.request_options.items() if k != "tools"}
+        options["cache_prompt"] = False
         stream = self.stream(
             base_url=self.run.base_url,
             model=self.run.model,
@@ -785,7 +786,7 @@ class AgentLoop:
             api_key=self.run.api_key,
             tools=False,
             report_completion=True,
-            **({"request_options": options} if options else {}),
+            request_options=options,
         )
         async with aclosing(stream) as events:
             return await self.collect_summary(

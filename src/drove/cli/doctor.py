@@ -1827,7 +1827,7 @@ def tune(
             "--bench-vars",
             help=(
                 "Comma-separated variable groups to benchmark: "
-                "moe, load, kv, batch, threads, moe_cache, or all (default: all)."
+                "moe, load, kv, batch, threads, moe_cache, spec, or all (default: all)."
             ),
         ),
     ] = None,

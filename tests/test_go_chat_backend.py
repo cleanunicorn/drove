@@ -524,7 +524,7 @@ async def test_sampling_overrides_only_chat_and_reverts_to_defaults(running, mon
         reasoning = {"reasoning_effort": "high"}
         assert requests[-1] == reasoning | overrides
         assert [event async for event in chat._stream_summary(chat._history)]
-        assert requests[-1] == reasoning
+        assert requests[-1] == reasoning | {"cache_prompt": False}
         assert await sampling(chat, "temperature", "") == {"top_p": 0.75}
         assert await sampling(chat, "top_p", "") == {}
         await submit(chat, "reset")

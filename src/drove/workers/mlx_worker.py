@@ -84,6 +84,7 @@ class SamplingParams:
     top_p: float
     top_k: int
     stop: list[str] | None
+    cache_prompt: bool = True
 
 
 class MlxEngine(Protocol):
@@ -482,10 +483,19 @@ class MlxLmRuntime:
         except TypeError:
             return make_sampler(temp=temp, top_p=top_p)
 
-    def _generation_kwargs(self, max_tokens: int, temp: float, top_p: float, top_k: int) -> Any:
+    def _generation_kwargs(
+        self,
+        max_tokens: int,
+        temp: float,
+        top_p: float,
+        top_k: int,
+        *,
+        prompt_cache: list[Any] | None = None,
+    ) -> Any:
         kwargs: dict[str, Any] = {"max_tokens": max_tokens}
-        if self._cache is not None:
-            kwargs["prompt_cache"] = self._cache
+        cache = self._cache if prompt_cache is None else prompt_cache
+        if cache is not None:
+            kwargs["prompt_cache"] = cache
         sampler = self._make_sampler(temp, top_p, top_k)
         if sampler is not None:
             kwargs["sampler"] = sampler
@@ -507,6 +517,7 @@ class MlxLmRuntime:
         top_k: int,
         stop: list[str] | None = None,
         cancel: threading.Event | None = None,
+        cache_prompt: bool = True,
     ) -> Iterator[GenerationStep]:
         total_prompt = len(prompt_tokens)
         stop_list = [s for s in (stop or []) if s]
@@ -519,10 +530,19 @@ class MlxLmRuntime:
             return GenerationStep(text, total_prompt, gen_tokens, tps)
 
         try:
-            suffix_tokens = self._prepare_prefix_cache(prompt_tokens)
-            # Until generation finishes cleanly the cache contents are unknown.
-            self._cached_tokens = []
-            kwargs = self._generation_kwargs(max_tokens, temp, top_p, top_k)
+            if cache_prompt:
+                suffix_tokens = self._prepare_prefix_cache(prompt_tokens)
+                # Until generation finishes cleanly the cache contents are unknown.
+                self._cached_tokens = []
+                kwargs = self._generation_kwargs(max_tokens, temp, top_p, top_k)
+            else:
+                # One-shot request (e.g. title or summary): run with a throwaway
+                # KV cache so the active conversation's prefix cache stays intact.
+                suffix_tokens = prompt_tokens
+                ephemeral_cache = self._new_cache() if self._cache is not None else None
+                kwargs = self._generation_kwargs(
+                    max_tokens, temp, top_p, top_k, prompt_cache=ephemeral_cache
+                )
 
             pending = ""
             interrupted = False
@@ -564,11 +584,13 @@ class MlxLmRuntime:
 
             if pending and not interrupted:
                 yield step(pending)
-            self._record_cache([*prompt_tokens, *generated_ids])
-            self._dirty_cache = self._dirty_cache or bool(self._cached_tokens)
+            if cache_prompt:
+                self._record_cache([*prompt_tokens, *generated_ids])
+                self._dirty_cache = self._dirty_cache or bool(self._cached_tokens)
         except BaseException:
             # The cache may hold a partial forward pass that no token list describes.
-            self._reset_cache()
+            if cache_prompt:
+                self._reset_cache()
             raise
 
         yield GenerationStep(
@@ -646,6 +668,15 @@ def _resolve_max_tokens(
             f"model's context size ({ctx_size} tokens)."
         )
     return requested
+
+
+def _bool_field(body: dict[str, Any], key: str, *, default: bool) -> bool:
+    value = body.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise _bad_request(f"'{key}' must be a boolean.")
+    return value
 
 
 def _normalize_stop(raw: Any) -> list[str] | None:
@@ -726,6 +757,13 @@ async def stream_generation(
 
         def producer() -> None:
             try:
+                extra: dict[str, Any] = {}
+                if not params.cache_prompt:
+                    sig = inspect.signature(engine.generate_stream).parameters
+                    if "cache_prompt" in sig or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.values()
+                    ):
+                        extra["cache_prompt"] = False
                 for item in engine.generate_stream(
                     prompt_tokens,
                     max_tokens=params.max_tokens,
@@ -734,6 +772,7 @@ async def stream_generation(
                     top_k=params.top_k,
                     stop=params.stop,
                     cancel=cancel,
+                    **extra,
                 ):
                     put(item)
             except BaseException as exc:
@@ -1150,7 +1189,7 @@ def create_mlx_app(
 
     def parse_sampling(
         body: dict[str, Any], max_tokens_keys: tuple[str, ...]
-    ) -> tuple[int | None, float, float, int, list[str] | None]:
+    ) -> tuple[int | None, float, float, int, list[str] | None, bool]:
         """Validate sampling fields before any prompt work; bad values are HTTP 400."""
         requested_max = _requested_max_tokens(body, max_tokens_keys, max_tokens_cap)
         temp = _number_field(body, "temperature")
@@ -1160,22 +1199,24 @@ def create_mlx_app(
         if top_p is not None and not 0 <= top_p <= 1:
             raise _bad_request("'top_p' must be between 0 and 1.")
         top_k = _int_field(body, "top_k")
+        cache_prompt = _bool_field(body, "cache_prompt", default=True)
         return (
             requested_max,
             default_temp if temp is None else temp,
             default_top_p if top_p is None else top_p,
             default_top_k if top_k is None else max(0, top_k),
             _normalize_stop(body.get("stop")),
+            cache_prompt,
         )
 
     def build_params(
-        parsed: tuple[int | None, float, float, int, list[str] | None],
+        parsed: tuple[int | None, float, float, int, list[str] | None, bool],
         prompt_len: int,
         default_max: int,
     ) -> SamplingParams:
-        requested_max, temp, top_p, top_k, stop = parsed
+        requested_max, temp, top_p, top_k, stop, cache_prompt = parsed
         max_tokens = _resolve_max_tokens(requested_max, default_max, prompt_len, context_limit)
-        return SamplingParams(max_tokens, temp, top_p, top_k, stop)
+        return SamplingParams(max_tokens, temp, top_p, top_k, stop, cache_prompt)
 
     async def collect(
         prompt_tokens: list[int], params: SamplingParams

@@ -1375,3 +1375,96 @@ def test_mlx_chat_template_kwargs_not_gated_on_tools_and_filters_reserved():
     )
     assert tokens == [1, 2, 3]
     assert seen == [{"tokenize": True, "add_generation_prompt": True, "enable_thinking": False}]
+
+
+def test_mlx_runtime_cache_prompt_false_preserves_active_prefix_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeMlx(["ok"])
+    fake.install(monkeypatch)
+    runtime = MlxLmRuntime(tmp_path)
+
+    # Turn 1 establishes the main conversation's prefix cache: [1, 2, 3, 4, 100].
+    _generate(runtime, [1, 2, 3, 4])
+    main_cache = runtime._cache
+    assert fake.prompts[-1] == [1, 2, 3, 4]
+
+    # One-shot side request (e.g. /title) with cache_prompt=False uses a throwaway cache.
+    _generate(runtime, [99, 98, 97], cache_prompt=False)
+    assert fake.prompts[-1] == [99, 98, 97]
+    assert runtime._cache is main_cache
+    assert fake.kwargs[-1]["prompt_cache"] is not main_cache
+
+    # Even a failing one-shot request leaves the main prefix cache intact.
+    fake.fail_after = 0
+    with pytest.raises(RuntimeError, match="out of memory"):
+        _generate(runtime, [88, 87], cache_prompt=False)
+    fake.fail_after = None
+    assert runtime._cache is main_cache
+
+    # Turn 2 of the main conversation still reuses the full 5-token cached prefix.
+    _generate(runtime, [1, 2, 3, 4, 100, 5, 6])
+    assert fake.prompts[-1] == [5, 6]
+    assert fake.trims == []
+
+
+@pytest.mark.asyncio
+async def test_mlx_http_honors_and_validates_cache_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeMlx(["ok"])
+    fake.install(monkeypatch)
+    runtime = MlxLmRuntime(tmp_path)
+    app = create_mlx_app(runtime, model_name="qwen-mlx")
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Bad type is rejected with HTTP 400.
+        bad = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "cache_prompt": "false"},
+        )
+        assert bad.status_code == 400
+
+        # Establish cache via a normal chat turn: tokens [10, 4] -> caches [10, 4, 100].
+        r1 = await client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "abcd"}]},
+        )
+        assert r1.status_code == 200
+        assert fake.prompts[-1] == [10, 4]
+
+        # Side request with cache_prompt=False must not evict the cached conversation.
+        side = await client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [
+                    {"role": "system", "content": "title"},
+                    {"role": "user", "content": "x"},
+                ],
+                "cache_prompt": False,
+            },
+        )
+        assert side.status_code == 200
+        assert fake.prompts[-1] == [10, 5, 10, 1]
+
+        # Completion with cache_prompt=False also preserves the cached prefix.
+        comp = await client.post(
+            "/v1/completions",
+            json={"prompt": "AB", "cache_prompt": False},
+        )
+        assert comp.status_code == 200
+        assert fake.prompts[-1] == [65, 66]
+
+        # Next chat turn sharing prefix [10, 4] still reuses the cached prefix!
+        r2 = await client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [
+                    {"role": "user", "content": "abcd"},
+                    {"role": "user", "content": "efghij"},
+                ]
+            },
+        )
+        assert r2.status_code == 200
+        assert fake.prompts[-1] == [10, 6]

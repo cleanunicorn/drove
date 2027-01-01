@@ -912,3 +912,70 @@ def test_ple_vram_accounting_without_override_tensor_or_lazy_mode() -> None:
     assert rec.settings["fit"] == "on"
     assert "n_gpu_layers" in rec.clear_keys
     assert "spec_type" not in rec.settings
+
+
+def test_parse_llama_capabilities_detects_speculative_types() -> None:
+    from drove.hardware import _parse_llama_capabilities
+
+    caps = _parse_llama_capabilities(
+        "--spec-type TYPE   [none, draft-mtp, ngram-mod, ngram-cache]\n"
+    )
+    assert caps.draft_mtp is True
+    assert caps.spec_ngram_mod is True
+    assert caps.spec_ngram_cache is True
+
+    without_flag = _parse_llama_capabilities("draft-mtp ngram-mod ngram-cache\n")
+    assert without_flag.draft_mtp is False
+    assert without_flag.spec_ngram_mod is False
+    assert without_flag.spec_ngram_cache is False
+
+    partial_names = _parse_llama_capabilities(
+        "--spec-type TYPE   [ngram-mod-extra, ngram-cache-v2]\n"
+    )
+    assert partial_names.spec_ngram_mod is False
+    assert partial_names.spec_ngram_cache is False
+
+
+def test_gguf_kv_bits_credits_4bit_and_5bit_kv_quantization() -> None:
+    from drove.gguf import GGUFModelProfile, ModelMetadata
+    from drove.hardware import _gguf_kv_bits, recommend_gguf_context
+
+    profile = GGUFModelProfile(
+        metadata=ModelMetadata(
+            architecture="qwen3",
+            block_count=32,
+            context_length=262144,
+            head_count=32,
+            head_count_kv=8,
+            key_length=128,
+            value_length=128,
+        ),
+        total_bytes=8 * GIB,
+    )
+    f16_bits = _gguf_kv_bits(profile, {"cache_type_k": "f16", "cache_type_v": "f16"})
+    q8_bits = _gguf_kv_bits(profile, {"cache_type_k": "q8_0", "cache_type_v": "q8_0"})
+    k8v4_bits = _gguf_kv_bits(profile, {"cache_type_k": "q8_0", "cache_type_v": "q4_0"})
+    k5v5_bits = _gguf_kv_bits(profile, {"cache_type_k": "q5_0", "cache_type_v": "q5_1"})
+    q4_bits = _gguf_kv_bits(profile, {"cache_type_k": "q4_0", "cache_type_v": "iq4_nl"})
+
+    assert f16_bits > q8_bits > k8v4_bits > k5v5_bits > q4_bits > 0
+
+    gpu_12 = HardwareProfile(
+        os_name="Linux",
+        arch="x86_64",
+        total_memory_bytes=64 * GIB,
+        gpu_backend="cuda",
+        gpu_vram_bytes=12 * GIB,
+        gpu_count=1,
+    )
+    ctx_q8 = recommend_gguf_context(
+        gpu_12, profile, {"cache_type_k": "q8_0", "cache_type_v": "q8_0"}
+    )
+    ctx_k8v4 = recommend_gguf_context(
+        gpu_12, profile, {"cache_type_k": "q8_0", "cache_type_v": "q4_0"}
+    )
+    ctx_q4 = recommend_gguf_context(
+        gpu_12, profile, {"cache_type_k": "q4_0", "cache_type_v": "q4_0"}
+    )
+    assert ctx_q8 is not None and ctx_k8v4 is not None and ctx_q4 is not None
+    assert ctx_q4[0] > ctx_k8v4[0] > ctx_q8[0]

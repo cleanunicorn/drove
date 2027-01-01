@@ -3499,7 +3499,10 @@ class ChatApp:
             api_key=self._api_key,
             client_factory=_tui.httpx.AsyncClient,
             tools=False,
-            request_options=self._reasoning_options(model or self._model),
+            request_options={
+                **self._reasoning_options(model or self._model),
+                "cache_prompt": False,
+            },
             report_completion=True,
         ):
             yield event

@@ -30,6 +30,7 @@ from drove.model_config import (
     ModelConfig,
     Workload,
     coerce_model_config_value,
+    superseded_ngram_keys,
 )
 from drove.project_context import CODING_GUIDELINES
 from drove.startup_errors import StartupDiagnosis, match_startup_failure
@@ -46,6 +47,7 @@ BENCH_GROUPS: tuple[str, ...] = (
     "batch",
     "threads",
     "moe_cache",
+    "spec",
 )
 
 _GROUP_ALIASES: dict[str, str] = {
@@ -65,6 +67,10 @@ _GROUP_ALIASES: dict[str, str] = {
     "threads": "threads",
     "affinity": "threads",
     "poll": "threads",
+    "spec": "spec",
+    "speculative": "spec",
+    "spec_type": "spec",
+    "draft": "spec",
 }
 
 #: Minimum relative gain required to replace a baseline setting (avoids jitter churn).
@@ -1402,6 +1408,7 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
             candidates.append((ctk, ctv, fa))
 
     _add_kv("q8_0", "q8_0", "on" if "flash_attn" not in run.locked else cur_fa)
+    _add_kv("q8_0", "q4_0", "on" if "flash_attn" not in run.locked else cur_fa)
     if f16_fits:
         _add_kv("f16", "f16", "on" if "flash_attn" not in run.locked else cur_fa)
         _add_kv("f16", "f16", "off")
@@ -1893,6 +1900,78 @@ def _verify(
     return baseline, final
 
 
+def _uses_draft_threshold(spec_type: str | None, *, has_draft_model: bool) -> bool:
+    """Whether ``--spec-draft-p-min`` applies to this speculative configuration."""
+    if spec_type == "none":
+        return False
+    if has_draft_model:
+        return True
+    if not isinstance(spec_type, str):
+        return False
+    return any(part.strip().startswith("draft-") for part in spec_type.split(","))
+
+
+def _sweep_spec(run: _BenchmarkRun) -> None:
+    """Compare speculative decoding strategies and acceptance thresholds."""
+    keys = ("spec_type", "draft_p_min", "spec_ngram_size_n", "spec_ngram_size_m")
+    if {"spec_type", "draft_p_min"} <= run.locked:
+        return
+    has_draft_model = bool(run.working.get("model_draft"))
+    cur_spec = run.working.get("spec_type")
+    has_locked_ngram_sizes = bool({"spec_ngram_size_n", "spec_ngram_size_m"} & run.locked)
+
+    spec_candidates: list[str | None] = [cur_spec]
+    if "spec_type" not in run.locked and not has_draft_model and not has_locked_ngram_sizes:
+        if cur_spec not in (None, "none"):
+            spec_candidates.append("none")
+        if run.profile.has_mtp and run.caps.draft_mtp and "draft-mtp" not in spec_candidates:
+            spec_candidates.append("draft-mtp")
+        if run.caps.spec_ngram_mod and "ngram-mod" not in spec_candidates:
+            spec_candidates.append("ngram-mod")
+        if run.caps.spec_ngram_cache and "ngram-cache" not in spec_candidates:
+            spec_candidates.append("ngram-cache")
+
+    can_tune_p_min = "draft_p_min" not in run.locked and (
+        _uses_draft_threshold(cur_spec, has_draft_model=has_draft_model)
+        or any(
+            _uses_draft_threshold(cand, has_draft_model=has_draft_model)
+            for cand in spec_candidates[1:]
+        )
+    )
+    if len(spec_candidates) <= 1 and not can_tune_p_min:
+        return
+
+    run.notify("Benchmarking speculative decoding ...")
+    sweep = _ScoredSweep(run, "spec", keys)
+    baseline = sweep.measure()
+    if baseline.error:
+        run.skip_sweep(baseline)
+        return
+
+    for cand_spec in spec_candidates[1:]:
+        changes: dict[str, Any] = {"spec_type": cand_spec}
+        for stale in superseded_ngram_keys(run.working, {"spec_type": cand_spec}):
+            changes[stale] = None
+        if not _uses_draft_threshold(cand_spec, has_draft_model=has_draft_model):
+            if "draft_p_min" in run.working and "draft_p_min" not in run.locked:
+                changes["draft_p_min"] = None
+        sweep.measure(**changes)
+
+    best_params = sweep.best.params
+    best_spec = best_params.get("spec_type", cur_spec)
+    if "draft_p_min" not in run.locked and _uses_draft_threshold(
+        best_spec, has_draft_model=has_draft_model
+    ):
+        cur_p_min = float(best_params.get("draft_p_min") or 0.5)
+        _climb(
+            (0.4, 0.5, 0.65, 0.8),
+            cur_p_min,
+            lambda p_min: sweep.holds_up(**{**best_params, "draft_p_min": p_min}),
+        )
+
+    sweep.finish()
+
+
 _SWEEPS: dict[str, Callable[[_BenchmarkRun], None]] = {
     "moe": _sweep_moe,
     "load": _sweep_load,
@@ -1900,6 +1979,7 @@ _SWEEPS: dict[str, Callable[[_BenchmarkRun], None]] = {
     "batch": _sweep_batch,
     "threads": _sweep_threads,
     "moe_cache": _sweep_moe_cache,
+    "spec": _sweep_spec,
 }
 
 

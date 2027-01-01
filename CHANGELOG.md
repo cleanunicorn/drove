@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.66.0 (2027-01-01)
+
 ### Added
 
 - Added [`drove server unload`](docs/commands/server.md#drove-server-unload)

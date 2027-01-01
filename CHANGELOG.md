@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.67.0 (2027-01-01)
+
 ### Added
 
 - Added a `spec` variable group to [`drove tune --bench`](docs/commands/tune.md#benchmark-a-gguf-model)

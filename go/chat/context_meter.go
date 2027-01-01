@@ -55,6 +55,16 @@ func (m contextMeter) percent(p Palette, showEstimate bool) string {
 	return lipgloss.NewStyle().Bold(true).Foreground(color).Render(label)
 }
 
+// Show at least one eighth of a cell for any nonzero progress.
+func progressCells(fraction float64, width int) (full, part int) {
+	fraction = max(0, min(1, fraction))
+	eighths := int(math.Round(fraction * float64(width*8)))
+	if fraction > 0 && eighths == 0 {
+		eighths = 1
+	}
+	return eighths / 8, eighths % 8
+}
+
 func (m contextMeter) bar(width int, p Palette) string {
 	if width <= 0 {
 		return ""
@@ -72,12 +82,7 @@ func (m contextMeter) bar(width int, p Palette) string {
 	bar := progress.New(progress.WithWidth(width), progress.WithoutPercentage(),
 		progress.WithColorProfile(lipgloss.ColorProfile()), progress.WithFillCharacters('█', '░'), fill)
 	bar.EmptyColor = string(p.Muted)
-	fraction := max(0, min(1, m.fraction))
-	eighths := int(math.Round(fraction * float64(width*8)))
-	if fraction > 0 && eighths == 0 {
-		eighths = 1
-	}
-	full, part := eighths/8, eighths%8
+	full, part := progressCells(m.fraction, width)
 	filledCells := full
 	if part > 0 {
 		filledCells++

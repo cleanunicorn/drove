@@ -191,6 +191,18 @@ func wrapText(text string, width int) []string {
 	return out
 }
 
+func (s PaneState) planCounts() (done, active int) {
+	for _, item := range s.Plan {
+		switch item.Status {
+		case "completed":
+			done++
+		case "in_progress":
+			active++
+		}
+	}
+	return done, active
+}
+
 func planItemStyle(status string, p Palette) (glyph string, glyphColor, textColor lipgloss.Color, bold bool) {
 	switch status {
 	case "completed":
@@ -206,12 +218,7 @@ func planProgressBar(done, total, width int, p Palette) string {
 	if width <= 0 || total <= 0 {
 		return ""
 	}
-	fraction := max(0, min(1, float64(done)/float64(total)))
-	eighths := int(math.Round(fraction * float64(width*8)))
-	if fraction > 0 && eighths == 0 {
-		eighths = 1
-	}
-	full, part := eighths/8, eighths%8
+	full, part := progressCells(float64(done)/float64(total), width)
 	fillColor := p.Primary
 	if done >= total {
 		fillColor = p.Good
@@ -474,12 +481,7 @@ func (v *sidePane) lines(s PaneState, width int, p Palette) []string {
 		})
 	}
 	if len(s.Plan) > 0 {
-		done := 0
-		for _, item := range s.Plan {
-			if item.Status == "completed" {
-				done++
-			}
-		}
+		done, _ := s.planCounts()
 		planColor := p.Text
 		if done == len(s.Plan) {
 			planColor = p.Good

@@ -192,46 +192,18 @@ func (fi *framedInput) measureChunk(limit int) (int, bool) {
 	paste := fi.inPaste
 	for pos < len(fi.pending) {
 		rem := fi.pending[pos:]
-		if paste {
-			if rem[0] == '\x1b' {
-				if bytes.HasPrefix(rem, bpEnd) {
-					if pos+len(bpEnd) > limit {
-						if pos == 0 {
-							return limit, paste
-						}
-						break
-					}
-					pos += len(bpEnd)
-					paste = false
-					// End the chunk right after paste-end so any trailing
-					// sequences run through normalizePending on the next Read.
-					break
-				}
-				if bytes.HasPrefix(bpEnd, rem) {
-					// Incomplete paste-end sequence at tail of buffer.
-					break
-				}
-				if pos+1 > limit {
-					break
-				}
-				pos++
-				continue
-			}
-			w, complete := utf8CharLen(rem)
-			if !complete {
-				break
-			}
-			if pos+w > limit {
-				if pos == 0 {
-					return limit, paste
-				}
-				break
-			}
-			pos += w
-			continue
+		var w int
+		var complete, splitAfter bool
+		endPaste := paste && bytes.HasPrefix(rem, bpEnd)
+		if !paste {
+			w, complete, splitAfter = nextSequence(rem)
+		} else if endPaste {
+			w, complete = len(bpEnd), true
+		} else if bytes.HasPrefix(bpEnd, rem) {
+			break // Partial paste-end marker.
+		} else {
+			w, complete = utf8CharLen(rem)
 		}
-
-		w, complete, splitAfter := nextSequence(rem)
 		if !complete {
 			break
 		}
@@ -240,6 +212,10 @@ func (fi *framedInput) measureChunk(limit int) (int, bool) {
 				return limit, paste
 			}
 			break
+		}
+		if endPaste {
+			// Normalize trailing sequences on the next Read.
+			return pos + w, false
 		}
 		if bytes.Equal(rem[:w], bpStart) {
 			paste = true

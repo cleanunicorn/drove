@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -1282,10 +1283,9 @@ def _sweep_load(run: _BenchmarkRun) -> None:
 
     repack_cands = [cur_repack]
     if "repack" not in run.locked and not run.is_gpu:
-        if (not cur_repack) not in repack_cands:
-            repack_cands.append(not cur_repack)
+        repack_cands.append(not cur_repack)
 
-    combos = [(lm, lzm, rpk) for lm in lm_cands for lzm in lzm_cands for rpk in repack_cands]
+    combos = list(product(lm_cands, lzm_cands, repack_cands))
     if len(combos) <= 1:
         return
     run.notify(f"Benchmarking load/lazy/repack modes ({len(combos)} combinations) ...")
@@ -1328,19 +1328,15 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
                 int(run.working.get("moe_cache_mib") or 512) * _MIB if run.caps.moe_cache_mib else 0
             )
             gpu_weights = non_exp + min_cache
-        elif isinstance(nc := run.working.get("n_cpu_moe"), int) and nc > 0:
-            offloaded = sum(sz for i, sz in run.profile.expert_block_bytes if i < nc)
+        else:
+            offloaded = 0
+            if isinstance(nc := run.working.get("n_cpu_moe"), int) and nc > 0:
+                offloaded = sum(sz for i, sz in run.profile.expert_block_bytes if i < nc)
             gpu_weights = (
                 run.profile.active_weight_bytes
                 if run.working.get("lazy_mode") == "on"
                 else run.profile.total_bytes
             ) - offloaded
-        else:
-            gpu_weights = (
-                run.profile.active_weight_bytes
-                if run.working.get("lazy_mode") == "on"
-                else run.profile.total_bytes
-            )
         f16_kv = _kv_vram_bytes(
             run.profile, {"cache_type_k": "f16", "cache_type_v": "f16"}, run.effective_ctx
         )
@@ -1362,10 +1358,11 @@ def _sweep_kv(run: _BenchmarkRun) -> None:
         if (ctk, ctv, fa) not in candidates:
             candidates.append((ctk, ctv, fa))
 
-    _add_kv("q8_0", "q8_0", "on" if "flash_attn" not in run.locked else cur_fa)
-    _add_kv("q8_0", "q4_0", "on" if "flash_attn" not in run.locked else cur_fa)
+    flash = cur_fa if "flash_attn" in run.locked else "on"
+    _add_kv("q8_0", "q8_0", flash)
+    _add_kv("q8_0", "q4_0", flash)
     if f16_fits:
-        _add_kv("f16", "f16", "on" if "flash_attn" not in run.locked else cur_fa)
+        _add_kv("f16", "f16", flash)
         _add_kv("f16", "f16", "off")
     if cur_fa != "on":
         _add_kv(cur_ctk, cur_ctv, "on")

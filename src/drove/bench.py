@@ -1096,27 +1096,6 @@ class _BenchmarkRun:
         assert baseline.error is not None
         self.sweep_failures[baseline.stage] = baseline.error
 
-    def record_stage(
-        self, trials: list[BenchTrial], best: BenchTrial, updates: dict[str, Any]
-    ) -> None:
-        base = trials[0]
-        self.stages.append(
-            BenchStageSummary(
-                stage=base.stage,
-                runner="llama-server",
-                baseline_label=base.label,
-                winner_label=best.label,
-                baseline_pp_tps=base.pp_tps,
-                baseline_tg_tps=base.tg_tps,
-                baseline_score=base.score,
-                winner_pp_tps=best.pp_tps,
-                winner_tg_tps=best.tg_tps,
-                winner_score=best.score,
-                updates=updates,
-                trials=tuple(replace(t, is_winner=t is best) for t in trials),
-            )
-        )
-
     def server_point(
         self,
         cfg: Mapping[str, Any],
@@ -1250,7 +1229,7 @@ def _sweep_moe(run: _BenchmarkRun) -> None:
                 f"llama-server: offload {best_cut} MoE block(s) "
                 f"({win_t.pp_tps:.1f} pp / {win_t.tg_tps:.1f} tg tok/s)"
             )
-    run.record_stage(sweep.trials, win_t, updates)
+    sweep.record_stage(updates)
 
 
 def _sweep_load(run: _BenchmarkRun) -> None:
@@ -1442,7 +1421,7 @@ class _ScoredSweep:
             if key in rates_for:
                 reason += f" ({best.pp_tps:.1f} pp / {best.tg_tps:.1f} tg tok/s)"
             self.run.reasons[key] = reason
-        self.run.record_stage(self.trials, best, updates)
+        self.record_stage(updates)
 
     def measure(self, *, full: bool = False, **changes: Any) -> BenchTrial:
         """Run one candidate. *full* keeps the rates of trials that cannot win."""
@@ -1472,6 +1451,25 @@ class _ScoredSweep:
     def best(self) -> BenchTrial:
         return self.trials[self.winner]
 
+    def record_stage(self, updates: dict[str, Any]) -> None:
+        base, best = self.trials[0], self.best
+        self.run.stages.append(
+            BenchStageSummary(
+                stage=base.stage,
+                runner="llama-server",
+                baseline_label=base.label,
+                winner_label=best.label,
+                baseline_pp_tps=base.pp_tps,
+                baseline_tg_tps=base.tg_tps,
+                baseline_score=base.score,
+                winner_pp_tps=best.pp_tps,
+                winner_tg_tps=best.tg_tps,
+                winner_score=best.score,
+                updates=updates,
+                trials=tuple(replace(t, is_winner=t is best) for t in self.trials),
+            )
+        )
+
     def finish(self) -> None:
         if len(self.trials) < 2:
             return
@@ -1484,7 +1482,7 @@ class _ScoredSweep:
             else:
                 self.run.working[key] = value
                 self.run.reasons[key] = f"llama-server: {key}={value} ({best.score:.1f} eff tok/s)"
-        self.run.record_stage(self.trials, best, updates)
+        self.record_stage(updates)
 
 
 def _sweep_batch(run: _BenchmarkRun) -> None:
@@ -1732,7 +1730,7 @@ def _sweep_moe_cache(run: _BenchmarkRun) -> None:
                 f"llama-server: {key}={best[key]} "
                 f"({chosen.pp_tps:.1f} pp / {chosen.tg_tps:.1f} tg tok/s)"
             )
-    run.record_stage(sweep.trials, chosen, updates)
+    sweep.record_stage(updates)
 
 
 def _measure_end_to_end(run: _BenchmarkRun, cfg: Mapping[str, Any]) -> tuple[float, float, float]:

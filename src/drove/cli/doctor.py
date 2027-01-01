@@ -9,6 +9,7 @@ import platform
 import shlex
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn
@@ -467,14 +468,10 @@ def _tune_mlx_model(
     kv_quant: bool,
     workload: Workload,
     apply: bool,
-    fixed_keys: set[str] | None = None,
-    fixed_values: dict[str, Any] | None = None,
+    locked: set[str],
+    pinned: dict[str, Any],
 ) -> bool:
     """Preview or write MLX per-model tuning settings; return True when changes apply."""
-    locked = set(fixed_keys or ())
-    pinned = dict(fixed_values or {})
-    locked.update(pinned.keys())
-
     weight_bytes = estimate_primary_memory(primary, current_cfg)
     rec = recommend_mlx_settings(hw, weight_bytes, kv_quant=kv_quant)
     rec_settings = dict(rec.settings)
@@ -729,6 +726,9 @@ def _draft_model_path(
         return None
 
 
+type _ResolvedModel = tuple[Path, ModelConfig, ModelConfig, str]
+
+
 def _tune_model(
     conf: Config,
     hw: HardwareProfile,
@@ -738,12 +738,12 @@ def _tune_model(
     kv_quant: bool,
     workload: Workload | None,
     apply: bool,
-    fixed_keys: set[str] | None = None,
-    fixed_values: dict[str, Any] | None = None,
-    bench_opts: _BenchOptions | None = None,
-    bench_reports: list[BenchReport] | None = None,
-    resolved: tuple[Path, ModelConfig, ModelConfig, str] | None = None,
-    device_cache: dict[str, dict[str, int]] | None = None,
+    locked: set[str],
+    pinned: dict[str, Any],
+    bench_opts: _BenchOptions | None,
+    bench_reports: list[BenchReport],
+    resolved: _ResolvedModel | None,
+    device_cache: dict[str, dict[str, int]],
 ) -> bool:
     """Preview or write per-model tuning; return True when model-specific updates exist."""
     if resolved is not None:
@@ -780,17 +780,13 @@ def _tune_model(
         # Rebuild the plan the benchmark started from, then overlay its results.
         kv_quant = saved.kv_quant
         workload = saved.report.workload
-        fixed_keys, fixed_values = parse_fixed_params(saved.fix)
+        locked, pinned = parse_fixed_params(saved.fix)
         if saved.perf_cores is not None:
             hw = replace(hw, perf_cores=saved.perf_cores)
     host_hw = hw
     if saved is not None and not saved.evidence.hardware_changes(hw):
         # Small drifts in reported memory must not change the recommendations.
         hw = saved.evidence.hardware
-
-    locked = set(fixed_keys or ())
-    pinned = dict(fixed_values or {})
-    locked.update(pinned.keys())
 
     if backend == BACKEND_CLEF:
         if bench_enabled:
@@ -815,8 +811,8 @@ def _tune_model(
             kv_quant=kv_quant,
             workload=workload,
             apply=apply,
-            fixed_keys=locked,
-            fixed_values=pinned,
+            locked=locked,
+            pinned=pinned,
         )
     if backend != BACKEND_LLAMA:
         warning(
@@ -888,8 +884,6 @@ def _tune_model(
     device = placement.get("device")
     devices: tuple[int, ...] = ()
     if not simulated and device != "none" and (hw.gpu_count > 1 or device):
-        if device_cache is None:
-            device_cache = {}
         if selected not in device_cache:
             device_cache[selected] = runtime_device_sizes(selected)
         devices = _selected_device_sizes(device_cache[selected], device)
@@ -1204,7 +1198,6 @@ def _tune_model(
     if bench_opts is not None and (bench_enabled or saved is not None):
         from drove.bench_results import Evidence
 
-        b_opts = bench_opts
         resolved_server = shutil.which(selected) or (
             selected if Path(selected).expanduser().is_file() else None
         )
@@ -1215,19 +1208,18 @@ def _tune_model(
             )
             raise typer.Exit(1)
         if bench_enabled:
-            from drove.cli.bench import print_bench_header as _print_bench_header
-            from drove.cli.bench import wait_for_idle_server as _wait_for_idle_server
+            from drove.cli.bench import print_bench_header, wait_for_idle_server
 
-            _print_bench_header(
+            print_bench_header(
                 console(),
                 model_name,
-                b_opts,
+                bench_opts,
                 pinned=locked,
                 values=pinned,
                 rows=[*model_rows, ("llama-server", resolved_server)],
             )
-            if b_opts.wait_seconds:
-                _wait_for_idle_server(conf, b_opts.wait_seconds)
+            if bench_opts.wait_seconds:
+                wait_for_idle_server(conf, bench_opts.wait_seconds)
         server_defaults = {
             **(host_defaults if conf.auto_tune else {}),
             **conf.llama_server.model_dump(exclude_none=True),
@@ -1312,13 +1304,13 @@ def _tune_model(
                 uses_swa=bool(uses_sliding_window_attention(primary)),
                 fixed_keys=bench_locked,
                 fixed_values=pinned,
-                groups=b_opts.groups,
-                n_prompt=b_opts.n_prompt,
-                n_gen=b_opts.n_gen,
-                repetitions=b_opts.repetitions,
-                timeout_seconds=b_opts.timeout_seconds,
+                groups=bench_opts.groups,
+                n_prompt=bench_opts.n_prompt,
+                n_gen=bench_opts.n_gen,
+                repetitions=bench_opts.repetitions,
+                timeout_seconds=bench_opts.timeout_seconds,
                 progress_cb=info,
-                drove_command=b_opts.drove_command,
+                drove_command=bench_opts.drove_command,
             )
         except ServerStuckError as exc:
             error(
@@ -1331,8 +1323,7 @@ def _tune_model(
             raise SystemExit(1) from None
         finally:
             http_logger.setLevel(saved_level)
-        if bench_reports is not None:
-            bench_reports.append(bench_report)
+        bench_reports.append(bench_report)
         if not bench_report.verified:
             if failure := bench_report.verification_failure:
                 # Sweeps can share a failed launch. A fresh verification can
@@ -1360,7 +1351,7 @@ def _tune_model(
             conf,
             model_name,
             primary,
-            b_opts,
+            bench_opts,
             bench_report,
             evidence,
             current=current_cfg,
@@ -1492,9 +1483,9 @@ def _tune_model(
         plan_table.add_row(Text(key), Text(cur_label), Text(rec_label), Text(reason))
     out.print(plan_table)
     if bench_report is not None:
-        from drove.cli.bench import print_bench_summary as _print_bench_summary
+        from drove.cli.bench import print_bench_summary
 
-        _print_bench_summary(out, bench_report, pinned=locked)
+        print_bench_summary(out, bench_report, pinned=locked)
 
     for note in notes:
         warning(note)
@@ -1565,16 +1556,10 @@ def _has_saved_benchmark(conf: Config, name: str, *, full: bool) -> bool:
 
 def _tune_all_models(
     conf: Config,
-    hw: HardwareProfile,
+    tune_one: Callable[[str, _ResolvedModel], bool],
     *,
-    simulated: bool,
-    kv_quant: bool,
-    workload: Workload | None,
     apply: bool,
-    fixed_keys: set[str] | None = None,
-    fixed_values: dict[str, Any] | None = None,
-    bench_opts: _BenchOptions | None = None,
-    bench_reports: list[BenchReport] | None = None,
+    bench_opts: _BenchOptions | None,
 ) -> None:
     """Preview or apply per-model tuning across every installed GGUF and MLX model."""
     global_cfg = _load_global_cfg_or_exit(conf.models_dir)
@@ -1592,7 +1577,6 @@ def _tune_all_models(
     unsaved = 0
     apply_last = bench_opts is not None and bench_opts.apply_last
     benchmarking = bench_opts is not None and bench_opts.enabled
-    device_cache: dict[str, dict[str, int]] = {}
     for entry in entries:
         try:
             cfg = load_model_config(entry.primary)
@@ -1619,21 +1603,7 @@ def _tune_all_models(
         if tunable > 1 and not quiet:
             out.print()
         try:
-            if _tune_model(
-                conf,
-                hw,
-                entry.name,
-                simulated=simulated,
-                kv_quant=kv_quant,
-                workload=workload,
-                apply=apply,
-                fixed_keys=fixed_keys,
-                fixed_values=fixed_values,
-                bench_opts=bench_opts,
-                bench_reports=bench_reports,
-                resolved=(entry.primary, cfg, global_cfg, backend),
-                device_cache=device_cache,
-            ):
+            if tune_one(entry.name, (entry.primary, cfg, global_cfg, backend)):
                 changed += 1
         except typer.Exit:
             failures += 1
@@ -1997,7 +1967,7 @@ def tune(
         bench_opts = _BenchOptions(
             apply_last=True, apply_full=apply_full, drove_command=_benchmark_command(ctx)
         )
-    elif bench_enabled or fix or bench_vars is not None:
+    elif bench_enabled or fix:
         from drove.bench import BENCH_GROUPS, parse_bench_groups, parse_fixed_params
         from drove.cli.bench import BenchOptions as _BenchOptions
 
@@ -2124,50 +2094,37 @@ def tune(
         gpu_count=detected.gpu_count if vram is None and target_vram else int(target_vram > 0),
     )
 
-    bench_reports: list[BenchReport] = []
-    if all_models:
-        try:
-            _tune_all_models(
+    if all_models or model is not None:
+        bench_reports: list[BenchReport] = []
+        device_cache: dict[str, dict[str, int]] = {}
+
+        def tune_one(name: str, resolved: _ResolvedModel | None = None) -> bool:
+            return _tune_model(
                 conf,
                 hw,
+                name,
                 simulated=simulated,
                 kv_quant=kv_quant,
                 workload=workload,
                 apply=apply,
-                fixed_keys=fixed_keys,
-                fixed_values=fixed_values,
+                locked=fixed_keys,
+                pinned=fixed_values,
                 bench_opts=bench_opts,
                 bench_reports=bench_reports,
+                resolved=resolved,
+                device_cache=device_cache,
             )
-        finally:
-            if bench_opts is not None:
-                from drove.cli.bench import finish_bench
 
-                finish_bench(bench_opts, bench_output, bench_reports, multi=True)
-        return
-
-    if model is not None:
-        # Per-model settings (PLE/Engram lazy loading in particular) depend only on
-        # RAM and VRAM, so they apply on hosts without host-wide tuning too.
         try:
-            _tune_model(
-                conf,
-                hw,
-                model,
-                simulated=simulated,
-                kv_quant=kv_quant,
-                workload=workload,
-                apply=apply,
-                fixed_keys=fixed_keys,
-                fixed_values=fixed_values,
-                bench_opts=bench_opts,
-                bench_reports=bench_reports,
-            )
+            if model is not None:
+                tune_one(model)
+            else:
+                _tune_all_models(conf, tune_one, apply=apply, bench_opts=bench_opts)
         finally:
             if bench_opts is not None:
                 from drove.cli.bench import finish_bench
 
-                finish_bench(bench_opts, bench_output, bench_reports, multi=False)
+                finish_bench(bench_opts, bench_output, bench_reports, multi=all_models)
         return
 
     if not hw.is_tunable:

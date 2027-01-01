@@ -2067,20 +2067,19 @@ def _format_file_matches(
         out = [match_line(idx) for idx in kept]
     else:
         hit_set = set(kept)
-        shown_indices: set[int] = set()
-        for idx in kept:
-            for k in range(max(0, idx - context_lines), min(len(lines), idx + context_lines + 1)):
-                shown_indices.add(k)
         out = []
-        prev = -2
-        for idx in sorted(shown_indices):
-            if prev >= 0 and idx > prev + 1:
+        # Hits are ordered. Emit only the unseen suffix of each context window.
+        shown_until = 0
+        for hit in kept:
+            start = max(shown_until, hit - context_lines)
+            if shown_until and start > shown_until:
                 out.append("--")
-            if idx in hit_set:
-                out.append(match_line(idx))
-            else:
-                out.append(f"{rel}-{idx + 1}- {_clip_search_line(lines[idx])}")
-            prev = idx
+            shown_until = min(len(lines), hit + context_lines + 1)
+            for idx in range(start, shown_until):
+                if idx in hit_set:
+                    out.append(match_line(idx))
+                else:
+                    out.append(f"{rel}-{idx + 1}- {_clip_search_line(lines[idx])}")
     if extra:
         out.append(f"{rel}: … (+{extra} more matches in file)")
     return out

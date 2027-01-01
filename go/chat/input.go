@@ -542,7 +542,7 @@ func normalizeSignedSGR(seq []byte) ([]byte, bool) {
 // events with identical button/modifier flags into the latest event, and maps
 // Kitty CSI-u / modifyOtherKeys keys to legacy bytes before Bubble Tea slices
 // an uncopied unknownCSISequenceMsg out of its reused read buffer. Presses,
-// releases, wheels, keys, bracketed pastes, and any incomplete trailing bytes
+// releases, wheels, other keys, bracketed pastes, and any incomplete trailing bytes
 // stay intact.
 func (fi *framedInput) normalizePending() {
 	if len(fi.pending) < 3 {
@@ -554,8 +554,10 @@ func (fi *framedInput) normalizePending() {
 	prevStart, prevCB := 0, 0
 	var prevTerm byte
 	for pos < len(fi.pending) {
-		w, complete, _ := nextSequence(fi.pending[pos:])
-		if !complete {
+		w, complete, splitAfter := nextSequence(fi.pending[pos:])
+		if !complete || splitAfter {
+			// Read delivers a lone Esc first. Rewriting the key after it now
+			// would join the two into an Alt combination.
 			break
 		}
 		seq := fi.pending[pos : pos+w]

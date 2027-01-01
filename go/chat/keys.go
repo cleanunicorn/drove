@@ -57,7 +57,7 @@ func legacyKey(seq []byte) ([]byte, bool) {
 		return nil, false
 	}
 	other := isModifyOtherKeys(seq)
-	if other && params[2][0] == 0 || params[1][1] == 3 { // 3 is a key release.
+	if (other && params[2][0] == 0) || params[1][1] == 3 { // 3 is a key release.
 		return nil, false
 	}
 	mods := max(params[1][0], 1) - 1
@@ -156,10 +156,10 @@ func encodeKey(codes [3]int, mods int) ([]byte, bool) {
 			return nil, false
 		}
 		if ctrl {
-			if key > 0x7F {
-				key = codes[2]
-			}
 			c, ok := controlByte(key, shift)
+			if !ok && codes[2] >= '@' {
+				c, ok = controlByte(codes[2], shift)
+			}
 			if !ok {
 				return nil, false
 			}

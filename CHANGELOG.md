@@ -13,7 +13,8 @@
   now asks the terminal to report it separately from Enter, where supported.
   For other terminals, the guide explains
   [how to map Shift+Enter](docs/commands/chat-controls.md#shiftenter-sends-the-message)
-  to a line feed (`\n`).
+  to a line feed (`\n`). Chat now ignores **Ctrl+Shift+letter** where the
+  terminal reports it separately from Ctrl+letter, so **Ctrl+Shift+C** doesn't quit.
 
 ## v0.68.0 (2027-01-01)
 

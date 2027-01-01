@@ -124,6 +124,32 @@ func TestStalePageNeverReplacesNewerOne(t *testing.T) {
 	}
 }
 
+func TestDetailTracksSelectionResizeAndReload(t *testing.T) {
+	dir := t.TempDir()
+	writeRecord(t, dir, "m", "a", map[string]any{"response_body": "older reply"})
+	writeRecord(t, dir, "m", "b", map[string]any{"response_body": strings.Repeat("x", 70)})
+	m := newTestObserve(t, dir)
+	if !strings.Contains(screen(m), strings.Repeat("x", 70)) {
+		t.Fatal("first reply missing")
+	}
+	m.Update(tea.WindowSizeMsg{Width: 90, Height: 40})
+	if view := screen(m); !strings.Contains(view, "xxxx") || strings.Contains(view, strings.Repeat("x", 70)) {
+		t.Fatal("reply did not reflow")
+	}
+	m.Update(runeKey("4"))
+	m.Update(runeKey("j"))
+	if !strings.Contains(screen(m), "older reply") {
+		t.Fatal("a new selection should reopen the response")
+	}
+	m.Update(runeKey("k"))
+	_ = m.View()
+	writeRecord(t, dir, "m", "b", map[string]any{"response_body": "changed reply"})
+	drain(m, m.key(runeKey("r")))
+	if !strings.Contains(screen(m), "changed reply") {
+		t.Fatal("reload reused old detail")
+	}
+}
+
 func TestPagingAndShrinkingLog(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < observePageSize+5; i++ {

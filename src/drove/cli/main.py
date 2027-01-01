@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from drove.config import Config, ConfigError
     from drove.hardware import HardwareProfile
     from drove.sessions import Session
+    from drove.tui.go_transport import ClientError
 
 
 _LAZY_SUBCOMMANDS: dict[str, tuple[str, str, bool]] = {
@@ -426,6 +427,17 @@ def _resolve_resume_by_id(
         raise typer.Exit(1) from None
 
 
+def _exit_chat_error(exc: ClientError) -> NoReturn:
+    error(
+        str(exc),
+        next_step=(
+            "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
+            "or remove ~/.local/bin/drove-chat."
+        ),
+    )
+    raise typer.Exit(1) from None
+
+
 def _print_resume_command(command: str) -> None:
     """Print the resume command after leaving the interactive chat screen."""
     from rich.text import Text
@@ -709,14 +721,7 @@ def chat(
             # Don't block shutdown trying to print the last diagnostic there.
             if sys.stderr.isatty() and not select.select([], [sys.stderr], [], 0.1)[1]:
                 raise typer.Exit(1) from None
-            error(
-                str(exc),
-                next_step=(
-                    "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
-                    "or remove ~/.local/bin/drove-chat."
-                ),
-            )
-            raise typer.Exit(1) from None
+            _exit_chat_error(exc)
     resume_command = None
     if session_exists(config.sessions_dir, tui.session):
         address = ["--endpoint", endpoint_identity] if endpoint else _server_args(host, port)
@@ -861,14 +866,7 @@ def _select_model_from_endpoint(
             try:
                 return pick_model(client, models, theme)
             except ClientError as exc:
-                error(
-                    str(exc),
-                    next_step=(
-                        "Rebuild with `make install-go-chat`, clear DROVE_CHAT_BIN, "
-                        "or remove ~/.local/bin/drove-chat."
-                    ),
-                )
-                raise typer.Exit(1) from None
+                _exit_chat_error(exc)
     except KeyboardInterrupt:
         return None
 

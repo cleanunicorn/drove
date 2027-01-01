@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -59,7 +60,7 @@ func filterMotion(model tea.Model, msg tea.Msg) tea.Msg {
 		return msg
 	}
 	var target hover
-	if m.frame.Dialog == nil && m.menu.current() == nil && !m.resizing {
+	if m.frame.Dialog == nil && m.menu.current() == nil {
 		for _, r := range m.regions {
 			if r.contains(mouse.X, mouse.Y) && m.tooltip(r.name) != "" {
 				target = hover(r.name)
@@ -175,37 +176,25 @@ func (m *client) cycle(key tea.KeyMsg) Action {
 
 func (m *client) mouseWheel(mouse tea.MouseMsg) Action {
 	m.resizing = false
-	if m.frame.Dialog != nil {
-		if !m.frame.Dialog.Inline {
-			return m.panel.Mouse(mouse)
-		}
+	switch {
+	case m.frame.Dialog != nil && !m.frame.Dialog.Inline:
+		return m.panel.Mouse(mouse)
+	case m.frame.Dialog != nil:
 		if m.panel.scrollable() {
-			for i := len(m.regions) - 1; i >= 0; i-- {
-				r := m.regions[i]
+			for _, r := range slices.Backward(m.regions) {
 				if r.name == "panel" && r.contains(mouse.X, mouse.Y) {
-					local := mouse
-					local.X -= r.x
-					local.Y -= r.y
-					return m.panel.Mouse(local)
+					mouse.X -= r.x
+					mouse.Y -= r.y
+					return m.panel.Mouse(mouse)
 				}
 			}
 		}
-		if len(m.entries) > 0 || m.transcript.Capturing() {
-			m.selection.Clear()
-			return m.transcript.Mouse(mouse)
-		}
+	case m.transcript.ViewingCode():
+		// The transcript's code viewer handles both axes itself.
+	case mouse.Button != tea.MouseButtonWheelUp && mouse.Button != tea.MouseButtonWheelDown:
 		return Action{}
-	}
-	if m.transcript.ViewingCode() {
-		m.selection.Clear()
-		return m.transcript.Mouse(mouse)
-	}
-	if mouse.Button != tea.MouseButtonWheelUp && mouse.Button != tea.MouseButtonWheelDown {
-		return Action{}
-	}
-	if !m.transcript.Selecting() {
-		for i := len(m.regions) - 1; i >= 0; i-- {
-			r := m.regions[i]
+	case !m.transcript.Selecting():
+		for _, r := range slices.Backward(m.regions) {
 			if r.name != "pane-body" || !r.contains(mouse.X, mouse.Y) {
 				continue
 			}
@@ -250,18 +239,16 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 	if m.selection.Dragging() {
 		return m.selection.Mouse(mouse, m.lines)
 	}
-	for i := len(m.regions) - 1; i >= 0; i-- {
-		r := m.regions[i]
-		if m.frame.Dialog != nil && !m.frame.Dialog.Inline && r.name != "panel" {
+	press := mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft
+	selecting := m.transcript.Selecting()
+	for _, r := range slices.Backward(m.regions) {
+		if d := m.frame.Dialog; d != nil && r.name != "panel" && !(d.Inline && r.name == "transcript") {
 			continue
 		}
-		if m.frame.Dialog != nil && r.name != "panel" && r.name != "transcript" {
+		if selecting && r.name != "transcript" {
 			continue
 		}
-		if m.transcript.Selecting() && r.name != "transcript" {
-			continue
-		}
-		if !r.contains(mouse.X, mouse.Y) && !m.transcript.Selecting() {
+		if !selecting && !r.contains(mouse.X, mouse.Y) {
 			continue
 		}
 		if m.frame.Dialog != nil && r.name == "transcript" {
@@ -270,7 +257,6 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 		local := mouse
 		local.X -= r.x
 		local.Y -= r.y
-		press := mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft
 		switch r.name {
 		case "panel":
 			return m.panel.Mouse(local)
@@ -283,18 +269,19 @@ func (m *client) mouse(mouse tea.MouseMsg) Action {
 			}
 			return m.transcript.Mouse(local)
 		case "pane-body":
-			if press && local.X == 0 && m.frame.Dialog == nil {
+			if !press {
+				continue
+			}
+			if local.X == 0 {
 				m.resizing = true
 				return Action{}
 			}
-			if press && m.frame.Dialog == nil {
-				if handled, action := m.sidebar.Click(local.Y); handled {
-					m.focus = ""
-					m.selection.Clear()
-					limit := m.sidebar.MaxOffset(m.frame.Pane, r.w, r.h, m.palette())
-					m.sidebar.offset = max(0, min(m.sidebar.offset, limit))
-					return action
-				}
+			if handled, action := m.sidebar.Click(local.Y); handled {
+				m.focus = ""
+				m.selection.Clear()
+				limit := m.sidebar.MaxOffset(m.frame.Pane, r.w, r.h, m.palette())
+				m.sidebar.offset = max(0, min(m.sidebar.offset, limit))
+				return action
 			}
 		case "composer":
 			if m.paste.active() {

@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from typer.testing import CliRunner
@@ -1452,3 +1453,38 @@ def test_benchmark_model_settings_spec_sweep_clears_stale_ngram_and_preserves_dr
     assert kv_no_auto.verified is True
     assert kv_no_auto.recommended_settings["cache_type_v"] == "q4_0"
     assert kv_no_auto.recommended_settings["flash_attn"] == "on"
+
+
+class _SlowExit:
+    """A process that needs *exit_after* seconds to go away once it is killed."""
+
+    pid = 4321
+
+    def __init__(self, exit_after: float) -> None:
+        self.exit_after = exit_after
+        self.signals: list[str] = []
+
+    def terminate(self) -> None:
+        self.signals.append("term")
+
+    def kill(self) -> None:
+        self.signals.append("kill")
+
+    def wait(self, timeout: float) -> int:
+        if "kill" not in self.signals or timeout < self.exit_after:
+            raise subprocess.TimeoutExpired("llama-server", timeout)
+        return -9
+
+
+@pytest.mark.parametrize(("force", "signals"), [(False, ["term", "kill"]), (True, ["kill"])])
+def test_stop_server_waits_for_a_killed_server_to_release_its_memory(
+    force: bool, signals: list[str]
+) -> None:
+    proc = _SlowExit(exit_after=30)
+    bench_mod._stop_server(cast(Any, proc), force=force)
+    assert proc.signals == signals
+
+
+def test_stop_server_reports_a_server_that_never_exits() -> None:
+    with pytest.raises(bench_mod.ServerStuckError, match=r"PID 4321"):
+        bench_mod._stop_server(cast(Any, _SlowExit(exit_after=1e9)), force=False)

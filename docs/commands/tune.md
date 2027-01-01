@@ -198,6 +198,12 @@ finish because Drove uses their separate prompt and generation rates. On
 hosts with one NVIDIA GPU, cache sizes that need more VRAM than the last
 trial left free are skipped. Verification always runs in full.
 
+After each trial Drove stops the server and waits for it to exit, so the next
+one starts with free memory. It kills a server that ignores the stop request
+for five seconds. If the process is still there 60 seconds later, the whole
+command ends with an error, including `--all`, because the remaining results
+would be unreliable. Models that already finished keep their saved results.
+
 To shorten a run further, limit it to the groups you need with `--bench-vars`
 and store large models on a fast drive. With `load_mode = "dio"`, every trial
 reads the weights from disk again.

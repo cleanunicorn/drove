@@ -87,6 +87,11 @@ _AUTO_REPETITIONS = 3
 
 #: How often to check whether ``llama-server`` finished loading.
 _HEALTH_POLL_SECONDS = 0.05
+#: Grace period between SIGTERM and SIGKILL.
+_STOP_SECONDS = 5.0
+#: A killed server only exits once the kernel has finished its pending disk reads
+#: and freed its memory, which can take many seconds for a large model.
+_KILL_SECONDS = 60.0
 
 #: Realistic coding prompt excerpt used for harness-shaped ``llama-server`` benchmarks.
 _HARNESS_CODE_CONTEXT = """\
@@ -655,6 +660,30 @@ def _server_startup_failure(stderr: str, returncode: int | None) -> ServerTrialR
     return ServerTrialResult(0.0, 0.0, diagnosis.reason, startup_failure=diagnosis)
 
 
+class ServerStuckError(RuntimeError):
+    """A killed ``llama-server`` is still alive, so later trials would compete with it."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(f"llama-server (PID {pid}) did not exit after it was killed")
+        self.pid = pid
+
+
+def _stop_server(proc: subprocess.Popen[str], *, force: bool) -> None:
+    """Stop *proc* and wait until its memory is free for the next trial."""
+    if not force:
+        proc.terminate()
+        try:
+            proc.wait(timeout=_STOP_SECONDS)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    proc.kill()
+    try:
+        proc.wait(timeout=_KILL_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise ServerStuckError(proc.pid) from None
+
+
 ServerRunnerFn = Callable[[list[str], dict[str, Any], int, float], ServerTrialResult]
 
 
@@ -792,12 +821,7 @@ def _default_server_runner(
         finally:
             if proc is not None and proc.poll() is None:
                 # An abandoned request can hold up a polite stop, so skip the wait.
-                proc.kill() if abandoned else proc.terminate()
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5.0)
+                _stop_server(proc, force=abandoned)
 
 
 def _kv_vram_bytes(

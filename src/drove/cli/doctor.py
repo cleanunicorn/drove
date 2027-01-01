@@ -1271,6 +1271,8 @@ def _tune_model(
         note_full_result(saved, current_cfg)
         bench_report = saved.report
     elif bench_opts is not None and bench_enabled:
+        from drove.bench import ServerStuckError
+
         # Tokenizing each rendered prompt can generate many HTTP requests per trial.
         http_logger = logging.getLogger("httpx")
         saved_level = http_logger.level
@@ -1300,6 +1302,15 @@ def _tune_model(
                 progress_cb=info,
                 drove_command=b_opts.drove_command,
             )
+        except ServerStuckError as exc:
+            error(
+                f"Benchmark stopped for {model_name}: {exc}. No settings written.",
+                next_step=f"Wait until process {exc.pid} is gone, then retry. "
+                "If it never exits, restart the computer.",
+            )
+            # Unlike typer.Exit, this also ends --all: the stuck server still
+            # holds memory, which would skew the remaining models' results.
+            raise SystemExit(1) from None
         finally:
             http_logger.setLevel(saved_level)
         if bench_reports is not None:

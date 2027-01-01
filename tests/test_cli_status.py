@@ -8,14 +8,9 @@ from __future__ import annotations
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
-import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -24,97 +19,13 @@ from typer.testing import CliRunner
 
 from drove.cli import app
 from drove.cli.server import _exposure_note
+from tests.cli_helpers import closed_port, serve_status
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "status"
 
 
 def _load_fixture(name: str) -> Any:
     return json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8"))
-
-
-class _StubServer:
-    """Minimal loopback HTTP server serving canned `/status` responses."""
-
-    def __init__(
-        self,
-        *,
-        payload: dict[str, Any] | None = None,
-        status_code: int = 200,
-        body: bytes | None = None,
-    ) -> None:
-        self.payload = payload
-        self.status_code = status_code
-        self.body = body
-        self.requests: list[str] = []
-        self._lock = threading.Lock()
-        self.second_request = threading.Event()
-
-        stub = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                with stub._lock:
-                    stub.requests.append(self.path)
-                    count = len(stub.requests)
-                if count >= 2:
-                    stub.second_request.set()
-
-                if self.path != "/status":
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-
-                raw = (
-                    stub.body if stub.body is not None else json.dumps(stub.payload).encode("utf-8")
-                )
-                try:
-                    self.send_response(stub.status_code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                except BrokenPipeError, ConnectionResetError:
-                    return
-
-            def log_message(self, format: str, *args: object) -> None:
-                return
-
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.host, self.port = self._httpd.server_address
-        self._thread = threading.Thread(target=self._httpd.serve_forever, args=(0.01,), daemon=True)
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def close(self) -> None:
-        self._httpd.shutdown()
-        self._httpd.server_close()
-        self._thread.join(timeout=5.0)
-
-
-@contextmanager
-def _serve_status(
-    payload: dict[str, Any] | None = None,
-    *,
-    status_code: int = 200,
-    body: bytes | None = None,
-) -> Iterator[_StubServer]:
-    server = _StubServer(
-        payload=payload,
-        status_code=status_code,
-        body=body,
-    )
-    server.start()
-    try:
-        yield server
-    finally:
-        server.close()
-
-
-def _closed_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 @pytest.fixture
@@ -132,7 +43,7 @@ def clean_status_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 def test_status_empty_fixture_default_and_verbose(clean_status_env: Path) -> None:
     payload = _load_fixture("empty.json")
     runner = CliRunner()
-    with _serve_status(payload) as server:
+    with serve_status(payload) as server:
         base_args = ["server", "status", "--host", "127.0.0.1", "--port", str(server.port)]
         default = runner.invoke(app, base_args)
         assert default.exit_code == 0, default.stderr
@@ -163,7 +74,7 @@ def test_status_empty_fixture_default_and_verbose(clean_status_env: Path) -> Non
 def test_status_single_legacy_process_fixture(clean_status_env: Path) -> None:
     payload = _load_fixture("loaded_single_legacy_process.json")
     runner = CliRunner()
-    with _serve_status(payload) as server:
+    with serve_status(payload) as server:
         base_args = ["server", "status", "--host", "127.0.0.1", "--port", str(server.port)]
         default = runner.invoke(app, base_args)
         assert default.exit_code == 0, default.stderr
@@ -201,7 +112,7 @@ def test_status_single_legacy_process_fixture(clean_status_env: Path) -> None:
 def test_status_multi_process_and_audio_fixture(clean_status_env: Path) -> None:
     payload = _load_fixture("loaded_multi_process_and_audio.json")
     runner = CliRunner()
-    with _serve_status(payload) as server:
+    with serve_status(payload) as server:
         base_args = ["server", "status", "--host", "127.0.0.1", "--port", str(server.port)]
         default = runner.invoke(app, base_args)
         assert default.exit_code == 0, default.stderr
@@ -255,7 +166,7 @@ def test_status_legacy_process_falls_back_to_backend_label_when_not_single_model
     payload = _load_fixture("empty.json")
     payload["process"] = {"memory_rss_bytes": 1048576, "cpu_percent": 3.0}
     runner = CliRunner()
-    with _serve_status(payload) as server:
+    with serve_status(payload) as server:
         result = runner.invoke(
             app,
             ["server", "status", "--host", "127.0.0.1", "--port", str(server.port), "--verbose"],
@@ -274,7 +185,7 @@ def test_status_exposure_variants(clean_status_env: Path, case: dict[str, Any]) 
     payload = _load_fixture("empty.json")
     payload["server"]["listen"] = case["listen"]
     runner = CliRunner()
-    with _serve_status(payload) as server:
+    with serve_status(payload) as server:
         result = runner.invoke(
             app, ["server", "status", "--host", "127.0.0.1", "--port", str(server.port)]
         )
@@ -290,7 +201,7 @@ def test_status_config_and_env_precedence(
 ) -> None:
     payload = _load_fixture("empty.json")
     runner = CliRunner()
-    with _serve_status(payload) as server:
+    with serve_status(payload) as server:
         cfg_file = clean_status_env / "drove.toml"
         cfg_file.write_text(
             f'listen_host = "0.0.0.0"\nlisten_port = {server.port}\n',
@@ -330,7 +241,7 @@ def test_status_config_and_env_precedence(
 
 
 def test_status_offline_returns_exit_1(clean_status_env: Path) -> None:
-    port = _closed_port()
+    port = closed_port()
     runner = CliRunner()
     result = runner.invoke(app, ["server", "status", "--host", "127.0.0.1", "--port", str(port)])
     assert result.exit_code == 1
@@ -342,7 +253,7 @@ def test_status_offline_returns_exit_1(clean_status_env: Path) -> None:
 
 def test_status_http_500_returns_exit_1(clean_status_env: Path) -> None:
     runner = CliRunner()
-    with _serve_status(status_code=500, body=b"internal error") as server:
+    with serve_status(status_code=500, body=b"internal error") as server:
         result = runner.invoke(
             app, ["server", "status", "--host", "127.0.0.1", "--port", str(server.port)]
         )
@@ -355,7 +266,7 @@ def test_status_http_500_returns_exit_1(clean_status_env: Path) -> None:
 def test_status_invalid_watch_rejects_before_request(clean_status_env: Path, interval: str) -> None:
     payload = _load_fixture("empty.json")
     runner = CliRunner()
-    with _serve_status(payload) as server:
+    with serve_status(payload) as server:
         result = runner.invoke(
             app,
             [
@@ -384,7 +295,7 @@ def test_status_watch_pipe_and_sigint_clean_exit(clean_status_env: Path) -> None
     env.pop("DROVE_LISTEN_HOST", None)
     env.pop("DROVE_LISTEN_PORT", None)
 
-    with _serve_status(payload) as server:
+    with serve_status(payload) as server:
         proc = subprocess.Popen(
             [
                 sys.executable,

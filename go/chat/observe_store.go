@@ -220,42 +220,29 @@ func recordPaths(ctx context.Context, root, model string) ([]string, error) {
 	return paths, ctx.Err()
 }
 
-func listRecordsPage(ctx context.Context, root, model string, offset, limit int) ([]observeEntry, int, error) {
-	if offset < 0 {
-		offset = 0
-	}
-	if limit < 0 {
-		limit = 0
-	}
+func listRecordsPage(ctx context.Context, root, model, query string, offset, limit int) ([]observeEntry, int, error) {
 	paths, err := recordPaths(ctx, root, model)
 	if err != nil {
 		return nil, 0, err
 	}
+	offset, limit = max(0, offset), max(0, limit)
 	var page []observeEntry
-	end := min(len(paths), offset+limit)
-	for i := offset; i < end; i++ {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
+	if query == "" {
+		// In the unfiltered list even unreadable files occupy a slot.
+		end := min(len(paths), offset+limit)
+		for i := offset; i < end; i++ {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			if r, err := loadRecord(paths[i]); err == nil {
+				page = append(page, observeEntry{paths[i], r})
+			}
 		}
-		if r, err := loadRecord(paths[i]); err == nil {
-			page = append(page, observeEntry{paths[i], r})
-		}
+		return page, len(paths), nil
 	}
-	return page, len(paths), nil
-}
 
-func searchRecordsPage(ctx context.Context, root, query, model string, offset, limit int) ([]observeEntry, int, error) {
-	if offset < 0 {
-		offset = 0
-	}
-	if limit < 0 {
-		limit = 0
-	}
-	paths, err := recordPaths(ctx, root, model)
-	if err != nil {
-		return nil, 0, err
-	}
-	var page []observeEntry
+	// Search counts readable matches across all pages.
+	query = strings.ToLower(query)
 	matched := 0
 	for _, p := range paths {
 		if err := ctx.Err(); err != nil {
@@ -592,12 +579,9 @@ func pyFloatRepr(f float64) string {
 	return sign + whole + "." + frac
 }
 
-// recordMatches is observe.record_matches: a case-insensitive substring of any field.
+// Match a lowercased query in any field. Go lowercases rune by rune, so a
+// few characters differ from Python's str.lower() (e.g. İ expands to i̇).
 func recordMatches(r ObserveRecord, query string) bool {
-	if query == "" {
-		return true
-	}
-	q := pyLower(query)
 	parts := []string{
 		r.ID, r.Timestamp, r.Model, r.Endpoint, r.Method,
 		strconv.FormatInt(r.ResponseStatus, 10),
@@ -608,7 +592,7 @@ func recordMatches(r ObserveRecord, query string) bool {
 		pyFloatRepr(r.DurationSeconds),
 	}
 	for _, p := range parts {
-		if strings.Contains(pyLower(p), q) {
+		if strings.Contains(strings.ToLower(p), query) {
 			return true
 		}
 	}
@@ -621,7 +605,3 @@ func optionalRepr(f *float64) string {
 	}
 	return pyFloatRepr(*f)
 }
-
-// pyLower is close to str.lower(): Go lowercases rune by rune, Python also
-// expands a few characters (İ -> i̇). Those differ only in rare scripts.
-func pyLower(s string) string { return strings.ToLower(s) }

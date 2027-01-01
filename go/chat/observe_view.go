@@ -127,11 +127,7 @@ func (m *observeModel) load(gen int) tea.Cmd {
 	dir, model, query, offset := m.dir, m.model, m.query, m.offset
 	return func() tea.Msg {
 		page := observePage{gen: gen, offset: offset, query: query}
-		if query != "" {
-			page.entries, page.total, page.err = searchRecordsPage(ctx, dir, query, model, offset, observePageSize)
-		} else {
-			page.entries, page.total, page.err = listRecordsPage(ctx, dir, model, offset, observePageSize)
-		}
+		page.entries, page.total, page.err = listRecordsPage(ctx, dir, model, query, offset, observePageSize)
 		return page
 	}
 }

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Simplified how Drove selects tuning settings, streams replies and displays
+  chat and request history. Commands, saved data and API formats stayed the same.
+
 ## v0.68.0 (2027-01-01)
 
 ### Added

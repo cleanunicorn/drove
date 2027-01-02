@@ -286,8 +286,8 @@ def batch_title(tools: Sequence[ToolCallEntry]) -> str:
 class ShellCommandEntry(ToolCallEntry):
     """A command the user ran with ``!cmd``: its live output, then its result and exit state."""
 
-    def __init__(self, command: str, *, shared: bool) -> None:
-        super().__init__("shell_execute", json.dumps({"command": command}))
+    def __init__(self, command: str, *, shared: bool, expanded: bool = False) -> None:
+        super().__init__("shell_execute", json.dumps({"command": command}), expanded=expanded)
         self.command = command
         self.shared = shared
         self.output = ""

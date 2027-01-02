@@ -602,6 +602,7 @@ class GoChat(ChatApp):
             "Pane": self._last_pane,
             "Thinking": self._thinking_display,
             "Tools": self._tool_output_expanded,
+            "BatchesCollapsed": self._batches_collapsed,
             "Follow": self._want_follow,
             "Hint": TIPS[hint] if hint else "",
             "TipID": self._tips.offer_id if hint and self.client_tips else "",

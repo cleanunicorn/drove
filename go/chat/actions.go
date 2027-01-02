@@ -77,7 +77,7 @@ func (m *client) rootItems() []menuItem {
 		// actions with side effects and commands with arguments need review.
 		kind, value := "prepare", c.Name
 		switch c.Name {
-		case "/help", "/model", "/sessions", "/permissions", "/context", "/info", "/theme", "/skills", "/diff", "/plan":
+		case "/help", "/model", "/sessions", "/permissions", "/context", "/info", "/theme", "/skills", "/diff", "/plan", "/blocks":
 			if !c.Confirm && !c.NeedsArg {
 				kind = "command"
 			}

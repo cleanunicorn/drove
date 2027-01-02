@@ -78,23 +78,23 @@ func clean(s string) string {
 // A Frame replaces the status, with optional changes to mostly static data.
 // A non-nil Entries replaces everything at or after Start (including deletes).
 type Frame struct {
-	Logo                                    *Logo
-	Version                                 int
-	Bye                                     bool
-	Model, Cwd, Theme, Reasoning            string
-	Status, Activity, Phase, Hint, Thinking string
-	Busy, ShowPane, Follow, Tools           bool
-	TrackTips                               bool
-	TipID                                   string
-	Elapsed, Quiet, Pulse, Start            int
-	Stream                                  *requestStream
-	Pane                                    PaneState
-	Sampling                                map[string]float64
-	Palettes                                map[string]Palette
-	Commands                                []Command
-	History                                 []string
-	Images                                  []Choice
-	Dialog                                  *Dialog
-	Entries                                 []Entry
-	Events                                  []Action
+	Logo                                            *Logo
+	Version                                         int
+	Bye                                             bool
+	Model, Cwd, Theme, Reasoning                    string
+	Status, Activity, Phase, Hint, Thinking         string
+	Busy, ShowPane, Follow, Tools, BatchesCollapsed bool
+	TrackTips                                       bool
+	TipID                                           string
+	Elapsed, Quiet, Pulse, Start                    int
+	Stream                                          *requestStream
+	Pane                                            PaneState
+	Sampling                                        map[string]float64
+	Palettes                                        map[string]Palette
+	Commands                                        []Command
+	History                                         []string
+	Images                                          []Choice
+	Dialog                                          *Dialog
+	Entries                                         []Entry
+	Events                                          []Action
 }

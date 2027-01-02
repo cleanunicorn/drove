@@ -71,6 +71,8 @@ model is waiting for. In that case the wait ends and the job continues.
 Press **Esc twice within one second** to stop all background jobs, including
 those from earlier turns. Other active tools can finish before chat stops.
 See [background commands](./chat-tools.md#background-commands).
+Run `/continue` to resume the model after pressing **Esc**, after a cancelled
+or failed request, or after reopening a saved conversation.
 
 ### Notifications and tips
 
@@ -132,7 +134,9 @@ moves the images with the session, and deleting a session deletes them.
 Assistant replies render Markdown. User text, reasoning, errors and system
 notes stay literal. Links are displayed without opening a browser. Expanded
 [tool calls](./chat-tools.md#inspect-tool-output) explain the tool, label
-the arguments and highlight recognized code and structured output.
+the arguments and highlight recognized code and structured output. Use
+`/blocks` (or `/blocks expand` / `/blocks collapse`) to expand or collapse all
+existing and new tool, shell, parallel-batch and thinking blocks for the run.
 
 - **PgUp/PgDn** scroll through the transcript. **Alt+↑/↓** jumps between
   messages you sent. Scrolling up pauses following. **Ctrl+End** or the

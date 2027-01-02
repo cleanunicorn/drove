@@ -276,6 +276,7 @@ class RequestStream:
 
 
 _TITLING = "Generating title…"
+_CONTINUE_PROMPT = "Continue from where you left off."
 _WAIT_FOR_COMMAND = "Wait for the command to finish, or stop it with Esc, first."
 _WAIT_TO_SWITCH = "Wait for the reply, or stop it with Esc, before switching models."
 # A second Esc within this long of the last one also stops every background command.
@@ -312,6 +313,8 @@ class ChatTurn:
     preparing: list[ToolCallEntry] = field(default_factory=list)
     # The user message that started this turn; its file snapshot id is stored on it.
     user_message: dict[str, Any] | None = None
+    # False when /continue resumes directly from trailing user/tool history.
+    append_user: bool = True
     snapshot_task: asyncio.Task[tuple[str | None, str | None]] | None = None
     # What the activity row reports: "waiting" until the first streamed event, then
     # "thinking" or "replying"; cold when the endpoint said the model was not loaded.
@@ -475,8 +478,12 @@ class ChatApp:
         self._context_estimate_chars = 0
         self._context_length: int | None = None
         self._context_request = 0
-        # Ctrl+O: tool entries open with full output, for the whole app run.
+        # Ctrl+O / /blocks: tool entries open with full output, for the whole app run.
         self._tool_output_expanded = False
+        # /blocks collapse: fold parallel batch headers (existing and new) for the app run.
+        self._batches_collapsed = False
+        # True right after resuming a saved session with turns, until a turn finishes cleanly.
+        self._resumed_continuation = False
         # Per model: when it last produced a token. A recent one cannot be a cold start.
         self._model_warm_at: dict[str, float] = {}
         # Warnings shown as toasts, kept so Info can show them after the toast fades.
@@ -580,6 +587,7 @@ class ChatApp:
             self._session = resume_session
             self._system_prompt = resume_session.system_prompt
             self._history = cap_tool_messages(resume_session.messages)
+            self._resumed_continuation = self._has_turns()
             self._restore_context_estimate()
         else:
             self._begin_session(model, system_prompt)
@@ -594,6 +602,7 @@ class ChatApp:
         )
         self._system_prompt = system_prompt
         self._history = list(self._session.messages)
+        self._resumed_continuation = False
 
     @property
     def session(self) -> Session:
@@ -1071,6 +1080,7 @@ class ChatApp:
             "/autocompact",
             "/effort",
             "/thinking",
+            "/blocks",
             "/undo",
             "/diff",
             "/pane",
@@ -1095,6 +1105,8 @@ class ChatApp:
                 "Use /thinking on or off to ask the model to think, "
                 "or /thinking show, fold or hide to change how thinking is shown."
             )
+        if cmd == "/blocks" and arg.lower() not in {"", "expand", "collapse"}:
+            return "Use /blocks to toggle all chat blocks, or /blocks expand or /blocks collapse."
         if cmd == "/tips" and arg not in {"", "off"}:
             return "Use /tips to restart guidance or /tips off to hide it."
         if cmd == "/undo" and arg and not (arg.isdigit() and int(arg) > 0):
@@ -1225,6 +1237,12 @@ class ChatApp:
 
         elif cmd == "/thinking":
             await self._set_thinking(arg.lower())
+
+        elif cmd == "/blocks":
+            await self._set_blocks(arg.lower())
+
+        elif cmd == "/continue":
+            await self._continue()
 
         elif cmd == "/image":
             await self._image_command(arg)
@@ -1430,6 +1448,89 @@ class ChatApp:
             "enable_thinking reply without thinking."
         )
         await self._show_note(f"{note} {warning}" if warning else note)
+
+    async def _set_blocks(self, arg: str) -> None:
+        if not arg:
+            all_expanded = (
+                self._tool_output_expanded
+                and not self._batches_collapsed
+                and self._thinking_display == "show"
+            )
+            expanded = not all_expanded
+        else:
+            expanded = arg == "expand"
+        self._tool_output_expanded = expanded
+        self._batches_collapsed = not expanded
+        if expanded:
+            self._thinking_display = "show"
+        elif self._thinking_display == "show":
+            self._thinking_display = "fold"
+        for item in self.items:
+            if isinstance(item, ShellCommandEntry):
+                item.expanded = expanded
+            else:
+                item._thinking_display = self._thinking_display
+                for entry in item.tools:
+                    entry.expanded = expanded
+        self._learn_hint("blocks")
+        self._event("blocks", "expand" if expanded else "collapse")
+        self.changed.set()
+        state = "expanded" if expanded else "collapsed"
+        await self._show_note(f"All chat blocks {state} (existing and new).")
+
+    def _can_continue(self) -> bool:
+        if not self._has_turns():
+            return False
+        if self._resumed_continuation:
+            return True
+        if self._last_reply_outcome in {"Stopped", "Failed", "Paused", "Max tokens"}:
+            return True
+        non_system = [msg for msg in self._history if msg.get("role") != "system"]
+        if not non_system:
+            return False
+        last = non_system[-1]
+        return last.get("role") in {"user", "tool"} or (
+            last.get("role") == "assistant" and bool(last.get("stopped"))
+        )
+
+    async def _continue(self) -> None:
+        if self.is_generating:
+            await self._show_note("Wait for the reply, or stop it with Esc, before continuing.")
+            return
+        if self._shell_run is not None:
+            await self._show_note(_WAIT_FOR_COMMAND)
+            return
+        if self._model_picker_open:
+            await self._show_note("Finish choosing a model before continuing.")
+            return
+        if not self._has_turns():
+            await self._show_note("Nothing to continue yet.")
+            return
+        if not self._can_continue():
+            await self._show_note(
+                "Nothing to continue: the last reply already finished. "
+                "Use /continue after pressing Esc, a cancelled or failed request, "
+                "or resuming a session."
+            )
+            return
+        self._learn_hint("continue")
+        last = self._history[-1] if self._history else {}
+        if (
+            last.get("role") == "assistant"
+            and bool(last.get("stopped"))
+            and not last.get("content")
+            and not last.get("thinking")
+            and not last.get("tool_calls")
+            and len(self._history) >= 2
+            and self._history[-2].get("role") in {"user", "tool"}
+        ):
+            self._history.pop()
+            self._session.messages = self._history
+            last = self._history[-1]
+        if last.get("role") in {"user", "tool"}:
+            self._start_continuation_turn()
+        else:
+            self._start_turn(_CONTINUE_PROMPT)
 
     def _store_reasoning(self, effort: ReasoningEffort | None, thinking: bool) -> str | None:
         """Apply *model*'s choice now and save it; return a warning when it was not saved."""
@@ -1794,6 +1895,7 @@ class ChatApp:
         self._history = history[:index]
         self._session.messages = self._history
         self._session.compactions = compactions
+        self._resumed_continuation = False
         self._reset_last_reply_metrics()
         # The saved count described the longer conversation; a resume would overstate it.
         self._session.context_tokens = None
@@ -1913,6 +2015,7 @@ class ChatApp:
         self._system_prompt = session.system_prompt
         self._reset_permissions()
         self._history = cap_tool_messages(session.messages)
+        self._resumed_continuation = self._has_turns()
         self._shell_context.clear()
         self._reset_last_reply_metrics()
         self._restore_context_estimate()
@@ -2141,7 +2244,9 @@ class ChatApp:
         self._record_sent(text)
         self._learn_hint("run" if shared else "private")
         self._tips.advance()
-        run = ShellRun(ShellCommandEntry(command, shared=shared))
+        run = ShellRun(
+            ShellCommandEntry(command, shared=shared, expanded=self._tool_output_expanded)
+        )
         self._cancel_jobs("file-count")
         self._shell_run = run
         self._start_job(self._run_command(run), group="shell")
@@ -2391,6 +2496,32 @@ class ChatApp:
             # Kept locally so /undo puts back what was typed, not the shared output.
             turn.user_message["typed"] = text
         turn.history.append(turn.user_message)
+        self._launch_turn(turn)
+
+    def _start_continuation_turn(self) -> None:
+        if not self._queue:
+            self._queue_paused = False
+        last_user = next(
+            (
+                msg
+                for msg in reversed(self._history)
+                if msg.get("role") == "user" and not msg.get("automated_check")
+            ),
+            None,
+        )
+        turn = ChatTurn(
+            self._session,
+            self._history,
+            "",
+            model=self._model,
+            record=self._new_turn_record(self._model),
+            earlier_tasks=running_background_tasks(),
+            user_message=last_user,
+            append_user=False,
+        )
+        self._launch_turn(turn)
+
+    def _launch_turn(self, turn: ChatTurn) -> None:
         turn.session.messages = turn.history
         self._turn = turn
         self._cancel_jobs("file-count")
@@ -2990,7 +3121,7 @@ class ChatApp:
         import drove.tui as _tui
 
         turn.started = True
-        if turn.snapshot_task is None and self._snapshot_off_reason() is None:
+        if turn.snapshot_task is None and turn.append_user and self._snapshot_off_reason() is None:
             assert self._snapshots is not None
             turn.snapshot_task = asyncio.create_task(
                 asyncio.to_thread(_take_snapshot, self._snapshots)
@@ -3005,8 +3136,9 @@ class ChatApp:
         successful = False
         # A request the endpoint rejects as too long is compacted and resent once.
         try:
-            shown = content_text(user_content(turn.text, turn.images))
-            await self._display_item(Message("user", shown, timestamp=datetime.now()))
+            if turn.append_user:
+                shown = content_text(user_content(turn.text, turn.images))
+                await self._display_item(Message("user", shown, timestamp=datetime.now()))
             self._follow_output()
             from drove.agent_loop import AgentLoop
 
@@ -3229,6 +3361,8 @@ class ChatApp:
                 self._last_ttft = t_first - t_start if t_first is not None else None
                 self._last_reply_at = datetime.now()
                 self._last_reply_outcome = "Stopped" if turn.stop_requested else "Failed"
+            if successful and not turn.stop_requested and self._last_reply_outcome == "Ended":
+                self._resumed_continuation = False
             self._show_turn_summary(turn, t_end - t_start)
             if self._turn is turn:
                 self._turn = None

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## v0.69.0 (2027-01-02)
+
 ### Added
 
 - Added `/continue` in `drove chat` to resume generation after pressing **Esc**,
